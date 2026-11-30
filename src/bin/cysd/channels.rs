@@ -4454,21 +4454,22 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn h3_shell_only_master_holds() {
-        let (d, m) = h3_rig("h3-shell");
+        let (d, m, out) = h3_recording_rig("h3-shell");
         m.seat_cache.store(crate::governance::SeatState::Empty.as_u8(), std::sync::atomic::Ordering::Relaxed);
-        let r = call(&d, "inbound", inbound_params("slack", "U1", "slack:s1", "셸에 치면 안 됨", "user"), own_pid());
+        let r = call(&d, "inbound", inbound_params("slack", "U1", "slack:s1", "h3row0. 셸에 치면 안 됨", "user"), own_pid());
         assert_eq!(r["result"]["action"], json!("queued"), "셸 단독 master 에 주입했다: {r}");
         let id = r["result"]["inbox_id"].as_i64().unwrap();
         assert_eq!(h3_queued_reason(&d, id).as_deref(), Some("shell"));
         m.seat_cache.store(crate::governance::SeatState::Unknown.as_u8(), std::sync::atomic::Ordering::Relaxed);
-        let r = call(&d, "inbound", inbound_params("slack", "U1", "slack:s2", "Unknown 은 종전", "user"), own_pid());
+        let r = call(&d, "inbound", inbound_params("slack", "U1", "slack:s2", "h3row1. Unknown 은 종전", "user"), own_pid());
         let id2 = r["result"]["inbox_id"].as_i64().unwrap();
         assert_eq!(h3_state(&d, id), "injected", "Unknown 좌석은 보류 근거가 아니다 — FIFO 앞 행이 이 시도에서 나갔다: {r}");
         // ★(리뷰 F1-H3) 루프당 1행 — 새 행은 앞 행 Inject + 간격 뒤 새 판정으로 나간다(paced).
         assert_eq!(r["result"]["action"], json!("queued"), "한 루프가 두 행을 쏟았다: {r}");
         assert_eq!(h3_queued_reason(&d, id2).as_deref(), Some("paced"));
         assert_eq!(h3_drain(&d, 1), vec![id2], "간격 뒤 종전 즉시 주입");
-        assert_eq!(crate::governance::h_ledger_count(&d, "channel"), 2);
+        assert_eq!(h3_typed(&m, &out, 2), vec![0, 1], "각 1회 · 순서대로");
+        assert!(crate::governance::h_ledger_count(&d, "channel") >= 2, "every typed row was recorded first");
         h3_done(&m);
     }
 
@@ -4484,27 +4485,77 @@ mod tests {
         h3_done(&m);
     }
 
+    /// A master seat that records the bytes its PTY receives ([`h3_typed`] reads them), painted idle.
+    #[cfg(unix)]
+    fn h3_recording_rig(tag: &str) -> (Arc<Daemon>, Arc<crate::state::Surface>, std::path::PathBuf) {
+        let d = tmp_daemon(tag);
+        seed_registered(&d, "slack", "t");
+        call(&d, "allow", json!({"channel": "slack", "sender_id": "U1"}), None);
+        let dir = d.socket_path.parent().unwrap().to_path_buf();
+        let (m, out) = crate::agent_queue_tests::d9_role_recorder(&d, &dir, tag, "master");
+        crate::governance::h_paint(&m, crate::governance::H_IDLE_SCREEN);
+        (d, m, out)
+    }
+
+    /// The `h3row<n>.` bodies on the master's wire, in the order typed (waits for the writer and for `want` of them,
+    /// then 300 ms for anything more). Rows 0, 1, 2 typed once each, in order = `[0, 1, 2]`.
+    #[cfg(unix)]
+    fn h3_typed(m: &Arc<crate::state::Surface>, out: &std::path::Path, want: usize) -> Vec<usize> {
+        let rows = || {
+            let bytes = std::fs::read(out).unwrap_or_default();
+            let text = String::from_utf8_lossy(&bytes);
+            text.split("h3row").skip(1).filter_map(|t| t.split('.').next()?.parse().ok()).collect::<Vec<usize>>()
+        };
+        crate::agent_queue_tests::wait_until("h3: the typed rows reach the recorder", || {
+            m.write_tx.gate().pending() == 0 && rows().len() >= want
+        });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        rows()
+    }
+
     /// [H3] 보류된 3행은 축이 풀리면 id 순서대로 각 1회 주입된다(FIFO 보존 · 중복 0).
+    /// "Once" is read from the bytes the master receives, not counted in the delivery ledger: the ledger record is written
+    /// BEFORE the last pacing check, so an attempt that check refuses (the previous row's write ended between the loop's
+    /// two looks at the writer) leaves a record and types nothing - a macOS runner counted 4 records for these 3 rows.
     #[cfg(unix)]
     #[test]
     fn h3_held_rows_flush_in_order_after_clear() {
-        let (d, m) = h3_rig("h3-flush");
+        let (d, m, out) = h3_recording_rig("h3-flush");
         crate::governance::h_paint(&m, cys::first_run_gates::fixtures::LIVE_PERMISSION_PROMPT);
         let mut ids = Vec::new();
         for i in 0..3 {
-            let r = call(&d, "inbound", inbound_params("slack", "U1", &format!("slack:f{i}"), &format!("m{i}"), "user"), own_pid());
+            let r = call(&d, "inbound", inbound_params("slack", "U1", &format!("slack:f{i}"), &format!("h3row{i}."), "user"), own_pid());
             ids.push(r["result"]["inbox_id"].as_i64().unwrap());
         }
         assert!(ids.iter().all(|id| h3_state(&d, *id) == "new"), "모달 중 보류");
         crate::governance::h_paint(&m, crate::governance::H_IDLE_SCREEN);
         let delivered = h3_drain(&d, 3);
         assert_eq!(delivered, ids, "id 순서대로 배달");
-        assert_eq!(crate::governance::h_ledger_count(&d, "channel"), 3, "각 1회");
+        assert_eq!(h3_typed(&m, &out, 3), vec![0, 1, 2], "각 1회 · 순서대로");
         {
             let mut g = d.channels.lock().unwrap();
             assert!(deliver_new_inbox(&d, g.as_mut().unwrap()).is_empty(), "재주입이 있었다");
         }
-        assert_eq!(crate::governance::h_ledger_count(&d, "channel"), 3);
+        assert_eq!(h3_typed(&m, &out, 3), vec![0, 1, 2]);
+        assert!(crate::governance::h_ledger_count(&d, "channel") >= 3, "every typed row was recorded first");
+        h3_done(&m);
+    }
+
+    /// Control for [`h3_typed`]: a row that really is typed twice (put back to `new` after its delivery, as a lost state
+    /// record would leave it) shows twice, so the flush cell's `[0, 1, 2]` cannot pass over a double typing.
+    #[cfg(unix)]
+    #[test]
+    fn h3_typed_check_sees_a_row_typed_twice() {
+        let (d, m, out) = h3_recording_rig("h3-twice");
+        let id = h3_seed(&d, "h3row0.", now());
+        assert_eq!(h3_drain(&d, 1), vec![id]);
+        assert_eq!(h3_typed(&m, &out, 1), vec![0]);
+        {
+            let g = d.channels.lock().unwrap();
+            g.as_ref().unwrap().execute("UPDATE inbox SET state='new', injected_ts=NULL WHERE id=?1", [id]).unwrap();
+        }
+        assert_eq!(h3_drain(&d, 1), vec![id]);
+        assert_eq!(h3_typed(&m, &out, 2), vec![0, 0]);
         h3_done(&m);
     }
 
@@ -4516,11 +4567,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn h3_flush_rejudges_each_row_after_own_paste_settles() {
-        let (d, m) = h3_rig("h3-pace");
+        let (d, m, out) = h3_recording_rig("h3-pace");
         crate::governance::h_paint(&m, cys::first_run_gates::fixtures::LIVE_PERMISSION_PROMPT);
         let mut ids = Vec::new();
         for i in 0..3 {
-            let r = call(&d, "inbound", inbound_params("slack", "U1", &format!("slack:p{i}"), &format!("p{i}"), "user"), own_pid());
+            let r = call(&d, "inbound", inbound_params("slack", "U1", &format!("slack:p{i}"), &format!("h3row{i}."), "user"), own_pid());
             ids.push(r["result"]["inbox_id"].as_i64().unwrap());
         }
         assert!(ids.iter().all(|id| h3_state(&d, *id) == "new"), "전제: 모달 중 보류");
@@ -4542,7 +4593,7 @@ mod tests {
         assert_eq!(r2.hold, Some(InboxHold::Gate(crate::governance::MachineHold::Modal)));
         assert_eq!(h3_state(&d, ids[1]), "new");
         assert_eq!(h3_state(&d, ids[2]), "new");
-        assert_eq!(crate::governance::h_ledger_count(&d, "channel"), 1, "창 뒤 주입 0");
+        assert_eq!(h3_typed(&m, &out, 1), vec![0], "창 뒤 주입 0");
         // 창이 닫히면 나머지가 순서대로 1행씩 나간다(중복 0).
         crate::governance::h_paint(&m, crate::governance::H_IDLE_SCREEN);
         let mut rest = Vec::new();
@@ -4554,7 +4605,8 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         assert_eq!(rest, vec![ids[1], ids[2]], "나머지 FIFO");
-        assert_eq!(crate::governance::h_ledger_count(&d, "channel"), 3, "각 1회");
+        assert_eq!(h3_typed(&m, &out, 3), vec![0, 1, 2], "각 1회 · 순서대로");
+        assert!(crate::governance::h_ledger_count(&d, "channel") >= 3, "every typed row was recorded first");
         h3_done(&m);
     }
 
@@ -4633,7 +4685,7 @@ mod tests {
     #[cfg(unix)]
     fn h3_post_wait_case(redelivery: bool) {
         let _knob = crate::governance::HKnobGuard::set(&[("CYS_CHANNEL_REDELIVER_MAX", "2")]);
-        let (d, recorder) = p1_wc2_channel_rig("h3-postwait");
+        let (d, recorder) = p1_wc2_channel_rig(if redelivery { "h3-postwait-again" } else { "h3-postwait" });
         let m = recorder.surface.clone();
         let id = h3_seed(&d, "must remain queued", now());
         let previous_stamp = now() - INBOX_REDELIVER_TTL_SECS - 1.0;

@@ -1158,6 +1158,7 @@ fn wp17_markerless_command_delivers_and_records_fallback() {
 fn wp17_unknown_hint_command_delivers_and_records_fallback() {
     let fx = fx("wp17-hint");
     let s = seat(&fx);
+    let _deadline = fixture_startup_deadline(&s, "wp17 unknown hint startup");
     // Cursor immediately after the marker; unknown suggestion is AFTER the cursor.
     s.parser.lock().unwrap().process("\x1b[2J\x1b[H❯ Unrecognised visual hint\x1b[1;3H".as_bytes());
     let recheck = crate::governance::ScreenRecheck {
@@ -1177,6 +1178,7 @@ fn wp17_unknown_hint_command_delivers_and_records_fallback() {
 fn wp17_known_empty_command_records_proof_and_draft_then_empty_progresses() {
     let fx = fx("wp17-empty");
     let s = seat(&fx);
+    let _deadline = fixture_startup_deadline(&s, "wp17 known empty startup");
     enqueue(&fx, &s, "/model opus");
     let recheck = crate::governance::ScreenRecheck {
         marker: Some(vec!["❯".into()]), placeholder: None,
@@ -1412,35 +1414,72 @@ fn wp17_r2_unknown_lower_layout_and_framed_hint_keep_fallback() {
 #[test]
 fn wp17_r2_upper_draft_marker_row_zero_counter_blocks_before_ledger() {
     let fx = fx("wp17-r2-upper");
-    let rule = "────────────────────────────────────────";
     for forced in [false, true] {
         let s = seat(&fx);
-        let id = enqueue(&fx, &s, "/model opus");
-        s.parser.lock().unwrap().process(format!(
-            "\x1b[2J\x1b[H{rule}\r\n❯ upper draft\r\n\r\n❯ \r\n{rule}\r\n  ? for shortcuts\x1b[4;3H"
-        ).as_bytes());
-        assert_eq!(s.pending_input_bytes.load(Ordering::Relaxed), 0);
-        let recheck = crate::governance::ScreenRecheck {
-            marker: Some(vec!["❯".into()]), placeholder: None,
-            gen_at_verdict: s.output_gen.load(Ordering::Acquire), approval_pending: false,
-        };
-        let audit_before = crate::governance::h_ledger_count(&fx.daemon, "queue");
-        assert!(deliver_head_locked(&fx.daemon, &s, forced, false, None, Some(0), None, Some(&recheck), None).is_none(),
-            "upper-row draft inside recognized box must refuse before publication, forced={forced}");
-        assert_eq!(crate::governance::h_ledger_count(&fx.daemon, "queue"), audit_before);
-        assert!(s.inject_track.last_body().is_none());
-        assert_eq!(s.pending_queue.lock().unwrap().front().unwrap().id, id);
-        assert_eq!(s.queue_blocked.lock().unwrap().as_ref().unwrap().0, crate::governance::BLOCKED_INPUT_PENDING);
-        assert!(hold_kind(&s).is_none());
-        s.parser.lock().unwrap().process(format!(
-            "\x1b[2J\x1b[H{rule}\r\n❯ \r\n{rule}\r\n  ? for shortcuts\x1b[2;3H"
-        ).as_bytes());
-        let d = deliver_head_locked(&fx.daemon, &s, forced, false, None, Some(0), None, Some(&recheck), None)
-            .expect("empty box must release ordinary delivery eligibility");
-        assert!(d.written_submitted());
-        assert_eq!(d.merged_ids, vec![id]);
-        assert_eq!(queue_len(&s), 0);
+        wp17_upper_draft_case(&fx, &s, forced, |s| { fixture_startup_deadline(s, "wp17 upper draft startup"); }, || ());
     }
+}
+
+/// The same with a real seat that prints one second after it starts - over the empty box when the cell painted at once. This
+/// is the shape of the 0.15.2-rc3 Windows red (a new Windows seat still prints its start-up output), on a unix seat.
+#[test]
+#[cfg_attr(not(unix), ignore = "좌석 명령이 POSIX 셸 문법")]
+fn wp17_r2_upper_draft_waits_out_start_up_output_before_painting() {
+    let fx = fx("wp17-r2-upper-late");
+    let command = "sleep 1; printf '\\033[2J\\033[HLATE_START_UP'; sleep 30";
+    let s = fx.daemon.create_surface(None, Some(command.into()), None, None, 24, 80).expect("create surface");
+    fx.daemon.surfaces.lock().unwrap().insert(s.id, s.clone());
+    let wait_for_the_print = || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop { // wallclock: guard bounds the seat's one guaranteed print; no verdict rests on how long it takes
+            let g = s.output_gen.load(Ordering::Acquire);
+            if g > 0 && g % 2 == 0 { return; }
+            assert!(Instant::now() < deadline, "the late seat published no output in 10 s");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    wp17_upper_draft_case(&fx, &s, false,
+        |s| wait_fixture_startup(s, Instant::now() + Duration::from_secs(12)).unwrap_or_else(|e| panic!("late seat: {e}")),
+        wait_for_the_print);
+}
+
+/// `settle` waits out a new seat's start-up output before the first paint: the cell paints the parser directly, so output the
+/// seat publishes later lands on the painted screen. `after_empty_paint` is where a cell lets such output arrive.
+fn wp17_upper_draft_case(fx: &Fx, s: &Arc<Surface>, forced: bool, settle: impl FnOnce(&Arc<Surface>),
+    after_empty_paint: impl FnOnce()) {
+    let rule = "────────────────────────────────────────";
+    settle(s);
+    s.inject_track.win_diag.enable();
+    let id = enqueue(fx, s, "/model opus");
+    s.parser.lock().unwrap().process(format!(
+        "\x1b[2J\x1b[H{rule}\r\n❯ upper draft\r\n\r\n❯ \r\n{rule}\r\n  ? for shortcuts\x1b[4;3H"
+    ).as_bytes());
+    assert_eq!(s.pending_input_bytes.load(Ordering::Relaxed), 0);
+    let recheck = crate::governance::ScreenRecheck {
+        marker: Some(vec!["❯".into()]), placeholder: None,
+        gen_at_verdict: s.output_gen.load(Ordering::Acquire), approval_pending: false,
+    };
+    let audit_before = crate::governance::h_ledger_count(&fx.daemon, "queue");
+    assert!(deliver_head_locked(&fx.daemon, s, forced, false, None, Some(0), None, Some(&recheck), None).is_none(),
+        "upper-row draft inside recognized box must refuse before publication, forced={forced}");
+    assert_eq!(crate::governance::h_ledger_count(&fx.daemon, "queue"), audit_before);
+    assert!(s.inject_track.last_body().is_none());
+    assert_eq!(s.pending_queue.lock().unwrap().front().unwrap().id, id);
+    assert_eq!(s.queue_blocked.lock().unwrap().as_ref().unwrap().0, crate::governance::BLOCKED_INPUT_PENDING);
+    assert!(hold_kind(s).is_none());
+    s.parser.lock().unwrap().process(format!(
+        "\x1b[2J\x1b[H{rule}\r\n❯ \r\n{rule}\r\n  ? for shortcuts\x1b[2;3H"
+    ).as_bytes());
+    after_empty_paint();
+    let d = deliver_head_locked(&fx.daemon, s, forced, false, None, Some(0), None, Some(&recheck), None)
+        .unwrap_or_else(|| {
+            let screen = s.parser.lock().unwrap().screen().contents();
+            panic!("empty box must release ordinary delivery eligibility; forced={forced}; screen after the refusal={:?}; {}",
+                screen.trim_end(), s.inject_track.win_diag.dump())
+        });
+    assert!(d.written_submitted());
+    assert_eq!(d.merged_ids, vec![id]);
+    assert_eq!(queue_len(s), 0);
 }
 
 // ─── ★(0.14.56 · P1 D9 pre-CR · design r3 §6) master/CEO queue jobs: the R-1 window (hand-off -> first byte) is CHECKED at the
@@ -2138,6 +2177,7 @@ fn d9_bound_i2_writer_active_remedy_is_wait() {
 fn d9_bound_i2_channel_hold_does_not_steal_queue_attribution() {
     let fx = fx("i2-attribution");
     let s = seat(&fx);
+    let _deadline = fixture_startup_deadline(&s, "i2 attribution startup");
     fx.daemon.roles.lock().unwrap().insert("master".into(), s.id);
     *s.agent_meta.lock().unwrap() = Some(("claude".into(), "claude".into()));
     enqueue(&fx, &s, "i2-attribution");
