@@ -55,6 +55,7 @@ mod native_publication;
 mod pending_requests;
 mod phoenix_plan;
 mod policy_loader;
+mod power;
 mod recall;
 mod reclaim;
 mod receiver;
@@ -1275,6 +1276,9 @@ async fn async_main() {
         let fd_limit = fdlimit::raise();
         eprintln!("{}", fdlimit::log_line(&fd_limit));
     }
+
+    // S1-HOME A1: an AC-only "no idle sleep" assertion, held ONLY while the owner's choice file exists (none by default).
+    power::spawn_watcher(cys::lane::state_dir());
 
     // windows: named pipe first-instance 선점 = 데몬 싱글턴 가드. 조기에 first 인스턴스를 만들어
     // accept_loop 로 넘겨 재사용한다(probe-후-close-재open 레이스 없이 그대로 리스너 풀에 편입).

@@ -51,7 +51,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 /// The daemon sub-verbs of `repair.` (O-C3-1, N-4; `recheck` H5/H8, `grant_ask` Q1,
-/// `owner_token_ask` Q2, `grant_status` CI6 (b)) — 24.
+/// `owner_token_ask` Q2, `grant_status` CI6 (b); `close_defect` / `merge_defect` ADD-SMALL3) — 26.
 pub(crate) const REPAIR_SUBVERBS: &[&str] = &[
     "report",
     "begin",
@@ -77,6 +77,8 @@ pub(crate) const REPAIR_SUBVERBS: &[&str] = &[
     "grant_ask",
     "owner_token_ask",
     "grant_status",
+    "close_defect",
+    "merge_defect",
 ];
 
 /// The sub-verbs whose bodies are track T3's (the rest answer `repair_not_implemented` after the
@@ -91,6 +93,8 @@ pub(crate) const T3_VERBS: &[&str] = &[
     "list",
     "status",
     "cleanup",
+    "close_defect",
+    "merge_defect",
 ];
 
 /// The sub-verbs whose bodies are track T4's (C9 grant, C10 owner token).
@@ -626,7 +630,9 @@ pub(crate) fn handle_with(
         "commit" => ledger_verbs::commit(ctx, caller, params),
         "attest_verify" => ledger_verbs::attest(ctx, caller, params, ReviewerSlot::Reviewer1),
         "attest_audit" => ledger_verbs::attest(ctx, caller, params, ReviewerSlot::Reviewer2),
-        "list" => ledger_verbs::list(ctx),
+        "list" => ledger_verbs::list(ctx, params),
+        "close_defect" => ledger_verbs::decide_defect(ctx, caller, params, cys::repair::intake::DecisionAction::Close),
+        "merge_defect" => ledger_verbs::decide_defect(ctx, caller, params, cys::repair::intake::DecisionAction::Merge),
         "status" => ledger_verbs::status(ctx, params),
         "cleanup" => ledger_verbs::cleanup(ctx, caller, params),
         // T4 (C9, C10): the owner-decision verbs and the rule-document read
@@ -1214,6 +1220,8 @@ mod ledger_verbs {
         LaneRecord, PreImage, Probation, RegisteredLanes, RepairRecord, AUDIT_WINDOW_SECS,
         MAX_ROUNDS,
     };
+    use cys::repair::apply::{end_unapplied_in, never_applied_blocker_in, EndUnapplied};
+    use cys::repair::grant::EXPIRY_GRACE_SECS;
     use cys::repair::lock::{self, LockView};
     use cys::repair::types::{
         fingerprint, Classification, LaneKey, LaneState, RepairError, RepairId, RepairState,
@@ -1660,8 +1668,14 @@ mod ledger_verbs {
         }
         // WW1 (RULINGS KH2): a report enters the records under the same name as a repair of that file.
         let file = &intake::normalize_rel(file).map_or_else(|_| file.to_string(), |r| intake::on_disk_rel(&ctx.pack_dir, &r));
-        let rep = intake::parse_report(file, error)
+        let mut rep = intake::parse_report(file, error)
             .map_err(|e| VerbError::invalid(VerbError::from(e).message))?;
+        // ADD-COREQUIET: the program-body mark — refused for a pack file before anything is written.
+        if p.get("core").and_then(Value::as_bool) == Some(true) {
+            intake::refuse_core_for_pack_file(&ctx.pack_dir, &rep.rel)
+                .map_err(|e| VerbError::invalid(VerbError::from(e).message))?;
+            rep.core = true;
+        }
         let key = (ctx.root.clone(), ctx.lane.0.clone());
         let label = caller.label();
         // DA3: the row's read-modify-write under the BOUNDED lock of its signature (a fixed set —
@@ -1679,7 +1693,7 @@ mod ledger_verbs {
             } else {
                 0
             };
-            let r = intake::record_in(
+            let mut r = intake::record_in(
                 &ctx.root,
                 &ctx.lane,
                 &rep,
@@ -1691,6 +1705,13 @@ mod ledger_verbs {
             );
             if reserved && !matches!(r, Ok(intake::Recorded::New(_))) {
                 release_intake(&key, ctx.now);
+            }
+            // ADD-COREQUIET FIX 1: a plain report takes back a mark this lane made before it had the file.
+            if let Ok(intake::Recorded::Updated(row)) = &mut r {
+                if !rep.core && intake::take_back_core_mark(&ctx.pack_dir, row) {
+                    let path = intake::row_path_in(&ctx.root, &ctx.lane, &rep.signature);
+                    cys::atomic_write_json(&path, row).map_err(|e| RepairError::Io(format!("{}: {e}", path.display())))?;
+                }
             }
             r?
         };
@@ -1836,8 +1857,12 @@ mod ledger_verbs {
                 let raw = f
                     .as_str()
                     .ok_or_else(|| VerbError::invalid("`files` 의 항목은 문자열이어야 합니다"))?;
-                let rel = intake::normalize_rel(raw)
-                    .map_err(|e| VerbError::invalid(VerbError::from(e).message))?;
+                let rel = intake::normalize_rel(raw).map_err(|e| {
+                    VerbError::invalid(format!(
+                        "{} — 본체(cysd·앱) 결함은 수리 대상이 아닙니다: `cys repair report --core --file <본체 이름>` 으로 접수하세요. 수리는 팩 파일만 다룹니다(팩 기준 상대 경로)",
+                        VerbError::from(e).message
+                    ))
+                })?;
                 if rel.starts_with("settings:") {
                     return Err(VerbError::invalid(format!("{rel}: 파일 대상이 아닙니다")));
                 }
@@ -1868,6 +1893,36 @@ mod ledger_verbs {
             ));
         }
         Ok((files, hooks))
+    }
+
+    /// ADD-SMALL3 K2: a name typed from the caller's folder (`cwd`, sent by the command line). When
+    /// the pack has no such file, that folder does, and the file lies outside the pack, the name does
+    /// not mean a pack file: refused by name instead of starting a repair for a new pack file.
+    fn outside_pack_refusal(pack: &Path, p: &Value, files: &[String]) -> Result<(), VerbError> {
+        let Some(cwd) = param_str(p, "cwd").map(Path::new).filter(|c| c.is_absolute()) else {
+            return Ok(());
+        };
+        for rel in files {
+            let absent = matches!(
+                std::fs::symlink_metadata(pack.join(rel)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            );
+            let there = cwd.join(rel);
+            if !absent || !there.is_file() {
+                continue;
+            }
+            let inside = matches!(
+                (std::fs::canonicalize(&there), std::fs::canonicalize(pack)),
+                (Ok(file), Ok(root)) if file.starts_with(&root)
+            );
+            if !inside {
+                return Err(VerbError::invalid(format!(
+                    "{}: 팩 밖의 파일입니다 — 수리는 팩 파일만 다룹니다(팩 기준 상대 경로 {rel} 은 팩에 없습니다)",
+                    there.display()
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// The set a pick-up is matched by: sorted file rels + hook lines.
@@ -1934,6 +1989,7 @@ mod ledger_verbs {
         for rel in &files {
             target_rules(ctx, rel)?;
         }
+        outside_pack_refusal(&ctx.pack_dir, p, &files)?;
         // DA4 / ED3: one file named twice is one target; the sentence says what is known — one
         // identity ("같은 파일입니다") or only the conservative rule (one file on some volumes)
         for (i, a) in files.iter().enumerate() {
@@ -2105,9 +2161,25 @@ mod ledger_verbs {
                 ),
             ));
         }
+        // 0.15.2 ADD-WINREPAIR W3: where a boot-critical submit is held, a bundle that mixes such
+        // files with ordinary ones would trap the ordinary ones — refused before anything is ended
+        // or written (an existing repair was picked up above).
+        // (A rule-document start is not of the held class.)
+        if is_approval_class(class) && cys::repair::platform::boot_critical_held(ctx.windows) {
+            let mut sorted = Vec::with_capacity(files.len());
+            for rel in files {
+                sorted.push((rel.as_str(), is_approval_class((ctx.classify)(rel)?)));
+            }
+            if let Some(why) = mixed_start_refusal(&sorted) {
+                return Err(VerbError::new(cys::repair::types::ERR_PRECONDITION, why));
+            }
+        }
         // BJ5: one open repair per file — a being-worked repair of this lane that shares a target
         // with this start but holds another target set (or another `--resolves`) is never doubled;
         // the repair this start resolves (`--resolves`, RULINGS T1) keeps its own rule.
+        // 0.15.2 ADD-WINREPAIR W2: one whose lease EXPIRED and that was never applied holds nothing
+        // any more — every such overlap is ended, but only when the start is refused by none.
+        let mut expired: Vec<RepairId> = Vec::new();
         for oid in ledger::list_ids_in(&ctx.root) {
             let Ok(Some(r)) = ledger::read_record_in(&ctx.root, &oid) else {
                 continue;
@@ -2122,11 +2194,29 @@ mod ledger_verbs {
             }
             // DA4 / DJ1: the same FILE, not the same spelling; for a name that does not exist yet
             // the conservative key (ASCII case fold; one creating repair per folder for non-ASCII)
-            for k in key {
-                if let Some(why) = super::open_overlap(&ctx.pack_dir, k, &r) {
-                    return Err(VerbError::new(cys::repair::types::ERR_PRECONDITION, why));
-                }
+            let Some(why) = key
+                .iter()
+                .find_map(|k| super::open_overlap(&ctx.pack_dir, k, &r))
+            else {
+                continue;
+            };
+            if !lease_expired(ctx, &r) {
+                return Err(VerbError::new(cys::repair::types::ERR_PRECONDITION, why));
             }
+            if let Some(kept) = expired_keeps(ctx, &r)
+                .or_else(|| never_applied_blocker_in(&ctx.root, &ctx.pack_dir, &r))
+            {
+                return Err(VerbError::new(
+                    cys::repair::types::ERR_PRECONDITION,
+                    format!(
+                        "{why} · 잠금 기한은 지났지만 자동으로 끝내지 않습니다: {kept}"
+                    ),
+                ));
+            }
+            expired.push(r.id.clone());
+        }
+        for oid in &expired {
+            end_expired(ctx, oid)?;
         }
         // A new repair — created ALREADY LOCKED through the ledger's seam (AD9 S1 / G1 "lock first"):
         // the id is allocated, the record is built (claim, pre-images, staging) and written with its
@@ -2228,7 +2318,72 @@ mod ledger_verbs {
             Ok(rec)
         })?;
         let rec = load(ctx, &id)?;
-        Ok(begin_reply(ctx, &rec, "new"))
+        let mut v = begin_reply(ctx, &rec, "new");
+        if !expired.is_empty() {
+            v["ended_expired"] = json!(expired.iter().map(|r| r.as_str()).collect::<Vec<_>>());
+        }
+        Ok(v)
+    }
+
+    /// W2: this repair's lease is past its expiry and grace (a lock-less repair has no lease — it
+    /// is picked up or reverted, never ended by another start).
+    fn lease_expired(ctx: &Ctx<'_>, r: &RepairRecord) -> bool {
+        r.lock
+            .as_ref()
+            .is_some_and(|l| ctx.now > l.expires_at + EXPIRY_GRACE_SECS as f64)
+    }
+
+    /// W2: why an expired repair still keeps its files (`None` = nothing waits on it).
+    fn expired_keeps(ctx: &Ctx<'_>, r: &RepairRecord) -> Option<String> {
+        if !lease_expired(ctx, r) {
+            return Some("잠금 기한이 지나지 않았습니다".into());
+        }
+        if r.pending_request.as_ref().is_some_and(|(_, until)| *until > ctx.now) {
+            return Some("승인 요청이 아직 기다리고 있습니다".into());
+        }
+        if r.approval.as_ref().is_some_and(|a| a.approved) {
+            return Some("승인된 적용이 남아 있습니다".into());
+        }
+        None
+    }
+
+    /// W2: ends one expired never-applied repair (re-checked under its guard and mutex).
+    fn end_expired(ctx: &Ctx<'_>, id: &RepairId) -> Result<(), VerbError> {
+        let locked = |rid: &RepairId, f: &mut dyn FnMut() -> Result<(), RepairError>| {
+            ctx.locked(rid.as_str(), f)
+        };
+        let may_end = |r: &RepairRecord| match expired_keeps(ctx, r) {
+            None => Ok(()),
+            Some(kept) => Err(RepairError::Precondition(format!("{}: {kept}", r.id.as_str()))),
+        };
+        let line = "잠금 기한 만료 — 적용한 적 없는 수리를 새 시작(begin)이 끝냄";
+        match end_unapplied_in(&ctx.root, &ctx.pack_dir, id, line, &may_end, &locked)? {
+            EndUnapplied::Ended => Ok(()),
+            EndUnapplied::Blocked(why) => Err(VerbError::new(
+                cys::repair::types::ERR_PRECONDITION,
+                format!("{}: {why}", id.as_str()),
+            )),
+        }
+    }
+
+    /// W3 (pure): `files` = (rel, boot-critical or protection-related). A mix of both kinds is
+    /// refused with the two starts to make instead.
+    fn mixed_start_refusal(files: &[(&str, bool)]) -> Option<String> {
+        let names = |held: bool| {
+            files
+                .iter()
+                .filter(|(_, h)| *h == held)
+                .map(|(r, _)| *r)
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let (held, ordinary) = (names(true), names(false));
+        if held.is_empty() || ordinary.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "이 운영체제에서는 기동 필수·보호장치 파일({held})의 수리를 아직 반영할 수 없어, 일반 파일({ordinary})과 한 수리로 묶으면 일반 파일까지 반영하지 못합니다 — 따로 시작하세요: `cys repair begin --files {ordinary} …` 와 기동 필수 파일의 수리를 두 수리로 나눕니다"
+        ))
     }
 
     /// T4 — THE rule-document branch of `begin` (C10 10.3 / 10.6; RULINGS AD6 replaced, AW8, BJ3, F10,
@@ -3496,6 +3651,83 @@ mod ledger_verbs {
         Ok(done)
     }
 
+    // ─────────────────────────── close / merge a defect (ADD-SMALL3 K1) ───────────────────────────
+
+    /// `cys repair close-defect <signature> --reason <text>` and `cys repair merge-defect
+    /// <signature> --into <signature> --reason <text>` (WORK — a worker seat): one decision line, the
+    /// stated reason in it. Nothing is deleted. Only an open defect (neither closed nor merged) is
+    /// closed or merged, and only into another open one; a later report reopens a closed defect. A
+    /// counted defect merged with a program-body one stays shown and counted (head 605: doubt = shown).
+    pub(crate) fn decide_defect(
+        ctx: &Ctx<'_>,
+        caller: &Caller,
+        p: &Value,
+        action: intake::DecisionAction,
+    ) -> Result<Value, VerbError> {
+        /// One decision at a time in this daemon: the check and the line are one step.
+        static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+        let signature = req_str(p, "signature")?;
+        let reason = req_str(p, "reason")?.trim();
+        if reason.is_empty() || reason.len() > intake::MAX_REASON_BYTES {
+            return Err(VerbError::invalid(format!(
+                "`reason` 은 비어 있지 않고 {}바이트 이하여야 합니다",
+                intake::MAX_REASON_BYTES
+            )));
+        }
+        let into = match action {
+            intake::DecisionAction::Close => None,
+            intake::DecisionAction::Merge => {
+                let into = req_str(p, "into")?;
+                if into == signature {
+                    return Err(VerbError::invalid("결함을 자기 자신에게 합칠 수 없습니다"));
+                }
+                Some(into)
+            }
+        };
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let (recs, _) = scan(ctx);
+        let (rows, _, _) = defects_json(&recs, ctx, true);
+        for sig in std::iter::once(signature).chain(into) {
+            let row = rows.iter().find(|r| r["signature"] == sig).ok_or_else(|| {
+                VerbError::not_found(format!(
+                    "결함 {sig} 이 없습니다 — `cys repair list --json` 의 signature 를 쓰세요"
+                ))
+            })?;
+            let why = if !row["closed"].is_null() {
+                "이미 닫힌 결함입니다"
+            } else if !row["merged_into"].is_null() {
+                "이미 다른 결함에 합쳐진 결함입니다"
+            } else {
+                continue;
+            };
+            return Err(VerbError::new(
+                cys::repair::types::ERR_PRECONDITION,
+                format!("{sig}: {why}"),
+            ));
+        }
+        intake::append_decision_in(
+            &ctx.root,
+            &intake::Decision {
+                schema: cys::repair::REPAIR_SCHEMA,
+                at: ctx.now,
+                lane: ctx.lane.clone(),
+                action,
+                signature: signature.to_string(),
+                into: into.map(str::to_string),
+                reason: reason.to_string(),
+                by: caller.label(),
+            },
+        )?;
+        let (_, open, _) = defects_json(&recs, ctx, false);
+        Ok(json!({
+            "action": action,
+            "signature": signature,
+            "into": into,
+            "reason": reason,
+            "open_defects": open,
+        }))
+    }
+
     // ─────────────────────────────── list / status (READ) ───────────────────────────────
 
     fn summary(rec: &RepairRecord) -> Value {
@@ -3517,7 +3749,8 @@ mod ledger_verbs {
     }
 
     /// Every repair (unreadable ones listed as corrupt — F4) and the intake aggregated by signature
-    /// across lanes (G4); "open defects" = signatures no open repair lists.
+    /// across lanes (G4); "open defects" = signatures no open repair lists and no decision closed or
+    /// merged away (ADD-SMALL3 K1).
     fn scan(ctx: &Ctx<'_>) -> (Vec<RepairRecord>, Vec<Value>) {
         let mut recs = Vec::new();
         let mut corrupt = Vec::new();
@@ -3532,11 +3765,21 @@ mod ledger_verbs {
         (recs, corrupt)
     }
 
-    fn defects_json(recs: &[RepairRecord], ctx: &Ctx<'_>) -> (Vec<Value>, usize, Vec<String>) {
-        let (defects, broken) = intake::load_all_in(&ctx.root);
+    /// ADD-COREQUIET (owner 2026-11-30): the ONE choke point of the open defects — a program-body defect is in no list
+    /// unless asked for (`include_core`, then with the plain line), and in no count.
+    fn defects_json(
+        recs: &[RepairRecord],
+        ctx: &Ctx<'_>,
+        include_core: bool,
+    ) -> (Vec<Value>, usize, Vec<String>) {
+        let (defects, mut broken) = intake::load_all_in(&ctx.root);
+        let (decisions, unread) = intake::load_decisions_in(&ctx.root);
+        broken.extend(unread);
+        let states = intake::defect_states(&defects, &decisions);
         let mut open = 0;
         let rows = defects
             .into_iter()
+            .filter(|d| include_core || !states.get(&d.signature).map_or(d.core, |s| s.core))
             .map(|d| {
                 let joined = recs
                     .iter()
@@ -3545,10 +3788,16 @@ mod ledger_verbs {
                             && r.intake_signatures.contains(&d.signature)
                     })
                     .map(|r| r.id.as_str().to_string());
-                if joined.is_none() {
+                let st = states.get(&d.signature).cloned().unwrap_or_default();
+                let is_open = joined.is_none() && st.closed.is_none() && st.merged_into.is_none();
+                if is_open && !st.core {
                     open += 1;
                 }
-                json!({
+                // a defect others were merged into belongs to their lanes too (RULINGS AD5 reads
+                // `lanes` for a lane's open defects)
+                let lanes = if st.group_lanes.is_empty() { &d.lanes } else { &st.group_lanes };
+                let lanes = lanes.iter().map(|l| l.0.clone()).collect::<Vec<_>>();
+                let mut row = json!({
                     "signature": d.signature,
                     "rel": d.rel,
                     "error_class": d.error_class,
@@ -3556,19 +3805,27 @@ mod ledger_verbs {
                     "count": d.count,
                     "first_seen": d.first_seen,
                     "last_seen": d.last_seen,
-                    "lanes": d.lanes.iter().map(|l| l.0.clone()).collect::<Vec<_>>(),
+                    "lanes": lanes,
                     "joined": joined,
-                    "open": joined.is_none(),
-                })
+                    "open": is_open,
+                    "closed": st.closed.map(|c| json!({"reason": c.reason, "by": c.by, "at": c.at, "lane": c.lane.0})),
+                    "merged_into": st.merged_into,
+                });
+                if st.core {
+                    row["core"] = json!(true);
+                    row["note"] = json!(intake::CORE_NOTE);
+                }
+                row
             })
             .collect();
         (rows, open, broken)
     }
 
-    /// `cys repair list [--json]` (READ — any caller).
-    pub(crate) fn list(ctx: &Ctx<'_>) -> Result<Value, VerbError> {
+    /// `cys repair list [--json] [--include-core]` (READ — any caller).
+    pub(crate) fn list(ctx: &Ctx<'_>, p: &Value) -> Result<Value, VerbError> {
+        let include_core = p.get("include_core").and_then(Value::as_bool) == Some(true);
         let (recs, corrupt) = scan(ctx);
-        let (defects, open, broken) = defects_json(&recs, ctx);
+        let (defects, open, broken) = defects_json(&recs, ctx, include_core);
         Ok(json!({
             "lane": ctx.lane.0,
             "repairs": recs.iter().map(summary).collect::<Vec<_>>(),
@@ -3591,7 +3848,7 @@ mod ledger_verbs {
             return status_one(ctx, &id);
         }
         let (recs, corrupt) = scan(ctx);
-        let (_, open, broken) = defects_json(&recs, ctx);
+        let (_, open, broken) = defects_json(&recs, ctx, false);
         let mut by_state = serde_json::Map::new();
         for r in &recs {
             let k = r.state.label_ko().to_string();
@@ -4078,8 +4335,12 @@ pub(crate) mod propagate_verbs {
 // ★Nothing here may panic; nothing here sends anything to a queue (F1).
 mod apply_verbs {
     use super::{Caller, Ctx, VerbError};
-    use cys::repair::apply::{revert_in, ApplyOutcome, NoFaults, OpEnv, RevertCaller};
-    use cys::repair::ledger;
+    use cys::repair::apply::{
+        end_unapplied_in, never_applied_blocker_in, revert_in, ApplyOutcome, EndUnapplied,
+        NoFaults, OpEnv, RevertCaller,
+    };
+    use cys::repair::ledger::{self, RepairRecord};
+    use cys::repair::lock::{self, LockView};
     use cys::repair::platform::ApplyForm;
     use cys::repair::types::{RepairError, RepairId, RepairState};
     use serde_json::{json, Value};
@@ -4148,6 +4409,49 @@ mod apply_verbs {
         let locked = |rid: &RepairId, f: &mut dyn FnMut() -> Result<(), RepairError>| {
             ctx.locked(rid.as_str(), f)
         };
+        // 0.15.2 ADD-WINREPAIR W1: a repair that never changed this installation is simply ENDED —
+        // every platform and class (no live file changes; its files are free again).
+        let mut not_ended = None;
+        if rec.origin_lane == ctx.lane
+            && matches!(rec.state, RepairState::InProgress | RepairState::AwaitingApproval)
+        {
+            // a repair with any trace of an application takes the ordinary revert below, unchanged
+            not_ended = never_applied_blocker_in(&ctx.root, &ctx.pack_dir, &rec);
+            if not_ended.is_none() {
+                let me = caller.seat().map(|s| ctx.owner(s));
+                let may_end = |r: &RepairRecord| match &me {
+                    Some(o)
+                        if matches!(
+                            lock::view(r.lock.as_ref(), o, ctx.now, &ctx.lane, &ctx.incarnation),
+                            LockView::HeldByOther(..)
+                        ) =>
+                    {
+                        Err(RepairError::Locked(format!(
+                            "{}: 이 수리는 다른 좌석이 잡고 있습니다(살아 있는 잠금)",
+                            r.id.as_str()
+                        )))
+                    }
+                    _ => Ok(()),
+                };
+                let line = match caller.seat() {
+                    Some(seat) => format!("적용 전 수리를 끝냄(되돌리기) — 워커 좌석 {seat}"),
+                    None => "적용 전 수리를 끝냄(되돌리기) — 사람".to_string(),
+                };
+                match end_unapplied_in(&ctx.root, &ctx.pack_dir, &id, &line, &may_end, &locked)? {
+                    EndUnapplied::Ended => {
+                        return Ok(json!({
+                            "repair": id.as_str(),
+                            "reverted": true,
+                            "ended_unapplied": true,
+                            "result": {"outcome": "applied"},
+                            "files": [],
+                            "hook_step": null,
+                        }))
+                    }
+                    EndUnapplied::Blocked(why) => not_ended = Some(why),
+                }
+            }
+        }
         let lock_file = cys::pack_apply_lock::pack_apply_lock_path_for(&ctx.pack_dir);
         let ran = cys::pack_apply_lock::try_with_apply_lock(&lock_file, || {
             revert_in(&env, &id, by, ctx.hook_step, &locked)
@@ -4162,7 +4466,13 @@ mod apply_verbs {
                 ),
             ));
         };
-        let report = result.map_err(VerbError::from)?;
+        let report = result.map_err(|e| {
+            let mut v = VerbError::from(e);
+            if let Some(why) = &not_ended {
+                v.message = format!("{} · 적용 전 수리로 끝내지도 않았습니다: {why}", v.message);
+            }
+            v
+        })?;
         Ok(json!({
             "repair": id.as_str(),
             "reverted": report.outcome == ApplyOutcome::Applied,
@@ -5660,13 +5970,14 @@ mod tests {
     /// `method_not_found`.
     #[test]
     fn every_subverb_is_not_implemented_and_never_panics() {
-        assert_eq!(REPAIR_SUBVERBS.len(), 24);
+        // ADD-SMALL3 K1: `close_defect` / `merge_defect` (T3's bodies) — 24 → 26 sub-verbs
+        assert_eq!(REPAIR_SUBVERBS.len(), 26);
         let mut uniq = REPAIR_SUBVERBS.to_vec();
         uniq.sort_unstable();
         uniq.dedup();
-        assert_eq!(uniq.len(), 24, "REPAIR_SUBVERBS has duplicates");
+        assert_eq!(uniq.len(), 26, "REPAIR_SUBVERBS has duplicates");
         assert!(T3_VERBS.iter().all(|v| REPAIR_SUBVERBS.contains(v)));
-        assert_eq!(T3_VERBS.len(), 9);
+        assert_eq!(T3_VERBS.len(), 11);
         assert!(T4_VERBS.iter().all(|v| REPAIR_SUBVERBS.contains(v)));
         assert!(T4_VERBS.iter().all(|v| !T3_VERBS.contains(v)));
         assert_eq!(T4_VERBS.len(), 6);
@@ -5779,9 +6090,9 @@ mod tests {
         expected.sort_unstable();
         assert_eq!(
             table, expected,
-            "VERB_CLASSES must be exactly the 24 daemon verbs + the 5 local verbs"
+            "VERB_CLASSES must be exactly the 26 daemon verbs + the 5 local verbs"
         );
-        assert_eq!(VERB_CLASSES.len(), 29);
+        assert_eq!(VERB_CLASSES.len(), 31);
         let of = |c: VerbClass| -> Vec<&str> {
             let mut v: Vec<&str> = VERB_CLASSES
                 .iter()
@@ -5798,7 +6109,8 @@ mod tests {
         assert_eq!(
             of(VerbClass::Work),
             sorted(vec![
-                "begin", "record", "submit", "commit", "reapply", "recheck", "cleanup", "revert"
+                "begin", "record", "submit", "commit", "reapply", "recheck", "cleanup", "revert",
+                "close_defect", "merge_defect"
             ])
         );
         assert_eq!(

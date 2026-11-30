@@ -76,6 +76,21 @@ def released_templates():
     return _RELEASED
 
 
+def later_released_templates():
+    """{태그: CEO_TEMPLATE.md 바이트} — 0.15.0 부터의 배포 태그(v*·pack-v*, 0.14.x 뒤). src/pack_prev_vendor.rs 의 생성기 창과 같다."""
+    out = {}
+    if shutil.which("git") and os.path.exists(os.path.join(REPO, ".git")):
+        r = subprocess.run(["git", "-C", REPO, "tag", "--list"], capture_output=True, text=True, timeout=60)
+        for tag in r.stdout.split():
+            m = re.match(r"^(?:v|pack-v)(\d+)\.(\d+)\.\d+$", tag)
+            if m and (int(m.group(1)), int(m.group(2))) >= (0, 15):
+                b = subprocess.run(["git", "-C", REPO, "show", "%s:cysjavis-pack/directives/CEO_TEMPLATE.md" % tag],
+                                   capture_output=True, timeout=60)
+                if b.returncode == 0:
+                    out[tag] = b.stdout
+    return out
+
+
 def need_released(test):
     rel = released_templates()
     if not rel:
@@ -3355,7 +3370,11 @@ class OnePredicate(Rig):
 
 class V014Tables(unittest.TestCase):
     """★RULINGS CG1 — cys-dept 에 컴파일된 0.14.x 표(배포된 머리말 5종 · 틀 전문 15종)를 로컬 배포 태그에서 다시 만들어 대조한다
-    (태그가 없는 체크아웃은 알림을 남기고 건너뛴다). javis_preflight 의 사본과 src/pack_prev_vendor.rs 의 CEO_TEMPLATE 행도 같다."""
+    (태그가 없는 체크아웃은 알림을 남기고 건너뛴다). javis_preflight 의 사본도 같다. src/pack_prev_vendor.rs 의 CEO_TEMPLATE 행은
+    0.14.0 부터의 모든 배포판이라(생성기 창 · 0.15.0 에서 넓힘) 0.14.x 틀 표 + 그 뒤 배포된 틀(LATER_TEMPLATES)이다.
+    ★뒤 판의 틀을 cys-dept 표에 넣지 않는다 — 그 표는 '0.14.x 승격'의 양성 증거다."""
+    # CEO_TEMPLATE texts released after 0.14.x: sha256 -> the tags that shipped it (re-derived from the tags below).
+    LATER_TEMPLATES = {"7cb5542ff2a6be72219bca2219aa9e5ff0667b05ecca77fa63d04bc6c5ccd537": "v0.15.0, v0.15.1"}
 
     @staticmethod
     def dept_table(name):
@@ -3373,12 +3392,31 @@ class V014Tables(unittest.TestCase):
         cut = real.index(SEP.encode())
         self.assertNotIn(sha(real[:cut]), heads, "현행 0.15 머리말이 0.14.x 표에 있다 — 모든 조립이 0.14.x 로 읽힌다")
         self.assertNotIn(sha(real), tmpls)
+        later = frozenset(self.LATER_TEMPLATES)
+        self.assertFalse(later & tmpls, "0.14.x 뒤의 틀이 cys-dept 의 0.14.x 틀 표에 있다")
         prev = os.path.join(REPO, "src", "pack_prev_vendor.rs")
         if os.path.isfile(prev):
             m = re.search(r'\("directives/CEO_TEMPLATE\.md", &\[(.*?)\]\)', _slurp(prev, encoding="utf-8"))
             self.assertIsNotNone(m)
-            self.assertEqual(frozenset(re.findall(r'"([0-9a-f]{64})"', m.group(1))), tmpls,
-                             "src/pack_prev_vendor.rs 의 CEO_TEMPLATE 행 ≠ cys-dept 틀 표")
+            # 표는 지금 배송본의 해시를 담지 않는다(생성기: `if o != oid_now`)
+            self.assertEqual(frozenset(re.findall(r'"([0-9a-f]{64})"', m.group(1))), tmpls | (later - {sha(real)}),
+                             "src/pack_prev_vendor.rs 의 CEO_TEMPLATE 행 ≠ cys-dept 틀 표 + 0.14.x 뒤 배포 틀")
+
+    def test_later_templates_are_rederived_from_the_release_tags(self):
+        rel = later_released_templates()
+        if not rel:
+            print("\n[notice] 이 체크아웃에 0.15.0 이후 배포 태그가 없다(얕은 클론·배포 팩) — 건너뛴다", file=sys.stderr)
+            self.skipTest("배포 태그 v0.15 이후 없음")
+        shipped = sha(_slurp(os.path.join(PACK, "directives", "CEO_TEMPLATE.md"), "rb"))
+        found = {}
+        for tag, body in rel.items():
+            found.setdefault(sha(body), []).append(tag)
+        self.assertLessEqual(set(found) - {shipped}, set(self.LATER_TEMPLATES),
+                             "LATER_TEMPLATES 에 없는 배포 틀이 있다: %r" % found)
+        for h, tags in self.LATER_TEMPLATES.items():
+            for tag in tags.split(", "):
+                if tag in rel:
+                    self.assertEqual(sha(rel[tag]), h, "%s 의 틀 해시가 다르다" % tag)
 
     def test_tables_are_rederived_from_the_release_tags(self):
         rel = need_released(self)

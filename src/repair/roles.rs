@@ -74,10 +74,10 @@ pub enum VerbClass {
     Work,
 }
 
-/// The per-verb role table: the 24 daemon wire names + the 5 local verbs in CLI spelling, classes
+/// The per-verb role table: the 26 daemon wire names + the 5 local verbs in CLI spelling, classes
 /// exactly as the CONTRACTS C3 table (J1; `auth-helper` per interpretation 29; `grant_status` READ
 /// per RULINGS CI6 (b)).
-pub const VERB_CLASSES: [(&str, VerbClass); 29] = [
+pub const VERB_CLASSES: [(&str, VerbClass); 31] = [
     // READ (9)
     ("list", VerbClass::Read),
     ("status", VerbClass::Read),
@@ -105,7 +105,7 @@ pub const VERB_CLASSES: [(&str, VerbClass); 29] = [
     // REVIEW (2)
     ("attest_verify", VerbClass::Review),
     ("attest_audit", VerbClass::Review),
-    // WORK (8)
+    // WORK (10)
     ("begin", VerbClass::Work),
     ("record", VerbClass::Work),
     ("submit", VerbClass::Work),
@@ -114,6 +114,8 @@ pub const VERB_CLASSES: [(&str, VerbClass); 29] = [
     ("recheck", VerbClass::Work),
     ("cleanup", VerbClass::Work),
     ("revert", VerbClass::Work),
+    ("close_defect", VerbClass::Work),
+    ("merge_defect", VerbClass::Work),
 ];
 
 /// The class of a verb; `None` = refused for every seat.

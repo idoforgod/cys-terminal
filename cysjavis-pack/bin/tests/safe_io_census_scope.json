@@ -1,0 +1,1522 @@
+{
+ "allow": [
+  {
+   "call": "os.open(os.path.join(STATE_DIR, \"bootstrap.lock\"), os.O_RDWR | os.O_CREAT, 0o644)",
+   "file": "cysjavis-pack/bin/javis_cycle_autopilot.py",
+   "func": "_BootstrapLock.__enter__",
+   "n": 1,
+   "reason": "UNSAFE/minor: os.open(os.path.join(STATE_DIR, \"bootstrap.lock\"), os.O_RDWR | os.O_CREAT, 0o644 in _BootstrapLock.__enter__ (L2267) - a symbolic or hard link at the path is not refused; a FIFO or non-regular file can block or feed the call.",
+   "seen": [
+    "s1-restore L2267"
+   ]
+  },
+  {
+   "call": "os.open(STATE_JSON + \".lock\", os.O_RDWR | os.O_CREAT, 0o644)",
+   "file": "cysjavis-pack/bin/javis_cycle_autopilot.py",
+   "func": "_StateLock.__enter__",
+   "n": 1,
+   "reason": "UNSAFE/minor: os.open(STATE_JSON + \".lock\", os.O_RDWR | os.O_CREAT, 0o644) in _StateLock.__enter__ (L135, L1070) - a symbolic or hard link at the path is not refused; a FIFO or non-regular file can block or feed the call.",
+   "seen": [
+    "s1-restore L1070"
+   ]
+  },
+  {
+   "call": "os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)",
+   "file": "cysjavis-pack/bin/javis_cycle_autopilot.py",
+   "func": "_legacy_log_append",
+   "n": 1,
+   "reason": "allowed: os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644) in _legacy_log_append - a parent folder can change between check and use.",
+   "seen": [
+    "fix1-v2 s1-restore"
+   ]
+  },
+  {
+   "call": "open(path, mode, **kw)",
+   "file": "cysjavis-pack/bin/javis_cycle_autopilot.py",
+   "func": "_legacy_open",
+   "n": 1,
+   "reason": "allowed: open(path, mode, **kw) in _legacy_open - a parent folder can change between check and use.",
+   "seen": [
+    "fix1-v2 hotpath"
+   ]
+  },
+  {
+   "call": "os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)",
+   "file": "cysjavis-pack/bin/javis_cycle_verifier.py",
+   "func": "_legacy_log_append",
+   "n": 1,
+   "reason": "allowed: os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644) in _legacy_log_append - a parent folder can change between check and use.",
+   "seen": [
+    "fix1-v2 s1-restore"
+   ]
+  },
+  {
+   "call": "open(path, mode, **kw)",
+   "file": "cysjavis-pack/bin/javis_cycle_verifier.py",
+   "func": "_legacy_open",
+   "n": 1,
+   "reason": "allowed: open(path, mode, **kw) in _legacy_open - a parent folder can change between check and use.",
+   "seen": [
+    "fix1-v2 hotpath"
+   ]
+  },
+  {
+   "call": "open(fj, \"w\", encoding=\"utf-8\")",
+   "file": "cysjavis-pack/bin/javis_cycle_verifier.py",
+   "func": "cmd_self_test",
+   "n": 1,
+   "reason": "allowed: open(fj, \"w\", encoding=\"utf-8\") in cmd_self_test (L1043, L1242, L1243) - only files of the test or self-test tree are touched.",
+   "seen": [
+    "s1-restore L1243"
+   ]
+  },
+  {
+   "call": "open(fp, \"w\", encoding=\"utf-8\")",
+   "file": "cysjavis-pack/bin/javis_cycle_verifier.py",
+   "func": "cmd_self_test",
+   "n": 2,
+   "reason": "allowed: open(fp, \"w\", encoding=\"utf-8\") in cmd_self_test (L1043, L1189, L1190, L1198) - only files of the test or self-test tree are touched.",
+   "seen": [
+    "s1-restore L1190",
+    "s1-restore L1198"
+   ]
+  },
+  {
+   "call": "open(logp, encoding=\"utf-8\")",
+   "file": "cysjavis-pack/bin/javis_cycle_verifier.py",
+   "func": "cmd_self_test",
+   "n": 1,
+   "reason": "allowed: open(logp, encoding=\"utf-8\") in cmd_self_test (L1043, L1253, L1276) - only files of the test or self-test tree are touched.",
+   "seen": [
+    "s1-restore L1276"
+   ]
+  },
+  {
+   "call": "open(os.path.abspath(__file__), \"r\", encoding=\"utf-8\")",
+   "file": "cysjavis-pack/bin/javis_cycle_verifier.py",
+   "func": "cmd_self_test",
+   "n": 2,
+   "reason": "allowed: open(os.path.abspath(__file__), \"r\", encoding=\"utf-8\") in cmd_self_test (L1304, L1429) - only files of the test or self-test tree are touched.",
+   "seen": [
+    "s1-restore L1304",
+    "s1-restore L1429"
+   ]
+  },
+  {
+   "call": "open(ticket, \"w\", encoding=\"utf-8\")",
+   "file": "cysjavis-pack/bin/javis_cycle_verifier.py",
+   "func": "cmd_self_test",
+   "n": 1,
+   "reason": "allowed: open(ticket, \"w\", encoding=\"utf-8\") in cmd_self_test (L1043, L1373, L1376) - only files of the test or self-test tree are touched.",
+   "seen": [
+    "s1-restore L1376"
+   ]
+  },
+  {
+   "call": "open(wtodo, \"w\", encoding=\"utf-8\")",
+   "file": "cysjavis-pack/bin/javis_cycle_verifier.py",
+   "func": "cmd_self_test",
+   "n": 1,
+   "reason": "allowed: open(wtodo, \"w\", encoding=\"utf-8\") in cmd_self_test (L1043, L1373, L1378, L1379) - only files of the test or self-test tree are touched.",
+   "seen": [
+    "s1-restore L1379"
+   ]
+  },
+  {
+   "call": "open(path, \"r\", encoding=\"utf-8\")",
+   "file": "cysjavis-pack/bin/javis_cycle_verifier.py",
+   "func": "extract_contract_block",
+   "n": 1,
+   "reason": "allowed: open(path, \"r\", encoding=\"utf-8\") in extract_contract_block (L1013, L1291, L1295) - only files of the test or self-test tree are touched.",
+   "seen": [
+    "s1-restore L1013"
+   ]
+  },
+  {
+   "call": "os.open(confined(os.path.join(self.path, name)), flags, 0o600)",
+   "file": "cysjavis-pack/bin/javis_evalbox.py",
+   "func": "Folder.open",
+   "n": 1,
+   "reason": "allowed: os.open(confined(os.path.join(self.path, name)), flags, 0o600) in Folder.open (L62, L106, L190, L191, L441) - a symbolic or hard link at the path is not refused; a FIFO or non-regular file can block or feed the call.",
+   "seen": [
+    "s1-smartwork L191"
+   ]
+  },
+  {
+   "call": "os.open(name, flags, 0o600, dir_fd=self.fd)",
+   "file": "cysjavis-pack/bin/javis_evalbox.py",
+   "func": "Folder.open",
+   "n": 1,
+   "reason": "UNSAFE/minor: os.open(name, flags, 0o600, dir_fd=self.fd) in Folder.open (L189, L192, L221, L297, L441, L621) - a symbolic or hard link at the path is not refused; a FIFO or non-regular file can block or feed the call.",
+   "seen": [
+    "s1-smartwork L192"
+   ]
+  },
+  {
+   "call": "os.open(base, os.O_RDONLY | os.O_DIRECTORY)",
+   "file": "cysjavis-pack/bin/javis_evalbox.py",
+   "func": "Folder.store",
+   "n": 1,
+   "reason": "allowed: os.open(base, os.O_RDONLY | os.O_DIRECTORY) in Folder.store (L166, L173) - reviewed call; see the source at the named function.",
+   "seen": [
+    "s1-smartwork L173"
+   ]
+  },
+  {
+   "call": "os.open(name, os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW, dir_fd=self.fd)",
+   "file": "cysjavis-pack/bin/javis_evalbox.py",
+   "func": "Folder.sub",
+   "n": 1,
+   "reason": "allowed: os.open(name, os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW, dir_fd=self.fd) in Folder.sub (L198) - a symbolic or hard link at the path is not refused.",
+   "seen": [
+    "s1-smartwork L198"
+   ]
+  },
+  {
+   "call": "open(path, \"rb\")",
+   "file": "cysjavis-pack/bin/javis_evalbox.py",
+   "func": "input_text",
+   "n": 1,
+   "reason": "UNSAFE/minor: open(path, \"rb\") in input_text (L314) - a FIFO or non-regular file can block or feed the call.",
+   "seen": [
+    "s1-smartwork L314"
+   ]
+  },
+  {
+   "call": "open(path, \"rb\")",
+   "file": "cysjavis-pack/bin/javis_inject_budget.py",
+   "func": "read",
+   "n": 1,
+   "reason": "UNSAFE/minor: open(path, \"rb\") in read (L39, L40) - a FIFO or non-regular file can block or feed the call.",
+   "seen": [
+    "s1-smartwork L40"
+   ]
+  },
+  {
+   "call": "open(ip, encoding=\"utf-8\")",
+   "file": "cysjavis-pack/bin/javis_mgrloop.py",
+   "func": "_reported_ids",
+   "n": 1,
+   "reason": "UNSAFE/minor: open(ip, encoding=\"utf-8\") in _reported_ids (L243, L244) - a FIFO or non-regular file can block or feed the call.",
+   "seen": [
+    "s1-mgrloop L243"
+   ]
+  },
+  {
+   "call": "open(opts, encoding=\"utf-8\")",
+   "file": "cysjavis-pack/bin/javis_mgrloop.py",
+   "func": "change_loop_due",
+   "n": 1,
+   "reason": "UNSAFE/minor: open(opts, encoding=\"utf-8\") in change_loop_due (L609, L1155, L1157, L1201) - a FIFO or non-regular file can block or feed the call.",
+   "seen": [
+    "s1-mgrloop L1157"
+   ]
+  },
+  {
+   "call": "open(opts, encoding=\"utf-8\")",
+   "file": "cysjavis-pack/bin/javis_mgrloop.py",
+   "func": "chosen_by_source",
+   "n": 1,
+   "reason": "UNSAFE/minor: open(opts, encoding=\"utf-8\") in chosen_by_source (L606, L609, L1201) - a FIFO or non-regular file can block or feed the call.",
+   "seen": [
+    "s1-mgrloop L609"
+   ]
+  },
+  {
+   "call": "open(opts, encoding=\"utf-8\")",
+   "file": "cysjavis-pack/bin/javis_mgrloop.py",
+   "func": "cmd_choice",
+   "n": 1,
+   "reason": "UNSAFE/minor: open(opts, encoding=\"utf-8\") in cmd_choice (L1201, L1205, L1211) - a FIFO or non-regular file can block or feed the call.",
+   "seen": [
+    "s1-mgrloop L1205"
+   ]
+  },
+  {
+   "call": "open(os.path.join(rd, r[\"file\"]), \"rb\")",
+   "file": "cysjavis-pack/bin/javis_mgrloop.py",
+   "func": "cmd_prescreen",
+   "n": 1,
+   "reason": "UNSAFE/minor: open(os.path.join(rd, r[\"file\"]), \"rb\") in cmd_prescreen (L776, L785, L787) - a FIFO or non-regular file can block or feed the call.",
+   "seen": [
+    "s1-mgrloop L785"
+   ]
+  },
+  {
+   "call": "open(os.path.join(rd, prev[\"file\"]), encoding=\"utf-8\")",
+   "file": "cysjavis-pack/bin/javis_mgrloop.py",
+   "func": "cmd_read",
+   "n": 1,
+   "reason": "UNSAFE/minor: open(os.path.join(rd, prev[\"file\"]), encoding=\"utf-8\") in cmd_read (L860) - a FIFO or non-regular file can block or feed the call.",
+   "seen": [
+    "s1-mgrloop L860"
+   ]
+  },
+  {
+   "call": "open(a.items, encoding=\"utf-8\")",
+   "file": "cysjavis-pack/bin/javis_mgrloop.py",
+   "func": "finish_locked",
+   "n": 1,
+   "reason": "UNSAFE/minor: open(a.items, encoding=\"utf-8\") in finish_locked (L986, L1041) - a FIFO or non-regular file can block or feed the call; the size read is not bounded.",
+   "seen": [
+    "s1-mgrloop L1041"
+   ]
+  },
+  {
+   "call": "open(os.path.join(rd, \"prescreen.json\"), encoding=\"utf-8\")",
+   "file": "cysjavis-pack/bin/javis_mgrloop.py",
+   "func": "finish_locked",
+   "n": 1,
+   "reason": "UNSAFE/minor: open(os.path.join(rd, \"prescreen.json\"), encoding=\"utf-8\") in finish_locked (L986, L1004) - a FIFO or non-regular file can block or feed the call.",
+   "seen": [
+    "s1-mgrloop L1004"
+   ]
+  },
+  {
+   "call": "open(os.path.join(rd, rr[\"file\"]), encoding=\"utf-8\")",
+   "file": "cysjavis-pack/bin/javis_mgrloop.py",
+   "func": "finish_locked",
+   "n": 1,
+   "reason": "UNSAFE/minor: open(os.path.join(rd, rr[\"file\"]), encoding=\"utf-8\") in finish_locked (L879, L986, L1049, L1074, L1078) - a FIFO or non-regular file can block or feed the call.",
+   "seen": [
+    "s1-mgrloop L1078"
+   ]
+  },
+  {
+   "call": "open(mp, encoding=\"utf-8\")",
+   "file": "cysjavis-pack/bin/javis_mgrloop.py",
+   "func": "http_get",
+   "n": 1,
+   "reason": "UNSAFE/minor: open(mp, encoding=\"utf-8\") in http_get (L548, L552, L566, L567) - a FIFO or non-regular file can block or feed the call; the size read is not bounded.",
+   "seen": [
+    "s1-mgrloop L552"
+   ]
+  },
+  {
+   "call": "open(src, \"rb\")",
+   "file": "cysjavis-pack/bin/javis_mgrloop.py",
+   "func": "http_get",
+   "n": 1,
+   "reason": "UNSAFE/minor: open(src, \"rb\") in http_get (L548, L553, L556, L567) - a symbolic or hard link at the path is not refused; a FIFO or non-regular file can block or feed the call; the size read is not bounded; a parent folder can change between check and use.",
+   "seen": [
+    "s1-mgrloop L556"
+   ]
+  },
+  {
+   "call": "open(p, encoding=\"utf-8\")",
+   "file": "cysjavis-pack/bin/javis_mgrloop.py",
+   "func": "load_rows",
+   "n": 1,
+   "reason": "UNSAFE/minor: open(p, encoding=\"utf-8\") in load_rows (L843, L844) - a FIFO or non-regular file can block or feed the call.",
+   "seen": [
+    "s1-mgrloop L844"
+   ]
+  },
+  {
+   "call": "open(os.path.join(record_dir(), r[\"manifest\"]), encoding=\"utf-8\")",
+   "file": "cysjavis-pack/bin/javis_mgrloop.py",
+   "func": "seen_store",
+   "n": 1,
+   "reason": "UNSAFE/minor: open(os.path.join(record_dir(), r[\"manifest\"]), encoding=\"utf-8\") in seen_store (L119, L129, L166, L278, L288, L293) - a FIFO or non-regular file can block or feed the call.",
+   "seen": [
+    "s1-mgrloop L288"
+   ]
+  },
+  {
+   "call": "open(p, encoding=\"utf-8\", errors=\"replace\")",
+   "file": "cysjavis-pack/bin/javis_mgrloop.py",
+   "func": "seen_store",
+   "n": 1,
+   "reason": "UNSAFE/minor: open(p, encoding=\"utf-8\", errors=\"replace\") in seen_store (L261, L986) - a FIFO or non-regular file can block or feed the call.",
+   "seen": [
+    "s1-mgrloop L261"
+   ]
+  },
+  {
+   "call": "os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, \"O_NOFOLLOW\", 0), 0o644)",
+   "file": "cysjavis-pack/bin/javis_mgrloop.py",
+   "func": "store_locked",
+   "n": 1,
+   "reason": "SAFE: os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, \"O_NOFOLLOW\", 0), 0o644) in store_locked (L166, L168, L171, L175, L178, L184) - a symbolic or hard link at the path is not refused; a FIFO or non-regular file can block or feed the call; the access is outside a deadline.",
+   "seen": [
+    "s1-mgrloop L168"
+   ]
+  },
+  {
+   "call": "open(path, \"rb\")",
+   "file": "cysjavis-pack/bin/javis_orchestra.py",
+   "func": "_appended_since",
+   "n": 1,
+   "reason": "UNSAFE/minor: open(path, \"rb\") in _appended_since (L4196, L4223, L4228, L4257, L4259) - reviewed call; see the source at the named function.",
+   "seen": [
+    "s1-taskgraph L4257"
+   ]
+  },
+  {
+   "call": "open(claim, \"rb\")",
+   "file": "cysjavis-pack/bin/javis_orchestra.py",
+   "func": "_best_effort_lock._claim_and_unlink",
+   "n": 1,
+   "reason": "UNSAFE/minor: open(claim, \"rb\") in _best_effort_lock._claim_and_unlink (L3992, L3996) - a FIFO or non-regular file can block or feed the call.",
+   "seen": [
+    "s1-taskgraph L3996"
+   ]
+  },
+  {
+   "call": "open(self._owner_file(), \"rb\")",
+   "file": "cysjavis-pack/bin/javis_orchestra.py",
+   "func": "_best_effort_lock._owner",
+   "n": 1,
+   "reason": "UNSAFE/minor: open(self._owner_file(), \"rb\") in _best_effort_lock._owner (L3822) - a FIFO or non-regular file can block or feed the call.",
+   "seen": [
+    "s1-taskgraph L3822"
+   ]
+  },
+  {
+   "call": "os.open(self._owner_file(), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)",
+   "file": "cysjavis-pack/bin/javis_orchestra.py",
+   "func": "_best_effort_lock._publish_owner",
+   "n": 1,
+   "reason": "SAFE: os.open(self._owner_file(), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600) in _best_effort_lock._publish_owner (L3906) - a symbolic or hard link at the path is not refused.",
+   "seen": [
+    "s1-taskgraph L3906"
+   ]
+  },
+  {
+   "call": "open(_repair_registry_path(), encoding=\"utf-8-sig\")",
+   "file": "cysjavis-pack/bin/javis_orchestra.py",
+   "func": "_gate_lane_key",
+   "n": 1,
+   "reason": "UNSAFE/minor: open(_repair_registry_path(), encoding=\"utf-8-sig\") in _gate_lane_key (L2092, L2110) - a FIFO or non-regular file can block or feed the call; the size read is not bounded.",
+   "seen": [
+    "s1-taskgraph L2110"
+   ]
+  },
+  {
+   "call": "open(rec, encoding=\"utf-8\")",
+   "file": "cysjavis-pack/bin/javis_orchestra.py",
+   "func": "_owner_token_line",
+   "n": 1,
+   "reason": "UNSAFE/minor: open(rec, encoding=\"utf-8\") in _owner_token_line (L2176, L2179) - the size read is not bounded.",
+   "seen": [
+    "s1-taskgraph L2179"
+   ]
+  },
+  {
+   "call": "open(path, encoding=\"utf-8\")",
+   "file": "cysjavis-pack/bin/javis_orchestra.py",
+   "func": "_summary_told",
+   "n": 1,
+   "reason": "UNSAFE/minor: open(path, encoding=\"utf-8\") in _summary_told (L2151, L2341) - the size read is not bounded.",
+   "seen": [
+    "s1-taskgraph L2151"
+   ]
+  },
+  {
+   "call": "open(p, \"rb\")",
+   "file": "cysjavis-pack/bin/javis_orchestra.py",
+   "func": "append_round_event",
+   "n": 1,
+   "reason": "UNSAFE/minor: open(p, \"rb\") in append_round_event (L2621, L4209, L4212, L5300) - a FIFO or non-regular file can block or feed the call; only files of the test or self-test tree are touched.",
+   "seen": [
+    "s1-taskgraph L4209"
+   ]
+  },
+  {
+   "call": "open(_catp, \"a\", encoding=\"utf-8\")",
+   "file": "cysjavis-pack/bin/javis_orchestra.py",
+   "func": "cmd_self_test",
+   "n": 1,
+   "reason": "allowed: open(_catp, \"a\", encoding=\"utf-8\") in cmd_self_test (L5899, L5904, L5908) - a symbolic or hard link at the path is not refused; only files of the test or self-test tree are touched.",
+   "seen": [
+    "s1-taskgraph L5908"
+   ]
+  },
+  {
+   "call": "open(_mf, \"w\", encoding=\"utf-8\")",
+   "file": "cysjavis-pack/bin/javis_orchestra.py",
+   "func": "cmd_self_test",
+   "n": 1,
+   "reason": "allowed: open(_mf, \"w\", encoding=\"utf-8\") in cmd_self_test (L5977, L5978, L5979) - a symbolic or hard link at the path is not refused; only files of the test or self-test tree are touched.",
+   "seen": [
+    "s1-taskgraph L5979"
+   ]
+  },
+  {
+   "call": "open(_tpl, encoding=\"utf-8\", errors=\"replace\")",
+   "file": "cysjavis-pack/bin/javis_orchestra.py",
+   "func": "cmd_self_test",
+   "n": 1,
+   "reason": "allowed: open(_tpl, encoding=\"utf-8\", errors=\"replace\") in cmd_self_test (L5808, L5809, L5810) - a FIFO or non-regular file can block or feed the call; the size read is not bounded; only files of the test or self-test tree are touched.",
+   "seen": [
+    "s1-taskgraph L5810"
+   ]
+  },
+  {
+   "call": "open(_vp, \"w\", encoding=\"utf-8\")",
+   "file": "cysjavis-pack/bin/javis_orchestra.py",
+   "func": "cmd_self_test",
+   "n": 1,
+   "reason": "allowed: open(_vp, \"w\", encoding=\"utf-8\") in cmd_self_test (L5744, L5766, L5767) - reviewed call; see the source at the named function.",
+   "seen": [
+    "s1-taskgraph L5767"
+   ]
+  },
+  {
+   "call": "open(os.path.join(_hd, \"a-gate.md\"), \"w\", encoding=\"utf-8\")",
+   "file": "cysjavis-pack/bin/javis_orchestra.py",
+   "func": "cmd_self_test",
+   "n": 1,
+   "reason": "allowed: open(os.path.join(_hd, \"a-gate.md\"), \"w\", encoding=\"utf-8\") in cmd_self_test (L5340, L5350, L5351) - only files of the test or self-test tree are touched.",
+   "seen": [
+    "s1-taskgraph L5351"
+   ]
+  },
+  {
+   "call": "open(os.path.join(_hd, \"b-done.md\"), \"w\", encoding=\"utf-8\")",
+   "file": "cysjavis-pack/bin/javis_orchestra.py",
+   "func": "cmd_self_test",
+   "n": 1,
+   "reason": "allowed: open(os.path.join(_hd, \"b-done.md\"), \"w\", encoding=\"utf-8\") in cmd_self_test (L5340, L5350, L5353) - only files of the test or self-test tree are touched.",
+   "seen": [
+    "s1-taskgraph L5353"
+   ]
+  },
+  {
+   "call": "open(os.path.join(_mdir, \"MEMORY.md\"), \"w\", encoding=\"utf-8\")",
+   "file": "cysjavis-pack/bin/javis_orchestra.py",
+   "func": "cmd_self_test",
+   "n": 1,
+   "reason": "allowed: open(os.path.join(_mdir, \"MEMORY.md\"), \"w\", encoding=\"utf-8\") in cmd_self_test (L5952, L5954, L5955) - only files of the test or self-test tree are touched.",
+   "seen": [
+    "s1-taskgraph L5955"
+   ]
+  },
+  {
+   "call": "open(os.path.join(_td, \"_round\", \"INVARIANTS.md\"), \"w\", encoding=\"utf-8\")",
+   "file": "cysjavis-pack/bin/javis_orchestra.py",
+   "func": "cmd_self_test",
+   "n": 1,
+   "reason": "allowed: open(os.path.join(_td, \"_round\", \"INVARIANTS.md\"), \"w\", encoding=\"utf-8\") in cmd_self_test (L5340, L5350, L5375) - a symbolic or hard link at the path is not refused; only files of the test or self-test tree are touched.",
+   "seen": [
+    "s1-taskgraph L5375"
+   ]
+  },
+  {
+   "call": "open(round_events_path(_t), \"ab\")",
+   "file": "cysjavis-pack/bin/javis_orchestra.py",
+   "func": "cmd_self_test",
+   "n": 2,
+   "reason": "allowed: open(round_events_path(_t), \"ab\") in cmd_self_test (L5744, L5749, L5752, L5760) - only files of the test or self-test tree are touched.",
+   "seen": [
+    "s1-taskgraph L5752",
+    "s1-taskgraph L5760"
+   ]
+  },
+  {
+   "call": "open(p, encoding=\"utf-8\", errors=\"replace\")",
+   "file": "cysjavis-pack/bin/javis_orchestra.py",
+   "func": "cmd_silent_failure_catalog",
+   "n": 1,
+   "reason": "allowed: open(p, encoding=\"utf-8\", errors=\"replace\") in cmd_silent_failure_catalog (L5168, L5172, L5912) - a FIFO or non-regular file can block or feed the call; the size read is not bounded; only files of the test or self-test tree are touched.",
+   "seen": [
+    "s1-taskgraph L5172"
+   ]
+  },
+  {
+   "call": "open(p, encoding=\"utf-8\", errors=\"replace\")",
+   "file": "cysjavis-pack/bin/javis_orchestra.py",
+   "func": "extract_constraints",
+   "n": 1,
+   "reason": "UNSAFE/minor: open(p, encoding=\"utf-8\", errors=\"replace\") in extract_constraints (L1311, L5313) - the size read is not bounded; only files of the test or self-test tree are touched.",
+   "seen": [
+    "s1-taskgraph L1311"
+   ]
+  },
+  {
+   "call": "open(p, encoding=\"utf-8\", errors=\"replace\")",
+   "file": "cysjavis-pack/bin/javis_orchestra.py",
+   "func": "extract_worker_rules",
+   "n": 1,
+   "reason": "UNSAFE/minor: open(p, encoding=\"utf-8\", errors=\"replace\") in extract_worker_rules (L1638, L2497, L2564) - the size read is not bounded.",
+   "seen": [
+    "s1-taskgraph L1638"
+   ]
+  },
+  {
+   "call": "open(os.path.join(handoffs_dir, name), encoding=\"utf-8\", errors=\"replace\")",
+   "file": "cysjavis-pack/bin/javis_orchestra.py",
+   "func": "harvest_rejected",
+   "n": 1,
+   "reason": "UNSAFE/minor: open(os.path.join(handoffs_dir, name), encoding=\"utf-8\", errors=\"replace\") in harvest_rejected (L1332, L1343, L1519, L5313, L5355) - a FIFO or non-regular file can block or feed the call; the size read is not bounded; only files of the test or self-test tree are touched.",
+   "seen": [
+    "s1-taskgraph L1343"
+   ]
+  },
+  {
+   "call": "open(path, encoding=\"utf-8\", errors=\"replace\")",
+   "file": "cysjavis-pack/bin/javis_orchestra.py",
+   "func": "load_invariants",
+   "n": 1,
+   "reason": "UNSAFE/minor: open(path, encoding=\"utf-8\", errors=\"replace\") in load_invariants (L1384, L1534, L5313, L5374) - the size read is not bounded; only files of the test or self-test tree are touched.",
+   "seen": [
+    "s1-taskgraph L1384"
+   ]
+  },
+  {
+   "call": "open(idx, encoding=\"utf-8\", errors=\"replace\")",
+   "file": "cysjavis-pack/bin/javis_orchestra.py",
+   "func": "parse_memory_index",
+   "n": 1,
+   "reason": "UNSAFE/minor: open(idx, encoding=\"utf-8\", errors=\"replace\") in parse_memory_index (L1688, L1711, L2510, L2572, L5953) - the size read is not bounded; only files of the test or self-test tree are touched.",
+   "seen": [
+    "s1-taskgraph L1688"
+   ]
+  },
+  {
+   "call": "open(path, \"rb\")",
+   "file": "cysjavis-pack/bin/javis_orchestra.py",
+   "func": "read_bytes_once",
+   "n": 1,
+   "reason": "UNSAFE/minor: open(path, \"rb\") in read_bytes_once (L4382, L4383, L4553, L4592) - a FIFO or non-regular file can block or feed the call; the size read is not bounded; a parent folder can change between check and use.",
+   "seen": [
+    "s1-taskgraph L4382"
+   ]
+  },
+  {
+   "call": "open(round_events_path(task), \"rb\")",
+   "file": "cysjavis-pack/bin/javis_orchestra.py",
+   "func": "read_round_events",
+   "n": 1,
+   "reason": "UNSAFE/minor: open(round_events_path(task), \"rb\") in read_round_events (L2621, L3091, L3141, L3429, L4315, L4801) - reviewed call; see the source at the named function.",
+   "seen": [
+    "s1-taskgraph L4315"
+   ]
+  },
+  {
+   "call": "open(rf, encoding=\"utf-8\")",
+   "file": "cysjavis-pack/bin/javis_overseer.py",
+   "func": "cmd_grade",
+   "n": 1,
+   "reason": "UNSAFE/minor: open(rf, encoding=\"utf-8\") in cmd_grade (L1704) - a FIFO or non-regular file can block or feed the call.",
+   "seen": [
+    "s1-overseer L1704"
+   ]
+  },
+  {
+   "call": "open(qe, encoding=\"utf-8\")",
+   "file": "cysjavis-pack/bin/javis_overseer.py",
+   "func": "cmd_replay",
+   "n": 1,
+   "reason": "UNSAFE/minor: open(qe, encoding=\"utf-8\") in cmd_replay (L1631, L1646) - a FIFO or non-regular file can block or feed the call.",
+   "seen": [
+    "s1-overseer L1631"
+   ]
+  },
+  {
+   "call": "open(qs, encoding=\"utf-8\")",
+   "file": "cysjavis-pack/bin/javis_overseer.py",
+   "func": "cmd_round",
+   "n": 1,
+   "reason": "SAFE: open(qs, encoding=\"utf-8\") in cmd_round (L1581, L1593, L1597) - a FIFO or non-regular file can block or feed the call.",
+   "seen": [
+    "s1-overseer L1593"
+   ]
+  },
+  {
+   "call": "open(p, encoding=\"utf-8\")",
+   "file": "cysjavis-pack/bin/javis_overseer.py",
+   "func": "cmd_rows",
+   "n": 1,
+   "reason": "UNSAFE/minor: open(p, encoding=\"utf-8\") in cmd_rows (L51, L333, L1670) - a FIFO or non-regular file can block or feed the call.",
+   "seen": [
+    "s1-overseer L1670"
+   ]
+  },
+  {
+   "call": "open(os.path.join(pack_dir(), f[\"file\"]), encoding=\"utf-8\")",
+   "file": "cysjavis-pack/bin/javis_overseer.py",
+   "func": "cmd_show",
+   "n": 1,
+   "reason": "UNSAFE/minor: open(os.path.join(pack_dir(), f[\"file\"]), encoding=\"utf-8\") in cmd_show (L1677) - a FIFO or non-regular file can block or feed the call.",
+   "seen": [
+    "s1-overseer L1677"
+   ]
+  },
+  {
+   "call": "open(qfile, \"a\", encoding=\"utf-8\")",
+   "file": "cysjavis-pack/bin/javis_overseer.py",
+   "func": "deliver",
+   "n": 1,
+   "reason": "allowed: open(qfile, \"a\", encoding=\"utf-8\") in deliver (L1508, L1581, L1613, L1646, L1730, L1737) - a symbolic or hard link at the path is not refused; a FIFO or non-regular file can block or feed the call.",
+   "seen": [
+    "s1-overseer L1508"
+   ]
+  },
+  {
+   "call": "os.open(path, os.O_RDONLY | getattr(os, \"O_NONBLOCK\", 0))",
+   "file": "cysjavis-pack/bin/javis_overseer.py",
+   "func": "h16_file",
+   "n": 1,
+   "reason": "allowed: os.open(path, os.O_RDONLY | getattr(os, \"O_NONBLOCK\", 0)) in h16_file (L269, L273, L831, L980, L981, L988) - a symbolic or hard link at the path is not refused; a FIFO or non-regular file can block or feed the call; the size read is not bounded; a parent folder can change between check and use.",
+   "seen": [
+    "s1-overseer L273"
+   ]
+  },
+  {
+   "call": "os.open(path, os.O_RDONLY | getattr(os, \"O_NONBLOCK\", 0))",
+   "file": "cysjavis-pack/bin/javis_overseer.py",
+   "func": "read_jsonl",
+   "n": 1,
+   "reason": "SAFE: os.open(path, os.O_RDONLY | getattr(os, \"O_NONBLOCK\", 0)) in read_jsonl (L337, L341) - a FIFO or non-regular file can block or feed the call.",
+   "seen": [
+    "s1-overseer L337"
+   ]
+  },
+  {
+   "call": "os.open(path, os.O_RDONLY | getattr(os, \"O_NONBLOCK\", 0))",
+   "file": "cysjavis-pack/bin/javis_overseer.py",
+   "func": "read_msg",
+   "n": 1,
+   "reason": "allowed: os.open(path, os.O_RDONLY | getattr(os, \"O_NONBLOCK\", 0)) in read_msg (L256, L262, L348, L361, L484) - a FIFO or non-regular file can block or feed the call.",
+   "seen": [
+    "s1-overseer L256"
+   ]
+  },
+  {
+   "call": "os.open(os.path.dirname(os.path.abspath(__file__)), os.O_RDONLY | os.O_DIRECTORY)",
+   "file": "cysjavis-pack/bin/javis_restore_card.py",
+   "func": "_dirfd_capable",
+   "n": 1,
+   "reason": "allowed: os.open(os.path.dirname(os.path.abspath(__file__)), os.O_RDONLY | os.O_DIRECTORY in _dirfd_capable (L642) - reviewed call; see the source at the named function.",
+   "seen": [
+    "s1-restore L642"
+   ]
+  },
+  {
+   "call": "open(tmp, \"wb\")",
+   "file": "cysjavis-pack/bin/javis_restore_card.py",
+   "func": "_legacy_card_write",
+   "n": 1,
+   "reason": "allowed: open(tmp, \"wb\") in _legacy_card_write - a parent folder can change between check and use.",
+   "seen": [
+    "fix1-v2 s1-restore"
+   ]
+  },
+  {
+   "call": "os.open(lp, lflags, 0o644)",
+   "file": "cysjavis-pack/bin/javis_restore_card.py",
+   "func": "_lock_record",
+   "n": 1,
+   "reason": "SAFE: os.open(lp, lflags, 0o644) in _lock_record (L733, L734, L739, L741, L854, L964) - a symbolic or hard link at the path is not refused; a FIFO or non-regular file can block or feed the call; the access is outside a deadline.",
+   "seen": [
+    "s1-restore L734"
+   ]
+  },
+  {
+   "call": "os.open(os.path.basename(lp), lflags, 0o644, dir_fd=h[1])",
+   "file": "cysjavis-pack/bin/javis_restore_card.py",
+   "func": "_lock_record",
+   "n": 1,
+   "reason": "SAFE: os.open(os.path.basename(lp), lflags, 0o644, dir_fd=h[1]) in _lock_record (L731, L734, L739, L741, L808, L854) - a symbolic or hard link at the path is not refused; a FIFO or non-regular file can block or feed the call; the access is outside a deadline.",
+   "seen": [
+    "s1-restore L734"
+   ]
+  },
+  {
+   "call": "os.open(d, os.O_RDONLY | os.O_DIRECTORY | getattr(os, \"O_NOFOLLOW\", 0))",
+   "file": "cysjavis-pack/bin/javis_restore_card.py",
+   "func": "_open_record_dir",
+   "n": 1,
+   "reason": "allowed: os.open(d, os.O_RDONLY | os.O_DIRECTORY | getattr(os, \"O_NOFOLLOW\", 0)) in _open_record_dir (L674, L677, L679) - a symbolic or hard link at the path is not refused; a FIFO or non-regular file can block or feed the call.",
+   "seen": [
+    "s1-restore L677"
+   ]
+  },
+  {
+   "call": "os.open(name, flags, dir_fd=dir_fd)",
+   "file": "cysjavis-pack/bin/javis_restore_card.py",
+   "func": "_read_file",
+   "n": 1,
+   "reason": "SAFE: os.open(name, flags, dir_fd=dir_fd) in _read_file (L507, L510, L512, L854, L964) - a symbolic or hard link at the path is not refused; a FIFO or non-regular file can block or feed the call; the access is outside a deadline; a parent folder can change between check and use.",
+   "seen": [
+    "s1-restore L512"
+   ]
+  },
+  {
+   "call": "os.open(path, flags)",
+   "file": "cysjavis-pack/bin/javis_restore_card.py",
+   "func": "_read_file",
+   "n": 1,
+   "reason": "SAFE: os.open(path, flags) in _read_file (L513, L521, L522, L524, L589, L598) - a symbolic or hard link at the path is not refused; a FIFO or non-regular file can block or feed the call; the size read is not bounded.",
+   "seen": [
+    "s1-restore L524"
+   ]
+  },
+  {
+   "call": "os.open(tmp, flags, 0o644, dir_fd=dfd)",
+   "file": "cysjavis-pack/bin/javis_restore_card.py",
+   "func": "_write_record",
+   "n": 1,
+   "reason": "SAFE: os.open(tmp, flags, 0o644, dir_fd=dfd) in _write_record (L711, L712, L854, L964) - a symbolic or hard link at the path is not refused; a FIFO or non-regular file can block or feed the call; the access is outside a deadline.",
+   "seen": [
+    "s1-restore L712"
+   ]
+  },
+  {
+   "call": "open(args.card, \"r\", encoding=\"utf-8\")",
+   "file": "cysjavis-pack/bin/javis_restore_card.py",
+   "func": "main",
+   "n": 1,
+   "reason": "UNSAFE/minor: open(args.card, \"r\", encoding=\"utf-8\") in main (L103, L1295, L1318) - a FIFO or non-regular file can block or feed the call; the access is outside a deadline.",
+   "seen": [
+    "s1-restore L1295"
+   ]
+  },
+  {
+   "call": "open(args.orders_json, \"r\", encoding=\"utf-8\")",
+   "file": "cysjavis-pack/bin/javis_restore_card.py",
+   "func": "main",
+   "n": 1,
+   "reason": "UNSAFE/minor: open(args.orders_json, \"r\", encoding=\"utf-8\") in main (L19, L1310) - a FIFO or non-regular file can block or feed the call.",
+   "seen": [
+    "s1-restore L1310"
+   ]
+  },
+  {
+   "call": "open(path, \"rb\")",
+   "file": "cysjavis-pack/bin/javis_restore_card.py",
+   "func": "save",
+   "n": 1,
+   "reason": "UNSAFE/minor: open(path, \"rb\") in save (L424, L426) - a FIFO or non-regular file can block or feed the call.",
+   "seen": [
+    "s1-restore L426"
+   ]
+  },
+  {
+   "call": "open(path, \"rb\")",
+   "file": "cysjavis-pack/bin/javis_taskgraph.py",
+   "func": "load",
+   "n": 1,
+   "reason": "UNSAFE/minor: open(path, \"rb\") in load (L370, L379, L924) - a FIFO or non-regular file can block or feed the call; the size read is not bounded.",
+   "seen": [
+    "s1-taskgraph L370"
+   ]
+  },
+  {
+   "call": "open(_schema_path(), encoding=\"utf-8\")",
+   "file": "cysjavis-pack/bin/javis_verdict.py",
+   "func": "_load_consts",
+   "n": 1,
+   "reason": "allowed: open(_schema_path(), encoding=\"utf-8\") in _load_consts (L71) - a FIFO or non-regular file can block or feed the call.",
+   "seen": [
+    "s1-taskgraph L71"
+   ]
+  },
+  {
+   "call": "open(q, \"r\", encoding=\"utf-8\", errors=\"surrogateescape\")",
+   "file": "cysjavis-pack/hooks/role-capability-gate.sh",
+   "func": "_read_hook_input",
+   "n": 1,
+   "reason": "allowed: open(q, \"r\", encoding=\"utf-8\", errors=\"surrogateescape\") in _read_hook_input (L288, L3555, L3560) - a FIFO or non-regular file can block or feed the call.",
+   "seen": [
+    "s1-csobrain L3555"
+   ]
+  },
+  {
+   "call": "open(log)",
+   "file": "cysjavis-pack/hooks/role-capability-gate.sh",
+   "func": "_self_test_boot_critical",
+   "n": 1,
+   "reason": "allowed: open(log) in _self_test_boot_critical (L5341, L5342, L5358) - only files of the test or self-test tree are touched.",
+   "seen": [
+    "s1-csobrain L5358"
+   ]
+  },
+  {
+   "call": "open(fp, \"w\")",
+   "file": "cysjavis-pack/hooks/role-capability-gate.sh",
+   "func": "_self_test_boot_critical.fake",
+   "n": 1,
+   "reason": "allowed: open(fp, \"w\") in _self_test_boot_critical.fake (L5341, L5349) - only files of the test or self-test tree are touched.",
+   "seen": [
+    "s1-csobrain L5349"
+   ]
+  },
+  {
+   "call": "os.open(p, flags, 0o600)",
+   "file": "cysjavis-pack/hooks/role-capability-gate.sh",
+   "func": "bump_tool_calls",
+   "n": 1,
+   "needs": [
+    "O_NOFOLLOW",
+    "os.fstat(fd)",
+    "S_ISREG(st.st_mode)",
+    "st.st_nlink == 1",
+    "st.st_uid == os.getuid()"
+   ],
+   "reason": "UNSAFE: os.open(p, flags, 0o600) in bump_tool_calls - a symbolic or hard link at the path is not refused; a FIFO or non-regular file can block or feed the call.",
+   "seen": [
+    "fix1-v3 s1-csobrain L2983"
+   ]
+  },
+  {
+   "call": "open(_bf, \"w\")",
+   "file": "cysjavis-pack/hooks/role-capability-gate.sh",
+   "func": "self_test_contracts",
+   "n": 1,
+   "reason": "allowed: open(_bf, \"w\") in self_test_contracts (L4077, L4080, L4081, L5333) - a symbolic or hard link at the path is not refused; only files of the test or self-test tree are touched.",
+   "seen": [
+    "s1-csobrain L4081"
+   ]
+  },
+  {
+   "call": "open(os.path.join(_bf, \"__main__.py\"), \"w\")",
+   "file": "cysjavis-pack/hooks/role-capability-gate.sh",
+   "func": "self_test_contracts",
+   "n": 1,
+   "reason": "allowed: open(os.path.join(_bf, \"__main__.py\"), \"w\") in self_test_contracts (L4077, L4097, L4098, L5333) - a symbolic or hard link at the path is not refused; only files of the test or self-test tree are touched.",
+   "seen": [
+    "s1-csobrain L4098"
+   ]
+  },
+  {
+   "call": "open(_p, \"wb\")",
+   "file": "cysjavis-pack/hooks/role-capability-gate.sh",
+   "func": "self_test_r2",
+   "n": 1,
+   "reason": "allowed: open(_p, \"wb\") in self_test_r2 (L4839, L4843) - only files of the test or self-test tree are touched.",
+   "seen": [
+    "s1-csobrain L4843"
+   ]
+  },
+  {
+   "call": "open(_v, \"rb\")",
+   "file": "cysjavis-pack/hooks/role-capability-gate.sh",
+   "func": "self_test_r2",
+   "n": 1,
+   "reason": "allowed: open(_v, \"rb\") in self_test_r2 (L4839, L4857) - a symbolic or hard link at the path is not refused; only files of the test or self-test tree are touched.",
+   "seen": [
+    "s1-csobrain L4857"
+   ]
+  },
+  {
+   "call": "open(_v, \"w\", encoding=\"utf-8\")",
+   "file": "cysjavis-pack/hooks/role-capability-gate.sh",
+   "func": "self_test_r2",
+   "n": 1,
+   "reason": "allowed: open(_v, \"w\", encoding=\"utf-8\") in self_test_r2 (L4839, L4850) - a symbolic or hard link at the path is not refused; only files of the test or self-test tree are touched.",
+   "seen": [
+    "s1-csobrain L4850"
+   ]
+  },
+  {
+   "call": "os.open(p, flags, 0o666)",
+   "file": "cysjavis-pack/hooks/role-capability-gate.sh",
+   "func": "warn_once",
+   "n": 1,
+   "needs": [
+    "os.O_CREAT | os.O_EXCL",
+    "O_NOFOLLOW"
+   ],
+   "reason": "UNSAFE: os.open(p, flags, 0o666) in warn_once - a symbolic or hard link at the path is not refused; a FIFO or non-regular file can block or feed the call.",
+   "seen": [
+    "fix1-v3 s1-csobrain L3093"
+   ]
+  },
+  {
+   "call": "open(_f, \"w\")",
+   "file": "cysjavis-pack/hooks/role-capability-gate.sh",
+   "func": "self_test_r1",
+   "n": 1,
+   "needs": [
+    "tempfile.mkdtemp(prefix=\"capgate-dataless-\")"
+   ],
+   "reason": "allowed: open(_f, \"w\") in self_test_r1 - only files of the test or self-test tree are touched."
+  },
+  {
+   "call": "os.open(path, os.O_RDONLY | getattr(os, \"O_NONBLOCK\", 0) | getattr(os, \"O_NOFOLLOW\", 0))",
+   "file": "cysjavis-pack/bin/javis_overseer.py",
+   "func": "read_tail",
+   "n": 1,
+   "needs": [
+    "O_NOFOLLOW",
+    "os.fstat(fd)",
+    "stat.S_ISREG(st_.st_mode)",
+    "SF_DATALESS",
+    "fh.read(n)"
+   ],
+   "reason": "SAFE: os.open(path, os.O_RDONLY | getattr(os, \"O_NONBLOCK\", 0) | getattr(os, \"O_NOFOLL in read_tail - a symbolic or hard link at the path is not refused; a FIFO or non-regular file can block or feed the call.",
+   "seen": [
+    "19b 9e994df7 read_tail"
+   ]
+  },
+  {
+   "call": "open(path, \"rb\")",
+   "file": "cysjavis-pack/hooks/inject-context.sh",
+   "func": "<module>",
+   "n": 1,
+   "reason": "allowed: open(path, \"rb\") in <module> - reviewed call; see the source at the named function."
+  }
+ ],
+ "excluded": [
+  {
+   "file": "src/bin/cysd/governance.rs",
+   "kind": "rs",
+   "rows": 2,
+   "unit": "s1-queueblock"
+  }
+ ],
+ "expected_red": [],
+ "files": {
+  "cysjavis-pack/bin/javis_cycle_autopilot.py": {
+   "entries": {
+    "<module>": "import-time top level: runs whenever the file is imported or run; imported in-process by javis_completion_guard.py L667 (completion-guard.sh hook) and javis_preflight.py L1255",
+    "cmd_bootstrap_verifier": "schedule tick: cysd schedule.rs job cycle-verifier-watchdog runs `bootstrap-verifier --ensure`",
+    "cmd_execute": "verb execute: spawned detached by tick (_spawn_executor)",
+    "cmd_tick": "schedule tick: cysd schedule.rs job cycle-autopilot-tick runs `javis_cycle_autopilot.py tick` every minute",
+    "measure": "javis_completion_guard.py L677 calls _ap.measure (completion-guard.sh hook)"
+   },
+   "kind": "py",
+   "reach": "schedule tick + hook import (fix1)",
+   "units": [
+    "s1-restore"
+   ]
+  },
+  "cysjavis-pack/bin/javis_cycle_verifier.py": {
+   "entries": {
+    "<module>": "import-time top level: runs whenever the file is imported or run",
+    "cmd_self_test": "v1 scope row (census-listed function), kept as an entry so v1 coverage does not shrink",
+    "cmd_watch": "daemon path: the resident watch loop; javis_cycle_autopilot.py cmd_bootstrap_verifier starts `javis_cycle_verifier.py watch` in the verifier pane (autopilot L2340) and schedule.rs cycle-verifier-watchdog re-ensures it",
+    "extract_contract_block": "v1 scope row (census-listed function), kept as an entry so v1 coverage does not shrink",
+    "log_append": "v1 scope row (census-listed function), kept as an entry so v1 coverage does not shrink",
+    "read_feed_records": "v1 scope row (census-listed function), kept as an entry so v1 coverage does not shrink",
+    "read_json_file": "v1 scope row (census-listed function), kept as an entry so v1 coverage does not shrink",
+    "sha256_file": "v1 scope row (census-listed function), kept as an entry so v1 coverage does not shrink"
+   },
+   "kind": "py",
+   "reach": "verdict reasons mention: scheduled tick x2, daemon x1",
+   "units": [
+    "s1-restore"
+   ]
+  },
+  "cysjavis-pack/bin/javis_evalbox.py": {
+   "entries": {
+    "<main>": "v1 scanned this whole file (funcs \"*\"); the command entry keeps that coverage minus code no entry reaches (hand-run CLI: skills/smart-work/SKILL.md names it; no hook runs it)",
+    "<module>": "import-time top level: runs whenever the file is imported or run"
+   },
+   "kind": "py",
+   "reach": "verdict reasons mention: hook x1, cli x2",
+   "units": [
+    "s1-smartwork"
+   ]
+  },
+  "cysjavis-pack/bin/javis_inject_budget.py": {
+   "entries": {
+    "<main>": "v1 scanned this whole file (funcs \"*\"); the command entry keeps that coverage minus code no entry reaches (s1-smartwork tip: inject-context.sh L416, SessionStart, prints a hint naming it; the hook does not run it)",
+    "<module>": "import-time top level: runs whenever the file is imported or run"
+   },
+   "kind": "py",
+   "reach": "hook inject-context.sh at SessionStart; verdict reasons mention: hook x2, session start x1, cli x2",
+   "units": [
+    "s1-smartwork"
+   ]
+  },
+  "cysjavis-pack/bin/javis_mgrloop.py": {
+   "entries": {
+    "<main>": "v1 scanned this whole file (funcs \"*\"); the command entry keeps that coverage minus code no entry reaches (schedule tick: the mgrloop gate job runs it every 10 min)",
+    "<module>": "import-time top level: runs whenever the file is imported or run"
+   },
+   "kind": "py",
+   "reach": "verdict reasons mention: scheduled tick x6",
+   "units": [
+    "s1-mgrloop"
+   ]
+  },
+  "cysjavis-pack/bin/javis_orchestra.py": {
+   "entries": {
+    "<module>": "import-time top level: runs whenever the file is imported or run; javis_bootstrap.py (UserPromptSubmit boot path) imports it in-process at L2134, L2219, L2246, L4024, L4622, L4691",
+    "_agents_json": "v1 scope row (census-listed function), kept as an entry so v1 coverage does not shrink",
+    "_appended_since": "v1 scope row (census-listed function), kept as an entry so v1 coverage does not shrink",
+    "_file_size": "v1 scope row (census-listed function), kept as an entry so v1 coverage does not shrink",
+    "_gate_lane_key": "v1 scope row (census-listed function), kept as an entry so v1 coverage does not shrink",
+    "_graph_ledger_row": "v1 scope row (census-listed function), kept as an entry so v1 coverage does not shrink",
+    "_merge_ticket_lines": "v1 scope row (census-listed function), kept as an entry so v1 coverage does not shrink",
+    "_owner_token_line": "v1 scope row (census-listed function), kept as an entry so v1 coverage does not shrink",
+    "_repair_gate": "v1 scope row (census-listed function), kept as an entry so v1 coverage does not shrink",
+    "_shared_verdict_deficit": "prompt submit: javis_bootstrap.py L4622 calls it in-process",
+    "_summary_told": "v1 scope row (census-listed function), kept as an entry so v1 coverage does not shrink",
+    "append_round_event": "v1 scope row (census-listed function), kept as an entry so v1 coverage does not shrink",
+    "check_verdicts": "prompt submit: javis_bootstrap.py L2247 calls it in-process (it calls reviewer_roster)",
+    "cmd_boot_reviewers": "prompt submit: javis_bootstrap.py runs `javis_orchestra.py boot-reviewers` (L2058, L3989)",
+    "cmd_check": "prompt submit: javis_bootstrap.py runs `javis_orchestra.py check` (L2065, L4029)",
+    "cmd_phase_plan": "v1 scope row (census-listed function), kept as an entry so v1 coverage does not shrink",
+    "cmd_self_test": "v1 scope row (census-listed function), kept as an entry so v1 coverage does not shrink",
+    "cmd_silent_failure_catalog": "v1 scope row (census-listed function), kept as an entry so v1 coverage does not shrink",
+    "cys_agent_detect": "v1 scope row (census-listed function), kept as an entry so v1 coverage does not shrink",
+    "cys_status": "v1 scope row (census-listed function), kept as an entry so v1 coverage does not shrink",
+    "effective_required_roles": "prompt submit: javis_bootstrap.py L2135 / L4691 call it in-process",
+    "extract_constraints": "v1 scope row (census-listed function), kept as an entry so v1 coverage does not shrink",
+    "extract_worker_rules": "v1 scope row (census-listed function), kept as an entry so v1 coverage does not shrink",
+    "harvest_rejected": "v1 scope row (census-listed function), kept as an entry so v1 coverage does not shrink",
+    "load_invariants": "v1 scope row (census-listed function), kept as an entry so v1 coverage does not shrink",
+    "parse_memory_index": "v1 scope row (census-listed function), kept as an entry so v1 coverage does not shrink",
+    "read_bytes_once": "v1 scope row (census-listed function), kept as an entry so v1 coverage does not shrink",
+    "read_round_events": "v1 scope row (census-listed function), kept as an entry so v1 coverage does not shrink",
+    "resolve_manifest_phase": "v1 scope row (census-listed function), kept as an entry so v1 coverage does not shrink",
+    "team_roster_note": "session start: session-start.sh L356 and role-bootstrap-legacy.sh L926 run `javis_orchestra.py --note-team-roster` (main prints team_roster_note())"
+   },
+   "kind": "py",
+   "reach": "verdict reasons mention: cli x7",
+   "units": [
+    "s1-taskgraph"
+   ]
+  },
+  "cysjavis-pack/bin/javis_overseer.py": {
+   "entries": {
+    "<main>": "v1 scanned this whole file (funcs \"*\"); the command entry keeps that coverage minus code no entry reaches (schedule tick: the overseer round job)",
+    "<module>": "import-time top level: runs whenever the file is imported or run"
+   },
+   "kind": "py",
+   "reach": "verdict reasons mention: hook x1, scheduled tick x5, daemon x2, cli x1",
+   "units": [
+    "s1-overseer"
+   ]
+  },
+  "cysjavis-pack/bin/javis_restore_card.py": {
+   "entries": {
+    "<main>": "session start: restore-card.sh L37 runs `javis_restore_card.py hook` (SessionStart)",
+    "<module>": "import-time top level: runs whenever the file is imported or run; javis_cycle_verifier.py L654 imports it into the resident watch loop"
+   },
+   "kind": "py",
+   "reach": "hook restore-card.sh at SessionStart; verdict reasons mention: hook x18, session start x5, daemon x2, cli x9",
+   "units": [
+    "s1-restore"
+   ]
+  },
+  "cysjavis-pack/bin/javis_taskgraph.py": {
+   "entries": {
+    "<main>": "v1 scanned this whole file (funcs \"*\"); the command entry keeps that coverage minus code no entry reaches",
+    "<module>": "import-time top level: runs whenever the file is imported or run; javis_orchestra.py L2376 imports it (task-prompt / phase-plan ticket_step)"
+   },
+   "kind": "py",
+   "reach": "verdict reasons mention: scheduled tick x2",
+   "units": [
+    "s1-taskgraph"
+   ]
+  },
+  "cysjavis-pack/hooks/inject-context.sh": {
+   "entries": {
+    "<blocks>": "SessionStart hook: every python block (inline -c strings at L307, L520) runs at session start"
+   },
+   "kind": "sh",
+   "reach": "hook itself at SessionStart",
+   "units": [
+    "s1-smartwork"
+   ]
+  },
+  "cysjavis-pack/hooks/restore-card.sh": {
+   "entries": {
+    "<blocks>": "SessionStart hook"
+   },
+   "kind": "sh",
+   "no_python": "it runs bin/javis_restore_card.py `hook` as a subprocess (L37) and holds no python block; that file is scoped with <main>",
+   "reach": "hook itself at SessionStart",
+   "units": [
+    "s1-restore"
+   ]
+  },
+  "cysjavis-pack/hooks/role-capability-gate.sh": {
+   "entries": {
+    "<blocks>": "PreToolUse hook: the one python heredoc (L378 on the base) runs on every tool call - decide, main, decide_cso, cso_bash_verdict, _norm ... all of it"
+   },
+   "kind": "sh",
+   "reach": "hook itself at PreToolUse; verdict reasons mention: hook x5, PreToolUse x5",
+   "units": [
+    "s1-csobrain"
+   ]
+  }
+ },
+ "generated_by": "gen_scope.py (allow, major_keys, major_other, sources: v1 census data) + hand-written call-graph entries (fix1)",
+ "major_keys": [
+  {
+   "call": "os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)",
+   "census": [
+    "UNSAFE/major: os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644) in log_append (L120, L130, L353, L857, L922, L969) - a symbolic or hard link at the path is not refused.",
+    "UNSAFE/major: os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644) in log_append (L353, L969) - a FIFO or non-regular file can block or feed the call."
+   ],
+   "file": "cysjavis-pack/bin/javis_cycle_verifier.py",
+   "func": "log_append",
+   "units": [
+    "s1-restore"
+   ]
+  },
+  {
+   "call": "open(path, \"r\", encoding=\"utf-8\")",
+   "census": [
+    "UNSAFE/major: open(path, \"r\", encoding=\"utf-8\") in read_feed_records (L507, L759, L776) - a FIFO or non-regular file can block or feed the call; the size read is not bounded."
+   ],
+   "file": "cysjavis-pack/bin/javis_cycle_verifier.py",
+   "func": "read_feed_records",
+   "units": [
+    "s1-restore"
+   ]
+  },
+  {
+   "call": "open(path, \"r\", encoding=\"utf-8\")",
+   "census": [
+    "UNSAFE/major: open(path, \"r\", encoding=\"utf-8\") in read_json_file (L305, L835, L838) - a FIFO or non-regular file can block or feed the call; the size read is not bounded."
+   ],
+   "file": "cysjavis-pack/bin/javis_cycle_verifier.py",
+   "func": "read_json_file",
+   "units": [
+    "s1-restore"
+   ]
+  },
+  {
+   "call": "open(path, \"rb\")",
+   "census": [
+    "UNSAFE/major: open(path, \"rb\") in sha256_file (L270, L272, L291, L603, L986) - a FIFO or non-regular file can block or feed the call."
+   ],
+   "file": "cysjavis-pack/bin/javis_cycle_verifier.py",
+   "func": "sha256_file",
+   "units": [
+    "s1-restore"
+   ]
+  },
+  {
+   "call": "os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, \"O_NOFOLLOW\", 0), 0o644)",
+   "census": [
+    "UNSAFE/major: os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, \"O_NOFOLLOW\", in append_jsonl (L76, L120, L395) - a symbolic or hard link at the path is not refused.",
+    "UNSAFE/major: os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, \"O_NOFOLLOW\", in append_jsonl (L107, L120, L425, L479) - a FIFO or non-regular file can block or feed the call; a parent folder can change between check and use."
+   ],
+   "file": "cysjavis-pack/bin/javis_mgrloop.py",
+   "func": "append_jsonl",
+   "units": [
+    "s1-mgrloop"
+   ]
+  },
+  {
+   "call": "open(SOURCES, encoding=\"utf-8\")",
+   "census": [
+    "allowed: open(SOURCES, encoding=\"utf-8\") in load_cfg (L49, L94, L370) - a FIFO or non-regular file can block or feed the call."
+   ],
+   "file": "cysjavis-pack/bin/javis_mgrloop.py",
+   "func": "load_cfg",
+   "units": [
+    "s1-mgrloop"
+   ]
+  },
+  {
+   "call": "open(path, encoding=\"utf-8\")",
+   "census": [
+    "UNSAFE/major: open(path, encoding=\"utf-8\") in read_jsonl (L107, L198, L221, L371, L431, L941) - a symbolic or hard link at the path is not refused; a FIFO or non-regular file can block or feed the call.",
+    "UNSAFE/minor: open(path, encoding=\"utf-8\") in read_jsonl (L105, L107, L976, L1103) - a symbolic or hard link at the path is not refused; the access is outside a deadline; a parent folder can change between check and use."
+   ],
+   "file": "cysjavis-pack/bin/javis_mgrloop.py",
+   "func": "read_jsonl",
+   "units": [
+    "s1-mgrloop"
+   ]
+  },
+  {
+   "call": "open(os.path.join(pack_dir(), \"agents.json\"), encoding=\"utf-8\")",
+   "census": [
+    "UNSAFE/major: open(os.path.join(pack_dir(), \"agents.json\"), encoding=\"utf-8\") in _agents_json (L227, L307, L2134) - a FIFO or non-regular file can block or feed the call; the access is outside a deadline; the size read is not bounded."
+   ],
+   "file": "cysjavis-pack/bin/javis_orchestra.py",
+   "func": "_agents_json",
+   "units": [
+    "s1-taskgraph"
+   ]
+  },
+  {
+   "call": "open(os.path.join(d, GRAPH_LEDGER), \"a\", encoding=\"utf-8\")",
+   "census": [
+    "UNSAFE/major: open(os.path.join(d, GRAPH_LEDGER), \"a\", encoding=\"utf-8\") in _graph_ledger_row (L2356) - a symbolic or hard link at the path is not refused.",
+    "UNSAFE/minor: open(os.path.join(d, GRAPH_LEDGER), \"a\", encoding=\"utf-8\") in _graph_ledger_row (L2356, L2382) - a FIFO or non-regular file can block or feed the call."
+   ],
+   "file": "cysjavis-pack/bin/javis_orchestra.py",
+   "func": "_graph_ledger_row",
+   "units": [
+    "s1-taskgraph"
+   ]
+  },
+  {
+   "call": "open(tmp, \"w\", encoding=\"utf-8\")",
+   "census": [
+    "UNSAFE/major: open(tmp, \"w\", encoding=\"utf-8\") in _summary_told (L2161, L2162, L2164) - a symbolic or hard link at the path is not refused; the temporary name is predictable.",
+    "UNSAFE/minor: open(tmp, \"w\", encoding=\"utf-8\") in _summary_told (L2162) - a FIFO or non-regular file can block or feed the call; the temporary name is predictable."
+   ],
+   "file": "cysjavis-pack/bin/javis_orchestra.py",
+   "func": "_summary_told",
+   "units": [
+    "s1-taskgraph"
+   ]
+  },
+  {
+   "call": "open(p, \"a\", encoding=\"utf-8\")",
+   "census": [
+    "UNSAFE/major: open(p, \"a\", encoding=\"utf-8\") in append_round_event (L4215) - a symbolic or hard link at the path is not refused; the temporary name is predictable.",
+    "UNSAFE/minor: open(p, \"a\", encoding=\"utf-8\") in append_round_event (L4212, L4215) - a FIFO or non-regular file can block or feed the call.",
+    "allowed: open(p, \"a\", encoding=\"utf-8\") in append_round_event (L2621, L4215) - reviewed call; see the source at the named function."
+   ],
+   "file": "cysjavis-pack/bin/javis_orchestra.py",
+   "func": "append_round_event",
+   "units": [
+    "s1-taskgraph"
+   ]
+  },
+  {
+   "call": "open(p, \"w\", encoding=\"utf-8\")",
+   "census": [
+    "UNSAFE/major: open(p, \"w\", encoding=\"utf-8\") in cmd_phase_plan (L2602) - a symbolic or hard link at the path is not refused.",
+    "UNSAFE/minor: open(p, \"w\", encoding=\"utf-8\") in cmd_phase_plan (L2602) - a FIFO or non-regular file can block or feed the call."
+   ],
+   "file": "cysjavis-pack/bin/javis_orchestra.py",
+   "func": "cmd_phase_plan",
+   "units": [
+    "s1-taskgraph"
+   ]
+  },
+  {
+   "call": "open(p, \"w\", encoding=\"utf-8\")",
+   "census": [
+    "UNSAFE/major: open(p, \"w\", encoding=\"utf-8\") in cmd_silent_failure_catalog (L3594, L5168, L5180) - a symbolic or hard link at the path is not refused.",
+    "UNSAFE/minor: open(p, \"w\", encoding=\"utf-8\") in cmd_silent_failure_catalog (L5168, L5180) - a FIFO or non-regular file can block or feed the call."
+   ],
+   "file": "cysjavis-pack/bin/javis_orchestra.py",
+   "func": "cmd_silent_failure_catalog",
+   "units": [
+    "s1-taskgraph"
+   ]
+  },
+  {
+   "call": "open(path, \"rb\")",
+   "census": [
+    "UNSAFE/major: open(path, \"rb\") in Records._parse (L544, L549, L1627) - a FIFO or non-regular file can block or feed the call; the size read is not bounded."
+   ],
+   "file": "cysjavis-pack/bin/javis_overseer.py",
+   "func": "Records._parse",
+   "units": [
+    "s1-overseer"
+   ]
+  },
+  {
+   "call": "os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, \"O_NOFOLLOW\", 0) | getattr(os, \"O_NONBLOCK\", 0), 0o644)",
+   "census": [
+    "UNSAFE/major: os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, \"O_NOFOLLOW\", in append_jsonl (L300, L305) - a symbolic or hard link at the path is not refused; a FIFO or non-regular file can block or feed the call; a parent folder can change between check and use.",
+    "SAFE: os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, \"O_NOFOLLOW\", in append_jsonl (L300, L305, L1603) - a FIFO or non-regular file can block or feed the call.",
+    "allowed: os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, \"O_NOFOLLOW\", in append_jsonl (L297, L300, L782, L1350, L1352, L1490) - reviewed call; see the source at the named function."
+   ],
+   "file": "cysjavis-pack/bin/javis_overseer.py",
+   "func": "append_jsonl",
+   "units": [
+    "s1-overseer"
+   ]
+  },
+  {
+   "call": "open(os.environ.get(\"OVERSEER_THRESHOLDS\") or DEFAULT_THRESH, encoding=\"utf-8\")",
+   "census": [
+    "allowed: open(os.environ.get(\"OVERSEER_THRESHOLDS\") or DEFAULT_THRESH, encoding=\"utf-8\") in load_cfg (L45, L61, L1581, L1754) - a FIFO or non-regular file can block or feed the call; the size read is not bounded."
+   ],
+   "file": "cysjavis-pack/bin/javis_overseer.py",
+   "func": "load_cfg",
+   "units": [
+    "s1-overseer"
+   ]
+  },
+  {
+   "call": "os.open(probe, os.O_RDONLY, dir_fd=dfd)",
+   "census": [
+    "UNSAFE/major: os.open(probe, os.O_RDONLY, dir_fd=dfd) in _dirfd_capable (L647, L1193) - a FIFO or non-regular file can block or feed the call; the access is outside a deadline; a parent folder can change between check and use."
+   ],
+   "file": "cysjavis-pack/bin/javis_restore_card.py",
+   "func": "_dirfd_capable",
+   "units": [
+    "s1-restore"
+   ]
+  },
+  {
+   "call": "open(path, \"r\", encoding=\"utf-8\")",
+   "census": [
+    "UNSAFE/major: open(path, \"r\", encoding=\"utf-8\") in check_file (L372, L373, L672, L847) - a FIFO or non-regular file can block or feed the call."
+   ],
+   "file": "cysjavis-pack/bin/javis_restore_card.py",
+   "func": "check_file",
+   "units": [
+    "s1-restore"
+   ]
+  },
+  {
+   "call": "open(tmp, \"wb\")",
+   "census": [
+    "UNSAFE/major: open(tmp, \"wb\") in save (L434, L436, L440) - a symbolic or hard link at the path is not refused; the temporary name is predictable.",
+    "UNSAFE/minor: open(tmp, \"wb\") in save (L434, L436) - a FIFO or non-regular file can block or feed the call; the temporary name is predictable."
+   ],
+   "file": "cysjavis-pack/bin/javis_restore_card.py",
+   "func": "save",
+   "units": [
+    "s1-restore"
+   ]
+  },
+  {
+   "call": "open(tmp, \"w\", encoding=\"utf-8\")",
+   "census": [
+    "UNSAFE/major: open(tmp, \"w\", encoding=\"utf-8\") in write_plan (L864, L865, L867) - a symbolic or hard link at the path is not refused; the temporary name is predictable.",
+    "UNSAFE/minor: open(tmp, \"w\", encoding=\"utf-8\") in write_plan (L865, L909) - a FIFO or non-regular file can block or feed the call; the temporary name is predictable."
+   ],
+   "file": "cysjavis-pack/bin/javis_taskgraph.py",
+   "func": "write_plan",
+   "units": [
+    "s1-taskgraph"
+   ]
+  },
+  {
+   "call": "open(path, \"r\", encoding=\"utf-8\", errors=\"surrogateescape\")",
+   "census": [
+    "UNSAFE/major: open(path, \"r\", encoding=\"utf-8\", errors=\"surrogateescape\") in Ctx.read_text (L2168, L2174, L2216, L2780) - a FIFO or non-regular file can block or feed the call; the access is outside a deadline; the size read is not bounded.",
+    "UNSAFE/minor: open(path, \"r\", encoding=\"utf-8\", errors=\"surrogateescape\") in Ctx.read_text (L2110, L2168, L3033) - a symbolic or hard link at the path is not refused."
+   ],
+   "file": "cysjavis-pack/hooks/role-capability-gate.sh",
+   "func": "Ctx.read_text",
+   "units": [
+    "s1-csobrain"
+   ]
+  }
+ ],
+ "major_other": [
+  {
+   "call": "os.path.realpath(resolved)",
+   "file": "cysjavis-pack/hooks/role-capability-gate.sh",
+   "func": "_is_cso_brain_cli",
+   "line": 1028,
+   "pattern": "c",
+   "unit": "s1-csobrain",
+   "verdict": "UNSAFE",
+   "why_not_key": "not a raw open"
+  },
+  {
+   "call": "os.path.realpath(ap)",
+   "file": "cysjavis-pack/hooks/role-capability-gate.sh",
+   "func": "_norm",
+   "line": 2110,
+   "pattern": "c",
+   "unit": "s1-csobrain",
+   "verdict": "UNSAFE",
+   "why_not_key": "not a raw open"
+  },
+  {
+   "call": "ctx.read_text(path)",
+   "file": "cysjavis-pack/hooks/role-capability-gate.sh",
+   "func": "todo_cap_verdict",
+   "line": 2287,
+   "pattern": "b",
+   "unit": "s1-csobrain",
+   "verdict": "UNSAFE",
+   "why_not_key": "not a raw open"
+  },
+  {
+   "call": "sqlite3.connect(\"file:%s?mode=ro\" % db, uri=True, timeout=10)",
+   "file": "cysjavis-pack/bin/javis_overseer.py",
+   "func": "Records.__init__",
+   "line": 504,
+   "pattern": "b",
+   "unit": "s1-overseer",
+   "verdict": "UNSAFE",
+   "why_not_key": "not a raw open"
+  }
+ ],
+ "rootless_reads": [
+  {
+   "unit": "s1-overseer",
+   "file": "cysjavis-pack/bin/javis_overseer.py",
+   "func": "Records._parse",
+   "call": "open_regular",
+   "reason": "Claude Code session transcripts in the agent's own config folder: no root of ours; only the leaf is checked (no link, regular, the same file) - a read with no owned root follows links the user placed"
+  }
+ ],
+ "conditional_roots": [
+  {
+   "unit": "s1-restore",
+   "file": "cysjavis-pack/bin/javis_cycle_autopilot.py",
+   "func": "sha256_file",
+   "call": "read_regular",
+   "none_when": "owned_dir can be None - then a read with no owned root follows links the user placed: _safeio_owned_root(path): a path outside STATE_DIR / PROJECT / the pack dir (a hand-named gate file)"
+  },
+  {
+   "unit": "s1-restore",
+   "file": "cysjavis-pack/bin/javis_cycle_autopilot.py",
+   "func": "read_json_file",
+   "call": "read_regular",
+   "none_when": "owned_dir can be None - then a read with no owned root follows links the user placed: _safeio_owned_root(path): a path outside STATE_DIR / PROJECT / the pack dir"
+  },
+  {
+   "unit": "s1-restore",
+   "file": "cysjavis-pack/bin/javis_cycle_verifier.py",
+   "func": "sha256_file",
+   "call": "read_regular",
+   "none_when": "owned_dir can be None - then a read with no owned root follows links the user placed: _safeio_owned_root(path): a path outside STATE_DIR / PROJECT / the pack dir (a hand-named gate file)"
+  },
+  {
+   "unit": "s1-restore",
+   "file": "cysjavis-pack/bin/javis_cycle_verifier.py",
+   "func": "read_json_file",
+   "call": "read_regular",
+   "none_when": "owned_dir can be None - then a read with no owned root follows links the user placed: _safeio_owned_root(path): a path outside STATE_DIR / PROJECT / the pack dir"
+  },
+  {
+   "unit": "s1-restore",
+   "file": "cysjavis-pack/bin/javis_cycle_verifier.py",
+   "func": "read_feed_records",
+   "call": "read_regular",
+   "none_when": "owned_dir can be None - then a read with no owned root follows links the user placed: _safeio_owned_root(path, state_socket_dir()): a feed path named outside the lane state dir and the other roots"
+  },
+  {
+   "unit": "s1-restore",
+   "file": "cysjavis-pack/bin/javis_restore_card.py",
+   "func": "check_file",
+   "call": "read_regular",
+   "none_when": "owned_dir can be None - then a read with no owned root follows links the user placed: card_root(path): a card named by hand outside the pack and outside any round / _round folder"
+  },
+  {
+   "unit": "s1-mgrloop",
+   "file": "cysjavis-pack/bin/javis_mgrloop.py",
+   "func": "read_jsonl",
+   "call": "open_regular",
+   "none_when": "owned_dir can be None - then a read with no owned root follows links the user placed: pack_root_of(path): a transcript in the agent's own config folder (--usage-from)"
+  },
+  {
+   "unit": "s1-overseer",
+   "file": "cysjavis-pack/bin/javis_overseer.py",
+   "func": "load_cfg",
+   "call": "read_regular",
+   "none_when": "owned_dir can be None - then a read with no owned root follows links the user placed: _cfg_root(p): an OVERSEER_THRESHOLDS path outside the pack (user-placed)"
+  },
+  {
+   "unit": "s1-csobrain",
+   "file": "cysjavis-pack/hooks/role-capability-gate.sh",
+   "func": "Ctx.read_text",
+   "call": "read_regular",
+   "none_when": "owned_dir can be None - then a read with no owned root follows links the user placed: Ctx.owned_root(path): a CSO state file outside the lane pack, ~/.cys/state and the lane state root (a temp copy)"
+  },
+  {
+   "unit": "s1-csobrain",
+   "file": "cysjavis-pack/hooks/role-capability-gate.sh",
+   "func": "Ctx.read_text",
+   "call": "read_regular_supervised",
+   "none_when": "owned_dir can be None - then a read with no owned root follows links the user placed: Ctx.owned_root(path): as read_regular above"
+  }
+ ],
+ "sources": {
+  "s1-csobrain": "0b8e5f5d0b53394de5b0b1f4c991f00ad191451f",
+  "s1-mgrloop": "766ca103ccb0e3e062fd47d3c1bca7d2eee0504d",
+  "s1-overseer": "66ac07e154c6678fded9cc369d6860fb0de927ae",
+  "s1-product": "8d42752852cd9677c45239e7b28c4cbb80df966b",
+  "s1-queueblock": "b196754d2b52cd8b19b762e08086b45f242848f0",
+  "s1-restore": "f5927b18f910c32facd37d15c8268e0da550aee4",
+  "s1-smartwork": "faf35622bee6d8294e51df7ab59650562d3dfabe",
+  "s1-taskgraph": "9bde2bd0908c992af33fa8bcbab01fa48780eac7"
+ },
+ "version": 2
+}

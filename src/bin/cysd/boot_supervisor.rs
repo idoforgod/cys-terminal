@@ -2261,6 +2261,24 @@ fn retry_deferred_pane_notices(daemon: &Arc<Daemon>, st: &mut SupState, pane_bud
 ///
 /// `pane_budget` = 이번 틱에 **pane 주입**이 몇 건 더 허용되는가(호출부가 소유·감소시킨다).
 /// feed 항목과 버스 이벤트는 이 예산과 무관하게 나간다 — 잘리는 것은 홍수 채널 하나뿐이다.
+/// ★S1-QUIET: the no-spawn notice for the seat `sid` through the class table (key `supervisor.no-spawn`); true = written to the
+/// lane's seat-line ledger (no pane line), false = the pane line as before.
+fn no_spawn_ledgered(daemon: &Arc<Daemon>, sid: u64, text: &str, why: &str) -> bool {
+    let role = if daemon.roles.lock().unwrap().get("master").copied() == Some(sid) { "master" } else { "other" };
+    let state = crate::state::state_dir(&daemon.socket_path);
+    // ★FIX 1 Q1 (gemini r1 M1(b)): only why=expired was ruled routine (RULING-S1-QUIET-01 bar 1, the seat-605 cell); every other
+    //   reason is a team that did not start and goes up (the table's `up Ruling if rc!=0`).
+    let outcome = cys::seat_lines::Outcome { rc: Some(if why == "expired" { 0 } else { 1 }), missing: None };
+    match cys::seat_lines::ledger_or_deliver(&state, role, Some("supervisor.no-spawn"), &outcome, text, &cys::surface_ref(sid), crate::state::now_epoch()) {
+        cys::seat_lines::Routed::Ledgered => true,
+        cys::seat_lines::Routed::Deliver(_, Some(err)) => {
+            eprintln!("[cysd] S1-QUIET supervisor.no-spawn: seat-line ledger not written ({err}) - the pane line as before");
+            false
+        }
+        cys::seat_lines::Routed::Deliver(_, None) => false,
+    }
+}
+
 fn notify_no_spawn(
     daemon: &Arc<Daemon>,
     st: &mut SupState,
@@ -2283,6 +2301,20 @@ fn notify_no_spawn(
     );
     // ★feed 는 **무조건**이다 — '조용히 사라지는 갈래 0' 의 하한선.
     daemon.push_feed_notification("bootstrap-fail", "부트 감독자 무산(팀 미기동)", &text, it.surface_id);
+    // ★S1-QUIET (RULING-S1-QUIET-01): for a head / CEO seat a why=expired notice needs no ruling (re-declaring is the resume
+    //   signal, as the line says) - it goes to the lane's seat-line ledger instead of the pane; the feed entry above stays. Any
+    //   other why (FIX 1 Q1), another seat, or a ledger that cannot be written -> the pane line as before.
+    if let Some(sid) = it.surface_id {
+        if no_spawn_ledgered(daemon, sid, &text, why) {
+            publish(
+                daemon,
+                "boot_supervisor.pane_notice_ledgered",
+                json!({"intent": it.id, "surface_id": sid, "why": why, "class": "supervisor.no-spawn",
+                       "note": "the head / CEO seat gets this notice from the seat-line ledger (cys lines), not the pane"}),
+            );
+            return;
+        }
+    }
     // pane 주입만 틱 예산에 걸린다(홍수 방지). 잘려도 feed·이벤트가 사실을 이미 남겼다.
     if *pane_budget == 0 {
         notify_capped_once(daemon, st, "pane_per_tick", why);
@@ -6346,6 +6378,11 @@ mod tests {
             .expect("선언 좌석");
         *s.agent_meta.lock().unwrap() = Some(("claude".into(), "/usr/local/bin/claude".into()));
         d.surfaces.lock().unwrap().insert(s.id, s.clone());
+        // ★S1-QUIET (RULING-S1-QUIET-01): a MASTER declarer's why=expired no-spawn notice goes to the seat-line ledger; for that
+        //   reason the pane line these H5 tests pin is the fallback when that ledger cannot be written - so the ledger path is
+        //   blocked here (a folder in its place). Other reasons go up anyway (FIX 1 Q1). The seat keeps role master. Done BEFORE
+        //   the settle sleep: it does not depend on it, and an assert after the sleep made every caller a wall-clock premise.
+        std::fs::create_dir_all(crate::state::state_dir(&d.socket_path).join(cys::seat_lines::LEDGER_FILE)).expect("block the seat-line ledger");
         std::thread::sleep(std::time::Duration::from_millis(400));
         crate::governance::h_paint(&s, screen);
         s
@@ -6361,6 +6398,66 @@ mod tests {
             .into_iter()
             .filter(|ev| ev["name"] == serde_json::json!("boot_supervisor.pane_notice_skipped"))
             .collect()
+    }
+
+    /// ★S1-QUIET BAR 1 (the seat-605 cell, wired): the no-spawn notice for the MASTER seat goes to the seat-line ledger - the feed
+    /// entry stays, no pane line is written, `pane_notice_ledgered` is published once; control: a non-master seat gets the pane
+    /// line as before.
+    #[test]
+    fn s1quiet_no_spawn_notice_for_the_master_seat_is_ledgered() {
+        let d = tmp_daemon("s1q-nospawn");
+        let s = h5_seat(&d, crate::governance::H_IDLE_SCREEN);
+        d.roles.lock().unwrap().insert("master".into(), s.id);
+        // h5_seat blocks the seat-line ledger (for the H5 pane-path tests); this case needs it writable
+        std::fs::remove_dir(crate::state::state_dir(&d.socket_path).join(cys::seat_lines::LEDGER_FILE)).unwrap();
+        let mut it = intent("s1q-nospawn-1");
+        it.surface_id = Some(s.id);
+        let mut st = SupState::default();
+        let mut budget = MAX_RETIRE_NOTIFY_PER_TICK;
+        notify_no_spawn(&d, &mut st, &it, "expired", &mut budget);
+        notify_no_spawn(&d, &mut st, &it, "expired", &mut budget); // latch: the second call does nothing
+        assert_eq!(h5_feed_fails(&d), 1, "the feed entry stays");
+        assert_eq!(crate::governance::h_ledger_count(&d, "supervisor"), 0, "a pane line was written to the master seat");
+        let rows = cys::seat_lines::read(&crate::state::state_dir(&d.socket_path), &Default::default()).unwrap().rows;
+        assert_eq!(rows.len(), 1, "one seat-line ledger row");
+        assert_eq!(rows[0].key, "supervisor.no-spawn");
+        assert!(rows[0].text.contains("why=expired"), "{}", rows[0].text);
+        let ev: Vec<_> = d.bus.tail(200).into_iter().filter(|e| e["name"] == serde_json::json!("boot_supervisor.pane_notice_ledgered")).collect();
+        assert_eq!(ev.len(), 1);
+        let _ = s.child.lock().unwrap().kill();
+        // control: the same master seat whose seat-line ledger cannot be written (h5_seat blocks it) keeps its pane line
+        let d2 = tmp_daemon("s1q-nospawn-ctl");
+        let s2 = h5_seat(&d2, crate::governance::H_IDLE_SCREEN);
+        d2.roles.lock().unwrap().insert("master".into(), s2.id);
+        let mut it2 = intent("s1q-nospawn-2");
+        it2.surface_id = Some(s2.id);
+        let mut st2 = SupState::default();
+        let mut budget2 = MAX_RETIRE_NOTIFY_PER_TICK;
+        notify_no_spawn(&d2, &mut st2, &it2, "expired", &mut budget2);
+        assert_eq!(crate::governance::h_ledger_count(&d2, "supervisor"), 1, "control: the pane line as before");
+        let _ = s2.child.lock().unwrap().kill();
+    }
+
+    /// ★S1-QUIET FIX 1 Q1 (gemini r1 M1(b)): only `why=expired` was approved for the ledger (RULING-S1-QUIET-01 bar 1, the seat-605
+    /// cell). Every other no-spawn reason is a team that did not start (spawn budget spent, schema mismatch, a stale claim ...) -
+    /// the master must see it: the pane line is written and nothing goes to the seat-line ledger, with the ledger WRITABLE.
+    #[test]
+    fn s1quiet_fix1_a_failed_no_spawn_for_the_master_seat_is_delivered() {
+        for why in ["attempts_exhausted", "claim_stale"] {
+            let d = tmp_daemon(&format!("s1q-fix1-{why}"));
+            let s = h5_seat(&d, crate::governance::H_IDLE_SCREEN);
+            d.roles.lock().unwrap().insert("master".into(), s.id);
+            std::fs::remove_dir(crate::state::state_dir(&d.socket_path).join(cys::seat_lines::LEDGER_FILE)).unwrap();
+            let mut it = intent(&format!("s1q-fix1-{why}"));
+            it.surface_id = Some(s.id);
+            let mut st = SupState::default();
+            let mut budget = MAX_RETIRE_NOTIFY_PER_TICK;
+            notify_no_spawn(&d, &mut st, &it, why, &mut budget);
+            let rows = cys::seat_lines::read(&crate::state::state_dir(&d.socket_path), &Default::default()).unwrap().rows;
+            let _ = s.child.lock().unwrap().kill();
+            assert!(rows.is_empty(), "why={why}: a failed team start was quieted into the seat-line ledger: {rows:?}");
+            assert_eq!(crate::governance::h_ledger_count(&d, "supervisor"), 1, "why={why}: the master's pane line");
+        }
     }
 
     /// [H5] 선언 좌석이 승인 창이면 통보의 pane 줄(원장 기록 + 주입)을 모두 생략하고 `pane_notice_skipped{intent,reason}`

@@ -1167,7 +1167,7 @@ def extract_warnings(report, counters=None, now=0, edge_cooldown=EDGE_COOLDOWN_S
             reasons_.append("ctx_60:%s" % roles)
         if pend:
             proles = ",".join("%s(fire=%s · %d분)" % (n.get("role", "?"), fid, age // 60) for n, fid, age, _p, _s in pend)
-            parts.append("%s clear 통보 미집행 %d분+ — CSO 집행 확인(`cys cycle-agent --fire <fire> --detach` · "
+            parts.append("%s clear 통보 미집행 %d분+ — CSO 집행 확인(`cys cycle-agent --fire <fire> --detach; echo \"rc=$?\"` · "
                          "손 집행도 --fire 필수)" % (proles, _CTX_FIRE_PENDING_ALERT_S // 60))
             reasons_.append("ctx_fire_pending:%s" % proles)
         warns.append(apply_policy({

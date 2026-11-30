@@ -115,6 +115,9 @@ pub fn spawn_writer(daemon_socket: PathBuf) -> Sender<LineRecord> {
             })
             .unwrap_or_default();
         let mut last_prune: Option<std::time::Instant> = None; // ★None=즉시 due(Instant 뺄셈 언더플로 panic 제거)
+        // S1-HOME A2: the owner's cap file lives beside the database (absent = nothing changes).
+        let cap_dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+        let mut cap_watch = CapWatch::default();
         let mut buf: Vec<LineRecord> = Vec::new();
         loop {
             // 첫 레코드는 블로킹 대기, 이후 1초 또는 200건까지 모아 배치
@@ -122,6 +125,7 @@ pub fn spawn_writer(daemon_socket: PathBuf) -> Sender<LineRecord> {
                 Ok(first) => buf.push(first),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     maybe_prune(&conn, &mut chains, &mut last_prune);
+                    maybe_cap(&conn, &cap_dir, &mut cap_watch);
                     continue;
                 }
                 Err(_) => return, // 데몬 종료
@@ -180,6 +184,7 @@ pub fn spawn_writer(daemon_socket: PathBuf) -> Sender<LineRecord> {
             }
             let _ = conn.execute_batch("COMMIT");
             maybe_prune(&conn, &mut chains, &mut last_prune);
+            maybe_cap(&conn, &cap_dir, &mut cap_watch);
         }
       }));
       if let Err(panic) = outcome {
@@ -219,6 +224,13 @@ fn maybe_prune(
         return;
     }
     let cutoff = crate::state::now_epoch() - days * 86400.0;
+    prune_before(conn, cutoff);
+    let _ = chains; // 메모리 체인 상태는 total 기준이라 prune과 무관 (anchor만 전진)
+}
+
+/// The age prune itself: every surface's lines older than `cutoff` (epoch s) are sealed into the surface's anchor and
+/// deleted, as an id-ordered prefix (chain integrity kept). Shared by the 30-day prune and the owner's cap (A2).
+fn prune_before(conn: &Connection, cutoff: f64) {
     let sids: Vec<u64> = match conn
         .prepare("SELECT DISTINCT surface_id FROM lines WHERE ts < ?1")
         .and_then(|mut s| {
@@ -281,9 +293,226 @@ fn maybe_prune(
             rusqlite::params![sid as i64, anchor_count as i64, hex(&anchor_hash)],
         );
         let _ = conn.execute_batch("COMMIT");
-        // 메모리 체인 상태는 total 기준이라 prune과 무관 (anchor만 전진)
-        let _ = chains;
     }
+}
+
+/// S1-HOME A2: the owner's screen-record cap for this lane - `<state dir>/recall-cap.json`, written ONLY by
+/// `javis_home.py apply A2 --yes` (removed by `undo`). Absent = nothing changes (the 30-day prune alone, as before).
+pub const CAP_FILE: &str = "recall-cap.json";
+pub const CAP_DONE_FILE: &str = "recall-cap.done.json";
+const CAP_LOOK_EVERY: Duration = Duration::from_secs(60);
+const CAP_PRUNE_EVERY: Duration = Duration::from_secs(6 * 3600);
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cap {
+    /// Days kept. The owner's GiB choice is turned into days by javis_home.py from the rate measured at that moment; the
+    /// daemon prunes by AGE only - a byte target here would cascade (deleting from the FTS index leaves delete markers, the
+    /// file does not shrink at once, and "still above the cap" would prune again and again).
+    pub retain_days: f64,
+    pub compact: bool,
+    /// The choice's own time stamp - a new choice is acted on at once and gets its own one-time compaction.
+    pub time: String,
+}
+
+pub fn read_cap(dir: &std::path::Path) -> Option<Cap> {
+    // INTEG-RUST-SAFEIO M1: read in the writer thread on every tick - never wait on a FIFO, never follow a link, never read
+    // a huge file whole (the shared start-path reader: O_NONBLOCK | O_NOFOLLOW, regular file only, capped).
+    let v: Value = serde_json::from_str(&cys::pack::read_start_meta(&dir.join(CAP_FILE)).text()?).ok()?;
+    let days = v.get("retain_days")?.as_f64()?;
+    if !(days.is_finite() && days >= 1.0) {
+        return None; // never below one day, never a broken value
+    }
+    Some(Cap {
+        retain_days: days,
+        compact: v.get("compact").and_then(Value::as_bool).unwrap_or(false),
+        time: v.get("time").and_then(Value::as_str).unwrap_or("").to_string(),
+    })
+}
+
+/// Lines deleted per transaction by the cap. Measured on a copy of a real lane (m/recall-cost-dept1.txt): a delete costs
+/// ~0.28 ms a line (the FTS delete trigger re-tokenises each line), so 10,000 lines hold the writer ~3 s; the owner's first
+/// cut of a large lane is worked off chunk by chunk between insert batches instead of holding the writer for hours.
+pub const CAP_CHUNK: usize = 10_000;
+
+/// State of the cap watcher inside the writer thread.
+#[derive(Default)]
+pub struct CapWatch {
+    last_look: Option<std::time::Instant>,
+    last_prune: Option<std::time::Instant>,
+    seen: Option<Cap>,
+    /// A cut is under way: the next call deletes the next chunk without waiting for the minute.
+    behind: Option<f64>,
+}
+
+/// One chunk of the cap's cut: the OLDEST lines in id order, at most `k`, all older than `cutoff`. A global id-order
+/// prefix holds, for every surface, exactly that surface's smallest ids - so each surface's deleted lines are an id
+/// prefix and are sealed into its anchor like the 30-day prune (chain integrity kept). Returns the lines deleted.
+/// Reads by rowid order only (no table scan). Limit: the writer stamps lines as it inserts them, so ids grow with time;
+/// an old-stamped line behind a newer one (a clock set back) stops the cut there and is left to the 30-day prune.
+/// FIX 1 H5 (codex-2 H-M5): EVERY statement of the chunk is checked inside ONE transaction - the reads, each anchor
+/// update and the delete; any failure rolls the whole chunk back (the transaction is dropped uncommitted), so an anchor
+/// moves only inside a successful commit. The count returned is the rows the DELETE actually removed, and it must equal the
+/// chunk sealed into the anchors - otherwise the chunk is rolled back too.
+fn prune_chunk(conn: &Connection, cutoff: f64, k: usize) -> rusqlite::Result<usize> {
+    use rusqlite::OptionalExtension;
+    let rows: Vec<(i64, i64, f64, String)> = {
+        let mut s = conn.prepare("SELECT id, surface_id, ts, line FROM lines ORDER BY id LIMIT ?1")?;
+        let v = s
+            .query_map([k as i64], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, f64>(2)?, r.get::<_, String>(3)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        v
+    };
+    let take: Vec<&(i64, i64, f64, String)> = rows.iter().take_while(|r| r.2 < cutoff).collect();
+    let Some(last) = take.last() else {
+        return Ok(0);
+    };
+    let max_id = last.0;
+    let mut per: std::collections::BTreeMap<i64, Vec<&str>> = std::collections::BTreeMap::new();
+    for r in &take {
+        per.entry(r.1).or_default().push(r.3.as_str());
+    }
+    let tx = conn.unchecked_transaction()?;
+    for (sid, lines) in &per {
+        let cur: Option<(i64, String)> = tx
+            .query_row("SELECT anchor_count, anchor_hash FROM chains WHERE surface_id=?1", [*sid], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })
+            .optional()?;
+        let (mut count, mut h) = cur.map(|(c, s)| (c as u64, unhex(&s).unwrap_or(GENESIS))).unwrap_or((0, GENESIS));
+        for l in lines {
+            h = hash_step(&h, l);
+            count += 1;
+        }
+        tx.execute(
+            "UPDATE chains SET anchor_count=?2, anchor_hash=?3 WHERE surface_id=?1",
+            rusqlite::params![*sid, count as i64, hex(&h)],
+        )?;
+    }
+    let deleted = tx.execute("DELETE FROM lines WHERE id<=?1", [max_id])?;
+    if deleted != take.len() {
+        return Err(rusqlite::Error::StatementChangedRows(deleted)); // dropped uncommitted = rolled back
+    }
+    tx.commit()?;
+    Ok(deleted)
+}
+
+/// Looks at the cap at most once a minute; starts a cut at once when the owner's choice is new or changed, then every
+/// 6 h; a cut under way goes on chunk by chunk (one chunk per writer pass). Compaction (`compact: true`) runs ONCE per
+/// choice after the cut, inside this writer thread - lines wait in the channel meanwhile, so none is lost; it needs free
+/// disk at least the file's size and is skipped (and recorded) otherwise.
+fn maybe_cap(conn: &Connection, dir: &std::path::Path, w: &mut CapWatch) {
+    if w.behind.is_some() && read_cap(dir) != w.seen {
+        // the owner undid or changed the choice during a cut: stop here and decide again now
+        w.behind = None;
+        w.last_look = None;
+    }
+    if let Some(cutoff) = w.behind {
+        match prune_chunk(conn, cutoff, CAP_CHUNK) {
+            Ok(n) if n < CAP_CHUNK => {
+                w.behind = None;
+                if let Some(cap) = w.seen.clone().filter(|c| c.compact && compaction_pending(dir, c)) {
+                    compact_once(conn, dir, &cap);
+                }
+            }
+            Ok(_) => {}
+            Err(e) => cap_chunk_failed(w, &e),
+        }
+        return;
+    }
+    if let Some(t) = w.last_look {
+        if t.elapsed() < CAP_LOOK_EVERY {
+            return;
+        }
+    }
+    w.last_look = Some(std::time::Instant::now());
+    let Some(cap) = read_cap(dir) else {
+        w.seen = None;
+        return;
+    };
+    let changed = w.seen.as_ref() != Some(&cap);
+    let due = w.last_prune.map(|t| t.elapsed() >= CAP_PRUNE_EVERY).unwrap_or(true);
+    if !(changed || due) {
+        return;
+    }
+    w.last_prune = Some(std::time::Instant::now());
+    let cutoff = crate::state::now_epoch() - cap.retain_days * 86400.0;
+    w.seen = Some(cap.clone());
+    match prune_chunk(conn, cutoff, CAP_CHUNK) {
+        Ok(n) if n == CAP_CHUNK => w.behind = Some(cutoff),
+        Ok(_) => {
+            if cap.compact && compaction_pending(dir, &cap) {
+                compact_once(conn, dir, &cap);
+            }
+        }
+        Err(e) => cap_chunk_failed(w, &e),
+    }
+}
+
+/// FIX 1 H5: a chunk that failed was rolled back whole - nothing was cut, no anchor moved. The watcher's progress is NOT
+/// advanced: it forgets the choice, so the next look (at most a minute later) acts on it again from the start, with one
+/// line per attempt in the daemon's log.
+fn cap_chunk_failed(w: &mut CapWatch, e: &rusqlite::Error) {
+    eprintln!("[recall] A2 cut: a chunk failed and was rolled back whole - retried at the next look: {e}");
+    w.behind = None;
+    w.seen = None;
+}
+
+fn compaction_pending(dir: &std::path::Path, cap: &Cap) -> bool {
+    // INTEG-RUST-SAFEIO M2: same reader as read_cap (unreadable = pending; the next record replaces the entry by rename).
+    let done: Option<Value> =
+        cys::pack::read_start_meta(&dir.join(CAP_DONE_FILE)).text().and_then(|s| serde_json::from_str(&s).ok());
+    done.and_then(|d| d.get("cap_time").and_then(Value::as_str).map(|t| t != cap.time)).unwrap_or(true)
+}
+
+fn compact_once(conn: &Connection, dir: &std::path::Path, cap: &Cap) {
+    let db = dir.join("transcripts.db");
+    let before = std::fs::metadata(&db).map(|m| m.len()).unwrap_or(0);
+    let free = free_bytes(dir);
+    let t0 = std::time::Instant::now();
+    let mut rec = json!({"cap_time": cap.time, "bytes_before": before, "free_before": free});
+    if free.map(|f| f < before + (1 << 30)).unwrap_or(true) {
+        rec["skipped"] = json!("free disk below the file's size + 1 GiB (or not measurable) - not compacted");
+    } else {
+        // Measured on copies of real lanes (m/recall-cost*.txt): VACUUM alone gives back little after a cut, because the
+        // FTS index keeps the deleted lines' entries until its segments are merged; 'optimize' merges them, then VACUUM
+        // returns the pages to the disk.
+        let r = conn.execute_batch(
+            "PRAGMA wal_checkpoint(TRUNCATE);
+             INSERT INTO lines_fts(lines_fts) VALUES('optimize');
+             VACUUM;
+             PRAGMA wal_checkpoint(TRUNCATE);",
+        );
+        rec["result"] = json!(match r {
+            Ok(()) => "compacted".to_string(),
+            Err(e) => format!("error: {e}"),
+        });
+        rec["bytes_after"] = json!(std::fs::metadata(&db).map(|m| m.len()).unwrap_or(0));
+    }
+    rec["secs"] = json!(t0.elapsed().as_secs_f64());
+    rec["at"] = json!(crate::state::now_epoch());
+    // INTEG-RUST-SAFEIO M3: an exclusive random temp (O_EXCL) + rename - a link, hard link or FIFO planted under any temp
+    // name is never opened, and a link at the done name is replaced, not followed.
+    let _ = cys::atomic_write_bytes(&dir.join(CAP_DONE_FILE), (rec.to_string() + "\n").as_bytes());
+    eprintln!("[recall] A2 compaction: {rec}");
+}
+
+#[cfg(unix)]
+fn free_bytes(dir: &std::path::Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    // SAFETY: statvfs fills the zeroed struct; c is a valid NUL-terminated path.
+    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut s) } != 0 {
+        return None;
+    }
+    Some(s.f_bavail as u64 * s.f_frsize as u64)
+}
+
+#[cfg(not(unix))]
+fn free_bytes(_dir: &std::path::Path) -> Option<u64> {
+    None // not measured on Windows: compaction is skipped and recorded so
 }
 
 /// T4-18 attest pin: 평가자(master)가 외부(SESSION_STATE 등)에 보관할 (count, hash).
@@ -1454,5 +1683,340 @@ mod tests {
 
         let _ = std::fs::remove_file(&db_dst);
         let _ = std::fs::remove_file(&path);
+    }
+
+    // ─── S1-HOME A2: the owner's screen-record cap ───
+
+    fn cap_dir(tag: u32) -> (PathBuf, Connection) {
+        let dir = std::env::temp_dir().join(format!("cys_recall_cap_{}_{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = open_db(&dir.join("transcripts.db")).expect("open cap db");
+        (dir, conn)
+    }
+
+    fn put(conn: &Connection, sid: i64, ts: f64, line: &str) {
+        conn.execute("INSERT INTO lines(ts,surface_id,role,title,line) VALUES (?1,?2,NULL,NULL,?3)",
+                     rusqlite::params![ts, sid, line])
+            .unwrap();
+    }
+
+    fn lines_of(conn: &Connection) -> Vec<String> {
+        let mut st = conn.prepare("SELECT line FROM lines ORDER BY id").unwrap();
+        st.query_map([], |r| r.get::<_, String>(0)).unwrap().filter_map(|r| r.ok()).collect()
+    }
+
+    #[test]
+    fn recall_cap_reads_only_a_sane_choice() {
+        let (dir, _c) = cap_dir(line!());
+        assert_eq!(read_cap(&dir), None, "no file = no cap");
+        for bad in ["{not json", r#"{"retain_days": 0.5}"#, r#"{"retain_days": "7"}"#, r#"{"max_bytes": 1}"#] {
+            std::fs::write(dir.join(CAP_FILE), bad).unwrap();
+            assert_eq!(read_cap(&dir), None, "{bad}");
+        }
+        std::fs::write(dir.join(CAP_FILE), r#"{"retain_days": 7.5, "compact": true, "time": "t1"}"#).unwrap();
+        assert_eq!(read_cap(&dir), Some(Cap { retain_days: 7.5, compact: true, time: "t1".into() }));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The cap prunes by the owner's days, seals the anchor like the 30-day prune, and does nothing without a choice.
+    #[test]
+    fn recall_cap_prunes_by_the_owners_days_and_seals_the_anchor() {
+        let (dir, conn) = cap_dir(line!());
+        let now = crate::state::now_epoch();
+        put(&conn, 5, now - 10.0 * 86400.0, "old0");
+        put(&conn, 5, now - 9.0 * 86400.0, "old1");
+        put(&conn, 5, now - 1.0 * 86400.0, "new0");
+        put(&conn, 5, now, "new1");
+        let mut total = GENESIS;
+        for l in ["old0", "old1", "new0", "new1"] {
+            total = hash_step(&total, l);
+        }
+        conn.execute("INSERT INTO chains(surface_id,line_count,hash) VALUES (5,4,?1)", [hex(&total)]).unwrap();
+        let mut w = CapWatch::default();
+        maybe_cap(&conn, &dir, &mut w);
+        assert_eq!(lines_of(&conn).len(), 4, "no choice file: nothing changes");
+        std::fs::write(dir.join(CAP_FILE), r#"{"retain_days": 2, "time": "t1"}"#).unwrap();
+        maybe_cap(&conn, &dir, &mut w);
+        assert_eq!(lines_of(&conn).len(), 4, "looked less than a minute ago: not yet");
+        w.last_look = None;
+        maybe_cap(&conn, &dir, &mut w);
+        assert_eq!(lines_of(&conn), vec!["new0".to_string(), "new1".to_string()]);
+        let (count, h): (i64, String) = conn
+            .query_row("SELECT anchor_count, anchor_hash FROM chains WHERE surface_id=5", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        let mut want = GENESIS;
+        for l in ["old0", "old1"] {
+            want = hash_step(&want, l);
+        }
+        assert_eq!((count, unhex(&h)), (2, Some(want)), "the pruned prefix is sealed into the anchor");
+        // the invariant of the 30-day prune holds for the cap too: anchor + what is left = the total chain
+        let mut re = want;
+        for l in ["new0", "new1"] {
+            re = hash_step(&re, l);
+        }
+        assert_eq!(re, total);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A NEW choice is acted on at once (no 6 h wait); the same choice is not re-pruned within 6 h.
+    #[test]
+    fn recall_cap_acts_on_a_new_choice_at_once() {
+        let (dir, conn) = cap_dir(line!());
+        let now = crate::state::now_epoch();
+        put(&conn, 1, now - 5.0 * 86400.0, "d5");
+        put(&conn, 1, now - 3.0 * 86400.0, "d3");
+        put(&conn, 1, now, "d0");
+        std::fs::write(dir.join(CAP_FILE), r#"{"retain_days": 4, "time": "t1"}"#).unwrap();
+        let mut w = CapWatch::default();
+        maybe_cap(&conn, &dir, &mut w);
+        assert_eq!(lines_of(&conn), vec!["d3".to_string(), "d0".to_string()]);
+        std::fs::write(dir.join(CAP_FILE), r#"{"retain_days": 2, "time": "t2"}"#).unwrap();
+        w.last_look = None;
+        maybe_cap(&conn, &dir, &mut w);
+        assert_eq!(lines_of(&conn), vec!["d0".to_string()], "the changed choice is acted on at once");
+        put(&conn, 1, now - 3.0 * 86400.0, "late");
+        w.last_look = None;
+        maybe_cap(&conn, &dir, &mut w);
+        assert_eq!(lines_of(&conn).len(), 2, "same choice, within 6 h: no new prune");
+        std::fs::remove_file(dir.join(CAP_FILE)).unwrap();
+        w.last_look = None;
+        maybe_cap(&conn, &dir, &mut w);
+        assert!(w.seen.is_none(), "undo: the choice is gone");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Compaction runs ONCE per choice and records itself; the file is not larger after it.
+    #[test]
+    fn recall_cap_compacts_once_per_choice() {
+        let (dir, conn) = cap_dir(line!());
+        let now = crate::state::now_epoch();
+        let filler = "x".repeat(2000);
+        for i in 0..400 {
+            put(&conn, 2, now - 20.0 * 86400.0, &format!("{i}{filler}"));
+        }
+        put(&conn, 2, now, "keep");
+        let db = dir.join("transcripts.db");
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        let before = std::fs::metadata(&db).unwrap().len();
+        std::fs::write(dir.join(CAP_FILE), r#"{"retain_days": 1, "compact": true, "time": "c1"}"#).unwrap();
+        let mut w = CapWatch::default();
+        maybe_cap(&conn, &dir, &mut w);
+        assert_eq!(lines_of(&conn), vec!["keep".to_string()]);
+        let done: Value = serde_json::from_str(&std::fs::read_to_string(dir.join(CAP_DONE_FILE)).unwrap()).unwrap();
+        assert_eq!(done["cap_time"], "c1");
+        if done.get("skipped").is_none() {
+            assert_eq!(done["result"], "compacted", "{done}");
+            assert!(std::fs::metadata(&db).unwrap().len() < before, "the file shrank: {done}");
+        }
+        assert!(!compaction_pending(&dir, &read_cap(&dir).unwrap()), "done for this choice");
+        std::fs::write(dir.join(CAP_FILE), r#"{"retain_days": 1, "compact": true, "time": "c2"}"#).unwrap();
+        assert!(compaction_pending(&dir, &read_cap(&dir).unwrap()), "a new choice gets its own compaction");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// INTEG-RUST-SAFEIO M1 / M2 (rust census REPORT s3): both cap files are read in the transcript writer thread on every
+    /// tick. A FIFO planted at either one must not stop that thread: the read returns (absent / unreadable = no cap, or
+    /// pending) instead of waiting in open(2). Each read runs on a helper thread so a blocked read fails the cell.
+    #[cfg(unix)]
+    #[test]
+    fn rsafe_m1_m2_cap_reads_never_wait_on_a_fifo() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::OpenOptionsExt;
+        let (dir, _c) = cap_dir(line!());
+        for name in [CAP_FILE, CAP_DONE_FILE] {
+            let p = dir.join(name);
+            let c = std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0, "mkfifo {name}");
+            let (d, is_cap) = (dir.clone(), name == CAP_FILE);
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let cap = Cap { retain_days: 1.0, compact: true, time: "t".into() };
+                let _ = tx.send(if is_cap { format!("{:?}", read_cap(&d)) } else { format!("{}", compaction_pending(&d, &cap)) });
+            });
+            // wallclock: guard - a read blocked on the FIFO never returns; 2 s only tells blocked from returned
+            let got = rx.recv_timeout(Duration::from_secs(2));
+            if got.is_err() {
+                // release the stuck reader (a writer open lets its open(2) return) so the helper thread ends
+                let _ = std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&p);
+            }
+            assert!(got.is_ok(), "{name}: the read waited on a FIFO for 2 s - the writer thread would stop storing lines");
+            std::fs::remove_file(&p).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// M1: the cap file is a state file like the ledgers - a link planted there (for example into another lane's state) is
+    /// not the owner's choice and is not followed.
+    #[cfg(unix)]
+    #[test]
+    fn rsafe_m1_a_linked_cap_file_is_not_followed() {
+        let (dir, _c) = cap_dir(line!());
+        let elsewhere = dir.join("elsewhere-cap.json");
+        std::fs::write(&elsewhere, r#"{"retain_days": 3, "compact": false, "time": "x"}"#).unwrap();
+        assert!(read_cap_for_test(&elsewhere).is_some(), "control: the same bytes as a plain cap file are a sane choice");
+        std::os::unix::fs::symlink(&elsewhere, dir.join(CAP_FILE)).unwrap();
+        assert_eq!(read_cap(&dir), None, "a link at the cap file was followed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn read_cap_for_test(file: &std::path::Path) -> Option<Cap> {
+        let d = file.parent().unwrap().join("ctl");
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::copy(file, d.join(CAP_FILE)).unwrap();
+        let r = read_cap(&d);
+        let _ = std::fs::remove_dir_all(&d);
+        r
+    }
+
+    /// M3: the done record was written through the predictable name `.recall-cap.done.json.<pid>.tmp` with fs::write, which
+    /// follows a planted link (truncating its target anywhere the user can write) and writes through a hard link. The
+    /// record must never touch what is planted there, and the done file must end as a plain file holding this choice.
+    #[cfg(unix)]
+    #[test]
+    fn rsafe_m3_done_record_never_writes_through_a_planted_temp() {
+        let (dir, conn) = cap_dir(line!());
+        let outside = std::env::temp_dir().join(format!("cys_recall_cap_outside_{}_{}", std::process::id(), line!()));
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(&outside).unwrap();
+        let old_tmp = dir.join(format!(".{CAP_DONE_FILE}.{}.tmp", std::process::id()));
+        let cases: [(&str, &str); 2] = [("symlink", "m3-link"), ("hard link", "m3-hard")];
+        for (kind, time) in cases {
+            let victim = outside.join(format!("{time}.txt"));
+            std::fs::write(&victim, "the owner's bytes").unwrap();
+            let _ = std::fs::remove_file(&old_tmp);
+            let _ = std::fs::remove_file(dir.join(CAP_DONE_FILE));
+            if kind == "symlink" {
+                std::os::unix::fs::symlink(&victim, &old_tmp).unwrap();
+            } else {
+                std::fs::hard_link(&victim, &old_tmp).unwrap();
+            }
+            compact_once(&conn, &dir, &Cap { retain_days: 1.0, compact: true, time: time.into() });
+            assert_eq!(std::fs::read_to_string(&victim).unwrap(), "the owner's bytes", "{kind}: the planted target was written");
+            let m = std::fs::symlink_metadata(dir.join(CAP_DONE_FILE)).expect("done file");
+            assert!(m.file_type().is_file(), "{kind}: the done file is not a plain file");
+            let done: Value = serde_json::from_str(&std::fs::read_to_string(dir.join(CAP_DONE_FILE)).unwrap()).unwrap();
+            assert_eq!(done["cap_time"], time, "{kind}: {done}");
+        }
+        let _ = std::fs::remove_dir_all(&outside);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A chunk is a global id-order prefix of OLD lines: each surface loses an id prefix, sealed into its anchor; the cut
+    /// stops at the first line that is not older than the cutoff.
+    #[test]
+    fn recall_cap_chunks_keep_every_surface_chain_whole() {
+        let (dir, conn) = cap_dir(line!());
+        let now = crate::state::now_epoch();
+        let plan = [(1, 9.0, "a0"), (2, 9.0, "b0"), (1, 8.0, "a1"), (2, 8.0, "b1"), (1, 7.0, "a2"), (1, 0.0, "a3"),
+                    (2, 0.0, "b2")];
+        let mut total = std::collections::HashMap::new();
+        for (sid, days, l) in plan {
+            put(&conn, sid, now - days * 86400.0, l);
+            let h = total.entry(sid).or_insert(GENESIS);
+            *h = hash_step(h, l);
+        }
+        conn.execute("INSERT INTO chains(surface_id,line_count,hash) VALUES (1,4,?1)", [hex(&total[&1])]).unwrap();
+        conn.execute("INSERT INTO chains(surface_id,line_count,hash) VALUES (2,3,?1)", [hex(&total[&2])]).unwrap();
+        let cutoff = now - 2.0 * 86400.0;
+        assert_eq!(prune_chunk(&conn, cutoff, 3).unwrap(), 3);
+        assert_eq!(lines_of(&conn), vec!["b1", "a2", "a3", "b2"]);
+        assert_eq!(prune_chunk(&conn, cutoff, 3).unwrap(), 2, "the cut stops at the first new line");
+        assert_eq!(lines_of(&conn), vec!["a3", "b2"]);
+        assert_eq!(prune_chunk(&conn, cutoff, 3).unwrap(), 0);
+        for (sid, kept) in [(1i64, "a3"), (2, "b2")] {
+            let (n, h): (i64, String) = conn
+                .query_row("SELECT anchor_count, anchor_hash FROM chains WHERE surface_id=?1", [sid], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .unwrap();
+            let re = hash_step(&unhex(&h).unwrap(), kept);
+            assert_eq!(re, total[&sid], "surface {sid}: anchor + what is left = the total chain");
+            assert_eq!(n, if sid == 1 { 3 } else { 2 });
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A cut larger than one chunk goes on in the next writer pass, without waiting a minute; an undo stops it.
+    #[test]
+    fn recall_cap_cut_goes_on_chunk_by_chunk_and_stops_on_undo() {
+        let (dir, conn) = cap_dir(line!());
+        let now = crate::state::now_epoch();
+        conn.execute_batch("BEGIN").unwrap();
+        for i in 0..(CAP_CHUNK + 5) {
+            put(&conn, 3, now - 5.0 * 86400.0, &format!("o{i}"));
+        }
+        put(&conn, 3, now, "keep");
+        conn.execute_batch("COMMIT").unwrap();
+        std::fs::write(dir.join(CAP_FILE), r#"{"retain_days": 2, "time": "k1"}"#).unwrap();
+        let mut w = CapWatch::default();
+        maybe_cap(&conn, &dir, &mut w);
+        assert_eq!(lines_of(&conn).len(), 6, "one chunk of {CAP_CHUNK} in the first pass");
+        assert!(w.behind.is_some());
+        maybe_cap(&conn, &dir, &mut w);
+        assert_eq!(lines_of(&conn), vec!["keep".to_string()], "the rest in the next pass, no minute's wait");
+        assert!(w.behind.is_none());
+        // undo during a cut stops it (ids grow with time: the old lines must come first, as they do in the writer)
+        conn.execute("DELETE FROM lines", []).unwrap();
+        for i in 0..(CAP_CHUNK + 5) {
+            put(&conn, 3, now - 5.0 * 86400.0, &format!("p{i}"));
+        }
+        std::fs::write(dir.join(CAP_FILE), r#"{"retain_days": 2, "time": "k2"}"#).unwrap();
+        w.last_look = None;
+        maybe_cap(&conn, &dir, &mut w);
+        assert!(w.behind.is_some());
+        let left = lines_of(&conn).len();
+        std::fs::remove_file(dir.join(CAP_FILE)).unwrap();
+        maybe_cap(&conn, &dir, &mut w);
+        assert!(w.behind.is_none() && w.seen.is_none(), "undo stops the cut");
+        assert_eq!(lines_of(&conn).len(), left, "no further line deleted after the undo");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The file name the daemon reads is the one javis_home.py writes.
+    #[test]
+    fn recall_cap_file_is_the_one_javis_home_writes() {
+        let py = include_str!("../../../cysjavis-pack/bin/javis_home.py");
+        assert!(py.contains(&format!("CAP_FILE = \"{CAP_FILE}\"")));
+        assert!(py.contains("\"retain_days\""));
+    }
+
+    /// FIX 1 H5 (codex-2 H-M5): every statement of a chunk is checked; a failed DELETE rolls the WHOLE chunk back - the
+    /// anchor does not move, nothing is reported as deleted, the chain stays whole - and the next pass can cut normally.
+    /// The fault is injected the way codex-2's harness did: a trigger that ABORTs the delete.
+    #[test]
+    fn recall_cap_failed_delete_rolls_the_chunk_back() {
+        let (dir, conn) = cap_dir(line!());
+        let now = crate::state::now_epoch();
+        put(&conn, 5, now - 10.0 * 86400.0, "old0");
+        put(&conn, 5, now - 9.0 * 86400.0, "old1");
+        put(&conn, 5, now, "new0");
+        let mut total = GENESIS;
+        for l in ["old0", "old1", "new0"] {
+            total = hash_step(&total, l);
+        }
+        conn.execute("INSERT INTO chains(surface_id,line_count,hash) VALUES (5,3,?1)", [hex(&total)]).unwrap();
+        conn.execute_batch("CREATE TEMP TRIGGER t5a_fail BEFORE DELETE ON lines BEGIN SELECT RAISE(ABORT, 'injected'); END;")
+            .unwrap();
+        let cutoff = now - 5.0 * 86400.0;
+        let anchor = |c: &Connection| -> (i64, String) {
+            c.query_row("SELECT anchor_count, anchor_hash FROM chains WHERE surface_id=5", [], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+        };
+        let r = prune_chunk(&conn, cutoff, 10);
+        assert!(r.is_err(), "a failed delete is an error, never a count: {r:?}");
+        assert_eq!(lines_of(&conn).len(), 3, "nothing deleted");
+        assert_eq!(anchor(&conn), (0, String::new()), "the anchor did not move");
+        conn.execute_batch("DROP TRIGGER t5a_fail;").unwrap();
+        assert_eq!(prune_chunk(&conn, cutoff, 10).unwrap(), 2, "control: the same chunk cuts once the fault is gone");
+        let (count, h) = anchor(&conn);
+        let mut want = GENESIS;
+        for l in ["old0", "old1"] {
+            want = hash_step(&want, l);
+        }
+        assert_eq!((count, unhex(&h)), (2, Some(want)));
+        assert_eq!(hash_step(&want, "new0"), total, "anchor + what is left = the whole chain");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -11916,6 +11916,18 @@ pub(crate) fn deliver_head_locked(
         if let Some(reason) = slash_admission {
             extra["slash_command_admission"] = json!(reason);
         }
+        // 13c (TICKET-S1-RULES-13bc (ii)): a seat-to-seat line (the sender is a seat - `from` is a surface ref) carries its
+        //   Hangul share. RECORD only: nothing here blocks, delays or rewrites the delivery. Owner-typed lines never come
+        //   through the queue; a label sender (CLI, schedule) is not a seat and gets no field.
+        if from_surface.is_some() {
+            extra["hangul_share"] = json!(crate::delivery::hangul_share(&texts));
+            // 13c FIX 1 carry (gemini m4): a merged digest records each part's own share as well (same record-only rule).
+            if let Some(arr) = extra["digest_parts"].as_array_mut() {
+                for (part, e) in arr.iter_mut().zip(merged.iter()) {
+                    part["hangul_share"] = json!(crate::delivery::hangul_share(std::slice::from_ref(&e.text)));
+                }
+            }
+        }
         crate::delivery::record_audited_with(
             daemon,
             s.id,
@@ -14027,6 +14039,9 @@ fn deliver_queued(
         if s.queue_completion_pending.swap(false, Ordering::AcqRel) {
             starve_alerted.remove(&s.id); // terminal submission, never a mere handoff
         }
+        // ★ADD-EMPTYDRAFT(0.15.2) E3 — nothing queued but a count is left: the walk below never reaches the stale reset for
+        // this seat, so a count left by dialog keys on an empty composer stayed until a person pressed Ctrl-U.
+        reset_stale_count_on_idle_seat(daemon, &s, quiet, quiesce_hold, &tick_defs);
         // ★G1(W2-D): 머리 스냅샷 — 빈 큐는 어느 분기에서도 할 일이 없다(depth 경보는
         // depth≥임계≥1, 기아 경보는 머리 존재가 전제 — 관측 동등·무회귀). 락은 순간 보유.
         // 스냅샷과 실제 배달(deliver_head_locked) 사이 머리가 바뀌는 창은 clear(drain·
@@ -14301,6 +14316,39 @@ fn deliver_queued(
 /// 실행 흐름은 하나다(태스크 1개). 이것이 깨지면 두 흐름이 커서를 서로 덮어써 특정 좌석이
 /// 영구히 배달을 잃는다(관측상 dead pane).
 static QUEUE_SEAT_CURSOR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// ★ADD-EMPTYDRAFT(0.15.2) E3 — [`maybe_reset_stale_pending_input`] for a seat with an **empty queue** (the queue walk
+/// reaches that function only for a queued seat). Same conditions and quiet window, plus three refusals: only a live agent
+/// seat, never inside a cycle's quiescing window (the cycle is typing), never while a paste is open. Writes nothing to the
+/// pane; the only change is the count (`queue.input_pending_reset`).
+fn reset_stale_count_on_idle_seat(
+    daemon: &Arc<Daemon>,
+    s: &Arc<crate::state::Surface>,
+    quiet: u64,
+    quiesce_hold: u64,
+    tick_defs: &dyn Fn() -> Arc<(serde_json::Value, serde_json::Value)>,
+) {
+    if s.pending_input_bytes.load(Ordering::Relaxed) == 0
+        || !s.pending_queue.lock().unwrap().is_empty()
+        || !crate::alert_route::seat_is_agent_backed(s)
+    {
+        return;
+    }
+    if quiescing_since_and_age(daemon, s).is_some_and(|(_, age)| quiesce_hold_active(Some(age), quiesce_hold)) {
+        return;
+    }
+    {
+        let st = s.pending_input.lock().unwrap_or_else(|e| e.into_inner());
+        if st.in_paste && st.paste_opened_at.is_some_and(|t| t.elapsed().as_secs() < PASTE_OPEN_TTL_SECS) {
+            return;
+        }
+    }
+    let Some((markers, placeholder)) = surface_prompt_marker(s, &tick_defs()) else {
+        return;
+    };
+    let obs = observe_prompt(s, &markers);
+    maybe_reset_stale_pending_input(daemon, s, &obs, quiet, &obs.marker, placeholder.as_deref());
+}
 
 /// ★(0.14.31 · WP-5 B-2②) stale `pending_input_bytes` 리셋 — 조건 전부 AND:
 ///   · 계수 > 0 ∧ 커서행에 마커가 있고 커서 앞이 공백뿐(화면상 빈 입력줄) ∧ 출력 정적 ≥ quiet
@@ -19198,6 +19246,100 @@ mod tests {
         kill_job_seat(&s, job);
     }
 
+    // ─────────── ★ADD-EMPTYDRAFT(0.15.2) E3 — a stale count on an EMPTY composer clears even when nothing is queued ───────────
+    // The stale reset ran only inside the queue walk, so a count left by dialog keys on a seat with an empty queue never cleared:
+    // direct sends were refused and `cycle-agent` read a human draft (`human_bytes > 0`) until a person pressed Ctrl-U.
+
+    /// A claude seat with an EMPTY queue and the count that dialog keys (Down, Space, then Esc to close) leave behind.
+    fn emptydraft_seat(tag: &str) -> (Arc<Daemon>, Arc<crate::state::Surface>) {
+        let (daemon, s) = marker_seat(tag);
+        s.pending_queue.lock().unwrap().clear();
+        for chunk in [&b"\x1b[B"[..], b" ", b"\x1b"] {
+            s.apply_pending_input(chunk, InputOrigin::Human);
+        }
+        assert!(s.pending_input_bytes.load(AtomicOrdering::Relaxed) > 0, "premise: dialog keys leave a count");
+        (daemon, s)
+    }
+
+    /// Two ticks across the stale window without sleeping: the first stamps, the stamp is back-dated, the second judges.
+    fn emptydraft_two_ticks(daemon: &Arc<Daemon>, s: &Arc<crate::state::Surface>) -> u64 {
+        quiet_since(s, 10);
+        tick(daemon);
+        if let Some(stamp) = s.pending_input_stale.lock().unwrap().as_mut() {
+            stamp.2 -= std::time::Duration::from_secs(10);
+        }
+        quiet_since(s, 10);
+        tick(daemon);
+        s.pending_input_bytes.load(AtomicOrdering::Relaxed)
+    }
+
+    fn emptydraft_resets(daemon: &Arc<Daemon>) -> usize {
+        daemon.bus.tail(80).into_iter().filter(|ev| ev["name"] == "queue.input_pending_reset").count()
+    }
+
+    #[test]
+    fn emptydraft_idle_seat_stale_count_resets_on_an_empty_composer() {
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let pack = empty_pack_dir("ed-empty");
+        let _env = QueueEnvGuard::set(&[("CYS_PACK_DIR", pack.to_str().unwrap()), ("CYS_QUEUE_QUIET_SECS", "1")]);
+        let (daemon, s) = emptydraft_seat("ed-empty");
+        paint_prompt(&s, "", "");
+        assert_eq!(emptydraft_two_ticks(&daemon, &s), 0, "empty composer + quiet: the stale count must clear with an empty queue");
+        assert_eq!(s.pending_input.lock().unwrap().human, 0, "the human share clears too (cycle-agent reads it)");
+        assert_eq!(emptydraft_resets(&daemon), 1);
+    }
+
+    /// The grey next-input suggestion (all dim) is not a draft (D1, measured platforms only).
+    #[cfg(unix)]
+    #[test]
+    fn emptydraft_idle_seat_stale_count_resets_beside_a_dim_suggestion() {
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let pack = empty_pack_dir("ed-dim");
+        let _env = QueueEnvGuard::set(&[("CYS_PACK_DIR", pack.to_str().unwrap()), ("CYS_QUEUE_QUIET_SECS", "1")]);
+        let (daemon, s) = emptydraft_seat("ed-dim");
+        paint_prompt_dim(&s, "", "run the tests next");
+        assert_eq!(emptydraft_two_ticks(&daemon, &s), 0, "a dim suggestion beside the stale count must not keep it");
+    }
+
+    #[test]
+    fn emptydraft_idle_reset_keeps_every_real_draft_and_closed_windows() {
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let pack = empty_pack_dir("ed-keep");
+        let _env = QueueEnvGuard::set(&[("CYS_PACK_DIR", pack.to_str().unwrap()), ("CYS_QUEUE_QUIET_SECS", "1")]);
+        type Setup = fn(&Arc<crate::state::Surface>);
+        let cases: [(&str, Setup); 6] = [
+            ("one typed character", |s| paint_prompt(s, "4", "")),
+            ("plain text after a Home-moved cursor", |s| paint_prompt(s, "", "4")),
+            ("no composer row (a dialog is open)", |s| {
+                s.parser.lock().unwrap_or_else(|e| e.into_inner()).process(b"\x1b[2J\x1b[H  Settings   Status   Config\r\n");
+            }),
+            ("quiescing window (a cycle is typing)", |s| {
+                *s.agent_status.lock().unwrap() = Some(crate::state::AgentStatus {
+                    state: "quiescing".into(),
+                    context_pct: None,
+                    task: None,
+                    updated_at: now_epoch(),
+                });
+                paint_prompt(s, "", "");
+            }),
+            ("the agent has exited", |s| {
+                s.agent_exit_notified.store(true, AtomicOrdering::Relaxed);
+                paint_prompt(s, "", "");
+            }),
+            ("a paste is still open", |s| {
+                s.apply_pending_input(b"\x1b[200~abc", InputOrigin::Human);
+                paint_prompt(s, "", "");
+            }),
+        ];
+        for (i, (why, setup)) in cases.into_iter().enumerate() {
+            let (daemon, s) = emptydraft_seat(&format!("ed-keep-{i}"));
+            setup(&s);
+            let before = s.pending_input_bytes.load(AtomicOrdering::Relaxed);
+            assert_eq!(emptydraft_two_ticks(&daemon, &s), before, "{why}: the count must stay");
+            assert_eq!(emptydraft_resets(&daemon), 0, "{why}: no reset event");
+        }
+    }
+
     // ─────────── ★RQFIX 1부(0.14.43 · 리뷰 B-1·I-2): v3 는 "살아 있는 에이전트 TUI" 좌석에만 — 좌석 표식 `lone_key_exempt` ───────────
     //
     // 결함(적대 검증 B-1 · zsh 5.9 실측): v3 를 프로세스 전역으로 적용하자 맨 셸 좌석의 단독 Esc 도 0 으로 세어졌다. 맨 셸 줄 편집기는 단독 ESC 를 Meta 조합의
@@ -21849,6 +21991,100 @@ mod tests {
         super::composer_verdict(&super::observe_prompt(s, &["❯".to_string()]), None)
     }
 
+    // ===== ★INTEG-LABELLED-BORDER (F1b · integration item 14 · CEO A1123): a session label in the composer's top border
+    //   (`claude -n <name>`, a branch "<name> (Branch)", a task title) must not turn an idle composer into a human draft (the
+    //   head seat's queue waited 09:39-14:14 on 2026-11-25). Screens captured with surface.read_text from scratch
+    //   `claude --bare` seats (cysd 0.15.1 rig; round/_evidence/INTEG-LABELLED-BORDER/fixtures). Each specimen repaints the
+    //   captured screen into a seat of the captured size and draws the composer row as the CLI draws it (a plain-text
+    //   capture does not keep the dim attribute of a suggestion). =====
+    const LB_C1: &str = include_str!("fixtures/labelled_border/c1-label-login-echo.txt");
+    const LB_C2: &str = include_str!("fixtures/labelled_border/c2-label-branch-echo.txt");
+    const LB_C3: &str = include_str!("fixtures/labelled_border/c3-nolabel-echo.txt");
+    const LB_C4: &str = include_str!("fixtures/labelled_border/c4-605-shape.txt");
+    const LB_C8: &str = include_str!("fixtures/labelled_border/c8-label-korean-echo.txt");
+    const LB_GHOST: &str = "Resend your message to try again";
+
+    fn lb_seat(tag: &str, rows: u16) -> (Arc<Daemon>, Arc<crate::state::Surface>) {
+        let daemon = drill_daemon(tag);
+        let s = daemon.create_surface(None, Some("sleep 30".into()), None, None, rows, 117).expect("create surface");
+        daemon.surfaces.lock().unwrap().insert(s.id, s.clone());
+        *s.agent_meta.lock().unwrap() = Some(("claude".to_string(), "worker".to_string()));
+        p1_measured(&s);
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        (daemon, s)
+    }
+
+    /// Paints a captured screen; its composer row (the last row starting with the marker) is redrawn as `❯\u{a0}` + `typed`
+    /// before the cursor + `after` behind it (dim = a suggestion: first glyph reversed as the drawn cursor, the rest SGR 2).
+    fn lb_paint(s: &Arc<crate::state::Surface>, screen: &str, typed: &str, after: &str, dim: bool) {
+        let mut lines: Vec<String> = screen.lines().map(str::to_string).collect();
+        let m = lines.iter().rposition(|l| l.starts_with('❯')).expect("a composer row");
+        let tail = if after.is_empty() {
+            String::new()
+        } else if dim {
+            let mut cs = after.chars();
+            let first = cs.next().unwrap();
+            let rest: String = cs.collect();
+            format!("\x1b[7m{first}\x1b[27m\x1b[2m{rest}\x1b[22m")
+        } else {
+            after.to_string()
+        };
+        lines[m] = format!("❯\u{a0}{typed}{tail}");
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        paint_screen(s, &refs, m as u16, (2 + typed.chars().count()) as u16, false);
+    }
+
+    /// The bar: the three label cells + the 605 shape (60 rows) + a Korean task label read as composer found, not a draft,
+    /// 0 human bytes, and the machine-direct draft hold does not hold (delivery is not blocked). RED at the old rule
+    /// (verdict Draft, hold Some(Draft) - the product's own reading of these screens, measured: fixtures/*.composer.json).
+    #[test]
+    fn lb_idle_composer_under_a_labelled_border_is_not_a_draft() {
+        use super::ComposerVerdict as V;
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let pack = empty_pack_dir("lb-idle");
+        let _env = QueueEnvGuard::set(&[("CYS_PACK_DIR", pack.to_str().unwrap())]);
+        let axes = super::MachineHoldAxes { draft: true, ..super::MachineHoldAxes::NONE };
+        let cells: [(&str, &str, u16, &str, V); 5] = [
+            ("c1 session label", LB_C1, 62, LB_GHOST, V::Suggestion),
+            ("c2 (Branch) label", LB_C2, 62, LB_GHOST, V::Suggestion),
+            ("c4 the 605 shape", LB_C4, 60, LB_GHOST, V::Suggestion),
+            ("c8 Korean task label", LB_C8, 62, "", V::Empty),
+            ("c3 control: no label", LB_C3, 62, LB_GHOST, V::Suggestion),
+        ];
+        for (i, (name, scr, rows, ghost, want)) in cells.into_iter().enumerate() {
+            let (daemon, s) = lb_seat(&format!("lb-idle-{i}"), rows);
+            lb_paint(&s, scr, "", ghost, true);
+            assert_eq!(p1_verdict(&s), want, "{name}");
+            assert_eq!(super::machine_direct_hold_masked(&daemon, &s, axes, axes), None, "{name}: delivery held as a draft");
+            let c = e0_read(&daemon, &s, true);
+            assert_eq!(c["composer"]["human_bytes"], json!(0), "{name}: {c}");
+            assert_ne!(c["composer"]["verdict"], json!("draft"), "{name}: {c}");
+        }
+    }
+
+    /// No change to how a REAL human draft is protected: under the same labelled borders a typed but unsent line, and the
+    /// same line with the cursor moved Home, stay Draft and hold delivery (green before and after the fix).
+    #[test]
+    fn lb_a_typed_line_under_a_labelled_border_still_holds() {
+        use super::ComposerVerdict as V;
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let pack = empty_pack_dir("lb-draft");
+        let _env = QueueEnvGuard::set(&[("CYS_PACK_DIR", pack.to_str().unwrap())]);
+        let axes = super::MachineHoldAxes { draft: true, ..super::MachineHoldAxes::NONE };
+        for (i, (name, scr, rows)) in [("c1", LB_C1, 62u16), ("c2", LB_C2, 62), ("c4", LB_C4, 60), ("c8", LB_C8, 62)]
+            .into_iter()
+            .enumerate()
+        {
+            let (daemon, s) = lb_seat(&format!("lb-draft-{i}"), rows);
+            lb_paint(&s, scr, "a typed but unsent line", "", false);
+            assert_eq!(p1_verdict(&s), V::Draft, "{name}: typed");
+            assert_eq!(super::machine_direct_hold_masked(&daemon, &s, axes, axes), Some(super::MachineHold::Draft), "{name}");
+            lb_paint(&s, scr, "", "a Home-moved line", false);
+            assert_eq!(p1_verdict(&s), V::Draft, "{name}: Home-moved");
+            assert_eq!(super::machine_direct_hold_masked(&daemon, &s, axes, axes), Some(super::MachineHold::Draft), "{name}");
+        }
+    }
+
     /// T-V1: the verdict rows on rig-shaped frames, including the U+00A0 marker spacing (screen matching only) and the
     /// fail-closed rows (a one-glyph suggestion whose only glyph is the drawn cursor has no dim reading -> Draft).
     #[test]
@@ -21875,6 +22111,292 @@ mod tests {
         assert_eq!(V::Suggestion.reads_empty(), Some(true));
         assert_eq!(V::Draft.reads_empty(), Some(false));
         assert_eq!(V::Unknown.reads_empty(), None);
+    }
+
+    // ----- S1-QUEUEBLOCK (dept-5 ticket TICKET-S1-QUEUEBLOCK.md, 2026-11-22): the composer verdict under a LABELLED top border -----
+
+    /// One observation of a saved screen as `observe_prompt` hands it to [`super::composer_verdict`]: the cursor sits after the
+    /// marker's U+00A0 (claude 2.1.330 draws `❯` + U+00A0), `after` is the after-cursor run, `dim` its SGR 2 reading.
+    fn qb_obs(screen: &str, after: &str, dim: Option<bool>) -> super::PromptObs {
+        super::PromptObs {
+            marker: "❯".into(),
+            marker_seen: true,
+            line: Some(("\u{a0}".into(), after.into())),
+            screen: screen.to_string(),
+            selector_row: false,
+            busy_near_cursor: false,
+            output_gen: 2,
+            output_gen_after: 2,
+            quiet_secs: 9,
+            alt_screen: false,
+            block: None,
+            after_cursor_dim: dim,
+        }
+    }
+
+    /// A labelled box border as the saved screens draw it: col 0, box characters first, a box character last, some other text
+    /// between (test-side recogniser for building controls and replay columns; it is not the product predicate).
+    fn qb_is_labelled_border(l: &str) -> bool {
+        l.starts_with('─')
+            && l.trim_end().ends_with('─')
+            && l.chars().any(|c| !(c.is_whitespace() || ('\u{2500}'..='\u{259F}').contains(&c)))
+    }
+
+    /// Control screen: every labelled border replaced by a plain rule of the same length - the label is the only difference.
+    fn qb_plain_border(screen: &str) -> String {
+        screen
+            .lines()
+            .map(|l| if qb_is_labelled_border(l) { "─".repeat(l.chars().count()) } else { l.to_string() })
+            .collect::<Vec<String>>()
+            .join("\n")
+    }
+
+    /// S1-QUEUEBLOCK item 2/3 - the ONE composer verdict of the saved dept-5 head screens (s595, base CEO captures, the `text`
+    /// field byte for byte in `src/testdata/composer_labelled_border/`; provenance in readiness.rs `QB_S595_*`). Each capture
+    /// recorded verdict "draft" with before_cursor_empty true and human_bytes 0. Under a labelled top border with an earlier
+    /// prompt echo on screen the box must read as the same box with a plain border: Empty, or Suggestion for the dim run.
+    #[test]
+    fn s1_queueblock_labelled_top_border_composer_verdict() {
+        use super::ComposerVerdict as V;
+        const S1842: &str = include_str!("../../testdata/composer_labelled_border/s595-1842-empty-62x117.txt");
+        const S0935: &str = include_str!("../../testdata/composer_labelled_border/s595-0935-empty-62x152.txt");
+        const S2212: &str = include_str!("../../testdata/composer_labelled_border/s595-2212-suggestion-56rows.txt");
+        let last = |s: &str, n: usize| -> String {
+            let lines: Vec<&str> = s.lines().collect();
+            lines[lines.len() - n..].join("\n")
+        };
+        let cases: [(&str, String, &str, Option<bool>, V); 4] = [
+            ("s595-1842 tall 62 rows", S1842.to_string(), "", None, V::Empty),
+            ("s595-0935 tall 62 rows", S0935.to_string(), "", None, V::Empty),
+            ("s595-2212 tall 56 rows, dim suggestion", S2212.to_string(), "진행률 보고", Some(true), V::Suggestion),
+            ("s595-2212 short 20 rows, dim suggestion", last(S2212, 20), "진행률 보고", Some(true), V::Suggestion),
+        ];
+        let mut wrong: Vec<String> = Vec::new();
+        for (name, screen, after, dim, want) in &cases {
+            assert_eq!(
+                super::composer_verdict(&qb_obs(&qb_plain_border(screen), after, *dim), None),
+                *want,
+                "{name}: control - the same screen with a plain top border"
+            );
+            let got = super::composer_verdict(&qb_obs(screen, after, *dim), None);
+            if got != *want {
+                wrong.push(format!("{name}: {} under the label, {} under a plain border", got.as_str(), want.as_str()));
+            }
+        }
+        assert!(wrong.is_empty(), "an empty composer under a labelled top border read as a draft (S1-QUEUEBLOCK): {wrong:#?}");
+    }
+
+    /// S1-QUEUEBLOCK item 4 (priority 1: a real draft is never read as empty) - the ONE composer verdict of the saved s595
+    /// screen with a REAL draft in its labelled box (DERIVED: the empty composer row replaced by draft rows of the shapes
+    /// MEASURED on claude 2.1.330, round/_evidence/S1-QUEUEBLOCK/indent-rig2 and wrap-rig-30; same table as readiness.rs
+    /// `QB_DRAFTS`), for every cursor place a person leaves: at the end of the last marker row, and Home-moved to the start
+    /// of the first row (non-dim text, and no dim reading). Each reads Draft, as under a plain top border. A modal over the
+    /// composer reads Unknown (selector row) or Draft (a cursor reading that does not match the screen) - never empty.
+    #[test]
+    fn s1_queueblock_real_drafts_under_a_labelled_top_border_stay_drafts() {
+        use super::ComposerVerdict as V;
+        const S1842: &str = include_str!("../../testdata/composer_labelled_border/s595-1842-empty-62x117.txt");
+        let drafts: [&[&str]; 12] = [
+            &["❯\u{a0}draft first line", "  ──────── label ─", "  ❯"],
+            &["❯\u{a0}pasted first line", "  ────────────────", "  ❯"],
+            &["❯\u{a0}──────── label ─", "  ❯"],
+            &["❯\u{a0}첫 줄 초안", "  둘째 줄 초안"],
+            &["❯\u{a0}", "  ──────── label ─"],
+            &["❯\u{a0}", "  ────────────────"],
+            &["❯\u{a0}", "  ⏵⏵ bypass permissions on (shift+tab to cycle)"],
+            &["❯\u{a0}abc def ghi jkl mno pqr", "  stu vwx yz ──────── label", "  ─"],
+            &["❯\u{a0}first line", "  ──────────────────────────", "  ────────── label ─", "  ❯"],
+            &["❯\u{a0}──────────────────────────", "  ────────── label ─", "  ❯"],
+            &["❯\u{a0}xxxxxxxxxxxxxxxxxxxxxxxxxx", "  xx──────── label ─"],
+            &["❯\u{a0}작업 이어서"],
+        ];
+        let lines: Vec<&str> = S1842.lines().collect();
+        let li = lines
+            .iter()
+            .rposition(|l| cys::agent_markers::leading_marker_index("❯", l).is_some())
+            .expect("composer row");
+        let with = |rows: &[&str]| -> String {
+            let mut v: Vec<&str> = lines[..li].to_vec();
+            v.extend_from_slice(rows);
+            v.extend_from_slice(&lines[li + 1..]);
+            v.join("\n")
+        };
+        let mut seen = 0usize;
+        let mut wrong: Vec<String> = Vec::new();
+        for rows in drafts {
+            let screen = with(rows);
+            // where the marker rows are, and what a cursor on them reads
+            let marker_rows: Vec<&str> = rows.iter().copied().filter(|r| cys::agent_markers::leading_marker_index("❯", r).is_some()).collect();
+            let last = marker_rows.last().expect("a marker row");
+            let last_rest = &last[cys::agent_markers::leading_marker_index("❯", last).unwrap() + "❯".len()..];
+            let first_rest = &rows[0]["❯".len()..];
+            let first_text = first_rest.trim_start_matches('\u{a0}');
+            let mut cursors: Vec<(String, String, Option<bool>)> = vec![(last_rest.to_string(), String::new(), None)];
+            if !first_text.trim().is_empty() {
+                cursors.push(("\u{a0}".into(), first_text.to_string(), Some(false)));
+                cursors.push(("\u{a0}".into(), first_text.to_string(), None));
+            }
+            for (before, after, dim) in &cursors {
+                for (border, s) in [("labelled", screen.clone()), ("plain", qb_plain_border(&screen))] {
+                    let mut o = qb_obs(&s, after, *dim);
+                    o.line = Some((before.clone(), after.clone()));
+                    let got = super::composer_verdict(&o, None);
+                    if got != V::Draft {
+                        wrong.push(format!("{rows:?} / cursor {before:?}|{after:?} dim {dim:?} / {border}: {}", got.as_str()));
+                    }
+                    seen += 1;
+                }
+            }
+        }
+        // a modal over the composer (the live permission prompt below the box), an empty composer and a draft
+        for base in [S1842.to_string(), with(drafts[3])] {
+            let s = format!("{}\n{}", base, cys::first_run_gates::fixtures::LIVE_PERMISSION_PROMPT);
+            let mut sel = qb_obs(&s, "", None);
+            sel.selector_row = true;
+            sel.line = Some((" 1. Yes".into(), String::new()));
+            for (what, got, want) in [
+                ("the cursor on the selector row", super::composer_verdict(&sel, None), V::Unknown),
+                ("an empty cursor reading under a drawn modal", super::composer_verdict(&qb_obs(&s, "", None), None), V::Draft),
+            ] {
+                if got != want {
+                    wrong.push(format!("modal: {what}: {}", got.as_str()));
+                }
+            }
+            seen += 2;
+        }
+        assert!(seen >= 2 * drafts.len() + 4, "every case ran: {seen}");
+        assert!(wrong.is_empty(), "a real draft (or a modal) did not read Draft/Unknown (S1-QUEUEBLOCK item 4): {wrong:#?}");
+    }
+
+    /// S1-QUEUEBLOCK FIX 1 (ADDENDUM-1, reviewer-codex r1 QB-M1; priority 1) - the ONE composer verdict of a borderless
+    /// multi-line draft whose last row is a typed or pasted prompt glyph, the cursor at the end of that row (where a person
+    /// leaves it after pasting): Draft, never Empty. RECORDED: reviewer-codex's two screens (readiness.rs `QB_BARE_*`, same
+    /// files); SIBLINGS: two glyph rows, a wrapped first row, a paragraph break. CONTROLS: the recorded empty screens read
+    /// Empty, and a typed draft on the first row reads Draft.
+    #[test]
+    fn s1_queueblock_fix1_a_draft_ending_in_a_glyph_row_reads_draft() {
+        use super::ComposerVerdict as V;
+        const PRE: &str = "Earlier response.\n? for shortcuts\n…43% context left\n";
+        let obs = |marker: &str, screen: String, before: &str| super::PromptObs {
+            marker: marker.into(),
+            marker_seen: true,
+            line: Some((before.into(), String::new())),
+            screen,
+            selector_row: false,
+            busy_near_cursor: false,
+            output_gen: 2,
+            output_gen_after: 2,
+            quiet_secs: 9,
+            alt_screen: false,
+            block: None,
+            after_cursor_dim: None,
+        };
+        let cases: Vec<(&str, &str, String, &str, V)> = vec![
+            ("RECORDED claude-bare-multiline", "❯",
+             include_str!("../../testdata/composer_borderless/claude-bare-multiline.txt").to_string(), "", V::Draft),
+            ("RECORDED codex-bare-multiline", "›",
+             include_str!("../../testdata/composer_borderless/codex-bare-multiline.txt").to_string(), "", V::Draft),
+            ("two glyph rows", "❯", format!("{PRE}❯ fixture first line\n  ❯\n  ❯"), "", V::Draft),
+            ("wrapped first row", "❯", format!("{PRE}❯ fixture first\n  line wrapped\n  ❯"), "", V::Draft),
+            ("paragraph break", "❯", format!("{PRE}❯ fixture first paragraph\n\n  ❯"), "", V::Draft),
+            ("codex: two glyph rows", "›", format!("{PRE}› fixture first line\n  ›\n  ›"), "", V::Draft),
+            ("control: RECORDED claude-bare-empty", "❯",
+             include_str!("../../testdata/composer_borderless/claude-bare-empty.txt").to_string(), " ", V::Empty),
+            ("control: RECORDED codex-bare-empty", "›",
+             include_str!("../../testdata/composer_borderless/codex-bare-empty.txt").to_string(), " ", V::Empty),
+            ("control: typed one-row draft", "❯", format!("{PRE}❯ fixture typed text"), " fixture typed text", V::Draft),
+        ];
+        let mut wrong: Vec<String> = Vec::new();
+        for (name, marker, screen, before, want) in cases {
+            let got = super::composer_verdict(&obs(marker, screen, before), None);
+            if got != want {
+                wrong.push(format!("{name}: {} (want {})", got.as_str(), want.as_str()));
+            }
+        }
+        assert!(wrong.is_empty(), "the composer verdict of a borderless draft ending in a glyph row (S1-QUEUEBLOCK FIX 1): {wrong:#?}");
+    }
+
+    /// S1-QUEUEBLOCK item 5 replay instrument (not a check - it asserts nothing about verdicts): every `*.json` capture of
+    /// `cys read-screen --composer` (`{text, composer}`) and every `*.txt` screen in `QB_REPLAY_DIR` goes through THIS build's
+    /// [`super::composer_verdict`] and `readiness::composer_edit_region_empty`; one TSV row per file to `QB_REPLAY_OUT`.
+    /// The cursor reading is RECONSTRUCTED from the capture (the composer JSON carries flags, not the text): no leading marker
+    /// row or `before_cursor_empty` null -> no cursor reading; `before_cursor_empty` false -> a non-empty `before`; otherwise
+    /// the cursor sits after the marker's U+00A0 and `after` is the rest of the last marker row; a rest of the numbered-item
+    /// form is a selector row; `after_cursor_dim` is taken as recorded. Run it once on the base build and once on the fix and
+    /// compare the two TSVs (the recorded daemon verdict rides along as a column).
+    #[test]
+    #[ignore = "S1-QUEUEBLOCK item 5 replay - needs QB_REPLAY_DIR (captures) and QB_REPLAY_OUT (TSV path)"]
+    fn s1_queueblock_replay_captures() {
+        let dir = std::env::var("QB_REPLAY_DIR").expect("QB_REPLAY_DIR");
+        let out = std::env::var("QB_REPLAY_OUT").expect("QB_REPLAY_OUT");
+        let mut names: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
+            .expect("read QB_REPLAY_DIR")
+            .map(|e| e.expect("dir entry").path())
+            .filter(|p| matches!(p.extension().and_then(|x| x.to_str()), Some("json") | Some("txt")))
+            .collect();
+        names.sort();
+        let mut tsv = String::from("file\trecorded\treplayed\tedit_region_empty\tlabelled_above\tcursor\n");
+        for p in &names {
+            let raw = std::fs::read_to_string(p).expect("read capture");
+            let (text, comp) = if p.extension().and_then(|x| x.to_str()) == Some("json") {
+                let v: serde_json::Value = serde_json::from_str(&raw).expect("capture json");
+                match v.get("text").and_then(|t| t.as_str()) {
+                    Some(t) => (t.to_string(), v.get("composer").cloned().unwrap_or(serde_json::Value::Null)),
+                    None => continue,
+                }
+            } else {
+                (raw.clone(), serde_json::Value::Null)
+            };
+            let lines: Vec<&str> = text.lines().collect();
+            let li = lines.iter().rposition(|l| cys::agent_markers::leading_marker_index("❯", l).is_some());
+            let before_empty = comp.get("before_cursor_empty").and_then(|b| b.as_bool());
+            let dim = comp.get("after_cursor_dim").and_then(|b| b.as_bool());
+            let (line, selector, cursor) = match li {
+                None => (None, false, "no-marker-row"),
+                Some(i) => {
+                    let row = lines[i];
+                    let mi = cys::agent_markers::leading_marker_index("❯", row).unwrap();
+                    let rest = &row[mi + "❯".len()..];
+                    let t = rest.trim_start();
+                    let digits = t.find(|c: char| !c.is_ascii_digit()).unwrap_or(t.len());
+                    let selector = (1..=2).contains(&digits) && t[digits..].starts_with('.');
+                    match (comp.is_null(), before_empty) {
+                        (false, None) => (None, selector, "no-cursor-reading"),
+                        (_, Some(false)) => (Some(("x".to_string(), String::new())), selector, "before-nonempty"),
+                        _ => {
+                            let after = rest.trim_start_matches(|c: char| c == '\u{a0}' || c == ' ').to_string();
+                            (Some(("\u{a0}".to_string(), after)), selector, if comp.is_null() { "reconstructed-txt" } else { "reconstructed" })
+                        }
+                    }
+                }
+            };
+            let labelled_above = li.is_some_and(|i| i > 0 && qb_is_labelled_border(lines[i - 1]));
+            let obs = super::PromptObs {
+                marker: "❯".into(),
+                marker_seen: li.is_some(),
+                line,
+                screen: text.clone(),
+                selector_row: selector,
+                busy_near_cursor: false,
+                output_gen: 2,
+                output_gen_after: 2,
+                quiet_secs: 9,
+                alt_screen: false,
+                block: None,
+                after_cursor_dim: dim,
+            };
+            let recorded = comp.get("verdict").and_then(|v| v.as_str()).unwrap_or("-").to_string();
+            tsv.push_str(&format!(
+                "{}\t{}\t{}\t{}\t{}\t{}\n",
+                p.file_name().unwrap().to_string_lossy(),
+                recorded,
+                super::composer_verdict(&obs, None).as_str(),
+                cys::readiness::composer_edit_region_empty(&text, "❯", None),
+                labelled_above,
+                cursor
+            ));
+        }
+        std::fs::write(&out, tsv).expect("write QB_REPLAY_OUT");
     }
 
     /// T-Q5: D1 governs claude seats only; every other adapter keeps its pin reading.
@@ -26938,6 +27460,170 @@ mod tests {
             ev["payload"]["forced"],
             serde_json::json!(true),
             "forced 플래그는 이벤트 층에 그대로 실린다(RPC 감사 근거)"
+        );
+    }
+
+    // ─────────── 13c (TICKET-S1-RULES-13bc (ii)): the recording language check ───────────
+
+    /// A drained seat (input read and dropped), an isolated ledger.
+    fn r13c_rig(tag: &str) -> (Arc<Daemon>, Arc<crate::state::Surface>) {
+        crate::delivery::tests::isolate_state_dir_for_thread(tag);
+        let daemon = drill_daemon(tag);
+        let s = daemon
+            .create_surface(None, Some("cat >/dev/null".into()), None, None, 24, 80)
+            .expect("create surface");
+        daemon.surfaces.lock().unwrap().insert(s.id, s.clone());
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        (daemon, s)
+    }
+
+    /// One forced delivery of the head: waits for the seat writer to settle its previous job, retries briefly while the
+    /// delivery is held, and on failure names the hold reason and the seat's delivery diagnostics.
+    fn r13c_deliver(daemon: &Arc<Daemon>, s: &Arc<crate::state::Surface>) -> super::QueueHandoff {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut last: Option<&'static str> = None;
+        loop {
+            while s.write_tx.gate().pending() != 0 && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            let mut reason: Option<&'static str> = None;
+            if let Some(d) = deliver_head_locked(daemon, s, true, false, None, None, None, None, Some(&mut reason)) {
+                return d;
+            }
+            last = reason.or(last);
+            assert!(
+                std::time::Instant::now() < deadline,
+                "delivery held: reason {last:?}; queue {}; diag {}",
+                s.pending_queue.lock().unwrap().len(),
+                s.inject_track.win_diag.dump()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    fn r13c_queue_rows(daemon: &Daemon) -> Vec<serde_json::Value> {
+        let body = std::fs::read_to_string(crate::delivery::ledger_path(&daemon.socket_path)).unwrap_or_default();
+        body.lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .filter(|r| r["origin"] == "queue")
+            .collect()
+    }
+
+    /// A seat-to-seat line (sender = a seat) records its Hangul share on its ledger row - Korean and English alike; a
+    /// line with no seat sender (none, or a label such as a CLI) records none. The delivered body is the text as sent.
+    #[test]
+    fn r13c_seat_to_seat_rows_record_their_hangul_share_and_others_do_not() {
+        let (daemon, s) = r13c_rig("r13c-share");
+        let cases: [(&str, Option<&str>, Option<f64>); 4] = [
+            ("[worker-3 -> head] 한국어 보고", Some("surface:9"), Some(0.333)),
+            ("[worker-3 -> head] UNIT DONE", Some("surface:9"), Some(0.0)),
+            ("한국어 문장", None, None),
+            ("한국어 문장", Some("codex-cli"), None),
+        ];
+        for (text, from, want) in cases {
+            let e = daemon.next_queue_entry(text.into(), from.map(String::from), "send");
+            let id = e.id.clone();
+            s.pending_queue.lock().unwrap().push_back(e);
+            let d = r13c_deliver(&daemon, &s);
+            assert!(d.body.contains(text), "the body is not rewritten: {:?}", d.body);
+            let rows = r13c_queue_rows(&daemon);
+            let row = rows.iter().find(|r| r["queue_entry_id"] == serde_json::json!(id)).expect("queue row");
+            match want {
+                Some(v) => assert_eq!(row["hangul_share"].as_f64(), Some(v), "{text} from {from:?}"),
+                None => assert!(row.get("hangul_share").is_none(), "{text} from {from:?}: not a seat line"),
+            }
+        }
+        assert_eq!(s.pending_queue.lock().unwrap().len(), 0);
+    }
+
+    /// 13c FIX 1 carry (gemini m4): when lines of one seat are merged into one digest delivery, the row's share is over the
+    /// whole batch and each digest part carries its own share.
+    #[test]
+    fn r13c_a_merged_digest_records_each_parts_share() {
+        let (daemon, s) = r13c_rig("r13c-digest");
+        let texts = ["[worker-3 -> head] 한국어 보고", "[worker-3 -> head] UNIT DONE", "한국어"];
+        {
+            let mut q = s.pending_queue.lock().unwrap();
+            for t in texts {
+                q.push_back(daemon.next_queue_entry(t.into(), Some("surface:9".into()), "send"));
+            }
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let d = loop {
+            while s.write_tx.gate().pending() != 0 && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            let mut reason: Option<&'static str> = None;
+            if let Some(d) = deliver_head_locked(&daemon, &s, false, false, None, None, None, None, Some(&mut reason)) {
+                break d;
+            }
+            assert!(std::time::Instant::now() < deadline, "delivery held: {reason:?}; {}", s.inject_track.win_diag.dump());
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert_eq!(d.merged_ids.len(), 3, "the three lines of one seat are one digest delivery");
+        let rows = r13c_queue_rows(&daemon);
+        let row = rows.iter().find(|r| r["digest_items"] == serde_json::json!(3)).expect("the digest row");
+        let parts: Vec<f64> = row["digest_parts"].as_array().unwrap().iter().map(|p| p["hangul_share"].as_f64().unwrap()).collect();
+        assert_eq!(parts, vec![0.333, 0.0, 1.0], "each part's own share");
+        let all: Vec<String> = texts.iter().map(|t| t.to_string()).collect();
+        assert_eq!(row["hangul_share"].as_f64(), Some(crate::delivery::hangul_share(&all)), "the row's share is over the batch");
+    }
+
+    /// A burst of 200 seat-to-seat lines: the queue drains to depth 0, every entry is on a row that carries the share, and
+    /// the check itself costs < 5 ms per delivery (measured on each delivery's own texts; the whole call is printed).
+    #[test]
+    fn r13c_burst_of_200_seat_lines_drains_and_the_check_costs_under_5ms() {
+        use std::time::{Duration, Instant};
+        let (daemon, s) = r13c_rig("r13c-burst");
+        let mut ids = Vec::new();
+        {
+            let mut q = s.pending_queue.lock().unwrap();
+            for i in 0..200 {
+                let e = daemon.next_queue_entry(
+                    format!("[worker-{} -> head] 보고 {i} report line 한국어", i % 7),
+                    Some(format!("surface:{}", 10 + i % 7)),
+                    "send",
+                );
+                ids.push(e.id.clone());
+                q.push_back(e);
+            }
+        }
+        let (mut calls, mut worst_call, mut worst_check, mut total_call) = (0u32, Duration::ZERO, Duration::ZERO, Duration::ZERO);
+        while !s.pending_queue.lock().unwrap().is_empty() {
+            assert!(calls < 200, "more deliveries than entries");
+            let t0 = Instant::now();
+            let d = r13c_deliver(&daemon, &s);
+            let el = t0.elapsed();
+            calls += 1;
+            worst_call = worst_call.max(el);
+            total_call += el;
+            let texts: Vec<String> = vec![d.body.clone()];
+            let t1 = Instant::now();
+            let _ = crate::delivery::hangul_share(&texts);
+            worst_check = worst_check.max(t1.elapsed());
+        }
+        assert_eq!(s.pending_queue.lock().unwrap().len(), 0, "queue depth 0 after the burst ({calls} deliveries)");
+        let rows = r13c_queue_rows(&daemon);
+        let mut seen = std::collections::BTreeSet::new();
+        for r in &rows {
+            assert!(r["hangul_share"].as_f64().is_some(), "a seat row without its share: {r}");
+            for p in r["digest_parts"].as_array().into_iter().flatten() {
+                if let Some(id) = p["queue_entry_id"].as_str() {
+                    seen.insert(id.to_string());
+                }
+            }
+            if let Some(id) = r["queue_entry_id"].as_str() {
+                seen.insert(id.to_string());
+            }
+        }
+        for id in &ids {
+            assert!(seen.contains(id), "entry {id} is on no ledger row");
+        }
+        assert!(worst_check < Duration::from_millis(5), "the language check took {worst_check:?} on one delivery");
+        eprintln!(
+            "R13C-BURST deliveries={calls} rows={} worst_deliver_incl_writer_settle={worst_call:?} mean_deliver_incl_writer_settle={:?} worst_check={worst_check:?}",
+            rows.len(),
+            total_call / calls.max(1)
         );
     }
 

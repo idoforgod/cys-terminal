@@ -351,6 +351,10 @@ class CapgateRegistration(_CapgateEnv):
         hooks.mkdir()
         for name in ("role-capability-gate.sh", "_lib.sh"):
             shutil.copyfile(PACK / "hooks" / name, hooks / name)
+        # SAFEIO FIX1: the hook's one pack module, where the pack ships it (bin/ beside hooks/). Without it the gate
+        #   is degraded on purpose (no realpath: links are not resolved, the brain CLI is refused) and says so.
+        (self.pack / "bin").mkdir(exist_ok=True)
+        shutil.copyfile(PACK / "bin" / "javis_safe_io.py", self.pack / "bin" / "javis_safe_io.py")
         self._stub("cys", {})
         result = subprocess.run([str(self.bin / "bash"), str(hooks / "role-capability-gate.sh"),
                                  "--self-test"], capture_output=True, text=True, timeout=30)
@@ -427,6 +431,10 @@ class CapgateUndecidable(_CapgateEnv):
         hooks.mkdir()
         for name in ("role-capability-gate.sh", "_lib.sh"):
             shutil.copyfile(PACK / "hooks" / name, hooks / name)
+        # SAFEIO FIX1: the hook's one pack module, where the pack ships it (bin/ beside hooks/). Without it the gate
+        #   is degraded on purpose (no realpath: links are not resolved, the brain CLI is refused) and says so.
+        (self.pack / "bin").mkdir(exist_ok=True)
+        shutil.copyfile(PACK / "bin" / "javis_safe_io.py", self.pack / "bin" / "javis_safe_io.py")
         self._stub("cys", {})
         (self.bin / "sh").symlink_to("/bin/sh")
         result = subprocess.run([str(self.bin / "sh"), str(hooks / "role-capability-gate.sh"),

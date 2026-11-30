@@ -86,6 +86,12 @@ pub struct Job {
     /// (절대지침: master 5분 주기 진행% 보고의 하트비트). 0·미설정은 비활성.
     #[serde(default)]
     pub every_minutes: Option<u64>,
+    /// ★S1-SUPERVISOR 19b (RULING-S1-SUPERVISOR-02): with `align`, an `every_minutes` job fires at the first scheduler tick at
+    /// or after each wall-clock multiple of its period (epoch seconds - the 10-minute marks are the same in every UTC offset
+    /// that is a multiple of 10 minutes) instead of `every_minutes` after its last fire, so its phase never drifts with the
+    /// boot time. Default false: every existing job keeps the interval rule.
+    #[serde(default)]
+    pub align: bool,
     /// T3-10 원샷: 절대 epoch 발화 시각 — 처리(발화/missed) 후 job은 파일에서 제거된다
     #[serde(default)]
     pub at: Option<i64>,
@@ -467,6 +473,61 @@ fn builtin_jobs() -> Vec<serde_json::Value> {
         //   예약기의 발화 규칙·600초 시간 초과·다른 작업은 그대로다. 결과는 장부에만 남는다(큐·경보·버스 0).
         // ★WS1 (RULINGS KN1): this job is FIXED by its id (`cys::repair::probation::FIXED_BUILTIN_JOB_IDS`) — no writer
         //   may remove or change it: the boot restores it whole and the scheduler's tick re-ensures it in a valid file.
+        // ── ★S1-SUPERVISOR 19b (HANDOVER-19b.md item 3 · RULING-S1-SUPERVISOR-02) the overseer twin, every lane ────────────
+        // **신규 id 라 BUILTIN_JOBS_VERSION 범프 불요·금지**(위 선례와 같다). One round every 10 minutes ALIGNED to the wall-clock
+        //   marks (`align`): the twin's H1 bar ("first raised within 40 min") holds only then - 33.7 min at phase 0, 40.7-42.7 at
+        //   phases 7-9 (p2/phases/phase-sweep.json). command lane (no stdin to any seat); no base_only - the head office has its
+        //   own supervisor too (ROUTING-CONTRACT v1 line 2). The twin reads the lane through the daemon's own CYS_SOCKET and
+        //   writes only <pack>/round/overseer/; it is the only sender of the overseer (contract line 6).
+        json!({
+            "id": "overseer-twin",
+            "every_minutes": 10,
+            "align": true,
+            "action": "command",
+            "command": "python3 -I -B \"${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_overseer.py\" round",
+            "_builtin": "overseer",
+            "_builtin_version": BUILTIN_JOBS_VERSION
+        }),
+        // ★S1-WIRING-MGRLOOP (RULING-S1-WIRING-MGRLOOP-01 (1) · step90-plan I-5 / I-6): the nightly research loop. The gate (every
+        //   10 min, base only) records the night and calls `cys schedule run-now mgrloop-run` inside its window; the run row has no
+        //   time, no interval and no `at`, so only that call fires it: a fresh claude seat of role mgrloop-run (the role gate's
+        //   group mgrloop-run* and agents.json `_role_args` confine it; its first input is resources/mgrloop_brief.md - cys.rs
+        //   compose_directive), reaped after 1800 s, then this one start line. `to` is required by fire_push and unread on the
+        //   fresh path. After overseer-twin: the T6 source hash covers the rows above; the repair job stays last.
+        json!({
+            "id": "mgrloop-gate",
+            "every_minutes": 10,
+            "action": "command",
+            "base_only": true,
+            "command": "python3 -I -B \"${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_mgrloop.py\" gate",
+            "_builtin": "mgrloop",
+            "_builtin_version": BUILTIN_JOBS_VERSION
+        }),
+        json!({
+            "id": "mgrloop-run",
+            "action": "push",
+            "to": "mgrloop-run",
+            "fresh": true,
+            "close_after_secs": 1800,
+            "base_only": true,
+            "launch": {"role": "mgrloop-run", "agent": "claude"},
+            "text": "Tonight's research run: begin at PHASE 1 of the checklist above.",
+            "_builtin": "mgrloop",
+            "_builtin_version": BUILTIN_JOBS_VERSION
+        }),
+        // ── ★0.15.2 S1-CONTEXT item 20 (TICKET-S1-WIRING-CONTEXT) the context fold gate, every lane ─────────────────────────
+        // **신규 id 라 BUILTIN_JOBS_VERSION 범프 불요·금지**(위 선례와 같다). command lane (no stdin to any seat), no delivery
+        //   target, no base_only: every lane folds its own store (<pack>/round/CONTEXT). One text for every lane - --lane-auto takes
+        //   the four lane values from the env this daemon gives the job (a department daemon: CYS_SOCKET + CYS_PACK_DIR; the base
+        //   daemon: neither = the base socket and pack), then lane_key's checks refuse any mix (exit 9 -> schedule.error).
+        json!({
+            "id": "context-fold-gate",
+            "every_minutes": 30,
+            "action": "command",
+            "command": "python3 -I -B \"${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_context_fold.py\" --lane-auto --gate",
+            "_builtin": "context",
+            "_builtin_version": BUILTIN_JOBS_VERSION
+        }),
         json!({
             "id": REPAIR_JOB_ID,
             "every_minutes": 2,
@@ -1452,6 +1513,91 @@ fn record_job_result(id: &str, kind: JobResultKind, detail: &str) {
     g.record(id, kind, detail, now);
 }
 
+/// ★S1-QUIET: the seat-line class key of a GENUINE built-in job - its id AND its text_command are the code's own (a user job
+/// reusing a reserved id is not routed) - else None.
+fn seat_line_key(job: &Job) -> Option<String> {
+    let genuine = builtin_jobs().iter().any(|bj| {
+        bj["id"].as_str() == Some(job.id.as_str())
+            && bj["text_command"].as_str().is_some()
+            && bj["text_command"].as_str() == job.text_command.as_deref()
+    });
+    genuine.then(|| format!("schedule.{}", job.id))
+}
+
+/// ★S1-QUIET: a built-in job's own outcome, read from its own report (its command pipes through `tail`, so the exit code is
+/// tail's and says nothing). ★FIX 1 Q1 (codex r1 M1, gemini r1 M1(c)): clean ONLY on the producer's own whole-run success -
+/// never on "no failure word in the visible tail" (the tail can cut the failure line). Anything the report does not prove,
+/// and any built-in without a reader here, counts as not clean (the line then stays up).
+fn builtin_outcome(job_id: &str, text: &str) -> cys::seat_lines::Outcome {
+    use cys::seat_lines::Outcome;
+    let clean = Outcome { rc: Some(0), missing: None };
+    let not_clean = Outcome { rc: Some(1), missing: None };
+    match job_id {
+        // the snapshot run's own count: "(파일 N건, 누락 M건, ...)"; no count = None (not clean); a traceback after it = failed run
+        "phoenix-snapshot-6h" => {
+            let missing = text
+                .split("누락 ")
+                .nth(1)
+                .and_then(|t| t.split('건').next())
+                .and_then(|n| n.trim().parse::<u64>().ok());
+            if text.contains("Traceback") {
+                Outcome { rc: Some(1), missing: None }
+            } else {
+                Outcome { rc: Some(0), missing }
+            }
+        }
+        // the drill's own whole-run success line (javis_state_snapshot.py do_self_test prints it only after every check, just
+        // before `return 0`; a failed check prints "=== self-test FAIL: ..." to stderr and returns 1); no FAIL row, no traceback
+        "phoenix-drill-weekly" => {
+            let passed = text.lines().any(|l| l.trim() == "=== self-test 전체 PASS ===");
+            if passed && !text.contains("[FAIL]") && !text.contains("self-test FAIL") && !text.contains("Traceback") {
+                clean
+            } else {
+                not_clean
+            }
+        }
+        // the audit's own JSON verdict: clean only when it parses, its own `hard_fail` is false (javis_learn.py cmd_audit sets it
+        // from refs, chain AND enqueue failures) and the hard-fail lists it shows are empty
+        "learn-ttl-audit" => {
+            let json = text.find('{').and_then(|a| text.rfind('}').filter(|b| *b >= a).map(|b| &text[a..=b]));
+            let v = json.and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok());
+            let empty = |v: &serde_json::Value, k: &str| v.get(k).is_none_or(|h| h.as_array().is_some_and(|a| a.is_empty()));
+            let ok = v.as_ref().is_some_and(|v| {
+                v.get("hard_fail").and_then(|h| h.as_bool()) == Some(false)
+                    && v.get("refs_hard_fail").and_then(|h| h.as_array()).is_some_and(|a| a.is_empty())
+                    && empty(v, "chain_hard_fail")
+                    && v.get("enqueue_failed").is_none_or(|e| e.is_null() || e.as_bool() == Some(false))
+            });
+            if ok {
+                clean
+            } else {
+                not_clean
+            }
+        }
+        // a built-in without an outcome reader here proves nothing - not clean (first principle: uncertain = delivered)
+        _ => not_clean,
+    }
+}
+
+/// ★S1-QUIET (RULING-S1-QUIET-01): routes a genuine built-in job's line for the seat `sid` through the class table before it is
+/// delivered. Some(result) = written to the lane's seat-line ledger, not delivered; None = deliver as before.
+fn seat_line_route(daemon: &Arc<Daemon>, job: &Job, sid: u64, text: &str) -> Option<String> {
+    let key = seat_line_key(job)?;
+    let role = if daemon.roles.lock().unwrap().get("master").copied() == Some(sid) { "master" } else { "other" };
+    let outcome = builtin_outcome(&job.id, text);
+    let state = crate::state::state_dir(&daemon.socket_path);
+    match cys::seat_lines::ledger_or_deliver(&state, role, Some(&key), &outcome, text, &cys::surface_ref(sid), now_epoch()) {
+        cys::seat_lines::Routed::Ledgered => {
+            Some(format!("ledgered ({key}) for surface:{sid} - not delivered; in the seat-line ledger"))
+        }
+        cys::seat_lines::Routed::Deliver(_, Some(err)) => {
+            eprintln!("[cysd] S1-QUIET {key}: seat-line ledger not written ({err}) - delivered as before");
+            None
+        }
+        cys::seat_lines::Routed::Deliver(_, None) => None,
+    }
+}
+
 /// `fire_push`·`fire_command` 의 반환을 다섯 갈래로 나눈다(순수 · 회귀 핀).
 /// 판독 문안은 생산자 문안 그대로다 — `classify_fire_result_matches_producer_wording` 이 대조한다.
 fn classify_fire_result(result: &Result<String, String>) -> JobResultKind {
@@ -1509,6 +1655,28 @@ fn interval_due(every_minutes: Option<u64>, last_fired: i64, now_ts: i64) -> boo
         // 그 값이 박제되고, 시각이 교정된 뒤에는 `now - last` 가 영원히 음수라 **주기 잡이
         // 영구 침묵**한다. 미래 기록은 신뢰할 수 없으므로 즉시 만기로 취급해 리듬을 되찾는다.
         Some(m) if m > 0 => last_fired > now_ts || now_ts - last_fired >= (m as i64) * 60,
+        _ => false,
+    }
+}
+
+/// The tick loop's single decision for an `every_minutes` job: the interval rule, or - with `align` (S1-SUPERVISOR 19b,
+/// RULING-S1-SUPERVISOR-02) - the wall-clock marks of the period.
+fn job_interval_due(job: &Job, last_fired: i64, now_ts: i64) -> bool {
+    if job.align {
+        return interval_due_aligned(job.every_minutes, last_fired, now_ts);
+    }
+    interval_due(job.every_minutes, last_fired, now_ts)
+}
+
+/// Aligned periodic job - pure (pin): due when a wall-clock multiple of the period (epoch seconds) was crossed since the last
+/// fire, i.e. at the first tick at or after each mark, whatever the boot phase. A future last_fired is due at once (the same
+/// guard as `interval_due`: a stamp from a clock that stepped back would silence the job). None / 0 = inactive.
+fn interval_due_aligned(every_minutes: Option<u64>, last_fired: i64, now_ts: i64) -> bool {
+    match every_minutes {
+        Some(m) if m > 0 => {
+            let p = (m as i64) * 60;
+            last_fired > now_ts || now_ts.div_euclid(p) > last_fired.div_euclid(p)
+        }
         _ => false,
     }
 }
@@ -1656,7 +1824,7 @@ fn scheduler_tick(daemon: &Arc<Daemon>) {
         // 중복 발화를 허용한다(누락이 더 해롭다 — '보고가 한 번 더'는 무해).
         if job.every_minutes.is_some() {
             let last = state.last_fired.get(&job.id).copied().unwrap_or(0);
-            if interval_due(job.every_minutes, last, now_ts) {
+            if job_interval_due(&job, last, now_ts) {
                 state.last_fired.insert(job.id.clone(), now_ts);
                 mem_record(&job.id, now_ts); // 디스크 실패해도 다음 tick 이 간격을 지킨다.
                 dirty = true;
@@ -2279,6 +2447,11 @@ async fn fire_push(daemon: &Arc<Daemon>, job: &Job) -> Result<String, String> {
         }
     }
     let sid = sid.ok_or_else(|| format!("role '{to}' absent"))?;
+    // ★S1-QUIET (RULING-S1-QUIET-01): a genuine built-in job's line for a head / CEO seat goes through the class table first -
+    //   a clean, no-ruling run is written to the lane's seat-line ledger instead of waking the seat.
+    if let Some(ledgered) = seat_line_route(daemon, job, sid, text) {
+        return Ok(ledgered);
+    }
     let guard = from_role_map.then(|| crate::alert_route::RoleGuard::Exact(to));
     let mut handed = None;
     let how = deliver_push_with(daemon, job, sid, text, guard, &mut handed)?;
@@ -3481,6 +3654,133 @@ mod tests {
         Daemon::new(dir.join("cysd.sock"))
     }
 
+    fn builtin_job(id: &str) -> Job {
+        let bj = builtin_jobs().into_iter().find(|j| j["id"] == json!(id)).expect("built-in job");
+        serde_json::from_value(bj).expect("a built-in job parses as Job")
+    }
+
+    /// ★S1-QUIET: each built-in job's outcome comes from its own report, and anything the report does not show is not clean.
+    #[test]
+    fn s1quiet_builtin_outcome_reads_each_jobs_own_report() {
+        use cys::seat_lines::Outcome;
+        let snap = "[heartbeat] phoenix 세대 스냅샷 정기화(6h·P2-4) — 손상 치유 소스 최신화.\n[snapshot] 세대 생성: 20000101T000000Z  (파일 100건, 누락 0건, 선택부재 2건)\n[gc] 1세대 삭제, 10세대 보관";
+        assert_eq!(builtin_outcome("phoenix-snapshot-6h", snap), Outcome { rc: Some(0), missing: Some(0) });
+        assert_eq!(builtin_outcome("phoenix-snapshot-6h", &snap.replace("누락 0건", "누락 3건")).missing, Some(3));
+        assert_eq!(builtin_outcome("phoenix-snapshot-6h", "[heartbeat] phoenix ...\nTraceback (most recent call last):").missing, None, "no count = not clean");
+        let drill_ok = "[heartbeat] phoenix 주간 격리 드릴 ...\n  [PASS] T7 경합 승격\n  [PASS] T8 B-320 충돌 접미 보존\n=== self-test 전체 PASS ===";
+        assert_eq!(builtin_outcome("phoenix-drill-weekly", drill_ok).rc, Some(0));
+        assert_ne!(builtin_outcome("phoenix-drill-weekly", &format!("{drill_ok}\n  [FAIL] T9 x")).rc, Some(0), "a FAIL row");
+        assert_ne!(builtin_outcome("phoenix-drill-weekly", "[heartbeat] drill\nTraceback (x)").rc, Some(0), "no PASS row");
+        let audit = |hard: &str| format!("[heartbeat] RSI 학습 TTL 감사 ...\n{{\"expired_tombstoned\": [], \"refs_hard_fail\": {hard}, \"lapsed\": [], \"hard_fail\": {}}}", hard != "[]");
+        assert_eq!(builtin_outcome("learn-ttl-audit", &audit("[]")).rc, Some(0));
+        assert_ne!(builtin_outcome("learn-ttl-audit", &audit("[\"x\"]")).rc, Some(0), "a hard-fail entry");
+        assert_ne!(builtin_outcome("learn-ttl-audit", "[heartbeat] audit\nnot json").rc, Some(0), "unreadable");
+    }
+
+    /// ★S1-QUIET FIX 1 Q1 (codex r1 M1, gemini r1 M1(c); TICKET-S1-QUIET-FIX1): a built-in's line is quieted only on the
+    /// producer's OWN whole-run success - never on "no failure word in the visible tail". The drill case is codex's saved run
+    /// (~/.cys/state/reviewer-codex/s1-quiet-check/drill-failed.out): do_self_test failed T5 (rc 1, its FAIL line on stderr),
+    /// and `2>&1 | tail -5` kept only earlier [PASS] rows. The success line `=== self-test 전체 PASS ===` is printed only after
+    /// every check (javis_state_snapshot.py do_self_test, just before `return 0`). The audit's own `hard_fail` (refs, chain or
+    /// enqueue) decides, not one of its three causes. A built-in with no outcome reader is not clean.
+    #[test]
+    fn s1quiet_fix1_a_builtin_is_quiet_only_on_the_producers_own_success() {
+        let drill_failed = r#"[heartbeat] phoenix 주간 격리 드릴(원자성·중단내성 self-test·라이브 무접촉) — 실전이 첫 테스트인 상태 종료(축E E2).
+  [PASS] T2 승격 직전 중단 → 최종 세대 미증가(반파 없음), .tmp 잔재 1건
+[snapshot] 세대 생성: 20000102T000000Z-1  (파일 1건, 누락 0건, 선택부재 0건)
+  [PASS] T3 다음 실행이 반파 .tmp 잔재 청소 + 정상 세대 추가
+  [PASS] T3' 살아 있는 pid 의 오래된 .tmp 잔재 보호
+  [PASS] T4 원본 상태 파일 불파괴(읽기 전용 소비자)"#;
+        let drill_normal = r#"[heartbeat] phoenix 주간 격리 드릴(원자성·중단내성 self-test·라이브 무접촉) — 실전이 첫 테스트인 상태 종료(축E E2).
+  [PASS] T7 경합 승격: 자리 2개를 뺏겨도 세대 유실 없음(20000102T000000Z-2 · 디스크 실재 · verify OK) · 경합자 2건 불파괴
+  [PASS] T8 B-320 충돌 접미 보존(-1 이 더 나중 · 초·날짜 귀속 불변)
+  [PASS] T9 B-321 레인별 풀: 본부 6/6 보관 · 부재 레인은 최신 1건만
+  [PASS] T10 결정 7 레인별 정본 카드 선택(본부 ~/_round · 부서 <pack>/round · 대체 없음)
+=== self-test 전체 PASS ==="#;
+        assert_ne!(builtin_outcome("phoenix-drill-weekly", drill_failed).rc, Some(0), "codex M1: a failed self-test (T5) with only PASS rows in the tail");
+        assert_eq!(builtin_outcome("phoenix-drill-weekly", drill_normal).rc, Some(0), "control: the whole-run PASS line");
+        let audit = |tail: &str| format!("[heartbeat] RSI 학습 TTL 감사 ...\n{{\"expired_tombstoned\": [], \"refs_hard_fail\": []{tail}}}");
+        assert_ne!(builtin_outcome("learn-ttl-audit", &audit(", \"chain_hard_fail\": [{\"round\": \"r1\"}], \"hard_fail\": true")).rc, Some(0), "gemini M1(c): chain hard-fail");
+        assert_ne!(builtin_outcome("learn-ttl-audit", &audit(", \"chain_hard_fail\": [], \"enqueue_failed\": true, \"hard_fail\": true")).rc, Some(0), "gemini M1(c): enqueue failed");
+        assert_ne!(builtin_outcome("learn-ttl-audit", &audit(", \"chain_hard_fail\": []")).rc, Some(0), "no hard_fail field = not proved clean");
+        assert_eq!(builtin_outcome("learn-ttl-audit", &audit(", \"chain_hard_fail\": [], \"hard_fail\": false")).rc, Some(0), "control: hard_fail false");
+        assert_ne!(builtin_outcome("fleet-digest", "[heartbeat] fleet digest ...").rc, Some(0), "a built-in with no outcome reader is not clean");
+        let snap = "[snapshot] 세대 생성: 20000101T000000Z  (파일 3건, 누락 0건, 선택부재 0건)";
+        assert_ne!(builtin_outcome("phoenix-snapshot-6h", &format!("{snap}\nTraceback (most recent call last):\n  File x")).missing, Some(0), "a traceback after the count");
+    }
+
+    /// ★S1-QUIET: only a GENUINE built-in job (id and text_command both the code's own) carries a class key.
+    #[test]
+    fn s1quiet_seat_line_key_only_for_genuine_builtin_jobs() {
+        let j = builtin_job("phoenix-snapshot-6h");
+        assert_eq!(seat_line_key(&j).as_deref(), Some("schedule.phoenix-snapshot-6h"));
+        let mut user = j.clone();
+        user.text_command = Some("printf '[heartbeat] mine\\n'".into());
+        assert_eq!(seat_line_key(&user), None, "a user job reusing a reserved id is not routed");
+    }
+
+    /// ★S1-QUIET BAR 1 (the seat-605 cell, wired): a clean phoenix snapshot line for the master seat is written to the lane's
+    /// seat-line ledger and not delivered; with missing > 0 it is delivered (F3); a non-master seat is never routed.
+    #[test]
+    fn s1quiet_a_clean_builtin_heartbeat_for_master_is_ledgered() {
+        let daemon = test_daemon();
+        daemon.roles.lock().unwrap().insert("master".into(), 7);
+        let j = builtin_job("phoenix-snapshot-6h");
+        let clean = "[heartbeat] phoenix 세대 스냅샷 정기화(6h·P2-4) — x\n[snapshot] 세대 생성: 2026  (파일 100건, 누락 0건, 선택부재 2건)";
+        let r = seat_line_route(&daemon, &j, 7, clean);
+        assert!(r.as_deref().is_some_and(|s| s.starts_with("ledgered")), "{r:?}");
+        let state = crate::state::state_dir(&daemon.socket_path);
+        let rows = cys::seat_lines::read(&state, &Default::default()).unwrap().rows;
+        assert_eq!((rows.len(), rows[0].key.as_str(), rows[0].text.as_str()), (1, "schedule.phoenix-snapshot-6h", clean));
+        assert_eq!(seat_line_route(&daemon, &j, 7, &clean.replace("누락 0건", "누락 2건")), None, "missing > 0 = delivered (F3)");
+        assert_eq!(seat_line_route(&daemon, &j, 8, clean), None, "not the master seat");
+        assert_eq!(classify_fire_result(&Ok(r.unwrap())), JobResultKind::Ok, "a ledgered run is a good run");
+    }
+
+    /// ★S1-WIRING-MGRLOOP (RULING-S1-WIRING-MGRLOOP-01 (1) · step90-plan I-5 / I-6): the nightly research loop's two built-in rows
+    /// with the ruled values - the gate every 10 minutes (base only); the run a fresh claude seat of role mgrloop-run, reaped after
+    /// 1800 s, with a static one-line start text, never due by itself (no time, no interval, no at: only `run-now` from the gate).
+    /// Both sit after overseer-twin (the T6 source hash covers the rows above) and the repair job stays last.
+    #[test]
+    fn mgrloop_rows_carry_the_ruled_values() {
+        let jobs = builtin_jobs();
+        let find = |id: &str| jobs.iter().find(|j| j["id"].as_str() == Some(id)).cloned();
+        let gate = find("mgrloop-gate").expect("the built-in row mgrloop-gate");
+        assert_eq!(gate, json!({
+            "id": "mgrloop-gate",
+            "every_minutes": 10,
+            "action": "command",
+            "base_only": true,
+            "command": "python3 -I -B \"${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_mgrloop.py\" gate",
+            "_builtin": "mgrloop",
+            "_builtin_version": BUILTIN_JOBS_VERSION
+        }));
+        let run = find("mgrloop-run").expect("the built-in row mgrloop-run");
+        assert_eq!(run, json!({
+            "id": "mgrloop-run",
+            "action": "push",
+            "to": "mgrloop-run",
+            "fresh": true,
+            "close_after_secs": 1800,
+            "base_only": true,
+            "launch": {"role": "mgrloop-run", "agent": "claude"},
+            "text": "Tonight's research run: begin at PHASE 1 of the checklist above.",
+            "_builtin": "mgrloop",
+            "_builtin_version": BUILTIN_JOBS_VERSION
+        }));
+        let job: Job = serde_json::from_value(run).expect("mgrloop-run deserializes as a Job");
+        let today = chrono::Local::now().date_naive();
+        assert_eq!(schedule_for(&job, today), None, "never due at a time of day");
+        assert!(!job_interval_due(&job, 0, now_epoch() as i64), "never due by an interval");
+        assert!(job.at.is_none() && job.fresh && !job.uses_queue(), "one-shot-free, fresh, direct push");
+        assert_eq!(effective_close_ttl(&job), Some(1800), "reaped after 1800 s");
+        let ids: Vec<&str> = jobs.iter().filter_map(|j| j["id"].as_str()).collect();
+        let at = |id: &str| ids.iter().position(|x| *x == id).unwrap();
+        assert_eq!((at("mgrloop-gate"), at("mgrloop-run")), (at("overseer-twin") + 1, at("overseer-twin") + 2),
+                   "the rows follow overseer-twin");
+        assert_eq!(ids.last().copied(), Some(REPAIR_JOB_ID), "the repair job stays last");
+    }
+
     // ★B2-1(W3): built-in 잡 부트 ensure idempotency — 부재 생성·재실행 무접촉(중복 0)·구버전 갱신·사용자 잡 보존.
     #[test]
     fn builtin_jobs_ensure_idempotent_and_versioned() {
@@ -3516,7 +3816,10 @@ mod tests {
         assert!(ids.contains(&"user-custom-job"), "사용자 잡은 보존돼야 한다");
         // ★0.15.0 (T6 · C7 7.13): the appended `repair-probation-tick` — the old expectation was
         //   `assert_eq!(jobs.len(), 10, "사용자1 + built-in9")`; the version pin below stays 2.
-        assert_eq!(jobs.len(), 11, "사용자1 + built-in10");
+        // ★S1-SUPERVISOR 19b: + `overseer-twin` (was `assert_eq!(jobs.len(), 11, "사용자1 + built-in10")`).
+        // ★S1-WIRING-MGRLOOP: + `mgrloop-gate`, `mgrloop-run` (was `assert_eq!(jobs.len(), 12, "사용자1 + built-in11")`).
+        // ★S1-CONTEXT (row I-7, step 90b): + `context-fold-gate` (was `assert_eq!(jobs.len(), 14, "사용자1 + built-in13")`).
+        assert_eq!(jobs.len(), 15, "사용자1 + built-in14");
         assert!(ids.contains(&REPAIR_JOB_ID), "T6 appended job created");
         // 주기 정합(typed): snapshot=6h(360), drill=7일(10080), audit=일(1440), digest=7일(10080),
         // cycle tick=매분(1), verifier watchdog=10분(10), formation heartbeat=10분(10),
@@ -3609,7 +3912,10 @@ mod tests {
             .count();
         assert_eq!(snap_count, 1, "재실행에도 중복 생성 0");
         // ★0.15.0 (T6): old expectation `assert_eq!(jobs.len(), 10, "중복 없이 10개 유지")`.
-        assert_eq!(jobs.len(), 11, "중복 없이 11개 유지");
+        // ★S1-SUPERVISOR 19b: + `overseer-twin` (was 11).
+        // ★S1-WIRING-MGRLOOP: + `mgrloop-gate`, `mgrloop-run` (was 12).
+        // ★S1-CONTEXT (row I-7, step 90b): + `context-fold-gate` (was 14).
+        assert_eq!(jobs.len(), 15, "중복 없이 15개 유지");
 
         // 3차: 구버전(마커=0) 항목이 있으면 갱신(교체) → changed=true, 여전히 중복 0.
         for j in jobs.iter_mut() {
@@ -3786,6 +4092,7 @@ mod tests {
             id: "t".into(),
             time: time.map(|s| s.to_string()),
             every_minutes: None,
+            align: false,
             at: None,
             close_after_secs: None,
             days: days.iter().map(|s| s.to_string()).collect(),
@@ -3908,6 +4215,72 @@ mod tests {
         // 비활성: None·0은 항상 false (상시발화 방지)
         assert!(!interval_due(None, 0, base));
         assert!(!interval_due(Some(0), 0, base));
+    }
+
+    /// The tick loop's own decision (`job_interval_due`) over ticks every TICK_SECS from `boot` for `horizon` seconds, the
+    /// first-boot seed being `boot` (seed_state: last_fired = now).
+    fn simulated_fires(job: &Job, boot: i64, horizon: i64) -> Vec<i64> {
+        let (mut last, mut now, mut out) = (boot, boot, Vec::new());
+        while now <= boot + horizon {
+            if job_interval_due(job, last, now) {
+                out.push(now);
+                last = now;
+            }
+            now += TICK_SECS as i64;
+        }
+        out
+    }
+
+    /// ★S1-SUPERVISOR 19b (RULING-S1-SUPERVISOR-02): an aligned 10-minute job fires ONCE per wall-clock mark, at the first
+    /// scheduler tick at or after it, from ANY boot phase - the overseer twin's H1 bar holds only then. Under the interval
+    /// rule the boot phase stays forever (at 7-9 min past the marks the bar fails: 40.7 / 41.7 / 42.7 min).
+    #[test]
+    fn aligned_job_fires_on_every_wall_clock_mark_from_any_boot_phase() {
+        let job: Job = serde_json::from_value(json!({"id": "a", "every_minutes": 10, "align": true,
+                                                      "action": "command", "command": "true"})).unwrap();
+        let mark = 1_764_000_000i64 / 600 * 600;
+        for phase in [0i64, 1, 29, 30, 299, 420, 480, 540, 599] {
+            let boot = mark + phase;
+            let fires = simulated_fires(&job, boot, 3 * 3600);
+            assert!(fires.len() >= 17, "phase {phase}: only {} fires in 3 h", fires.len());
+            assert_eq!(fires[0].div_euclid(600), boot.div_euclid(600) + 1, "phase {phase}: the first fire is not at the next mark: {fires:?}");
+            for f in &fires {
+                assert!(f.rem_euclid(600) < TICK_SECS as i64, "phase {phase}: fire at {f} is {} s past its mark", f.rem_euclid(600));
+            }
+            for w in fires.windows(2) {
+                assert_eq!(w[1].div_euclid(600) - w[0].div_euclid(600), 1, "phase {phase}: not one fire per mark: {fires:?}");
+            }
+        }
+        // a daemon that was down across marks fires once at its first tick, then on the marks again
+        let late = mark + 3 * 600 + 17;
+        assert!(job_interval_due(&job, mark + 5, late));
+        assert!(!job_interval_due(&job, late, late + TICK_SECS as i64));
+        // a future last_fired (clock stepped back) is due at once, like the interval rule
+        assert!(job_interval_due(&job, mark + 10_000, mark));
+    }
+
+    /// Control: a job without `align` keeps the interval rule (its phase is its boot phase).
+    #[test]
+    fn unaligned_job_keeps_the_interval_rule() {
+        let job: Job = serde_json::from_value(json!({"id": "u", "every_minutes": 10, "action": "command", "command": "true"})).unwrap();
+        assert!(!job.align, "align must default to false");
+        let mark = 1_764_000_000i64 / 600 * 600;
+        let fires = simulated_fires(&job, mark + 420, 3600);
+        assert_eq!(fires, vec![mark + 1020, mark + 1620, mark + 2220, mark + 2820, mark + 3420, mark + 4020]);
+    }
+
+    /// The built-in row of the overseer twin (HANDOVER-19b.md item 3): every 10 minutes, aligned, command lane, every lane.
+    #[test]
+    fn overseer_twin_builtin_row_is_aligned_every_ten_minutes() {
+        let row = builtin_jobs().into_iter().find(|j| j["id"] == "overseer-twin").expect("the overseer-twin row");
+        assert_eq!(row["every_minutes"].as_u64(), Some(10));
+        assert_eq!(row["align"].as_bool(), Some(true));
+        assert_eq!(row["action"].as_str(), Some("command"));
+        assert!(row.get("base_only").is_none() && row.get("via_queue").is_none() && row.get("to").is_none(), "{row}");
+        let cmd = row["command"].as_str().unwrap();
+        assert!(cmd.starts_with("python3 -I -B ") && cmd.ends_with("/bin/javis_overseer.py\" round"), "{cmd}");
+        let job: Job = serde_json::from_value(row.clone()).expect("the row parses as a Job");
+        assert!(job.align && job.every_minutes == Some(10));
     }
 
     #[test]
@@ -5561,6 +5934,7 @@ mod b2_job_results {
             id: "t".into(),
             time: time.map(|s| s.to_string()),
             every_minutes: None,
+            align: false,
             at: None,
             close_after_secs: None,
             days: days.iter().map(|s| s.to_string()).collect(),

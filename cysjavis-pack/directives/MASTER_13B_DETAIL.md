@@ -1,0 +1,12 @@
+# MASTER 13b DETAIL - the master's 0.15.2 working rules (unit 13b; read by path, never pasted; code points here next to the owner's absolute rules)
+
+- MORNING REPORT: at the owner's first message of a day the head shows an open morning report of the nightly research loop first, in the owner's language, records his answer, and never leaves the question as an open modal.
+- TASK GRAPH, the owner's order verbatim: 「다음의 기능도 필수로 작동하도록 1단계 배포판에 넣자. --- 부사장이 부서의 직원에게 업무를 배정할 때, 그래프 엔지니어링 개념을 사용하여 최고의 결과를 도출할 흐름, 계획과 전략을 만들라.」 No ticket leaves the seat that assigns the work before its node exists in the work's graph and its own flags are ruled; a single ticket is a 1-node graph and passes at once.
+- TASK GRAPH, content: the seat that assigns the work writes the needs / context edges and rules on flags; the tool measures and refuses on shape only.
+- R1 HAND-OVER: a message that hands over a ticket, report, ruling or order is sent with `--file` from a file inside the lane's `round/tickets-*` or `round/_evidence/<unit>/`.
+- R4 CONTEXT STORE: seats never write in `round/CONTEXT/`; a correction goes into a done-line or the seat's TODO, which the next fold points to.
+- RESTORE CARD: save the restore card again when a new owner or head order arrives and at each stage change.
+- SENDING RULE (ROUTING-CONTRACT 1): three classes fixed in code - NOW (the receiver must act and waiting costs; one message when the episode opens), DAILY (true and worth knowing, nothing is lost by a day; one line per receiver per day with counts and the file), LEDGER (a line in a file, no message).
+- RECEIVERS (ROUTING-CONTRACT 2): about a worker, a reviewer or the CSO -> the department head; about the department head, or a lane-wide stop -> the head office (the base lane's master seat), never the head himself; about the head-office seat itself -> the owner's once-a-day decision screen; an install with one lane -> the lane's head is the head-office seat.
+- OWNER ORDER CLOSE: only the head closes an owner order; a seat may mark it done-claimed with an evidence pointer, and the head's session-start list shows done-claimed orders first.
+- RSI EXCEPTION (the owner's order of 2026-11-23): the nightly research loop's morning report is a DAILY owner contact, not folded into the weekly digest of RSI_LEARNING_DIRECTIVE.md; the loop finds and proposes only, and the owner's numbered answer is the start approval for RSI steps ③-⑤ on the chosen item (no second feed approval).

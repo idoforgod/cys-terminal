@@ -358,13 +358,24 @@ class GateNegativeControls(_Env):
         self.assertEqual(base.returncode, 0, "기준 self-test 가 이미 실패한다: %s" % base.stderr[-600:])
         self.assertIn("self-test OK", base.stdout)
         with tempfile.TemporaryDirectory(prefix="t5a-mut-") as td:
-            shutil.copy2(str(LIB), os.path.join(td, "_lib.sh"))
+            # SAFEIO FIX1: the hook's one pack module beside the copies (<td>/bin next to <td>/hooks, as the pack
+            #   ships it) - without it every copy runs degraded and fails its self-test whatever was mutated. The
+            #   unmutated copy at the same place must pass, or the mutants below prove nothing.
+            hooks = os.path.join(td, "hooks")
+            os.makedirs(hooks)
+            os.makedirs(os.path.join(td, "bin"))
+            shutil.copy2(str(HOOK.parent.parent / "bin" / "javis_safe_io.py"), os.path.join(td, "bin"))
+            shutil.copy2(str(LIB), os.path.join(hooks, "_lib.sh"))
+            p = os.path.join(hooks, "mut.sh")
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(src)
+            same = subprocess.run([SH, p, "--self-test"], capture_output=True, text=True, timeout=180, env=env)
+            self.assertEqual(same.returncode, 0, "the unmutated copy fails its self-test: %s" % same.stderr[-600:])
             blind, missing = [], []
             for label, old, new in self.MUTATIONS:
                 if src.count(old) != 1:
                     missing.append(label)
                     continue
-                p = os.path.join(td, "mut.sh")
                 with open(p, "w", encoding="utf-8") as f:
                     f.write(src.replace(old, new))
                 r = subprocess.run([SH, p, "--self-test"], capture_output=True, text=True,

@@ -360,7 +360,7 @@ SAFETY_CLAUSES = {
         ("사이클 경계 조건", "**전부** 충족되면 master 가 ack 를 보내지 못해도 §2 대로 집행한다 — ①데몬이 발화한\n"
                       "  `context.threshold`(60%) 수신 ②안전지점 확인(master 가 게이트·커밋 중간이 아님 · 오너 실시간 입력\n"
                       "  중 아님 · AUTOPILOT_PAUSED 아님) ③저장 상태의 **독립 검증**(checksum 대조·최신 mtime — master 의\n"
-                      "  자연어 진술은 근거가 아니다) ④집행은 `cys cycle-agent --role master --verifier worker --fire <경보의 fire=> --detach` **1콜**\n"
+                      "  자연어 진술은 근거가 아니다) ④집행은 `cys cycle-agent --role master --verifier worker --fire <경보의 fire=> --detach; echo \"rc=$?\"` **1콜**\n"
                       "  ★검증자에 ★너 자신(cso)을 지정하지 마라 — 두 가지 이유로 구조적으로 불가능하다. ①호출자==검증자는 동기 호출 중\n"
                       "  블록돼 자기 inbox 의 handshake 에 응답할 시점이 없다(2026-09-17 1회차 교착). 도구가 exit 82\n"
                       "  verifier-collision 으로 거부한다. ②CSO 는 role-capability-gate 의 feed 허용 동사에 reply 가 없어 판정을 낼\n"
@@ -454,7 +454,7 @@ SAFETY_CLAUSES = {
         #   #10 백그라운드 없는 CLI 의 600000 전경 예외. 종전 핀은 #1~#3·#6·#7(백그라운드 실행 문구)·#8(`전경 대기 금지`)만 잡았다 — #4·#5·#9·#10 과
         #   #7 의 구 데몬 조건(`--detach` 를 모르면(rc 1))은 어떤 핀도 없었다(가산 · 돌연변이 실측: 그 구절을 지워도 종전 검체는 초록이었다).
         #   내력: GR2-1(detach 기본 · 백그라운드 = 구 데몬 폴백) = #1·#6·#7 · GRR1-1(우선 칸) = #3 — 위 주석과 검체 이름이 내력을 잇는다.
-        ("사이클 detach 집행", "**`--detach` 로 부른다**: `cys cycle-agent --role <역할> --fire <경보의 fire=> --detach` "
+        ("사이클 detach 집행", "**`--detach` 로 부른다**: `cys cycle-agent --role <역할> --fire <경보의 fire=> --detach; echo \"rc=$?\"` "
                            "1콜은 곧바로 rc 89(접수)로 돌아오고 데몬이 끝까지 붙든다(신원 = 너 · 좌석당 단일 비행 — 네가 clear 돼도 "
                            "끊기지 않는다 · 일반 좌석은 동시 2 · master·CEO·CSO 좌석은 따로 칸이 있어 워커 사이클 뒤에서 기다리지 "
                            "않는다 — CSO 좌석 사이클도 이 1콜이다(CSO 는 너만 clear 한다))"),
@@ -480,7 +480,7 @@ SAFETY_CLAUSES = {
     # CEO_TEMPLATE 은 MASTER 전문을 바이트 연접한 생성물이다(gen_ceo_template.py) — 배포본에도 같은 문면이 있어야 한다.
     "CEO_TEMPLATE.md": (
         # ★(0.14.43 · H1) 문단 축소 — 뜻 불변 · 의식적 재핀 (MASTER 와 같은 7항 — 생성물이라 문면이 같다 · 대응표는 위 MASTER 주석)
-        ("사이클 detach 집행", "**`--detach` 로 부른다**: `cys cycle-agent --role <역할> --fire <경보의 fire=> --detach` "
+        ("사이클 detach 집행", "**`--detach` 로 부른다**: `cys cycle-agent --role <역할> --fire <경보의 fire=> --detach; echo \"rc=$?\"` "
                            "1콜은 곧바로 rc 89(접수)로 돌아오고 데몬이 끝까지 붙든다(신원 = 너 · 좌석당 단일 비행 — 네가 clear 돼도 "
                            "끊기지 않는다 · 일반 좌석은 동시 2 · master·CEO·CSO 좌석은 따로 칸이 있어 워커 사이클 뒤에서 기다리지 "
                            "않는다 — CSO 좌석 사이클도 이 1콜이다(CSO 는 너만 clear 한다))"),
@@ -1794,6 +1794,16 @@ class CsoDirectiveRevision(unittest.TestCase):
         self.assertTrue(marker_within_first_20(self.cso),
                         "CSO 개정 표지 누락 또는 20행 초과")
 
+    def test_s1quiet_no_ruling_status_goes_to_the_seat_line_ledger(self):
+        """S1-QUIET (RULING-S1-QUIET-01 Q3): §4 carries the head's sentence verbatim and the send form that puts such a line in
+        the seat-line ledger (`--class cso.status`; the CSO gate denies only --clear-first / --surface for send)."""
+        sec = self.cso.split("## 4. 보고 규율 + todo 영속", 1)[1].split("\n## ", 1)[0]
+        self.assertIn("Status, relaunch and watchdog results that need no ruling go to the ledger (cys lines); raise to "
+                      "the CEO only Stop rows (F1b, F2, F3, F4) and approvals.", sec)
+        self.assertIn("cys send --queued --to master --class cso.status", sec)
+        # S1-QUIET FIX 1 (head ruling 2026-11-25): what is never cso.status, in the head's words
+        self.assertIn("A refused, blocked or failed result, a correction of an earlier line, and a question are never cso.status - send them as their own Up line.", sec)
+
     def test_no_affirmative_subscription_or_ten_minute_duty(self):
         """주석 밖에서 직접 구독 지시와 폐기된 10분 의무가 사라져야 한다."""
         self.assertEqual(affirmative_subscription_phrases(self.body), [])
@@ -2434,10 +2444,13 @@ class CsoDirectiveRevision(unittest.TestCase):
         #     CEO    107,320(0a20e3ba) → 107,422(S8: 8211c199·fba8da68 의 같은 문안)  +102
         #                              → 114,340(bec69f49: 오너 복원 조항 59줄, 6,918 B)  +6,918
         #                              → 116,357(33288649: 같은 16줄)                    +2,017   = 116,357   (CEO 는 MASTER 바이트 연접이라 16줄이 두 번 센다)
+        #     CSO    0.15.2 integration (RULING-INTEG-DRYRUN-01 R-12): merged 60,485 = v0.15.1 58,091 + s1-csobrain 394 + s1-bug1 70
+        #              + s1-rules 1,301 + s1-quiet 629 -> wording trimmed (30 edits, no rule removed, owner text and pinned phrases kept)
+        #              -> 58,996; the cap follows it down (ratchet)                                                    -1,489   = 58,996
         #   ② 받아들인 것 = **오늘 현장의 헌장 크기 그대로**다. 앞으로 늘려도 된다는 면허가 **아니다** — 다음 증가는 이 핀이 다시 붉어져 사람 결정으로 올라온다.
         #     되돌릴 때: 지침을 줄이는 커밋이 아래 세 숫자를 새 크기로 함께 내린다(래칫). 상한 = 이 날의 실측 크기이므로 1 B 만 늘어도 적색이다.
         size = lambda name: os.path.getsize(os.path.join(REAL_DIRECTIVES_DIR, name))   # 실제 파일(전체 검체 재실행이 DIRECTIVES_DIR 을 임시 사본으로 바꿔도 영향 없다)
-        self.assertLessEqual(size("CSO_DIRECTIVE.md"), 59715, "CSO_DIRECTIVE.md 바이트 예산(59,715) 초과 — 늘리지 말고 줄여라(줄이면 이 상한도 낮춘다)")
+        self.assertLessEqual(size("CSO_DIRECTIVE.md"), 58996, "CSO_DIRECTIVE.md 바이트 예산(58,996) 초과 — 늘리지 말고 줄여라(줄이면 이 상한도 낮춘다)")
         self.assertLessEqual(size("MASTER_DIRECTIVE.md"), 100723, "MASTER_DIRECTIVE.md 바이트 예산(100,723) 초과 — 늘리지 말고 줄여라(줄이면 이 상한도 낮춘다)")
         self.assertLessEqual(size("CEO_TEMPLATE.md"), 116357, "CEO_TEMPLATE.md 바이트 예산(116,357) 초과 — 늘리지 말고 줄여라(줄이면 이 상한도 낮춘다 · 생성물이라 MASTER 와 머리글 바이트가 함께 든다)")
 
@@ -3285,8 +3298,8 @@ class ClearGuardFireWiring(unittest.TestCase):
     def test_negative_control_catches_a_dropped_fire(self):
         """음성 대조 — 호출 예 하나에서 --fire 를 지우면 위 검사가 잡는다(검사기가 공허하지 않다)."""
         mutated = self.raw["CSO_DIRECTIVE.md"].replace(
-            "`cys cycle-agent --role master --verifier worker --fire <경보의 fire=> --detach`로 주인",
-            "`cys cycle-agent --role master --verifier worker --detach`로 주인", 1)
+            "`cys cycle-agent --role master --verifier worker --fire <경보의 fire=> --detach; echo \"rc=$?\"`로 주인",
+            "`cys cycle-agent --role master --verifier worker --detach; echo \"rc=$?\"`로 주인", 1)
         self.assertNotEqual(mutated, self.raw["CSO_DIRECTIVE.md"], "음성 대조 치환이 적중하지 않았다")
         calls = [c for c in self.CALL_RE.findall(mutated) if "--role" in c or "--verifier" in c]
         self.assertTrue(any("--fire" not in c for c in calls))

@@ -55,6 +55,29 @@ DEPT_DOWN_TIMEOUT_S = 120      # cys-dept down
 
 def expand(p): return os.path.expandvars(os.path.expanduser(p)) if p else p
 
+def cwd_in_work_folder(cwd, disp, work_folder=None):
+    """S1-HOME: a department's cwd is <the owner's work folder>/<display>. The folder is compared by IDENTITY, not text -
+    the owner's spelling cysjavis and the old spelling CYSjavis are one folder on a case-insensitive volume."""
+    import contextlib
+    import io
+    import unicodedata
+    try:
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            import javis_home
+            p = os.path.normpath(expand(cwd))
+            parent, base = os.path.split(p)
+            if unicodedata.normalize("NFC", base) != unicodedata.normalize("NFC", disp):
+                return False
+            wf = work_folder or javis_home.work_folder()
+            if isinstance(wf, str) and os.path.isabs(wf):
+                r = javis_home.same_folder(parent, wf)
+                if isinstance(r, bool):
+                    return r
+    except (Exception, SystemExit):  # missing, broken or failing resolver (prints, exits): the old text rule
+        pass
+    # S1-HOME FIX 1 (gemini r1): an answer that is not a path / not a verdict falls back the same way
+    return expand(cwd).replace("\\", "/").rstrip("/").endswith("/" + disp)
+
 def load_json(path, default=None):
     if not os.path.exists(path):
         if default is not None: return default
@@ -339,8 +362,8 @@ def v_quote_binding(depts, doc_text, catalog, dept_level=True):
                     errs.append(f"{tag}: 신규 key '{key}'는 오너 승인 플래그(new_dept_approved) 필요 — account 유효성만으로 통과 불가")
             # cwd 규약 경로
             cwd = d.get("cwd", "")
-            if disp and not cwd.replace("\\", "/").endswith(f"Desktop/CYSjavis/{disp}"):
-                errs.append(f"{tag}: cwd가 규약 경로($HOME/Desktop/CYSjavis/{disp}) 불일치")
+            if disp and not cwd_in_work_folder(cwd, disp):
+                errs.append(f"{tag}: cwd가 규약 경로(<작업 폴더 Desktop/cysjavis>/{disp}) 불일치")
     return errs
 
 def intake_ok(surfaces, idle_max=600):
@@ -1154,7 +1177,7 @@ def self_test():
     # Task별로 케이스가 여기 누적된다.
     # --- Task2: v_schema ---
     good_dept = {"key":"future-research","display":"미래연구부","account":"acct-a",
-                 "cwd":"$HOME/Desktop/CYSjavis/미래연구부","mission_md":"# m","source_quote":"x"}
+                 "cwd":"$HOME/Desktop/cysjavis/미래연구부","mission_md":"# m","source_quote":"x"}
     m_ok = {"manifest_version":1,"kind":"org-manifest","reconcile_mode":"additive",
             "source":{"design_doc":"/d","design_doc_sha256":"a"},
             "departments":[good_dept],"tasks":[]}
@@ -1174,7 +1197,7 @@ def self_test():
              "future-research":{"display":"미래연구부","account":"acct-a"},
              "authoring":{"display":"저술콘텐츠부","account":"owner"}}}
     d_ok = {"key":"future-research","display":"미래연구부","account":"acct-a",
-            "cwd":"$HOME/Desktop/CYSjavis/미래연구부",
+            "cwd":"$HOME/Desktop/cysjavis/미래연구부",
             "source_quote":"미래연구부는 모든 통찰의 원천 엔진이다."}
     chk("f1-ok", v_quote_binding([d_ok], doc, cat) == [], f"errs={v_quote_binding([d_ok],doc,cat)}")
     # 오귀속: 실재(미래연구부) 문장을 엉뚱한 key/account(authoring/acct-a)에 붙임 → FAIL
@@ -1182,7 +1205,7 @@ def self_test():
     chk("f1-misattr", v_quote_binding([d_mis], doc, cat) != [], "오귀속 미검출")
     # key↔account 불일치 (authoring은 owner여야)
     d_acct = {"key":"authoring","display":"저술콘텐츠부","account":"acct-a",
-              "cwd":"$HOME/Desktop/CYSjavis/저술콘텐츠부",
+              "cwd":"$HOME/Desktop/cysjavis/저술콘텐츠부",
               "source_quote":"저술콘텐츠부는 통찰을 칼럼과 책으로 대중에 전파한다."}
     chk("f1-account", any("account" in e for e in v_quote_binding([d_acct], doc, cat)), "계정 오배정 미검출")
     # quote가 부서정체 토큰 미포함
@@ -1222,9 +1245,9 @@ def self_test():
     cpath = os.path.join(td, "catalog.json")
     json.dump({"version":1,"accounts":{"acct-a":"x","owner":"y"},"departments":{}}, open(cpath,"w"))
     catalog_upsert(cpath, {"key":"authoring","display":"저술콘텐츠부","account":"owner",
-                           "cwd":"$HOME/Desktop/CYSjavis/저술콘텐츠부"})
+                           "cwd":"$HOME/Desktop/cysjavis/저술콘텐츠부"})
     catalog_upsert(cpath, {"key":"authoring","display":"저술콘텐츠부","account":"owner",
-                           "cwd":"$HOME/Desktop/CYSjavis/저술콘텐츠부"})  # 멱등
+                           "cwd":"$HOME/Desktop/cysjavis/저술콘텐츠부"})  # 멱등
     c2 = json.load(open(cpath))
     chk("cat-upsert", "authoring" in c2["departments"], "upsert 미반영")
     chk("cat-idem", len(c2["departments"])==1, "멱등 위반(중복)")
@@ -1245,13 +1268,13 @@ def self_test():
         "정확 basename 일치인데 backfill 안 됨")
     # --- R3-1: 한글-display 레거시 cwd backfill 소급 성공 (라이브 규약 커버 — over-correction 해소) ---
     # 라이브 cwd 전건이 한글 display로 끝남(.../미래연구부) → 영문 key(future-research)와 영영 불일치였음
-    json.dump({"depts":{"d3":{"cwd":"$HOME/Desktop/CYSjavis/미래연구부","socket":"s3"}}}, open(dpath,"w"))
+    json.dump({"depts":{"d3":{"cwd":"$HOME/Desktop/cysjavis/미래연구부","socket":"s3"}}}, open(dpath,"w"))
     backfill_mission_key(dpath, "future-research", "future-research", "미래연구부")
     r3 = json.load(open(dpath))
     chk("backfill-hangul-display", r3["depts"]["d3"].get("mission_key") == "future-research",
         "한글 display 레거시 cwd backfill 소급 실패(over-correction)")
     # 한글 display여도 부분문자열 오탐은 여전 차단(정확일치라 suffix-bleed 회귀 없음)
-    json.dump({"depts":{"d4":{"cwd":"$HOME/Desktop/CYSjavis/구미래연구부","socket":"s4"}}}, open(dpath,"w"))
+    json.dump({"depts":{"d4":{"cwd":"$HOME/Desktop/cysjavis/구미래연구부","socket":"s4"}}}, open(dpath,"w"))
     backfill_mission_key(dpath, "future-research", "future-research", "미래연구부")
     r4 = json.load(open(dpath))
     chk("backfill-hangul-no-bleed", r4["depts"]["d4"].get("mission_key") != "future-research",
@@ -1259,7 +1282,7 @@ def self_test():
     # --- K2-06(2026-09-17 한글 사용자명 감사): macOS NFD 등재 cwd ↔ NFC display 정확일치 회귀 핀 ---
     _nfd = unicodedata.normalize("NFD", "미래연구부")
     assert _nfd != "미래연구부" and len(_nfd.encode()) > len("미래연구부".encode())  # 픽스처 자체가 NFD 인지(핀 무효화 방지)
-    json.dump({"depts":{"d5":{"cwd":"$HOME/Desktop/CYSjavis/"+_nfd,"socket":"s5"}}}, open(dpath,"w"))
+    json.dump({"depts":{"d5":{"cwd":"$HOME/Desktop/cysjavis/"+_nfd,"socket":"s5"}}}, open(dpath,"w"))
     backfill_mission_key(dpath, "future-research", "future-research", "미래연구부")
     r5 = json.load(open(dpath))
     chk("backfill-nfd-cwd", r5["depts"]["d5"].get("mission_key") == "future-research",
@@ -1328,12 +1351,12 @@ def self_test():
         chk("load-json-bom", False, f"BOM 카탈로그 판독 실패(K2-03 회귀): {e}")
     # --- R3-2: catalog display/cwd drift 거부 (기존 key 재할당 위장 차단) ---
     cat_drift = {"accounts":{"acct-a":"x"},
-                 "departments":{"future-research":{"display":"미래연구부","account":"acct-a","cwd":"$HOME/Desktop/CYSjavis/미래연구부"}}}
-    d_drift = [{"key":"future-research","display":"위장된딴부서","account":"acct-a","cwd":"$HOME/Desktop/CYSjavis/미래연구부"}]
+                 "departments":{"future-research":{"display":"미래연구부","account":"acct-a","cwd":"$HOME/Desktop/cysjavis/미래연구부"}}}
+    d_drift = [{"key":"future-research","display":"위장된딴부서","account":"acct-a","cwd":"$HOME/Desktop/cysjavis/미래연구부"}]
     chk("catalog-drift-display", any("display" in e for e in v_catalog_consistency(d_drift, cat_drift)), "display drift 미검출")
-    d_cwd_drift = [{"key":"future-research","display":"미래연구부","account":"acct-a","cwd":"$HOME/Desktop/CYSjavis/딴경로"}]
+    d_cwd_drift = [{"key":"future-research","display":"미래연구부","account":"acct-a","cwd":"$HOME/Desktop/cysjavis/딴경로"}]
     chk("catalog-drift-cwd", any("cwd" in e for e in v_catalog_consistency(d_cwd_drift, cat_drift)), "cwd drift 미검출")
-    d_consistent = [{"key":"future-research","display":"미래연구부","account":"acct-a","cwd":"$HOME/Desktop/CYSjavis/미래연구부"}]
+    d_consistent = [{"key":"future-research","display":"미래연구부","account":"acct-a","cwd":"$HOME/Desktop/cysjavis/미래연구부"}]
     chk("catalog-consistent", v_catalog_consistency(d_consistent, cat_drift) == [], f"정합인데 오탐: {v_catalog_consistency(d_consistent, cat_drift)}")
     chk("catalog-newkey-skip", v_catalog_consistency([{"key":"brand-new","display":"신규","cwd":"x"}], cat_drift) == [], "신규key를 drift로 오탐")
     # --- Task6: apply 분해(부수효과 없는 plan 생성) ---

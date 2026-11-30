@@ -574,14 +574,39 @@ class DeliveryPartCapRoom(unittest.TestCase):
                 seen.add(n)
         return len(seen)
 
-    def _compose(self, head_rel):
+    # 13c (RULING-S1-RULES-13bc-03): CORE after RSI, before soul.md, on every axis but the CEO's (cys.rs compose_directive
+    # ABSOLUTE_RULES_HEADER). The five axes: (name, role directive, RSI?, CORE?, role rules block).
+    CORE_HEADER = ("\n\n■ ABSOLUTE_RULES.md (the owner's absolute rules - every role; his own words: "
+                   "directives/ABSOLUTE_RULES_FULL.md, read by path)\n")
+    AXES = (("ceo", "directives/CEO_TEMPLATE.md", True, False, "RULES_MASTER_CEO"),
+            ("master", "directives/MASTER_DIRECTIVE.md", True, True, "RULES_MASTER_CEO", True),
+            ("cso", "directives/CSO_DIRECTIVE.md", False, True, "RULES_CSO"),
+            ("worker", "directives/WORKER_DIRECTIVE.md", True, True, "RULES_WORKER"),
+            ("reviewer", "directives/REVIEWER_DIRECTIVE.md", False, True, "RULES_REVIEWER"))
+
+    # FIX 1 P4: a non-CEO master's composition adds one code line after CORE (cys.rs master_detail_line); the production paths
+    # on the CEO axis add the cycle / adoption resume line (one unique line) and grow the memory index (one line each).
+    DETAIL_LINE = ("■ MASTER_13B_DETAIL.md: the master's 0.15.2 working rules (morning report, task graph, hand-over, context store, "
+                   "restore card, sending, owner-order close) are in %s/directives/MASTER_13B_DETAIL.md - read it whole if this "
+                   "conversation does not already hold it; they bind as if written in MASTER_DIRECTIVE.md.")
+    CYCLE_LINE = "[CYCLE-RESUME] 컨텍스트 순환 완료. _round/SESSION_STATE.md와 MASTER_TODO.md를 읽고 직전 작업을 즉시 재개하라."
+    MEMORY_LINE = "- [one more distilled memory](one-more.md) — a line the install adds"
+
+    def _compose(self, head_rel, rsi=True, core=False, block="RULES_MASTER_CEO", detail=False, memory_extra=0, cycle=False):
         import re
         pack = os.path.dirname(DIRECTIVES_DIR)
         rd = lambda rel: (open(os.path.join(pack, rel), encoding="utf-8").read()
                           if os.path.isfile(os.path.join(pack, rel)) else "")
         h_rsi, h_soul, h_mem, h_skill = self.HEADERS
-        t = (rd(head_rel) + h_rsi + rd("directives/RSI_LEARNING_DIRECTIVE.md") + h_soul + rd("soul.md")
-             + h_mem % os.path.join(pack, "memory", "MEMORY.md") + rd("memory/MEMORY.md"))
+        t = rd(head_rel)
+        if rsi:
+            t += h_rsi + rd("directives/RSI_LEARNING_DIRECTIVE.md")
+        if core:
+            t += self.CORE_HEADER + rd("directives/ABSOLUTE_RULES.md")
+            if detail:
+                t += self.DETAIL_LINE % pack + "\n"
+        mem = rd("memory/MEMORY.md") + "".join("%s %d\n" % (self.MEMORY_LINE, i) for i in range(memory_extra))
+        t += (h_soul + rd("soul.md") + h_mem % os.path.join(pack, "memory", "MEMORY.md") + mem)
         skills = []
         sk = os.path.join(pack, "skills")
         for e in (os.listdir(sk) if os.path.isdir(sk) else []):
@@ -598,7 +623,8 @@ class DeliveryPartCapRoom(unittest.TestCase):
             t += h_skill + "".join(skills)
         rules = repo_text(os.path.join("src", "repair", "rules.rs"))
         lit = lambda name: re.search(r'pub const %s: &str = r#"(.*?)"#;' % name, rules, re.S).group(1)
-        return t + "\n\n" + lit("RULES_COMMON") + lit("RULES_MASTER_CEO")
+        t = t + "\n\n" + lit("RULES_COMMON") + lit(block)
+        return t + "\n\n" + self.CYCLE_LINE if cycle else t
 
     def test_headers_are_the_ones_compose_directive_writes(self):
         src = repo_text(os.path.join("src", "bin", "cys.rs"))
@@ -609,9 +635,34 @@ class DeliveryPartCapRoom(unittest.TestCase):
             self.assertIn(lit, body, "compose_directive 의 절 머리줄이 바뀌었다 — 이 시험의 머리줄도 고쳐라")
 
     def test_ceo_and_master_axes_fit_the_bar_as_composed(self):
-        for axis, f in (("ceo", "directives/CEO_TEMPLATE.md"), ("master", "directives/MASTER_DIRECTIVE.md")):
-            units = self._units(self._compose(f))
+        for axis, f, rsi, core, block, *detail in self.AXES[:2]:
+            units = self._units(self._compose(f, rsi, core, block, bool(detail)))
             self.assertLessEqual(units, self.BAR, "%s 축 %d 단위 > %d (RULINGS AA2 · BB2 (i))" % (axis, units, self.BAR))
+
+    def rooms(self):
+        """Every axis as composed, plus the CEO's production paths (TICKET-S1-RULES-FIX1 P4, gemini 2): the cycle / adoption
+        payload adds the resume line; an install's memory index grows by a line per distilled memory."""
+        out = [(axis, self._units(self._compose(f, rsi, core, block, bool(detail))))
+               for axis, f, rsi, core, block, *detail in self.AXES]
+        ceo = self.AXES[0][1]
+        out.append(("ceo+cycle", self._units(self._compose(ceo, cycle=True))))
+        out.append(("ceo+1memory", self._units(self._compose(ceo, memory_extra=1))))
+        out.append(("ceo+cycle+1memory", self._units(self._compose(ceo, memory_extra=1, cycle=True))))
+        return out
+
+    def test_every_axis_fits_and_the_failure_names_the_room_of_every_axis(self):
+        """RULING-S1-RULES-13bc-03 (3): the CEO axis has 0 units of room - any other unit that adds a line to the CEO
+        composition breaks the cap. The failure text names the room of all five axes (units, room = 1,004 - units)."""
+        rooms = self.rooms()
+        text = " · ".join("%s %d units, room %d" % (a, u, self.BAR - u) for a, u in rooms)
+        self.assertEqual(len(rooms), 8)
+        for axis, units in rooms:
+            self.assertLessEqual(units, self.BAR, "%s axis over the part cap (%d > %d) - rooms: %s" % (axis, units, self.BAR, text))
+
+    def test_the_core_header_is_the_one_compose_directive_writes(self):
+        src = repo_text(os.path.join("src", "bin", "cys.rs"))
+        lit = 'const ABSOLUTE_RULES_HEADER: &str = "%s";' % self.CORE_HEADER.replace("\n", "\\n")
+        self.assertEqual(src.count(lit), 1, "cys.rs ABSOLUTE_RULES_HEADER changed - change CORE_HEADER here too")
 
 
 class NoMasterShortcutAnywhere(unittest.TestCase):
@@ -1063,6 +1114,13 @@ class DeferralFamiliesFG(unittest.TestCase):
         #   is printed by `--help` (epilog=__doc__). Not reworded; the entry goes when B99 tightens T1-d's bare "변경 불가".
         ("cysjavis-pack/bin/javis_viberoute.py", "Level 변경 불가.", ("T1-d",)):
             "Part 33 B99 — bare 변경 불가 (subject matter)",
+        # 0.15.2 s1-context R-14: SQLite's read-only URI parameter `immutable=1` (subject matter, not a deferral) - the
+        #   connect string of ctxstore/role_source.py and the coverage line it prints about that open. The URI is
+        #   functional and cannot be reworded; both entries go when T1-d's bare "immutable" alternative is tightened.
+        ("cysjavis-pack/bin/ctxstore/role_source.py", "mode=ro&immutable=1", ("T1-d",)):
+            "R-14 - SQLite URI parameter immutable=1 (subject matter)",
+        ("cysjavis-pack/bin/ctxstore/role_source.py", "immutable;", ("T1-d",)):
+            "R-14 - the coverage line names the immutable=1 open (subject matter)",
     }
     ROOTS = ("cysjavis-pack", "src", os.path.join("src-tauri", "src"), os.path.join("ui", "src"))
 
@@ -1203,9 +1261,9 @@ class ProgramBodyLimitStated(unittest.TestCase):
     (`cysd`, the app). Rule 7 of the compiled common block names that case (work around, file it, say truthfully what blocks)
     while rule 1 and EX-2 stay word for word; MASTER §1-B (and the generated CEO template) say the same in the repair flow;
     the manual's paragraphs keep the pack scope and the stated limit — reverting any of them to the old promise fails here."""
-    RULE7 = "이번 판이 못 고치는 본체(cysd·앱) 결함도 이와 같이 하고 장부에 적는다."
-    FLOW = ("이번 판이 못 고치는 프로그램 본체(cysd·앱)의 결함은 우회할 수 있는 데까지 우회하고 접수(`cys repair report`)한 뒤, "
-            "무엇이 막고 있고 오너가 무엇을 하면 풀리는지 사실대로 알린다.")
+    RULE7 = "본체(cysd·앱) 결함은 `report --core`(열린 건도 재접수), 물을 때만 알린다."
+    FLOW = ("이번 판이 못 고치는 프로그램 본체(cysd·앱)의 결함은 우회할 수 있는 데까지 우회하고 접수(`cys repair repo"
+            "rt --core`)한 뒤, 오너에게 먼저 알리지 않고 그 오류를 물을 때만 무엇이 막고 있는지 사실대로 답한다.")
     MANUAL_KEEP = (
         "팩 파일(지침·도구·훅·스킬)에서 생긴 버그·오류는 이 자비스가 스스로 고치며(「스스로 해결」), 고친 것은 `cys repair` 수리 "
         "장부에 남습니다. 프로그램 본체(앱·`cys`·`cysd`)의 결함은 1차 릴리스가 고치지 않습니다.",
@@ -1246,6 +1304,85 @@ class ProgramBodyLimitStated(unittest.TestCase):
             self.assertIn(keep, m)
         for gone in self.MANUAL_GONE:
             self.assertNotIn(gone, m)
+
+
+class PrintRcForm(unittest.TestCase):
+    """S1-BUG1 road B (RULING-S1-BUG1-08/09, table FIX2-M41-TABLE.md): a shipped command whose non-zero exit code only
+    REPORTS (cys cycle-agent; resource_gate check; mission status; orchestra check / next-action / gate-status) is shown
+    in the owner's form `; echo "rc=$?"` - copied as shown, its answer is printed and the call does not end red.
+    The STOP answers (cys approval check, cys feed push --wait) stay red on purpose: those lines must NOT get the form."""
+
+    import re as _re
+    PACK = os.path.dirname(BIN)
+    REPO = os.path.dirname(PACK)
+    FORM = '; echo "rc=$?"'
+    REPORT = _re.compile(r'^(?:python3 \S*javis_(?:resource_gate|mission|orchestra)\.py"? (?:check|status|next-action|'
+                         r'gate-status)\b|cys (?:--socket \S+ )?cycle-agent --)')
+    STOP = _re.compile(r'^cys (?:--socket \S+ )?(?:approval check|feed push)\b')
+    # fragments inside a sentence ("pass `--fire <id>`"), not a command line (FIX2-M41-TABLE.md NOT proposed)
+    FRAGMENTS = {("directives/CEO_TEMPLATE.md", "cys cycle-agent --fire <id>"),
+                 ("directives/MASTER_DIRECTIVE.md", "cys cycle-agent --fire <id>")}
+    # RULING-S1-BUG1-09 part B: deliberately unchanged and red - do not add the form to these six
+    STOP_UNCHANGED = (
+        ("CLAUDE.md.template", 'cys feed push --wait --title "..." --body "..."'),
+        ("directives/CSO_DIRECTIVE.md", "cys approval check --require-ttl"),
+        ("directives/CSO_DIRECTIVE.md", 'cys feed push --wait --request-id "<장애 키>" --title "[CSO] master hang" '
+                                        '--body "<근거·요청 행동 1줄>"'),
+        ("directives/CSO_DIRECTIVE.md", 'cys approval check --prefix "<정확 명령>" --require-ttl'),
+        ("directives/WORKER_DIRECTIVE.md", 'cys feed push --wait --title "<요청>" --body "<근거>"'),
+        ("skills/skill-writing/SKILL.md", 'cys feed push --wait --title "스킬 등록 승인" --body "<name>: <요지>"'),
+    )
+    # report texts that hand a seat the command (bin/ and the daemon's context.threshold action field)
+    MESSAGES = (
+        ("cysjavis-pack/bin/javis_report.py", 'cys cycle-agent --fire <fire> --detach; echo \\"rc=$?\\"'),
+        ("cysjavis-pack/bin/javis_report_gate.py", 'cys cycle-agent --fire <fire> --detach; echo \\"rc=$?\\"'),
+        ("src/bin/cysd/handlers.rs", 'cys cycle-agent --fire {fire_id}; echo \\"rc=$?\\"'),
+    )
+
+    def commands(self):
+        """(rel, command) for every inline code span and fenced line of the shipped texts (trailing # comment cut)."""
+        out = []
+        for d, _dirs, files in os.walk(self.PACK):
+            if os.sep + "tests" in d[len(self.PACK):]:
+                continue
+            for f in files:
+                if not (f.endswith(".md") or f.endswith(".template")):
+                    continue
+                p = os.path.join(d, f)
+                rel = os.path.relpath(p, self.PACK).replace(os.sep, "/")
+                fence = False
+                with open(p, encoding="utf-8") as fh:
+                    for line in fh:
+                        if line.lstrip().startswith("```"):
+                            fence = not fence
+                            continue
+                        if fence:
+                            out.append((rel, self._re.sub(r"\s+#\s.*$", "", line.strip())))
+                        else:
+                            out.extend((rel, s.strip()) for s in self._re.findall(r"`([^`]+)`", line))
+        return out
+
+    def test_report_commands_are_shown_in_the_print_form(self):
+        cmds = self.commands()
+        hits = [(r, c) for r, c in cmds if self.REPORT.match(c)]
+        bare = [(r, c) for r, c in hits if not c.endswith(self.FORM) and (r, c) not in self.FRAGMENTS]
+        formed = [(r, c) for r, c in hits if c.endswith(self.FORM)]
+        self.assertEqual(bare, [], "report-answer command shown without %r (RULING-S1-BUG1-09 part A)" % self.FORM)
+        # positive control: the scan still sees the 22 table rows of part A (FIX2-M41-TABLE.md rows 1-4 6-13 17-25 28)
+        self.assertGreaterEqual(len(formed), 22, formed)
+
+    def test_stop_answers_stay_red(self):
+        cmds = self.commands()
+        for rel, cmd in self.STOP_UNCHANGED:
+            self.assertIn((rel, cmd), cmds, "RULING-S1-BUG1-09 part B line missing or changed: %s %s" % (rel, cmd))
+        formed = [(r, c) for r, c in cmds if self.STOP.match(c) and c.endswith(self.FORM)]
+        self.assertEqual(formed, [], "a STOP answer got the print form - it must stay red (RULING-S1-BUG1-09 part B)")
+
+    def test_messages_hand_out_the_print_form(self):
+        for rel, want in self.MESSAGES:
+            with open(os.path.join(self.REPO, rel), encoding="utf-8") as fh:
+                self.assertEqual(fh.read().count(want), 1, "%s: %s" % (rel, want))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

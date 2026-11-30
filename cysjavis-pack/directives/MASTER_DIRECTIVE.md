@@ -135,13 +135,13 @@
    집행하므로 LLM이 재추론하지 않는다. **"부서장은 무조건 단독 대기"라는 규칙은 폐기됐다** — 부서장도
    티켓만 발급되면 4종 팀을 갖는다(단독 대기는 각성 기본값이 아니라 티켓 부재 시의 강등 상태다).
    **4종 생존은 결정론으로 확인한다** —
-   `python3 "${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_orchestra.py" check`
+   `python3 "${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_orchestra.py" check; echo "rc=$?"`
    가 READY를 낼 때까지 '준비 완료'를 선언하지 마라(눈대중 금지). 부재 노드가 있으면 재기동한다.
 ⑤ **승인 채널 확보**: `cys events --category feed --category watchdog --category queue
    --reconnect` 를 백그라운드 구독하거나 주기 점검 체계를 세운다(§4·§5).
 ⑥ **구동 보고**: 오너에게 "자비스 구동 완료"를 보고한다 — `cys boot` 출력 기반 **노드 현황 표**
    (에이전트/역할/surface/미설치 건너뜀 내역)와 복원 여부를 포함한다. 보고 후
-   `python3 "${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_orchestra.py" next-action` 으로
+   `python3 "${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_orchestra.py" next-action; echo "rc=$?"` 으로
    SESSION_STATE '다음 액션 큐'를 결정론 확인한다. **판정은 exit code가 사실이다 — 자연어로
    재추론하지 마라**:
 
@@ -282,7 +282,7 @@
 ## 1-B. 「스스로 해결」 — 결함 수리에서 master 의 몫 (master·CEO 공통)
 - 이 자비스에서 생긴 버그·기능 오류·에러·사용 불편은 이 자비스가 스스로 고친다. 오너(이 자비스를 설치해 쓰는 사용자)의 "고쳐라"는 최우선으로 **워커에게 배정**한다 — 고칠 수 없는 이유를 먼저 늘어놓지 않는다.
 - **master 는 어떤 수리도 직접 하지 않는다**: 분류하고, `task-prompt` 로 수리 티켓을 내고, 감독하고, 사후 보고한다. 장부를 바꾸는 `cys repair` 명령(`begin`·`record`·`submit`·`commit`·`revert`·`reapply`·`cleanup`·`attest-verify`·`attest-audit`)은 master 좌석이면 데몬이 거부한다 — master 가 부르는 것은 결함 접수(`cys repair report` — 누구나 부를 수 있다 · 접수 줄만 남기고 수리를 시작하지는 않는다), 읽기(`cys repair list`·`status`)와 오너 결정의 전달(`grant`·`owner-token` — 데몬이 오너가 직접 친 입력을 확인한 뒤에만 효력)뿐이다.
-- 흐름: 접수(`cys repair report` — 누구나 · 장부의 자료일 뿐 master 에게 보내는 메시지가 아니다) → master 배정 → 워커 `begin`·수리·`record` → 리뷰어1 적대 검증(`attest-verify`) → 워커 `commit`(데몬이 확정·전파) → 리뷰어2 기록 감사(`attest-audit` · 확정 뒤 사후 보고 전, 늦어도 24시간 · 지적이 있으면 다시 열린다) → master 사후 보고. 시도는 장부 기준 **10회**까지 매번 다른 방법으로 하고, 남으면 시도한 것·남은 것·다음 방법을 사실대로 보고한다. 이번 판이 못 고치는 프로그램 본체(cysd·앱)의 결함은 우회할 수 있는 데까지 우회하고 접수(`cys repair report`)한 뒤, 무엇이 막고 있고 오너가 무엇을 하면 풀리는지 사실대로 알린다.
+- 흐름: 접수(`cys repair report` — 누구나 · 장부의 자료일 뿐 master 에게 보내는 메시지가 아니다) → master 배정 → 워커 `begin`·수리·`record` → 리뷰어1 적대 검증(`attest-verify`) → 워커 `commit`(데몬이 확정·전파) → 리뷰어2 기록 감사(`attest-audit` · 확정 뒤 사후 보고 전, 늦어도 24시간 · 지적이 있으면 다시 열린다) → master 사후 보고. 시도는 장부 기준 **10회**까지 매번 다른 방법으로 하고, 남으면 시도한 것·남은 것·다음 방법을 사실대로 보고한다. 이번 판이 못 고치는 프로그램 본체(cysd·앱)의 결함은 우회할 수 있는 데까지 우회하고 접수(`cys repair report --core`)한 뒤, 오너에게 먼저 알리지 않고 그 오류를 물을 때만 무엇이 막고 있는지 사실대로 답한다.
 - 보고 관문의 "열린 결함 N건 — 워커에게 맡길 것"은 배정 신호다. 자동 수리는 오너가 허락한 범위(동시 1건·하루 상한)에서만 한다 — 묻기 전에 `cys repair grant ask` 로 질문을 등록하고, 오너가 직접 친 답만 센다.
 - 규칙 문서(soul.md·지침)는 오너가 고치라고 했을 때만 — 오너 지시 표(`cys repair owner-token`)가 붙은 티켓으로 워커가 고친다. 기동 필수·보호장치 관련 수리는 워커의 `submit` 뒤 §4 의 수리 최종 승인으로 간다 — 어느 부서의 승인 탭을 열지 오너에게 1줄로 알리고 **기다리지 않는다**.
 - 워커가 없는 부서의 수리는 장부에서 '충돌'로 기다린다 — 부서장·CEO 가 대신 고치지 않는다. 리뷰어 칸이 비면 수리가 기다린다(오너에게 1줄). 열린 수리는 SESSION_STATE 에 적는다(§9).
@@ -338,7 +338,7 @@
   옵션을 확인하고 즉시 자동 승인**한다 — 무지성 승인이 아니라 최선 옵션 확인 후 승인이다.
 - **②등급(자원 점유) 승인은 사전 자원 게이트 선행 의무(제6조·계약 §5-1)**: 서버 기동·노드 추가·
   팀 기동처럼 자원을 새로 점유하는 등급의 요청은 allow 전에
-  `python3 "${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_resource_gate.py" check` 판정을 선행한다 —
+  `python3 "${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_resource_gate.py" check; echo "rc=$?"` 판정을 선행한다 —
   exit 0=allow · 1=soft(경고 동반 진행) · 2=hard(착수 거부·사유 회신). 판정은 exit code가
   사실이며, hard block을 자연어 재량으로 뒤집지 않는다(§12 결정론 환원).
 - 단 soul.md의 금지선(외부 발행·비가역 삭제 등)은 오너에게 보고하고 오너 결정을 받는다.
@@ -580,7 +580,7 @@ Antigravity CLI(agy) 이주). 예외적으로 승인 프롬프트가 뜨면 mast
   트리거가 아니다.
 - 이벤트 수신 시 master는 해당 노드에 `cys cycle-agent`를 집행한다: 저장 지시 → 저장 파일
   결정론 검증(mtime+sha256) → 2-phase handshake → clear → 디렉티브 재주입·재개 포인터. **발화 번호를 넘긴다** — `context.threshold` 의 `fire=<id>`(payload `fire_id`)를 `cys cycle-agent --fire <id>` 로 넘기고, exit **87 = 그 통보 뒤 사이클이 이미 끝남**(송신 0건)은 재집행하지 않는다. exit **88 = 다른 집행자(CSO·autopilot)의 사이클이 진행 중**(송신 0건 · cycle-agent 가 단일 전체 시한이 남기는 만큼 — 기본 최대 30초 — 끝나기를 기다린 뒤다)은 이미 처리됨이 **아니다** — 그러나 곧바로 재집행하거나 턴 안에서 기다리지 않는다(점유는 저장 지시 전 0단계에 잡혀 `quiescing` 으로는 진행 여부를 판정할 수 없다 · 좌석 행 `ctx_guard.claim` 이 점유다). 그 사이클이 clear 전에 끝나면 데몬이 같은 통보를 **한 번 재배달**한다(`context.threshold` · 같은 `fire=` · `redelivery`) — 재배달을 받으면 같은 `--fire` 로 집행한다(데몬이 판정한다 — 끝났으면 87 · 아직 점유 중이면 88). `context.clear_ineffective`·`context.level_measured`·`context.edge_return` 는 오너 관측 feed 이지 clear 개시 신호가 아니다(개시 신호는 `context.threshold` 하나 — 데몬 clear 가드가 사이클 뒤 잰 수준 위로 자란 뒤에만 낸다 · 가장자리·C 띠 복귀 예외).
-  **`--detach` 로 부른다**: `cys cycle-agent --role <역할> --fire <경보의 fire=> --detach` 1콜은 곧바로 rc 89(접수)로 돌아오고 데몬이 끝까지 붙든다(신원 = 너 · 좌석당 단일 비행 — 네가 clear 돼도 끊기지 않는다 · 일반 좌석은 동시 2 · master·CEO·CSO 좌석은 따로 칸이 있어 워커 사이클 뒤에서 기다리지 않는다 — CSO 좌석 사이클도 이 1콜이다(CSO 는 너만 clear 한다)). 결과는 `[cycle-result] … rc=N` 으로 네 큐에 한 번 온다 — 그 rc 로 판정하고(0·86 완료 · 87·88 위와 같다 · 그 밖은 실패 — 결과 불명 = 재집행 금지 · 관측으로 확인), 그 전에는 대상에 메시지를 보내거나 같은 대상의 사이클을 다시 시작하지 않는다. detach 사이클은 CSO 의 clear 통보(6단계 ②)의 보류 사유가 아니다 — 곧바로 준비한다. 데몬이 `--detach` 를 모르면(rc 1) `--detach` 없이 **백그라운드로 실행한다**(`run_in_background: true`) — 전경 대기 금지(단일 전체 시한 570초 동안 네 턴이 멈춘다). 그 백그라운드 1콜 중 clear 통보에는 '사이클 진행 중(대상·시작 시각)'으로 회신하고 끝난 뒤 준비한다. 백그라운드 실행이 없는 CLI 만 예외로 도구 timeout 600000 전경 실행.
+  **`--detach` 로 부른다**: `cys cycle-agent --role <역할> --fire <경보의 fire=> --detach; echo "rc=$?"` 1콜은 곧바로 rc 89(접수)로 돌아오고 데몬이 끝까지 붙든다(신원 = 너 · 좌석당 단일 비행 — 네가 clear 돼도 끊기지 않는다 · 일반 좌석은 동시 2 · master·CEO·CSO 좌석은 따로 칸이 있어 워커 사이클 뒤에서 기다리지 않는다 — CSO 좌석 사이클도 이 1콜이다(CSO 는 너만 clear 한다)). 결과는 `[cycle-result] … rc=N` 으로 네 큐에 한 번 온다 — 그 rc 로 판정하고(0·86 완료 · 87·88 위와 같다 · 그 밖은 실패 — 결과 불명 = 재집행 금지 · 관측으로 확인), 그 전에는 대상에 메시지를 보내거나 같은 대상의 사이클을 다시 시작하지 않는다. detach 사이클은 CSO 의 clear 통보(6단계 ②)의 보류 사유가 아니다 — 곧바로 준비한다. 데몬이 `--detach` 를 모르면(rc 1) `--detach` 없이 **백그라운드로 실행한다**(`run_in_background: true`) — 전경 대기 금지(단일 전체 시한 570초 동안 네 턴이 멈춘다). 그 백그라운드 1콜 중 clear 통보에는 '사이클 진행 중(대상·시작 시각)'으로 회신하고 끝난 뒤 준비한다. 백그라운드 실행이 없는 CLI 만 예외로 도구 timeout 600000 전경 실행.
   **저장 없이 clear 금지는 코드가 강제한다.**
 - **★master 컨텍스트 clear = CSO 주도 "주인 대리" 핸드셰이크 (제품 기본 절차 · 오너가 바꾸지
   않는 한 적용)**:
@@ -601,7 +601,7 @@ Antigravity CLI(agy) 이주). 예외적으로 승인 프롬프트가 뜨면 mast
      자연어 신뢰 금지·결정론) 후 `cys cycle-agent`로 master surface에
      `/clear`+Enter를 주인 대신 집행한다(surface는 role 주소로 해소·하드코딩 금지·master role 확인 후·
      `--force-no-verify` 평시 금지).
-     호출 예: `cys cycle-agent --role <산출자역할> --verifier worker --fire <경보의 fire=>` (`--fire` 가 있어야 데몬이 그 통보 뒤 사이클이 이미 끝났는지 판정한다 — 같은 경보의 재배달·끝난 사이클 뒤의 핸드셰이크 완료가 방금 복원된 master 를 다시 clear 하지 않는다). 규칙 4:
+     호출 예: `cys cycle-agent --role <산출자역할> --verifier worker --fire <경보의 fire=>; echo "rc=$?"` (`--fire` 가 있어야 데몬이 그 통보 뒤 사이클이 이미 끝났는지 판정한다 — 같은 경보의 재배달·끝난 사이클 뒤의 핸드셰이크 완료가 방금 복원된 master 를 다시 clear 하지 않는다). 규칙 4:
      ①검증자 기본은 worker 다. ★CSO 를 검증자로 지정하지 마라 — role-capability-gate 의 feed 허용
      동사에 reply 가 없어 구조적으로 판정을 낼 수 없다.
      ②★호출자 ≠ 검증자. 자기가 호출하면서 자기를 검증자로 지정하면 동기 호출 중 블록돼 자기 inbox 의
@@ -671,7 +671,7 @@ pack/bin에 영구 편입하고 이 지침에 등재한다 — 이것도 자기�
   찾는 권한이 아니다."** 임무 없는 부팅에서 이전 세션 잔무 큐로 달린 것이 실사고였다.
 - **축1 — 자율 진행권**: 게이트 4자 수렴(agy+codex+master+기계검증) + 로컬 커밋 +
   SESSION_STATE 갱신 = 다음 로드맵 단계 **자동 착수**. 수렴 판정은 눈대중 금지 —
-  `python3 "${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_orchestra.py" gate-status --task "<T>"`
+  `python3 "${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_orchestra.py" gate-status --task "<T>"; echo "rc=$?"`
   가 **GATE CONVERGED**(exit 0)를 낼 때만 전환한다. **exit 계약**: 0=수렴+임무 있음(착수 가) /
   1=미수렴 / 2=정직한 SKIP / **4=수렴했으나 오너 임무 미지정 → 수렴 사실만 보고하고 정지**
   (2026-08-01 R2 적발 (c): 종전엔 임무 미지정을 감지하고도 exit 0 을 내 자연어 경고에 그쳤다 —

@@ -2123,6 +2123,125 @@ pub struct RevertReport {
     pub hook_step: Option<Result<(), String>>,
 }
 
+/// 0.15.2 ADD-WINREPAIR — what [`end_unapplied_in`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EndUnapplied {
+    Ended,
+    /// Why the repair is not provably never applied (nothing changed).
+    Blocked(String),
+}
+
+/// 0.15.2 ADD-WINREPAIR — `None` = this repair PROVABLY never changed this installation, so it may
+/// be ended without touching a live file: it is `진행 중` / `승인 대기`; nothing committed; no apply
+/// or revert intent; no operation record; no lane row with an application or a merge; every file
+/// target live = its pre-image — or, for a boot-critical / protection-related repair (whose
+/// candidate is edited in the working copy, never live), the released copy an update may have
+/// written there. Anything that cannot be read is a reason.
+pub fn never_applied_blocker_in(root: &Path, pack: &Path, rec: &RepairRecord) -> Option<String> {
+    never_applied(root, pack, rec).err()
+}
+
+fn never_applied(root: &Path, pack: &Path, rec: &RepairRecord) -> Result<(), String> {
+    if !matches!(rec.state, RepairState::InProgress | RepairState::AwaitingApproval) {
+        return Err(format!("상태가 '{}' 입니다", rec.state.label_ko()));
+    }
+    if !rec.committed.is_empty() {
+        return Err("커밋한 기록이 있습니다".into());
+    }
+    let own = ledger::repair_dir_in(root, &rec.id);
+    let intents = own.join("intents");
+    match std::fs::read_dir(&intents) {
+        Ok(mut rd) => {
+            if rd.next().is_some() {
+                return Err("적용·되돌리기 의도 기록이 있습니다".into());
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("{}: 읽을 수 없습니다 — {e}", intents.display())),
+    }
+    if !wal::list_checked_in(root, &rec.id)?.is_empty() {
+        return Err("파일 작업 기록이 있습니다".into());
+    }
+    // the lane rows' listing answers "no row" for an unlistable folder — ask the folder first
+    let lanes = own.join("lanes");
+    match std::fs::read_dir(&lanes) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("{}: 읽을 수 없습니다 — {e}", lanes.display())),
+    }
+    let (rows, broken) = ledger::lane_rows_in(root, &rec.id);
+    if let Some(why) = broken.first() {
+        return Err(why.clone());
+    }
+    if rows.iter().any(|r| {
+        !r.applied.is_empty()
+            || !r.applied_history.is_empty()
+            || r.probation.is_some()
+            || r.merge.is_some()
+            || !r.merge_history.is_empty()
+            || !r.merge_base.is_empty()
+            || !r.conflict_live.is_empty()
+    }) {
+        return Err("부서 행에 적용·합치기 기록이 있습니다".into());
+    }
+    let staged = is_approval_class(rec.classification);
+    for f in ledger::file_targets(rec) {
+        let live = match TargetState::read(&pack.join(&f.rel)) {
+            Ok(s) => s,
+            Err(RepairError::Io(m)) | Err(RepairError::Precondition(m)) => return Err(m),
+            Err(e) => return Err(format!("{}: 읽을 수 없습니다({})", f.rel, e.code())),
+        };
+        if live == f.pre.state() {
+            continue;
+        }
+        let released = staged
+            && super::replay::released_text(&f.rel).is_some_and(|t| {
+                let shipped = super::replay::LaidSource::Bytes { bytes: t.as_bytes().to_vec(), mode: 0 }.state();
+                matches!((&live, &shipped), (TargetState::File { sha256: a, .. }, TargetState::File { sha256: b, .. }) if a == b)
+            });
+        if !released {
+            return Err(format!("{}: 실행 중인 파일이 수리를 시작할 때와 다릅니다", f.rel));
+        }
+    }
+    Ok(())
+}
+
+/// 0.15.2 ADD-WINREPAIR — ENDS a repair that was never applied (state → `되돌려짐`, its lock, pending
+/// request and approval dropped, `line` added to its methods). No live file is touched. `may_end`
+/// and [`never_applied_blocker_in`] are asked on the record re-read under the repair's guard and
+/// mutex.
+pub fn end_unapplied_in(
+    root: &Path,
+    pack: &Path,
+    id: &RepairId,
+    line: &str,
+    may_end: &dyn Fn(&RepairRecord) -> Result<(), RepairError>,
+    locked: &RepairLock<'_>,
+) -> Result<EndUnapplied, RepairError> {
+    let Some(_guard) = super::guard::RepairGuard::try_take(root, id) else {
+        return Err(RepairError::Locked(format!("{}: {}", id.as_str(), super::guard::BUSY)));
+    };
+    let mut did = EndUnapplied::Ended;
+    locked(id, &mut || {
+        let _mutex_scope = super::guard::MutexScope::enter();
+        let Some(mut rec) = ledger::read_record_in(root, id)? else {
+            return Err(RepairError::Precondition(format!("{}: 그런 수리가 없습니다", id.as_str())));
+        };
+        may_end(&rec)?;
+        if let Some(why) = never_applied_blocker_in(root, pack, &rec) {
+            did = EndUnapplied::Blocked(why);
+            return Ok(());
+        }
+        rec.state = RepairState::Reverted;
+        rec.lock = None;
+        rec.pending_request = None;
+        rec.approval = None;
+        rec.methods.push(line.chars().take(300).collect());
+        ledger::write_record_durable_in(root, &rec)
+    })?;
+    Ok(did)
+}
+
 /// Reverts ONE repair in this lane by rule one (design §4-9): every target first checked (live =
 /// the lane's applied state, the pack generation = the recorded one, same filesystem) — any
 /// mismatch closes the revert `superseded` and NOTHING changes; then per target: a fresh slot

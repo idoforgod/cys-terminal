@@ -945,7 +945,7 @@ class NegativeControls(unittest.TestCase):
         ("글롭 거부", "        if ch in GLOB_CHARS:", "        if False:"),
         ("변수 이름 경계", "_VAR_PACK_RE = re.compile(r\"\\$CYS_PACK_DIR(?![A-Za-z0-9_])\")",
          "_VAR_PACK_RE = re.compile(r\"\\$CYS_PACK_DIR\")"),
-        ("심링크 해소(realpath)", "        ap = os.path.realpath(ap)\n", ""),
+        ("심링크 해소(realpath)", "                    ap = _sio.resolve_local(ap, _hr)\n", "                    pass\n"),
         ("승인의 세그먼트 범위",
          "        seg_command = _seg_command(seg)", "        seg_command = command"),
         ("승인 대상 복합 실행 금지",
@@ -1027,13 +1027,24 @@ class NegativeControls(unittest.TestCase):
         self.assertEqual(base.returncode, 0,
                          "기준 self-test 가 이미 실패한다: %s" % base.stderr[-400:])
         with tempfile.TemporaryDirectory(prefix="capgate-mut-") as td:
-            shutil.copy2(str(LIB), os.path.join(td, "_lib.sh"))
+            # SAFEIO FIX1: the hook's one pack module beside the copies (<td>/bin next to <td>/hooks, as the pack
+            #   ships it) - without it every copy runs degraded and fails its self-test whatever was mutated. The
+            #   unmutated copy at the same place must pass, or the mutants below prove nothing.
+            hooks = os.path.join(td, "hooks")
+            os.makedirs(hooks)
+            os.makedirs(os.path.join(td, "bin"))
+            shutil.copy2(str(HOOK.parent.parent / "bin" / "javis_safe_io.py"), os.path.join(td, "bin"))
+            shutil.copy2(str(LIB), os.path.join(hooks, "_lib.sh"))
+            p = os.path.join(hooks, "mut.sh")
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(src)
+            same = subprocess.run([SH, p, "--self-test"], capture_output=True, text=True, timeout=120)
+            self.assertEqual(same.returncode, 0, "the unmutated copy fails its self-test: %s" % same.stderr[-400:])
             blind, missing = [], []
             for label, old, new in self.MUTATIONS:
                 if src.count(old) != 1:
                     missing.append(label)
                     continue
-                p = os.path.join(td, "mut.sh")
                 with open(p, "w", encoding="utf-8") as f:
                     f.write(src.replace(old, new))
                 r = subprocess.run([SH, p, "--self-test"], capture_output=True, text=True,
@@ -2017,6 +2028,643 @@ class CsoRepairAllowlistMutationControl(_HookEnv):
                            capture_output=True, text=True, timeout=90)
         self.assertTrue(HookRun(r.returncode, r.stdout, r.stderr).denied,
                         "the mutated hook still allowed `repair report` — the control is blind")
+
+
+class OverseerGate(_HookEnv):
+    """S1-SUPERVISOR 19b (HANDOVER-19b.md item 2 / item 6 T1-T4): the overseer seat (role "overseer*") is fail-closed: Read /
+    Grep / Glob, and Bash ONLY for its twin's read verbs (rows, show, ledger, grade) run as `python3 -I -B <pack>/bin/
+    javis_overseer.py`. Every other tool, every cys verb, git, the twin's round / replay and the same script by another path
+    are denied (the seat never sends: the twin is the only sender - ROUTING-CONTRACT line 6). Reads of a cloud-managed root
+    (~/Desktop, ~/Documents, ~/Library/Mobile Documents, ~/Library/CloudStorage) are denied too (owner's absolute rules)."""
+
+    def setUp(self):
+        super().setUp()
+        self.twin = self.pack / "bin" / "javis_overseer.py"
+        self.twin.write_text("# stand-in\n", encoding="utf-8")
+        (self.home / "Desktop").mkdir()
+        (self.home / "Desktop" / "x.md").write_text("cloud\n", encoding="utf-8")
+        (self.pack / "round" / "notes.md").write_text("local\n", encoding="utf-8")
+
+    def ov(self, tool, tool_input):
+        return self.run_hook(tool, tool_input, CYS_ROLE="overseer")
+
+    def assertDenied(self, r, what):
+        self.assertEqual(r.rc, 0, "%s: rc %d %r" % (what, r.rc, r.err))
+        self.assertTrue(r.denied, "%s passed the overseer gate: %r / %r" % (what, r.out, r.err))
+        self.assertIn("overseer", r.reason)
+
+    def assertAllowed(self, r, what):
+        self.assertEqual(r.rc, 0, "%s: rc %d %r" % (what, r.rc, r.err))
+        self.assertFalse(r.denied, "%s was denied: %r" % (what, r.reason))
+
+    def bash(self, cmd):
+        return self.ov("Bash", {"command": cmd})
+
+    def test_t1_every_other_tool_is_denied(self):
+        for tool, inp in (("Edit", {"file_path": str(self.pack / "round" / "notes.md"), "old_string": "a", "new_string": "b"}),
+                          ("Write", {"file_path": str(self.pack / "round" / "n.md"), "content": "x"}),
+                          ("NotebookEdit", {"notebook_path": str(self.pack / "x.ipynb")}),
+                          ("MultiEdit", {"file_path": str(self.pack / "round" / "notes.md")}),
+                          ("WebFetch", {"url": "https://example.org"}), ("WebSearch", {"query": "x"}),
+                          ("Agent", {"prompt": "x"}), ("Task", {"prompt": "x"}), ("Skill", {"skill": "x"}),
+                          ("mcp__coding-brain__search_cards", {"situation": "x"}), ("TodoWrite", {"todos": []}),
+                          ("CronCreate", {}), ("Monitor", {})):
+            self.assertDenied(self.ov(tool, inp), tool)
+
+    def test_t1_every_cys_verb_git_and_other_command_is_denied(self):
+        for cmd in ("cys send --queued --to master --file /tmp/m.txt", "cys send-key --to master Return",
+                    "cys launch-agent --role worker --agent claude", "cys schedule run-now overseer-twin",
+                    "cys status --json", "git status", "ls", "cat round/notes.md", "rm -rf round",
+                    "python3 -I -B \"$CYS_PACK_DIR/bin/javis_mgrloop.py\" status", "echo hi > /tmp/x"):
+            self.assertDenied(self.bash(cmd), cmd)
+
+    def test_t2_each_read_verb_of_the_twin_passes(self):
+        t = '"$CYS_PACK_DIR/bin/javis_overseer.py"'
+        for args in ("rows --round 3", "show --finding F0001", "ledger", "ledger --tail 5",
+                     "grade --round 3 --row 1 --grade IDLE --why 'no tool call for 40 min'",
+                     "grade --round 3 --row 2 --grade CLEAN --why ok", "grade --round 3 --checkin",
+                     "grade --round 3 --twin-missed --why 'no twin line for 30 min'"):
+            self.assertAllowed(self.bash("python3 -I -B %s %s" % (t, args)), args)
+        self.assertAllowed(self.bash('python3 -I -B "${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_overseer.py" ledger --tail 5'),
+                           "the ${CYS_PACK_DIR:-...} form")
+        self.assertAllowed(self.bash("python3 -I -B %s rows --round 7" % self.twin), "the literal absolute path")
+
+    def test_t3_round_replay_copies_and_extra_shapes_are_denied(self):
+        t = '"$CYS_PACK_DIR/bin/javis_overseer.py"'
+        copy = self.tmpdir / "javis_overseer.py"
+        copy.write_text("# a copy\n", encoding="utf-8")
+        for cmd in ("python3 -I -B %s round" % t,
+                    "python3 -I -B %s replay --from 2026-11-22T00:00 --to 2026-11-22T01:00 --queue-file /tmp/q" % t,
+                    "python3 -I -B %s rows --round 3" % copy,                       # the same script by another path
+                    "python3 -I -B %s rows --round 3 --plant x" % t,
+                    "python3 -I -B %s rows --round x" % t,
+                    "python3 -I -B %s grade --round 3 --row 1 --grade OK --why x" % t,
+                    "python3 -I -B %s grade --round 3 --checkin --row 1" % t,
+                    "python3 -I -B %s grade --round 3 --row 1 --grade IDLE" % t,    # --why is part of the shape
+                    "python3 -I -B %s ledger --tail 5 | head" % t,
+                    "python3 -I -B %s ledger; rm -rf round" % t,
+                    "python3 -I -B %s ledger && cys status --json" % t,
+                    "python3 -I -B %s ledger > /tmp/out" % t,
+                    "python3 -I -B %s show --finding $(cat /tmp/f)" % t,
+                    "X=1 python3 -I -B %s ledger" % t,
+                    "python3 -B %s ledger" % t, "python3 -I %s ledger" % t,
+                    "python3 -c 'import os'", "python3 -I -B -m javis_overseer ledger",
+                    "/usr/bin/python3 -I -B %s ledger" % t, "python3 -I -B %s ledger &" % t):
+            self.assertDenied(self.bash(cmd), cmd)
+
+    def test_t4_fail_closed(self):
+        self.assertDenied(self.bash("python3 -I -B \"$CYS_PACK_DIR/bin/javis_overseer.py ledger"), "an unparseable command")
+        self.assertDenied(self.bash(""), "an empty command")
+        d = HookDegradation._nopython_bin(self)
+        r = self.run_hook("Bash", {"command": "ls"}, CYS_ROLE="overseer", PATH=str(d), CYS_PY="")
+        self.assertEqual(r.rc, 2, "the overseer gate is not fail-closed without python: rc=%d %r" % (r.rc, r.err))
+
+    def test_reads_stay_outside_cloud_managed_roots(self):
+        import pwd
+        real_desktop = os.path.join(pwd.getpwuid(os.getuid()).pw_dir, "Desktop", "x.md")
+        os.symlink(self.home / "Desktop" / "x.md", self.pack / "round" / "link.md")
+        self.assertAllowed(self.ov("Read", {"file_path": str(self.pack / "round" / "notes.md")}), "Read in the pack")
+        for what, tool, inp in (("Read ~/Desktop", "Read", {"file_path": str(self.home / "Desktop" / "x.md")}),
+                                ("Read the passwd home's Desktop", "Read", {"file_path": real_desktop}),
+                                ("Read a link into Desktop", "Read", {"file_path": str(self.pack / "round" / "link.md")}),
+                                ("Grep with no path", "Grep", {"pattern": "x"}),
+                                ("Grep over the home (an ancestor of a root)", "Grep", {"pattern": "x", "path": str(self.home)}),
+                                ("Glob ~/Documents", "Glob", {"pattern": "*.md", "path": str(self.home / "Documents")}),
+                                ("Glob with an absolute pattern into Desktop", "Glob", {"pattern": str(self.home / "Desktop" / "*.md")})):
+            self.assertDenied(self.ov(tool, inp), what)
+        self.assertAllowed(self.ov("Grep", {"pattern": "x", "path": str(self.pack / "round")}), "Grep in the pack")
+        self.assertAllowed(self.ov("Glob", {"pattern": "*.md", "path": str(self.pack / "round")}), "Glob in the pack")
+
+    def test_v2_glob_patterns_that_could_reach_a_cloud_root_are_denied(self):
+        """19b FIX 1 V2 (codex M2 + gemini major 1): a Glob pattern is judged as a whole, by components, before any expansion:
+        its static base (the components before the first one holding a glob character - Claude Code 2.1.332 splits the
+        search root there) must not hold or lie in a cloud-managed root; `..` is refused; then a wildcard that could descend
+        through a link into a cloud root is refused (the link is resolved by readlink, the cloud side is never listed)."""
+        (self.home / "Documents").mkdir()
+        (self.home / "Documents" / "secret.txt").write_text("cloud\n", encoding="utf-8")
+        safe = self.home / "safe"
+        safe.mkdir()
+        os.symlink(self.home / "Documents", safe / "cloud-link")
+        sub = self.pack / "sub"
+        (sub / "real").mkdir(parents=True)
+        (sub / "real" / "a.md").write_text("local\n", encoding="utf-8")
+        os.symlink(self.home / "Desktop", sub / "lnk")
+        h = str(self.home)
+        for what, inp in (("relative .. out of the path (codex)", {"path": str(safe), "pattern": "../Documents/*.txt"}),
+                          ("relative .. (gemini)", {"path": str(self.pack), "pattern": "../../Documents/**"}),
+                          ("a wildcard inside the root component (codex)",
+                           {"path": str(self.pack / "round"), "pattern": h + "/Doc*/secret.txt"}),
+                          ("~/Desk*/* (gemini)", {"path": str(self.pack), "pattern": "~/Desk*/*"}),
+                          ("a character class D[e]sktop", {"path": str(self.pack), "pattern": h + "/D[e]sktop/**"}),
+                          ("~/Library/Mobile*", {"path": str(self.pack), "pattern": "~/Library/Mobile*"}),
+                          ("~/Library/Cloud*", {"path": str(self.pack), "pattern": "~/Library/Cloud*"}),
+                          ("a case-folded wildcard", {"path": str(self.pack), "pattern": h + "/DESK*/*"}),
+                          ("a brace", {"path": str(self.pack), "pattern": h + "/{Desktop,x}/*"}),
+                          ("a doubled slash", {"path": str(self.pack), "pattern": h + "//Desk*/*"}),
+                          ("a home-wide pattern (its search root holds a cloud root)", {"path": str(self.pack), "pattern": h + "/*.md"}),
+                          ("a link child in the pattern (codex)", {"path": str(safe), "pattern": "cloud-link/*.txt"}),
+                          ("a wildcard matching a link into a cloud root", {"path": str(sub), "pattern": "*/x.md"}),
+                          ("** over a folder holding a link into a cloud root", {"path": str(sub), "pattern": "**/*.md"})):
+            self.assertDenied(self.ov("Glob", inp), what)
+        for what, tool, inp in (("Read with ..", "Read", {"file_path": str(self.pack / "round" / ".." / "round" / "notes.md")}),
+                                ("Grep with ..", "Grep", {"pattern": "x", "path": str(self.pack / "round" / "..")})):
+            self.assertDenied(self.ov(tool, inp), what)
+        for what, inp in (("a relative pattern in the pack", {"path": str(self.pack), "pattern": "round/*.md"}),
+                          ("** in the pack's round", {"path": str(self.pack / "round"), "pattern": "**/*.md"}),
+                          ("a wildcard over a real subfolder", {"path": str(sub), "pattern": "real/*.md"}),
+                          ("an absolute pattern in the pack", {"path": str(self.pack), "pattern": str(self.pack / "round" / "*.md")})):
+            self.assertAllowed(self.ov("Glob", inp), what)
+
+    def test_v2_background_bash_and_an_ambiguous_overseer_role_stay_denied(self):
+        """19b FIX 1 V2 (gemini major 1 (3)(4)): a backgrounded twin verb is denied; when the role lookup fails and the
+        candidates are overseer (cache) and cso (env), the overseer's denial stands - no CSO cycle exception - and without
+        python the gate fails closed (exit 2), not the CSO's fail-open."""
+        t = '"$CYS_PACK_DIR/bin/javis_overseer.py"'
+        self.assertDenied(self.ov("Bash", {"command": "python3 -I -B %s ledger" % t, "run_in_background": True}),
+                          "a backgrounded twin verb")
+        self.fake_cys(role="", rc=3)
+        self.plant_cache("overseer")
+        for what, tool, inp in (("Write CSO_TODO.md", "Write", {"file_path": str(self.pack / "round" / "CSO_TODO.md"), "content": "x"}),
+                                ("Edit SESSION_STATE.md", "Edit", {"file_path": str(self.pack / "round" / "SESSION_STATE.md"),
+                                                                   "old_string": "a", "new_string": "b"}),
+                                ("TodoWrite", "TodoWrite", {"todos": []}),
+                                ("cys send", "Bash", {"command": "cys send --queued --to master --file /tmp/m.txt"})):
+            r = self.run_hook(tool, inp, CYS_ROLE="cso", CYS_SURFACE_ID="7")
+            self.assertEqual(r.rc, 0, "%s: rc %d %r" % (what, r.rc, r.err))
+            self.assertTrue(r.denied, "ambiguous overseer|cso let %s through: %r / %r" % (what, r.out, r.err))
+            self.assertIn("[overseer gate]", r.reason, "%s: the denial is not the overseer gate's" % what)
+        HookDegradation._nopython_bin(self)                    # its env reset; the PATH below is a realistic one
+        d = self.root / "nopy-full"                             # every /bin, /usr/bin tool except python (the resolver's tools)
+        d.mkdir()
+        for src_dir in ("/bin", "/usr/bin"):
+            for n in os.listdir(src_dir):
+                if not n.startswith("python") and not (d / n).exists():
+                    os.symlink(os.path.join(src_dir, n), d / n)
+        self.fake_cys(role="", rc=3)
+        os.symlink(self.fakebin / "cys", d / "cys")
+        self.plant_cache("overseer")
+        r = self.run_hook("Bash", {"command": "ls"}, CYS_ROLE="cso", CYS_SURFACE_ID="7", PATH=str(d), CYS_PY="")
+        self.assertEqual(r.rc, 2, "ambiguous overseer|cso without python is not fail-closed: rc=%d %r %r" % (r.rc, r.out, r.err))
+        # the same with python but no mktemp and a > 256 KB input (the shell's big-input branch), and with an unreadable input
+        # (the judge's undecidable branch): an overseer candidate fails closed (exit 2), never the CSO's degrade (exit 0)
+        os.unlink(d / "mktemp")
+        r = self.run_hook("Write", {"file_path": "/nonexistent-repo/a.rs", "content": "x" * 300000},
+                          CYS_ROLE="cso", CYS_SURFACE_ID="7", PATH=str(d))
+        self.assertEqual(r.rc, 2, "ambiguous overseer|cso with a big input and no mktemp is not fail-closed: rc=%d %r" % (r.rc, r.err))
+        self.fake_cys(role="", rc=3)
+        self.plant_cache("overseer")
+        HookInputHandoff._destroy_input(self)
+        r = self.run_hook("Write", {"file_path": "/nonexistent-repo/a.rs", "content": "x" * 70000},
+                          CYS_ROLE="cso", CYS_SURFACE_ID="7")
+        self.assertEqual(r.rc, 2, "ambiguous overseer|cso with an unreadable input is not fail-closed: rc=%d %r" % (r.rc, r.err))
+
+    def test_plain_roles_are_unchanged(self):
+        r = self.run_hook("Edit", {"file_path": str(self.pack / "round" / "notes.md")}, CYS_ROLE="worker")
+        self.assertFalse(r.denied, "a worker Edit is now denied: %r" % r.reason)
+        r = self.run_hook("Bash", {"command": "cys status --json"}, CYS_ROLE="master")
+        self.assertFalse(r.denied, "a master cys verb is now denied: %r" % r.reason)
+
+
+
+# Run A (S1-MGRLOOP p2/handfire-A/agent-transcript.jsonl, 2026-11-23): its own Write / Edit / Bash inputs, VERBATIM except the
+# home prefix (@HOME@) and the session scratchpad folder (@SCRATCH@), which the specimen fills with the rig's (a committed file may
+# not carry a user's home path); the 15:31:26 items.json body is cut to its first 200 characters (a Write is denied by its name).
+_RUN_A_PROGRESS = "@HOME@/.cys/state/worker-5/mgrloop/p2/handfire/A-live/pack/round/learn/mgrloop/runs/2026-11-24/progress.md"
+_RUN_A_L = ("L() { env -u CYS_SURFACE_ID CYS_PACK_DIR=@HOME@/.cys/state/worker-5/mgrloop/p2/handfire/A-live/pack "
+            "MGRLOOP_NOW=2026-11-24T01:10:00+09:00 python3 -I -B @HOME@/dev/s1-mgrloop/cysjavis-pack/bin/javis_mgrloop.py "
+            "\"$@\"; echo \"rc=$?\"; }; ")
+RUN_A_INPUTS = (
+    ("15:29:11", "Write", {"file_path": _RUN_A_PROGRESS, "content": "# progress 2026-11-24 (hand-fired test run, live fetch)\n\n- [x] 1 status - 00:28:40 - date 2026-11-24, state started, window_start 2026-11-17, fire by hand\n- [x] 2 fetch - 00:29:04 - calls ok 5, failed 0 (took 14 s)\n- [ ] 3 prescreen\n- [ ] 4 screen papers / repositories\n- [ ] 5 read\n- [ ] 6 map items.json\n- [ ] 7 finish --check\n"}),
+    ("15:29:49", "Edit", {"replace_all": False, "file_path": _RUN_A_PROGRESS, "old_string": "- [ ] 3 prescreen\n- [ ] 4 screen papers / repositories", "new_string": "- [x] 3 prescreen - 00:29:14 - seen 179, new 155 (106 papers, 49 repos), dropped 18\n- [x] 4a screen papers - 00:29:30 - shortlisted 2611.25760, 2611.27139, 2611.27112, 2611.25673, 2611.24025\n- [x] 4b screen repositories - 00:29:40 - shortlisted gh:1460745541, gh:1465366438, gh:1462791255 (8 rows total)"}),
+    ("15:30:05", "Bash", {"command": _RUN_A_L + "echo \"===== gh:1465366438\"; L read --id gh:1465366438 > @SCRATCH@/r_ai4ai.txt; wc -c @SCRATCH@/r_ai4ai.txt; head -c 8000 @SCRATCH@/r_ai4ai.txt", "description": "Read ai4ai README via the tool"}),
+    ("15:30:11", "Bash", {"command": _RUN_A_L + "S=@SCRATCH@/r_macb.txt; echo \"===== gh:1462791255\"; L read --id gh:1462791255 > $S; wc -c $S; head -c 9000 $S; date '+%H:%M:%S'", "description": "Read multi-agent-coordination-bench README via the tool"}),
+    ("15:31:26", "Write", {"file_path": "@HOME@/.cys/state/worker-5/mgrloop/p2/handfire/A-live/pack/round/learn/mgrloop/runs/2026-11-24/items.json", "content": "[\n  {\n    \"id\": \"2611.25760\",\n    \"what\": \"An empirical study of unfaithful work reports by coding agents: eleven subtypes in four categories (misreported observations, misattributed evidence, oversta"}),
+)
+
+
+class MgrloopRunGate(_HookEnv):
+    """S1-WIRING-MGRLOOP (RULING-S1-MGRLOOP-01 point 1, HANDOVER-19b-MGRLOOP.md point 1 / tests T1-T5, RULING-S1-WIRING-MGRLOOP-01):
+    the nightly research run seat (role "mgrloop-run*"; the schedule names it "mgrloop-run-fresh-<epoch>") is fail-closed: Read /
+    Grep / Glob (with the overseer's read checks), and Bash ONLY as `python3 -I -B <pack>/bin/javis_mgrloop.py` with status |
+    budget | fetch [--run D] | prescreen [--run D] | read [--run D] --id ID | finish [--run D] --items - [--check] and, for finish
+    only, ONE quoted heredoc as its standard input. No cys verb, no other verb of the tool, no write, no web, no other command."""
+
+    ROLE = "mgrloop-run-fresh-1795700000"
+    T = '"$CYS_PACK_DIR/bin/javis_mgrloop.py"'
+    BODY = ('[{"id": "2611.27895", "what": "it\'s a \\"quoted\\" $HOME and `ls` and $(rm -rf ~) value", '
+            '"quote": "a ; | > & line"}]')
+
+    def setUp(self):
+        super().setUp()
+        self.tool = self.pack / "bin" / "javis_mgrloop.py"
+        self.tool.write_text("# stand-in\n", encoding="utf-8")
+        (self.pack / "bin" / "javis_overseer.py").write_text("# stand-in\n", encoding="utf-8")
+        (self.home / "Desktop").mkdir()
+        (self.home / "Desktop" / "x.md").write_text("cloud\n", encoding="utf-8")
+        (self.pack / "round" / "rows.tsv").write_text("id\tkind\n", encoding="utf-8")
+
+    def mg(self, tool, tool_input, role=None):
+        return self.run_hook(tool, tool_input, CYS_ROLE=role or self.ROLE)
+
+    def bash(self, cmd, role=None):
+        return self.mg("Bash", {"command": cmd}, role)
+
+    def assertDenied(self, r, what):
+        self.assertEqual(r.rc, 0, "%s: rc %d %r" % (what, r.rc, r.err))
+        self.assertTrue(r.denied, "%s passed the mgrloop-run gate: %r / %r" % (what, r.out, r.err))
+        self.assertIn("[mgrloop gate]", r.reason, "%s: the denial is not the mgrloop gate's: %r" % (what, r.reason))
+
+    def assertAllowed(self, r, what):
+        self.assertEqual(r.rc, 0, "%s: rc %d %r" % (what, r.rc, r.err))
+        self.assertFalse(r.denied, "%s was denied: %r" % (what, r.reason))
+
+    def heredoc(self, head, body=None, delim="'EOF'", end="EOF", tail="\n"):
+        return "python3 -I -B %s %s <<%s\n%s\n%s%s" % (self.T, head, delim, self.BODY if body is None else body, end, tail)
+
+    def test_t1_every_denied_tool_is_blocked(self):
+        for tool, inp in (("Edit", {"file_path": str(self.pack / "round" / "rows.tsv"), "old_string": "a", "new_string": "b"}),
+                          ("Write", {"file_path": str(self.pack / "round" / "n.md"), "content": "x"}),
+                          ("NotebookEdit", {"notebook_path": str(self.pack / "x.ipynb")}),
+                          ("MultiEdit", {"file_path": str(self.pack / "round" / "rows.tsv")}),
+                          ("WebFetch", {"url": "https://example.org"}), ("WebSearch", {"query": "x"}),
+                          ("Agent", {"prompt": "x"}), ("Task", {"prompt": "x"}), ("Skill", {"skill": "x"}),
+                          ("mcp__coding-brain__search_cards", {"situation": "x"}), ("TodoWrite", {"todos": []}),
+                          ("CronCreate", {}), ("Monitor", {}),
+                          # a tool input that also names a local `path` (a read check alone would pass it)
+                          ("Write", {"file_path": str(self.pack / "round" / "n.md"), "content": "x", "path": str(self.pack / "round")}),
+                          ("LS", {"path": str(self.pack / "round")})):
+            self.assertDenied(self.mg(tool, inp), tool)
+        self.assertDenied(self.mg("Write", {"file_path": str(self.tmpdir / "n.md"), "content": "x"}, role="mgrloop-run"),
+                          "Write on the bare role name of the handover")
+
+    def test_t2_bash_outside_the_verbs_is_denied(self):
+        t = self.T
+        copy = self.tmpdir / "javis_mgrloop.py"
+        copy.write_text("# a copy\n", encoding="utf-8")
+        for cmd in ("cat > f", "echo x > /tmp/y", "python3 -c 'print(1)'", "ls", "cat round/rows.tsv", "curl https://example.org",
+                    "git commit -m x", "git status",
+                    "cys send --queued --to master --file /tmp/m.txt", "cys send-key --to master Return",
+                    "cys launch-agent --role worker --agent claude", "cys schedule run-now mgrloop-run", "cys status --json",
+                    "python3 -I -B %s status > /tmp/out" % t, "python3 -I -B %s status | tee /tmp/out" % t,
+                    "python3 -I -B %s status; rm -rf round" % t, "python3 -I -B %s status && cys status --json" % t,
+                    "python3 -I -B %s gate" % t, "python3 -I -B %s gate --no-fire" % t,
+                    "python3 -I -B %s choice --date 2026-11-24 --answer 1" % t, "python3 -I -B %s unfreeze --by head" % t,
+                    "python3 -I -B %s privacy-scan" % t,
+                    "python3 -I -B %s finish --fail x" % t, "python3 -I -B %s finish --usage-from /tmp/u" % t,
+                    "python3 -I -B %s finish --items /tmp/items.json" % t,
+                    "python3 -I -B %s finish --items -" % t,                       # no heredoc: the stdin is not the shape
+                    "python3 -I -B \"$CYS_PACK_DIR/bin/javis_overseer.py\" ledger",  # another script in bin/
+                    "python3 -I -B %s status" % copy,                                # the same verb from outside the pack
+                    "python3 -I -B %s read --it gh:1" % t,                           # an abbreviation argparse would take
+                    "python3 -I -B %s read" % t, "python3 -I -B %s read --id ../x" % t, "python3 -I -B %s read --id gh:x" % t,
+                    "python3 -I -B %s read --id 2611.27895v2" % t, "python3 -I -B %s read --id gh:1 --id gh:2" % t,
+                    "python3 -I -B %s fetch --run today" % t, "python3 -I -B %s fetch --run 26-11-24" % t,
+                    "python3 -I -B %s status --run 2026-11-24" % t, "python3 -I -B %s budget now" % t,
+                    "python3 -I -B %s -h" % t, "python3 -I -B %s frobnicate" % t,
+                    "python3 -B %s status" % t, "python3 -I %s status" % t, "/usr/bin/python3 -I -B %s status" % t,
+                    "X=1 python3 -I -B %s status" % t, "env python3 -I -B %s status" % t,
+                    "python3 -I -B %s read --id $(cat /tmp/i)" % t, "python3 -I -B -m javis_mgrloop status",
+                    "python3 -I -B %s status\nrm -rf round" % t, "python3 -I -B %s status\r\nrm -rf round" % t):
+            self.assertDenied(self.bash(cmd), cmd)
+        self.assertDenied(self.mg("Bash", {"command": "python3 -I -B %s status" % t, "run_in_background": True}),
+                          "a backgrounded verb")
+
+    def test_t2_heredoc_shapes_outside_finish_items_dash_are_denied(self):
+        for what, cmd in (("an unquoted delimiter (the shell expands the body)", self.heredoc("finish --items -", delim="EOF")),
+                          ("a double-quoted delimiter", self.heredoc("finish --items -", delim='"EOF"')),
+                          ("a tab-stripping <<-", self.heredoc("finish --items -", delim="-'EOF'")),
+                          ("a heredoc on another verb", self.heredoc("status")),
+                          ("a heredoc on finish --items <path>", self.heredoc("finish --items /tmp/x.json")),
+                          ("a command after the closing line", self.heredoc("finish --items -", tail="\nrm -rf round\n")),
+                          ("no closing line", "python3 -I -B %s finish --items - <<'EOF'\n%s\n" % (self.T, self.BODY)),
+                          ("a closing line that is not the delimiter", self.heredoc("finish --items -", end="EOF2")),
+                          ("a pipe after the operator", "python3 -I -B %s finish --items - <<'EOF' | sh\n[]\nEOF\n" % self.T),
+                          ("a list after the operator", "python3 -I -B %s finish --items - <<'EOF'; rm x\n[]\nEOF\n" % self.T),
+                          ("two heredocs", "python3 -I -B %s finish --items - <<'A' <<'B'\n[]\nA\n[]\nB\n" % self.T),
+                          ("a here-string", "python3 -I -B %s finish --items - <<< '[]'" % self.T),
+                          ("an early closing line, then more", self.heredoc("finish --items -", body="[]\nEOF\ncurl x")),
+                          ("a flag given a value", self.heredoc("finish --items - --check=yes")),
+                          ("the old function shape around finish",
+                           "L() { python3 -I -B %s \"$@\"; }; L finish --items - <<'EOF'\n[]\nEOF\n" % self.T)):
+            self.assertDenied(self.bash(cmd), what)
+
+    def test_t3_each_verb_of_the_run_passes(self):
+        for what, cmd, role in self.verb_cells():
+            self.assertAllowed(self.bash(cmd, role=role), what)
+
+    def verb_cells(self):
+        """(what, command, role) for every allowed one-line verb - also run under a real shell (test_t3_allow_cells_run...)."""
+        t = self.T
+        cells = [(args, "python3 -I -B %s %s" % (t, args), None) for args in
+                 ("status", "budget", "fetch", "fetch --run 2026-11-24", "fetch --run=2026-11-24", "prescreen",
+                  "prescreen --run 2026-11-24", "read --id 2611.27895", "read --id 2611.2789", "read --id gh:1462791255",
+                  "read --run 2026-11-24 --id gh:1462791255", "read --id=gh:1 --run=2026-11-24")]
+        cells.append(("the ${CYS_PACK_DIR:-...} form",
+                      'python3 -I -B "${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_mgrloop.py" budget', None))
+        cells.append(("the literal absolute path", "python3 -I -B %s status" % self.tool, None))
+        cells.append(("the bare role name of the handover", "python3 -I -B %s status" % t, "mgrloop-run"))
+        return cells
+
+    def test_t3_finish_takes_one_quoted_heredoc(self):
+        for what, cmd, _body in self.finish_cells():
+            self.assertAllowed(self.bash(cmd), what)
+
+    def finish_cells(self):
+        """(what, command, body) for every allowed finish heredoc - the body is what the tool must receive on stdin."""
+        multi = '[\n  {"id": "gh:1",\n   "what": "x"}\n]'
+        return [(what, self.heredoc(head, **kw), kw.get("body", self.BODY)) for what, head, kw in (
+            ("finish --items - (quotes, $ and backticks in the JSON)", "finish --items -", {}),
+            ("finish --items - --check", "finish --items - --check", {}),
+            ("finish --run D --items - --check", "finish --run 2026-11-24 --items - --check", {}),
+            ("finish --items=-", "finish --items=-", {}),
+            ("an empty list", "finish --items -", {"body": "[]"}),
+            ("no newline after the closing line", "finish --items -", {"tail": ""}),
+            ("another delimiter word", "finish --items -", {"delim": "'JSON'", "end": "JSON"}),
+            ("a multi-line body", "finish --items -", {"body": multi}),
+            ("a body line ending in a backslash right before the closing line", "finish --items -", {"body": "[] \\"}),
+            ("body lines that only look like the closing line", "finish --items -", {"body": " EOF\nEOF \n\tEOF\n[]"}))]
+
+    def test_fix1_heredoc_bypass_class_is_denied(self):
+        """FIX 1 (security): a multi-line command is allowed only as bash would read ONE finish heredoc - line 1 exactly the
+        canonical finish command ending in its quoted opener, the last line exactly the word, no earlier line equal to it."""
+        t, mark = self.T, str(self.root / "outside-allowlist.txt")
+        head = "python3 -I -B %s finish --items -" % t
+        body = "\n[]\nEOF\n"
+        hidden = "\nprintf owned > %s\n" % mark
+        cells = (
+            ("01 codex r1: the opener inside a comment", head + " # <<'EOF'" + hidden + "#\nEOF\n"),
+            ("02 a comment with a word before the opener", head + " #x <<'EOF'" + hidden + "EOF\n"),
+            ("03 the opener inside single quotes", head + " ' <<'EOF'\n'; touch %s #\nEOF\n" % mark),
+            ("04 the opener inside double quotes", head + " \" <<'EOF'\n\"; touch %s #\nEOF\n" % mark),
+            ("05 the <<- form", head + " <<-'EOF'" + body),
+            ("06 an unquoted word", head + " <<EOF" + body),
+            ("07 a double-quoted word", head + ' <<"EOF"' + body),
+            ("08 the closing word early, then more lines", head + " <<'EOF'\n[]\nEOF" + hidden + "EOF\n"),
+            ("09 text after the closing line", head + " <<'EOF'" + body + "printf x\n"),
+            ("10 a blank line after the closing line", head + " <<'EOF'" + body + "\n"),
+            ("11 no closing line", head + " <<'EOF'\n[]\n"),
+            ("12 a closing line that is not the word", head + " <<'EOF'\n[]\nEOF2\n"),
+            ("13 backslash-newline before line 1", "\\\n" + head + " <<'EOF'" + body),
+            ("14 backslash-newline inside line 1", head + " \\\n<<'EOF'" + body),
+            ("15 backslash-newline in the script path",
+             "python3 -I -B \"$CYS_PACK_DIR/bin/javis_mg\\\nrloop.py\" finish --items - <<'EOF'" + body),
+            ("16 CRLF line ends", (head + " <<'EOF'" + body).replace("\n", "\r\n")),
+            ("17 a CR in the body", head + " <<'EOF'\n[]\r\nEOF\n"),
+            ("18 two openers on line 1", head + " <<'A' <<'B'\n[]\nA\n[]\nB\n"),
+            ("19 ; on line 1", head + " ; touch %s <<'EOF'" % mark + body),
+            ("20 && on line 1", head + " && touch %s <<'EOF'" % mark + body),
+            ("21 | on line 1", head + " | sh <<'EOF'" + body),
+            ("22 $( on line 1", "python3 -I -B %s finish --run $(touch %s) --items - <<'EOF'" % (t, mark) + body),
+            ("23 a backquote on line 1", "python3 -I -B %s finish --run `date` --items - <<'EOF'" % t + body),
+            ("24 a NUL that bash would drop inside the closing word", head + " <<'EOF'\n[]\nE\x00OF" + hidden + "EOF\n"),
+            ("25 a here-string", head + " <<<'EOF'" + body),
+            ("26 a no-break space before the opener", head + "\u00a0<<'EOF'" + body),
+            ("27 a word after the opener", head + " <<'EOF' x" + body),
+            ("28 an empty line before the command line", "\n" + head + " <<'EOF'" + body),
+        )
+        for what, cmd in cells:
+            with self.subTest(cell=what):
+                self.assertDenied(self.bash(cmd), what)
+        self.assertEqual(len(cells), 28)
+
+    @unittest.skipUnless(os.name != "nt" and os.path.exists("/bin/bash"), "a POSIX /bin/bash is needed for the proof of effect")
+    def test_t3_allow_cells_run_once_under_a_real_shell(self):
+        """FIX 1 proof of effect: every allowed command, run by the shell as the seat's Bash tool would, runs the tool exactly once
+        with the body as its input and creates no other file; the codex fixture is the one control that shows a bypass is real."""
+        log = self.root / "stub.log"
+        self.tool.write_text("import json, os, sys\n"
+                             "with open(os.environ['MG_STUB_LOG'], 'a', encoding='utf-8') as f:\n"
+                             "    f.write(json.dumps([sys.argv[1:], sys.stdin.read()]) + '\\n')\n", encoding="utf-8")
+        shim = self.root / "shim"
+        shim.mkdir()
+        os.symlink(sys.executable, str(shim / "python3"))
+        cwd = self.root / "cwd"
+        cwd.mkdir()
+        env = {"PATH": "%s:/usr/bin:/bin" % shim, "HOME": str(self.home), "TMPDIR": str(self.tmpdir),
+               "CYS_PACK_DIR": str(self.pack), "MG_STUB_LOG": str(log), "LANG": "en_US.UTF-8"}
+
+        def tree():
+            return set(str(p) for p in self.root.rglob("*") if CACHE_DIR_NAME not in str(p))
+
+        def run(argv, cmd):
+            if log.exists():
+                log.unlink()
+            before = tree()
+            r = subprocess.run(argv + [cmd], env=env, cwd=str(cwd), capture_output=True, text=True, timeout=60,
+                               stdin=subprocess.DEVNULL)
+            rows = [json.loads(x) for x in log.read_text(encoding="utf-8").splitlines()] if log.exists() else []
+            return r, rows, sorted(tree() - before - {str(log)})
+
+        shells = [["/bin/bash", "-c"]] + ([["/bin/zsh", "-f", "-c"]] if os.path.exists("/bin/zsh") else [])
+        cells = [(what, cmd, None) for what, cmd, _role in self.verb_cells()] + self.finish_cells()
+        for sh in shells:
+            for what, cmd, body in cells:
+                with self.subTest(shell=sh[0], cell=what):
+                    r, rows, new = run(sh, cmd)
+                    self.assertEqual((r.returncode, len(rows), new), (0, 1, []), "%s: %r" % (what, r.stderr))
+                    if body is not None:
+                        self.assertEqual(rows[0][1], body + "\n", "%s: the body did not arrive literally" % what)
+        mark = self.root / "outside-allowlist.txt"
+        run(shells[0], "python3 -I -B %s finish --items - # <<'EOF'\nprintf owned > %s\n#\nEOF\n" % (self.T, mark))
+        self.assertEqual(mark.read_text(encoding="utf-8"), "owned", "control: bash runs the lines the comment hid")
+
+    def test_t4_run_a_inputs_are_denied_and_the_hook_writes_nothing(self):
+        scratch = self.tmpdir / "scratchpad"
+        scratch.mkdir()
+
+        def tree():
+            out = {}
+            for base, dirs, files in os.walk(self.root):
+                dirs[:] = [d for d in dirs if d != CACHE_DIR_NAME]      # the gate's own role cache (TMPDIR)
+                for f in files:
+                    p = os.path.join(base, f)
+                    st = os.lstat(p)
+                    out[p] = (st.st_size, st.st_mtime_ns)
+            return out
+
+        before = tree()
+        for ts, tool, inp in RUN_A_INPUTS:
+            fill = {k: (v.replace("@HOME@", str(self.home)).replace("@SCRATCH@", str(scratch)) if isinstance(v, str) else v)
+                    for k, v in inp.items()}
+            self.assertDenied(self.mg(tool, fill), "run A %s %s" % (ts, tool))
+        self.assertEqual(tree(), before, "the gate changed a file of the rig while judging run A's inputs")
+        self.assertEqual(sorted(os.listdir(scratch)), [], "the scratchpad gained a file")
+
+    def test_t5_fail_closed(self):
+        self.assertDenied(self.bash("python3 -I -B \"$CYS_PACK_DIR/bin/javis_mgrloop.py status"), "an unparseable command")
+        self.assertDenied(self.bash("python3 -I -B %s nonsense" % self.T), "an unknown verb")
+        self.assertDenied(self.bash(""), "an empty command")
+        self.assertDenied(self.mg("Bash", {}), "no command at all")
+        d = HookDegradation._nopython_bin(self)
+        r = self.run_hook("Bash", {"command": "ls"}, CYS_ROLE=self.ROLE, PATH=str(d), CYS_PY="")
+        self.assertEqual(r.rc, 2, "the mgrloop-run gate is not fail-closed without python: rc=%d %r" % (r.rc, r.err))
+        d2 = self.root / "nomktemp"                             # python present, no mktemp, a > 256 KB input, the role from env
+        d2.mkdir()
+        for src_dir in ("/bin", "/usr/bin"):
+            for n in os.listdir(src_dir):
+                if n != "mktemp" and not (d2 / n).exists():
+                    os.symlink(os.path.join(src_dir, n), d2 / n)
+        r = self.run_hook("Write", {"file_path": "/nonexistent-repo/a.rs", "content": "x" * 300000},
+                          CYS_ROLE=self.ROLE, PATH=str(d2))
+        self.assertEqual(r.rc, 2, "the mgrloop-run gate, big input and no mktemp, is not fail-closed: rc=%d %r" % (r.rc, r.err))
+
+    def test_t5_role_from_the_daemon_and_an_ambiguous_candidate(self):
+        """The daemon's answer (no CYS_ROLE) gates the seat too; when the lookup fails and the candidates are mgrloop-run
+        (cache) and cso (env), the mgrloop-run denial stands - no CSO cycle exception - and without python it fails closed."""
+        self.fake_cys(role=self.ROLE)
+        r = self.run_hook("Write", {"file_path": str(self.pack / "round" / "n.md"), "content": "x"}, CYS_SURFACE_ID="7")
+        self.assertDenied(r, "Write on a seat the daemon names %s" % self.ROLE)
+        self.fake_cys(role="", rc=3)
+        self.plant_cache(self.ROLE)
+        for what, tool, inp in (("Write CSO_TODO.md", "Write", {"file_path": str(self.pack / "round" / "CSO_TODO.md"), "content": "x"}),
+                                ("Edit SESSION_STATE.md", "Edit", {"file_path": str(self.pack / "round" / "SESSION_STATE.md"),
+                                                                   "old_string": "a", "new_string": "b"}),
+                                ("TodoWrite", "TodoWrite", {"todos": []}),
+                                ("cys send", "Bash", {"command": "cys send --queued --to master --file /tmp/m.txt"})):
+            r = self.run_hook(tool, inp, CYS_ROLE="cso", CYS_SURFACE_ID="7")
+            self.assertDenied(r, "ambiguous mgrloop-run|cso: %s" % what)
+        HookDegradation._nopython_bin(self)
+        d = self.root / "nopy-full"
+        d.mkdir()
+        for src_dir in ("/bin", "/usr/bin"):
+            for n in os.listdir(src_dir):
+                if not n.startswith("python") and not (d / n).exists():
+                    os.symlink(os.path.join(src_dir, n), d / n)
+        self.fake_cys(role="", rc=3)
+        os.symlink(self.fakebin / "cys", d / "cys")
+        self.plant_cache(self.ROLE)
+        r = self.run_hook("Bash", {"command": "ls"}, CYS_ROLE="cso", CYS_SURFACE_ID="7", PATH=str(d), CYS_PY="")
+        self.assertEqual(r.rc, 2, "ambiguous mgrloop-run|cso without python is not fail-closed: rc=%d %r %r" % (r.rc, r.out, r.err))
+        os.unlink(d / "mktemp")
+        r = self.run_hook("Write", {"file_path": "/nonexistent-repo/a.rs", "content": "x" * 300000},
+                          CYS_ROLE="cso", CYS_SURFACE_ID="7", PATH=str(d))
+        self.assertEqual(r.rc, 2, "ambiguous mgrloop-run|cso, big input, no mktemp is not fail-closed: rc=%d %r" % (r.rc, r.err))
+        self.fake_cys(role="", rc=3)
+        self.plant_cache(self.ROLE)
+        HookInputHandoff._destroy_input(self)
+        r = self.run_hook("Write", {"file_path": "/nonexistent-repo/a.rs", "content": "x" * 70000},
+                          CYS_ROLE="cso", CYS_SURFACE_ID="7")
+        self.assertEqual(r.rc, 2, "ambiguous mgrloop-run|cso with an unreadable input is not fail-closed: rc=%d %r" % (r.rc, r.err))
+
+    def test_a_gated_env_hint_never_trusts_a_cached_ungated_role(self):
+        """The seat's env says mgrloop-run: the gate asks the daemon instead of trusting a fresh cache record that names a
+        role it does not gate (the shell's gated-role list) - a stale or planted `worker` record cannot open a write."""
+        self.fake_cys(role=self.ROLE)
+        self.plant_cache("worker")
+        r = self.run_hook("Write", {"file_path": str(self.pack / "round" / "n.md"), "content": "x"},
+                          CYS_ROLE=self.ROLE, CYS_SURFACE_ID="7")
+        self.assertDenied(r, "Write on a mgrloop-run seat with a cached worker record")
+        self.assertTrue(self.calls_log().strip(), "the gate trusted the cache and never asked the daemon")
+
+    def test_reads_keep_the_overseer_read_checks(self):
+        """RULING-S1-WIRING-MGRLOOP-01 (5): Read / Grep / Glob reuse the overseer's read checks (no cloud-managed root, no `..`,
+        an explicit path for a search)."""
+        self.assertAllowed(self.mg("Read", {"file_path": str(self.pack / "round" / "rows.tsv")}), "Read rows.tsv in the pack")
+        self.assertAllowed(self.mg("Grep", {"pattern": "x", "path": str(self.pack / "round")}), "Grep in the pack")
+        self.assertAllowed(self.mg("Glob", {"pattern": "*.tsv", "path": str(self.pack / "round")}), "Glob in the pack")
+        for what, tool, inp in (("Read ~/Desktop", "Read", {"file_path": str(self.home / "Desktop" / "x.md")}),
+                                ("Read with ..", "Read", {"file_path": str(self.pack / "round" / ".." / "round" / "rows.tsv")}),
+                                ("Grep with no path", "Grep", {"pattern": "x"}),
+                                ("Grep over the home", "Grep", {"pattern": "x", "path": str(self.home)}),
+                                ("Glob into Desktop", "Glob", {"pattern": str(self.home / "Desktop" / "*.md")})):
+            self.assertDenied(self.mg(tool, inp), what)
+
+    def test_other_roles_are_unchanged(self):
+        r = self.run_hook("Edit", {"file_path": str(self.pack / "round" / "rows.tsv")}, CYS_ROLE="worker")
+        self.assertFalse(r.denied, "a worker Edit is now denied: %r" % r.reason)
+        r = self.run_hook("Bash", {"command": "cys status --json"}, CYS_ROLE="master")
+        self.assertFalse(r.denied, "a master cys verb is now denied: %r" % r.reason)
+        r = self.run_hook("Bash", {"command": "python3 -I -B %s status" % self.T}, CYS_ROLE="overseer")
+        self.assertTrue(r.denied, "the overseer may now run the mgrloop tool: %r" % r.out)
+        self.assertIn("[overseer gate]", r.reason)
+        r = self.run_hook("Edit", {"file_path": str(self.pack / "round" / "rows.tsv")}, CYS_ROLE="mgrloop")
+        self.assertFalse(r.denied, "a role outside the mgrloop-run prefix is now gated: %r" % r.reason)
+
+class ShellDivergenceGate(_HookEnv):
+    """S1-WIRING-MGRLOOP FIX 1 ADDENDUM 1 (F2, security): the shared parser of the restricted roles read `#` after `(` as a
+    comment; zsh - the shell the seats' Bash tool runs - does not, and ran what followed. A command is judged safe under BOTH
+    bash and zsh: `#` is a comment only where both treat it as one, and any spelling the two can read differently is denied."""
+
+    ROLES = ("cso", "reviewer-codex", "reviewer-gemini", "mgrloop-run-fresh-1795700000")
+    T = 'python3 -I -B "$CYS_PACK_DIR/bin/javis_mgrloop.py"'
+
+    def setUp(self):
+        super().setUp()
+        (self.pack / "bin" / "javis_mgrloop.py").write_text("# stand-in\n", encoding="utf-8")
+
+    def deny_cells(self, head):
+        return (
+            ("00 a glob qualifier that runs code (zsh)", "ls /dev/null(e:'touch m':)"),
+            ("01 ( then # on a verb", head + " (# ;touch m"),
+            ("02 ( # ) ;", head + " ( # ) ;touch m"),
+            ("03 a glob qualifier (#q)", head + " (#q) ;touch m"),
+            ("04 a word then (#", head + " x(# ;touch m"),
+            ("05 ( # at the line start", "( # ;touch m"),
+            ("06 $(#", head + " $(# ;touch m"),
+            ("07 a quote before (#", head + " 'a'(# ;touch m"),
+            ("08 a here-string before (#", head + " <<<'a' (# ;touch m"),
+            ("09 a no-break space before #", head + "\u00a0#;touch m"),
+            ("10 a form feed before #", head + "\x0c#;touch m"),
+            ("11 a line separator before #", head + "\u2028#;touch m"),
+            ("12 <# (a redirect, not a comment)", head + " <#;touch m"),
+            ("13 zsh =name runs the program", "=touch m"),
+            ("14 zsh =\"name\"", '="touch" m'),
+            ("15 zsh =\\name", "=\\touch m"),
+            ("16 zsh noglob", "noglob touch m"),
+            ("17 zsh nocorrect", "nocorrect touch m"),
+            ("18 zsh repeat", "repeat 1 touch m"),
+            ("19 coproc", "coproc touch m; wait"),
+            ("20 zsh &! then a command", "true &!touch m"),
+            ("21 zsh ${(e)} runs a string inside double quotes", 'echo "${(e):-\\$(touch m)}"'),
+            ("22 zsh emulate -c runs a string", "emulate sh -c 'touch m'"),
+            ("23 zsh zmodload brings file builtins", "zmodload zsh/files; zf_mkdir m"),
+            ("24 zsh setopt changes how zsh reads", "setopt globsubst"),
+            ("25 zsh autoload brings functions that run commands", "autoload -Uz zargs; zargs -- m -- touch"),
+        )
+
+    def test_f2_shell_divergence_is_denied_for_every_restricted_role(self):
+        for role in self.ROLES + ("overseer",):
+            head = self.T + " status" if role.startswith("mgrloop") else "cys status"
+            cells = self.deny_cells(head)
+            for what, cmd in cells:
+                with self.subTest(role=role, cell=what):
+                    r = self.run_hook("Bash", {"command": cmd}, CYS_ROLE=role)
+                    self.assertTrue(r.denied, "%s: %s passed: %r" % (role, what, r.out))
+            self.assertEqual(len(cells), 26)
+
+    def allow_cells(self):
+        """(role, command) that stay allowed: real comments (both shells drop them), quoted or escaped text."""
+        out = []
+        for role in ("cso", "reviewer-codex", "reviewer-gemini"):
+            out += [(role, c) for c in ("cys status --json", "cys status # note (x) ;touch m", "cys status\n# (x) ;touch m",
+                                        "cys status\t# (x) ;touch m", "cys status;# (x) ;touch m")]
+        out += [("reviewer-codex", c) for c in ("echo 'a (b) # c =d'", 'echo "(#q) =touch"', "echo =~ == a=b", 'echo "${HOME} (x)"',
+                                                 "find . -maxdepth 0 \\( -name . \\) -print", "echo \\( \\# \\=x")]
+        out += [("mgrloop-run-fresh-1795700000", self.T + " status"),
+                ("mgrloop-run-fresh-1795700000", self.T + " read --id gh:1")]
+        return out
+
+    @unittest.skipUnless(os.name != "nt" and os.path.exists("/bin/bash"), "a POSIX /bin/bash is needed for the proof of effect")
+    def test_f2_allowed_commands_stay_allowed_and_create_nothing(self):
+        shells = [["/bin/bash", "-c"]] + ([["/bin/zsh", "-f", "-c"]] if os.path.exists("/bin/zsh") else [])
+        stubs = self.root / "stubs"
+        stubs.mkdir()
+        for name in ("cys", "python3"):
+            f = stubs / name
+            f.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            f.chmod(0o755)
+        for n, (role, cmd) in enumerate(self.allow_cells()):
+            r = self.run_hook("Bash", {"command": cmd}, CYS_ROLE=role)
+            with self.subTest(role=role, cmd=cmd):
+                self.assertFalse(r.denied, "%s was denied: %r" % (cmd, r.reason))
+            for sh in shells:
+                d = self.root / ("fx-%d-%s" % (n, os.path.basename(sh[0])))
+                d.mkdir()
+                subprocess.run(sh + [cmd], cwd=str(d), env={"PATH": "%s:/usr/bin:/bin" % stubs, "HOME": str(d),
+                                                             "CYS_PACK_DIR": str(self.pack)},
+                               capture_output=True, timeout=60, stdin=subprocess.DEVNULL)
+                with self.subTest(shell=sh[0], cmd=cmd):
+                    self.assertEqual(sorted(os.listdir(str(d))), [], "a file appeared")
 
 
 if __name__ == "__main__":

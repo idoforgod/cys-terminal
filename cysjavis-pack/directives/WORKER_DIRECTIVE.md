@@ -267,3 +267,14 @@ master가 모든 위임 티켓에 이 4규칙을 자동 주입한다(`javis_orch
   이지만, radio 티켓은 서로 얽힌 조사·독해를 병렬 분해해도 된다(피어가 발견을 실시간 공유하는
   것이 이 채널의 존재 이유다). 단 **범위는 읽기·조사 중심**이며, **쓰기는 단일 스레드**라는
   절대 규칙은 그대로다 — 같은 산출물에 두 노드가 동시에 쓰는 것은 여전히 금지다.
+
+## 0.15.2 WORKING RULES (unit 13b - English; the owner's words quoted as he wrote them)
+- R1 HAND-OVER: a message that hands over a ticket, report, ruling or order is sent with `--file` from a file inside the lane's `round/tickets-*` or `round/_evidence/<unit>/`.
+- R4 CONTEXT STORE: seats never write in `round/CONTEXT/`; a correction goes into a done-line or the seat's TODO, which the next fold points to.
+- R5 REPORT LINE: a report line to the head starts `[<role> -> head] <UNIT> <STATE>`, STATE one of DONE, WAITING, BLOCKED, QUESTION, CYCLE; like every seat-to-seat line it starts with a label in square brackets, is English, one line, and points to a file (path + sha16) (ROUTING-CONTRACT 5).
+- R6 TODO BOX: an open TODO box names its unit (`- [ ] <UNIT>: ...`).
+- RESTORE CARD: save the restore card again when a new owner or head order arrives and at each stage change.
+- OWNER ORDER DONE: an owner order you received may be marked done-claimed with an evidence pointer; only the head closes it (producer is not evaluator).
+- FILES: a temp file is created exclusively in the verified owned folder, never followed through a link; a file you did not create is opened only if it is a regular file, under a deadline; a path taken from text is never opened, stat-ed or hashed under ~/Desktop, ~/Documents, ~/Library/Mobile Documents or ~/Library/CloudStorage (lexical test first).
+- EVICTED FILE: a seat that finds an evicted file reports it unreadable and does not open it.
+- RSI EXCEPTION (the owner's order of 2026-11-23): the nightly research loop's morning report is a DAILY owner contact, not folded into the weekly digest of RSI_LEARNING_DIRECTIVE.md; the loop finds and proposes only, and the owner's numbered answer is the start approval for RSI steps ③-⑤ on the chosen item (no second feed approval).

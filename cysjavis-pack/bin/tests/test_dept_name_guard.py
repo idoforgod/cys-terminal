@@ -142,9 +142,9 @@ class Base(unittest.TestCase):
         self.home, self.log, self.feedlist = make_home(self.tmp)
         self.env = make_env(self.home)
 
-    def run_dept(self, *args, env=None):
+    def run_dept(self, *args, env=None, timeout=60):
         r = subprocess.run(["bash", DEPT] + list(args), capture_output=True, text=True,
-                           encoding="utf-8", env=env or self.env, timeout=60)
+                           encoding="utf-8", env=env or self.env, timeout=timeout)
         return r.returncode, r.stdout, r.stderr
 
     def calls(self):
@@ -998,7 +998,12 @@ class SockLenDiag(Base):
         sock = os.path.join(self.home, ".local", "state", "cys-dept-a", "cys.sock")
         lim = 108 if sys.platform.startswith("linux") else 104
         over = len(sock.encode("utf-8")) >= lim
-        rc, out, err = self.run_dept("launch", "a")
+        # Hang guard, not a verdict: the failure path waits through two count-only loops of 120 steps
+        # (precheck `ready` + `ready_wait`, one ping process + sleep 0.1 each). One step measured 0.209 s at
+        # load 39 (cys-dept comment: 0.118 s), so a loaded host needs ~50 s of the old 60 s guard and crossed it in the
+        # 0.15.2 dry run. 240 s is the bound the product itself gives this path shape (javis_bootstrap
+        # allocate, CYS_DEPT_FB_ALLOC_S). The assertions below are unchanged.
+        rc, out, err = self.run_dept("launch", "a", timeout=240)
         self.assertEqual(rc, 1, "기동 실패 exit 계약(1) 회귀: %d\n%s%s" % (rc, out, err))
         self.assertIn("데몬 기동 실패", out + err)
         if over:

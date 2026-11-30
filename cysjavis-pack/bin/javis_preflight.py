@@ -217,6 +217,34 @@ CONTENT_PINS = {
         #   `_TODO.md`)이다 — 고정 이름 핀을 그 규칙의 예시로 바꿨다(옛 문안·새 문안 양쪽에 실존 → 기존 설치 C03 무소음).
         ("REVIEWER_GEMINI_TODO.md", "리뷰어 todo 영속 — `cys todo-path` 이름 규칙(리뷰어 헌장 제8조)"),
     ],
+    # ★0.15.2 integration step 90 (RULING-INTEG-STEPS-02 U-1): the overseer seat's directive (new in 19b), pinned in the
+    #   form of the CSO row above; each pin is a literal fragment of one line of the shipped directive.
+    "OVERSEER_DIRECTIVE.md": [
+        ("You watch; you never act on the work.", "watch-only seat (header)"),
+        ("Model: Haiku 5.5.", "the seat's model per the owner's rule 2 (header)"),
+        ("ABSOLUTE_RULES_FULL.md wins", "rule precedence: FULL over CORE (header)"),
+        ("절대규칙 ② 모든 부서에 감독관을 하나씩 둔다", "owner's absolute rule 2 quoted as written"),
+        ("감독관은 보기만 한다. 지시하지 않고, 고치지 않고, 판정하지 않고, 창을 누르지 않는다.", "owner's rule 2: watch only"),
+        ("깨끗한 회차도 원장에 한 줄은 반드시 남긴다.", "owner's rule 2 a: a clean round leaves one ledger line"),
+        ("어느 등급이 올라가는지는 코드에 고정한다.", "owner's rule 2 b: the escalated grades are fixed in code"),
+        ("부서장에 대한 발견은 부서장에게 올리지 않고 비서실(본부)로 올린다.", "owner's rule 2 c: findings on the head go to the head office"),
+        ("감독관이 반복해 쓰는 명령은 파일로 한 번 만들어 경로로 다시 부른다.", "owner's rule 2 d: repeated commands live in a file"),
+        ("발견의 증거는 리뷰어 판정문과 마찬가지로 줄이지 않고 발견 파일에 전부 남긴다.", "owner's rule 2: evidence kept whole"),
+        ("No instructing, no fixing, no ruling, no pressing a window, no keys, no edits, no resizing.", "section 1: watch-only denylist (CORE 4.4)"),
+        ("You never send.", "section 1: the seat sends nothing"),
+        ("the only sender of the overseer (ROUTING-CONTRACT v1 line 6)", "section 1: the twin is the only sender"),
+        ("The role gate refuses everything else.", "section 1: tools held by the role gate"),
+        ("Your four verbs (exact; nothing else runs)", "section 2: the fixed verb list"),
+        ("grade --round N --twin-missed", "section 2: the twin-missed verb"),
+        ("Grade by what you read, never by the row's wording.", "section 3: grade on the records read"),
+        ("no SF_DATALESS open", "section 3: no iCloud-tree read, no dataless open"),
+        ("CLEAN escalates nothing.", "section 4: escalation fixed in code (CORE 4.5)"),
+        ("(never the head himself)", "section 4: findings on the head go to the head office"),
+        ("A clean round still leaves one ledger line", "section 4: clean-round ledger line"),
+        ("never discard output (no 2>/dev/null)", "section 5: keep the evidence (CORE 3.8)"),
+        ("English in every line you write (CORE 1).", "section 5: English in every line"),
+        ("Never switch models yourself.", "section 6: the seat never switches models"),
+    ],
     # ── CEO_TEMPLATE.md — 라이브 CEO 템플릿 파일 자체의 내용 핀(스펙 v4 §D2 · cid 는
     #    :파일명 첫 토큰 규칙으로 C03.pin.ceo 자연 파생). 승격 '표지' 술어(MARKER_PINS)와
     #    앞 3핀을 공유하되 상수는 분리 유지한다 — 여기는 파일 검사 전용 집합이다. ──
@@ -286,7 +314,40 @@ SERENA_PKG     = "serena-agent"
 SERENA_PIN     = "serena-agent==1.5.3"   # server.json 공개판(uvx 해석). 1.5.4.dev0(로컬 dev·PyPI 미배포) 금지
 SERENA_PYTHON  = "3.13"                   # server.json runtimeArguments -p 3.13 (requires-python >=3.11,<3.15)
 SERENA_CONTEXT = "claude-code"            # Claude 노드용 shipped context(무료 심볼-tool steering). desktop-app 디폴트는 오답
-SERENA_PROJECT = os.environ.get("CYS_SERENA_PROJECT") or os.path.expanduser("~/Desktop/CYSjavis")  # 절대경로(노드 spawn·cwd 미보장)·env override·배포 SOT 개인경로 0
+def _work_folder():
+    """S1-HOME: the ONE resolver of the owner's work folder (recorded path, else Desktop/cysjavis or the existing one)."""
+    # The resolver is NOT boot-critical (DROPPED_CANDIDATES): missing, broken (a syntax error is not an ImportError),
+    # failing (prints, exits) or answering with something that is not an absolute path (S1-HOME FIX 1, gemini r1) - this
+    # file keeps its output, its stderr and its exit, and uses the old default.
+    import contextlib
+    import io
+    try:
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            import javis_home
+            p = javis_home.work_folder()
+        if isinstance(p, str) and os.path.isabs(p):
+            return p
+    except (Exception, SystemExit):
+        pass
+    return os.path.expanduser("~/Desktop/cysjavis")
+
+
+def _same_folder(a, b):
+    """S1-HOME: folders compare by identity (Desktop/cysjavis IS Desktop/CYSjavis on a case-insensitive volume)."""
+    import contextlib
+    import io
+    try:
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            import javis_home
+            r = javis_home.same_folder(a, b)
+        if isinstance(r, bool):
+            return r
+    except (Exception, SystemExit):  # missing, broken or failing resolver: the old text compare
+        pass
+    return a == b
+
+
+SERENA_PROJECT = os.environ.get("CYS_SERENA_PROJECT") or _work_folder()  # 절대경로(노드 spawn·cwd 미보장)·env override·배포 SOT 개인경로 0
 # stdio per-node 런치 args — S1+S2 등록 + S8 메모리격리(no-onboarding/no-memories) +
 # S4 stray-dashboard 차단(--enable/open-web-dashboard false)을 한 entry로 통합.
 SERENA_STDIO_ARGS = [
@@ -371,6 +432,7 @@ GRILL_AGENTS_PINS = ["AskUserQuestion", "grill_gate", "20 distinct", "30 for com
 # C28 자기교정·영속성 hook(외부 메모리 아키텍처 접목 이관) — (스크립트, [(event, matcher)…]).
 # inject/save 는 .config 구체계에서 패키지로 이관, reflect-scan·commit-nudge 는 신규.
 SELFCORR_HOOKS = [
+    ("restore-card.sh", [("SessionStart", None)]),
     ("inject-context.sh", [("SessionStart", None)]),
     ("save-state.sh", [("Stop", None), ("PreCompact", None)]),
     ("reflect-scan.sh", [("Stop", None), ("SessionEnd", None)]),
@@ -934,6 +996,7 @@ HOOK_TIMEOUT_S = {
     #   (초과 시 출력이 폐기되고 도구는 정상 권한 흐름으로 간다) 훅이 좌석을 붙잡지 않게 하는
     #   상한이다 — 그래서 넉넉하되 무한이 아니어야 한다.
     ("role-capability-gate.sh", "PreToolUse"): 15,
+    ("restore-card.sh", "SessionStart"): 10,
 }
 
 # ★U-21 롤백 스위치(축 1지점) — Rust `pack::hook_timeout_axis_legacy_from` 의 파이썬 미러.
@@ -4201,7 +4264,7 @@ class Preflight:
         mcp_note = ""
         mcp_err = False
         cwd = os.path.abspath(".")
-        if cwd == SERENA_PROJECT or os.path.exists(".git"):
+        if cwd == SERENA_PROJECT or _same_folder(cwd, SERENA_PROJECT) or os.path.exists(".git"):
             if not self._mcp_registered(".mcp.json", "serena"):
                 if self.fix:
                     err = self._register_mcp(".mcp.json", "serena", "uvx",
@@ -4562,7 +4625,7 @@ class Preflight:
             cands.append(env)
         home = os.path.expanduser("~")
         cands.append(os.path.join(home, ".cys/harness-creator"))
-        cands.append(os.path.join(home, "Desktop/CYSjavis/cys-harness-creator"))
+        cands.append(os.path.join(_work_folder(), "cys-harness-creator"))
         for d in cands:
             if all(os.path.isfile(os.path.join(d, f)) for f in HARNESS_KEY_FILES):
                 return d
@@ -6786,10 +6849,26 @@ class Preflight:
         # ★T2i(RULINGS EC6 · FH3): 적재마다 자기 표지(배타 생성 · 다시 적재는 번호로 묶음)를 먼저 남긴다(`_notice_once`) — 공유
         #   파일을 읽고 고쳐 쓰지 않고, 다른 지문의 표지를 지우지 않는다(표지는 나이로만 치운다 · 같은 집합이 '보냄' 뒤
         #   `NOTICE_MARK_MAX_AGE_S` 안에 다시 오면 다시 알리지 않는다 — C62 WARN 은 매 부트 보인다).
+        # ★S1-BUG1 M47 B (RULING-S1-BUG1-11 B · -12): the lines the 0.15.2 line swap LEFT in an edited directive (edited or
+        #   absent lines, or every table line of a file it did not change) - ONE notice per list to the head seat: file, line
+        #   number, new line, in the payload (a digest cuts the reason at 300 chars, never the payload). The seat adds them by
+        #   its own act; a line already a whole line of the live file is not listed. Same list = no repeat (same marks as above).
+        payloads = {}
+        left = _line_swap_left(pack_dir())
+        if left:
+            fp = hashlib.sha1("\n".join(json.dumps(x, ensure_ascii=False, sort_keys=True) for x in left)
+                              .encode("utf-8")).hexdigest()[:16]
+            fps["line-swap-left"] = fp
+            files = sorted({x["file"] for x in left})
+            payloads["line-swap-left"] = {"line_swap_left": left}
+            jobs.append(("line-swap-left",
+                         "0.15.2 line swap left %d line(s) in %s (%s) - not changed in the file; add them by your own act "
+                         "(payload: file, line, new line)" % (len(left), lane, ", ".join(os.path.basename(f) for f in files)),
+                         "line-swap-left-%s-%s" % (lane, fp)))
         for task, reason, key in jobs:
             _notice_once(task, fps[task],
                          lambda reason=reason, key=key, task=task: _wakeup_enqueue(
-                             wakeup, task, reason, key))
+                             wakeup, task, reason, key, payloads.get(task)))
 
     # ── C68 병합 원장 체류 기한 게이트 (★W-D1 커스텀 생존 2026-07-17) ──
     # 고지 채널은 실측으로 반증됐다(원장 항목 9주 체류 — C62 WARN·init-pack 보고 줄이 있었는데도).
@@ -9123,12 +9202,91 @@ def _notice_gc():
                 pass
 
 
-def _wakeup_enqueue(wakeup, task, reason, key):
-    """master 큐 적재 1회 — 적재됐으면 True(실패 · 예외 = False · 점검을 막지 않는다)."""
+LINE_SWAP_READ_CAP = 64 * 1024 * 1024   # S1-BUG1 M47 B: the same cap as the Rust reader of these files (START_META_CAP)
+
+
+def _read_regular_capped(path, cap):
+    """S1-BUG1 M47 B: the bytes of a regular file of at most `cap` bytes, opened without following a final link and without
+    blocking. None = absent, not a regular file, too big or unreadable."""
+    try:
+        fd, st = _open_unblocking_ro(path, nofollow=True)
+    except (OSError, ValueError):
+        return None
+    try:
+        if st.st_size > cap:
+            return None
+        chunks, n = [], 0
+        while True:
+            b = os.read(fd, 1 << 20)
+            if not b:
+                break
+            n += len(b)
+            if n > cap:
+                return None
+            chunks.append(b)
+        return b"".join(chunks)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def _line_swap_left(pack):
+    """S1-BUG1 M47 B: [{file, line, new}] from the LAST line-swap entry of each file in `<pack>/.merge-audit.jsonl`, minus the
+    lines whose new text is already a whole line of the live file (the seat added it). [] = no ledger, unreadable, or none left.
+    Only a plain relative path inside the pack is read."""
+    def plain(rel):
+        return isinstance(rel, str) and rel and not os.path.isabs(rel) and ".." not in rel.replace("\\", "/").split("/")
+
+    def ts(e):
+        t = e.get("ts")
+        return t if isinstance(t, (int, float)) and not isinstance(t, bool) else 0
+
+    last = {}
+    raw = _read_regular_capped(os.path.join(pack, ".merge-audit.jsonl"), LINE_SWAP_READ_CAP)
+    for row in (raw.decode("utf-8", "replace").split("\n") if raw is not None else []):
+        try:
+            e = json.loads(row)
+        except ValueError:
+            continue
+        rel = e.get("file") if isinstance(e, dict) and e.get("action") == "line-swap" else None
+        if plain(rel):
+            last[rel] = e
+    # M47 fix Z4 (codex-2 r4 M47-M4): the lines the install could not write to the ledger are kept in .line-swap-left.json
+    # ({rel: {outcome, ts, left_lines}}); an entry counts unless a ledger line for the same file is later (the install removes
+    # the entry when it writes a ledger line). Same ts = the fallback (it is that run's settled line).
+    fb_raw = _read_regular_capped(os.path.join(pack, ".line-swap-left.json"), LINE_SWAP_READ_CAP)
+    try:
+        fb = json.loads(fb_raw.decode("utf-8", "replace")) if fb_raw is not None else {}
+    except ValueError:
+        fb = {}
+    for rel, e in (fb.items() if isinstance(fb, dict) else []):
+        if plain(rel) and isinstance(e, dict) and (rel not in last or ts(e) >= ts(last[rel])):
+            last[rel] = e
+    out = []
+    for rel in sorted(last):
+        rows = last[rel].get("left_lines")
+        if not isinstance(rows, list) or not rows:
+            continue
+        live = _read_regular_capped(os.path.join(pack, rel), LINE_SWAP_READ_CAP)
+        have = set(live.decode("utf-8", "replace").split("\n")) if live is not None else set()
+        for r in rows:
+            if isinstance(r, dict) and isinstance(r.get("new"), str) and r["new"] not in have:
+                n = r.get("line")
+                out.append({"file": rel, "line": n if isinstance(n, int) and not isinstance(n, bool) else None,
+                            "new": r["new"]})
+    return out
+
+
+def _wakeup_enqueue(wakeup, task, reason, key, payload=None):
+    """master 큐 적재 1회 — 적재됐으면 True(실패 · 예외 = False · 점검을 막지 않는다).
+    payload(S1-BUG1 M47 B): a dict sent whole as `--payload` (a digest cuts the reason at 300 chars, never the payload);
+    None = the old command line, unchanged."""
+    extra = [] if payload is None else ["--payload", json.dumps(payload, ensure_ascii=False)]
     try:
         r = subprocess.run(
             [sys.executable, wakeup, "enqueue", "--to", "master", "--task", task,
-             "--reason", reason, "--idempotency-key", key],
+             "--reason", reason, "--idempotency-key", key] + extra,
             capture_output=True, text=True, timeout=10, env=_utf8_env())
         return r.returncode == 0
     except Exception:

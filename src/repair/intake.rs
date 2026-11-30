@@ -9,6 +9,7 @@
 //! there delayed seat-death alerts by up to 1,805 s).
 //! The signature (O-C1-9) = sha256(lane-independent rel path NUL error class NUL first stable line).
 
+use super::durable::{self, RecordRead};
 use super::types::{LaneKey, RepairError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -40,6 +41,39 @@ pub struct IntakeRow {
     pub last_seen: f64,
     pub count: u64,
     pub reporters: Vec<String>,
+    /// ADD-COREQUIET: a program-body (cysd, app) defect — set by `report --core`, never cleared by a later report.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub core: bool,
+}
+
+/// The one line shown with a program-body defect (only on request: `list` with `include_core`).
+pub const CORE_NOTE: &str = "본체(cysd·앱) 결함입니다 — 본체가 바뀌는 판에서 고쳐지며, 사용자가 하실 일은 없습니다.";
+
+/// ADD-COREQUIET: the core mark is for a fault in the program body that self-repair cannot fix, so it is refused for a
+/// file of the pack — one that is there (a file or a link, as the volume resolves the name) or one this binary ships —
+/// and when that cannot be ruled out: an unknown pack location, or a stat that fails for any reason but not-found. A pack
+/// defect cannot be silenced by the mark.
+pub fn refuse_core_for_pack_file(pack: &Path, rel: &str) -> Result<(), RepairError> {
+    let shipped = !shipped_rels_folding(rel, crate::pack::PACK_ALL.iter().map(|(r, _)| *r)).is_empty();
+    let there = match pack.join(rel).symlink_metadata() {
+        Ok(m) => !m.is_dir(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
+    };
+    if !pack.is_absolute() || shipped || there {
+        return Err(RepairError::Precondition(format!(
+            "{rel}: 팩 파일이거나 팩 파일이 아님을 확인할 수 없어 본체 결함으로 표시할 수 없습니다 — `--core` 없이 접수하세요(본체 결함은 `--file cysd` 처럼 본체 이름으로)"
+        )));
+    }
+    Ok(())
+}
+
+/// ADD-COREQUIET FIX 1: a plain filing from a lane that has the file (or cannot rule that out) takes that lane's
+/// older mark back — the lane can repair the defect now. `true` = the row changed and must be written.
+pub fn take_back_core_mark(pack: &Path, row: &mut IntakeRow) -> bool {
+    let stale = row.core && refuse_core_for_pack_file(pack, &row.rel).is_err();
+    row.core &= !stale;
+    stale
 }
 
 /// A pack-relative path in its lane-independent spelling: `/` separators, no `.` components, no
@@ -592,6 +626,8 @@ pub struct Report {
     pub error_class: String,
     pub first_line: String,
     pub signature: String,
+    /// ADD-COREQUIET: `report --core` (set by the report verb after [`refuse_core_for_pack_file`]).
+    pub core: bool,
 }
 
 /// Validates and normalises one report.
@@ -610,6 +646,7 @@ pub fn parse_report(file: &str, error: &str) -> Result<Report, RepairError> {
         error_class: class,
         first_line,
         signature: sig,
+        core: false,
     })
 }
 
@@ -665,6 +702,7 @@ pub fn record_in(
         Some(mut row) => {
             row.count = row.count.saturating_add(1);
             row.last_seen = now;
+            row.core |= report.core;
             if !row.reporters.iter().any(|r| r == reporter) && row.reporters.len() < MAX_REPORTERS {
                 row.reporters.push(reporter.to_string());
             }
@@ -688,6 +726,7 @@ pub fn record_in(
                     last_seen: now,
                     count: 1,
                     reporters: vec![reporter.to_string()],
+                    core: report.core,
                 },
                 true,
             )
@@ -713,6 +752,9 @@ pub struct Defect {
     pub first_seen: f64,
     pub last_seen: f64,
     pub lanes: Vec<LaneKey>,
+    /// ADD-COREQUIET: true only when EVERY lane row of the signature carries the mark and nothing was in doubt
+    /// (see [`load_all_in`]) — a defect some filing lane may repair is shown and counted.
+    pub core: bool,
 }
 
 /// Every lane's rows aggregated by signature (G4), sorted by signature; unreadable rows are
@@ -720,17 +762,25 @@ pub struct Defect {
 pub fn load_all_in(root: &Path) -> (Vec<Defect>, Vec<String>) {
     let mut by_sig: std::collections::BTreeMap<String, Defect> = std::collections::BTreeMap::new();
     let mut broken = Vec::new();
+    // ADD-COREQUIET: what cannot be read is doubt about a core mark, and a defect in doubt is shown — an unreadable
+    // row doubts its own signature; a lane folder or listing entry that cannot be read doubts every signature.
+    let mut doubted = std::collections::BTreeSet::new();
+    let mut unlisted = false;
     let base = root.join("intake");
     let Ok(lanes) = std::fs::read_dir(&base) else {
         return (Vec::new(), broken);
     };
-    let mut lane_dirs: Vec<_> = lanes.filter_map(Result::ok).map(|e| e.path()).collect();
+    let mut lane_dirs: Vec<_> = lanes.filter_map(|e| e.map_err(|_| unlisted = true).ok()).map(|e| e.path()).collect();
     lane_dirs.sort();
     for dir in lane_dirs {
-        let Ok(rows) = std::fs::read_dir(&dir) else {
-            continue;
+        let rows = match std::fs::read_dir(&dir) {
+            Ok(rows) => rows,
+            Err(_) => {
+                unlisted |= !dir.is_file(); // a stray file beside the lane folders is not a lane
+                continue;
+            }
         };
-        let mut files: Vec<_> = rows.filter_map(Result::ok).map(|e| e.path()).collect();
+        let mut files: Vec<_> = rows.filter_map(|e| e.map_err(|_| unlisted = true).ok()).map(|e| e.path()).collect();
         files.sort();
         for f in files {
             if f.extension().and_then(|e| e.to_str()) != Some("json") {
@@ -749,7 +799,9 @@ pub fn load_all_in(root: &Path) -> (Vec<Defect>, Vec<String>) {
                             first_seen: row.first_seen,
                             last_seen: row.last_seen,
                             lanes: Vec::new(),
+                            core: true,
                         });
+                    d.core &= row.core;
                     d.count = d.count.saturating_add(row.count);
                     d.first_seen = d.first_seen.min(row.first_seen);
                     d.last_seen = d.last_seen.max(row.last_seen);
@@ -758,14 +810,223 @@ pub fn load_all_in(root: &Path) -> (Vec<Defect>, Vec<String>) {
                     }
                 }
                 Ok(None) => {}
-                Err(e) => broken.push(match e {
-                    RepairError::Corrupt(m) | RepairError::Io(m) => m,
-                    other => format!("{other:?}"),
-                }),
+                Err(e) => {
+                    doubted.extend(f.file_stem().map(|s| s.to_string_lossy().into_owned()));
+                    broken.push(match e {
+                        RepairError::Corrupt(m) | RepairError::Io(m) => m,
+                        other => format!("{other:?}"),
+                    })
+                }
             }
         }
     }
+    for d in by_sig.values_mut() {
+        d.core &= !unlisted && !doubted.contains(&d.signature);
+    }
     (by_sig.into_values().collect(), broken)
+}
+
+// ───────────── closing and merging defects (ADD-SMALL3 K1 · owner order 2026-11-30) ─────────────
+// A decision is DATA beside the intake: one JSON line in `repairs/intake-decisions/<lane_key>.jsonl`,
+// written only by that lane's daemon. It never changes or removes an intake row.
+
+/// Longest accepted reason (bytes).
+pub const MAX_REASON_BYTES: usize = 2000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DecisionAction {
+    Close,
+    Merge,
+}
+
+/// One line of a lane's decision file.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Decision {
+    pub schema: u32,
+    pub at: f64,
+    pub lane: LaneKey,
+    pub action: DecisionAction,
+    pub signature: String,
+    /// The target of a merge (`None` for a close).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub into: Option<String>,
+    pub reason: String,
+    pub by: String,
+}
+
+/// `<root>/intake-decisions/<lane>.jsonl`.
+pub fn decisions_path_in(root: &Path, lane: &LaneKey) -> std::path::PathBuf {
+    root.join("intake-decisions")
+        .join(format!("{}.jsonl", lane.0))
+}
+
+/// Every lane's decisions in the order they were taken (`at`, then lane, then line), and what could
+/// not be read: such a file or line is listed and takes no part — never fatal, never removed.
+pub fn load_decisions_in(root: &Path) -> (Vec<Decision>, Vec<String>) {
+    let mut all = Vec::new();
+    let mut broken = Vec::new();
+    let base = root.join("intake-decisions");
+    let entries = match std::fs::read_dir(&base) {
+        Ok(e) => e,
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                broken.push(format!("{}: {e}", base.display()));
+            }
+            return (all, broken);
+        }
+    };
+    let mut files = Vec::new();
+    for entry in entries {
+        match entry {
+            Ok(e) => files.push(e.path()),
+            Err(e) => broken.push(format!("{}: {e}", base.display())),
+        }
+    }
+    files.sort();
+    for f in files {
+        if f.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+            continue;
+        }
+        let bytes = match durable::read_record_bytes(&f) {
+            RecordRead::Bytes(b) => b,
+            RecordRead::NotFound => continue,
+            RecordRead::Unreadable(m) => {
+                broken.push(m);
+                continue;
+            }
+        };
+        for (i, line) in bytes.split(|c| *c == b'\n').enumerate() {
+            if line.is_empty() {
+                continue;
+            }
+            match serde_json::from_slice::<Decision>(line) {
+                Ok(d) if d.schema <= super::REPAIR_SCHEMA => all.push(d),
+                Ok(_) => broken.push(format!("{}: line {}: unknown schema", f.display(), i + 1)),
+                Err(e) => broken.push(format!("{}: line {}: {e}", f.display(), i + 1)),
+            }
+        }
+    }
+    // a stable sort: lines of one lane at one instant keep their file order
+    all.sort_by(|a, b| a.at.total_cmp(&b.at).then_with(|| a.lane.0.cmp(&b.lane.0)));
+    (all, broken)
+}
+
+/// Adds one line to the deciding lane's file (the whole file is rewritten durably; the earlier bytes
+/// are kept as they are). A file that cannot be read whole is never written over. The caller
+/// serialises calls (one writer per file).
+pub fn append_decision_in(root: &Path, decision: &Decision) -> Result<(), RepairError> {
+    let path = decisions_path_in(root, &decision.lane);
+    let mut bytes = match durable::read_record_bytes(&path) {
+        RecordRead::Bytes(b) => b,
+        RecordRead::NotFound => Vec::new(),
+        RecordRead::Unreadable(m) => return Err(RepairError::Corrupt(m)),
+    };
+    if bytes.last().is_some_and(|c| *c != b'\n') {
+        bytes.push(b'\n');
+    }
+    serde_json::to_writer(&mut bytes, decision)
+        .map_err(|e| RepairError::Io(format!("{}: {e}", path.display())))?;
+    bytes.push(b'\n');
+    if bytes.len() as u64 > durable::RECORD_READ_CAP {
+        return Err(RepairError::Precondition(format!(
+            "{}: 결정 기록이 읽기 한도에 닿았습니다",
+            path.display()
+        )));
+    }
+    durable::write_durable(&path, &bytes)
+}
+
+/// What the decisions say about one defect.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DefectState {
+    /// The close in force: no report of the signature, or of one merged into it, came after it.
+    pub closed: Option<Decision>,
+    /// The signature it was merged into (a merged defect never counts as open).
+    pub merged_into: Option<String>,
+    /// The lanes that reported it or a defect merged into it (empty for a merged defect).
+    pub group_lanes: Vec<LaneKey>,
+    /// The program-body mark in force: for a defect others were merged into (or none), true only when
+    /// it and every defect merged into it carry the mark (doubt = shown); a merged defect keeps its own.
+    pub core: bool,
+}
+
+/// The signature a merge chain ends in (`sig` itself when it is not merged).
+fn merge_root<'a>(merged: &'a std::collections::BTreeMap<String, String>, sig: &'a str) -> &'a str {
+    let mut at = sig;
+    // bounded by the number of merges: a chain cannot be longer (cycles are never entered below)
+    for _ in 0..=merged.len() {
+        match merged.get(at) {
+            Some(next) => at = next,
+            None => break,
+        }
+    }
+    at
+}
+
+/// The state of every defect under `decisions` (in the order [`load_decisions_in`] gives). A merge
+/// that would close a cycle, or names an already merged source, takes no part.
+pub fn defect_states(
+    defects: &[Defect],
+    decisions: &[Decision],
+) -> std::collections::BTreeMap<String, DefectState> {
+    let mut merged = std::collections::BTreeMap::<String, String>::new();
+    let mut closed = std::collections::BTreeMap::<&str, &Decision>::new();
+    for d in decisions {
+        if merged.contains_key(&d.signature) {
+            continue;
+        }
+        match (d.action, &d.into) {
+            (DecisionAction::Close, _) => {
+                closed.insert(&d.signature, d);
+            }
+            (DecisionAction::Merge, Some(into)) => {
+                if merge_root(&merged, into) != d.signature {
+                    merged.insert(d.signature.clone(), into.clone());
+                }
+            }
+            (DecisionAction::Merge, None) => {}
+        }
+    }
+    // per chain end: the newest report, the lanes and whether all are core, over the end and everything
+    // merged into it
+    let mut groups = std::collections::BTreeMap::<&str, (f64, Vec<LaneKey>, bool)>::new();
+    for d in defects {
+        let g = groups
+            .entry(merge_root(&merged, &d.signature))
+            .or_insert((f64::MIN, Vec::new(), true));
+        g.0 = g.0.max(d.last_seen);
+        g.2 &= d.core;
+        for l in &d.lanes {
+            if !g.1.contains(l) {
+                g.1.push(l.clone());
+            }
+        }
+    }
+    for g in groups.values_mut() {
+        g.1.sort();
+    }
+    defects
+        .iter()
+        .map(|d| {
+            let mut st = DefectState {
+                merged_into: merged.get(&d.signature).cloned(),
+                core: d.core,
+                ..DefectState::default()
+            };
+            if st.merged_into.is_none() {
+                if let Some((newest, lanes, core)) = groups.get(d.signature.as_str()) {
+                    st.closed = closed
+                        .get(d.signature.as_str())
+                        .filter(|c| *newest <= c.at)
+                        .map(|c| (*c).clone());
+                    st.group_lanes = lanes.clone();
+                    st.core = *core;
+                }
+            }
+            (d.signature.clone(), st)
+        })
+        .collect()
 }
 
 #[cfg(test)]

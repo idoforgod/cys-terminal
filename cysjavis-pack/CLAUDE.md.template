@@ -44,11 +44,11 @@
 
 ```bash
 cys boot                                        # 4종 의무 노드 부트(CSO·worker·agy·codex+grok 선택)
-python3 "${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_orchestra.py" check   # 4종 생존 결정론 확인
+python3 "${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_orchestra.py" check; echo "rc=$?"   # 4종 생존 결정론 확인
 python3 "${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_orchestra.py" task-prompt --task "<T>" --scope "<범위>" --success "<기준>"  # 위임 티켓 (워커 생존 게이트 + 절대 강조 4규칙 자동 주입)
-python3 "${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_orchestra.py" gate-status --task "<T>"   # 자율주행 축1 — 게이트 4자 수렴 결정론 판정 (CONVERGED=다음 단계 자동 착수)
-python3 "${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_orchestra.py" next-action                # 자율주행 축3 — 다음 액션 큐 결정론 추출 (0=착수 가 / 3=임무 미지정→보고·정지 / 1=빈 큐 / 2=신규)
-python3 "${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_mission.py" status                       # ★임무 게이트 — 이 세션에 오너 임무가 있는가 (0=있음 / 1=없음 / 2=판독불가=없음 취급)
+python3 "${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_orchestra.py" gate-status --task "<T>"; echo "rc=$?"   # 자율주행 축1 — 게이트 4자 수렴 결정론 판정 (CONVERGED=다음 단계 자동 착수 / 4=임무 미지정→보고·정지)
+python3 "${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_orchestra.py" next-action; echo "rc=$?"   # 자율주행 축3 — 다음 액션 큐 결정론 추출 (0=착수 가 / 3=임무 미지정→보고·정지 / 1=빈 큐 / 2=신규)
+python3 "${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_mission.py" status; echo "rc=$?"   # ★임무 게이트 — 이 세션에 오너 임무가 있는가 (0=있음 / 1=없음 / 2=판독불가=없음 취급)
 cys schedule add --id wake --in 20m --text "[wakeup] 다음 액션 착수" --to master  # 자율주행 자기 웨이크업 (원샷·자동삭제)
 cys launch-agent --role worker --agent claude   # 노드 개별 기동(지침 자동 주입)
 cys send --to master "[라벨] ..."               # 역할 주소로 push (타이핑만) · ★본문은 `[라벨] ` 로 시작
@@ -107,3 +107,12 @@ todo 파일(`<역할>_TODO.md`)은 **첫 체크박스보다 위**, 머리말 첫
 ## 프로젝트 고유 규칙
 
 (프로젝트마다 여기에 추가)
+
+## Bash 종료코드 규약 (오너 지시 2026-11-11 — 붉은 "Error: Exit code 1" 소음 제거)
+
+- **0 아닌 종료코드가 '답'인 명령**(grep·pgrep·test·diff·ls·`javis_*` 상태 도구 등 — "없음/다름/미해당"을 코드로 말하는 것)은
+  묶음의 **마지막에 두지 않는다.** `명령; echo "rc=$?"` 처럼 숫자를 **출력**하라 — 답은 화면에 남고 호출은 0으로 끝난다.
+- ⛔ `|| true` 나 `2>/dev/null` 로 지우지 마라(답이 사라진다 — 조용한 0은 날조다). 빌드·테스트·쓰기·전송처럼
+  **실패가 중요한 명령은 그대로 실패하게 둔다** — 그 붉은 줄은 진짜여야 한다.
+- 구분선은 `echo '====='`(따옴표) 또는 `echo ---`. 이 기계의 도구 셸은 zsh 다: bash 전용 문법(`${var,,}`·`declare -A`·
+  `$VAR` 의 자동 단어분리)을 가정하지 마라 — 여러 인자는 배열이나 python 으로 넘긴다.

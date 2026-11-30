@@ -1827,6 +1827,7 @@ pub fn flush_defect_intake(daemon: &Arc<Daemon>, root: &std::path::Path, cfg: &A
             }
             let out = match existing {
                 Some(mut r) => {
+                    r.core = false; // ADD-COREQUIET FIX 1: the detector files a script this lane has — it can repair it
                     r.count = r.count.saturating_add(row.delta);
                     r.last_seen = r.last_seen.max(row.last_seen);
                     if !r.reporters.iter().any(|x| x == DETECTOR_REPORTER) && r.reporters.len() < MAX_REPORTERS {
@@ -1841,6 +1842,7 @@ pub fn flush_defect_intake(daemon: &Arc<Daemon>, root: &std::path::Path, cfg: &A
                     rel: row.report.rel.clone(),
                     error_class: row.report.error_class.clone(),
                     first_line: row.report.first_line.clone(),
+                    core: row.report.core,
                     first_seen: row.first_seen,
                     last_seen: row.last_seen,
                     count: row.delta,
@@ -4091,6 +4093,28 @@ mod defect_intake_tests {
             observe_tool_event(daemon, &pre(&input));
             observe_tool_event(daemon, &fail(&input, Some(error)));
         }
+    }
+
+    /// ADD-COREQUIET FIX 1 cell 8: a failure of a script this lane runs takes back an older `--core` mark.
+    #[test]
+    fn corequiet_cell8_a_detected_failure_takes_back_a_stale_core_mark() {
+        let daemon = crate::team_gate_tests::tmp_daemon("t3b-core", false);
+        let root = tmp_root("core");
+        let lane = LaneKey::of_socket(&daemon.socket_path);
+        let cfg = AlertConfig::default();
+        let cmd = "python3 ~/.cys/pack/bin/javis_x.py run";
+        feed(&daemon, cmd, "Exit code 1\nKeyError: 'k'", 5);
+        assert_eq!(flush_defect_intake(&daemon, &root, &cfg, crate::alert_route::Now::at(1_000.0)).written_new, 1);
+        // a mark made while this lane did not have the file
+        let mut row = rows_in(&root, &lane).remove(0);
+        row.core = true;
+        cys::atomic_write_json(&intake::row_path_in(&root, &lane, &row.signature), &row).unwrap();
+        feed(&daemon, cmd, "Exit code 1\nKeyError: 'k'", 5);
+        let later = crate::alert_route::Now::at(1_000.0 + crate::alert_route::INTAKE_ROW_COOLDOWN_SECS + 1.0);
+        let rep = flush_defect_intake(&daemon, &root, &cfg, later);
+        assert_eq!(rep.updated, 1, "{rep:?}");
+        assert!(!rows_in(&root, &lane)[0].core, "the detector files a script this lane has: the mark is taken back");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// ★THE FLOOD TEST (design §6-4 (7) · D:1095 · I-F1-02): the same failure 1,000× → ONE row of this

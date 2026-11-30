@@ -93,7 +93,13 @@
     "master": "directives/MASTER_DIRECTIVE.md",
     "worker": "directives/WORKER_DIRECTIVE.md",
     "cso": "directives/CSO_DIRECTIVE.md",
-    "reviewer": "directives/REVIEWER_DIRECTIVE.md"
+    "reviewer": "directives/REVIEWER_DIRECTIVE.md",
+    "overseer": "directives/OVERSEER_DIRECTIVE.md"
+  },
+  "_role_args": {
+    "_doc": "S1-SUPERVISOR 19b (RULING-S1-SUPERVISOR-03 (c2)): extra launch arguments per role, appended to the adapter cmd by every launch / relaunch (launch-agent, restore, node-recover, phoenix fallback - all through boot_agent_on_surface). Key = role prefix, value = {adapter key: arguments}. The agent NAME stays the adapter key. The overseer runs on Haiku 5.5 (owner's absolute rule (2)). S1-WIRING-MGRLOOP (RULING-S1-WIRING-MGRLOOP-01 (2)(4)): the nightly research run seat (mgrloop-run*) gets claude's tool walls as its first arguments and keeps the adapter's model; a launch without them refuses.",
+    "overseer": {"claude": "--model claude-haiku-5-5"},
+    "mgrloop-run": {"claude": "--tools Bash,Read,Grep,Glob --disallowedTools Edit,Write,NotebookEdit,WebFetch,WebSearch,Agent,Skill --strict-mcp-config --disable-slash-commands"}
   },
   "_tier_nodes": {
     "_comment": "tier 등급 → slow 작업 권장 노드/사고규약. P1 suggested_node 결정론 소스. cost_tier 값은 D3 cost.rs 사후 실측이 진실 — 이건 라우팅 힌트일 뿐 강제 아님. heavy=항상 Opus 불변(강등 경로 없음).",

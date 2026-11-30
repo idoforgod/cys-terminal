@@ -1,0 +1,28 @@
+{
+  "_doc": "Nightly research loop (bin/javis_mgrloop.py) - the ONE data file of its sources, caps and hours. Publishers' own endpoints only (arXiv API, Hugging Face daily papers, GitHub search API): https, unauthenticated, a generic client name with no contact address, and nothing of the install in any query or header. No mirror, no scraper, no web search. Placeholders: {window_start} = first day of the window (YYYY-MM-DD), {date} = one weekday, {full_name} = owner/repo of a repository already in tonight's rows. The loop reads this file; it never writes it.",
+  "user_agent": "research-digest/1.0",
+  "allowed_hosts": ["export.arxiv.org", "huggingface.co", "api.github.com"],
+  "pace_secs": {"export.arxiv.org": 15, "huggingface.co": 3, "api.github.com": 7},
+  "retry_429_after_secs": 60,
+  "timeout_secs": 30,
+  "max_response_bytes": 2097152,
+  "calls": [
+    {"key": "arxiv_topics", "kind": "arxiv", "accept": "application/atom+xml",
+     "url": "https://export.arxiv.org/api/query?search_query=(abs:%22multi-agent%22+OR+abs:%22coding+agent%22+OR+abs:%22coding+agents%22+OR+abs:%22context+compaction%22)+AND+(cat:cs.SE+OR+cat:cs.AI+OR+cat:cs.CL+OR+cat:cs.MA)&sortBy=submittedDate&sortOrder=descending&max_results=50"},
+    {"key": "hf_daily", "kind": "hf", "accept": "application/json", "per_weekday": 2,
+     "url": "https://huggingface.co/api/daily_papers?date={date}"},
+    {"key": "gh_llm_agent", "kind": "github", "accept": "application/vnd.github+json",
+     "url": "https://api.github.com/search/repositories?q=llm+agent+created:%3E%3D{window_start}&sort=stars&order=desc&per_page=30"},
+    {"key": "gh_multiagent", "kind": "github", "accept": "application/vnd.github+json",
+     "url": "https://api.github.com/search/repositories?q=multi-agent+created:%3E%3D{window_start}&sort=stars&order=desc&per_page=30"}
+  ],
+  "deep_read": {"github_readme": "https://api.github.com/repos/{full_name}/readme", "accept": "application/vnd.github.raw", "max_per_run": 3},
+  "caps": {"items_in_report": 5, "work_secs": 1200, "hard_stop_secs": 1800, "finish_grace_secs": 300,
+           "tokens_target": 100000, "tokens_stop": 150000, "window_max_days": 7, "announce_lag_days": 4,
+           "quote_min_words": 8, "lock_wait_secs": 120},
+  "run_window": ["01:00", "07:00"],
+  "morning_hour": "08:00",
+  "freeze_after_same_cause_nights": 3,
+  "no_answer_after_days": 7,
+  "change_loop_after_reports_without_choice": 14
+}

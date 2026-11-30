@@ -527,9 +527,37 @@ fn finish(daemon: &Arc<Daemon>, job: &Job, rc: Option<i32>, secs: f64, summary: 
     );
     pump(daemon);
     let text = result_text(&done, job.spec.target_role.as_deref());
+    // ★S1-QUIET (RULING-S1-QUIET-01): a clean result (rc 0) for a head / CEO seat needs no ruling - it goes to the lane's
+    //   seat-line ledger instead of the queue; rc != 0 or none (F2), another seat, or a ledger that cannot be written ->
+    //   queued as before.
+    if result_ledgered(daemon, done.requester, &text, done.rc) {
+        daemon.bus.publish(
+            "cycle.detach_result_ledgered",
+            "usage",
+            Some(done.requester),
+            json!({"job": done.id, "rc": done.rc, "class": "cycle.result"}),
+        );
+        return;
+    }
     let d = daemon.clone();
     let (id, requester) = (done.id, done.requester);
     std::thread::spawn(move || deliver(d, id, requester, text));
+}
+
+/// ★S1-QUIET: the result line for the requesting seat through the class table (key `cycle.result`, the job's own rc); true =
+/// written to the seat-line ledger (not queued).
+fn result_ledgered(daemon: &Arc<Daemon>, requester: u64, text: &str, rc: Option<i32>) -> bool {
+    let role = if daemon.roles.lock().unwrap().get("master").copied() == Some(requester) { "master" } else { "other" };
+    let outcome = cys::seat_lines::Outcome { rc: rc.map(i64::from), missing: None };
+    let state = crate::state::state_dir(&daemon.socket_path);
+    match cys::seat_lines::ledger_or_deliver(&state, role, Some("cycle.result"), &outcome, text, &cys::surface_ref(requester), crate::state::now_epoch()) {
+        cys::seat_lines::Routed::Ledgered => true,
+        cys::seat_lines::Routed::Deliver(_, Some(err)) => {
+            eprintln!("[cysd] S1-QUIET cycle.result: seat-line ledger not written ({err}) - queued as before");
+            false
+        }
+        cys::seat_lines::Routed::Deliver(_, None) => false,
+    }
 }
 
 fn deliver(daemon: Arc<Daemon>, id: u64, requester: u64, text: String) {
@@ -572,6 +600,31 @@ fn deliver(daemon: Arc<Daemon>, id: u64, requester: u64, text: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ★S1-QUIET: a clean cycle result (rc 0) for the head / CEO seat goes to the seat-line ledger; a failed one (rc != 0 or no
+    /// rc = F2) and a result for another seat are queued as before; finish routes before it starts the delivery thread.
+    #[test]
+    fn s1quiet_a_clean_cycle_result_for_the_master_is_ledgered() {
+        let dir = std::env::temp_dir().join(format!("cys-s1q-cycle-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let daemon = Daemon::new(dir.join("cysd.sock"));
+        daemon.roles.lock().unwrap().insert("master".into(), 50);
+        let text = "[cycle-result] surface:61(worker-2) fire=- rc=0 — clear ok · job 3 · 41초 · 요청 surface:50";
+        assert!(result_ledgered(&daemon, 50, text, Some(0)), "a clean result for the master is not ledgered");
+        let rows = cys::seat_lines::read(&crate::state::state_dir(&daemon.socket_path), &Default::default()).unwrap().rows;
+        assert_eq!((rows.len(), rows[0].key.as_str()), (1, "cycle.result"));
+        assert!(!result_ledgered(&daemon, 50, text, Some(1)), "rc 1 = F2: queued");
+        assert!(!result_ledgered(&daemon, 50, text, None), "no rc = not clean: queued");
+        assert!(!result_ledgered(&daemon, 51, text, Some(0)), "not the master seat: queued");
+        // wiring (markers split so this test cannot match itself): finish routes before it spawns the delivery thread
+        let src = include_str!("cycle_jobs.rs");
+        let start = concat!("let text = result_text(&done, ", "job.spec.target_role.as_deref());");
+        let end = concat!("std::thread::spawn(move ", "|| deliver(");
+        let body = src.split(start).nth(1).expect("finish").split(end).next().unwrap();
+        assert!(body.contains("result_ledgered("), "finish does not route the result");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn spec(target: u64, priority: bool, headroom: i32, verifier_sid: Option<u64>) -> Spec {
         Spec {

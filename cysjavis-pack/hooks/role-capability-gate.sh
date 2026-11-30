@@ -121,7 +121,7 @@ capgate_record_write() {   # $1=경로 $2=ts $3=역할|- · 공용 원자 교체
 
 capgate_gated_role() {   # 게이트 대상 역할인가(캐시 권위 경계 · 파이썬 판정과 같은 접두 규칙)
   case "${1:-}" in
-    cso*|reviewer*|planner|planner-*) return 0 ;;
+    cso*|reviewer*|planner|planner-*|overseer*|mgrloop-run*) return 0 ;;
   esac
   return 1
 }
@@ -336,8 +336,16 @@ else
   _cg_inlen=0
   [ -n "${CAPGATE_INPUT:-}" ] && _cg_inlen=${#CAPGATE_INPUT}
   if [ -z "${CAPGATE_TMP_IN:-}" ] && [ "$_cg_inlen" -gt 262144 ]; then
+    case "${CAPGATE_ROLE_ALT:-}" in   # 19b FIX 1 V2: an overseer candidate fails closed whatever the other one is
+      overseer*)
+        echo "role-capability-gate: 임시 파일 생성 불가 + 대용량 입력 — 판정 불능(fail-closed · overseer 후보)" >&2
+        exit 2 ;;
+      mgrloop-run*)   # S1-WIRING-MGRLOOP: the nightly run seat fails closed like the overseer (RULING-S1-MGRLOOP-01 point 1)
+        echo "role-capability-gate: no temp file and a big input - undecidable (fail-closed, a mgrloop-run candidate)" >&2
+        exit 2 ;;
+    esac
     case "${CYS_SURFACE_ROLE:-}" in
-      reviewer*|planner|planner-*)
+      reviewer*|planner|planner-*|overseer*|mgrloop-run*)
         echo "role-capability-gate: 임시 파일 생성 불가 + 대용량 입력 — 판정 불능(fail-closed)" >&2
         exit 2 ;;
       cso*)
@@ -348,9 +356,17 @@ else
   fi
   if [ -z "${CYS_PY:-}" ]; then
     [ -n "${CAPGATE_TMP_IN:-}" ] && rm -f "$CAPGATE_TMP_IN" 2>/dev/null
+    case "${CAPGATE_ROLE_ALT:-}" in   # 19b FIX 1 V2: an overseer candidate fails closed whatever the other one is
+      overseer*)
+        echo "role-capability-gate: python missing — failing closed (an overseer candidate)" >&2
+        exit 2 ;;
+      mgrloop-run*)   # S1-WIRING-MGRLOOP
+        echo "role-capability-gate: python missing - failing closed (a mgrloop-run candidate)" >&2
+        exit 2 ;;
+    esac
     case "${CYS_SURFACE_ROLE:-}" in
-      reviewer*|planner|planner-*)
-        echo "role-capability-gate: python missing — failing closed for reviewer/planner" >&2
+      reviewer*|planner|planner-*|overseer*|mgrloop-run*)
+        echo "role-capability-gate: python missing — failing closed for reviewer/planner/overseer/mgrloop-run" >&2
         exit 2 ;;
       cso*)
         # ★비대칭(위 머리말 참조): CSO 는 강등(fail-open)이다 — 전 도구 차단은 좌석 사망이다.
@@ -361,6 +377,12 @@ else
   fi
 fi
 
+# ★SAFEIO (integration 0.15.2): the judge loads javis_safe_io from this hook's OWN pack - `<this folder>/../bin`, the
+#   folder the prelude above takes `_lib.sh` from first. Set on every path, so an inherited value never names another
+#   folder; no fork (`${0%/*}`, not `dirname`): this runs before every tool call of every seat. A bare `$0`: `.`.
+case "$0" in */*) CAPGATE_HOOK_DIR="${0%/*}" ;; *) CAPGATE_HOOK_DIR="." ;; esac
+export CAPGATE_HOOK_DIR
+
 # ★RULINGS DY1(0.15.0 · T5c — CX1 을 닫는다): 판정기의 인터프리터는 **격리된 채로 시작한다**. 모듈의 출처는
 #   허용 목록 하나 — 그 인터프리터 자신의 표준 라이브러리 — 이고, 그것은 시작한 뒤 변수를 고쳐서가 아니라
 #   시작하기 **전에** 플래그로 정한다:
@@ -370,7 +392,8 @@ fi
 #     -B  바이트코드를 쓰지 않는다(SEAL-1)
 #   격리가 버리는 것 중 판정기에 필요한 것 — UTF-8 모드(한국어 윈도우 cp949 콘솔 즉사 방지 · src/lib.rs W-B2 가
 #   좌석에 싣는 PYTHONUTF8=1) — 은 명령줄에서 **명시적으로** 돌려준다: `-X utf8`. 판정기 본문은 표준 라이브러리만
-#   import 한다(hashlib json os re shlex subprocess sys tempfile time posixpath shutil — 팩 모듈 0).
+#   import 한다(hashlib json os re shlex subprocess sys tempfile time posixpath shutil). 팩 모듈은 하나뿐이다 —
+#   javis_safe_io(SAFEIO 0.15.2): 아래 `_safe_io()` 가 훅 자신의 팩에서 **파일 이름으로** 싣는다(sys.path 불변).
 #   ★고장 방식(불변 · RULINGS FO2): 플래그를 더하는 것 말고는 아무것도 바꾸지 않는다 — 네 플래그는 이 판정기가
 #   돌 수 있는 모든 Python 3 가 받는다(`-I` 는 3.4+ 가 판정기를 띄운다 · `-X utf8` 의 UTF-8 모드는 3.7+, 3.4–3.6 은 받고 무시). 시작하지 못하는 인터프리터는 종전과 같다: `exec` 가
 #   실패하면 셸이 한 줄을 남기고 126/127 로 끝난다(비차단 = 고장 난 게이트의 통과 · 전부 거부 아님).
@@ -849,6 +872,10 @@ BUDGET_DENY = 2000
 # CSO_TODO 상한(바이트). 현재 내용을 **읽을 수 있을 때**는 초과이고 증가일 때만 deny(축소는
 # 언제나 허용). 읽지 못할 때의 두 문면은 아래 두 상수다(C-25 · B-489).
 CSO_TODO_CAP = 64 * 1024
+# SAFEIO byte cap of Ctx.read_text (the current CSO_*/SESSION_STATE* file the cap verdict reads), >= 10x the largest
+# such file measured 2026-11-25 (stat only; $HOME/.cys/pack*/round, $HOME/.cys/state*, $HOME/.cys/state/cso to depth 4,
+# the temp roots; 315 files, all regular): 4,522,211 B, $HOME/.cys/pack-dept-dept-5/round/SESSION_STATE.md.
+CSO_STATE_READ_CAP = 48 * 1024 * 1024
 CSO_STATE_BASENAMES = ("CSO_", "SESSION_STATE")
 # ★읽지 못한 현재 위에서의 두 문면 — 잰 적 없는 현재 크기를 **찍지 않는다**(`(현재 0B)` 금지).
 CAP_UNREADABLE_WRITE = ("예상 %dB > 상한 %dB · 현재 파일을 읽지 못해 증가 여부를 재지 못했다"
@@ -859,6 +886,18 @@ CAP_UNREADABLE_EDIT = ("현재 파일을 읽지 못해 Edit/MultiEdit 의 결과
                        "파일에 상한 %dB 이하의 전체 내용을 Write 로 한 번 쓰면 이 상한을 통과한다"
                        "(대상이 쓸 수 있는 일반 파일이고 전체 내용을 알고 있을 때 — 파일시스템 "
                        "쪽 실패까지 이 상한이 고쳐 주지는 않는다)")
+
+# ★S1-BUG1 FIX 3 (ADDENDUM-5 · codex r3 BUG1-B-M1): the ONE answer to "is this command head the cys CLI". The CSO
+#   dispatcher (cso_bash_verdict) and the print-form STOP exclusion (print_rc_core) both ask `is_cys_cli_head` - when each
+#   kept its own spelling (`cys` + `cys.exe` there, `cys` here) `cys.exe approval check ...; echo "rc=$?"` passed the
+#   dispatcher and slipped the STOP exclusion. A second copy of this list is not allowed.
+CSO_CYS_HEADS = ("cys", "cys.exe")
+
+
+def is_cys_cli_head(word):
+    """True when the (de-quoted) command head is the cys CLI for the CSO dispatcher."""
+    return word in CSO_CYS_HEADS
+
 
 # `cys` 조회/사이클 동사(별도 인자 계약이 없는 것).
 CSO_CYS_VERBS = {
@@ -963,6 +1002,132 @@ def _arg_hits_deny(arg, bad):
 # 필요하다 — `--skip <ID>` 의 ID 가 '허용 밖 하위 명령'으로 읽히면 정상 진단이 거부된다.
 CSO_PY_VALUE_OPTS = {"javis_preflight.py": ("--skip", "--only")}
 CSO_ESSENTIAL_PY_TOOLS = {"javis_cycle_autopilot.py"}
+# ★S1-CSOBRAIN (CEO ruling A1076 · 0.15.2): the CSO may run the coding-brain CLI - ONE file, THREE subcommands.
+#   A SEPARATE branch: the file lives outside <pack>/bin, which the CSO_PY_TOOLS branch requires.
+#   brain_cli.py's own argparse, mirrored: one global option (--url, refused in every spelling), then the subcommand;
+#   per subcommand the options that take ONE value and the number of positionals. `tools` is not here: refused.
+CSO_BRAIN_REL = (".cys", "local", "javis-learned", "bin", "brain_cli.py")
+CSO_BRAIN_SUB_OPTS = {"search": ("--stage", "--domain", "--level"), "card": (), "principles": ()}
+CSO_BRAIN_SUB_POS = {"search": 1, "card": 1, "principles": 0}
+
+
+def _brain_slash(p):
+    """The HOST's own path text. Only on Windows: '\\' -> '/' and an upper-case drive letter (that host's separator
+    and drive rules). On POSIX nothing is rewritten - a backslash is a character of a NAME (S1-CSOBRAIN FIX 1, codex
+    r1 CB-M1: rewriting it made other real files compare equal to the ruled path). NO case fold (a fold widens an
+    allow check)."""
+    p = str(p)
+    if os.name != "nt":
+        return p
+    p = p.replace("\\", "/")
+    return p[0].upper() + p[1:] if len(p) > 1 and p[1] == ":" else p
+
+
+def _brain_walk_is_regular_file(home_real):
+    """lstat walk from realpath(<home>) down CSO_BRAIN_REL, component by component: every folder below <home> a real
+    folder, the last component an existing REGULAR file - none of them a link (nor, on Windows, a reparse point such
+    as a junction). A folder named brain_cli.py (python runs its __main__.py), a missing component, a fifo, a device
+    or a link anywhere below <home>: False (S1-CSOBRAIN FIX 1, codex r1 CB-M2). The home itself may be reached
+    through a link: it is the seat's environment (as /var -> /private/var on macOS), so the walk starts at its
+    realpath."""
+    import stat as _st
+    p, last = home_real, len(CSO_BRAIN_REL) - 1
+    for i, part in enumerate(CSO_BRAIN_REL):
+        p = os.path.join(p, part)
+        try:
+            st = os.lstat(p)
+        except (OSError, ValueError):
+            return False
+        if getattr(st, "st_file_attributes", 0) & 0x400:          # FILE_ATTRIBUTE_REPARSE_POINT (Windows)
+            return False
+        if not (_st.S_ISREG(st.st_mode) if i == last else _st.S_ISDIR(st.st_mode)):
+            return False
+    return True
+
+
+def _is_cso_brain_cli(resolved, ctx):
+    """True only for the ruled REGULAR file, judged on the file and on the host's own path text (S1-CSOBRAIN FIX 1):
+     a. `resolved` (after the gate's own ~ / $HOME resolution) is ABSOLUTE and is spelled exactly
+        <home>/.cys/local/javis-learned/bin/brain_cli.py or the same with <home> resolved - compared as host-native
+        text (`_brain_slash`: on POSIX no character is rewritten; separator and drive rules only on Windows);
+     b. walking from realpath(<home>) down, every component is a real folder that is not a link and the last is an
+        existing regular file that is not a link (`_brain_walk_is_regular_file`, lstat per component);
+     c. realpath(resolved) equals the host-native text of that walk, realpath(<home>)/.cys/local/javis-learned/bin/
+        brain_cli.py. A home reached through a link passes c: both sides are taken after the home's own link.
+    Never a basename or suffix match, never case-folded.
+    ★Narrower than "realpath equal" on purpose: a link elsewhere - even one to the real file - and a '..' spelling are
+      refused; the owner of that place could re-point it between this check and the run.
+    ★Not `_norm`: it collapses '..' as text BEFORE resolving links (abspath), so `<planted link>/../..` can name the real
+      file while the kernel reaches another; `_fold` lowers case. Both are right for deny checks, wrong for this allow.
+    ★SAFEIO FIX1 (codex M4, gemini 2(1)): "realpath" above is javis_safe_io.resolve_local - realpath one component at a
+      time, every link destination tested lexically before it is entered - for the home and for `resolved`, so nothing
+      at or below a cloud root of the home (as given, resolved, or the account's own) is looked up; a // spelling is
+      folded by the lexical test. A script there, or reached through a link that leads there, is not the ruled file
+      (Refused is an OSError: the except branch). The leaf is followed (realpath parity for c; b refuses a link at the
+      leaf anyway). No helper (a hook copy outside its pack): no lookup at all - not the ruled file."""
+    if not resolved:
+        return False
+    _sio = _safe_io()
+    if _sio is None:
+        return False
+    try:
+        home_real = _sio.resolve_local(ctx.home, ctx.home)
+        # SAFEIO: a script under a cloud root of the home (either spelling) is never the ruled file (that lives under
+        #   <home>/.cys) and is not looked up - refused before any lookup, as an unresolvable path already is (the
+        #   except below).
+        if any(_sio.is_cloud_path(resolved, h) for h in (ctx.home, home_real)):
+            return False
+        want = _brain_slash(os.path.join(home_real, *CSO_BRAIN_REL))
+        real = _brain_slash(_sio.resolve_local(resolved, home_real))
+    except (TypeError, ValueError, OSError):
+        return False
+    spelled = _brain_slash(resolved)
+    if spelled not in (want, _brain_slash(os.path.join(ctx.home, *CSO_BRAIN_REL))):      # a
+        return False
+    if not _brain_walk_is_regular_file(home_real):                                       # b
+        return False
+    return real == want                                                                  # c
+
+
+def _cso_brain_args_verdict(args):
+    """(ok, reason) for the arguments after brain_cli.py, parsed as its argparse parses them: before the subcommand only
+    global options exist (--url only - refused as --url X, --url=X and every prefix --ur / --u, also after the
+    subcommand); the first positional is the subcommand (search | card | principles); after it only that subcommand's
+    options (each with one value: `--opt V`, `--opt=V` or a unique prefix) and exactly its number of positionals.
+    -h / --help, `--`, unknown or ambiguous options, a value that starts with '-', missing or extra positionals: refused."""
+    if any(_arg_hits_deny(a, "--url") for a in args):
+        return False, "brain_cli.py --url is refused in every spelling - the CLI talks to the local gateway only"
+    sub, pos, skip = None, 0, False
+    for a in args:
+        if skip:
+            if a.startswith("-"):
+                return False, "brain_cli.py: an option value may not start with '-': %s" % _txt(a)
+            skip = False
+            continue
+        if a.startswith("-"):
+            if sub is None:
+                return False, "brain_cli.py: option %s before the subcommand is refused (only --url exists there)" % _txt(a)
+            head = a.split("=", 1)[0]
+            known = CSO_BRAIN_SUB_OPTS[sub]
+            hits = [o for o in known if o == head] or [o for o in known if len(head) > 2 and o.startswith(head)]
+            if len(hits) != 1:
+                return False, "brain_cli.py %s: option %s is not one of %s" % (sub, _txt(a), " ".join(known) or "(none)")
+            skip = "=" not in a
+            continue
+        if sub is None:
+            if a not in CSO_BRAIN_SUB_OPTS:
+                return False, ("brain_cli.py subcommand %s is refused - allowed: %s"
+                               % (_txt(a), "|".join(sorted(CSO_BRAIN_SUB_OPTS))))
+            sub = a
+            continue
+        pos += 1
+    if sub is None:
+        return False, "brain_cli.py without a subcommand is refused"
+    if skip:
+        return False, "brain_cli.py %s: an option has no value" % sub
+    if pos != CSO_BRAIN_SUB_POS[sub]:
+        return False, "brain_cli.py %s takes %d positional argument(s), got %d" % (sub, CSO_BRAIN_SUB_POS[sub], pos)
+    return True, "coding-brain CLI brain_cli.py %s (CEO A1076)" % sub
 
 # 읽기 전용 셸(인자 규칙이 없는 것들). `sed` 는 **정본 §10-1 에서 의도적으로 뺐다** —
 # `-n` 은 자동출력 억제일 뿐 쓰기 금지가 아니고(`sed -n 'w /tmp/x'`·`-i` 동반), 스크립트 안의
@@ -1034,6 +1199,17 @@ def is_reviewer_or_planner(role):
     return role.startswith("reviewer") or role == "planner" or role.startswith("planner-")
 
 
+def is_overseer(role):
+    """`overseer*` - the overseer seat (S1-SUPERVISOR 19b): fail-closed, read-only, its twin's read verbs only."""
+    return (role or "").strip().startswith("overseer")
+
+
+def is_mgrloop_run(role):
+    """`mgrloop-run*` - the nightly research run seat (S1-WIRING-MGRLOOP; the schedule names it mgrloop-run-fresh-<epoch>):
+    fail-closed, read-only, its run tool's verbs only."""
+    return (role or "").strip().startswith("mgrloop-run")
+
+
 def is_cso(role):
     """`cso*` 접두 — session-start.sh:161 `cso*)` 와 **글자 그대로 같은** 규칙(재발명 금지).
 
@@ -1057,9 +1233,9 @@ def _fold(p):
     return (p or "").lower()
 
 
-def _is_gate_state_path(p):
-    """게이트 제어 상태(예산 카운터·역할 캐시)인가 — 어떤 역할에게도 쓰기 대상이 아니다."""
-    ap = _fold(_norm(p))
+def _is_gate_state_path(p, home=None):
+    """게이트 제어 상태(예산 카운터·역할 캐시)인가 — 어떤 역할에게도 쓰기 대상이 아니다. `home`: `_norm`."""
+    ap = _fold(_norm(p, home))
     base = ap.rsplit("/", 1)[-1]
     if base.startswith(_fold(GATE_STATE_FILE_PREFIX)):
         return True
@@ -1089,9 +1265,9 @@ CSO_STATE_WRITE_DIRS = ("cso",)
 
 def _is_protected_state_path(p, ctx):
     """`<state>` 아래인데 **CSO 소유가 아닌** 경로인가(쓰기 금지 · 읽기는 자유)."""
-    ap = _fold(_norm(p))
-    roots = [_fold(_norm(ctx.state)),
-             _fold(_norm(os.path.join(ctx.home, ".cys", "state")))]
+    ap = _fold(_norm(p, ctx.home))
+    roots = [_fold(_norm(ctx.state, ctx.home)),
+             _fold(_norm(os.path.join(ctx.home, ".cys", "state"), ctx.home))]
     root = None
     for r in roots:
         if not r:
@@ -1108,7 +1284,7 @@ def _is_protected_state_path(p, ctx):
     head = rel.split("/", 1)[0]
     if head in CSO_STATE_WRITE_DIRS:
         return False                      # ⓐ 자기 작업 하위 트리
-    if "/" not in rel and is_cso_state_file(ap):
+    if "/" not in rel and is_cso_state_file(ap, ctx.home):
         return False                      # ⓑ `<state>` 바로 아래의 자기 소유 상태 파일
     return True
 
@@ -1162,7 +1338,7 @@ def _win_drive_form(s):
     return t[0].upper() + ":" + posixpath.normpath(rest)
 
 
-def _rv_key(p, win):
+def _rv_key(p, win, home=None):
     """정확 목록의 비교 키(대소문자 접음 — `_under` 와 같은 관례: macOS·Windows 기본 볼륨은 대소문자 무시).
 
     POSIX 철자는 `_norm`(realpath — 링크를 따라간다 · 인용된 `~` 는 펴지 않는다) 그대로다.
@@ -1171,8 +1347,8 @@ def _rv_key(p, win):
     if win:
         w = _win_drive_form(_txt(p))
         if w is not None:
-            return _fold(_norm(w) if os.name == "nt" else w)
-    return _fold(_norm(p))
+            return _fold(_norm(w, home) if os.name == "nt" else w)
+    return _fold(_norm(p, home))
 
 
 def _rv_win(ctx):
@@ -1202,7 +1378,9 @@ def reviewer_write_roots(ctx, role):
     win = _rv_win(ctx)
     if not ctx.pack:
         return None, None, win
-    rnd = _rv_key(os.path.join(ctx.pack, "round"), win).rstrip("/")
+    rnd = _rv_key(os.path.join(ctx.pack, "round"), win, ctx.home).rstrip("/")
+    if not rnd:
+        return None, None, win            # SAFEIO FIX1: `_norm` gave no comparable path (a link into a cloud root)
     reviews = rnd + "/" + _fold(REVIEWER_VERDICT_DIRNAME)
     name = reviewer_own_todo_name(role)
     todo = (rnd + "/" + _fold(name)) if name else None
@@ -1221,7 +1399,7 @@ def reviewer_exact_allowed(p, ctx=None, role=None):
     reviews, todo, win = reviewer_write_roots(ctx, role)
     if reviews is None:
         return False
-    key = _rv_key(p, win)
+    key = _rv_key(p, win, ctx.home)
     if not key:
         return False
     if key.startswith(reviews + "/"):
@@ -1229,7 +1407,7 @@ def reviewer_exact_allowed(p, ctx=None, role=None):
     if todo is not None and key == todo:
         return True
     if win and ctx.tempdir:
-        tmp = _rv_key(ctx.tempdir, win).rstrip("/")
+        tmp = _rv_key(ctx.tempdir, win, ctx.home).rstrip("/")
         if tmp and key.startswith(tmp + "/"):
             return True
     return False
@@ -1260,7 +1438,8 @@ def path_is_allowed(p, ctx=None, role=None):
     if not p or not isinstance(p, str):
         return False   # 문자열이 아닌 경로 = 판정 불가 = 허용 아님(종전엔 예외로 훅이 죽어 통과했다)
     pt = _txt(p)
-    if _is_gate_state_path(pt) or (pt != p and _is_gate_state_path(p)):
+    _h = ctx.home if ctx is not None else None
+    if _is_gate_state_path(pt, _h) or (pt != p and _is_gate_state_path(p, _h)):
         return False   # ★게이트 제어 상태는 예외 없음(자기 집행 상태 조작 봉인)
     # RC-10: 백슬래시 정규화(Windows 경로 C:\...\Temp → 슬래시 비교 가능) + OS temp 동적 허용
     # (Windows %TEMP%는 /tmp/ 접두와 안 맞아 reviewer temp write가 과도차단되던 것 수정).
@@ -1397,7 +1576,10 @@ def scan_shell(command):
             continue
         out.append(ch)
         mask.append("u")
-        at_word_start = ch.isspace() or ch in ";&|()<>"
+        # F2 (S1-WIRING-MGRLOOP ADDENDUM 1): a `#` opens a comment only where bash AND zsh both read one - at the line start or
+        # after a blank (space, tab), `;`, `&` or `|`. After `(` `)` `<` `>` or a Unicode space they differ (zsh runs what
+        # follows `(#`), so that `#` is kept here and shell_divergence_hazard refuses it.
+        at_word_start = ch in " \t;&|"
         i += 1
     return "".join(out), "".join(mask)
 
@@ -1634,6 +1816,42 @@ def has_invisible(command):
     return any(z in (command or "") for z in DIVERGENT_CHARS)
 
 
+# F2: zsh precommand words, reserved words and builtins bash does not have, after which zsh runs words (or a string) as a
+# command, or reads later commands differently.
+ZSH_ONLY_PREFIXES = ("noglob", "nocorrect", "repeat", "foreach", "coproc", "emulate", "zmodload", "setopt", "unsetopt",
+                     "autoload")
+
+
+def shell_divergence_hazard(command):
+    """(why|None) - a spelling that bash and zsh (the shell the seats' Bash tool runs) can read differently, so the judged
+    command is not the one that runs (S1-WIRING-MGRLOOP FIX 1 ADDENDUM 1, F2). Judged on the shared scan: a `${(` flag even
+    inside double quotes (zsh can run the string it holds), and in unquoted text:
+    a parenthesis (zsh glob qualifiers and `(#` flags run text a comment would hide), a `#` that is not a comment in both
+    shells, a word starting `=name` (zsh runs the program of that name), `>!` / `&!` (zsh operators). Fail closed; zsh is not
+    emulated."""
+    cleaned, mask = scan_shell(command)
+    for i, ch in enumerate(cleaned):
+        if ch == "$" and mask[i] in ("u", "d") and cleaned[i + 1:i + 3] == "{(":
+            return ("zsh 매개변수 플래그 `${(…)` — zsh 는 큰따옴표 안에서도 그 안의 문자열을 실행할 수 있다(bash 는 오류) — "
+                    "거부한다")
+        if mask[i] != "u":
+            continue
+        prev = cleaned[i - 1] if i and mask[i - 1] == "u" else ("" if i == 0 else None)
+        nxt = cleaned[i + 1] if i + 1 < len(cleaned) else ""
+        if ch in "()":
+            what = "따옴표 밖 괄호 `%s`" % ch
+        elif ch == "#":
+            what = "bash 와 zsh 가 함께 주석으로 읽지 않는 자리의 `#`"
+        elif ch == "=" and (prev == "" or (prev and prev in " \t;&|<>")) and nxt and nxt not in "=~ \t;&|<>()":
+            what = "`=이름`(zsh 는 그 이름의 프로그램 경로로 바꾼다)"
+        elif ch == "!" and prev and prev in ">&":
+            what = "`%s!`(zsh 전용 연산자)" % prev
+        else:
+            continue
+        return ("%s — bash 와 zsh 가 다르게 읽을 수 있어 거부한다(글자 그대로 쓰려면 따옴표로 감싸라)" % what)
+    return None
+
+
 def _tokenize(command):
     """셸 토큰 목록. 파싱 실패는 None(호출측이 fail-closed 로 읽는다).
 
@@ -1789,6 +2007,9 @@ def bash_write_reason(command, _depth=0, ctx=None, role=None):
     _az = ansi_c_quote_hazard(command)
     if _az:
         return True, _az
+    _dz = shell_divergence_hazard(command)
+    if _dz:
+        return True, _dz
     # ★triage T5: 인용된 리다이렉트 문자를 연산자로 읽어 **다음 토큰을 삼키던** 갈래도 여기서
     #   닫는다 — `cso_prepare` 가 인용 출처를 토큰까지 들고 간다(구두점 센티널).
     prepared, _perr = cso_prepare(command)
@@ -1833,6 +2054,9 @@ def bash_write_reason(command, _depth=0, ctx=None, role=None):
                                   % name)
                 i += 1
                 continue  # env 할당
+            if tok in ZSH_ONLY_PREFIXES:
+                return True, ("zsh 전용 낱말 `%s` 는 뒤 낱말·문자열을 실행하거나 읽는 법을 바꾼다 — 판정기가 볼 수 없다"
+                              % _txt(tok))
             # ★R2 minor(claude 리뷰어 실증): **명령 이름 자리의 글롭**(`/bin/r?`·`/bin/r[m]`)은
             #   셸이 실존 파일 이름으로 바꾼다 — 판정기가 본 이름과 bash 가 실행하는 프로그램이
             #   갈린다(`rm` 이 그대로 돈다). 중괄호와 같은 층이라 같은 방향으로 닫는다.
@@ -1969,7 +2193,7 @@ def bash_has_write(command, ctx=None, role=None):
 
 
 # ── CSO 문맥 · 경로 ──────────────────────────────────────────────────────────
-def _norm(p):
+def _norm(p, home=None):
     """비교용 정규화: 절대경로 → **realpath**(심링크·junction 해소) + 백슬래시→슬래시.
     Windows 드라이브 문자는 대문자로 접는다.
 
@@ -1980,6 +2204,15 @@ def _norm(p):
     ★남는 한계(정직): realpath 는 **판정 시점**의 링크만 해소한다(검사와 사용 사이의 교체는
       막지 못한다). 같은 uid 로 임의 코드를 돌릴 수 있는 상대에게 파일 기반 제어 상태의
       무결성을 보장하지 못한다는 근본한계와 같은 층이다.
+    ★SAFEIO FIX1 (codex M4, gemini 2(1), integration rule 10c): "realpath" is javis_safe_io.resolve_local - a lexical
+      test first, then one lstat per component, every link destination tested lexically before it is entered - so
+      nothing at or below a cloud root of `home` (the seat's home: ctx.home; None = $HOME, which is ctx.home in every
+      production Ctx), of its resolved spelling or of the account's own home is ever looked up. The leaf is followed
+      too: a link AT a target inside an allowed root that points outside is what this function resolves links for.
+      Lexically under a cloud root: the absolute spelling, unresolved. A link on the way into a cloud root (or more
+      than 40 links): "" - the destination is unknown without a lookup there, and the name it was reached by must not
+      be compared (the name-only boundary above); "" is under no root and equals no allowed place. No helper (a hook
+      copy outside its pack): the absolute spelling, unresolved - never an untested realpath.
     """
     if p is None:
         return ""
@@ -1995,7 +2228,21 @@ def _norm(p):
         #   `HOOKS` 가 samefile · 허용 뿌리 안의 링크가 밖을 가리키면 경계가 이름뿐이었다).
         #   존재하지 않는 경로에서도 realpath 는 **존재하는 앞부분만** 해소하고 나머지는 그대로
         #   두므로 판정 대상(아직 없는 파일)에도 안전하다. 실패는 abspath 로 강등한다.
-        ap = os.path.realpath(ap)
+        # SAFEIO: a path under a cloud root of the seat's home is NOT resolved - a lookup there can stall the hook past
+        #   its limit on an evicted folder, and a stalled gate lets the call through (see the docstring for the three
+        #   outcomes). The home is resolved the same way; a Refused there leaves it as given.
+        _sio = _safe_io()
+        if _sio is not None:
+            _h = home or os.path.expanduser("~")
+            try:
+                _hr = _sio.resolve_local(_h, _h)
+            except OSError:
+                _hr = _h
+            if not any(_sio.is_cloud_path(ap, _x) for _x in (_h, _hr)):
+                try:
+                    ap = _sio.resolve_local(ap, _hr)
+                except _sio.Refused:
+                    return ""
     except (TypeError, ValueError, OSError):
         try:
             ap = os.path.abspath(_raw if _literal else os.path.expanduser(_raw))
@@ -2007,10 +2254,10 @@ def _norm(p):
     return ap
 
 
-def _under(path, root):
+def _under(path, root, home=None):
     """path 가 root **아래**(또는 root 자신)인가. 접두 문자열 비교의 형제 디렉터리 오판
-    (`/a/pack-dept-1` 이 `/a/pack` 접두를 만족)을 경계 슬래시로 막는다."""
-    p, r = _fold(_norm(path)), _fold(_norm(root))
+    (`/a/pack-dept-1` 이 `/a/pack` 접두를 만족)을 경계 슬래시로 막는다. `home`: `_norm`."""
+    p, r = _fold(_norm(path, home)), _fold(_norm(root, home))
     if not p or not r:
         return False
     r = r.rstrip("/")
@@ -2034,6 +2281,43 @@ def state_root(env=None):
     return v or os.path.join(os.path.expanduser("~"), ".cys", "state")
 
 
+# SAFEIO (integration 0.15.2): javis_safe_io - the pack's one checked way to read a file another process could have
+#   planted, and its lexical cloud-root test - is the ONE pack module of this judge (see the DY1 note above the
+#   interpreter start). From the hook's OWN pack, in the prelude's order for _lib.sh: <hook folder>/../bin (the shell
+#   exports CAPGATE_HOOK_DIR; a judge compiled from the hook FILE - a test running it in-process - has that file's
+#   name instead, stdin's "<stdin>" is no path), then <pack_dir()>/bin. Absolute places only, loaded by file name
+#   (never through sys.path, so -I -S still decide every other module source), once, on first use: master/worker
+#   never reach a caller (first use measured at about 3 ms). Missing or broken: None, said once on stderr; each caller
+#   then takes its own documented fallback.
+_SAFE_IO = []
+
+
+def _safe_io():
+    if _SAFE_IO:
+        return _SAFE_IO[0]
+    import importlib.util
+    places = [os.path.join(d, os.pardir, "bin")
+              for d in (os.environ.get("CAPGATE_HOOK_DIR", ""), os.path.dirname(_safe_io.__code__.co_filename)) if d]
+    places.append(os.path.join(pack_dir(), "bin"))
+    mod = None
+    for d in places:
+        if not os.path.isabs(d):
+            continue
+        try:
+            spec = importlib.util.spec_from_file_location("javis_safe_io", os.path.join(d, "javis_safe_io.py"))
+            m = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(m)
+        except Exception:
+            continue
+        mod = m
+        break
+    if mod is None:
+        sys.stderr.write("role-capability-gate: javis_safe_io.py not found (%s) - cloud-root test and checked reads "
+                         "degraded\n" % " | ".join(places))
+    _SAFE_IO.append(mod)
+    return mod
+
+
 class Ctx(object):
     """판정 문맥 — 순수 판정기에 환경을 주입한다(검체가 같은 판정기를 다른 세계로 부를 수 있게)."""
 
@@ -2049,12 +2333,42 @@ class Ctx(object):
         self.tempdir = tempdir if tempdir is not None else tempfile.gettempdir()
         self.background = bool(background)
 
-    def read_text(self, path):
+    def owned_root(self, path):
+        """SAFEIO FIX1-CLOSE (RULING-SAFEIO-FIX1-CLOSE item 2a): the stable root a CSO state read is taken under - the
+        deepest of the lane pack, ~/.cys/state and the lane state root that lexically holds path; javis_safe_io opens it
+        no-follow and walks every folder below it no-follow, so a linked round / state folder is refused. None for any
+        other path (a temp copy): no root of ours - a read with no owned root follows links the user placed. Lexical
+        only: nothing is stat'ed or followed."""
+        full = os.path.normcase(os.path.normpath(os.path.abspath(path)))
+        best = None
+        for root in (self.pack, os.path.join(self.home, ".cys", "state"), self.state):
+            if not root:
+                continue
+            r = os.path.normpath(os.path.abspath(root))
+            if full.startswith(os.path.normcase(r.rstrip(os.sep) + os.sep)) and (best is None or len(r) > len(best)):
+                best = r
+        return best
+
+    def read_text(self, path, deadline=None):
         if self.reader is not None:
             return self.reader(path)
+        # SAFEIO: a regular file only, at most CSO_STATE_READ_CAP bytes, by `deadline` (a time.monotonic() value or
+        #   None). A FIFO, device, link, evicted or oversized file is Refused - an OSError - so None = unreadable, the
+        #   answer the callers already handle (C-25); no helper: unreadable too. Decoded as the old text-mode open did:
+        #   utf-8 with surrogateescape, universal newlines - the cap verdict measures the same text as before.
+        _sio = _safe_io()
+        if _sio is None:
+            return None
+        #   SAFEIO POST-READ (codex r2 R2-M2): with a budget the read runs supervised - a regular-file read held by a
+        #   stuck file system answers "unreadable" (None) within the budget instead of holding the hook; at most one
+        #   stuck worker per process. owned_dir: see owned_root (item 2a).
         try:
-            with open(path, "r", encoding="utf-8", errors="surrogateescape") as f:
-                return f.read()
+            root = self.owned_root(path)
+            if deadline is not None and hasattr(_sio, "read_regular_supervised"):
+                data = _sio.read_regular_supervised(path, CSO_STATE_READ_CAP, deadline, owned_dir=root)
+            else:
+                data = _sio.read_regular(path, CSO_STATE_READ_CAP, deadline, owned_dir=root)
+            return data.decode("utf-8", "surrogateescape").replace("\r\n", "\n").replace("\r", "\n")
         except (OSError, ValueError):
             return None
 
@@ -2071,13 +2385,13 @@ def cso_write_roots(ctx):
     )
 
 
-def is_cso_state_file(path):
+def is_cso_state_file(path, home=None):
     """자기 역할 소유 상태 파일인가(`CSO_*` · `SESSION_STATE*`).
 
     ★대소문자를 접는다: 접지 않으면 대소문자 무시 볼륨에서 `cso_todo.md` 가 같은 파일을
       가리키면서 64KB 상한 검사만 비껴간다(codex 실증 · 100KB Write 통과).
     """
-    base = _fold(os.path.basename(_norm(path)))
+    base = _fold(os.path.basename(_norm(path, home)))
     return any(base.startswith(_fold(n)) for n in CSO_STATE_BASENAMES)
 
 
@@ -2089,12 +2403,12 @@ def is_cycle_evidence_file(path, ctx):
       `MASTER_TODO.md` 의 존재·크기·sha256 대조를 포함한다. 그것이 막히면 CSO 는 검증 없이
       사이클하거나 사이클을 포기한다(봉인표 ②).
     """
-    if is_cso_state_file(path):
+    if is_cso_state_file(path, ctx.home):
         return True
-    ap = _fold(_norm(path))
+    ap = _fold(_norm(path, ctx.home))
     if not ap:
         return False
-    round_root = _fold(_norm(os.path.join(ctx.pack, "round")))
+    round_root = _fold(_norm(os.path.join(ctx.pack, "round"), ctx.home))
     return bool(round_root) and (ap == round_root or ap.startswith(round_root.rstrip("/") + "/"))
 
 
@@ -2106,7 +2420,7 @@ def cso_path_allowed(path, ctx):
     """
     if not path:
         return False, "대상 경로 없음"
-    if _is_gate_state_path(path):
+    if _is_gate_state_path(path, ctx.home):
         return False, "게이트 제어 상태(예산 카운터·역할 캐시)는 쓰기 대상이 아니다"
     if _is_protected_state_path(path, ctx):
         return False, ("`~/.cys/state/` 아래에서 CSO 가 쓸 수 있는 것은 자기 작업 트리"
@@ -2115,13 +2429,13 @@ def cso_path_allowed(path, ctx):
                        "report_gate*·부서 티켓·learn·집행 지문)는 데몬·도구 소유이고 집행 대상은 "
                        "자기 집행 상태를 고치지 않는다")
     round_root = os.path.join(ctx.pack, "round")
-    if _under(path, round_root):
-        if is_cso_state_file(path):
+    if _under(path, round_root, ctx.home):
+        if is_cso_state_file(path, ctx.home):
             return True, "자기 레인 팩 round/ 의 자기 소유 상태 파일"
         return False, ("자기 레인 팩 round/ 이지만 자기 소유 파일이 아니다"
                        "(허용 = CSO_* · SESSION_STATE*)")
     for r in cso_write_roots(ctx)[1:]:
-        if _under(path, r):
+        if _under(path, r, ctx.home):
             return True, "허용 경로(%s)" % r
     return False, "허용 경로 밖(자기 TODO·~/.cys/state/cso/·~/.cys/state/·scratchpad)"
 
@@ -2170,9 +2484,12 @@ def todo_cap_verdict(tool, ti, path, ctx):
         파일이 아니거나 전체 내용을 모르면 그것은 파일시스템·도구 쪽 문제이고 이 상한이 고쳐
         주지 않는다 — 없는 상태를 지어내 덮어쓰라는 뜻이 아니다.
     """
-    if not is_cso_state_file(path):
+    if not is_cso_state_file(path, ctx.home):
         return False, ""
-    cur_text = ctx.read_text(path)
+    # SAFEIO: the read is bounded by the hook's own remaining budget (HOOK_DEADLINE_S from the judge's start, the one
+    #   `approval_allows` spends) and goes through Ctx.read_text's checked reader - a FIFO here no longer holds the
+    #   hook to its 15 s limit (after which the harness lets the call through); it is unreadable, as below.
+    cur_text = ctx.read_text(path, time.monotonic() + _deadline_left())
     if tool == "Write":
         projected = _blen(ti.get("content"))
         if cur_text is None:
@@ -2208,7 +2525,8 @@ def todo_cap_verdict(tool, ti, path, ctx):
 def cso_split(command, ctx=None):
     """(segments, redirect_targets, err). err 가 있으면 deny 사유다.
 
-    허용 구두점은 세그먼트 경계(`;` `&&` `||` `|` `(` `)`)와 출력 리다이렉트뿐이다.
+    허용 구두점은 세그먼트 경계(`;` `&&` `||` `|`)와 출력 리다이렉트뿐이다(따옴표 밖 괄호는
+    `shell_divergence_hazard` 가 먼저 거부한다 — F2).
     나머지 구두점(`&` 단독=백그라운드 · `<` `<<` `<<<` `<>` `<(` `>(`)은 **모르는 문법**이므로
     거부한다 — 아는 것만 통과시킨다(allowlist 의 뜻).
     """
@@ -2227,6 +2545,9 @@ def cso_split(command, ctx=None):
     _hz = cso_expansion_hazard(command)
     if _hz:
         return None, None, _hz
+    _dz = shell_divergence_hazard(command)
+    if _dz:
+        return None, None, _dz
     prepared, _perr = cso_prepare(command)
     if _perr:
         return None, None, _perr
@@ -2344,13 +2665,16 @@ def _py_segment_verdict(tokens, ctx):
         return False, ("인용된 `~`·`$` 는 셸이 확장하지 않는다 — `%s` 는 설치 팩 판정 도구가 "
                        "아니라 현재 디렉터리 아래의 **같은 이름 파일**이다"
                        % _txt(resolved)), False
+    if _is_cso_brain_cli(resolved, ctx):                # S1-CSOBRAIN: the separate allow branch (CEO A1076)
+        ok, why = _cso_brain_args_verdict(tokens[idx + 1:])
+        return ok, why, False
     base = os.path.basename(resolved.replace("\\", "/"))
     if base not in CSO_PY_TOOLS:
         return False, "판정 도구 목록 밖 스크립트: %s" % base, False
     # ★basename 신뢰 금지(codex P0): 허용된 scratchpad 에 같은 이름을 써 두고 부르는 경로를
     #   막는다 — 실제 경로가 **설치 팩의 bin/** 아래여야 한다.
     bin_root = os.path.join(ctx.pack, "bin")
-    if not _under(resolved, bin_root):
+    if not _under(resolved, bin_root, ctx.home):
         return False, ("판정 도구는 설치 팩 `%s` 아래에서만 실행한다(같은 이름의 사본은 "
                        "판정 도구가 아니다): %s" % (bin_root, _txt(resolved))), False
     args = tokens[idx + 1:]
@@ -2579,13 +2903,68 @@ def _seg_command(seg):
         return " ".join(_txt(t) for t in seg)
 
 
-def cso_bash_verdict(command, ti, ctx):
+_PRINT_RC_FORM = re.compile(r'[ \t]*;[ \t]*echo[ \t]+"rc=\$\?"[ \t\n]*\Z')
+_PRINT_RC_STOP_VERBS = ("approval", "feed")
+
+
+def print_rc_core(command, ctx):
+    """S1-BUG1 road B (RULING-S1-BUG1-08/09): the command before the owner's print form, or None
+    (= judge the command as it is).
+
+    The owner's rule (CLAUDE.md "Bash 종료코드 규약") writes `cmd; echo "rc=$?"` when a non-zero
+    code is the answer. Accepted: the LAST text of the command is `;` + `echo "rc=$?"` - blanks or
+    tabs around the `;` and between the words, blanks or newlines after it (they do not change what
+    the shell runs) - and every character of it sits outside quotes except the quoted word itself
+    (scan_shell mask: `;`, blanks and `echo` = u, the two quote characters = q, `rc=$?` = d), so an
+    escaped `\\;`, a quoted `;` or a comment never matches. The text before it must be non-empty and
+    must not end in `;` `&` `|` `(` a newline or a backslash (`;;` and `; ;` are shell syntax errors).
+    STOP answers keep their red: no segment of that text may be `<cys head> [--socket V] approval|feed ...`, the head
+    judged by `is_cys_cli_head` - the dispatcher's own test (FIX 3).
+    (RULING-S1-BUG1-09 part B). Nothing is added: the result is a prefix of the command and is
+    judged by the unchanged rules.
+    """
+    if not isinstance(command, str) or has_invisible(command):
+        return None
+    m = _PRINT_RC_FORM.search(command)
+    if not m:
+        return None
+    cleaned, mask = scan_shell(command)
+    if len(cleaned) != len(command) or len(mask) != len(command):
+        return None
+    qa = command.index('"', m.start())
+    qb = qa + len('"rc=$?"')
+    for i in range(m.start(), len(command)):
+        want = "u"
+        if qa <= i < qb:
+            want = "q" if i in (qa, qb - 1) else "d"
+        if mask[i] != want:
+            return None
+    core = command[:m.start()]
+    if not core.strip() or core[-1] in ";&|(\n\\":
+        return None
+    segs, _redirects, err = cso_split(core, ctx)
+    if not err:
+        for seg in segs:
+            words = [_txt(t) for t in seg]
+            i = 1
+            while i < len(words) and words[i].startswith("--socket"):
+                i += 1 if "=" in words[i] else 2
+            if words and is_cys_cli_head(words[0]) and i < len(words) and words[i] in _PRINT_RC_STOP_VERBS:
+                return None
+    return core
+
+
+def cso_bash_verdict(command, ti, ctx, _form_cut=False):
     """(deny, reason, essential) — 전 세그먼트가 허용 접두여야 통과."""
     if not isinstance(command, str) or not command.strip():
         return False, "빈 명령", False
     if ctx.background or ti.get("run_in_background"):
         return True, ("백그라운드 실행(`run_in_background`)은 CSO 경계 밖이다 — "
                       "종결 없는 관측을 도구 필드로 요청하는 경로다"), False
+    if not _form_cut:
+        _core = print_rc_core(command, ctx)
+        if _core is not None:          # S1-BUG1 road B: the command before the print form, judged as ever
+            return cso_bash_verdict(_core, ti, ctx, _form_cut=True)
     segs, redirects, err = cso_split(command, ctx)
     if err:
         return True, err, False
@@ -2622,7 +3001,7 @@ def cso_bash_verdict(command, ti, ctx):
         ok, why = cso_path_allowed(_rt, ctx)
         if not ok:
             return True, "출력 리다이렉트 대상 %r: %s" % (_txt(_rt), why), False
-        if is_cso_state_file(_rt):
+        if is_cso_state_file(_rt, ctx.home):
             return True, ("상태 파일(%s)에 셸 리다이렉트로 쓰면 64KB 상한 검사를 건너뛴다 — "
                           "Write/Edit 도구를 써라" % _txt(_rt)), False
     if not segs:
@@ -2648,7 +3027,7 @@ def cso_bash_verdict(command, ti, ctx):
                           "(같은 이름의 사본은 그 명령이 아니다)" % raw_head), False
         head = raw_head
         seg_command = _seg_command(seg)
-        if head in ("cys", "cys.exe"):
+        if is_cys_cli_head(head):
             ok, why, ess = _cys_segment_verdict(seg, ctx, seg_command, n_segs)
         elif head in CSO_PY_INTERPRETERS:
             ok, why, ess = _py_segment_verdict(seg, ctx)
@@ -2770,6 +3149,23 @@ def bump_tool_calls(key, root):
         fd = os.open(p, flags, 0o600)
     except OSError:
         return None
+    # SAFEIO FIX1 (RULING-SAFEIO-S7-16SITES site 15): O_NOFOLLOW stops a link at the name, not a HARD link - a second
+    #   name of another file took 1 byte per tool call. The OPENED file is checked before anything is written: a
+    #   regular file, one name only, ours (POSIX). Anything else is moved aside like a linked counter: no count (None).
+    import stat as _st
+    try:
+        st = os.fstat(fd)
+        ours = (not hasattr(os, "getuid")) or st.st_uid == os.getuid()
+        if not (_st.S_ISREG(st.st_mode) and st.st_nlink == 1 and ours):
+            os.close(fd)
+            _quarantine_counter(p)
+            return None
+    except OSError:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        return None
     # ★같은 fd 에서 쓰고 읽는다(R2 · codex 경합 지적): 경로를 다시 열면 그 사이의 격리·재생성으로
     #   **다른 파일**의 크기를 읽는다. `O_APPEND` 는 쓰기에만 걸리므로 읽기 오프셋은 자유롭다.
     try:
@@ -2853,13 +3249,27 @@ def warn_once(key, root):
     if not key:
         return False
     p = os.path.join(root, "capgate", key + ".warned")
-    if os.path.exists(p):
-        return False
+    # SAFEIO FIX1 (RULING-SAFEIO-S7-16SITES site 16): ONE exclusive create that never follows a link - the old
+    #   exists-then-open "w" followed a dangling link (and created its target) and, with a link swapped in between,
+    #   truncated another file. The name already there: a regular marker = warned before; anything else (a link, a
+    #   FIFO, a folder) is not our marker, so the warning is given and nothing is written (repetition accepted, below).
+    import stat as _st
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     try:
-        with open(p, "w", encoding="utf-8") as f:
-            f.write("1\n")
+        fd = os.open(p, flags, 0o666)     # the mode open(p, "w") gave: 0o666 under the umask
+    except FileExistsError:
+        try:
+            return not _st.S_ISREG(os.lstat(p).st_mode)
+        except OSError:
+            return True
     except OSError:
         return True     # 표시를 못 남겨도 경고 자체는 낸다(반복은 감수)
+    try:
+        os.write(fd, b"1\n")
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
     return True
 
 
@@ -2928,7 +3338,7 @@ def _cso_verdict(tool, tool_input, ctx):
                           "이하의 Write 만 통과하고 Edit/MultiEdit 는 거부한다. 셸 "
                           "리다이렉트는 크기와 무관하게 거부된다. 완료·무행동 로그를 "
                           "`~/.cys/state/cso/logs/` 로 이관하고 다시 시도하라" % detail), False
-        essential = is_cso_state_file(path)
+        essential = is_cso_state_file(path, ctx.home)
     elif tool == "Bash":
         deny, why, essential = cso_bash_verdict(ti.get("command"), ti, ctx)
         if deny:
@@ -2972,8 +3382,9 @@ def decide_multi(tool, tool_input, roles, ctx=None):
     if not blocked:
         return False, "역할 후보(%s) 전부 허용" % "|".join(roles)
     for r, b, _why in verdicts:
-        if is_cso(r) and not b and cso_essential(tool, tool_input,
-                                                 ctx if ctx is not None else Ctx()):
+        # 19b FIX 1 V2 (gemini major 1 (3)): an overseer candidate is watch-only - no CSO cycle exception opens a write
+        if is_cso(r) and not b and not any(is_overseer(x) or is_mgrloop_run(x) for x in roles) and cso_essential(
+                tool, tool_input, ctx if ctx is not None else Ctx()):
             return False, ("역할 미확정(후보 %s) — CSO 사이클 필수 도구는 통과한다"
                            % "|".join(roles))
     r, why = blocked[0]
@@ -2985,6 +3396,10 @@ def decide(tool, tool_input, role, ctx=None):
     """(block: bool, reason). cso*/reviewer*/planner 만 차단 대상."""
     if is_cso(role):
         return decide_cso(tool, tool_input, role, ctx if ctx is not None else Ctx())
+    if is_overseer(role):
+        return decide_overseer(tool, tool_input, ctx if ctx is not None else Ctx())
+    if is_mgrloop_run(role):
+        return decide_mgrloop_run(tool, tool_input, ctx if ctx is not None else Ctx())
     if not is_reviewer_or_planner(role):
         return False, "not reviewer/planner/cso (role=%r) — pass" % role
     # ★0.15.0 T10(설계 §6-12 (2)): 판정 입력에 **레인 팩 경로**가 필요하다 — 문맥이 없으면 이
@@ -3007,6 +3422,455 @@ def decide(tool, tool_input, role, ctx=None):
         return False, "read-only bash allowed"
     # matcher 밖 도구가 흘러들어와도 변형 아니면 통과.
     return False, "non-mutation tool"
+
+
+# ── overseer seat (S1-SUPERVISOR 19b · HANDOVER-19b.md item 2 · ROUTING-CONTRACT v1 line 6) ─────────────────────
+# The seat reads and grades; its Python twin is the only sender. ALLOWLIST, fail-closed: Read / Grep / Glob outside the
+# cloud-managed roots, and Bash ONLY as `python3 -I -B <pack>/bin/javis_overseer.py <read verb>` with the exact argument
+# shapes below. Everything else - every other tool, every cys verb, git, the twin's round / replay, the same script by
+# another path, a pipe / list / redirect / substitution / env prefix - is denied.
+OVERSEER_TOOLS = {"Read", "Grep", "Glob", "Bash"}
+OVERSEER_GRADES = {"IDLE", "STOPPED", "SLOPPY", "FALSE_REPORT", "CLEAN"}
+OVERSEER_CLOUD_ROOTS = ("Desktop", "Documents", os.path.join("Library", "Mobile Documents"),
+                        os.path.join("Library", "CloudStorage"))
+
+
+def _ov_roots(ctx):
+    homes = [ctx.home]
+    try:
+        import pwd
+        homes.append(pwd.getpwuid(os.getuid()).pw_dir)
+    except (ImportError, KeyError, AttributeError, OSError):
+        pass
+    return [[c.casefold() for c in os.path.normpath(os.path.join(h, r)).split(os.sep) if c]
+            for h in homes if h for r in OVERSEER_CLOUD_ROOTS]
+
+
+def _ov_cloud(path, ctx, ancestor_too=False):
+    """The path lies under a cloud-managed root (owner's absolute rules: no reading of the iCloud tree), or - with
+    ancestor_too, for a recursive search - contains one. Lexical first (no filesystem call); then a lexically outside path is
+    resolved one component at a time by lstat + readlink only, each prefix tested before it is looked at. Doubt = True."""
+    roots = _ov_roots(ctx)
+    p = os.path.normpath(os.path.abspath(os.path.expanduser(path)))
+    for _ in range(40):
+        parts = [c.casefold() for c in p.split(os.sep) if c]
+        for r in roots:
+            if parts[:len(r)] == r or (ancestor_too and r[:len(parts)] == parts):
+                return True
+        drive, rest = os.path.splitdrive(p)
+        comps = [c for c in rest.split(os.sep) if c]
+        cur, moved = drive + os.sep, False
+        for i, c in enumerate(comps):
+            nxt = os.path.join(cur, c)
+            np_ = [x.casefold() for x in nxt.split(os.sep) if x]
+            if any(np_[:len(r)] == r for r in roots):
+                return True
+            try:
+                st = os.lstat(nxt)
+            except (FileNotFoundError, NotADirectoryError):
+                return False
+            except OSError:
+                return True
+            if (st.st_mode & 0o170000) == 0o120000:        # a symbolic link (no stat module in this judge)
+                try:
+                    p = os.path.normpath(os.path.join(cur, os.readlink(nxt), *comps[i + 1:]))
+                except OSError:
+                    return True
+                moved = True
+                break
+            cur = nxt
+        if not moved:
+            return False
+    return True
+
+
+# 19b FIX 1 V2 (codex M2 + gemini major 1): Claude Code 2.1.332's Glob splits an absolute pattern at the first component that
+# holds one of these characters and searches (rg --files) from the static part - so that part is the search root; its Grep
+# runs rg with --no-follow (both measured in the installed binary's strings, 2026-11-25).
+OVERSEER_GLOB_CHARS = "*?[]{}!"
+OVERSEER_WALK_MAX = 20000          # entries a Glob's link walk may list before it is refused as too wide to prove
+
+
+def _ov_dotdot(p):
+    return any(c == ".." for c in re.split(r"[\\/]+", p))
+
+
+def _ov_dataless(p):
+    """An evicted (SF_DATALESS) file: stat only, never opened (opening one downloads it)."""
+    try:
+        st = os.stat(os.path.abspath(os.path.expanduser(p)))
+    except OSError:
+        return False
+    return bool(getattr(st, "st_flags", 0) & 0x40000000)
+
+
+def _ov_evicted_on(p):
+    """19b TARGETED R2-M3 (codex r2): the first evicted (SF_DATALESS) folder or file on the way to p - an lstat of each prefix
+    from the top, stopping at the first flagged one (nothing below it is looked up); never a listing. None = none flagged (a
+    missing or unreadable prefix ends the walk - a search cannot enter it either)."""
+    full = os.path.abspath(os.path.expanduser(p))
+    drive, rest = os.path.splitdrive(full)
+    cur = drive + os.sep
+    for c in [x for x in re.split(r"[\\/]+", rest) if x]:
+        cur = os.path.join(cur, c)
+        try:
+            st = os.lstat(cur)
+        except OSError:
+            return None
+        if getattr(st, "st_flags", 0) & 0x40000000:
+            return cur
+    return None
+
+
+def _ov_glob_split(pat, path, ctx):
+    """(static search root, [the components from the first one holding a glob character]) of a Glob pattern joined to its
+    path - judged as a whole, by components, before any expansion (a wildcard inside a component, `//`, case)."""
+    if pat == "~" or pat.startswith("~/"):
+        full = (ctx.home or os.path.expanduser("~")) + pat[1:]
+    else:
+        full = os.path.expanduser(pat)
+    if not os.path.isabs(full):
+        full = os.path.join(os.path.abspath(os.path.expanduser(path)), full)
+    drive, rest = os.path.splitdrive(full)
+    comps = [c for c in re.split(r"[\\/]+", rest) if c and c != "."]
+    i = next((k for k, c in enumerate(comps) if any(ch in c for ch in OVERSEER_GLOB_CHARS)), len(comps))
+    return drive + os.sep + os.sep.join(comps[:i]), comps[i:]
+
+
+def _ov_glob_links(root, comps, ctx):
+    """None, or why the pattern's wildcards could descend through a link into a cloud-managed root. Lists local folders
+    only (os.scandir, never through a link); a link that a non-final component or a `**` could descend into is resolved by
+    _ov_cloud (lstat + readlink - the cloud side is never listed). A walk past OVERSEER_WALK_MAX entries is doubt = refuse."""
+    import fnmatch
+    left = [OVERSEER_WALK_MAX]
+
+    def hit(name, comp):
+        if any(ch in comp for ch in "{}!"):
+            return True                                    # brace / negation: assume it matches
+        return fnmatch.fnmatchcase(name.casefold(), comp.replace("[^", "[!").casefold())
+
+    def link_into_cloud(e):
+        return e.is_symlink() and _ov_cloud(e.path, ctx, ancestor_too=True)
+
+    def walk(d, i):
+        try:                                               # 19b TARGETED R2-M3: an evicted folder is never listed
+            if getattr(os.lstat(d), "st_flags", 0) & 0x40000000:
+                return "the folder %s is evicted (dataless) - listing it downloads it" % d
+        except OSError:
+            return None
+        try:
+            with os.scandir(d) as it:
+                ents = list(it)
+        except OSError:
+            return None
+        left[0] -= len(ents)
+        if left[0] < 0:
+            return "too wide to prove no link into a cloud-managed root (more than %d entries) - narrow the path" % OVERSEER_WALK_MAX
+        comp, last = comps[i], i == len(comps) - 1
+        if comp == "**":
+            if not last:
+                why = walk(d, i + 1)
+                if why:
+                    return why
+            for e in ents:
+                if link_into_cloud(e):
+                    return "a `**` could descend through the link %s into a cloud-managed root" % e.path
+                if not e.is_symlink() and e.is_dir(follow_symlinks=False):
+                    why = walk(e.path, i)
+                    if why:
+                        return why
+            return None
+        if last:
+            return None                                    # the final component only names entries
+        for e in ents:
+            if not hit(e.name, comp):
+                continue
+            if link_into_cloud(e):
+                return "the wildcard `%s` matches the link %s into a cloud-managed root" % (comp, e.path)
+            if not e.is_symlink() and e.is_dir(follow_symlinks=False):
+                why = walk(e.path, i + 1)
+                if why:
+                    return why
+        return None
+
+    return walk(root, 0) if comps else None
+
+
+def _ov_read_reason(tool, ti, ctx):
+    if tool == "Read":
+        p = ti.get("file_path")
+        if not isinstance(p, str) or not p:
+            return "Read without a file path"
+        if _ov_dotdot(p):
+            return "a path with `..` is never read (it can leave a checked folder through a link): %s" % p
+        if _ov_cloud(p, ctx):
+            return "a cloud-managed path is never read: %s" % p
+        if _ov_dataless(p):
+            return "an evicted (dataless) file is never read - opening it downloads it: %s" % p
+        return None
+    p = ti.get("path")
+    if not isinstance(p, str) or not p:
+        return "%s needs an explicit path (a search from the seat's folder can reach a cloud-managed root)" % tool
+    if _ov_dotdot(p):
+        return "%s with `..` in its path is never run: %s" % (tool, p)
+    if _ov_cloud(p, ctx, ancestor_too=True):
+        return "%s over a cloud-managed root (or a folder that holds one) is never run: %s" % (tool, p)
+    if tool == "Grep":
+        ev = _ov_evicted_on(p)                             # 19b TARGETED R2-M3: Grep gets Read's evicted check
+        if ev:
+            return "Grep over an evicted (dataless) file or folder is never run - reading it downloads it: %s" % ev
+    if tool == "Glob":
+        pat = ti.get("pattern")
+        if not isinstance(pat, str) or not pat:
+            return "Glob without a pattern"
+        if _ov_dotdot(pat):
+            return "a Glob pattern with `..` is never run: %s" % pat
+        root, wild = _ov_glob_split(pat, p, ctx)
+        if _ov_cloud(root, ctx, ancestor_too=True):
+            return "Glob pattern whose search root %s holds or lies in a cloud-managed root: %s" % (root, pat)
+        ev = _ov_evicted_on(root)                          # 19b TARGETED R2-M3: before any listing
+        if ev:
+            return "Glob pattern %s: the folder %s is evicted (dataless) - listing it downloads it" % (pat, ev)
+        why = _ov_glob_links(root, wild, ctx)
+        if why:
+            return "Glob pattern %s: %s" % (pat, why)
+    return None
+
+
+def _ov_options(args, spec):
+    """args -> {option: value or True}; spec = {option: "int"|"finding"|"grade"|"text"|"flag"}; None if any token is outside
+    the spec, repeated, an abbreviation, or missing its value."""
+    out, i = {}, 0
+    while i < len(args):
+        a = args[i]
+        k, eq, v = a.partition("=")
+        if k not in spec or k in out:
+            return None
+        kind = spec[k]
+        if kind == "flag":
+            if eq:
+                return None
+            out[k] = True
+            i += 1
+            continue
+        if not eq:
+            if i + 1 >= len(args):
+                return None
+            v = args[i + 1]
+            i += 2
+        else:
+            i += 1
+        ok = {"int": lambda x: x.isdigit(), "finding": lambda x: re.fullmatch(r"F\d{4,}", x) is not None,
+              "grade": lambda x: x in OVERSEER_GRADES, "text": lambda x: bool(x.strip())}[kind](v)
+        if not ok:
+            return None
+        out[k] = v
+    return out
+
+
+def _ov_twin_reason(tokens, ctx):
+    """None when the single command is the twin's read verb in an exact shape, else the reason."""
+    if not tokens or tokens[0] != "python3":
+        return ("only the twin runs on the overseer seat: the bare interpreter name with -I -B, then "
+                "<pack>/bin/javis_overseer.py and a read verb")
+    i, flags = 1, set()
+    while i < len(tokens) and tokens[i].startswith("-"):
+        if tokens[i] not in ("-I", "-B") or tokens[i] in flags:
+            return "python option `%s` is outside `-I -B`" % _txt(tokens[i])
+        flags.add(tokens[i])
+        i += 1
+    if flags != {"-I", "-B"}:
+        return "the twin runs with exactly `-I -B`"
+    if i >= len(tokens):
+        return "no script"
+    script = _resolve_token(tokens[i], ctx)
+    if script is None or any(x in script for x in SENTINELS):
+        return "the script path is not the installed pack's (only $CYS_PACK_DIR, ${CYS_PACK_DIR:-$HOME/.cys/pack}, $HOME, ~)"
+    want = os.path.join(ctx.pack, "bin", "javis_overseer.py")
+    if os.path.normcase(os.path.realpath(script)) != os.path.normcase(os.path.realpath(want)):
+        return "the twin runs only from the installed pack (%s), never a copy: %s" % (want, _txt(script))
+    verb, args = (tokens[i + 1] if i + 1 < len(tokens) else None), tokens[i + 2:]
+    if verb == "rows":
+        o = _ov_options(args, {"--round": "int"})
+        ok = o is not None and set(o) == {"--round"}
+    elif verb == "show":
+        o = _ov_options(args, {"--finding": "finding"})
+        ok = o is not None and set(o) == {"--finding"}
+    elif verb == "ledger":
+        o = _ov_options(args, {"--tail": "int"})
+        ok = o is not None
+    elif verb == "grade":
+        o = _ov_options(args, {"--round": "int", "--row": "int", "--grade": "grade", "--why": "text",
+                               "--checkin": "flag", "--twin-missed": "flag"})
+        ok = o is not None and set(o) in ({"--round", "--row", "--grade", "--why"}, {"--round", "--checkin"},
+                                         {"--round", "--twin-missed", "--why"})
+    else:
+        return ("verb `%s` is not the seat's: rows | show | ledger | grade (round and replay are the twin's own)"
+                % _txt(verb or ""))
+    return None if ok else "`%s` arguments outside the exact shape" % verb
+
+
+def decide_overseer(tool, tool_input, ctx):
+    """(block, reason) for an overseer* seat - allowlist, fail-closed."""
+    ti = tool_input if isinstance(tool_input, dict) else {}
+    if tool not in OVERSEER_TOOLS:
+        return True, "overseer seat: %s is outside its tools (Read, Grep, Glob; Bash only for its twin's read verbs)" % tool
+    if tool != "Bash":
+        why = _ov_read_reason(tool, ti, ctx)
+        return (True, "overseer seat: %s" % why) if why else (False, "overseer read")
+    if ti.get("run_in_background"):
+        return True, "overseer seat: a backgrounded command is never run (19b FIX 1 V2 - the seat watches in the foreground)"
+    cmd = ti.get("command")
+    if not isinstance(cmd, str) or not cmd.strip():
+        return True, "overseer seat: an empty command is not a twin verb"
+    segs, redirects, err = cso_split(cmd, ctx)
+    if err:
+        return True, "overseer seat: %s" % err
+    if len(segs) != 1 or redirects:
+        return True, "overseer seat: one twin command, no list / pipe / redirect"
+    why = _ov_twin_reason([str(t) for t in segs[0]], ctx)
+    return (True, "overseer seat: %s" % why) if why else (False, "overseer twin read verb")
+
+
+# ── mgrloop-run seat (S1-WIRING-MGRLOOP · RULING-S1-MGRLOOP-01 point 1 · HANDOVER-19b-MGRLOOP.md point 1) ──────────────────
+# The nightly research run FINDS and PROPOSES; its tool writes the record and the report. ALLOWLIST, fail-closed: Read / Grep /
+# Glob with the overseer's read checks (RULING-S1-WIRING-MGRLOOP-01 (5)), and Bash ONLY as one command
+# `python3 -I -B <pack>/bin/javis_mgrloop.py <verb>` in the exact shapes below - finish takes its items as ONE quoted heredoc:
+# line 1 is exactly the canonical finish command ending in `<<'WORD'`, the last line is exactly WORD, no earlier line is WORD.
+# A command is read as bash reads it, so any other shape with a newline or `<<` is refused. Everything else - every
+# other tool, every cys verb, git, the tool's gate / choice / unfreeze / privacy-scan / finish --fail / --usage-from /
+# --items <path>, the same script by another path, a list / pipe / redirect / substitution / env prefix - is denied.
+MGRLOOP_TOOLS = {"Read", "Grep", "Glob", "Bash"}
+# The ONE first line of a multi-line command (FIX 1): these words, single spaces, in this order, then the quoted opener and
+# nothing else. No slot takes a `#`, a quote, a backslash, an operator, a parenthesis or a control character, so what stands
+# before `<<` is what bash reads as the command (a comment there would hide the opener from bash, not from a search).
+MGRLOOP_HEREDOC = re.compile(
+    r"""(?P<cmd>python3 -I -B (?:"[^"#\\`()\x00-\x1f\x7f]*"|[^ "'#\\`;&|<>()\x00-\x1f\x7f]+)"""
+    r""" finish(?: --run[ =][0-9]{4}-[0-9]{2}-[0-9]{2})? --items[ =]-(?: --check)?)"""
+    r""" <<'(?P<word>[A-Za-z_][A-Za-z0-9_]*)'""")
+MGRLOOP_SHAPES = {               # verb -> (option kinds, required options); every option at most once, full names only
+    "status": ({}, set()),
+    "budget": ({}, set()),
+    "fetch": ({"--run": "date"}, set()),
+    "prescreen": ({"--run": "date"}, set()),
+    "read": ({"--run": "date", "--id": "id"}, {"--id"}),
+    "finish": ({"--run": "date", "--items": "dash", "--check": "flag"}, {"--items"}),
+}
+MGRLOOP_KINDS = {"date": lambda x: re.fullmatch(r"\d{4}-\d{2}-\d{2}", x) is not None,
+                 "id": lambda x: re.fullmatch(r"\d{4}\.\d{4,5}|gh:\d+", x) is not None,     # javis_mgrloop.py row ids
+                 "dash": lambda x: x == "-"}
+
+
+def _mg_split_heredoc(cmd):
+    """(command line, heredoc?, why|None). A command with a newline or `<<` passes in ONE shape only: line 1 is MGRLOOP_HEREDOC
+    whole, the LAST line is exactly its word, no earlier line is the word (bash ends the heredoc at the first one and runs the
+    rest), and nothing but that last line's newline follows. The body is data (a quoted word: the shell expands nothing)."""
+    if "<<" not in cmd and "\n" not in cmd:
+        return cmd, False, None
+    if any((c < " " and c not in "\n\t") or c == "\x7f" for c in cmd):
+        # CR, NUL and friends: a shell may drop or keep them, so the closing line it sees can differ from the one judged here
+        return None, True, "a control character (a CR, a NUL, ...) in a multi-line command"
+    lines = cmd.split("\n")
+    if lines[-1] == "":                       # the closing line's own newline
+        lines.pop()
+    m = MGRLOOP_HEREDOC.fullmatch(lines[0]) if len(lines) >= 2 else None
+    if not m:
+        return None, True, ("more than one line only as finish's heredoc: line 1 exactly the finish command - python3 -I -B "
+                            "<pack>/bin/javis_mgrloop.py finish [--run D] --items - [--check] <<'WORD' - then the body, then "
+                            "WORD alone as the last line")
+    word = m.group("word")
+    if lines[-1] != word:
+        return None, True, "the last line must be exactly the closing `%s`, with nothing after it" % word
+    if word in lines[1:-1]:
+        return None, True, "an earlier line is exactly `%s`: bash ends the heredoc there and runs what follows" % word
+    return m.group("cmd"), True, None
+
+
+def _mg_options(args, kinds):
+    out, i = {}, 0
+    while i < len(args):
+        k, eq, v = args[i].partition("=")
+        if k not in kinds or k in out:
+            return None
+        if kinds[k] == "flag":
+            if eq:
+                return None
+            out[k] = True
+            i += 1
+            continue
+        if not eq:
+            if i + 1 >= len(args):
+                return None
+            v = args[i + 1]
+            i += 2
+        else:
+            i += 1
+        if not MGRLOOP_KINDS[kinds[k]](v):
+            return None
+        out[k] = v
+    return out
+
+
+def _mg_tool_reason(tokens, ctx, heredoc):
+    """None when the single command is the run tool's verb in its exact shape, else the reason."""
+    if not tokens or tokens[0] != "python3":
+        return ("only the run tool runs on this seat: the bare interpreter name with -I -B, then "
+                "<pack>/bin/javis_mgrloop.py and a verb")
+    i, flags = 1, set()
+    while i < len(tokens) and tokens[i].startswith("-"):
+        if tokens[i] not in ("-I", "-B") or tokens[i] in flags:
+            return "python option `%s` is outside `-I -B`" % _txt(tokens[i])
+        flags.add(tokens[i])
+        i += 1
+    if flags != {"-I", "-B"}:
+        return "the run tool runs with exactly `-I -B`"
+    if i >= len(tokens):
+        return "no script"
+    script = _resolve_token(tokens[i], ctx)
+    if script is None or any(x in script for x in SENTINELS):
+        return "the script path is not the installed pack's (only $CYS_PACK_DIR, ${CYS_PACK_DIR:-$HOME/.cys/pack}, $HOME, ~)"
+    want = os.path.join(ctx.pack, "bin", "javis_mgrloop.py")
+    if os.path.normcase(os.path.realpath(script)) != os.path.normcase(os.path.realpath(want)):
+        return "the run tool runs only from the installed pack (%s), never a copy: %s" % (want, _txt(script))
+    verb, args = (tokens[i + 1] if i + 1 < len(tokens) else None), tokens[i + 2:]
+    if verb not in MGRLOOP_SHAPES:
+        return ("verb `%s` is not the run's: status | budget | fetch | prescreen | read | finish (gate, choice, unfreeze and "
+                "privacy-scan are not the run's)" % _txt(verb or ""))
+    kinds, required = MGRLOOP_SHAPES[verb]
+    o = _mg_options(args, kinds)
+    if o is None or not required <= set(o):
+        return "`%s` arguments outside the exact shape" % verb
+    if heredoc != (verb == "finish"):
+        return ("finish takes its items as ONE quoted heredoc (`--items - <<'EOF'`)" if verb == "finish"
+                else "a heredoc belongs to finish only")
+    return None
+
+
+def decide_mgrloop_run(tool, tool_input, ctx):
+    """(block, reason) for a mgrloop-run* seat - allowlist, fail-closed."""
+    ti = tool_input if isinstance(tool_input, dict) else {}
+    if tool not in MGRLOOP_TOOLS:
+        return True, "mgrloop-run seat: %s is outside its tools (Read, Grep, Glob; Bash only for its run tool's verbs)" % tool
+    if tool != "Bash":
+        why = _ov_read_reason(tool, ti, ctx)
+        return (True, "mgrloop-run seat: %s" % why) if why else (False, "mgrloop-run read")
+    if ti.get("run_in_background"):
+        return True, "mgrloop-run seat: a backgrounded command is never run"
+    cmd = ti.get("command")
+    if not isinstance(cmd, str) or not cmd.strip():
+        return True, "mgrloop-run seat: an empty command is not a run verb"
+    line, heredoc, why = _mg_split_heredoc(cmd)
+    if why:
+        return True, "mgrloop-run seat: %s" % why
+    if "\n" in line or "\r" in line:
+        return True, "mgrloop-run seat: one command on one line (only finish's heredoc body may follow it)"
+    segs, redirects, err = cso_split(line, ctx)
+    if err:
+        return True, "mgrloop-run seat: %s" % err
+    if len(segs) != 1 or redirects:
+        return True, "mgrloop-run seat: one run command, no list / pipe / redirect"
+    why = _mg_tool_reason([str(t) for t in segs[0]], ctx, heredoc)
+    return (True, "mgrloop-run seat: %s" % why) if why else (False, "mgrloop-run tool verb")
 
 
 # ── 기동 필수 파일 조언 관문(0.15.0 · T5a · 설계 §4-7 · CONTRACTS C4 4.8 / O-C4-5) ──────────────
@@ -3399,9 +4263,12 @@ def main():
     #     reviewer/planner 는 fail-closed(exit 2) · CSO 는 강등(exit 0 · 좌석 사망 금지).
     #   ⓑ스키마 오류(비-object · `tool_name` 결측)도 판정 불능이다 — '도구 없음 = 허용' 으로
     #     접으면 결측을 값으로 읽는 것이다(codex).
+    _alt0 = (os.environ.get("CAPGATE_ROLE_ALT", "") or "").strip()
+
     def _undecidable(why, hard=True):
-        if hard and is_reviewer_or_planner(role):
-            print("role-capability-gate: %s — failing closed (reviewer/planner)" % why,
+        if hard and (is_reviewer_or_planner(role) or is_overseer(role) or is_overseer(_alt0)
+                     or is_mgrloop_run(role) or is_mgrloop_run(_alt0)):
+            print("role-capability-gate: %s — failing closed (reviewer/planner/overseer)" % why,
                   file=sys.stderr)
             sys.exit(2)
         print("role-capability-gate: %s — 게이트 강등(집행 0)" % why, file=sys.stderr)
@@ -3468,6 +4335,10 @@ def main():
               % (reason, role, tool, os.environ.get("CAPGATE_ROLE_SOURCE", "?")), file=sys.stderr)
         if bc_reason:
             emit_deny(reason)
+        if is_overseer(role) or is_overseer(alt):
+            emit_deny("[overseer gate] %s" % reason)
+        if is_mgrloop_run(role) or is_mgrloop_run(alt):
+            emit_deny("[mgrloop gate] %s" % reason)
         if is_cso(role):
             emit_deny("[CSO 능력 게이트] %s" % reason)
         # ★R2 minor: 진단을 **문면에 싣는다**(claude 리뷰어). 종전엔 사유가 stderr 에만 남아
@@ -3954,6 +4825,48 @@ def self_test_contracts(fails):
          "preflight 조회")
     want(True, "Bash", {"command": "python3 /w/pack/bin/javis_orchestra.py round-log --task t"},
          "orchestra 변이 하위 명령")
+    # S1-CSOBRAIN (CEO A1076): the coding-brain CLI - one file, three subcommands (full rows: test_capgate_cso_brain.py).
+    _brain = '"$HOME/.cys/local/javis-learned/bin/brain_cli.py"'
+    # FIX 1: the allow needs an EXISTING REGULAR FILE at the ruled place, so the allowed rows run on a real temporary
+    #   home; the ruled place then holds a folder (python runs its __main__.py) and nothing - both refused. On POSIX a
+    #   backslash is a character of a name: a file named '.cys\local\...' below <home> is another file - refused.
+    _bh = tempfile.mkdtemp(prefix="capgate-brain-")
+    try:
+        _bf = os.path.join(_bh, ".cys", "local", "javis-learned", "bin", "brain_cli.py")
+        os.makedirs(os.path.dirname(_bf))
+        with open(_bf, "w") as _f:
+            _f.write("print('brain')\n")
+
+        def ctx_brain():
+            return Ctx(pack=PACK, state=STATE, home=_bh, reader=reader, tempdir="/w/tmp")
+
+        want(False, "Bash", {"command": 'python3 -I -B %s search "x" --stage 설계 --level 개발자' % _brain},
+             "brain search", c=ctx_brain())
+        want(False, "Bash", {"command": "python3 -I -B %s card L1" % _brain}, "brain card", c=ctx_brain())
+        want(False, "Bash", {"command": "python3 -I -B %s principles" % _brain}, "brain principles", c=ctx_brain())
+        if os.name != "nt":
+            want(True, "Bash", {"command": "python3 -I -B '%s/.cys\\local\\javis-learned\\bin\\brain_cli.py' principles"
+                                % _bh}, "brain backslash name = another file (host-native text)", c=ctx_brain())
+        os.remove(_bf)
+        want(True, "Bash", {"command": "python3 -I -B %s principles" % _brain}, "brain target missing",
+             c=ctx_brain())
+        os.makedirs(_bf)
+        with open(os.path.join(_bf, "__main__.py"), "w") as _f:
+            _f.write("print('folder')\n")
+        want(True, "Bash", {"command": "python3 -I -B %s principles" % _brain},
+             "brain folder at the ruled place (regular file only)", c=ctx_brain())
+    finally:
+        import shutil as _bshutil
+        _bshutil.rmtree(_bh, ignore_errors=True)
+    want(True, "Bash", {"command": "python3 -I -B /w/tmp/brain_cli.py search x"}, "brain same name elsewhere")
+    want(True, "Bash", {"command": "python3 -I -B %s --url http://x search x" % _brain}, "brain --url")
+    want(True, "Bash", {"command": "python3 -I -B %s --u=http://x search x" % _brain}, "brain --u= prefix")
+    want(True, "Bash", {"command": "python3 -I -B %s tools" % _brain}, "brain tools")
+    want(True, "Bash", {"command": "python3 -I -B %s update" % _brain}, "brain unknown subcommand")
+    want(True, "Bash", {"command": "python3 -I -B /w/hm/.cys/local/x/../javis-learned/bin/brain_cli.py search x"},
+         "brain '..' spelling")
+    want(True, "Bash", {"command": "python3 -I -B .cys/local/javis-learned/bin/brain_cli.py search x"},
+         "brain relative path")
     # 게이트 제어 상태·상한 우회.
     want(True, "Write", {"file_path": STATE + "/capgate/abc.count", "content": "0"},
          "예산 카운터 직접 쓰기")
@@ -4134,6 +5047,10 @@ def self_test_r1(fails):
                      % split_unquoted_newlines("cys status # x\nrm /w/y"))
     if "# b" not in split_unquoted_newlines('cys send --to master "a # b"'):
         fails.append("R1[주석 제거]: 인용 **안**의 `#` 까지 지웠다(본문 훼손)")
+    # F2: 단어 안 `#` 는 이제 게이트가 먼저 거부하지만, 그 거부를 거치지 않는 토큰화(`boot_critical_targets`)가 남아 있다 —
+    # shlex 의 주석 처리가 꺼져 있는지를 동작으로 잰다.
+    if "a#b" not in (_tokenize("cp a#b /w/z") or []):
+        fails.append("R1[주석 제거]: shlex 가 단어 안 `#` 뒤를 지웠다(주석 처리가 켜졌다)")
 
     # ② python 결합 옵션으로 임의 코드 실행(codex blocking)
     want(True, "Bash", {"command": "python3 -Bcprint(314159) /w/pack/bin/javis_cycle_autopilot.py tick"},
@@ -4304,6 +5221,91 @@ def self_test_r1(fails):
         b, r = decide("Write", {"file_path": _p, "content": "x"}, "reviewer-codex", ctx())
         if b:
             fails.append("R1[T10 대조]: 리뷰어 단독인데 자기 자리 %r 가 막혔다 (%s)" % (_p, r))
+
+    # 19b FIX 1 V2 (gemini major 1 (4)): the overseer never reads an evicted (SF_DATALESS) file - the directive promises it
+    _real_stat = os.stat
+
+    class _Dataless:
+        st_flags, st_mode, st_size = 0x40000000, 0o100644, 1
+    os.stat = lambda p, *a, **k: _Dataless() if str(p).endswith("/dataless.md") else _real_stat(p, *a, **k)
+    try:
+        b, r = decide("Read", {"file_path": PACK + "/round/dataless.md"}, "overseer", ctx())
+        b2, r2 = decide("Read", {"file_path": PACK + "/round/local.md"}, "overseer", ctx())
+    finally:
+        os.stat = _real_stat
+    if not b:
+        fails.append("19b V2[dataless]: the overseer may Read an evicted file (%s)" % r)
+    if b2:
+        fails.append("19b V2[dataless control]: a plain local Read is denied (%s)" % r2)
+
+    # 19b TARGETED R2-M3 (codex r2 dataless-results.json): an evicted (SF_DATALESS) folder is never listed - Glob refuses a
+    #   dataless search root, a dataless folder above it, or one its walk would enter, BEFORE any os.scandir of it; Grep gets the
+    #   evicted check of Read (the path and every folder above it). The flag is MODELLED on stat/lstat over a private temp
+    #   folder - no cloud tree is opened (owner's rules 2026-09-30 / 10-27).
+    import shutil as _sh
+    _tmp = os.path.realpath(tempfile.mkdtemp(prefix="capgate-dataless-"))
+    _rs, _rl, _rsc = os.stat, os.lstat, os.scandir
+    try:
+        _ev, _deep, _pl, _ps = (os.path.join(_tmp, x) for x in ("evicted", "evicted/deep", "plain", "plain/sub"))
+        for _d in (_deep, _ps):
+            os.makedirs(_d)
+        for _f in (os.path.join(_ev, "a.txt"), os.path.join(_deep, "b.txt"), os.path.join(_pl, "c.txt"),
+                   os.path.join(_ps, "d.txt")):
+            open(_f, "w").close()
+        _flag, _seen = set(), []
+
+        class _Fl(object):
+            st_flags = 0x40000000
+
+            def __init__(self, st):
+                self._st = st
+
+            def __getattr__(self, k):
+                return getattr(self._st, k)
+
+        def _wrap(fn):
+            def get(p, *a, **k):
+                v = fn(p, *a, **k)
+                return _Fl(v) if not isinstance(p, int) and os.path.abspath(os.fspath(p)) in _flag else v
+            return get
+
+        def _scan(p):
+            _seen.append(os.path.abspath(os.fspath(p)))
+            return _rsc(p)
+
+        def _ask(tool, ti, flagged):
+            _flag.clear()
+            _flag.update(flagged)
+            del _seen[:]
+            os.stat, os.lstat, os.scandir = _wrap(_rs), _wrap(_rl), _scan
+            try:
+                b_, r_ = decide(tool, ti, "overseer", ctx())
+            finally:
+                os.stat, os.lstat, os.scandir = _rs, _rl, _rsc
+            return b_, r_, list(_seen), [x for x in _seen if x == _ev or x.startswith(_ev + os.sep)]
+
+        for _lbl, _tool, _ti, _fl, _deny in (
+                ("Glob of an evicted root", "Glob", {"path": _ev, "pattern": "*.txt"}, {_ev}, True),
+                ("Glob under an evicted folder", "Glob", {"path": _deep, "pattern": "*.txt"}, {_ev}, True),
+                ("Glob whose walk would enter an evicted folder", "Glob", {"path": _tmp, "pattern": "*/*.txt"}, {_ev}, True),
+                ("Grep of an evicted file", "Grep", {"path": os.path.join(_ev, "a.txt"), "pattern": "x"},
+                 {os.path.join(_ev, "a.txt")}, True),
+                ("Grep of a file in an evicted folder", "Grep", {"path": os.path.join(_ev, "a.txt"), "pattern": "x"}, {_ev}, True),
+                ("Grep of an evicted folder", "Grep", {"path": _ev, "pattern": "x"}, {_ev}, True),
+                ("control: Glob of a local folder", "Glob", {"path": _pl, "pattern": "*.txt"}, {_ev}, False),
+                ("control: Glob walking local folders", "Glob", {"path": _tmp, "pattern": "*/*.txt"}, set(), False),
+                ("control: Grep of a local file", "Grep", {"path": os.path.join(_pl, "c.txt"), "pattern": "x"}, {_ev}, False)):
+            _b, _r, _all, _inside = _ask(_tool, _ti, _fl)
+            if _b != _deny:
+                fails.append("19b R2-M3[%s]: expected %s, got %s (%s)" % (_lbl, "deny" if _deny else "allow", _b, _r))
+            if _deny and _inside:
+                fails.append("19b R2-M3[%s]: the evicted folder was listed (%s)" % (_lbl, _inside))
+        _b, _r, _all, _inside = _ask("Glob", {"path": _tmp, "pattern": "*/*.txt"}, {_ev})
+        if _tmp not in _all:
+            fails.append("19b R2-M3[walk cell is vacuous]: the local root was never listed (%s)" % _all)
+    finally:
+        os.stat, os.lstat, os.scandir = _rs, _rl, _rsc
+        _sh.rmtree(_tmp, ignore_errors=True)
 
     # ⑮ reviewer 완화의 경계(claude minor · codex major)
     for cmd in ("go env -w GOPROXY=off", "go env -u GOFLAGS", "git worktree add /w/x",
@@ -4968,6 +5970,136 @@ def self_test_r2(fails):
     return fails
 
 
+def self_test_print_rc_form(fails):
+    """S1-BUG1 road B (RULING-S1-BUG1-08/09): the CSO gate accepts the owner's form - a command it allows,
+    then exactly `; echo "rc=$?"` at the end - and nothing wider. STOP answers (approval check, feed push)
+    keep their verdict with or without the form."""
+    PACK, HOME, STATE = "/w/pack", "/w/hm", "/w/hm/.cys/state"
+    SFX = '; echo "rc=$?"'
+    PY = 'python3 "${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/'
+    CYC = "cys cycle-agent --surface 7 --verifier cso"
+
+    def ctx(approver=lambda c: False):
+        return Ctx(pack=PACK, state=STATE, home=HOME, approver=approver,
+                   reader=lambda p: None, tempdir="/w/tmp")
+
+    def want(deny, cmd, label, c=None, role="cso", bg=False):
+        ti = {"command": cmd}
+        if bg:
+            ti["run_in_background"] = True
+        b, r = decide("Bash", ti, role, c if c is not None else ctx())
+        if b != deny:
+            fails.append("PRC[%s]: `%s` expected %s, got %s (%s)"
+                         % (label, cmd, "deny" if deny else "allow", "deny" if b else "allow", r))
+
+    # allowed: the form after the commands the CSO directive shows, as the seats issue them
+    want(False, "cys cycle-agent --role master --verifier reviewer-gemini --save-file "
+         "/w/pack/round/SESSION_STATE.md --save-file /w/pack/round/RESUME-X.md --timeout 300 --detach"
+         + SFX, "measured refused call 1 (dept-3 CSO)")
+    want(False, "cys cycle-agent --role master --verifier worker --fire 1790000000:7:3 --detach" + SFX,
+         "CSO_DIRECTIVE cycle line")
+    want(False, "cys cycle-agent --role worker-2 --verifier worker-3 --save-file "
+         "/w/pack/round/WORKER_2_TODO.md --timeout 300 --detach" + SFX, "options seats add")
+    want(False, "python3 /w/pack/bin/javis_resource_gate.py check" + SFX, "resource gate, plain path")
+    want(False, PY + 'javis_resource_gate.py" check' + SFX, "resource gate, directive path")
+    want(False, PY + 'javis_orchestra.py" check' + SFX, "orchestra check")
+    want(False, PY + 'javis_orchestra.py" next-action' + SFX, "next-action")
+    want(False, PY + 'javis_orchestra.py" gate-status --task "T1"' + SFX, "gate-status")
+    want(False, PY + 'javis_mission.py" status' + SFX, "mission status")
+    want(False, CYC + SFX, "TTL verb, the approval names the command before the form",
+         c=ctx(approver=lambda c: c == CYC))
+    # whitespace: blanks around the separator and after the form do not change what runs
+    want(False, 'cys status ; echo "rc=$?"', "blank before ;")
+    want(False, 'cys status;echo "rc=$?"', "no blank after ;")
+    want(False, 'cys status;\techo\t"rc=$?"', "tabs")
+    want(False, 'cys status; echo "rc=$?"  \n', "trailing blanks and newline")
+    # unchanged: STOP answers keep their red (RULING-S1-BUG1-09 part B)
+    want(True, 'cys approval check --prefix "cys kill 7" --require-ttl' + SFX, "approval check + form")
+    want(True, "cys approval check --require-ttl" + SFX, "approval check (ttl) + form")
+    want(True, 'cys feed push --wait --title "x" --body "y"' + SFX, "feed push --wait + form")
+    want(True, 'cys feed push --title "x" --body "y"' + SFX, "feed push + form")
+    want(True, 'cys --socket /w/hm/x.sock approval check --require-ttl' + SFX, "approval check behind --socket")
+    want(False, 'cys approval check --prefix "cys kill 7" --require-ttl', "approval check bare (unchanged)")
+    want(False, 'cys feed push --wait --title "x" --body "y"', "feed push bare (unchanged)")
+    # refused: nothing else gets through
+    want(True, "cys cycle-agent --role worker --verifier master --detach" + SFX
+         + "; tail -n 5 /w/pack/round/x.txt", "measured refused call 2: a statement after the form")
+    want(True, 'cys status; echo "rc=$?"; rm -rf /w/x', "second statement after the form")
+    want(True, 'cys status; rm -rf /w/x' + SFX, "refused statement before the form")
+    want(True, "rm -rf /w/x" + SFX, "the form after a refused command")
+    want(True, "cys kill 77" + SFX, "TTL verb without approval")
+    want(True, CYC + SFX, "approval names another string",
+         c=ctx(approver=lambda c: c == CYC + SFX))
+    want(True, "cys status; echo rc=$?", "bare echo text")
+    want(True, 'cys status; echo "rc=$? x"', "other echo text")
+    want(True, 'cys status; echo "$?"', "unlabelled echo")
+    want(True, 'cys status; echo -n "rc=$?"', "echo option")
+    want(True, 'cys status; echo "rc=$(id)"', "substitution")
+    want(True, "cys status; printf 'rc=%s' $?", "printf")
+    want(True, 'cys status; echo "rc=$?" > /w/hm/.ssh/authorized_keys', "redirect in the suffix")
+    want(True, 'cys status; echo "rc=$?" >> /w/pack/round/x.md', "append redirect in the suffix")
+    want(True, 'cys status; echo "rc=$?" | sh', "pipe after the form")
+    want(True, 'cys status && echo "rc=$?"', "&& instead of ;")
+    want(True, 'cys status || echo "rc=$?"', "|| instead of ;")
+    want(True, 'cys status & echo "rc=$?"', "& instead of ;")
+    want(True, 'cys status\necho "rc=$?"', "newline instead of ;")
+    want(True, 'echo "rc=$?"', "the form alone")
+    want(True, '; echo "rc=$?"', "the form after nothing")
+    want(True, 'cys status ;; echo "rc=$?"', "double separator (GATE-1)")
+    want(True, 'cys status; ; echo "rc=$?"', "separator, blank, separator")
+    want(True, 'cys status \\; echo "rc=$?"', "escaped separator")
+    want(True, 'cys status\\\\; echo "rc=$?"', "command ends in a backslash")
+    want(True, 'cys send --to master "x; echo "rc=$?"', "separator inside double quotes")
+    want(True, "cys send --to master 'x; echo \"rc=$?\"'", "form inside single quotes")
+    want(True, 'cys status; echo "rc=$?" \\', "line continuation after the form")
+    want(True, 'cys status​; echo "rc=$?"', "invisible character")
+    want(True, 'cys status' + SFX, "background run", bg=True)
+    # R1 strengthening (mutants g2 g9 g10 g11 of fix2b/m42-mutants-33dcc5a3.json)
+    want(True, 'cys status; echo "rc=$?"; echo "rc=$?"', "the form twice")
+    want(True, 'cys status; echo "rc=$x"', "same length, other text inside the quotes")
+    want(True, "cys approval check --require-ttl && cys status" + SFX, "STOP answer before &&")
+    want(True, "cys approval check --require-ttl; cys status" + SFX, "STOP answer earlier in the list")
+    want(False, 'cys status # x; echo "rc=$?"', "the form inside a comment (unchanged, as at v0.15.1)")
+    # S1-BUG1 FIX 3 (ADDENDUM-5 · codex r3 BUG1-B-M1): the STOP exclusion knows EVERY head the dispatcher takes as the cys CLI.
+    # codex's four alias rows (r3 hook-results.jsonl:335 and :356 verbatim; the two list rows rebuilt from their labels):
+    want(True, "cys.exe approval check --require-ttl" + SFX, "codex alias: cys.exe approval + form")
+    want(True, 'cys.exe feed push --wait --title "fixture" --body "fixture"' + SFX, "codex alias: cys.exe feed --wait + form")
+    want(True, "cys.exe approval check --require-ttl; cys status" + SFX, "codex alias: cys.exe STOP before ';'")
+    want(True, "cys.exe approval check --require-ttl && cys status" + SFX, "codex alias: cys.exe STOP before '&&'")
+    want(True, "cys status || cys.exe approval check --require-ttl" + SFX, "cys.exe STOP after '||'")
+    want(True, 'cys status; cys.exe feed push --wait --title "x" --body "y"' + SFX, "cys.exe STOP after ';'")
+    want(False, "cys.exe approval check --require-ttl", "cys.exe approval bare (unchanged)")
+    want(False, 'cys.exe feed push --wait --title "x" --body "y"', "cys.exe feed push bare (unchanged)")
+    # one row per head of FIX3-M48-HEADS.md: STOP + form refused whatever the head (heads the dispatcher does not take as
+    # cys are refused anyway - stated limit, shown, not a finding)
+    for h in ("cys", "cys.exe", '"cys"', "'cys'", '"cys.exe"', "c'y's", "\\cys", "CYS", "Cys.exe", "cys.EXE",
+              "/usr/local/bin/cys", "./cys", "C:\\\\bin\\\\cys.exe", "$CYS_BIN", "${CYS_BIN}", '"$CYS_BIN"',
+              "CYS_ROLE=cso cys", "command cys", "env cys", "exec cys", "nohup cys", "time cys", "nice cys",
+              "timeout 5 cys", "sudo cys", "doas cys", "xargs cys", "busybox cys", "setsid cys", "stdbuf -o0 cys",
+              "ionice cys", "chrt 1 cys", "command cys.exe", "env cys.exe"):
+        want(True, h + " approval check --require-ttl" + SFX, "M48 head %s + approval + form" % h)
+        want(True, h + ' feed push --wait --title "x" --body "y"' + SFX, "M48 head %s + feed + form" % h)
+    # stated limit, shown: a head the dispatcher does not take as cys is refused as unknown, with or without the form
+    for h in ("CYS", "cys.EXE", "cysx", "/usr/local/bin/cys", "command cys"):
+        want(True, h + " status", "unknown head %s refused" % h)
+        want(True, h + " status" + SFX, "unknown head %s + form refused" % h)
+    # the STOP exclusion is about the cys CLI only: another command whose second word is `feed` / `approval` keeps the form
+    want(False, "grep feed /w/pack/round/X.md" + SFX, "not cys: grep feed + form (the owner's own example shape)")
+    want(False, "grep approval /w/pack/round/X.md" + SFX, "not cys: grep approval + form")
+    # ONE source: a head added to CSO_CYS_HEADS is known to the dispatcher AND to the STOP exclusion at once. A second copy
+    # of the list in either place fails one of these two rows (the control above shows `cysx` is unknown without the patch).
+    _saved_heads = globals()["CSO_CYS_HEADS"]
+    globals()["CSO_CYS_HEADS"] = _saved_heads + ("cysx",)
+    try:
+        want(False, "cysx status", "one source: the dispatcher reads CSO_CYS_HEADS")
+        want(True, "cysx approval check --require-ttl" + SFX, "one source: the STOP exclusion reads CSO_CYS_HEADS")
+        want(True, 'cys status; cysx feed push --wait --title "x" --body "y"' + SFX,
+             "one source: the STOP exclusion reads CSO_CYS_HEADS (later segment)")
+    finally:
+        globals()["CSO_CYS_HEADS"] = _saved_heads
+    return fails
+
+
 def self_test_boot_critical(fails):
     """T5a 조언 관문(C4 4.8 · O-C4-5 · OQ-D1 · 부록 A 1-17) — 판정 · 비용 · fail-open."""
     import shutil
@@ -5176,6 +6308,7 @@ def run_self_test():
     self_test_contracts(fails)
     self_test_r1(fails)
     self_test_r2(fails)
+    self_test_print_rc_form(fails)
     self_test_boot_critical(fails)
 
     # ★API 계약 검증: deny 경로는 permissionDecision==deny JSON을 내는가 / 허용은 무출력인가.

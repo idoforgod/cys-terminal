@@ -372,6 +372,48 @@ pub fn classify_path(path: &Path) -> PathAnswer {
     classify_with(path, cwd.as_deref(), &pack_roots(), cfg!(windows))
 }
 
+/// 0.15.2 ADD-WINREPAIR W4 — the pack a relative `--path` query is resolved from: the one `begin`
+/// edits (the pack env keys in order, else `~/.cys/pack`).
+fn query_base_pack() -> Option<PathBuf> {
+    crate::pack::PACK_DIR_ENV_KEYS
+        .iter()
+        .find_map(|k| std::env::var_os(k).filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|h| h.join(".cys").join("pack")))
+}
+
+/// The answer of a `--path` query and, for a relative path, (the pack it was resolved from, the
+/// absolute path judged). A relative path never resolves from the caller's folder: without a pack
+/// folder, or leaving it, the answer is "cannot decide" — never "not boot-critical".
+fn classify_query(path: &Path) -> (PathAnswer, Option<(PathBuf, PathBuf)>) {
+    let windows = cfg!(windows);
+    let relative = path.to_str().is_some_and(|raw| {
+        !raw.trim().is_empty()
+            && !path.is_absolute()
+            && !is_absolute_form(&normalize_lexical(raw, windows), windows)
+    });
+    if !relative {
+        return (classify_path(path), None);
+    }
+    let Some(base) = query_base_pack().filter(|b| b.is_dir()) else {
+        let why = "a relative path resolves from the pack folder and there is none here (set CYS_PACK_DIR or give an absolute path)";
+        return (undecidable(why), None);
+    };
+    let used = base.join(path);
+    let inside = match (base.to_str(), used.to_str()) {
+        (Some(b), Some(u)) => {
+            let root = normalize_lexical(b, windows);
+            normalize_lexical(u, windows).starts_with(&format!("{}/", root.trim_end_matches('/')))
+        }
+        _ => false,
+    };
+    if !inside {
+        let why = "the relative path leaves the pack folder (give an absolute path)";
+        return (undecidable(why), None);
+    }
+    (classify_path(&used), Some((base, used)))
+}
+
 /// Lexical normalisation (4.6). Windows (`windows = true`): the `\\?\` / `\\?\UNC\` prefixes are
 /// dropped, `\` becomes `/`, Git Bash `/c/…` and Cygwin `/cygdrive/c/…` become `C:/…`, the drive
 /// letter is upper-cased. Both: `.` and `..` segments and repeated `/` are resolved.
@@ -855,9 +897,14 @@ pub fn run_query(
         );
         return Decision::Undecidable.exit_code();
     };
-    let a = classify_path(p);
+    let (a, resolved) = classify_query(p);
     if json {
-        let _ = writeln!(out, "{}", answer_json(p, &a));
+        let mut v = answer_json(p, &a);
+        if let Some((base, used)) = &resolved {
+            v["base_pack"] = serde_json::json!(base.to_string_lossy());
+            v["resolved_path"] = serde_json::json!(used.to_string_lossy());
+        }
+        let _ = writeln!(out, "{v}");
     } else {
         let line = match (a.decision, &a.rel, &a.lane_pack) {
             (Decision::Yes, Some(rel), Some(pack)) => format!(
@@ -871,7 +918,15 @@ pub fn run_query(
             (Decision::No, _, _) => format!("기동 필수 아님: {}", p.display()),
             _ => format!("판정 불가: {} — {}", p.display(), a.reason),
         };
-        let _ = writeln!(out, "{line}");
+        let from = match &resolved {
+            Some((base, used)) => format!(
+                " (상대 경로: 팩 {} 기준 {})",
+                base.display(),
+                used.display()
+            ),
+            None => String::new(),
+        };
+        let _ = writeln!(out, "{line}{from}");
     }
     a.decision.exit_code()
 }
@@ -1096,6 +1151,22 @@ mod tests {
             false,
         ),
         (
+            "bin/javis_restore_card.py",
+            C::HookDep,
+            K::PyCompile,
+            "",
+            None,
+            false,
+        ),
+        (
+            "bin/javis_safe_io.py",
+            C::StartDep,
+            K::PyCompile,
+            "",
+            None,
+            false,
+        ),
+        (
             "bin/javis_skillscan.py",
             C::HookDep,
             K::PyCompile,
@@ -1225,6 +1296,14 @@ mod tests {
             false,
         ),
         (
+            "hooks/restore-card.sh",
+            C::Hook,
+            K::HookReplay,
+            "SessionStart",
+            Some(10),
+            false,
+        ),
+        (
             "hooks/role-bootstrap-legacy.sh",
             C::HookDep,
             K::ShSyntax,
@@ -1284,15 +1363,16 @@ mod tests {
         "bin/javis_preflight.py",
     ];
     /// RULINGS AL1 class 2 — measured at the bootstrap layer: break mode (i) for the two start
-    /// scripts, break mode (ii) — the file gives the answer the boot obeys as a stop — for the four
-    /// tools of RULINGS AN2.
-    const BOOTSTRAP_LEVEL: [&str; 6] = [
+    /// scripts and for javis_safe_io.py (orchestra's module-level import), break mode (ii) — the
+    /// file gives the answer the boot obeys as a stop — for the four tools of RULINGS AN2.
+    const BOOTSTRAP_LEVEL: [&str; 7] = [
         "bin/javis_bootstrap.py",
         "bin/javis_budget.py",
         "bin/javis_lane.py",
         "bin/javis_lock.py",
         "bin/javis_orchestra.py",
         "bin/javis_resource_gate.py",
+        "bin/javis_safe_io.py",
     ];
 
     /// The sibling protection list (C4 4.10 · RULINGS AI6 — the worker's mapping, accepted as a
@@ -1300,6 +1380,22 @@ mod tests {
     const PINNED_PROTECTION: &[Row] = &[
         (
             "bin/javis_guard_register.py",
+            C::Protection,
+            K::PyCompile,
+            "",
+            None,
+            false,
+        ),
+        (
+            "bin/javis_mgrloop.py",
+            C::Protection,
+            K::PyCompile,
+            "",
+            None,
+            false,
+        ),
+        (
+            "bin/javis_overseer.py",
             C::Protection,
             K::PyCompile,
             "",
@@ -1668,6 +1764,8 @@ mod tests {
             prot,
             vec![
                 "bin/javis_guard_register.py",
+                "bin/javis_mgrloop.py",
+                "bin/javis_overseer.py",
                 "hooks/guard.sh",
                 "hooks/role-capability-gate.sh",
                 "state/hook-targets.json",
@@ -1695,7 +1793,8 @@ mod tests {
         assert!(
             !in_entries.contains("trusted-keys.json") && !in_entries.contains("hooks/guard.sh")
         );
-        assert_eq!(v["protection"].as_array().unwrap().len(), 6);
+        // S1-WIRING-MGRLOOP: + bin/javis_mgrloop.py (was 7).
+        assert_eq!(v["protection"].as_array().unwrap().len(), 8);
         let root = PathBuf::from("/h/.cys/pack");
         let a = classify_with(
             Path::new("/h/.cys/pack/trusted-keys.json"),
@@ -1749,7 +1848,7 @@ mod tests {
     }
 
     /// RULINGS AL1 / AN2: every row carries what proves it — `real-level` exactly on the six class-3
-    /// rows, `bootstrap-replay` exactly on the six class-2 rows, `hook-replay` on every hook row
+    /// rows, `bootstrap-replay` exactly on the seven class-2 rows, `hook-replay` on every hook row
     /// and every file a hook uses; `--list --json` carries the marker as `proof`.
     #[test]
     fn proof_markers_by_class() {
@@ -1848,7 +1947,20 @@ mod tests {
         assert_eq!(
             got,
             vec![
-                ("C", vec!["hooks/_lib.sh", "hooks/role-capability-gate.sh"]),
+                // INTEG-PROTECTION-PINS (integration 0.15.2, item 17): tests C and R also read bin/javis_safe_io.py - the 19b gate
+                //   trusts bin/javis_overseer.py by path and the overseer's SAFEIO patch makes it import the helper (s1-csobrain's
+                //   SAFEIO patch opens it from the gate by path as well). It is a boot-critical start-dep row (zy-rust-bootcrit),
+                //   so the loop below finds it on a list.
+                (
+                    "C",
+                    vec![
+                        "bin/javis_mgrloop.py",
+                        "bin/javis_overseer.py",
+                        "bin/javis_safe_io.py",
+                        "hooks/_lib.sh",
+                        "hooks/role-capability-gate.sh"
+                    ]
+                ),
                 ("G", vec!["hooks/_lib.sh", "hooks/guard.sh"]),
                 (
                     "I3",
@@ -1862,7 +1974,16 @@ mod tests {
                         "state/hook-targets.json.example"
                     ]
                 ),
-                ("R", vec!["hooks/_lib.sh", "hooks/role-capability-gate.sh"]),
+                (
+                    "R",
+                    vec![
+                        "bin/javis_mgrloop.py",
+                        "bin/javis_overseer.py",
+                        "bin/javis_safe_io.py",
+                        "hooks/_lib.sh",
+                        "hooks/role-capability-gate.sh"
+                    ]
+                ),
             ]
         );
         for (t, files) in protection_inputs() {
@@ -1910,8 +2031,10 @@ mod tests {
             e.contains("protection closure") && e.contains("bin/javis_phoenix.py"),
             "{e}"
         );
-        // today the closure is `hooks/_lib.sh` only, and it is listed
+        // today the closures are `hooks/_lib.sh` (both hooks) and `bin/javis_overseer.py` (the capability
+        // gate's overseer branch, 19b S2); both are listed
         assert!(boot_critical_entry("hooks/_lib.sh").is_some());
+        assert!(protection_entry("bin/javis_overseer.py").is_some());
     }
 
     /// 4.6 / D:1125(3): Windows forms — separator, case, drive letter, `/c/…`, `\\?\`, `..`,
@@ -2365,6 +2488,63 @@ mod tests {
             Decision::No
         );
         let _ = std::fs::remove_dir_all(&t);
+    }
+
+    /// 0.15.2 ADD-WINREPAIR W4: a relative `--path` is resolved from the PACK ROOT (as `begin`
+    /// does), never from the caller's folder; the answer names the pack and the path used; without
+    /// a pack, or leaving it, the answer is "cannot judge" (2), never "not boot-critical".
+    #[test]
+    fn query_relative_path_resolves_from_the_pack_root() {
+        let _g = crate::pack::PACK_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let t = std::env::temp_dir().join(format!("w4-query-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        std::fs::create_dir_all(t.join("hooks")).unwrap();
+        let saved: Vec<(&str, Option<String>)> = crate::pack::PACK_DIR_ENV_KEYS
+            .iter()
+            .map(|k| (*k, std::env::var(k).ok()))
+            .collect();
+        for (k, _) in &saved {
+            std::env::remove_var(k);
+        }
+        std::env::set_var(crate::pack::ENV_PACK_DIR, &t);
+        let q = |p: &str, json: bool| {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = run_query(Some(Path::new(p)), false, json, &mut out, &mut err);
+            (code, String::from_utf8(out).unwrap())
+        };
+        let used = t.join("hooks/session-start.sh");
+        let (code, o) = q("hooks/session-start.sh", false);
+        let yes = (
+            code,
+            o.contains("기동 필수 파일") && o.contains(&*t.to_string_lossy()),
+            o.contains(&*used.to_string_lossy()),
+        );
+        let (jcode, jo) = q("hooks/session-start.sh", true);
+        let (no_code, no_out) = q("hooks/README.md", false);
+        let (out_code, out_out) = q("../elsewhere/hooks/session-start.sh", false);
+        std::env::set_var(crate::pack::ENV_PACK_DIR, t.join("no-such-pack"));
+        let (nopack_code, nopack_out) = q("hooks/session-start.sh", false);
+        for (k, v) in &saved {
+            match v {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&t);
+        assert_eq!(yes, (0, true, true), "{o}");
+        assert_eq!(jcode, 0, "{jo}");
+        let v: serde_json::Value = serde_json::from_str(jo.trim()).unwrap();
+        assert_eq!(v["rel"], "hooks/session-start.sh");
+        assert_eq!(v["resolved_path"], serde_json::json!(used.to_string_lossy()), "{jo}");
+        assert_eq!(v["base_pack"], serde_json::json!(t.to_string_lossy()), "{jo}");
+        assert_eq!(no_code, 1, "{no_out}");
+        assert!(no_out.contains(&*t.to_string_lossy()), "{no_out}");
+        assert_eq!(out_code, 2, "{out_out}");
+        assert!(out_out.contains("판정 불가"), "{out_out}");
+        assert_eq!(nopack_code, 2, "{nopack_out}");
+        assert!(nopack_out.contains("판정 불가"), "{nopack_out}");
     }
 
     /// The query: exit codes 0 / 1 / 2, `--list --json` = the compiled table, plain lines.

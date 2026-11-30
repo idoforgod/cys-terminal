@@ -43,6 +43,7 @@ pub mod pack_apply_lock;
 pub mod repair;
 /// @generated C-07 previous-vendor hash table (scripts/gen_prev_vendor_hashes.py).
 pub mod pack_prev_vendor;
+pub mod pack_line_swap;
 pub mod pack_update_result;
 /// 괄호 붙여넣기 울타리 살균·봉투(0.14.42 · 설계 C D1) — 본문 안 `ESC[201~`(C1 형 포함)·끝 미완성
 /// 이스케이프가 봉투를 조기에 닫는 결함의 단일 정의처(cysd 주입 writer·큐 다이제스트·CLI inject_text 공용).
@@ -68,8 +69,11 @@ pub mod todo_scan;
 pub mod team_spec;
 pub mod update_launch;
 pub mod wire;
+/// S1-HOME: the owner's ONE work folder (`<Desktop>/cysjavis`) - resolver and first-start step; twin of javis_home.py.
+pub mod work_folder;
 #[cfg(target_os = "macos")]
 pub mod launchd;
+pub mod seat_lines;
 
 pub const ENV_SOCKET: &str = "CYS_SOCKET";
 pub const ENV_SURFACE_ID: &str = "CYS_SURFACE_ID";
@@ -3127,6 +3131,13 @@ pub mod mousereport {
                 // 포커스 보고(DECSET 1004). Claude Code 가 기동 시 1004h 를 켜므로 pane 을
                 // 클릭·이탈할 때마다 흐른다 = 결함3 최다 발생원.
                 Some(b'I') | Some(b'O') => Some(from + 3),
+                // ★ADD-EMPTYDRAFT(0.15.2) colour-scheme report `ESC[?997;1n` (dark) / `;2n` (light) — DEC mode 2031, sent on a
+                // theme change. Only these two values.
+                Some(b'?') if starts_with_ascii(u, from + 2, b"?997;1n") || starts_with_ascii(u, from + 2, b"?997;2n") => {
+                    Some(from + 9)
+                }
+                // ★ADD-EMPTYDRAFT DSR "terminal OK" `ESC[0n` — the reply to `ESC[5n`.
+                Some(b'0') if ascii_at(u, from + 3) == Some(b'n') => Some(from + 4),
                 // private 파라미터 응답 — DA1 / DECXCPR / kitty 플래그 / DECRPM 이 여기 모인다.
                 Some(b'?') => {
                     let (n, i) = read_params(u, from + 3)?;
@@ -3150,21 +3161,31 @@ pub mod mousereport {
                 // CPR `ESC[<row>;<col>R` — `ESC[6n` 의 응답(파라미터 정확히 2개).
                 // 숫자로 시작하는 다른 CSI(urxvt 마우스 `…M` 등)는 위 ① 이 이미 걸렀고,
                 // 걸리지 않은 것은 종결자 불일치로 여기서 None 이 된다(보수적).
-                _ => {
+                // ★ADD-EMPTYDRAFT XTWINOPS size reports `ESC[<4|6|8>;<h>;<w>t` (pixels · cell · cells) — exactly three parameters.
+                first => {
                     let (n, i) = read_params(u, from + 2)?;
-                    (n == 2 && ascii_at(u, i) == Some(b'R')).then_some(i + 1)
+                    let size_report = n == 3
+                        && matches!(first, Some(b'4') | Some(b'6') | Some(b'8'))
+                        && ascii_at(u, from + 3) == Some(b';');
+                    match ascii_at(u, i)? {
+                        b'R' if n == 2 => Some(i + 1),
+                        b't' if size_report => Some(i + 1),
+                        _ => None,
+                    }
                 }
             },
-            // ③ DCS 계열 — ESC P … ESC \  (DA3 / XTVERSION)
+            // ③ DCS 계열 — ESC P … ESC \  (DA3 / XTVERSION / DECRQSS)
             b'P' => {
-                let hex_only = if starts_with_ascii(u, from + 2, b"!|") {
-                    true // DA3 `ESC P!|<hex>ESC\` — 16진 단말 유닛 ID.
+                let (hex_only, body) = if starts_with_ascii(u, from + 2, b"!|") {
+                    (true, from + 4) // DA3 `ESC P!|<hex>ESC\` — 16진 단말 유닛 ID.
                 } else if starts_with_ascii(u, from + 2, b">|") {
-                    false // XTVERSION `ESC P>|<이름/버전>ESC\`.
+                    (false, from + 4) // XTVERSION `ESC P>|<이름/버전>ESC\`.
+                } else if starts_with_ascii(u, from + 2, b"1$r") || starts_with_ascii(u, from + 2, b"0$r") {
+                    (false, from + 5) // ★ADD-EMPTYDRAFT DECRQSS reply `ESC P<0|1>$r<setting>ESC\`.
                 } else {
                     return None;
                 };
-                let mut i = from + 4;
+                let mut i = body;
                 loop {
                     match ascii_at(u, i) {
                         // 본문은 좁게 받는다 — DA3 는 16진만, XTVERSION 은 인쇄가능 ASCII 만.
@@ -3177,7 +3198,7 @@ pub mod mousereport {
                         _ => break,
                     }
                 }
-                if i == from + 4 {
+                if i == body {
                     return None; // 빈 본문 = 미인식(절단 방어)
                 }
                 starts_with_ascii(u, i, b"\x1b\\").then_some(i + 2)
@@ -3232,7 +3253,8 @@ pub mod mousereport {
     /// 인식 목록: 마우스 보고(기존 매처 위임) · 포커스 `ESC[I`/`ESC[O` · CPR `ESC[<n>;<n>R` ·
     /// DECXCPR `ESC[?<n>;<n>[;<n>]R` · DA1 `ESC[?<n>(;<n>)*c` · DA2 `ESC[><n>(;<n>)*c` ·
     /// DA3 `ESC P!|<hex>ESC\` · XTVERSION `ESC P>|<텍스트>ESC\` · DECRPM `ESC[?<n>;<n>$y` ·
-    /// kitty 키보드 플래그 `ESC[?<n>u` · OSC 10/11/12 색 응답 `ESC]1[012];<본문>(BEL|ESC\)`.
+    /// kitty 키보드 플래그 `ESC[?<n>u` · OSC 10/11/12 색 응답 `ESC]1[012];<본문>(BEL|ESC\)` ·
+    /// ★ADD-EMPTYDRAFT: 색 구성 보고 `ESC[?997;<1|2>n` · DSR `ESC[0n` · 창 크기 보고 `ESC[<4|6|8>;<h>;<w>t` · DECRQSS `ESC P<0|1>$r…ESC\`.
     pub fn is_pure_terminal_autoreply(text: &str) -> bool {
         if text.is_empty() || text.starts_with(BRACKETED_PASTE_PREFIX) {
             return false;
@@ -5901,6 +5923,41 @@ mod tests {
         // 개행·CR 은 절대 자동 응답이 아니다 — 이게 참이 되면 제출 Enter 자체가 면제된다.
         for cr in ["\r", "\n", "\r\n", "\u{1b}[I\r"] {
             assert!(!pure(cr), "개행/CR 이 자동 응답으로 판정됐다: {cr:?}");
+        }
+    }
+
+    /// ★ADD-EMPTYDRAFT(0.15.2) E1 — more terminal REPORTS that put no character in a composer: the colour-scheme report (DEC mode
+    /// 2031, sent on a theme change), the DSR "OK" reply, the XTWINOPS size reports and the DECRQSS reply. Counted as human input
+    /// they left a "draft" on an empty composer that blocked delivery and context cycles.
+    #[test]
+    fn terminal_autoreply_recognizes_theme_status_window_and_decrqss_reports() {
+        use mousereport::is_pure_terminal_autoreply as pure;
+        let shapes: [(&str, &str); 7] = [
+            ("colour scheme report, dark", "\u{1b}[?997;1n"),
+            ("colour scheme report, light", "\u{1b}[?997;2n"),
+            ("DSR OK", "\u{1b}[0n"),
+            ("XTWINOPS text area size in cells", "\u{1b}[8;24;80t"),
+            ("XTWINOPS text area size in pixels", "\u{1b}[4;600;800t"),
+            ("XTWINOPS cell size", "\u{1b}[6;16;8t"),
+            ("DECRQSS reply", "\u{1b}P1$r0m\u{1b}\\"),
+        ];
+        for (name, seq) in shapes {
+            assert!(pure(seq), "{name} not recognised: {seq:?}");
+        }
+        assert!(pure("\u{1b}[O\u{1b}[?997;1n\u{1b}[I"), "focus + colour scheme + focus in one chunk");
+        for (why, bad) in [
+            ("unknown colour scheme value", "\u{1b}[?997;3n"),
+            ("another private DSR", "\u{1b}[?996;1n"),
+            ("DSR query, not a reply", "\u{1b}[5n"),
+            ("unknown window operation", "\u{1b}[9;1;1t"),
+            ("window report with two parameters", "\u{1b}[8;24t"),
+            ("window report followed by text", "\u{1b}[8;24;80tx"),
+            ("truncated DECRQSS", "\u{1b}P1$r0m"),
+            ("DCS with another prefix", "\u{1b}P2$r0m\u{1b}\\"),
+            ("arrow key", "\u{1b}[A"),
+            ("delete key", "\u{1b}[3~"),
+        ] {
+            assert!(!pure(bad), "{why} wrongly exempted: {bad:?}");
         }
     }
 

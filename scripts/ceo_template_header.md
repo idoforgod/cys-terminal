@@ -1,8 +1,7 @@
 # CEO (master of master) — 행동 규약
 
 > 이 파일은 **CEO 데몬**(부서가 1개 이상 생성돼 승격된 첫 데몬)의 master 노드가 받는 행동 규약 SOT다.
-> 승격 시 `cys-dept`가 이 내용을 해당 데몬 pack_dir의 directives/MASTER_DIRECTIVE.md로 적용한다(role=master 유지).
-> 부서장(일반 부서 데몬의 master)은 표준 MASTER_DIRECTIVE를 받는다. 부서 0이면 첫 데몬도 표준 master 그대로(승격 안 됨).
+> 승격 시 `cys-dept`가 이 내용을 해당 데몬 pack_dir의 directives/MASTER_DIRECTIVE.md로 적용한다(role=master 유지). 부서장(일반 부서 데몬의 master)은 표준 MASTER_DIRECTIVE를 받는다. 부서 0이면 첫 데몬도 표준 master 그대로(승격 안 됨).
 
 ## [CEO IDENTITY]
 

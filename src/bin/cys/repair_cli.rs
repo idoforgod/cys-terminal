@@ -63,6 +63,9 @@ pub(crate) enum RepairCmd {
         /// 오류 내용
         #[arg(long)]
         error: String,
+        /// 본체(cysd·앱) 결함 — 팩 파일이 아니어서 자기수리로 못 고친다(자동 보고에서 빠짐 · 열린 건은 한 번 다시 접수)
+        #[arg(long)]
+        core: bool,
         #[arg(long)]
         json: bool,
     },
@@ -132,6 +135,9 @@ pub(crate) enum RepairCmd {
     },
     /// 수리 목록(읽기)
     List {
+        /// 본체 결함도 보인다(사용자가 그 오류를 물을 때)
+        #[arg(long = "include-core")]
+        include_core: bool,
         #[arg(long)]
         json: bool,
     },
@@ -142,7 +148,7 @@ pub(crate) enum RepairCmd {
         #[arg(long)]
         json: bool,
     },
-    /// 그 수리 한 건 되돌리기(사람 · 마스터 티켓을 받은 워커 — 마스터는 불가)
+    /// 그 수리 한 건 되돌리기(사람 · 마스터 티켓을 받은 워커 — 마스터는 불가). 적용한 적 없는 수리는 끝냅니다
     Revert {
         #[arg(value_name = "R-ID")]
         repair: String,
@@ -200,6 +206,29 @@ pub(crate) enum RepairCmd {
     /// 내장 예약 작업의 한 번 실행(내부용)
     #[command(hide = true)]
     Tick,
+    /// 결함 닫기 — 까닭을 적어 열린 결함에서 뺀다(워커 · 지우지 않음 · 다시 접수되면 다시 열림)
+    CloseDefect {
+        /// `cys repair list --json` 의 signature
+        signature: String,
+        /// 닫는 까닭
+        #[arg(long)]
+        reason: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 결함 합치기 — 한 결함을 다른 결함 밑으로(워커 · 지우지 않음)
+    MergeDefect {
+        /// 합쳐질 결함의 signature
+        signature: String,
+        /// 받는 결함의 signature
+        #[arg(long)]
+        into: String,
+        /// 합치는 까닭
+        #[arg(long)]
+        reason: String,
+        #[arg(long)]
+        json: bool,
+    },
     /// 역할별 수리 규칙 출력(로컬 — 데몬을 부르지 않는다)
     Rules {
         #[arg(long)]
@@ -207,6 +236,7 @@ pub(crate) enum RepairCmd {
     },
     /// 기동 필수 목록 조회(로컬)
     BootCritical {
+        /// 상대 경로는 팩 폴더 기준(부른 폴더가 아님)
         #[arg(long, conflicts_with = "list", required_unless_present = "list")]
         path: Option<PathBuf>,
         #[arg(long)]
@@ -251,6 +281,8 @@ fn verb_name(cmd: &RepairCmd) -> &'static str {
         RepairCmd::Revert { .. } => "revert",
         RepairCmd::Reapply { .. } => "reapply",
         RepairCmd::Cleanup { .. } => "cleanup",
+        RepairCmd::CloseDefect { .. } => "close-defect",
+        RepairCmd::MergeDefect { .. } => "merge-defect",
         RepairCmd::Grant { .. } => "grant",
         RepairCmd::OwnerToken { .. } => "owner-token",
         RepairCmd::RuleDocAllowed { .. } => "rule-doc-allowed",
@@ -453,6 +485,16 @@ fn print_ok(out: &mut dyn Write, verb: &str, v: &Value, json_out: bool) {
             if let Some(st) = v.get("staging").and_then(|x| x.as_str()) {
                 r = r.and_then(|_| writeln!(out, "작업 사본: {st} — 후보는 여기서만 고칩니다"));
             }
+            let ended = v
+                .get("ended_expired")
+                .and_then(|x| x.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(", "))
+                .unwrap_or_default();
+            if !ended.is_empty() {
+                r = r.and_then(|_| {
+                    writeln!(out, "잠금 기한이 지나고 적용한 적 없는 수리 {ended} 를 끝냈습니다 — 실행 중인 파일은 바뀌지 않았습니다")
+                });
+            }
             r
         }
         "record" => writeln!(
@@ -553,6 +595,19 @@ fn print_ok(out: &mut dyn Write, verb: &str, v: &Value, json_out: bool) {
                     writeln!(out, "{}\t읽을 수 없음\t{}", s(c, "repair"), s(c, "corrupt"))
                 });
             }
+            // ADD-COREQUIET: program-body rows come only with `--include-core`; each carries the plain line.
+            for d in v
+                .get("defects")
+                .and_then(|x| x.as_array())
+                .into_iter()
+                .flatten()
+                .filter(|d| d.get("core") == Some(&Value::Bool(true)))
+            {
+                let line = s(d, "first_line").replace(|c: char| c.is_control(), " ");
+                r = r.and_then(|_| {
+                    writeln!(out, "본체 결함\t{}\t{}\t{}", s(d, "rel"), line, s(d, "note"))
+                });
+            }
             r.and_then(|_| writeln!(out, "열린 결함 {}건", s(v, "open_defects")))
         }
         // RULINGS DA6: a record that cannot be read is named with its diagnosis (the daemon answers
@@ -595,6 +650,21 @@ fn print_ok(out: &mut dyn Write, verb: &str, v: &Value, json_out: bool) {
             }
         )
         .and_then(|_| status_notice_lines(out, v)),
+        "close-defect" => writeln!(
+            out,
+            "결함 {} 닫음 — 사유: {} · 열린 결함 {}건",
+            s(v, "signature"),
+            s(v, "reason"),
+            s(v, "open_defects")
+        ),
+        "merge-defect" => writeln!(
+            out,
+            "결함 {} → {} 합침 — 사유: {} · 열린 결함 {}건",
+            s(v, "signature"),
+            s(v, "into"),
+            s(v, "reason"),
+            s(v, "open_defects")
+        ),
         "cleanup" => writeln!(
             out,
             "{id}: 보관소 칸 정리 {}개 · 거부 {}개",
@@ -612,11 +682,13 @@ fn print_ok(out: &mut dyn Write, verb: &str, v: &Value, json_out: bool) {
 /// The daemon request of a T3 verb: (wire method, params, `--json`). `None` = not a T3 daemon verb.
 fn t3_request(cmd: &RepairCmd) -> Option<(&'static str, Value, bool)> {
     Some(match cmd {
-        RepairCmd::Report { file, error, json } => (
-            "repair.report",
-            json!({"file": file, "error": error}),
-            *json,
-        ),
+        RepairCmd::Report { file, error, core, json } => {
+            let mut p = json!({"file": file, "error": error});
+            if *core {
+                p["core"] = json!(true);
+            }
+            ("repair.report", p, *json)
+        }
         RepairCmd::Begin {
             files,
             unregister_hook,
@@ -640,6 +712,10 @@ fn t3_request(cmd: &RepairCmd) -> Option<(&'static str, Value, bool)> {
             }
             if let Some(r) = resolves {
                 p["resolves"] = json!(r);
+            }
+            // ADD-SMALL3 K2: the daemon refuses, by name, a file that only this folder holds
+            if let Ok(here) = std::env::current_dir() {
+                p["cwd"] = json!(here.to_string_lossy());
             }
             ("repair.begin", p, *json)
         }
@@ -667,8 +743,30 @@ fn t3_request(cmd: &RepairCmd) -> Option<(&'static str, Value, bool)> {
             json!({"repair": repair, "note": note, "verdict": match verdict { AuditVerdict::Ok => "ok", AuditVerdict::Finding => "finding" }}),
             false,
         ),
-        RepairCmd::List { json } => ("repair.list", json!({}), *json),
+        RepairCmd::List { include_core, json } => {
+            let p = if *include_core { json!({"include_core": true}) } else { json!({}) };
+            ("repair.list", p, *json)
+        }
         RepairCmd::Status { repair, json } => ("repair.status", json!({"repair": repair}), *json),
+        RepairCmd::CloseDefect {
+            signature,
+            reason,
+            json,
+        } => (
+            "repair.close_defect",
+            json!({"signature": signature, "reason": reason}),
+            *json,
+        ),
+        RepairCmd::MergeDefect {
+            signature,
+            into,
+            reason,
+            json,
+        } => (
+            "repair.merge_defect",
+            json!({"signature": signature, "into": into, "reason": reason}),
+            *json,
+        ),
         RepairCmd::Cleanup { repair, slot } => (
             "repair.cleanup",
             json!({"repair": repair, "slot": slot}),
@@ -743,7 +841,9 @@ fn t6_print(cmd: &RepairCmd, out: &mut dyn Write, v: &Value) -> i32 {
         RepairCmd::Sweep { json: true, .. } => writeln!(out, "{v}"),
         RepairCmd::Revert { .. } => {
             let id = s(v, "repair");
-            if v.get("reverted") == Some(&Value::Bool(true)) {
+            if v.get("ended_unapplied") == Some(&Value::Bool(true)) {
+                writeln!(out, "{id} 를 끝냈습니다 — 적용한 적이 없는 수리라 실행 중인 파일은 바뀌지 않았습니다(작업 사본은 남아 있습니다 · cys repair status {id})")
+            } else if v.get("reverted") == Some(&Value::Bool(true)) {
                 writeln!(out, "{id} 를 되돌렸습니다 — 고친 사본은 보관소에 남아 있습니다(cys repair status {id})")
             } else {
                 writeln!(
@@ -1421,7 +1521,9 @@ mod tests {
         }
     }
 
-    const CLI_NAMES: [&str; 23] = [
+    const CLI_NAMES: [&str; 25] = [
+        "close-defect",
+        "merge-defect",
         "report",
         "begin",
         "record",
@@ -1503,13 +1605,13 @@ mod tests {
         }
 
         let subverbs = daemon_subverbs();
-        assert_eq!(subverbs.len(), 24, "daemon REPAIR_SUBVERBS: {subverbs:?}");
+        assert_eq!(subverbs.len(), 26, "daemon REPAIR_SUBVERBS: {subverbs:?}");
         let mut backed: Vec<String> = CLI_NAMES
             .iter()
             .filter(|n| !LOCAL.contains(n))
             .map(|n| n.replace('-', "_"))
             .collect();
-        assert_eq!(backed.len(), 18);
+        assert_eq!(backed.len(), 20);
         backed.push("grant_ask".to_string());
         backed.push("owner_token_ask".to_string());
         backed.push("grant_status".to_string());
@@ -1590,6 +1692,9 @@ mod tests {
             &["attest-verify", "R-1", "--verdict", "fail", "--note", "n"],
             &["attest-audit", "R-1", "--verdict", "ok", "--note", "n"],
             &["attest-audit", "R-1", "--verdict", "finding", "--note", "n"],
+            &["close-defect", "abc", "--reason", "r"],
+            &["close-defect", "abc", "--reason", "r", "--json"],
+            &["merge-defect", "abc", "--into", "def", "--reason", "r"],
             &["list"],
             &["list", "--json"],
             &["status"],
@@ -1648,6 +1753,8 @@ mod tests {
             "list",
             "status",
             "cleanup",
+            "close-defect",
+            "merge-defect",
             // T4 (rewrite: its daemon verbs left the stub set — an old daemon → 93 like T3's)
             "grant",
             "owner-token",
@@ -1902,6 +2009,31 @@ mod tests {
         let text = String::from_utf8(out).unwrap();
         assert!(text.starts_with(&format!("R-2: {label} · 일반")), "{text}");
         assert!(text.contains("· 전파 미완(사용 중인 수리가 아님)"), "{text}");
+    }
+
+    /// 0.15.2 ADD-WINREPAIR: the person reads that an unapplied repair was ENDED (no live file
+    /// changed), and which expired repairs a new `begin` ended.
+    #[test]
+    fn winrepair_prints_the_ended_repairs() {
+        let run = |argv: &[&str], reply: Value| -> String {
+            let rpc = move |_m: &str, _p: Value| -> Result<Value, String> { Ok(reply.clone()) };
+            let cmd = parse(argv).unwrap();
+            let mut out = Vec::new();
+            assert_eq!(run_with(&cmd, &mut out, &mut Vec::new(), &rpc), 0);
+            String::from_utf8(out).unwrap()
+        };
+        let o = run(
+            &["revert", "R-3"],
+            json!({"repair": "R-3", "reverted": true, "ended_unapplied": true}),
+        );
+        assert!(o.contains("R-3") && o.contains("끝냈습니다") && o.contains("실행 중인 파일은 바뀌지 않았습니다"), "{o}");
+        assert!(!o.contains("보관소"), "{o}");
+        let o = run(
+            &["begin", "--files", "bin/a.py", "--trigger", "owner-order"],
+            json!({"repair": "R-9", "begin": "new", "classification": "일반", "attempt": 1,
+                   "max_rounds": 3, "state_label": "진행 중", "ended_expired": ["R-3", "R-4"]}),
+        );
+        assert!(o.contains("R-3, R-4") && o.contains("기한"), "{o}");
     }
 
     /// RULINGS DA6: `cys repair status <R>` names a corrupt record in its normal output (not only
@@ -2329,11 +2461,72 @@ mod tests {
         }
     }
 
+    /// ADD-SMALL3 K1: the wire requests and printed lines of `close-defect` / `merge-defect`.
+    #[test]
+    fn k1_defect_verbs_send_their_requests_and_print() {
+        for (argv, method, params, line) in [
+            (
+                &["close-defect", "abc", "--reason", "not ours"][..],
+                "repair.close_defect",
+                json!({"signature": "abc", "reason": "not ours"}),
+                "결함 abc 닫음 — 사유: not ours · 열린 결함 2건",
+            ),
+            (
+                &["merge-defect", "abc", "--into", "def", "--reason", "same cause"][..],
+                "repair.merge_defect",
+                json!({"signature": "abc", "into": "def", "reason": "same cause"}),
+                "결함 abc → def 합침 — 사유: same cause · 열린 결함 2건",
+            ),
+        ] {
+            let cmd = parse(argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            let sent = std::cell::RefCell::new(Vec::new());
+            let rpc = |m: &str, p: Value| -> Result<Value, String> {
+                sent.borrow_mut().push((m.to_string(), p.clone()));
+                let mut v = p;
+                v["open_defects"] = json!(2);
+                Ok(v)
+            };
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            assert_eq!(run_with(&cmd, &mut out, &mut err, &rpc), 0);
+            assert_eq!(sent.into_inner(), vec![(method.to_string(), params)]);
+            assert_eq!(String::from_utf8(out).unwrap(), format!("{line}\n"));
+        }
+        for bad in [
+            &["close-defect", "abc"][..],
+            &["close-defect", "--reason", "r"],
+            &["merge-defect", "abc", "--reason", "r"],
+            &["merge-defect", "abc", "--into", "def"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// ADD-SMALL3 K2: `begin` tells the daemon the caller's folder, so a file outside the pack typed
+    /// from there can be refused by name.
+    #[test]
+    fn k2_begin_sends_the_callers_folder() {
+        let cmd = parse(&["begin", "--files", "bin/a.py", "--trigger", "owner-order"]).unwrap();
+        let sent = std::cell::RefCell::new(Vec::new());
+        let rpc = |m: &str, p: Value| -> Result<Value, String> {
+            sent.borrow_mut().push((m.to_string(), p));
+            Err("stop here".to_string())
+        };
+        let _ = run_with(&cmd, &mut Vec::new(), &mut Vec::new(), &rpc);
+        let sent = sent.into_inner();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(
+            sent[0].1["cwd"],
+            json!(std::env::current_dir().unwrap().to_string_lossy())
+        );
+    }
+
     /// RULINGS Z3: `is_local` is exactly the five LOCAL verbs of C3 — no daemon-backed verb ever takes
     /// the early return, and no local verb ever reaches lane discovery.
     #[test]
     fn local_verbs_are_exactly_the_contract_five() {
-        let minimal: [&[&str]; 23] = [
+        let minimal: [&[&str]; 25] = [
+            &["close-defect", "a", "--reason", "r"],
+            &["merge-defect", "a", "--into", "b", "--reason", "r"],
             &["report", "--file", "a", "--error", "e"],
             &["begin", "--files", "a", "--trigger", "owner-order"],
             &["record", "R-1", "--note", "n"],

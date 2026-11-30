@@ -145,6 +145,32 @@ def body_count(d):
     return rd(os.path.join(d, "mark")).count("BODY-RAN")
 
 
+# The launcher's 1 s deadline is counted in sleep ticks (0.01, 0.02, 0.03, 0.04, then 0.1 s - 13 `sleep` spawns), so on a
+# loaded host it stretches: the 0.15.2 dry run measured 3.01-3.14 s against the old fixed `el < 3.0` (RCF-3/RCF-4a/NZ-3/
+# DL-1b red on plain v0.15.1). The bound below keeps the old 2.0 s margin but replaces the nominal 1 s with that same
+# schedule timed on this host right before and after the row. The slow child lives SLOW_CHILD s, so a launcher that waited
+# for it cannot pass; a bound that reaches the child's life fails the row instead of passing it.
+SLOW_CHILD = 8
+
+
+def deadline_ticks_here():
+    t0 = time.monotonic()
+    subprocess.run(["sh", "-c", "sleep 0.01; sleep 0.02; sleep 0.03; sleep 0.04" + "; sleep 0.1" * 9],
+                   check=True, timeout=60)
+    return time.monotonic() - t0
+
+
+def timed_deadline_row(fn):
+    """fn() -> (..., el). Returns fn's result plus (ok, detail) for the deadline bound."""
+    c0 = deadline_ticks_here()
+    res = fn()
+    ticks = (c0 + deadline_ticks_here()) / 2
+    el = res[-1]
+    bound = ticks + 2.0
+    ok = el < bound < SLOW_CHILD
+    return res, ok, "%.2fs < deadline ticks here %.2fs + 2.0s (child %ds)" % (el, ticks, SLOW_CHILD)
+
+
 root = tempfile.mkdtemp()
 try:
     # ─── [C0 실험실 타당성] ───
@@ -236,20 +262,22 @@ try:
         # ───────── RCF-3: 낡은 RCF + 느린 자식 → 시한이 선다 ─────────
         d, hooks, binp, state, env = lab(root, "rcf3", wrap=())
         os.makedirs(state, exist_ok=True)
-        r, el = run_pre(hooks, env, 'printf 6 > "$CYS_STATE_DIR/hook-input-7-$$.json.rc"',
-                        STUB_RC=6, STUB_PRE="slow", STUB_SLOW=4, CYS_HOOK_INPUT_DEADLINE_S=1)
-        check("RCF-3 낡은 RCF + 느린 자식(4s) → 시한(1s)에 지연 고지 · 본체 0 · 무기한 대기 없음",
-              NOTE in r.stdout and el < 3.0 and body_count(d) == 0 and r.returncode == 0,
-              "%.2fs %r" % (el, r.stdout[:100]))
+        (r, el), ok, why = timed_deadline_row(lambda: run_pre(
+            hooks, env, 'printf 6 > "$CYS_STATE_DIR/hook-input-7-$$.json.rc"',
+            STUB_RC=6, STUB_PRE="slow", STUB_SLOW=SLOW_CHILD, CYS_HOOK_INPUT_DEADLINE_S=1))
+        check("RCF-3 낡은 RCF + 느린 자식(8s) → 시한(1s)에 지연 고지 · 본체 0 · 무기한 대기 없음",
+              NOTE in r.stdout and ok and body_count(d) == 0 and r.returncode == 0,
+              "%s %r" % (why, r.stdout[:100]))
 
         # ───────── RCF-4: **늦은 기록자**(선제거 뒤에 남의 6 이 도착) ─────────
         #   a) 이번 자식이 느리다 → 시한에 T2-2 로 닫힌다(무상한 wait 로 막히지 않는다 · 남의 6 을 소비하지 않는다).
         d, hooks, binp, state, env = lab(root, "rcf4a", wrap=())
-        r, el = run_pre(hooks, env, LATE_WRITER % "0.2", STUB_RC=6, STUB_PRE="slow", STUB_SLOW=4,
-                        CYS_HOOK_INPUT_DEADLINE_S=1)
-        check("RCF-4a 늦은 기록자 + 느린 자식(4s) → 시한(1s)에 지연 고지 · 본체 0 · 남의 값 무소비",
-              NOTE in r.stdout and el < 3.0 and body_count(d) == 0 and r.returncode == 0,
-              "%.2fs %r" % (el, r.stdout[:100]))
+        (r, el), ok, why = timed_deadline_row(lambda: run_pre(
+            hooks, env, LATE_WRITER % "0.2", STUB_RC=6, STUB_PRE="slow", STUB_SLOW=SLOW_CHILD,
+            CYS_HOOK_INPUT_DEADLINE_S=1))
+        check("RCF-4a 늦은 기록자 + 느린 자식(8s) → 시한(1s)에 지연 고지 · 본체 0 · 남의 값 무소비",
+              NOTE in r.stdout and ok and body_count(d) == 0 and r.returncode == 0,
+              "%s %r" % (why, r.stdout[:100]))
         #   b) 이번 자식이 시한 안에 rc0 으로 끝난다 → 이번 값(0)으로 본체 1회(남의 6 으로 프롬프트를 버리지 않는다).
         d, hooks, binp, state, env = lab(root, "rcf4b", wrap=())
         r, el = run_pre(hooks, env, LATE_WRITER % "0.2", STUB_RC=0, STUB_PRE="slow", STUB_SLOW="1.2")
@@ -314,19 +342,21 @@ try:
             check("NZ-2 비회수 셸 모형 · rc6 → 본문 0 · 고지 없음 · 시한 전 종료",
                   body_count(d) == 0 and NOTE not in r.stdout and r.returncode == 0 and el < 2.0,
                   "%.2fs body=%d %r" % (el, body_count(d), r.stdout[:100]))
-            d, r, el = run_nz("nz3", STUB_RC=6, STUB_PRE="slow", STUB_SLOW=4, CYS_HOOK_INPUT_DEADLINE_S=1)
-            check("NZ-3 비회수 셸 모형 · 느린 자식(4s) → 시한(1s)에 지연 고지 · 본문 0(회수 호출이 시한을 늘리지 않는다)",
-                  NOTE in r.stdout and body_count(d) == 0 and el < 3.0 and r.returncode == 0,
-                  "%.2fs %r" % (el, r.stdout[:100]))
+            (d, r, el), ok, why = timed_deadline_row(lambda: run_nz(
+                "nz3", STUB_RC=6, STUB_PRE="slow", STUB_SLOW=SLOW_CHILD, CYS_HOOK_INPUT_DEADLINE_S=1))
+            check("NZ-3 비회수 셸 모형 · 느린 자식(8s) → 시한(1s)에 지연 고지 · 본문 0(회수 호출이 시한을 늘리지 않는다)",
+                  NOTE in r.stdout and body_count(d) == 0 and ok and r.returncode == 0,
+                  "%s %r" % (why, r.stdout[:100]))
         else:
             print("SKIP NZ 비회수 셸 모형 — bash 부재(검사 수에 넣지 않음)")
 
         # ───────── DL-1: 데드라인 초과 = 비동기 계속(T2-2) — 1/100초 회계에서도 시한 유지 ─────────
         d, hooks, binp, state, env = lab(root, "dl1", wrap=())
-        r, el = run(hooks, env, STUB_PRE="slow", STUB_SLOW=4, STUB_RC=6, CYS_HOOK_INPUT_DEADLINE_S=1)
+        (r, el), ok, why = timed_deadline_row(lambda: run(
+            hooks, env, STUB_PRE="slow", STUB_SLOW=SLOW_CHILD, STUB_RC=6, CYS_HOOK_INPUT_DEADLINE_S=1))
         check("DL-1a 시한 1s 초과 → 지연 고지 1줄 · 본체 0회 · exit 0",
               r.returncode == 0 and body_count(d) == 0 and r.stdout.count(NOTE) == 1, repr((r.stdout[:160], body_count(d))))
-        check("DL-1b 시한을 지킨다(0.9s ≤ 경과 < 3.0s · 자식 4s)", 0.9 <= el < 3.0, "%.2fs" % el)
+        check("DL-1b 시한을 지킨다(0.9s ≤ 경과 < 이 기계의 시한 틱 + 2.0s · 자식 8s)", 0.9 <= el and ok, why)
 
     # ───────── WIN-1·2: Windows 모사(가짜 cygpath) — 종전 ⑥ 거동 그대로 ─────────
     d, hooks, binp, state, env = lab(root, "win1", msys=True)

@@ -273,6 +273,22 @@
     "harness": true
    },
    "why": "★HARNESS_SCAN_MAX_CHARS(5MB) 초과 — 통과시키지 않고 앞 200,000자로 판정한다(프리픽스 판정). 8MB 전문에 대한 residual/free_meaningful 은 계약면에 두지 않는다(비용)"
+  },
+  {
+   "name": "L0-client-autocont-exact",
+   "text": "Your claude.ai usage limit has reset. Continue the task you were working on when the limit was reached; do not repeat work that is already complete.",
+   "expect": {
+    "harness": true
+   },
+   "why": "INTEG-MISSION-AUTOCONT: the Claude Code client's own auto-continuation prompt, whole text = javis_open_orders HARNESS_EXACT - machine text (lanes 5, 7, 10, 13 took it as a mission)"
+  },
+  {
+   "name": "L0-client-autocont-then-owner-line",
+   "text": "Your claude.ai usage limit has reset. Continue the task you were working on when the limit was reached; do not repeat work that is already complete.\n보고서 3장을 다시 써라.",
+   "expect": {
+    "harness": false
+   },
+   "why": "INTEG-MISSION-AUTOCONT: an owner line after the client text is the owner's - layer 0 must not fold the prompt"
   }
  ],
  "layer0c": [
@@ -1717,6 +1733,38 @@
     "mission": "릴리스 게이트를 통과시켜라."
    },
    "why": "선언이 없어도 임무는 임무다 — 선언 존재를 임무의 전제로 삼지 않는다"
+  },
+  {
+   "name": "ME-client-autocont-exact",
+   "text": "Your claude.ai usage limit has reset. Continue the task you were working on when the limit was reached; do not repeat work that is already complete.",
+   "expect": {
+    "mission": null
+   },
+   "why": "INTEG-MISSION-AUTOCONT: the client text alone leaves no owner clause"
+  },
+  {
+   "name": "ME-client-autocont-then-owner-line",
+   "text": "Your claude.ai usage limit has reset. Continue the task you were working on when the limit was reached; do not repeat work that is already complete.\n보고서 3장을 다시 써라.",
+   "expect": {
+    "mission": "보고서 3장을 다시 써라."
+   },
+   "why": "INTEG-MISSION-AUTOCONT: a first line that is exactly the client text is dropped - the owner line is the mission"
+  },
+  {
+   "name": "ME-client-autocont-quoted-in-owner-line",
+   "text": "이 줄이 왜 임무가 됐나: \"Your claude.ai usage limit has reset. Continue the task you were working on when the limit was reached; do not repeat work that is already complete.\" - 원인을 찾아라.",
+   "expect": {
+    "mission": "이 줄이 왜 임무가 됐나: \"Your claude. ai usage limit has reset. Continue the task you were working on when the limit was reached; do not repeat work that is already complete. \" - 원인을 찾아라."
+   },
+   "why": "INTEG-MISSION-AUTOCONT: the client text quoted inside an owner line stays the owner's (nothing dropped)"
+  },
+  {
+   "name": "ME-contine-alone",
+   "text": "contine",
+   "expect": {
+    "mission": "contine"
+   },
+   "why": "INTEG-MISSION-AUTOCONT cell (c): 'contine' alone is an owner order in the open-items unit - here a mission"
   }
  ]
 }

@@ -545,6 +545,15 @@ jobs:
           #   이 두 줄에도 `if:` 를 달지 마라.
           cargo_filter_count --lib claude_tui::
           CYS_PACK_DIR="$(mktemp -d)" cargo test --lib claude_tui:: -- --test-threads=1
+          # ★0.15.2 INTEG-CIROWS3 (AUTOCONT, ruling C): the two new mission-gate tests - the Rust client-autocont table equals
+          #   the python open-orders dict, and the Rust extractor matches the python corpus - run blocking here by NAME (the
+          #   rest of mission_gate:: has never run on Windows; not widened in this patch). Both read pack files through
+          #   CARGO_MANIFEST_DIR + Path::join; the repo pins LF (.gitattributes). Read, not measured on Windows.
+          #   SLOT rust-safeio (INTEG-RUST-SAFEIO): its new lib tests get their named Windows runs here when it lands.
+          cargo_filter_count --lib mission_gate::tests::client_autocont_table_equals_the_open_orders_dict
+          CYS_PACK_DIR="$(mktemp -d)" cargo test --lib mission_gate::tests::client_autocont_table_equals_the_open_orders_dict -- --test-threads=1
+          cargo_filter_count --lib mission_gate::tests::mission_extract_matches_python_corpus
+          CYS_PACK_DIR="$(mktemp -d)" cargo test --lib mission_gate::tests::mission_extract_matches_python_corpus -- --test-threads=1
 
       # ★D5 env 게이트의 Windows 파이프라인 실기 검증 (v0.14 품질 라인 · 적대검증 2R major 수리).
       #
@@ -1365,6 +1374,63 @@ jobs:
           cargo_filter_count --bin cys-app close_surface_tests::
           grep -Fqx 'close_surface_tests::s6_close_denial_retains_actual_attachment: test' "$s6_list"
           CYS_PACK_DIR="$(mktemp -d)" cargo test --bin cys-app close_surface_tests:: -- --test-threads=1
+
+      # ★0.15.2 INTEG-CIROWS (integration test item 5: Windows CI for the new tests of every unit). The 0.15.2 pack tests that
+      #   can run on Windows run here with the runner's python 3.12 (job env PYTHONUTF8=1, like every python step of this job);
+      #   the POSIX-only ones are NAMED with the construct that binds them - never silently. The split is READ from the
+      #   sources, NOT measured on Windows before this step's first run: a red here is a Windows defect or a missing guard in
+      #   that test - fix it, or move the file to the skip list WITH its reason. Both counts are pinned below.
+      - name: 0.15.2 new pack tests - Windows map (blocking · POSIX-only ones named with their reason)
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          set -uo pipefail
+          ran=0; failed=0; skipped=0
+          # the four safe-io tests run too: test_safe_io guards its POSIX cases (the helper's Windows branch is tested on
+          #   fake stat objects), test_safe_io_census is a text census, test_safeio_s1_restore prints its own named SKIP on
+          #   Windows, test_safeio_s1_taskgraph skips its FIFO class (skipUnless mkfifo) - read, not measured on Windows.
+          # ★INTEG-CIROWS3: + test_rules_13b_placed / 13c_pins / 13c_release (text checks, no subprocess), test_inject_context_size
+          #   (prints its own named SKIP on Windows: bash hook), test_safeio_hotpath (its only class skips on nt: FIFO, symlink,
+          #   hard link), test_mission_harness_filter (runs javis_mission.py record/path/status; no POSIX-only construct) - read,
+          #   not measured on Windows. test_rules_13c_release: green on macOS at 3d658a4f (the R-14 fix is in).
+          # ★WINMAP-FIX: POSIX-only cases carry a named skip, and cases whose Windows answer is designed (safe-io refuses every
+          #   write: no plan file, no ledger row, phase-plan exit 1) assert that answer. Counted as run but skipping EVERY case on
+          #   Windows, so green says nothing about Windows for them: test_capgate_cso_brain, test_safeio_s1_taskgraph,
+          #   test_safeio_s1_restore, test_safeio_hotpath, test_inject_context_size. Checked only on macOS with a model of
+          #   Windows; the first real measurement is this step's first run.
+          for t in test_brief_lint_materials test_evalbox test_inject_budget test_smart_work_skill test_step_odds \
+                   test_capgate_cso_brain test_javis_taskgraph test_safe_io test_safe_io_census test_safeio_s1_restore \
+                   test_safeio_s1_taskgraph \
+                   test_rules_13b_placed test_rules_13c_pins test_rules_13c_release test_inject_context_size \
+                   test_safeio_hotpath test_mission_harness_filter; do
+            f="cysjavis-pack/bin/tests/$t.py"
+            [ -f "$f" ] || { echo "::error::test file missing: $f"; exit 1; }
+            echo "== $t (windows) =="
+            if CYS_PACK_DIR="$(mktemp -d)" python "$f"; then
+              ran=$((ran + 1))
+            else
+              failed=$((failed + 1)); echo "::error title=0.15.2 Windows map::$t failed on Windows"
+            fi
+          done
+          skip=(
+            "test_mgrloop.py|imports fcntl in its lock case and builds exec-bit stubs and symlinks, with no Windows guard"
+            "test_restore_card.py|runs hooks/restore-card.sh under sh, uses process groups (start_new_session, killpg SIGKILL) and fcntl"
+            "test_overseer.py|uses process groups (start_new_session), the pwd module (the passwd home) and symlinks"
+            "test_open_orders.py|runs hooks/owner-orders.sh under sh, uses process groups (start_new_session), exec-bit stubs and symlinks"
+            "test_context_invariants.py|javis_context_fold imports fcntl at module load; the store refuses a non-POSIX platform (exit 9)"
+            "ctxstore/run_inherited.py|the store refuses a non-POSIX platform (lane_key exit 9) and needs renameatx_np and clonefileat (macOS)"
+            "test_javis_home.py|its action-lock case imports fcntl and its folder cases use symlinks and POSIX modes (the module has Windows paths: msvcrt lock, Known Folder - not measured)"
+            "test_rules_13c_hooks.py|runs hooks/inject-context.sh and session-start.sh under bash with exec-bit stub CLIs (cys, ps, lsof) and symlinks, with no Windows guard"
+          )
+          for row in "${skip[@]}"; do
+            t="${row%%|*}"; why="${row#*|}"
+            [ -f "cysjavis-pack/bin/tests/$t" ] || { echo "::error::skip-listed file missing: $t"; exit 1; }
+            echo "SKIP (windows) $t - $why"
+            skipped=$((skipped + 1))
+          done
+          echo "0.15.2 Windows map: ran=$ran failed=$failed skipped=$skipped"
+          [ $((ran + failed)) -eq 17 ] && [ "$skipped" -eq 8 ] || { echo "::error::Windows map counts changed (run $((ran + failed)) of 17, skipped $skipped of 8)"; exit 1; }
+          [ "$failed" -eq 0 ]
 
       - name: Setup Bun (화면 검체용)
         uses: oven-sh/setup-bun@v2

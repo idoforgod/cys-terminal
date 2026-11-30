@@ -1130,8 +1130,8 @@ def render_text(rep):
                     "" if p is None else " · %d%% %s" % (p, "실측" if src == "measured" else "추정"),
                     "" if not n.get("ctx_fire_job") else " · 비동기 작업 %s" % n.get("ctx_fire_job"))
                 for n, fid, age, p, src in pending_ctx)
-            lines.append("  • ⚠ clear 통보 미집행 %d분+ 노드(컨텍스트 가드 판정): %s — CSO 가 `cys cycle-agent --fire <fire> "
-                         "--detach` 로 집행(손 집행도 --fire 필수 · 가드가 이미 끝난 사이클이면 87 로 건너뛴다)"
+            lines.append("  • ⚠ clear 통보 미집행 %d분+ 노드(컨텍스트 가드 판정): %s — CSO 가 `cys cycle-agent --fire <fire> --detach; echo \"rc=$?\"` "
+                         "로 집행(손 집행도 --fire 필수 · 가드가 이미 끝난 사이클이면 87 로 건너뛴다)"
                          % (CTX_FIRE_PENDING_ALERT_S // 60, roles))
         if high_ctx:
             roles = ", ".join("%s(%d%% %s)" % (n["role"], p, "실측" if src == "measured" else "추정")

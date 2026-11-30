@@ -1114,6 +1114,32 @@ def strip_harness_blocks(text):
     return _harness_strip(text)
 
 
+# INTEG-MISSION-AUTOCONT (head 605 ticket 2026-11-25, RULING C): the Claude Code client's own auto-continuation prompt is
+# machine text the client makes in-process - no daemon ledger row (layer 1), no label (layer 2), no marker tag (layer 0) -
+# and the gate took it as an owner mission (measured 2026-11-25 in the mission ledgers of lanes 5, 7, 10 and 13).
+# The table's owner is HARNESS_EXACT of the open-items unit (javis_open_orders). This module keeps its OWN copy - no
+# new boot start-path dependency on that unit (head ruling q2) - and test_mission_harness_filter.py (14z) compares the
+# two at test time; the Rust twin CLIENT_AUTOCONT_EXACT in src/mission_gate.rs is compared by a cargo test (RULING C).
+# Match on the captured bytes (the whole text or a whole first line), never on the clause split + join form.
+CLIENT_AUTOCONT_EXACT = (
+    "Your claude.ai usage limit has reset. Continue the task you were working on when the limit was reached; "
+    "do not repeat work that is already complete.",
+)
+CLIENT_AUTOCONT_REASON = ("the Claude Code client's own auto-continuation prompt (whole text = javis_open_orders "
+                          "HARNESS_EXACT) - machine text, not an owner mission")
+
+
+def drop_client_autocont_line(prompt):
+    """A first line that is exactly the client's auto-continuation prompt is machine text: drop it, so the owner's own
+    line(s) after it decide the mission. Only the whole text or a whole first line - the client text quoted inside an
+    owner line stays the owner's."""
+    p = (prompt or "").lstrip()
+    for t in CLIENT_AUTOCONT_EXACT:
+        if p.startswith(t) and p[len(t):len(t) + 1] in ("", "\n", "\r"):
+            return p[len(t):]
+    return prompt
+
+
 def harness_origin(prompt):
     """(bool, 사유) — 이 프롬프트가 harness·도구가 **프로세스 내부에서** 합성한 알림인가.
 
@@ -1133,6 +1159,8 @@ def harness_origin(prompt):
     p = prompt or ""
     if not p.strip():
         return False, ""
+    if p.strip() in CLIENT_AUTOCONT_EXACT:          # INTEG-MISSION-AUTOCONT: the whole text is the client's
+        return True, CLIENT_AUTOCONT_REASON
     # ⓪ 비용 상한(적대검증 ⑤ · 치명3 재설계): 초판은 상한 초과를 **무조건 오너 통과**시켜
     #   "길게 만들면 뚫린다"는 무제한 통과 게이트였다(실측: 정형 알림 2,000회 = 308,000자 →
     #   게이트 개방). 이제 상한은 5MB 이고, 넘더라도 **통과시키지 않고 앞부분으로 판정한다**.
@@ -1768,8 +1796,9 @@ def extract_mission(prompt, detect):
       ② 질의·인용절(QUESTION 매치) 제외        — "오늘 뭐부터 할까?" 는 **보고 요구**지 임무가 아니다
       ③ ack 단독절 제외                        — "응"·"ok"
       ④ 남은 문자수 < MISSION_MIN_CHARS → 임무 없음
+    A first line that is exactly the client's auto-continuation prompt is dropped first (INTEG-MISSION-AUTOCONT).
     """
-    clauses = split_clauses(prompt, detect)
+    clauses = split_clauses(drop_client_autocont_line(prompt), detect)
     kept, dropped = [], []
     for c in clauses:
         if detect.DECL_KO.search(c) or detect.DECL_EN.search(c):

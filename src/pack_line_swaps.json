@@ -1,0 +1,83 @@
+{
+ "_doc": "S1-BUG1 M47 (RULING-S1-BUG1-11/12): ONE-release line-exact swap for EDITED installs of the user-class directives. Each entry: a whole line byte-equal to `old` is replaced by `new`; nothing else is touched. Generated from git diff 67ff59c2 (v0.15.1) .. 8cf95cb9 (road-B tip) by worker-2, not typed by hand. `key` = the command span of `old` (used only to tell an edited line from an absent one in the notice). CARRY: empty `entries` in the release after 0.15.2.",
+ "table": "0.15.2",
+ "entries": [
+  {
+   "rel": "directives/CSO_DIRECTIVE.md",
+   "line_at_v0_15_1": 115,
+   "old": "  `python3 \"${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_resource_gate.py\" check`다",
+   "new": "  `python3 \"${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_resource_gate.py\" check; echo \"rc=$?\"`다",
+   "key": "python3 \"${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_resource_gate.py\" check"
+  },
+  {
+   "rel": "directives/CSO_DIRECTIVE.md",
+   "line_at_v0_15_1": 131,
+   "old": "| `context.threshold` | 노드 컨텍스트 60% 도달(데몬 결정론 발화 · clear 뒤에는 잰 수준 위로 자란 뒤에만 — 예외: 사이클 뒤 10분 안 또는 그 창 뒤 첫 보고로 가장자리(200K 85%) 이상에 닿으면(같은 세션이 두 번 연달아 닿아도 — 가장자리 보고는 잰 수준에 들지 않는다) 그 보고로 곧바로(자동 압축이 꺼진 좌석의 차단점 보호) · 압축 뒤 잰 수준이 88% 이상이면 최소 간격마다 · 이 가장자리·C 띠 복귀는 `context.edge_return` 으로 고리 회차 1·2·4·8…번째 오너 feed(24시간 공백 뒤 새로 셈 · 좌석당 24시간 ≤ 8건 — 데몬 세대 안의 수 · 가드 기록은 재기동 뒤 0부터) · `redelivery` 는 같은 통보의 재배달) | 핸드오프 집행 준비 — `cys cycle-agent --role <역할> --fire <id> --detach`(경보의 `fire=` · 저장→검증→clear→복원 — 데몬이 띄워 끝까지 붙들고 이 1콜은 곧바로 rc 89 접수로 돌아온다 · 결과는 `[cycle-result] … rc=N` 으로 네 큐에 한 번 · 여러 경보면 master·CEO 먼저 → 차단점까지 여유 작은 좌석 먼저 · §1-2 ⑦) 집행(§2) · exit 87 = 그 통보 뒤 사이클이 이미 끝남(재집행 금지 — `--detach` 에서는 네가 같은 통보를 이미 detach 로 집행해 88 밖 결과로 끝난 경우도) · exit 88 = 다른 집행자의 사이클이 진행 중(이미 처리됨이 아니다 — 턴을 끝낸다 · 그 사이클이 clear 전에 끝나면 오는 재배달에 같은 `--fire`). **master 본인 60%면 네가 개시 주체로 시점 판단·통보 → ack·검증 후 \"주인 대신\" `/clear` 집행**(self-clear는 코드+규칙 이중 차단·무응답 시 독립검증 후 조건부 집행 — §2) |",
+   "new": "| `context.threshold` | 노드 컨텍스트 60% 도달(데몬 결정론 발화 · clear 뒤에는 잰 수준 위로 자란 뒤에만 — 예외: 사이클 뒤 10분 안 또는 그 창 뒤 첫 보고로 가장자리(200K 85%) 이상에 닿으면(같은 세션이 두 번 연달아 닿아도 — 가장자리 보고는 잰 수준에 들지 않는다) 그 보고로 곧바로(자동 압축이 꺼진 좌석의 차단점 보호) · 압축 뒤 잰 수준이 88% 이상이면 최소 간격마다 · 이 가장자리·C 띠 복귀는 `context.edge_return` 으로 고리 회차 1·2·4·8…번째 오너 feed(24시간 공백 뒤 새로 셈 · 좌석당 24시간 ≤ 8건 — 데몬 세대 안의 수 · 가드 기록은 재기동 뒤 0부터) · `redelivery` 는 같은 통보의 재배달) | 핸드오프 집행 준비 — `cys cycle-agent --role <역할> --fire <id> --detach; echo \"rc=$?\"`(경보의 `fire=` · 저장→검증→clear→복원 — 데몬이 띄워 끝까지 붙들고 이 1콜은 곧바로 rc 89 접수로 돌아온다 · 결과는 `[cycle-result] … rc=N` 으로 네 큐에 한 번 · 여러 경보면 master·CEO 먼저 → 차단점까지 여유 작은 좌석 먼저 · §1-2 ⑦) 집행(§2) · exit 87 = 그 통보 뒤 사이클이 이미 끝남(재집행 금지 — `--detach` 에서는 네가 같은 통보를 이미 detach 로 집행해 88 밖 결과로 끝난 경우도) · exit 88 = 다른 집행자의 사이클이 진행 중(이미 처리됨이 아니다 — 턴을 끝낸다 · 그 사이클이 clear 전에 끝나면 오는 재배달에 같은 `--fire`). **master 본인 60%면 네가 개시 주체로 시점 판단·통보 → ack·검증 후 \"주인 대신\" `/clear` 집행**(self-clear는 코드+규칙 이중 차단·무응답 시 독립검증 후 조건부 집행 — §2) |",
+   "key": "cys cycle-agent --role <역할> --fire <id> --detach"
+  },
+  {
+   "rel": "directives/CSO_DIRECTIVE.md",
+   "line_at_v0_15_1": 269,
+   "old": "  자연어 진술은 근거가 아니다) ④집행은 `cys cycle-agent --role master --verifier worker --fire <경보의 fire=> --detach` **1콜**",
+   "new": "  자연어 진술은 근거가 아니다) ④집행은 `cys cycle-agent --role master --verifier worker --fire <경보의 fire=> --detach; echo \"rc=$?\"` **1콜**",
+   "key": "cys cycle-agent --role master --verifier worker --fire <경보의 fire=> --detach"
+  },
+  {
+   "rel": "directives/CSO_DIRECTIVE.md",
+   "line_at_v0_15_1": 309,
+   "old": "  (`python3 \"${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_orchestra.py\" check` — READY까지 재기동) —",
+   "new": "  (`python3 \"${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_orchestra.py\" check; echo \"rc=$?\"` — READY까지 재기동) —",
+   "key": "python3 \"${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_orchestra.py\" check"
+  },
+  {
+   "rel": "directives/CSO_DIRECTIVE.md",
+   "line_at_v0_15_1": 321,
+   "old": "  mtime — master 자연어 신뢰 금지·결정론) 후 `cys cycle-agent --role master --verifier worker --fire <경보의 fire=> --detach`로 주인",
+   "new": "  mtime — master 자연어 신뢰 금지·결정론) 후 `cys cycle-agent --role master --verifier worker --fire <경보의 fire=> --detach; echo \"rc=$?\"`로 주인",
+   "key": "cys cycle-agent --role master --verifier worker --fire <경보의 fire=> --detach"
+  },
+  {
+   "rel": "directives/MASTER_DIRECTIVE.md",
+   "line_at_v0_15_1": 138,
+   "old": "   `python3 \"${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_orchestra.py\" check`",
+   "new": "   `python3 \"${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_orchestra.py\" check; echo \"rc=$?\"`",
+   "key": "python3 \"${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_orchestra.py\" check"
+  },
+  {
+   "rel": "directives/MASTER_DIRECTIVE.md",
+   "line_at_v0_15_1": 144,
+   "old": "   `python3 \"${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_orchestra.py\" next-action` 으로",
+   "new": "   `python3 \"${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_orchestra.py\" next-action; echo \"rc=$?\"` 으로",
+   "key": "python3 \"${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_orchestra.py\" next-action"
+  },
+  {
+   "rel": "directives/MASTER_DIRECTIVE.md",
+   "line_at_v0_15_1": 341,
+   "old": "  `python3 \"${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_resource_gate.py\" check` 판정을 선행한다 —",
+   "new": "  `python3 \"${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_resource_gate.py\" check; echo \"rc=$?\"` 판정을 선행한다 —",
+   "key": "python3 \"${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_resource_gate.py\" check"
+  },
+  {
+   "rel": "directives/MASTER_DIRECTIVE.md",
+   "line_at_v0_15_1": 583,
+   "old": "  **`--detach` 로 부른다**: `cys cycle-agent --role <역할> --fire <경보의 fire=> --detach` 1콜은 곧바로 rc 89(접수)로 돌아오고 데몬이 끝까지 붙든다(신원 = 너 · 좌석당 단일 비행 — 네가 clear 돼도 끊기지 않는다 · 일반 좌석은 동시 2 · master·CEO·CSO 좌석은 따로 칸이 있어 워커 사이클 뒤에서 기다리지 않는다 — CSO 좌석 사이클도 이 1콜이다(CSO 는 너만 clear 한다)). 결과는 `[cycle-result] … rc=N` 으로 네 큐에 한 번 온다 — 그 rc 로 판정하고(0·86 완료 · 87·88 위와 같다 · 그 밖은 실패 — 결과 불명 = 재집행 금지 · 관측으로 확인), 그 전에는 대상에 메시지를 보내거나 같은 대상의 사이클을 다시 시작하지 않는다. detach 사이클은 CSO 의 clear 통보(6단계 ②)의 보류 사유가 아니다 — 곧바로 준비한다. 데몬이 `--detach` 를 모르면(rc 1) `--detach` 없이 **백그라운드로 실행한다**(`run_in_background: true`) — 전경 대기 금지(단일 전체 시한 570초 동안 네 턴이 멈춘다). 그 백그라운드 1콜 중 clear 통보에는 '사이클 진행 중(대상·시작 시각)'으로 회신하고 끝난 뒤 준비한다. 백그라운드 실행이 없는 CLI 만 예외로 도구 timeout 600000 전경 실행.",
+   "new": "  **`--detach` 로 부른다**: `cys cycle-agent --role <역할> --fire <경보의 fire=> --detach; echo \"rc=$?\"` 1콜은 곧바로 rc 89(접수)로 돌아오고 데몬이 끝까지 붙든다(신원 = 너 · 좌석당 단일 비행 — 네가 clear 돼도 끊기지 않는다 · 일반 좌석은 동시 2 · master·CEO·CSO 좌석은 따로 칸이 있어 워커 사이클 뒤에서 기다리지 않는다 — CSO 좌석 사이클도 이 1콜이다(CSO 는 너만 clear 한다)). 결과는 `[cycle-result] … rc=N` 으로 네 큐에 한 번 온다 — 그 rc 로 판정하고(0·86 완료 · 87·88 위와 같다 · 그 밖은 실패 — 결과 불명 = 재집행 금지 · 관측으로 확인), 그 전에는 대상에 메시지를 보내거나 같은 대상의 사이클을 다시 시작하지 않는다. detach 사이클은 CSO 의 clear 통보(6단계 ②)의 보류 사유가 아니다 — 곧바로 준비한다. 데몬이 `--detach` 를 모르면(rc 1) `--detach` 없이 **백그라운드로 실행한다**(`run_in_background: true`) — 전경 대기 금지(단일 전체 시한 570초 동안 네 턴이 멈춘다). 그 백그라운드 1콜 중 clear 통보에는 '사이클 진행 중(대상·시작 시각)'으로 회신하고 끝난 뒤 준비한다. 백그라운드 실행이 없는 CLI 만 예외로 도구 timeout 600000 전경 실행.",
+   "key": "cys cycle-agent --role <역할> --fire <경보의 fire=> --detach"
+  },
+  {
+   "rel": "directives/MASTER_DIRECTIVE.md",
+   "line_at_v0_15_1": 604,
+   "old": "     호출 예: `cys cycle-agent --role <산출자역할> --verifier worker --fire <경보의 fire=>` (`--fire` 가 있어야 데몬이 그 통보 뒤 사이클이 이미 끝났는지 판정한다 — 같은 경보의 재배달·끝난 사이클 뒤의 핸드셰이크 완료가 방금 복원된 master 를 다시 clear 하지 않는다). 규칙 4:",
+   "new": "     호출 예: `cys cycle-agent --role <산출자역할> --verifier worker --fire <경보의 fire=>; echo \"rc=$?\"` (`--fire` 가 있어야 데몬이 그 통보 뒤 사이클이 이미 끝났는지 판정한다 — 같은 경보의 재배달·끝난 사이클 뒤의 핸드셰이크 완료가 방금 복원된 master 를 다시 clear 하지 않는다). 규칙 4:",
+   "key": "cys cycle-agent --role <산출자역할> --verifier worker --fire <경보의 fire=>"
+  },
+  {
+   "rel": "directives/MASTER_DIRECTIVE.md",
+   "line_at_v0_15_1": 674,
+   "old": "  `python3 \"${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_orchestra.py\" gate-status --task \"<T>\"`",
+   "new": "  `python3 \"${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_orchestra.py\" gate-status --task \"<T>\"; echo \"rc=$?\"`",
+   "key": "python3 \"${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_orchestra.py\" gate-status --task \"<T>\""
+  }
+ ]
+}

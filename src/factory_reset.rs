@@ -136,7 +136,7 @@ const TEMP_SWEEP_PREFIX: [&str; 7] = [
 /// 격리하면 **앱 자신(cys.exe·cysd.exe·runtime/·resources/)을 언인스톨**해 버린다.
 /// → `~/.cys` 와 같은 교리를 적용한다: **알려진 상태 항목만** 격리하고 나머지(=설치본)는 보존.
 /// 놓친 상태 파일이 남는 것은 불편이지만, 앱을 옮기는 것은 복구 불능급 사고다(fail-safe 방향).
-const WIN_STATE_EXACT: [&str; 25] = [
+const WIN_STATE_EXACT: [&str; 27] = [
     "transcripts.db",
     "analytics.db",
     "channels.db",
@@ -174,6 +174,11 @@ const WIN_STATE_EXACT: [&str; 25] = [
     //   `.DELETE-LEDGER.jsonl.tmp` 도 상태로 분류된다(실측 · 격리는 이동이라 해가 작다 · 행동 핀에 박아 두었다).
     //   격리는 **이동이고 삭제가 아니다** — 감사 이력은 격리 폴더에 남고 새 설치에는 넘어가지 않는다.
     "DELETE-LEDGER.jsonl",
+    // S1-HOME FIX 1 (gemini r1 major 3 (2)): the owner's screen-record cap (A2, written by javis_home.py) and the record of
+    //   its one compaction (cysd recall.rs CAP_FILE / CAP_DONE_FILE) live in the daemon's state folder - on Windows the
+    //   install folder too, where only known names are moved. Unknown, a reset kept the old cap and the next daemon cut by it.
+    "recall-cap.json",
+    "recall-cap.done.json",
 ];
 
 /// 접두로 잡는 Windows 상태 항목(부서 슬러그 디렉토리·저널/스풀 디렉토리·손상 격리본).
@@ -267,7 +272,8 @@ pub struct ResetRoots {
     pub darwin_cache: Option<PathBuf>,
     /// std::env::temp_dir()
     pub temp: PathBuf,
-    /// 작업기억 워크스페이스 루트(CYS_ROOT 규약 기본 ~/Desktop/CYSjavis)
+    /// 작업기억 워크스페이스 루트 = the owner's work folder (crate::work_folder::resolve_live — CYS_ROOT, the recorded
+    /// path, else ~/Desktop/cysjavis or the existing folder of that name)
     pub workspace_root: PathBuf,
     /// Windows 데몬 상태 루트(%LOCALAPPDATA%\cys — 메인+부서 슬러그 디렉토리가 이 안에 산다,
     /// cysd state.rs 슬러그 격리 규약·GUIDE-clean-reset §윈도우 2단계 5번). unix = None.
@@ -281,11 +287,9 @@ impl ResetRoots {
     /// 라이브 머신 루트. 홈 미해석 시 None(리셋 불가 — 조용한 "/" 폴백 금지).
     pub fn live() -> Option<Self> {
         let home = dirs::home_dir()?;
-        let workspace_root = std::env::var("CYS_ROOT")
-            .ok()
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join("Desktop/CYSjavis"));
+        // S1-HOME: the ONE resolver of the owner's work folder (CYS_ROOT, the recorded path, Desktop/cysjavis or the
+        // existing folder of that name in any spelling).
+        let workspace_root = crate::work_folder::resolve_live();
         let darwin_cache = if cfg!(target_os = "macos") {
             std::process::Command::new("getconf")
                 .arg("DARWIN_USER_CACHE_DIR")
@@ -3946,6 +3950,16 @@ mod converge_factory_reset {
         assert!(is_win_state_name("cys-dept-dept-1"));
         assert!(is_win_state_name("CYS-DEPT-DEPT-1"), "접두 축의 대소문자 변형을 놓쳤다");
     }
+
+    /// S1-HOME FIX 1 (gemini r1 major 3 (2)): the owner's screen-record cap (A2) lives in the daemon's state folder - on
+    /// Windows `%LOCALAPPDATA%\cys`, the install folder too, where only KNOWN names are moved. Unknown, a reset would keep
+    /// the old cap (and its compaction record) and the next daemon would prune by it.
+    #[test]
+    fn win_state_names_hold_the_recall_cap_files() {
+        for name in ["recall-cap.json", "recall-cap.done.json", "RECALL-CAP.JSON"] {
+            assert!(is_win_state_name(name), "the A2 cap file is state, not the install: {name}");
+        }
+    }
 }
 
 // ═════════════════ R2F-DM(성찰 2회차 A3 m2) — 이번 판이 더한 영속 파일의 인벤토리 핀 ═════════════════
@@ -3989,7 +4003,10 @@ mod r2f_dm_factory_reset {
         assert_eq!(CYS_BASE_EXACT2.len(), 12, "~/.cys 직하 정확 이름 목록(2차)의 길이");
         assert!(CYS_BASE_EXACT2.contains(&"claude-tui-written.json") && crate::claude_tui::LEDGER_FILE.ends_with("/claude-tui-written.json"), "claude tui 원장이 기본 격리 목록에 없다");
         assert!(CYS_BASE_EXACT2.contains(&".update-attempt.json"), "~/.cys/.update-attempt.json(인앱 업데이트 시도 기록)이 기본 격리 목록에 없다");
-        assert_eq!(WIN_STATE_EXACT.len(), 25, "윈도우 상태 폴더 정확 이름 목록의 길이");
+        assert_eq!(WIN_STATE_EXACT.len(), 27, "윈도우 상태 폴더 정확 이름 목록의 길이 (S1-HOME FIX 1: +2 A2 cap files)");
+        for n in ["recall-cap.json", "recall-cap.done.json"] {
+            assert!(WIN_STATE_EXACT.contains(&n), "the A2 cap file {n} is not in the Windows exact-name list");
+        }
         assert!(WIN_STATE_EXACT.contains(&"DELETE-LEDGER.jsonl"), "오너 명령 삭제의 삭제 원장이 정확 일치 목록에 없다 — 윈도우에서는 초기화 뒤에도 남는다");
         assert!(!WIN_STATE_ATOMIC.contains(&"DELETE-LEDGER.jsonl"), "삭제 원장은 append 로 쓰므로 원자 쓰기 목록에 있어서는 안 된다(`.DELETE-LEDGER.jsonl.tmp` 는 **생기지 않는다 — 다만 있으면 격리된다**: 잔재 축이 정확 이름 목록과도 일치한다)");
         for n in ["queue-blocked.json", "queue-blocked.prev.json", "approval-lane"] {

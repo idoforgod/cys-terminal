@@ -466,6 +466,28 @@ pub fn split_queue_from(from: Option<&str>) -> (Option<u64>, Option<String>) {
     }
 }
 
+/// 13c (TICKET-S1-RULES-13bc (ii)): the share of Hangul among the letters of a seat-to-seat queue delivery - RECORDED on its
+/// ledger row only (`deliver_head_locked`), never used to block, delay or rewrite it. Letters = `char::is_alphabetic`; Hangul =
+/// syllables, jamo, compatibility jamo and the extended jamo blocks. No letter = 0.0. Rounded to 3 decimals. One pass, no
+/// allocation - the same order as the per-item sha256 taken under the same locks.
+pub fn hangul_share(texts: &[String]) -> f64 {
+    let (mut hangul, mut letters) = (0u64, 0u64);
+    for t in texts {
+        for c in t.chars() {
+            if c.is_alphabetic() {
+                letters += 1;
+                if matches!(c as u32, 0xAC00..=0xD7A3 | 0x1100..=0x11FF | 0x3130..=0x318F | 0xA960..=0xA97F | 0xD7B0..=0xD7FF) {
+                    hangul += 1;
+                }
+            }
+        }
+    }
+    if letters == 0 {
+        return 0.0;
+    }
+    ((hangul as f64 / letters as f64) * 1000.0).round() / 1000.0
+}
+
 /// 영수증·묘비 공용 append — 회전 검사 + 1줄 append + 실패 시 `delivery.record_failed` 발행.
 fn append_side_record(
     daemon: &crate::state::Daemon,
@@ -930,40 +952,163 @@ fn append_lines(p: &Path, recs: &[Value]) -> Outcome {
     append_lines_opt(p, recs, false)
 }
 
+/// INTEG-RUST-SAFEIO FIX1 (codex-2 r1 R1-M4-RACE): test-only seam - runs a specimen's action ONCE at a named point of the
+/// ledger append ("after-append-open", "before-tail-open"), on this thread only, so parallel specimens never see it.
+#[cfg(test)]
+pub(crate) mod ledger_append_seam {
+    use std::cell::RefCell;
+    type Action = Box<dyn FnOnce()>;
+    thread_local! {
+        static AT: RefCell<Option<(&'static str, Action)>> = RefCell::new(None);
+    }
+    pub(crate) fn arm(stage: &'static str, f: impl FnOnce() + 'static) {
+        AT.with(|c| *c.borrow_mut() = Some((stage, Box::new(f))));
+    }
+    /// Still armed = the named point was never reached.
+    pub(crate) fn armed() -> bool {
+        AT.with(|c| c.borrow().is_some())
+    }
+    pub(crate) fn disarm() {
+        AT.with(|c| *c.borrow_mut() = None);
+    }
+    pub(crate) fn fire(stage: &'static str) {
+        let due = AT.with(|c| {
+            let mut b = c.borrow_mut();
+            if b.as_ref().is_some_and(|(s, _)| *s == stage) {
+                b.take().map(|(_, f)| f)
+            } else {
+                None
+            }
+        });
+        if let Some(f) = due {
+            f();
+        }
+    }
+}
+
 /// 원장 파일의 **마지막 바이트가 개행인가**(빈 파일은 참). 읽지 못하면 거짓으로 접는다 —
 /// 그때 대가는 빈 줄 하나이고, 반대로 접으면 판독 불가한 줄이 생긴다(비대칭이 분명하다).
-fn ledger_tail_is_newline(p: &Path, f: &std::fs::File) -> bool {
+/// INTEG-RUST-SAFEIO FIX1 (codex-2 r1 R1-M4-RACE): an object that must NOT be written is not "unreadable" - `Err(reason)`
+/// when the append handle itself fails the ledger check (checked here, on the fd the write uses: it may have gained a second
+/// name since the open, and an empty ledger never reaches the read open below) or when the read open REFUSES the object
+/// (`ledger_refusal`). Only a plain read error on a safe regular file still folds to "no newline" (the repair).
+fn ledger_tail_is_newline(p: &Path, f: &std::fs::File) -> Result<bool, String> {
     use std::io::{Read, Seek, SeekFrom};
-    let len = match f.metadata() {
-        Ok(m) => m.len(),
-        Err(_) => return false,
-    };
+    let m = f.metadata().map_err(|e| format!("the ledger handle cannot be checked: {e}"))?;
+    ledger_object_check(&m)?;
+    let len = m.len();
     if len == 0 {
-        return true;
+        return Ok(true);
     }
-    // append 핸들은 읽기 권한이 없다 — 별도 읽기 핸들로 꼬리 1바이트만 본다.
-    let mut rf = match std::fs::File::open(p) {
+    #[cfg(test)]
+    ledger_append_seam::fire("before-tail-open");
+    // append 핸들은 읽기 권한이 없다 — 별도 읽기 핸들로 꼬리 1바이트만 본다(13c FIX 1: 같은 비차단·일반 파일 열기).
+    let mut rf = match open_ledger_regular(p, false) {
         Ok(x) => x,
-        Err(_) => return false,
+        Err(e) if ledger_refusal(&e) => return Err(e.to_string()),
+        Err(_) => return Ok(false),
     };
     if rf.seek(SeekFrom::Start(len - 1)).is_err() {
-        return false;
+        return Ok(false);
     }
     let mut b = [0u8; 1];
     match rf.read_exact(&mut b) {
-        Ok(()) => b[0] == b'\n',
-        Err(_) => false,
+        Ok(()) => Ok(b[0] == b'\n'),
+        Err(_) => Ok(false),
     }
+}
+
+/// INTEG-RUST-SAFEIO FIX1: the opener's own refusals carry this type, so the tail check can tell "this object must not be
+/// written" from a plain read error (`ledger_refusal`). Display = the reason, unchanged from the plain messages before.
+#[derive(Debug)]
+struct LedgerRefused(String);
+
+impl std::fmt::Display for LedgerRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for LedgerRefused {}
+
+/// True for an `open_ledger_regular` error that refuses the OBJECT (not a regular file, more than one name, or - unix - a
+/// link at the leaf, which O_NOFOLLOW reports as ELOOP), as opposed to a plain open or read error.
+fn ledger_refusal(e: &std::io::Error) -> bool {
+    if e.get_ref().is_some_and(|x| x.is::<LedgerRefused>()) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        if e.raw_os_error() == Some(libc::ELOOP) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The one ledger object check (the opener and the tail check's re-check of the append handle both use it): a regular file
+/// and - unix - exactly one name. Off unix the link count is not checked (ruling B, see the opener's notice).
+fn ledger_object_check(m: &std::fs::Metadata) -> Result<(), String> {
+    if !m.is_file() {
+        return Err("the ledger is not a regular file".to_string());
+    }
+    // INTEG-RUST-SAFEIO M4 (rust census REPORT s3): one name only - a hard link planted at the ledger path would make every
+    // delivery append its rows to another file. Refused like a link: the caller's loud path reports it, nothing is written.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if m.nlink() != 1 {
+            return Err(format!("the ledger has {} names (a hard link) - not used", m.nlink()));
+        }
+    }
+    Ok(())
+}
+
+/// 13c FIX 1 (P2, codex M4 - a pre-existing shared writer, byte-identical at 67ff59c2): open the delivery ledger so that it can
+/// NEVER block and never follows a link - unix `O_NONBLOCK | O_NOFOLLOW` (a FIFO with no reader fails at once with ENXIO, a
+/// link fails with ELOOP), and the opened handle must be a regular file. Any failure is an `Err`, which the callers turn into
+/// `Outcome::Failed`: the existing loud path runs (`delivery.record_failed`) and the delivery itself proceeds - the ledger
+/// records nothing rather than blocking (F1b). O_NONBLOCK has no effect on writes to a regular file.
+fn open_ledger_regular(p: &Path, append: bool) -> std::io::Result<std::fs::File> {
+    let mut o = std::fs::OpenOptions::new();
+    if append {
+        o.create(true).append(true);
+    } else {
+        o.read(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    let f = o.open(p)?;
+    let m = f.metadata()?;
+    ledger_object_check(&m).map_err(|why| std::io::Error::other(LedgerRefused(why)))?;
+    #[cfg(not(unix))]
+    ledger_link_count_unsupported_notice();
+    Ok(f)
+}
+
+/// Ruling B (RULING-SAFEIO-S3-WINDOWS-CYCLELOG) for M4: off Unix the link count is not checked - the ledger opens as before;
+/// one notice per process says so.
+#[cfg(not(unix))]
+fn ledger_link_count_unsupported_notice() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        eprintln!("[cysd] delivery ledger: the hard-link check runs on Unix only - this platform opens the ledger as before");
+    });
 }
 
 fn append_lines_opt(p: &Path, recs: &[Value], durable: bool) -> Outcome {
     if recs.is_empty() {
         return Outcome::Recorded;
     }
-    let mut f = match std::fs::OpenOptions::new().create(true).append(true).open(p) {
+    let mut f = match open_ledger_regular(p, true) {
         Ok(f) => f,
         Err(e) => return Outcome::Failed(format!("원장 open 실패({}): {e}", p.display())),
     };
+    #[cfg(test)]
+    ledger_append_seam::fire("after-append-open");
     // ★(0.14.31 · triage 2026-09-08 · codex blocking) **경계 복구.** `write_all` 은 짧은 쓰기
     //   (ENOSPC·EIO)에서 **이미 쓴 바이트를 되돌리지 않는다** — 즉 직전 시도가 줄 중간에서
     //   끊겼을 수 있다. 그 조각에 다음 줄을 이어 붙이면 첫 줄이 `부분 JSON + 완전 JSON` 이 되어
@@ -973,8 +1118,12 @@ fn append_lines_opt(p: &Path, recs: &[Value], durable: bool) -> Outcome {
     //   쓴다. 빈 줄은 모든 판독기가 건너뛰므로(줄 단위 JSON) 무해하고, 읽지 못하는 경우에도
     //   개행을 쓰는 쪽으로 접는다(이어붙임보다 빈 줄이 싸다).
     let mut buf = String::new();
-    if !ledger_tail_is_newline(p, &f) {
-        buf.push('\n');
+    // INTEG-RUST-SAFEIO FIX1: a refused object (a second name since the open, not a regular file, a link) fails HERE, before
+    // any byte (the newline included) - the loud path below the caller logs it once (delivery.record_failed).
+    match ledger_tail_is_newline(p, &f) {
+        Ok(true) => {}
+        Ok(false) => buf.push('\n'),
+        Err(why) => return Outcome::Failed(format!("ledger refused ({}): {why} - nothing written", p.display())),
     }
     for rec in recs {
         let mut line = rec.to_string();
@@ -1299,6 +1448,123 @@ pub(crate) mod tests {
     /// 레인 판정 원시는 lib [`cys::lane`] 이 소유한다(B2-c e-1 이관) — 아래 검체 3종은
     /// **데몬이 실제로 부르는 그 함수**를 그대로 부른다(목·사본 금지 · 판정 규칙 무변경).
     use cys::lane::{lane_key, socket_is_base};
+
+    /// 13c FIX 1 P2 (codex M4): the ledger writer never blocks and never follows a link - a FIFO (no reader), a symlink to a
+    /// regular file and a folder are each `Failed` within 3 s, the link's target is untouched; a regular file records the row.
+    /// The rows carry `hangul_share` like a seat-to-seat queue row.
+    #[cfg(unix)]
+    #[test]
+    fn r13c_ledger_append_never_blocks_on_a_non_regular_target() {
+        let td = std::env::temp_dir().join(format!("cysd-ledger-fix1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&td);
+        std::fs::create_dir_all(&td).unwrap();
+        let rec = vec![json!({"origin": "queue", "queue_entry_id": "e1", "hangul_share": 0.5})];
+        let within = |p: std::path::PathBuf| -> Option<Outcome> {
+            let rec = rec.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(append_lines_opt(&p, &rec, false));
+            });
+            rx.recv_timeout(std::time::Duration::from_secs(3)).ok()
+        };
+        let fifo = td.join("fifo.jsonl");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0, "mkfifo");
+        let target = td.join("target.jsonl");
+        std::fs::write(&target, "").unwrap();
+        let link = td.join("link.jsonl");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let dir = td.join("dir.jsonl");
+        std::fs::create_dir(&dir).unwrap();
+        let file = td.join("file.jsonl");
+        let outs = [("fifo", within(fifo)), ("link", within(link)), ("folder", within(dir)), ("file", within(file.clone()))];
+        let target_after = std::fs::read(&target).unwrap();
+        let file_after = std::fs::read_to_string(&file).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&td);
+        for (case, out) in outs {
+            let out = out.unwrap_or_else(|| panic!("{case}: the ledger append did not return within 3 s (blocked)"));
+            match case {
+                "file" => assert!(matches!(out, Outcome::Recorded), "{case}: {out:?}"),
+                _ => assert!(matches!(out, Outcome::Failed(_)), "{case}: {out:?}"),
+            }
+        }
+        assert!(target_after.is_empty(), "the link's target was written through the link");
+        assert!(file_after.contains("\"hangul_share\":0.5"), "the regular ledger holds the row: {file_after}");
+    }
+
+    /// INTEG-RUST-SAFEIO M4 (rust census REPORT s3): the opener refused a link and a FIFO but not a HARD LINK - a second name
+    /// for another file planted at the ledger path made every delivery append its rows (previews included) to that file.
+    /// Now the opened handle must have exactly one name; the append fails (the loud delivery.record_failed path) and the
+    /// other file is untouched. Read mode (ledger_tail_is_newline) refuses it the same way.
+    #[cfg(unix)]
+    #[test]
+    fn rsafe_m4_ledger_append_never_writes_through_a_hard_link() {
+        let td = std::env::temp_dir().join(format!("cysd-ledger-rsafe-m4-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&td);
+        std::fs::create_dir_all(&td).unwrap();
+        let other = td.join("someone-elses-file.txt");
+        std::fs::write(&other, "the owner's bytes\n").unwrap();
+        let ledger = td.join("delivery-lane.jsonl");
+        std::fs::hard_link(&other, &ledger).unwrap();
+        let rec = vec![json!({"origin": "queue", "queue_entry_id": "e-m4", "hangul_share": 0.0})];
+        let out = append_lines_opt(&ledger, &rec, false);
+        let read_side = open_ledger_regular(&ledger, false).map(|_| ());
+        let other_after = std::fs::read_to_string(&other).unwrap();
+        let _ = std::fs::remove_dir_all(&td);
+        assert_eq!(other_after, "the owner's bytes\n", "the ledger row was appended to another file through a hard link");
+        assert!(matches!(out, Outcome::Failed(_)), "a hard-linked ledger must fail loudly: {out:?}");
+        assert!(read_side.is_err(), "read mode opened a hard-linked ledger");
+    }
+
+    /// INTEG-RUST-SAFEIO FIX1 (codex-2 r1 R1-M4-RACE): a second name made for the ledger AFTER the append handle opened (a
+    /// hard-linking backup, another local writer) was seen by the tail check's read open, but that refusal was folded into
+    /// "no final newline": a newline and the rows went through the now-shared inode and the append returned Recorded.
+    /// Case A: the link appears just before the tail check's read open (non-empty ledger). Case B: it appears right after
+    /// the append open on an EMPTY ledger - no read open happens there, so only a check of the append handle itself sees
+    /// it. Both must fail with nothing written through either name. Controls: a plain append is Recorded; a ledger whose
+    /// last line lost its newline still gets the newline repair.
+    #[cfg(unix)]
+    #[test]
+    fn rsafe_m4_link_created_between_append_and_tail_is_refused() {
+        let td = std::env::temp_dir().join(format!("cysd-ledger-rsafe-m4-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&td);
+        std::fs::create_dir_all(&td).unwrap();
+        let rec = vec![json!({"origin": "queue", "queue_entry_id": "e-race", "hangul_share": 0.0})];
+        let row = format!("{}\n", rec[0]);
+        let mut bad: Vec<String> = Vec::new();
+        for (case, seed, stage) in [("A", "seed\n", "before-tail-open"), ("B", "", "after-append-open")] {
+            let ledger = td.join(format!("delivery-{case}.jsonl"));
+            let alias = td.join(format!("backup-{case}.jsonl"));
+            std::fs::write(&ledger, seed).unwrap();
+            let (l, a) = (ledger.clone(), alias.clone());
+            ledger_append_seam::arm(stage, move || std::fs::hard_link(&l, &a).expect("the second name"));
+            let out = append_lines_opt(&ledger, &rec, false);
+            let reached = !ledger_append_seam::armed();
+            ledger_append_seam::disarm();
+            if !reached {
+                bad.push(format!("{case}: the seam point {stage} was never reached"));
+                continue;
+            }
+            let alias_after = std::fs::read_to_string(&alias).unwrap_or_else(|e| format!("<unreadable: {e}>"));
+            if alias_after != seed {
+                bad.push(format!("{case}: bytes went through the second name: {alias_after:?} (was {seed:?})"));
+            }
+            if !matches!(out, Outcome::Failed(_)) {
+                bad.push(format!("{case}: a ledger that gained a second name was not refused: {out:?}"));
+            }
+        }
+        for (case, seed, want) in [("plain", "seed\n", format!("seed\n{row}")), ("no-newline", "seed", format!("seed\n{row}"))] {
+            let ledger = td.join(format!("delivery-{case}.jsonl"));
+            std::fs::write(&ledger, seed).unwrap();
+            let out = append_lines_opt(&ledger, &rec, false);
+            let got = std::fs::read_to_string(&ledger).unwrap();
+            if !matches!(out, Outcome::Recorded) || got != want {
+                bad.push(format!("control {case}: {out:?} {got:?} (want {want:?})"));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&td);
+        assert!(bad.is_empty(), "{}", bad.join(" | "));
+    }
 
     // ══════════════════════════════════════════════════════════════════════════
     // ★R5-B 테스트 상태 격리 — "라이브 원장을 테스트가 더럽히지 않는다"
@@ -2485,12 +2751,22 @@ pub(crate) mod tests {
 
     /// 역할 디렉티브(또는 CEO 합성본) 뒤에 `compose_directive` 와 같은 순서·같은 머리줄로 나머지를 잇는다 —
     /// 머리줄 → RSI → 머리줄 → soul → 머리줄(경로) → 장기메모리 색인 → 머리줄 → 스킬 색인 → 역할 규칙 블록.
-    fn compose_like_production(head: String, pack: &Path) -> String {
+    fn compose_like_production(head: String, pack: &Path, with_core: bool) -> String {
         let read = |rel: &str| std::fs::read_to_string(pack.join(rel)).unwrap_or_default();
         let [h_rsi, h_soul, h_mem, h_skill] = compose_section_headers(pack);
         let mut composed = head;
         composed.push_str(&h_rsi);
         composed.push_str(&read("directives/RSI_LEARNING_DIRECTIVE.md"));
+        // 13c (RULING-S1-RULES-13bc-03): CORE after RSI, before soul.md, for every role but the CEO (cys.rs compose_directive).
+        if with_core {
+            composed.push_str("\n\n■ ABSOLUTE_RULES.md (the owner's absolute rules - every role; his own words: directives/ABSOLUTE_RULES_FULL.md, read by path)\n");
+            composed.push_str(&read("directives/ABSOLUTE_RULES.md"));
+            // 13c FIX 1 P4: a non-CEO master also gets the code line pointing to the 13b detail file (cys.rs master_detail_line).
+            composed.push_str(&format!(
+                "■ MASTER_13B_DETAIL.md: the master's 0.15.2 working rules (morning report, task graph, hand-over, context store, restore card, sending, owner-order close) are in {}/directives/MASTER_13B_DETAIL.md - read it whole if this conversation does not already hold it; they bind as if written in MASTER_DIRECTIVE.md.\n",
+                pack.display()
+            ));
+        }
         composed.push_str(&h_soul);
         composed.push_str(&read("soul.md"));
         composed.push_str(&h_mem);
@@ -2536,7 +2812,7 @@ pub(crate) mod tests {
         let read = |rel: &str| std::fs::read_to_string(pack.join(rel)).unwrap_or_default();
         // compose_directive 와 같은 순서·같은 절 머리줄(RULINGS BB2 (i)) — 역할 디렉티브 → RSI → soul → 장기메모리 색인
         //   → 스킬 색인 → 역할 규칙 블록.
-        let composed = compose_like_production(read("directives/MASTER_DIRECTIVE.md"), &pack);
+        let composed = compose_like_production(read("directives/MASTER_DIRECTIVE.md"), &pack, true);
         assert!(
             !composed.is_empty(),
             "합성 문안이 비었다 — 팩 경로가 갈렸다({})",
@@ -2598,7 +2874,7 @@ pub(crate) mod tests {
         );
         // compose_directive 후첨과 같은 순서·같은 절 머리줄 — RSI → soul → 장기메모리 색인 → 스킬 색인 → 역할 규칙 블록
         //   (핀 ① 동형 · RULINGS BB2 (i)).
-        let composed = compose_like_production(synthesized, &pack);
+        let composed = compose_like_production(synthesized, &pack, false);
         let units = submit_units(&composed).len();
         assert!(
             units * REQUIRED_HEADROOM <= MAX_PARTS,

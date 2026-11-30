@@ -1124,6 +1124,102 @@ cys_start_gate_note() {      # stdout: 착수 게이트 1줄(개행 없음) — 
   return 0
 }
 
+# ── 13c (TICKET-S1-RULES-13bc · RULING-S1-RULES-13bc-03): the owner's absolute rules (CORE) at session start ──
+# CORE = directives/ABSOLUTE_RULES.md (pasted); FULL = directives/ABSOLUTE_RULES_FULL.md (the owner's words, read by path,
+# never pasted). 13c TARGETED (codex r2 R2-M1 - a pointer is not a delivery; T1/T2): every seat gets the CORE TEXT exactly
+# once per event. The CLI pastes it in the composition and the precise-resume payload of every role but the CEO (cys.rs
+# `paste_carries_core`); inject-context.sh prints it for EVERY seat on every SessionStart source (startup, resume, clear,
+# compact; custom roles and the CEO included) - unless the CLI left `state/core-paste.<surface>` for this very event
+# (`cys_core_paste_take` below), when the hook prints the conditional pointer instead. session-start.sh prints no CORE text
+# (its output is over 10,000 characters for every role with a directive, so Claude Code keeps only a 2,000-character preview).
+# CEO = role master in a promoted pack - the ONE meaning of `cys::pack::ceo_promoted_in` (src/pack.rs): an entry
+# directives/MASTER_DIRECTIVE.md.pre-ceo exists in the lexical sense (a dangling link, a directory, an unreadable file count)
+# OR the live MASTER_DIRECTIVE.md holds the generator's separator (LF or CRLF spelling). Bound to
+# bin/tests/fixtures/ceo-promoted-cases.json by test_rules_13c_hooks.py. rc 0 promoted · 1 not · 2 not measured (the entry
+# exists but is not a readable regular file) - both hooks print CORE on 2: twice, never zero. No process but awk.
+cys_ceo_promoted() {         # $1 = pack dir
+  _ccp_md="${1%/}/directives/MASTER_DIRECTIVE.md"
+  if [ -e "$_ccp_md.pre-ceo" ] || [ -L "$_ccp_md.pre-ceo" ]; then return 0; fi
+  [ -e "$_ccp_md" ] || [ -L "$_ccp_md" ] || return 1
+  { [ -f "$_ccp_md" ] && [ -r "$_ccp_md" ]; } || return 2
+  LC_ALL=C awk -v h='# [본문 — 표준 MASTER 운영 계약 전문]' '
+    { r1 = r2; r2 = r3; r3 = r4; r4 = r5; r5 = $0
+      if (NR >= 5 && r2 == "---" && r3 == "" && r4 == h && r5 == "") { f = 1; exit }
+      if (NR >= 5 && r1 ~ /\r$/ && r2 == "---\r" && r3 == "\r" && r4 == (h "\r") && r5 == "\r") { f = 1; exit } }
+    END { exit (f ? 0 : 1) }' "$_ccp_md" </dev/null
+  case $? in 0) return 0 ;; 1) return 1 ;; esac
+  return 2
+}
+
+# The CONDITIONAL pointer (read the file only if this conversation does not already hold it) is a fallback, never a delivery:
+# session-start's preview line, its custom-role line, inject-context.sh when the CLI's paste carries the text, the CEO's
+# `[RESUME]`. Builtins only (printf).
+cys_core_pointer_line() {    # $1 = pack dir [$2 = variable name] · stdout (or the variable): ONE line, no newline at the end
+  _ccpl="■ ABSOLUTE_RULES.md: if this conversation does not already hold the owner's absolute rules (first line \"# ABSOLUTE RULES (CORE) ...\"), read ${1%/}/directives/ABSOLUTE_RULES.md whole now with the Read tool; if it does, do not read it again."
+  if [ -n "${2:-}" ]; then printf -v "$2" '%s' "$_ccpl"; else printf '%s' "$_ccpl"; fi
+}
+
+# 13c FIX 1 (P4): the master's 0.15.2 working rules live in directives/MASTER_13B_DETAIL.md and are NOT in MASTER_DIRECTIVE.md
+# (the CEO composition is at its part cap); this one line - pasted by code next to CORE for every master - points to them.
+cys_master_detail_line() {   # $1 = pack dir · stdout: ONE line, no newline at the end
+  printf '%s' "■ MASTER_13B_DETAIL.md: the master's 0.15.2 working rules (morning report, task graph, hand-over, context store, restore card, sending, owner-order close) are in ${1%/}/directives/MASTER_13B_DETAIL.md - read it whole if this conversation does not already hold it; they bind as if written in MASTER_DIRECTIVE.md."
+}
+
+cys_core_rules_block() {     # $1 = pack dir [$2 = variable name] · stdout (or the variable): the CORE block (header line +
+                             # file, CR removed) or ONE loud line · builtins only (the degraded inject path runs no child)
+  _ccr="${1%/}/directives/ABSOLUTE_RULES.md"; _ccr_t=""
+  # `-f` is false for a FIFO, a device, a folder or a link to one: nothing is opened that could block (P2, FIX 1).
+  # Line by line, CR cut per line, stop past 8,192 characters: no `${text//pattern/}` over the whole text - bash 3.2 (the
+  # macOS /bin/bash) takes ~37 s of CPU for that on 7.5K characters, past the inject phase deadline (measured).
+  if [ -f "$_ccr" ] && [ -r "$_ccr" ]; then
+    while IFS= read -r _ccr_l || [ -n "$_ccr_l" ]; do
+      _ccr_t="${_ccr_t}${_ccr_l%$'\r'}"$'\n'
+      [ "${#_ccr_t}" -gt 8192 ] && break
+    done < "$_ccr"
+  fi
+  if case "$_ccr_t" in *[![:space:]]*) true ;; *) false ;; esac; then
+    _ccr_o="■ ABSOLUTE_RULES.md (the owner's absolute rules - every role; his own words: directives/ABSOLUTE_RULES_FULL.md, read by path)"$'\n'
+    if [ "${#_ccr_t}" -gt 8192 ]; then
+      printf -v _ccr_t '%.8192s' "$_ccr_t"   # a builtin, no slice syntax (the prelude parses under POSIX sh: G-PRELUDE)
+      _ccr_o="${_ccr_o}${_ccr_t}"$'\n'"⚠ ABSOLUTE_RULES.md is longer than 8,192 characters - only the first 8,192 are shown; read the whole file: directives/ABSOLUTE_RULES.md"
+    else
+      _ccr_o="${_ccr_o}${_ccr_t%$'\n'}"
+    fi
+  else
+    _ccr_o="⚠ ABSOLUTE_RULES.md (the owner's absolute rules) cannot be read - this seat has no rules text: read the file and report it unreadable: ${_ccr}"
+  fi
+  if [ -n "${2:-}" ]; then printf -v "$2" '%s' "$_ccr_o"; else printf '%s\n' "$_ccr_o"; fi
+  return 0
+}
+
+# 13c TARGETED (T2 - no duplicate): rc 0 = the CLI's paste for THIS event carries the CORE text, so print the pointer instead.
+# The marker is `state/core-paste.<CYS_SURFACE_ID>` (cys.rs `core_paste_mark`): `source=launch` (written before launch-agent
+# spawns the seat - honored on startup or resume) or `source=clear` (written right after cycle-agent sends /clear - honored
+# on clear), `ts=<epoch seconds>`. Honored only for this seat, the matching source and an age of -5..120 s, then consumed.
+# rc 1 (print the text) for anything else - no surface id, no marker, a link, an unreadable or malformed marker, another
+# source, a future or older stamp, no clock: a duplicate is acceptable, an absence is not. A stale or malformed marker is
+# removed; one for another source is kept (its own event may still come within 120 s).
+cys_core_paste_take() {      # $1 = pack dir · $2 = hook source · rc 0 honored (consumed) · 1 print the text
+  _cpt_sid="${CYS_SURFACE_ID:-}"
+  case "$_cpt_sid" in ''|*[!0-9]*) return 1 ;; esac
+  _cpt_f="${1%/}/state/core-paste.${_cpt_sid}"
+  { [ -f "$_cpt_f" ] && [ ! -L "$_cpt_f" ] && [ -r "$_cpt_f" ]; } || return 1
+  _cpt_src=""; _cpt_ts=""
+  while IFS='=' read -r _cpt_k _cpt_v || [ -n "$_cpt_k" ]; do
+    _cpt_v="${_cpt_v%$'\r'}"
+    case "$_cpt_k" in source) _cpt_src="$_cpt_v" ;; ts) _cpt_ts="$_cpt_v" ;; esac
+  done < "$_cpt_f"
+  _cpt_now="$(date +%s 2>/dev/null)" || _cpt_now=""
+  case "$_cpt_ts" in ''|*[!0-9]*) rm -f "$_cpt_f"; return 1 ;; esac
+  case "$_cpt_now" in ''|*[!0-9]*) return 1 ;; esac
+  _cpt_age=$((_cpt_now - _cpt_ts))
+  if [ "$_cpt_age" -lt -5 ] || [ "$_cpt_age" -gt 120 ]; then rm -f "$_cpt_f"; return 1; fi
+  case "$_cpt_src:${2:-}" in
+    launch:startup|launch:resume|clear:clear) rm -f "$_cpt_f"; return 0 ;;
+  esac
+  return 1
+}
+
 # ─────────────────────────────────────────────────────────────────────────────
 # 로드 시 자동 적용 (부작용 없음·stdout 무출력)
 # ─────────────────────────────────────────────────────────────────────────────

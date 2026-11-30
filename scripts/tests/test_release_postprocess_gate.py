@@ -918,17 +918,34 @@ echo "00000000-0000-0000-0000-000000000000"
             "echo $$ > \"%s\"\n"
             "exec sleep 30\n"
         ) % pid_file
+        # The 2 s cap is counted in ticks (run_bounded_py: 10 x `sleep 0.2`), so on a loaded host the cap itself
+        # stretches, and the rest of the script (stub spawns before 6-A) stretches more. The old bound timed the
+        # whole script against 6.0 s and went red on loaded hosts (7.47 s at load ~27). The bound below times only
+        # the hang - from the fake python's pid file (written as it starts) to the script's exit - against the
+        # same 10 ticks measured on this host right before and after. Measured: real script 1.0-1.25 x ticks at
+        # load ~20, cap doubled 2.0-2.3 x, cap removed = the proc_timeout guard. proc_timeout stays below the
+        # fake child's sleep 30 so a script that waits for the child cannot finish inside the guard.
+        def _ten_ticks():
+            t = _time.monotonic()
+            subprocess.run(["bash", "-c", "for i in 1 2 3 4 5 6 7 8 9 10; do sleep 0.2; done"], check=True)
+            return _time.monotonic() - t
+        cal0 = _ten_ticks()
         t0 = _time.monotonic()
-        rc, out = self._run_user_path(py_body, timeout_secs="2", proc_timeout=8)
+        rc, out = self._run_user_path(py_body, timeout_secs="2", proc_timeout=25)
+        t_end = _time.time()
         elapsed = _time.monotonic() - t0
+        ticks = (cal0 + _ten_ticks()) / 2
         self.assertEqual(rc, 2, out)
-        self.assertLess(elapsed, 6.0, "대기 상한(2s) 안에 끊기지 않았다: %.2fs\n%s" % (elapsed, out))
         self.assertIn(
             "UNMEASURED ⑥-A ★봉인 자기파괴 재현 | Gatekeeper GUI prompt pending or exec held (no result within 2 s)",
             out, out)
         self.assertIn("═══ 7 PASS / 0 FAIL / 2 UNMEASURED ═══", out, out)
         self.assertNotIn("판정: PASS", out, out)
         self.assertTrue(os.path.exists(pid_file), "가짜 python 이 스폰되지 않았다")
+        span = t_end - os.stat(pid_file).st_mtime
+        self.assertLess(span, 1.6 * ticks,
+                        "대기 상한(2s = 10 ticks) 안에 끊기지 않았다: hang %.2fs, 10 ticks %.2fs, whole run %.2fs\n%s"
+                        % (span, ticks, elapsed, out))
         with open(pid_file, encoding="utf-8") as fh:
             child_pid = int(fh.read().strip())
         with self.assertRaises(ProcessLookupError, msg="타임아웃 후 자식(pid=%d)이 살아 있다" % child_pid):

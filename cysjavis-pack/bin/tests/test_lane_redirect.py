@@ -47,6 +47,10 @@ import time
 
 PACK = Path(__file__).resolve().parents[2]
 REDIRECT = 'command -v cys_lane_redirect >/dev/null 2>&1 && cys_lane_redirect "$@"'
+# RULING-LANE-REDIRECT-LINE (head 605, 2026-11-24): new hooks carry the null-free form (b); R-8 accepts EXACTLY these two
+# lines - an exact match on either, nothing looser. Carry after 0.15.2: move the legacy hooks to (b), then drop REDIRECT.
+REDIRECT_NULL_FREE = "case \"$(command -v cys_lane_redirect)\" in '') ;; *) cys_lane_redirect \"$@\" ;; esac"
+REDIRECT_FORMS = (REDIRECT, REDIRECT_NULL_FREE)
 DEFINE_ONLY_GUARD = ['if [ "${_CYS_LIB_DEFINE_ONLY:-}" = 1 ]; then',
                      '  command -v cys_lane_guard >/dev/null 2>&1 && cys_lane_guard',
                      'fi']
@@ -304,10 +308,12 @@ def _symlink_run(lab):
     check("R-7b 프리루드 심링크에서도 60s 안에 종료", r.returncode == 0, result(r))
 
 
-def r8():
+def r8_scan(hooks):
+    """-> (found, missing): every prelude-loading hook under `hooks`, and those whose first line after the prelude is
+    not exactly one of REDIRECT_FORMS."""
     missing = []
     found = []
-    for path in sorted((PACK / "hooks").rglob("*.sh")):
+    for path in sorted(hooks.rglob("*.sh")):
         if path.name == "_lib.sh":
             continue
         lines = path.read_text(encoding="utf-8").splitlines()
@@ -323,7 +329,7 @@ def r8():
                 continue
             end = next((i for i in range(start, len(lines))
                         if re.search(r"exit 0;\s*}\s*$", lines[i])), None)
-        rel = path.relative_to(PACK / "hooks").as_posix()
+        rel = path.relative_to(hooks).as_posix()
         found.append(rel)
         following = next((line for line in lines[end + 1:] if line.strip()), "") if end is not None else ""
         if path.name == "inject-context.sh" and end is not None:
@@ -335,11 +341,38 @@ def r8():
             rest = [line for line in lines[end + 1:] if line.strip() and not line.lstrip().startswith("#")]
             if rest[:3] == DEFINE_ONLY_GUARD:
                 following = rest[3] if len(rest) > 3 else ""
-        if following != REDIRECT:
+        if following not in REDIRECT_FORMS:
             missing.append(rel)
+    return found, missing
+
+
+def r8():
+    found, missing = r8_scan(PACK / "hooks")
     required = {"test_pre_dispatch.sh", "role-bootstrap.sh", "role-bootstrap-legacy.sh"}
     check("R-8 프리루드 직후 redirect census", bool(found) and required.issubset(found)
           and not missing, "scanned=%d missing=%s" % (len(found), ", ".join(missing)))
+
+
+def r8_forms():
+    """INTEG-R8-ROWS: the real R-8 scan on planted hooks - the two ruled forms pass, near-misses of each fail."""
+    prelude = '. "${0%/*}/_lib.sh" || { echo "[cys-hook] _lib.sh failed" >&2; exit 0; }'
+    cases = {
+        "legacy-ok.sh": REDIRECT,
+        "case-ok.sh": REDIRECT_NULL_FREE,
+        "legacy-near.sh": 'command -v cys_lane_redirect >/dev/null && cys_lane_redirect "$@"',
+        "case-near.sh": "case \"$(command -v cys_lane_redirect)\" in '') ;; *) cys_lane_redirect \"$*\" ;; esac",
+        "case-indented.sh": "  " + REDIRECT_NULL_FREE,
+    }
+    with tempfile.TemporaryDirectory(prefix="r8-forms-") as tmp:
+        hooks = Path(tmp) / "hooks"
+        hooks.mkdir()
+        for name, line in cases.items():
+            (hooks / name).write_text("#!/bin/sh\n%s\n\n%s\necho run\n" % (prelude, line), encoding="utf-8")
+        found, missing = r8_scan(hooks)
+    want = ["case-indented.sh", "case-near.sh", "legacy-near.sh"]
+    check("R-8f exactly two forms: legacy and null-free pass, near-misses of each (and an indented one) fail",
+          sorted(found) == sorted(cases) and sorted(missing) == want,
+          "found=%s missing=%s want=%s" % (sorted(found), sorted(missing), want))
 
 
 def r8b(lab):
@@ -672,6 +705,7 @@ def main():
             attempt(name, lambda name=name, action=action:
                     action(Lab(root / name.replace("/", "-"))))
         attempt("R-8 census", r8)
+        attempt("R-8 forms", r8_forms)
     if fails:
         print("\n%d FAIL" % len(fails))
         return 1

@@ -15,6 +15,10 @@ task/stretch/guardrails/exit_criteria/verify[])를 기계 검사한다. LLM 0 ·
   ③ 마이크로매니징 감지 — 명령형 마커(MUST/CRITICAL/절대/반드시/무조건) 카운트·번호 스텝 밀도
      임계 초과 시 '상위 수준 과제 서술로 재작성' 경고(fail-open).
   ④ 8KB 초과 경고(조건 12 — 파일 참조 위임에서도 브리프 비대는 워커 baseline 상승) — 경고.
+  ⑤ 재료 미명시 경고(S1-SMARTWORK) — MATERIALS_WARN_MIN_BYTES 이상인 브리프가 원재료(데이터·금지 목록·
+     최고 예시)를 하나도 가리키지 않으면(재료 필드·파일 경로·URL 0개) 경고 1줄. 경고만 — exit 는 1 을
+     넘지 않는다(hard 는 ① 뿐). 1차 출처: Tobi Lutke(X, 2025-06-19) "the art of providing all the context
+     for the task to be plausibly solvable by the LLM." 크기 기준은 우리 값이다.
 
 exit 계약(T1 브리프 고정):
   0 = 통과
@@ -89,6 +93,19 @@ STEP_LINES_WARN_COUNT = 25
 
 # ④ 8KB 경고(조건 12).
 BRIEF_SIZE_WARN_BYTES = 8192
+
+# ⑤ 재료 미명시 경고(S1-SMARTWORK · 경고만). 기준 바이트는 우리 값(짧은 브리프 면제).
+MATERIALS_WARN_MIN_BYTES = 2048
+# 재료 필드 = 줄머리 헤딩 또는 'X:' 라벨의 이름(본문 낱말은 세지 않는다).
+_MATERIAL_NAMES = (r"(?:raw\s+)?(?:materials?|inputs?|samples?|examples?|data|banned(?:\s+list)?|"
+                   r"재료|원재료|자료|입력|샘플|예시|금지\s*목록|금지어)")
+_MATERIAL_FIELD_RE = re.compile(
+    r"^ {0,3}(?:#{1,6}\s+" + _MATERIAL_NAMES + r"(?=\s|[:：]|$)|" + _MATERIAL_NAMES + r"\s*[:：])", re.I | re.M)
+# 재료 참조 = URL · 절대/홈/드라이브 경로(폴더도 재료다) · 폴더가 있는 상대 파일 경로(확장자는 영문자로
+# 시작 — 'fix/0.14.55' 같은 브랜치 이름은 재료가 아니다).
+_MATERIAL_REF_RE = re.compile(
+    r"https?://\S+|(?:^|[\s`(\[\"'=])(?:~/|/[A-Za-z0-9_.-]+/|[A-Za-z]:\\)\S*|"
+    r"(?:^|[\s`(\[\"'=])[A-Za-z0-9_.-]+/[^\s`)\]\"']*\.[A-Za-z][A-Za-z0-9]{0,7}\b", re.M)
 
 
 def _match_field(title):
@@ -230,6 +247,11 @@ def lint_text(text, size_bytes=None):
     if nbytes > BRIEF_SIZE_WARN_BYTES:
         findings.append("[WARN] 브리프 %d바이트 > %d(8KB) — 파일 참조 위임이라도 비대 브리프는 "
                         "워커 시작 baseline 상승(조건 12) · 분할 권고" % (nbytes, BRIEF_SIZE_WARN_BYTES))
+
+    # ⑤ 재료 미명시(경고만 — hard 로 올리지 않는다)
+    if nbytes >= MATERIALS_WARN_MIN_BYTES and not (_MATERIAL_FIELD_RE.search(text) or _MATERIAL_REF_RE.search(text)):
+        findings.append("[WARN] 재료 미명시 — 브리프 %d바이트(≥%d, 우리 기준)인데 원재료(데이터·금지 목록·최고 예시)를 "
+                        "가리키는 재료 필드·파일 경로·URL 이 없다 · 경고만" % (nbytes, MATERIALS_WARN_MIN_BYTES))
 
     if hard:
         return EXIT_HARD, findings

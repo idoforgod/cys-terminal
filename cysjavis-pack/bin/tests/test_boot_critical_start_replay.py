@@ -64,7 +64,7 @@ REAL_LEVEL = {
 }
 # 갈래 2(`bootstrap-replay`): 이 층에서 (i) 또는 (ii) 로 부트가 멈춘다(재는 대상)
 BOOTSTRAP_LEVEL = {"bin/javis_bootstrap.py", "bin/javis_orchestra.py", "bin/javis_resource_gate.py",
-                   "bin/javis_lock.py", "bin/javis_lane.py", "bin/javis_budget.py"}
+                   "bin/javis_lock.py", "bin/javis_lane.py", "bin/javis_budget.py", "bin/javis_safe_io.py"}
 
 # RULINGS AN2 (ii) — 기동 경로를 읽어 찾은 멈춤 갈래: 파일 → (장면, 그 파일이 줄 멈춤 답, 근거). 답은 실 파일에
 #   덧붙인 재정의(같은 이름의 뒤 정의가 앞 정의를 이긴다)이거나 그 답만 내는 사본이다.

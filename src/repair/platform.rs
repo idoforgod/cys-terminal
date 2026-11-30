@@ -95,6 +95,12 @@ pub fn boot_critical_enabled() -> BootCriticalGate {
     table(HOST).2
 }
 
+/// 0.15.2 ADD-WINREPAIR W3 — is the boot-critical approval held where this daemon runs (`windows` =
+/// its platform form)? Windows always: its owner check is not measured.
+pub fn boot_critical_held(windows: bool) -> bool {
+    windows || boot_critical_enabled() != BootCriticalGate::Enabled
+}
+
 pub fn m10_mode() -> M10Mode {
     table(HOST).3
 }

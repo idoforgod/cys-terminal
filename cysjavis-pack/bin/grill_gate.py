@@ -55,6 +55,15 @@ import subprocess
 import sys
 import time
 
+sys.dont_write_bytecode = True  # SEAL-1 layer 4: no bytecode cache in the pack before the first sibling import
+# R-14 s1-home (INTEG-CIROWS3): the bundled python runs this file with -I, so the script folder is NOT on sys.path and
+#   the javis_home resolver below would never load (silent fallback to the old default). Pack convention
+#   (javis_checklist.py, javis_boot_node.py); contract tests/test_import_guard.py: nothing touches sys.path between
+#   this guard and the sibling import.
+_SELF_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SELF_DIR not in sys.path:
+    sys.path.append(_SELF_DIR)
+
 DEFAULT_FLOOR_SIMPLE = 20
 DEFAULT_FLOOR_COMPLEX = 30
 DEFAULT_TTL_SECS = 6 * 3600
@@ -83,7 +92,21 @@ def _cys_root():
     v = os.environ.get("CYS_ROOT", "").strip()
     if v:
         return v
-    return os.path.join(os.path.expanduser("~"), "Desktop", "CYSjavis")
+    # S1-HOME: the ONE resolver of the owner's work folder (recorded path, else Desktop/cysjavis or the existing folder).
+    # The resolver is NOT boot-critical (DROPPED_CANDIDATES): missing, broken (a syntax error is not an ImportError),
+    # failing (prints, exits) or answering with something that is not an absolute path (S1-HOME FIX 1, gemini r1) - this
+    # hook file keeps its output, its stderr and its exit, and uses the old default.
+    import contextlib
+    import io
+    try:
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            import javis_home
+            p = javis_home.work_folder()
+        if isinstance(p, str) and os.path.isabs(p):
+            return p
+    except (Exception, SystemExit):
+        pass
+    return os.path.join(os.path.expanduser("~"), "Desktop", "cysjavis")
 
 
 def _surface_id():

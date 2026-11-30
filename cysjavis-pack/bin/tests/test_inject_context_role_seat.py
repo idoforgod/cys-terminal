@@ -148,6 +148,9 @@ BASE_REF = "126cfdd0"          # v0.14.40 — U13 이전 트리(lead 바이트 �
 #   핀도 같이 고치는 변경이면) BASE_REF 를 그 변경이 들어간 커밋으로 올린다 — 문자열 핀(12a)
 #   과 바이트 대조(12c)가 같은 순간에 갱신돼야 한다. 통합 단계에서 형제 WP(C3·E 등)와
 #   교차 실행해 이 트리에서 SKIP 이 아니라 실제로 도는지 확인할 것(로컬 전용 집행 — 남은 문제).
+#   S1-RULES TARGETED (codex r2 R2-M1): the owner's CORE block for every seat with a role is the one lead change since
+#   BASE_REF that does NOT move it - 12c removes exactly one copy of that block (core_block, the _lib.sh bytes) before the
+#   byte comparison, so every other lead byte stays pinned to 126cfdd0 and a second copy or a changed block still fails.
 _STRIP = ("CYS_ROLE", "CYS_SURFACE_ROLE", "CYS_SOCKET", "CYS_BIN", "CYS_GATE_LANE_SOCKET", "CYS_SOUL",
           "CYS_ROLE_UID", "CYS_SURFACE_ID", "JAVIS_SURFACE_ID", "AITERM_SURFACE_ID", "JAVIS_SOCKET",
           "AITERM_SOCKET", "CYS_ROOT", "CYS_STATE_DIR", "CYS_MISSION")
@@ -226,6 +229,21 @@ def gate_queries(fx):
     if not os.path.isfile(fx["calls"]):
         return 0
     return sum(1 for ln in open(fx["calls"], encoding="utf-8") if ln.strip() == "surface-role")
+
+
+def core_block(pack):
+    """S1-RULES TARGETED (codex r2 R2-M1): inject-context.sh now prints the owner's CORE text for EVERY seat with a role, the
+    lead seats included - the one intended change to lead output since BASE_REF. Its exact bytes come from the single source
+    (`_lib.sh` cys_core_rules_block, sourced here - no copy), as the hook adds them: the block + one blank line."""
+    r = subprocess.run([BASH, "-c", '_CYS_LIB_DEFINE_ONLY=1; . "$1"; cys_core_rules_block "$2"', "_", LIB, pack],
+                       capture_output=True, text=True, encoding="utf-8", timeout=30)
+    return r.stdout.rstrip("\n") + "\n\n"
+
+
+def without_core(out, pack):
+    """`out` with exactly ONE copy of the CORE block removed, or None when there is not exactly one (12c then fails)."""
+    blk = core_block(pack)
+    return out.replace(blk, "", 1) if out.count(blk) == 1 else None
 
 
 def old_hooks(root):
@@ -434,15 +452,16 @@ try:
                                       dept=dept, seats=2, daemon=role)
                     a = gate_run(fx, role_env=role, source=src, hook=old)
                     b = gate_run(fx, role_env=role, source=src)
-                    if a.stdout != b.stdout or a.returncode != b.returncode:
+                    # S1-RULES TARGETED: + exactly one CORE block (core_block) - every other byte as at BASE_REF.
+                    if a.stdout != without_core(b.stdout, fx["pack"]) or a.returncode != b.returncode:
                         diffs.append("%s/%s/%s" % (role, "dept" if dept else "hub", src))
         # 데몬 권위로만 lead 가 확정되는 좌석(env 없음)도 같다.
         fx = gate_fixture(os.path.join(tmp, "g12c-daemon"), seats=2, daemon="master")
         a = gate_run(fx, source="clear", hook=old)
         b = gate_run(fx, source="clear")
-        if a.stdout != b.stdout:
+        if a.stdout != without_core(b.stdout, fx["pack"]):
             diffs.append("daemon-master/hub/clear")
-        check("12c ★lead 전문 바이트 동일(기준 커밋 %s 훅 대조 · 17케이스)" % BASE_REF, not diffs,
+        check("12c ★lead 전문 바이트 동일(기준 커밋 %s 훅 대조 · 17케이스 · + CORE 블록 정확히 1개)" % BASE_REF, not diffs,
               "갈린 케이스: %s" % diffs)
 
     # ⑬ 비용

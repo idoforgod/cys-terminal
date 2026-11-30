@@ -111,7 +111,11 @@ jobs:
       #   src/pack_update_result.rs:164). 그래서 0.15.1 미만 본체는 0.15.1 이상의 팩을 반영하지 못하게 한다(하한 = 수정
       #   버전). ⚠ 아래 하한 검증기(해법②)는 태그 `v$MIN_BINARY` 소스를 빌드하므로 이 레인의 다음 팩-only 발행은 v0.15.1
       #   본체 태그 뒤에만 가능하다. 두 값 동일 계약이므로 release.yml PACK_MIN_BINARY 와 같은 커밋에서 함께 올린다.
-      PACK_MIN_BINARY_OVERRIDE: '0.15.1'
+      # ★0.15.2 상향(2026-11-30 · 0.15.2 릴리스 버전 커밋 · AE3 그대로) — 근거는 release.yml PACK_MIN_BINARY 주석과 같다:
+      #   이 판의 팩(CSO 지침)이 0.15.1 본체에 없는 `cys lines` · `cys send --class` 를 지시한다. ⚠ 아래 하한 검증기(해법②)는
+      #   태그 `v$MIN_BINARY` 소스를 빌드하므로 이 레인의 다음 팩-only 발행은 v0.15.2 본체 태그 뒤에만 가능하다. 두 값 동일
+      #   계약이므로 release.yml PACK_MIN_BINARY 와 같은 커밋에서 함께 올린다.
+      PACK_MIN_BINARY_OVERRIDE: '0.15.2'
     steps:
       - uses: actions/checkout@v4
 
@@ -294,6 +298,23 @@ jobs:
           #     (WP6-6 부트 유예 내용 앵커 · ⑧ 은 AF_UNIX 부재 시 자체 SKIP) · test_ctx_divergence
           #     (WP6-3 괴리 임계). 실측 2026-09-15 · macOS arm64 · python 3.14.7 · 루프와 같은 env
           #     (CYS_PACK_DIR 임시 + 격리 HOME/CYS_STATE_DIR) · 4종 전건 rc=0 · 합계 약 4s.
+          # ★0.15.2 INTEG-CIROWS3 (RULING-INTEG-DRYRUN-01 R-8/R-10) - 6 tokens on the line after the CIROWS-2 line:
+          #   test_rules_13b_placed / 13c_hooks / 13c_pins / 13c_release (S1-RULES, dryrun R-8), test_inject_context_size
+          #   (INTEG-INJECT-SIZE), test_mission_harness_filter (AUTOCONT check 14z; leaves lane-parity's UNREGISTERED_OK
+          #   baseline). test_safeio_hotpath is registered by the HOTPATH patch itself. Measured 2026-11-26 on macOS arm64,
+          #   python 3.12.14, this loop's shape, on the integrated scratch tree: 5 of 6 rc 0; test_rules_13c_release is red
+          #   there by S1-RULES' own R-14 item (7 slot lines, owner worker-3, fixed before the real run). NOT measured on Linux.
+          #   SLOT rust-safeio (INTEG-RUST-SAFEIO): any new pack test token of that unit goes on this line when it lands.
+          # ★0.15.2 INTEG-CIROWS - 9 new pack tests on the line below test_smart_work_skill: test_javis_taskgraph (S1-TASKGRAPH),
+          #   test_mgrloop (S1-MGRLOOP), test_restore_card (S1-RESTORE), test_overseer (S1-OVERSEER), test_context_invariants
+          #   (S1-CONTEXT), test_open_orders (S1-OPENITEMS), test_javis_home (S1-HOME), and the SAFE-IO specimens
+          #   test_safeio_s1_restore / test_safeio_s1_taskgraph (they come with the safe-io unit patches - apply those first;
+          #   test_safe_io and test_safe_io_census are registered by the safe-io patches themselves, on the line above).
+          #   Measured 2026-11-25 on macOS arm64, python 3.12, in this loop's shape (clean env, CYS_PACK_DIR temp, a
+          #   runner-length HOME), each on its own tip (+ the safe-io patches for the two specimens): 9/9 rc 0 (0.2-86 s).
+          #   NOT measured on Linux before this lane's first run. test_open_orders and test_restore_card print temp paths
+          #   into length-checked text: a TMPDIR much longer than a runner's turns them red. test_safe_io_census is green
+          #   only on the integrated tree (it scans every unit's files: red on any single-unit tree by design).
           for t in test_todo_decl test_todo_stamp test_report_ghost test_hud_bridge_skew \
                    test_report_gate test_orchestra_todo_path test_todo_shared_constants test_import_guard test_event_spool_rc test_org_dispatch_delivers test_pkg3a_tools_lane test_radio test_scrub \
                    test_bootstrap_chain test_snapshot \
@@ -307,17 +328,17 @@ jobs:
                    test_guard_owner_token \
                    test_runtime_seal test_preflight_c80_runtime_seal test_runtime_manifest_parity \
                    test_check_ack_addr_gate test_hook_launcher_split test_hook_r34 test_session_start_r31 test_mission_origin_parity \
-                   test_bootlast_golden_lock_parity test_bootv2_doc_contract test_pyseal_census \
+                   test_bootlast_golden_lock_parity test_bootv2_doc_contract test_pyseal_census test_safe_io test_safe_io_census \
                    test_pyseal_negative_specimen \
                    test_sandbox_state_isolation test_settings_torn_write test_state_snapshot_root test_cysd_accept_emfile \
                    test_preflight_hook_body test_preflight_npm_prefix test_learn_digest_queue \
                    test_trust_seed test_capgate_registration test_capgate_hook_shell \
-                   test_capgate_boot_critical \
+                   test_capgate_boot_critical test_safeio_hotpath \
                    test_preflight_c84_repair_sweep \
                    test_task_prompt_gate \
                    test_boot_critical_start_replay \
                    test_cso_directive_rev test_role_authority test_role_authority_shell \
-                   test_role_authority_triage \
+                   test_role_authority_triage test_capgate_cso_brain \
                    test_round_stop_reason test_resource_gate test_resource_gate_fleet_cpu test_resource_gate_product_cpu \
                    test_inject_context_role_seat test_inject_context_soul_l0 test_inject_context_owned_cwd test_carry_unproven_scope \
                    test_wp18_skillscan_failopen test_owned_process test_pkg3a_owned_tools \
@@ -344,6 +365,9 @@ jobs:
                    test_teamtoken test_teamtoken_hook test_dept_team_token \
                    test_dept_create_progress \
                    test_capgate_surrogate_deny test_hud_bridge_0144_bootjs \
+                   test_evalbox test_step_odds test_brief_lint_materials test_inject_budget test_smart_work_skill \
+                   test_javis_taskgraph test_mgrloop test_javis_review_send test_restore_card test_overseer test_context_invariants test_open_orders test_javis_home test_safeio_s1_restore test_safeio_s1_taskgraph \
+                   test_rules_13b_placed test_rules_13c_hooks test_rules_13c_pins test_rules_13c_release test_inject_context_size test_mission_harness_filter \
                    test_hud_bridge_0144_specimen test_hud_bridge_0144_unit test_intake_exit_contract test_mission_anomaly_emit test_resource_gate_bg_class test_computer_use_audit; do
             f="cysjavis-pack/bin/tests/$t.py"
             [ -f "$f" ] || { echo "선언·유령집계 테스트 파일 누락: $f (git add 누락 의심)" >&2; exit 1; }
@@ -353,6 +377,9 @@ jobs:
               exit 1
             fi
           done
+          # ★0.15.2 INTEG-CIROWS: tests/ctxstore (S1-CONTEXT) runs in the macOS lanes only - renameatx_np / clonefileat are
+          #   macOS calls (read, not measured on Linux). Said here, not left silent.
+          echo "SKIP (linux) cysjavis-pack/bin/tests/ctxstore/run_inherited.py - macOS calls (renameatx_np, clonefileat); the macOS lanes run it"
           # ★W-CI(2026-08-21): Wave 1 부트 결정론 회귀 핀 2종 편입(3완전 레인 동시·대칭 —
           #   ci-branch·release 와 같은 커밋). 팩-only 레인도 같은 훅·감지기를 서명·배송한다 —
           #   W8 때와 같은 사유로 서명 전 차단이 정위치(레인 하나 빼먹기가 이 리포의 반복 사고 형태).

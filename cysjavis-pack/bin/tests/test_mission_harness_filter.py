@@ -406,5 +406,48 @@ for label, prompt, must_keep in REVERSE_CORPUS:
           "mission=%r 에 %r 이 없다 — 통과는 시켰으나 오너 문장을 잘라 먹었다" % (got, must_keep))
     shutil.rmtree(tmp)
 
+# ── 14. INTEG-MISSION-AUTOCONT (head 605 ticket 2026-11-25, RULING C): the Claude Code client's own auto-continuation
+#   prompt is machine text (measured 2026-11-25: taken as an owner mission in lanes 5, 7, 10, 13). The table is the
+#   open-items unit's HARNESS_EXACT (one source); matched on the captured bytes. Cells through record -> ledger -> status.
+RESUME = ("Your claude.ai usage limit has reset. Continue the task you were working on when the limit was reached; "
+          "do not repeat work that is already complete.")
+AUTOCONT_CELLS = (
+    # (label, prompt, expected mission or None = no mission and the gate stays shut)
+    ("14a exact client text", RESUME, None),
+    ("14b client text + owner line -> the owner line is the mission", RESUME + "\n보고서 3장을 다시 써라.", "보고서 3장을 다시 써라."),
+    ("14c 'contine' alone (an owner order in the unit) -> a mission", "contine", "contine"),
+)
+for label, prompt, want in AUTOCONT_CELLS:
+    tmp = tempfile.mkdtemp(prefix="mission-h14-")
+    env = make_env(tmp)
+    record(env, prompt)
+    rec, _ = ledger(env)
+    got, st = (rec or {}).get("mission"), status(env)
+    if want is None:
+        check("%s -> no mission, gate shut" % label, got is None and st != 0, "mission=%r status-exit=%d" % (got, st))
+    else:
+        check("%s -> mission %r, gate open" % (label, want), got == want and st == 0, "mission=%r status-exit=%d" % (got, st))
+    shutil.rmtree(tmp)
+
+
+def _load_by_path(name, path):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+# 14z (head ruling q2): javis_mission keeps its own copy of the table; at TEST time it must equal the owner of the table,
+#   HARNESS_EXACT of the open-items unit. A missing unit or a changed dict fails this check, not the mission gate.
+try:
+    _mis = _load_by_path("javis_mission_under_test", MISSION)
+    _oo = _load_by_path("javis_open_orders_under_test", os.path.join(SELF, "..", "javis_open_orders.py"))
+    _mine, _owner = sorted(_mis.CLIENT_AUTOCONT_EXACT), sorted(_oo.HARNESS_EXACT)
+    check("14z CLIENT_AUTOCONT_EXACT equals javis_open_orders HARNESS_EXACT", _mine == _owner and len(_mine) >= 1,
+          "mission=%r open_orders=%r" % (_mine, _owner))
+except Exception as e:                      # the unit or the constant is missing: a failure, never a skip
+    check("14z CLIENT_AUTOCONT_EXACT equals javis_open_orders HARNESS_EXACT", False, "%s: %s" % (type(e).__name__, e))
+
 print("\n%d FAIL" % len(fails) if fails else "\nALL PASS")
 sys.exit(1 if fails else 0)

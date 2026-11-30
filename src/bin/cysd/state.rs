@@ -2088,12 +2088,22 @@ impl ClaimStreak {
     }
 }
 
+/// The seat that created a surface ([`Surface::created_by`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreatedBy {
+    pub surface: u64,
+    pub role: Option<String>,
+}
+
 pub struct Surface {
     pub id: u64,
     /// WP16: server-resolved creator, set once on successful surface.create.
     /// Lifetime-bound to this incarnation; internal/restored surfaces remain unset.
     /// Independent of the expiring transfer proof in Daemon::create_owner.
     pub creator_surface: std::sync::OnceLock<u64>,
+    /// ADD-SMALL3 K3: the same creator with the role it had at creation — `org.status` `created_by`.
+    /// Set once beside `creator_surface`; unset when no seat created it and after a daemon restart.
+    pub created_by: std::sync::OnceLock<CreatedBy>,
     /// (B5 · §2-8) 이 좌석에 arm 된 부트 논스 — arm 은 `boot.arm_nonce` RPC 로만 일어난다.
     pub boot_nonce: Mutex<Option<BootNonce>>,
     /// (B5 · §2-8) 이 좌석이 받은 ack — **arm 이전에 온 것은 기록하지 않는다**(사전 ACK 봉인).
@@ -7569,6 +7579,7 @@ impl Daemon {
         let surface = Arc::new(Surface {
             id,
             creator_surface: std::sync::OnceLock::new(),
+            created_by: std::sync::OnceLock::new(),
             title: Mutex::new(title.unwrap_or_else(|| format!("surface {id}"))),
             role: Mutex::new(role.clone()),
             cmd: cmd.unwrap_or_else(|| shell.clone()),

@@ -458,7 +458,16 @@ case "$CYS_ROLE" in
   worker*)     D="$JARVIS_DIR/directives/WORKER_DIRECTIVE.md" ;;
   cso*)        D="$JARVIS_DIR/directives/CSO_DIRECTIVE.md" ;;
   reviewer*)   D="$JARVIS_DIR/directives/REVIEWER_DIRECTIVE.md" ;;
-  *) cys_ss_flush_notes; exit 0 ;;
+  overseer*)   D="$JARVIS_DIR/directives/OVERSEER_DIRECTIVE.md" ;;
+  *) cys_ss_flush_notes
+     # 13c FIX 1 (P1, codex M3): a cys seat with a role outside this list (scan-bot, a supervisor role, ...) gets no role
+     #   directive here - one conditional pointer line, never a worker directive. Its CORE TEXT comes from inject-context.sh,
+     #   which prints it for every seat with a role (13c TARGETED, codex r2 R2-M1).
+     if [ -n "${CYS_ROLE:-}" ] && command -v cys_core_pointer_line >/dev/null 2>&1 \
+        && { ! command -v cys_role_token_ok >/dev/null 2>&1 || cys_role_token_ok "$CYS_ROLE"; }; then
+       cys_core_pointer_line "$JARVIS_DIR"; echo
+     fi
+     exit 0 ;;
 esac
 # ★(0.14.41 U4 C2 ①) 지침 판독 가능성은 **강등 판정 뒤**에 본다(반박 D8-d): 강등 대상 좌석에게
 #   '지침 부재' 고지가 나가면 안 되고(그 좌석은 역할이 아니다), 강등 문안은 지침 파일이 없어도
@@ -556,7 +565,16 @@ echo "■ CYSJavis 역할 각성 (CYS_ROLE=$CYS_ROLE)"
 #   '■ 지침 경로' 줄로 보낸다. 그래서 안내 줄·블록의 위치는 팩 경로 길이와 무관하다(머리줄 + 안내 줄 + 블록 < 1,800자 ·
 #   test_session_start_hook 23b · 24 — 실제로 만든 가장 긴 팩 경로로 잰다). 미리보기 밖이어도 안내 줄의 'CYS_PACK_DIR, 없으면
 #   ~/.cys/pack' 이 위 JARVIS_DIR 규칙 그대로라 좌석이 경로를 스스로 잇는다. 새 프로세스 0 — `${D#…}` 는 셸 확장이다.
-printf '■ 앞부분만 보이고(나머지는 파일로 빠짐) 역할 지침 전문이 이 대화에 따로 없으면 팩 폴더(CYS_PACK_DIR, 없으면 ~/.cys/pack)의 %s 와 soul.md 를 Read 도구로 끝까지(offset·limit 로 나눠) 읽은 뒤에 행동하라(전체 경로: 블록 뒤 ■ 지침 경로 줄) — 전문이 이 대화에 이미 있으면(부트·사이클은 CLI 가 붙여 넣는다) 다시 읽지 않는다(같은 지침 중복 적재 금지) · 지침 없이 추측으로 움직이지 않는다.\n' "${D#"$JARVIS_DIR"/}"
+# 13c FIX 1 (P1 - CORE exactly once): this line also names the owner's absolute rules (directives/ABSOLUTE_RULES.md, first line
+#   "# ABSOLUTE RULES (CORE)") and, for a master, directives/MASTER_13B_DETAIL.md - each is read only if it is NOT already in this
+#   conversation (a fallback, not a delivery). This hook prints no CORE text - its output spills past 10,000 characters for
+#   every role with a directive; the TEXT comes from inject-context.sh on every source unless the CLI's paste carries it for
+#   that event (13c TARGETED: state/core-paste.<surface>). Relative names only (CX2: no unbounded length here).
+#   Length: header + this line + the role block stay under 1,800 characters for every role (test_session_start_hook 23b) - the
+#   master's line is the longest (measured 1,790 at FIX 1, test_session_start_hook 23b).
+_SS_13C=""
+[ "$CYS_ROLE" = master ] && _SS_13C=" · MASTER_13B_DETAIL.md"
+printf '■ 앞부분만 보이고(나머지는 파일로 빠짐) 지침·절대규칙 전문이 이 대화에 따로 없으면 팩 폴더(CYS_PACK_DIR, 없으면 ~/.cys/pack)의 %s · soul.md · directives/ 의 ABSOLUTE_RULES.md%s 중 없는 것을 Read 도구로 끝까지(offset·limit 로 나눠) 읽고 행동하라(전체 경로: 블록 뒤 ■ 지침 경로 줄) — 이 대화에 이미 있으면 다시 읽지 않는다(중복 적재 금지) · 지침 없이 추측으로 움직이지 않는다.\n' "${D#"$JARVIS_DIR"/}" "$_SS_13C"
 # ★(0.15.0 · 「스스로 해결」 M1 · RULINGS B10 · C6 6.7) 역할별 규칙 블록 — 읽기 안내 줄 **뒤**·지침 본문 **앞**
 #   (앞 2,000자 미리보기 안 · 안내 줄의 위치는 그대로다 — 부록 A-1 #23). 문구는 프로그램 본체의 컴파일 상수
 #   하나뿐이고 여기에 사본을 두지 않는다 — LOCAL 동사 `cys repair rules` 가 찍는다(데몬 무접촉 · 레인 탐색 전 종료).

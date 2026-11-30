@@ -69,6 +69,7 @@
 stdlib만 사용. 네트워크 0. 어떤 검체도 사용자 HOME·실 데몬을 건드리지 않는다(전부 격리 tmp).
 """
 import argparse
+import ast
 import base64
 import codecs
 import hashlib
@@ -2997,9 +2998,26 @@ def h_conc_3():
         "javis_mission.py": 2, "javis_preflight.py": 3, "javis_rsi.py": 2,
         "javis_serena_probe.py": 1,
     }
+    # ★설명문(docstring)은 코드가 아니다(CI-GREEN 2026-11-30: javis_safe_io._tmp_name 의 설명문이 이름 형식을 `+ ".tmp"` 로
+    #   적어 1건으로 세졌다 — 그 코드는 secrets.token_hex 로 호출마다 유일한 이름을 만든다). 모듈·클래스·함수의 첫 문자열만
+    #   지운다. 그 밖의 문자열·코드는 그대로 센다. 파싱할 수 없는 파일은 이 검체를 적색으로 만든다(예외 = 판정 불가).
+    def _without_docstrings(_text):
+        _lines = _text.split("\n")
+        for _n in ast.walk(ast.parse(_text)):
+            if isinstance(_n, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and _n.body:
+                _d = _n.body[0]
+                if isinstance(_d, ast.Expr) and isinstance(_d.value, ast.Constant) and isinstance(_d.value.value, str):
+                    # 설명문 줄에 다른 코드가 함께 있으면(`"""x"""; y = p + ".tmp"`) 지우지 않는다
+                    _head = _lines[_d.lineno - 1].encode("utf-8")[:_d.col_offset]
+                    _tail = _lines[_d.end_lineno - 1].encode("utf-8")[_d.end_col_offset:].strip()
+                    if not _head.strip() and (not _tail or _tail.startswith(b"#")):
+                        for _i in range(_d.lineno - 1, _d.end_lineno):
+                            _lines[_i] = ""
+        return "\n".join(_lines)
+
     _grew = {}
     for _fn in sorted(f for f in os.listdir(BIN_DIR) if f.endswith(".py")):
-        _c = _fixed_tmp_count(_read(os.path.join(BIN_DIR, _fn)))
+        _c = _fixed_tmp_count(_without_docstrings(_read(os.path.join(BIN_DIR, _fn))))
         if _c > _FIXED_TMP_CENSUS.get(_fn, 0):
             _grew[_fn] = "%d건(얼린 값 %d)" % (_c, _FIXED_TMP_CENSUS.get(_fn, 0))
     need(not _grew,
@@ -3011,6 +3029,10 @@ def h_conc_3():
          "계측 타당성 실패: 고정 tmp 검출기가 실제 패턴을 못 잡는다(핀이 공허하다)")
     need(_fixed_tmp_count('# tmp = path + ".tmp"\n') == 0,
          "계측 타당성 실패: 주석까지 잡는다(제거를 설명한 문서가 회귀로 보고된다)")
+    need(_fixed_tmp_count(_without_docstrings('def f(p):\n    """p + ".tmp" """\n    return p\n')) == 0
+         and _fixed_tmp_count(_without_docstrings('def f(p):\n    """d"""\n    return p + ".tmp"\n')) == 1
+         and _fixed_tmp_count(_without_docstrings('def f(p):\n    """d"""; q = p + ".tmp"\n    return q\n')) == 1,
+         "계측 타당성 실패: 설명문 제거가 설명문을 남기거나 코드까지 지운다")
     notes.append("고정 tmp census %d파일·%d건 이내(신규 0 · 검출기 음성 대조 2축 통과)"
                  % (len(_FIXED_TMP_CENSUS), sum(_FIXED_TMP_CENSUS.values())))
     notes.append("등록기 4종 단일 RMW 경유·고정 .tmp 0(preflight+dept_migrate+guard_register+bootstrap)")
@@ -8552,6 +8574,11 @@ def h_pred_5():
     need('"master" =>' in rbody, "Rust 가 master 를 정확일치로 다루지 않는다")
     for fam in ("worker", "cso", "reviewer"):
         need('r.starts_with("%s")' % fam in rbody, "Rust 가 %s 접두 분기를 잃었다" % fam)
+    # 19b FIX 1 V3 (gemini major 2 (2)): the overseer seat has its own directive in Rust and in the session-start mirror
+    # (it is not a `cys boot` family: role_family / ROLE_AGENT stay the boot roster's)
+    need('r.starts_with("overseer")' in rbody, "Rust role_directive_path lost the overseer arm")
+    need(re.search(r'^\s*overseer\*\)\s+D="\$JARVIS_DIR/directives/OVERSEER_DIRECTIVE\.md"', _read(_hook("session-start.sh")), re.M)
+         is not None, "session-start.sh role case does not brief overseer* with OVERSEER_DIRECTIVE.md (cycle path: no directive)")
     # ② python 소비처 전수: 발권 전 role 이 ROLE_AGENT·ROLE_DIRECTIVE 로 해소되는가(B10)
     uncovered = []
     for r in issuable:
@@ -8768,10 +8795,20 @@ def h_pred_8():
          "꼬리 술어 관측이 판정 입력으로 실리지 않는다 — 가드가 이름만 남는다")
     notes.append("마커 분기 셸 프롬프트 가드")
     # ⓓ **개수 비교 금지** — 마커 카운트 산술이 없다(배선·판정부 **양쪽**)
+    #   ★(CI-GREEN 2026-11-30) 0.15.2 의 테두리 판정이 **한 줄 안의 상자 문자 수**를 센다(is_labelled_top_border 의 앞·뒤
+    #   상자 문자 길이 2건 · 닫는 테두리의 폭 1건). 마커 출현 횟수가 아니다. 그 세 식만 **글자 그대로 각 1건** 면제한다 —
+    #   그 밖의 count() 는 종전대로 적색이고, 면제 식이 늘거나 사라져도 적색이다.
+    geometry = ("let lead = line.chars().take_while(|c| is_box(*c)).count();",
+                "let trail = rest.iter().rev().take_while(|c| is_box(**c)).count();",
+                "let box_width = trailer.first().filter(|l| is_rule_line(l)).map(|l| l.trim_end().chars().count());")
+    judged = judge
+    for g in geometry:
+        need(judge.count(g) == 1, "면제한 상자 문자 계수 식이 판정부에 정확히 1건이 아니다(%d): %s" % (judge.count(g), g))
+        judged = judged.replace(g, "")
     for banned in (".matches(m", "count()", "marker_count", "prev_count"):
         need(banned not in body,
              "개수 비교 구현 흔적(%s) — 영구 오부정 회귀·건강 surface 실제 close 위험" % banned)
-        need(banned not in judge,
+        need(banned not in judged,
              "판정부에 개수 비교 구현 흔적(%s) — 이사한 자리에서 금지가 풀렸다" % banned)
     notes.append("개수 비교 구현 0(배선·판정부)")
     # ⓔ 잔존 ❯ 시나리오 순수 판정: 꼬리가 셸 프롬프트면 폴백이 발화하지 않는다

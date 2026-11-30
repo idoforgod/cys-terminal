@@ -40,6 +40,7 @@ exit: 0=정상 / 1=오류 / 2=게이트 미통과(정상 skip) / 4=kill-switch /
 """
 import argparse
 import hashlib
+import io
 import json
 import os
 import re
@@ -94,10 +95,81 @@ except ImportError:  # Windows
 #   fail-closed). autopilot 은 pane 밖 1분 잡이라 nt 에서 NOWIN 을 건다(그쪽 주석 · H-WIN-13).
 _CAPTURE_SPAWN_KW = {}
 
+# 번들 파이썬(Windows embeddable · python312._pth) 경로 가드 — 형제 모듈 import 보장.
+# append 인 이유: 발견이 목적이지 기존 항목의 precedence 강등이 아니다(선례: javis_memory.py:41-43).
+# SAFEIO HOTPATH: moved above the CONTRACT BLOCK - its _resolve_project_root() runs at import and now reads through it.
+_SELF_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SELF_DIR not in sys.path:
+    sys.path.append(_SELF_DIR)
+import javis_safe_io  # noqa: E402 - SAFEIO (integration-0.15.2): the CONTRACT BLOCK file sites and read_feed_records use it
+
 # ═══════════════════════ CONTRACT BLOCK v1 START ═══════════════════════
 # ★이 블록은 javis_cycle_autopilot.py / javis_cycle_verifier.py 에 **바이트 동일**하게 존재한다.
 # 한쪽만 고치면 양쪽 self-test 의 contract-parity 검사가 즉시 실패한다(이음매 드리프트 차단).
 # 고정 계약(발주 브리프 · 설계 v2 §2) — 임의 변경 금지.
+
+# SAFEIO HOTPATH (integration-0.15.2, ticket INTEG-SAFEIO-HOTPATH): the hot-path reads of this pair (the ACTIVE_PROJECT
+#   pointer at import, the CYCLE_LOG ledger, the ctx override, the knob files, state.json, the session transcript) open
+#   through javis_safe_io: a regular file only (a FIFO or a device never holds an open), no link at the leaf, no linked
+#   folder below the stable root, O_NONBLOCK, at most cap bytes by fstat. A refusal is an OSError, so each site gives its
+#   old "unreadable" answer, plus one stderr line per site per process. RULING-SAFEIO-S3 B (ticket ADDENDUM): where the
+#   helper reports the platform unsupported (Windows writes, a POSIX without dir_fd) a site keeps its accepted-tip method -
+#   _safeio_unsupported() is the one check and _legacy_open() the one raw open - so the autopilot and the verifier keep
+#   running there (no clear = owner fatal risk 2); a refusal on a supported platform is never retried raw.
+POINTER_READ_CAP = 64 * 1024                  # ACTIVE_PROJECT and the STATE_DIR knob files: one short line
+LEDGER_READ_CAP = 1024 * 1024 * 1024          # CYCLE_LOG: 11,851,691 B after 65.5 days on the dev host 2026-11-25 (~63 MiB/y)
+TRANSCRIPT_READ_CAP = 4 * 1024 * 1024 * 1024  # session .jsonl: largest of 1,851 on the dev host 2026-11-25 = 294,535,319 B
+_SAFEIO_NOTED = set()
+
+
+def _safeio_unsupported(err):
+    """RULING-SAFEIO-S3 B: javis_safe_io's one platform check (is_platform_unsupported) - True only for
+    Refused("unsupported"), never for a refused file (link, FIFO, hard link, linked folder) on a supported platform."""
+    return javis_safe_io.is_platform_unsupported(err)
+
+
+def _safeio_note(what, err):
+    """One stderr line per site per process for a file javis_safe_io refused; the caller then gives its old answer."""
+    if what in _SAFEIO_NOTED:
+        return
+    _SAFEIO_NOTED.add(what)
+    try:
+        sys.stderr.write("[cycle-safeio] safe-io refused %s: %s\n" % (what, err))
+    except Exception:  # noqa: BLE001 - a note never breaks its caller
+        pass
+
+
+def _legacy_open(path, mode, what, **kw):
+    """RULING-SAFEIO-S3 B: the pre-0.15.2 raw open(), called ONLY after _safeio_unsupported() was True for this file.
+    The notice is javis_safe_io.warn_unsupported_once: one line per process, shared with log_append's legacy write."""
+    try:
+        javis_safe_io.warn_unsupported_once("cycle autopilot/verifier files (first: %s)" % what)
+    except Exception:  # noqa: BLE001 - a notice never breaks its caller
+        pass
+    return open(path, mode, **kw)
+
+
+def _safeio_text(path, owned_dir, what, cap, encoding="utf-8", errors="strict"):
+    """A text file for reading path, as open(path, "r", encoding=, errors=) gave it, after javis_safe_io's checks under
+    owned_dir. FileNotFoundError and other OSErrors reach the caller as open()'s did; a refusal is an OSError + one note."""
+    try:
+        fd = javis_safe_io.open_regular(path, owned_dir=owned_dir)
+    except javis_safe_io.Refused as e:
+        if _safeio_unsupported(e):
+            return _legacy_open(path, "r", what, encoding=encoding, errors=errors)
+        _safeio_note(what, e)
+        raise
+    try:
+        size = os.fstat(fd).st_size
+        if size > cap:
+            raise javis_safe_io.Refused("too-big", path, "%d bytes > %d" % (size, cap))
+        return os.fdopen(fd, "r", encoding=encoding, errors=errors)
+    except BaseException as e:
+        os.close(fd)
+        if isinstance(e, javis_safe_io.Refused):
+            _safeio_note(what, e)
+        raise
+
 
 def _resolve_project_root():
     """프로젝트 루트 결정론 해석 — 배포 이식성(개인 경로 하드코딩 금지).
@@ -117,17 +189,22 @@ def _resolve_project_root():
         prev, d = d, os.path.dirname(d)
     home = os.path.expanduser("~")
     try:
-        with open(os.path.join(home, "_round", "ACTIVE_PROJECT"), "r", encoding="utf-8") as f:
+        # SAFEIO HOTPATH site 1/2: under the home root - a FIFO, a link or a linked _round reads as absent; a pointer that
+        #   is not UTF-8 falls back to $HOME too instead of failing the import (it raised ValueError out of the import).
+        with _safeio_text(os.path.join(home, "_round", "ACTIVE_PROJECT"), home, "ACTIVE_PROJECT", POINTER_READ_CAP) as f:
             cand = f.readline().strip()
         if cand and os.path.isdir(os.path.join(cand, "_round")):
             return cand
-    except OSError:
+    except (OSError, ValueError):
         pass
     return home
 
 
 PROJECT = _resolve_project_root()
 CYCLE_LOG = os.path.join(PROJECT, "_round", "cycle_autopilot_log.jsonl")
+# SAFEIO FIX1 (integration-0.15.2, codex M1): the stable root CYCLE_LOG is appended under = the project dir, never the
+#   log's own folder. javis_safe_io opens it no-follow and walks _round below it no-follow: a linked _round is refused.
+CYCLE_LOG_ROOT = PROJECT
 STATE_DIR = os.path.join(os.path.expanduser("~"), ".local", "state", "cys", "cycle_autopilot")
 STATE_JSON = os.path.join(STATE_DIR, "state.json")
 HEARTBEAT = os.path.join(STATE_DIR, "verifier.heartbeat")
@@ -263,17 +340,33 @@ def surface_row(status, role):
     return rows[0]
 
 
+# SAFEIO (integration-0.15.2): the hashed files are the seats' SESSION_STATE.md / <ROLE>_TODO.md. Largest measured on the
+#   dev host 2026-11-25: 4,522,211 B (~/.cys/pack-dept-dept-5/round/SESSION_STATE.md, 287 files) -> cap >= 10x.
+HASH_READ_CAP = 64 * 1024 * 1024
+
+
+# SAFEIO FIX1-CLOSE (RULING-SAFEIO-FIX1-CLOSE item 2a): every read under a pack / project / lane-state root passes owned_dir.
+def _safeio_owned_root(path, *extra):
+    """The stable root a read of path is taken under: the DEEPEST of STATE_DIR, PROJECT, pack_dir() and extra that
+    lexically holds path - javis_safe_io opens it no-follow and walks every folder below it no-follow, so a linked
+    round / _round / tasks / baselines folder is refused. Deepest, not first: PROJECT falls back to $HOME. None for any
+    other path: no stable root of ours, only the leaf is checked - a read with no owned root follows links the user
+    placed. Lexical only: nothing is stat'ed or followed."""
+    full = os.path.normcase(os.path.normpath(os.path.abspath(path)))
+    best = None
+    for root in (STATE_DIR, PROJECT, pack_dir()) + extra:
+        r = os.path.normpath(os.path.abspath(root))
+        if full.startswith(os.path.normcase(r.rstrip(os.sep) + os.sep)) and (best is None or len(r) > len(best)):
+            best = r
+    return best
+
+
 def sha256_file(path):
     """파일 sha256 hex. 없거나 못 읽으면 None (cycle-agent handshake 본문과 동일 알고리즘)."""
     try:
-        h = hashlib.sha256()
-        with open(path, "rb") as f:
-            while True:
-                b = f.read(1 << 16)
-                if not b:
-                    break
-                h.update(b)
-        return h.hexdigest()
+        # SAFEIO: a regular file only, at most HASH_READ_CAP bytes - a FIFO, device, link or bigger file is unreadable (None).
+        #   A linked folder under its root (_safeio_owned_root) is refused too.
+        return hashlib.sha256(javis_safe_io.read_regular(path, HASH_READ_CAP, owned_dir=_safeio_owned_root(path))).hexdigest()
     except OSError:
         return None
 
@@ -299,11 +392,18 @@ def baseline_path(cycle_id):
     return os.path.join(BASELINE_DIR, "cycle-%d.json" % int(cycle_id))
 
 
+# SAFEIO (integration-0.15.2): read here are state.json, baselines/cycle-<n>.json, sweep.json, _round/tasks/*.json. Largest
+#   measured on the dev host 2026-11-25: 25,581 B (cycle_autopilot/sweep.json; 272 files) -> cap >= 10x and >= 1 MiB, with
+#   room for the sweep cursor, which grows with the task count.
+JSON_READ_CAP = 4 * 1024 * 1024
+
+
 def read_json_file(path):
     """JSON 객체 1건 읽기. 부재·손상은 None(호출자가 fail-closed 판정)."""
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            d = json.load(f)
+        # SAFEIO: a regular file only, at most JSON_READ_CAP bytes (a refusal is an OSError -> None, as before).
+        #   A linked folder under its root (_safeio_owned_root) is refused too.
+        d = json.loads(javis_safe_io.read_regular(path, JSON_READ_CAP, owned_dir=_safeio_owned_root(path)).decode("utf-8"))
     except (OSError, ValueError):
         return None
     return d if isinstance(d, dict) else None
@@ -327,10 +427,11 @@ def ledger_append(rtype, actor, fields, timeout=15):
     return False, "javis_state_ledger.py 부재"
 
 
-def log_append(record, path=None):
-    """CYCLE_LOG 1줄 append — O_APPEND + flock + **단일 os.write**(인터리빙 0).
+def log_append(record, path=None, owned_dir=None):
+    """CYCLE_LOG 1줄 append — O_APPEND + **단일 write**(인터리빙 0 · POSIX) · javis_safe_io.append_owned.
 
     레코드 키는 LOG_KEYS 고정. LOG_MAX_BYTES 초과 시 detail 만 축약해 라인 무결을 지킨다.
+    SAFEIO FIX1: path is appended under owned_dir (default CYCLE_LOG_ROOT = the project dir); a path outside it is refused.
     """
     path = path or CYCLE_LOG
     rec = {}
@@ -350,6 +451,25 @@ def log_append(record, path=None):
     d = os.path.dirname(path)
     if d and not os.path.isdir(d):
         os.makedirs(d, exist_ok=True)
+    # SAFEIO (integration-0.15.2): a link, hard link, FIFO or foreign-owned file at the name is refused (Refused is an OSError,
+    #   raised to the caller as an os.open error was). The old flock is gone with the raw open: O_APPEND + one write keeps each
+    #   line whole on POSIX. FIX1: appended under the stable root (codex M1 - never the log's own folder), every folder below
+    #   it walked no-follow; mode 0o644 filtered by the umask, as the old os.open made it.
+    try:
+        javis_safe_io.append_owned(path, data, owned_dir or CYCLE_LOG_ROOT, mode=0o644)
+    except OSError as e:
+        # RULING-SAFEIO-S3 B: ONLY a platform the helper calls unsupported (Windows: no dir_fd) keeps the accepted tip's
+        #   write, said once per process; every refusal on a supported platform (link, FIFO, hard link, linked folder) is
+        #   raised as it is - never a raw retry.
+        if not javis_safe_io.is_platform_unsupported(e):
+            raise
+        javis_safe_io.warn_unsupported_once("cycle log / card")
+        _legacy_log_append(path, data)
+
+
+def _legacy_log_append(path, data):
+    """RULING-SAFEIO-S3 B: the accepted tip's (f5927b18) CYCLE_LOG write, verbatim - O_APPEND + flock + one os.write. Called
+    ONLY by log_append when javis_safe_io reports the platform unsupported (Windows); no link / FIFO guard here."""
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
@@ -361,12 +481,16 @@ def log_append(record, path=None):
             os.close(fd)
 
 
-def read_ledger(path=None):
-    """(records, bad_lines). bad_lines>0 = 원장 손상 → 호출자가 fail-closed 판정."""
+def read_ledger(path=None, owned_dir=None):
+    """(records, bad_lines). bad_lines>0 = 원장 손상 → 호출자가 fail-closed 판정.
+
+    SAFEIO HOTPATH site 3: read under owned_dir (default CYCLE_LOG_ROOT, where log_append writes it) through javis_safe_io;
+    a refused file (FIFO, link, linked _round, over LEDGER_READ_CAP) is unreadable = -1, fail-closed as before.
+    """
     path = path or CYCLE_LOG
     records, bad = [], 0
     try:
-        with open(path, "r", encoding="utf-8") as f:
+        with _safeio_text(path, owned_dir or CYCLE_LOG_ROOT, "cycle log", LEDGER_READ_CAP) as f:
             for line in f:
                 line = line.strip()
                 if not line:
@@ -421,12 +545,6 @@ def escalate(text, runner=run):
 #   dirname 은 `\\.\pipe` 로 접히고, env 부재 폴백 ~/.local/state/cys 도 데몬 정본
 #   %LOCALAPPDATA%\cys(src/bin/cysd/state.rs::pipe_slug/state_dir)와 불일치한다.
 #   → feed.jsonl 을 영영 못 읽어 전건 V_DENY_AMBIGUOUS(Windows 검증자 무력화).
-
-# 번들 파이썬(Windows embeddable · python312._pth) 경로 가드 — 형제 모듈 import 보장.
-# append 인 이유: 발견이 목적이지 기존 항목의 precedence 강등이 아니다(선례: javis_memory.py:41-43).
-_SELF_DIR = os.path.dirname(os.path.abspath(__file__))
-if _SELF_DIR not in sys.path:
-    sys.path.append(_SELF_DIR)
 
 _SNAPSHOT_MOD = None            # None=미시도 · False=로드 실패(LOUD 1회 박제) · 모듈=성공
 
@@ -636,6 +754,53 @@ def adjudicate_body(entries, unparsed, created_at, statfn=default_statfn,
             "files": files}
 
 
+# ── RESTORE CARD check (S1-RESTORE unit 15a · head ruling 5.4) — WARN only ─────────────────────────────────────────
+# The card check is a REPORT recorded beside the verdict (res["card_check"] and the verify log line). It never reads or writes
+# verdict / decision / reason, so a failing or crashing check can never change a reply, an escalation or the cycle's exit code
+# (priority 1 of the unit: a clear is never stopped or slowed by it). The open-order set inclusion stays skipped until unit 14's
+# ledger exists (open_order_ids=None); the module says so in the result.
+_CARD_MOD = None                # None = not tried · False = load failed (cached) · module = loaded
+
+
+def _card_mod():
+    """Sibling javis_restore_card (same folder, already on sys.path above). None when it cannot load."""
+    global _CARD_MOD
+    if _CARD_MOD is None:
+        try:
+            import javis_restore_card as _c
+            _CARD_MOD = _c
+        except Exception as e:  # noqa: BLE001 — WARN-only feature: a load failure is recorded, never raised
+            _CARD_MOD = False
+            print("⚠ [cycle-verifier] javis_restore_card load failed - card check skipped: %s" % e, file=sys.stderr)
+    return _CARD_MOD or None
+
+
+def card_check_for(role, files, cycle_start, checker=None, mod_loader=None):
+    """-> dict for res["card_check"]. Never raises. ok: True / False / None (None = not judged: skipped or error)."""
+    try:
+        mod = (mod_loader or _card_mod)()
+        if mod is None:
+            return {"ok": None, "error": "javis_restore_card unavailable"}
+        if not role:
+            return {"ok": None, "skipped": "role unknown - card file not resolvable"}
+        name = mod.card_name(role)
+        path = next((p for p in files or [] if os.path.basename(p) == name), None)
+        if path is None:
+            return {"ok": None, "skipped": "card file %s not in the watched list" % name}
+        res = (checker or mod.check_file)(path, cycle_start=cycle_start, open_order_ids=None)
+        out = {"ok": bool(res.get("ok")), "file": path, "warn": list(res.get("warn") or [])[:12],
+               "skipped": list(res.get("skipped") or []), "chars": res.get("chars"), "stamp": res.get("stamp")}
+        return out
+    except Exception as e:  # noqa: BLE001 — WARN-only: any failure is a recorded error, never a verdict
+        return {"ok": None, "error": "card check failed: %s" % e}
+
+
+def attach_card_check(res, role, files, cycle_start, checker=None, mod_loader=None):
+    """Add res["card_check"] and nothing else (verdict invariance is pinned by self-test [10])."""
+    res["card_check"] = card_check_for(role, files, cycle_start, checker=checker, mod_loader=mod_loader)
+    return res
+
+
 def foreign_request(res):
     """[C3 · 성찰 R3] 미매핑(mapped=False) 요청 = 전자동 사이클 발행분으로 **증명 불가** — skip 대상.
 
@@ -704,12 +869,22 @@ def list_feed(status=None, runner=run):
     return parse_feed_list(out), ""
 
 
+# SAFEIO (integration-0.15.2): feed.jsonl is appended by the daemon and compacted when it restarts (pending + the newest 1000
+#   resolved). Largest measured on the dev host 2026-11-25: 1,738,536 B (~/.local/state/cys-dept-dept-2/feed.jsonl after
+#   8.7 days, 15 files) -> cap >= 10x, with room for a daemon that runs for months.
+FEED_READ_CAP = 64 * 1024 * 1024
+
+
 def read_feed_records(path=None):
     """feed.jsonl → {request_id: 마지막 레코드}. 데몬은 push·resolve 마다 append 한다(last-wins)."""
     path = path or feed_jsonl_path()
     out = {}
     try:
-        with open(path, "r", encoding="utf-8") as f:
+        # SAFEIO: a regular file only, at most FEED_READ_CAP bytes (a refusal is an OSError -> {}, as before); the text
+        #   wrapper decodes and splits lines exactly as open(path, "r", encoding="utf-8") did.
+        #   Under the lane state dir (state_socket_dir(), where the daemon writes it): a linked folder is refused.
+        raw = javis_safe_io.read_regular(path, FEED_READ_CAP, owned_dir=_safeio_owned_root(path, state_socket_dir()))
+        with io.TextIOWrapper(io.BytesIO(raw), encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
                 if not line:
@@ -796,6 +971,8 @@ def adjudicate_request(request_id, apply_reply, runner=run, wait_idle=True):
                 "surface_id": rec.get("surface_id"),
                 "created_at": rec.get("created_at"), "title": rec.get("title"),
                 "cycle_id": (lease or {}).get("cycle_id")})
+    # [S1-RESTORE 15a] RESTORE CARD check - WARN only, recorded beside the verdict (never read by the verdict path below).
+    attach_card_check(res, role, [p for p, _h in entries], res.get("started_at") if res.get("mapped") else None)
 
     # [C3] 수동 레인 handshake 보존 — 미매핑 요청은 deny 가 아니라 무응답 skip.
     #   (foreign_request docstring 참조. reply·escalate 0 — 원장 1줄만 남기고 pending 을
@@ -812,7 +989,8 @@ def adjudicate_request(request_id, apply_reply, runner=run, wait_idle=True):
                     "detail": {"event": "foreign-request skip",
                                "request_id": request_id,
                                "map_reason": res.get("map_reason"),
-                               "title": res.get("title")}})
+                               "title": res.get("title"),
+                               "card_check": res.get("card_check")}})
         return res
 
     if res["verdict"] == V_ALLOW:
@@ -876,7 +1054,8 @@ def _finish(res, apply_reply, runner, escalate_it=False):
                 "detail": {k: res.get(k) for k in
                            ("request_id", "cycle_id", "verdict", "decision", "reason",
                             "mapped", "map_reason", "evidence", "recheck", "replied",
-                            "reply_err", "self_verify", "self_verify_detail", "files")}})
+                            "reply_err", "self_verify", "self_verify_detail", "files",
+                            "card_check")}})
     if escalate_it:
         escalate("[CYCLE-VERIFY] %s 판정 %s — %s"
                  % (res["request_id"], res["verdict"], (res.get("reason") or "")[:160]),
@@ -898,9 +1077,20 @@ def _stdin_sink():
 
 
 def _touch_heartbeat():
+    """SAFEIO HOTPATH site 14 (resident watch loop, every 30 s): javis_safe_io.write_atomic under the state root - a link,
+    hard link or FIFO at the heartbeat name is replaced, never written through or blocked on; readers use its mtime only.
+    A refusal is noted once and the loop goes on (the heartbeat goes stale, so the autopilot's gate 6 holds - fail-safe).
+    RULING-SAFEIO-S3 B: unsupported -> the pre-0.15.2 open("w")."""
     os.makedirs(STATE_DIR, exist_ok=True)
-    with open(HEARTBEAT, "w", encoding="utf-8") as f:
-        f.write("%d\n" % int(time.time()))
+    data = "%d\n" % int(time.time())
+    try:
+        javis_safe_io.write_atomic(HEARTBEAT, data, STATE_DIR, mode=0o666)
+    except javis_safe_io.Refused as e:
+        if not _safeio_unsupported(e):
+            _safeio_note("heartbeat", e)
+            return
+        with _legacy_open(HEARTBEAT, "w", "heartbeat", encoding="utf-8") as f:
+            f.write(data)
 
 
 def cmd_watch(args):
@@ -1216,7 +1406,7 @@ def cmd_self_test(args):
                     for j in range(NLINE):
                         log_append({"ts": time.time(), "cycle_id": None, "phase": "verify",
                                     "role": "v%d" % i, "surface": None,
-                                    "detail": {"pad": "q" * 150, "j": j}}, path=logp)
+                                    "detail": {"pad": "q" * 150, "j": j}}, path=logp, owned_dir=tmpd)
                 finally:
                     os._exit(0)
             kids.append(pid)
@@ -1309,6 +1499,79 @@ def cmd_self_test(args):
     t.check("최후 폴백: 부서 파이프 → 센티널 경로 fail-closed (base/cys 접힘 금지)",
             ".dept-mapping-unavailable" in _fb_dept
             and _fb_dept != os.path.join(lad_fb, "cys"))
+
+    # 10) [S1-RESTORE unit 15a · head ruling 5.4] the RESTORE CARD check is WARN only: it is recorded beside the verdict and
+    #     never reads or writes verdict / decision / reason - a failing check never changes the cycle's exit code.
+    print("[10] RESTORE CARD WARN check - verdict invariance")
+    att = globals().get("attach_card_check")
+    t.check("attach_card_check exists", callable(att))
+    loader = globals().get("_card_mod")
+    cardmod = loader() if callable(loader) else None
+    t.check("sibling module javis_restore_card loads", cardmod is not None)
+    if callable(att) and cardmod is not None:
+        cdir = os.path.join(tmpd, "cardpack", "round")
+        os.makedirs(cdir, exist_ok=True)
+        ticket = os.path.join(cdir, "TICKET.md")
+        with open(ticket, "w", encoding="utf-8") as f:
+            f.write("ticket\n")
+        wtodo = os.path.join(cdir, "WORKER_TODO.md")
+        with open(wtodo, "w", encoding="utf-8") as f:
+            f.write("# WORKER TODO\n\nno card here\n")
+        for verdict in (V_ALLOW, V_DENY_STALE, V_DENY_AMBIGUOUS):
+            base = {"verdict": verdict, "reason": "r-%s" % verdict, "mapped": True, "evidence": 1,
+                    "files": [], "started_at": 100.0, "decision": None}
+            snap = json.dumps(base, sort_keys=True)
+            res = dict(base)
+            att(res, "worker", [wtodo], 100.0)
+            cc = res.pop("card_check", None) or {}
+            t.check("verdict %s unchanged by a WARN card" % verdict, json.dumps(res, sort_keys=True) == snap)
+            t.check("WARN recorded beside %s" % verdict, cc.get("ok") is False and bool(cc.get("warn")), str(cc))
+
+        def _boom(*_a, **_k):
+            raise RuntimeError("boom-check")
+        res = {"verdict": V_ALLOW, "reason": "r"}
+        att(res, "worker", [wtodo], 100.0, checker=_boom)
+        t.check("a raising check leaves the verdict and records the error",
+                res["verdict"] == V_ALLOW and res["reason"] == "r" and res["card_check"].get("ok") is None
+                and "boom-check" in res["card_check"].get("error", ""), str(res))
+        res = {"verdict": V_DENY_STALE, "reason": "r"}
+        att(res, "worker", [wtodo], 100.0, mod_loader=lambda: None)
+        t.check("an unloadable module leaves the verdict and says so",
+                res["verdict"] == V_DENY_STALE and res["card_check"].get("ok") is None
+                and "unavailable" in res["card_check"].get("error", ""), str(res))
+        card = "\n".join("### %s\n%s" % (h, ("order %s" % ticket) if i in (0, 3) else "none")
+                         for i, h in enumerate(cardmod.HEADERS)) + "\n"
+        cardmod.save(wtodo, card)
+        res = {"verdict": V_ALLOW, "reason": "r"}
+        att(res, "worker", [wtodo], time.time() - 60)
+        t.check("a good card is recorded ok", res["card_check"].get("ok") is True, str(res["card_check"]))
+        t.check("order-id inclusion skipped without a ledger and says so",
+                cardmod.ORDERS_SKIPPED in res["card_check"].get("skipped", []), str(res["card_check"]))
+        res = {"verdict": V_ALLOW, "reason": "r"}
+        att(res, "worker", [wtodo], time.time() + 3600)
+        t.check("a card older than the cycle start is a WARN, not a deny",
+                res["verdict"] == V_ALLOW and res["card_check"].get("ok") is False, str(res["card_check"]))
+        res = {"verdict": V_ALLOW, "reason": "r"}
+        att(res, "worker", [os.path.join(cdir, "OTHER.md")], 100.0)
+        t.check("card file not in the watched list: skipped and said",
+                res["card_check"].get("ok") is None and "not in the watched list" in res["card_check"].get("skipped", ""),
+                str(res["card_check"]))
+        res = {"verdict": V_ALLOW, "reason": "r"}
+        att(res, None, [wtodo], 100.0)
+        t.check("unknown role: skipped and said", res["card_check"].get("ok") is None and res["verdict"] == V_ALLOW)
+        sess = os.path.join(cdir, "SESSION_STATE.md")
+        cardmod.save(sess, card)
+        res = {"verdict": V_ALLOW, "reason": "r"}
+        att(res, "master", [sess, os.path.join(cdir, "MASTER_TODO.md")], time.time() - 60)
+        t.check("master: the card is read from SESSION_STATE.md", res["card_check"].get("ok") is True
+                and res["card_check"].get("file") == sess, str(res["card_check"]))
+    with open(os.path.abspath(__file__), "r", encoding="utf-8") as f:
+        vsrc = f.read()
+    body = vsrc[vsrc.find("def adjudicate_request("):vsrc.find("def _allow_recheck(")]
+    t.check("wired: adjudicate_request attaches the card check before the foreign-request skip",
+            0 <= body.find("attach_card_check(") < body.find("if foreign_request(res)"))
+    fin = vsrc[vsrc.find("def _finish("):vsrc.find("# ── watch")]
+    t.check("wired: the verify log line carries card_check", '"card_check"' in fin)
 
     print("\n결과: PASS %d / FAIL %d" % (t.ok, len(t.fail)))
     if t.fail:

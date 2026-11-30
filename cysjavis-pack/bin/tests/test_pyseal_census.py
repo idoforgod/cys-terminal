@@ -263,6 +263,17 @@ REFERENCING_FILES = (  # 정렬 key=str(코드포인트 순 · LC_ALL=C sort 와
     #   새로 걸지도 않는다**(벗겼다면 그것이 SEAL-1 재발이고, 새로 걸었다면 강제점으로 세야 한다).
     #   니들 보유 사유는 그 사실을 적어 둔 주석 1줄이다(성격 표기이지 누락이 아니다).
     "cysjavis-pack/bin/javis_role.py",
+    # 0.15.2 s1-context (unit 20) R-14: the five ctxstore test helpers and tests build the env of the python child they start
+    #   (env.update / dict(os.environ, ...)) and set PYTHONDONTWRITEBYTECODE=1 in it - the sealing direction, never a strip
+    #   (same class as test_lane_redirect.py). Not a new bundled-python entry point.
+    "cysjavis-pack/bin/tests/ctxstore/foldcase.py",
+    "cysjavis-pack/bin/tests/ctxstore/hookcase.py",
+    "cysjavis-pack/bin/tests/ctxstore/test_context_gate.py",
+    "cysjavis-pack/bin/tests/ctxstore/test_ctx_f2_c10_bounded_fold.py",
+    "cysjavis-pack/bin/tests/ctxstore/test_ctx_f2_c3_verified_append.py",
+    # 0.15.2 S1-WIRING-CONTEXT: same class - the driver child's env gets PYTHONDONTWRITEBYTECODE=1 (sealing direction); the
+    #   row-text cells run `python3 -I -B` (-B). Not a new bundled-python entry point.
+    "cysjavis-pack/bin/tests/ctxstore/test_ctx_lane_auto.py",
     "cysjavis-pack/bin/tests/run_bootstrap_health.py",
     # ★2026-09-04 W-A A2 등재 — 훅 런처/본체 분할 검체. **봉인 점검 결과(등재 = 이 선언)**:
     #   python 서브프로세스를 하나도 띄우지 않는다(스폰 대상은 전부 `sh`/`dash`/`bash` 런처다) —

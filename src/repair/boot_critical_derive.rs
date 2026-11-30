@@ -135,6 +135,16 @@ pub const PROOF_ANCHORS: &[ProofAnchor] = &[
         why: "start: boot step 5 runs `orchestra check`; broken → EXIT_CHECK, no completion marker (bootstrap replay)",
         level: "bootstrap-replay",
     },
+    ProofAnchor {
+        proof: "cysjavis-pack/bin/javis_orchestra.py",
+        literal: "\nimport javis_safe_io",
+        rel: "bin/javis_safe_io.py",
+        category: "start-dep",
+        check: "py-compile",
+        check_arg: "",
+        why: "start: javis_orchestra.py imports it at module level (orchestra 103), so `orchestra check` (boot step 5) runs it; broken → orchestra stops at that import → EXIT_CHECK 6, no completion marker (bootstrap replay, both scenes); mode (i) stops the boot — mode (ii) does not: every call refused (Refused) → the boot completes and the hooks are registered (both scenes; `_agents_json` catches it and returns {})",
+        level: "bootstrap-replay",
+    },
     // ── class 2 by break mode (ii) (RULINGS AN2): the start path obeys the file's ANSWER as a
     //    stop — the file giving that answer stops the boot at the bootstrap layer (measured) ──
     ProofAnchor {
@@ -288,6 +298,26 @@ pub const PROOF_ANCHORS: &[ProofAnchor] = &[
         check: "py-compile",
         check_arg: "",
         why: "protections 3 and 4 — the registrar's decision path: at every boot C28 calls its validate_targets_doc on the target table to decide whether the capability gate is registered (preflight 581-594 · 596-637); also the manual registrar of guard.sh (RULINGS AW2 — corrects AN7 for this file)",
+        level: "",
+    },
+    ProofAnchor {
+        proof: "cysjavis-pack/hooks/role-capability-gate.sh",
+        literal: "want = os.path.join(ctx.pack, \"bin\", \"javis_overseer.py\")",
+        rel: "bin/javis_overseer.py",
+        category: "protection",
+        check: "py-compile",
+        check_arg: "",
+        why: "the capability gate's overseer branch (S1-SUPERVISOR 19b S2 · _ov_twin_reason): the gate lets the overseer seat run this twin from the installed pack with its read verbs only, so the seat's watch-only promise holds only while those verbs stay read-only — the twin changes only through submit (RULINGS AT5; head ruling A, 2026-11-25)",
+        level: "",
+    },
+    ProofAnchor {
+        proof: "cysjavis-pack/hooks/role-capability-gate.sh",
+        literal: "want = os.path.join(ctx.pack, \"bin\", \"javis_mgrloop.py\")",
+        rel: "bin/javis_mgrloop.py",
+        category: "protection",
+        check: "py-compile",
+        check_arg: "",
+        why: "the capability gate's mgrloop-run branch (S1-WIRING-MGRLOOP · _mg_tool_reason): the gate lets the nightly research run seat run this tool from the installed pack with the run's verbs only, so the seat's confinement holds only while those verbs keep their shape — the tool changes only through submit (RULINGS AT5; the 19b ruling A shape, 2026-11-26)",
         level: "",
     },
 ];
@@ -454,6 +484,10 @@ pub const STAGE5_HOOK_ROWS: &[(&str, &str)] = &[
         "bin/javis_mission.py",
         "hooks/role-bootstrap-legacy.sh:554-625 / :697 (records and judges the mission through it) uses its answer on the master-declaration path (no recipe reaches it); the state recipes reach it only through preflight, where breaking it changes the checklist's preflight count (FAIL 6 -> 7) and nothing else",
     ),
+    (
+        "bin/javis_restore_card.py",
+        "hooks/restore-card.sh prints the card only for a resolved role (CYS_ROLE or cys surface-role); the replay's default input has none (no CYS_ROLE, no CYS_SURFACE_ID), so the hook's exit and stdout never depend on it; its output is used on a role seat's startup / clear / compact path no recipe reaches",
+    ),
 ];
 
 /// RULINGS BM2 — drops BY CONSTRUCTION: files a registered hook (or a class-1 file) only LAUNCHES,
@@ -481,6 +515,7 @@ pub const DROPPED_CANDIDATES: &[(&str, &str)] = &[
     ("bin/javis_cycle_autopilot.py", "(i) read by the boot; broken alone -> the boot completes and the hooks are registered (bootstrap replay, both scenes) (a preflight check's tool) · (ii) no stop branch: only preflight consults it, and the boot does not stop on preflight's answer (bootstrap 3594-3597)"),
     ("bin/javis_dept_schedule.py", "(i) never read by the boot (tripwire, both scenes); broken with every unlisted file -> the boot completes; cys-dept runs it when a department is CREATED · (ii) no stop branch at start: cys-dept consults it only at department creation (cys-dept 1194)"),
     ("bin/javis_event.py", "(i) never read by the boot (tripwire, both scenes); broken with every unlisted file -> the boot completes · (ii) no stop branch: formation emits events best-effort and ignores the answer (formation 1033-1043)"),
+    ("bin/javis_home.py", "(i) read by the boot (S1-HOME: javis_preflight.py:315 resolves SERENA_PROJECT through it at import); broken alone -> the boot completes and the hooks are registered, 17 of 17 (start-replay harness, both scenes; S1-HOME p2/m/home-breaks.txt); every importer (javis_preflight.py, grill_gate.py, javis_hud_bridge.py, javis_org.py) imports it inside try/except (Exception, SystemExit) with stdout held and falls back to its old rule -> AL1's optional import (RULINGS BM3); grill_gate.py reads it only for its marker path when GRILL_MARKER is unset; hook layer (RULINGS BM1): the hook replay reads it through grill-count.sh, grill-gate.sh and grill-stop.sh (default inputs) and inject-context.sh (recipes state-poison and state) — broken, every one keeps its exit and stdout, and the checklist report region does not differ either (isolated_home_start_replay, S1-HOME p2 run 4) · (ii) failing answer (prints a line, exit 1): the boot completes and the hooks are registered, 17 of 17 (same harness, both scenes); the same five replays keep their exit and stdout, region unchanged; every importer keeps its output and exit (test_javis_home.py test_a_broken_resolver_never_breaks_a_site, both modes); no start file obeys its answer as a stop: only preflight consults it at the boot, and the boot does not stop on preflight's answer (bootstrap 3594-3597)"),
     ("bin/javis_manifest.py", "(i) read by the boot; broken alone -> the boot completes and the hooks are registered (bootstrap replay, both scenes) (a preflight check's tool) · (ii) no stop branch: `orchestra check` does not consult it (ticket phases only, orchestra 1736)"),
     ("bin/javis_mcpgate.py", "(i) read by the boot; broken alone -> the boot completes and the hooks are registered (bootstrap replay, both scenes) (a preflight check's tool) · (ii) no stop branch: only preflight consults it, and the boot does not stop on preflight's answer (bootstrap 3594-3597)"),
     ("bin/javis_memory.py", "(i) read by the boot (preflight's check tool, `_check_bin_tool(cid, \"javis_memory.py\")` preflight:3633); broken alone -> the boot completes and the hooks are registered (bootstrap replay, both scenes); hook layer (RULINGS BM1): recipes state-poison and state run it through inject-context.sh's checklist phase (preflight) — broken, ONLY the checklist report region (from the line `■ 실측 체크리스트(…)` / `⚠ 실측 체크리스트 미수행(` to the restore note `▶ `) differs: preflight's summary line, `FAIL 6 · WARN 20` -> `FAIL 8 · WARN 19`; the rest of the injected text and the exit are unchanged; recipe round: reflect-scan.sh:57 tests its exit only to append one `.state_log` warning (:58-59) — the hook's exit and stdout unchanged in both modes · (ii) failing answer (prints a line, exit 1): the same difference, only inside the region; no start file obeys its answer as a stop: only preflight consults it at the boot, and the boot does not stop on preflight's answer (bootstrap 3594-3597)"),
@@ -488,6 +523,7 @@ pub const DROPPED_CANDIDATES: &[(&str, &str)] = &[
     ("bin/javis_radio.py", "(i) read by the boot; broken alone -> the boot completes and the hooks are registered (bootstrap replay, both scenes) (a preflight check's tool) · (ii) no stop branch: only preflight consults it, and the boot does not stop on preflight's answer (bootstrap 3594-3597)"),
     ("bin/javis_registry.py", "(i) read by the boot; broken alone -> the boot completes and the hooks are registered (bootstrap replay, both scenes) (a preflight check's tool) · (ii) no stop branch: only preflight consults it, and the boot does not stop on preflight's answer (bootstrap 3594-3597)"),
     ("bin/javis_report.py", "(i) never read by the boot (tripwire, both scenes); broken with every unlisted file -> the boot completes · (ii) no stop branch: only preflight consults it, and the boot does not stop on preflight's answer (bootstrap 3594-3597)"),
+    ("bin/javis_review_send.py", "(i) never read by the boot (tripwire, both scenes); broken alone, and broken with every unlisted file -> the boot completes and the hooks are registered (bootstrap replay, both scenes); named only in the line `review-prompt` prints (orchestra 1609; preflight C19's self-test builds that text and neither opens nor runs this file) · (ii) answers failing (prints a line, exits 1) -> the boot completes and the hooks are registered (both scenes); no stop branch: none of javis_bootstrap.py, javis_boot_node.py, javis_formation.py, cys-dept names it and `orchestra check` does not consult it"),
     ("bin/javis_role.py", "(i) never read by the boot (tripwire, both scenes); broken with every unlisted file -> the boot completes; no recipe runs it; reached only through javis_snapshot.py's guarded import `_role_mod` (:49-55, try/except — the role falls back to the env) → AL1's optional import (RULINGS BM3) · (ii) no stop branch: none of the five start files consults it"),
     ("bin/javis_route.py", "(i) read by the boot; broken alone -> the boot completes and the hooks are registered (bootstrap replay, both scenes) (preflight C17's tool, preflight:3474); hook layer (RULINGS BM1): recipes state-poison and state run it through inject-context.sh's checklist phase (preflight) — broken, ONLY the checklist report region (from the line `■ 실측 체크리스트(…)` / `⚠ 실측 체크리스트 미수행(` to the restore note `▶ `) differs: preflight's summary line, `FAIL 6` -> `FAIL 7`; the rest of the injected text and the exit are unchanged; grill_gate.py:201-211 runs it only in `begin` (grill-arm.sh, output discarded) to set the floor of a LATER grill run (BM2's last sentence) · (ii) failing answer (prints a line, exit 1): the same difference, only inside the region; no start file obeys its answer as a stop: only preflight consults it at the boot, and the boot does not stop on preflight's answer (bootstrap 3594-3597)"),
     ("bin/javis_runtime_seal.py", "(i) read by the boot; broken alone -> the boot completes and the hooks are registered (bootstrap replay, both scenes) (a preflight check's tool) · (ii) no stop branch: only preflight consults it, and the boot does not stop on preflight's answer (bootstrap 3594-3597)"),
@@ -495,6 +531,7 @@ pub const DROPPED_CANDIDATES: &[(&str, &str)] = &[
     ("bin/javis_semver.py", "(i) read by the boot; broken alone -> the boot completes and the hooks are registered (bootstrap replay, both scenes) (a preflight check's tool) · (ii) no stop branch: only preflight consults it, and the boot does not stop on preflight's answer (bootstrap 3594-3597)"),
     ("bin/javis_serena_probe.py", "(i) never read by the boot (tripwire, both scenes); broken with every unlisted file -> the boot completes · (ii) no stop branch: only preflight consults it, and the boot does not stop on preflight's answer (bootstrap 3594-3597)"),
     ("bin/javis_task.py", "(i) never read by the boot (tripwire, both scenes); broken with every unlisted file -> the boot completes; no recipe runs it; reached only through guarded imports — javis_snapshot.py `_fresh_task_mod` (:67-72, called inside try/except :406-412) and javis_preflight.py C75 (:7166-7170, try/except) → AL1's optional import (RULINGS BM3) · (ii) no stop branch: only preflight consults it, and the boot does not stop on preflight's answer (bootstrap 3594-3597)"),
+    ("bin/javis_taskgraph.py", "(i) never read by the boot (tripwire, both scenes); broken alone, and broken with every unlisted file -> the boot completes and the hooks are registered (bootstrap replay, both scenes); javis_orchestra.py imports it only inside `_graph_step` (orchestra 2376, try/except: a broken module becomes the ticket line `GRAPH CHECK DID NOT RUN`), which runs only for `task-prompt` / `phase-plan` with `--graph` / `--node` · (ii) no stop branch: `orchestra check` does not consult it (ticket builders only, orchestra 2529 · 2579); no other start file names it"),
     ("bin/javis_todo_decl.py", "(i) read by the boot; broken alone -> the boot completes and the hooks are registered (bootstrap replay, both scenes) (orchestra's import for ticket prompts) · (ii) no stop branch: `orchestra check` does not consult it (task-prompt only, orchestra 1768)"),
     ("bin/javis_verdict.py", "(i) read by the boot; broken alone -> the boot completes and the hooks are registered (bootstrap replay, both scenes) (orchestra's optional import with a fallback) · (ii) no stop branch: `orchestra check` does not consult it (review commands only)"),
     ("bin/javis_wakeup.py", "(i) read by the boot; broken alone -> the boot completes and the hooks are registered (bootstrap replay, both scenes) (a preflight check's tool); hook layer (RULINGS BM1): recipes state-poison and state run it through inject-context.sh's checklist phase (preflight) — broken, ONLY the checklist report region (from the line `■ 실측 체크리스트(…)` / `⚠ 실측 체크리스트 미수행(` to the restore note `▶ `) differs: preflight's summary line, `WARN 20` -> `WARN 21`; the rest of the injected text and the exit are unchanged; javis_snapshot.py:75-79 / :429-435 imports it inside try/except (AL1's optional import) · (ii) failing answer (prints a line, exit 1): the same difference, only inside the region; no start file obeys its answer as a stop: only preflight consults it at the boot, and the boot does not stop on preflight's answer (bootstrap 3594-3597)"),

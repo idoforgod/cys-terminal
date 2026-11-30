@@ -58,6 +58,7 @@ pub fn override_path(role: &str) -> PathBuf {
         r if r.starts_with("worker") => "worker",
         r if r.starts_with("cso") => "cso",
         r if r.starts_with("reviewer") => "reviewer",
+        r if r.starts_with("overseer") => "overseer", // 19b FIX 1 V3: never the worker's overrides
         _ => "worker",
     };
     crate::pack::pack_dir().join("overrides").join(format!("{base}.json"))
@@ -259,6 +260,9 @@ mod tests {
         assert!(override_path("reviewer-gemini").ends_with("overrides/reviewer.json"));
         assert!(override_path("cso").ends_with("overrides/cso.json"));
         assert!(override_path("scan-bot").ends_with("overrides/worker.json"));
+        // 19b FIX 1 V3 (gemini major 2 (4)): the overseer is not briefed with the worker's overrides
+        assert!(override_path("overseer").ends_with("overrides/overseer.json"));
+        assert!(override_path("overseer-2").ends_with("overrides/overseer.json"));
     }
 
     #[test]

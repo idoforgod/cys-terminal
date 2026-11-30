@@ -100,6 +100,7 @@ import time
 _SELF_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SELF_DIR not in sys.path:
     sys.path.append(_SELF_DIR)
+import javis_safe_io  # noqa: E402 - the checked read/append/write of the pack-store file sites (integration-0.15.2 SAFEIO)
 
 # ★로케일 비의존 I/O(W-A4 · 선례 javis_bootstrap.py R3/D-IMPL-3 · javis_detect.py G9 · javis_mission.py):
 #   ANSI 코드페이지가 UTF-8 이 아닌 Windows(한국어 cp949·서구 cp1252·일본 cp932)에서 stdout 이
@@ -222,10 +223,16 @@ def _boot_node():
         return None
 
 
+# Byte cap of the agents.json read (integration-0.15.2 SAFEIO): measured 2026-11-25 by stat on this machine, 16 live
+# copies ($HOME/.cys/pack*/agents.json), largest 15061 bytes; 10x that is under the 1 MiB floor, so 1 MiB.
+AGENTS_JSON_CAP = 1 << 20
+
+
 def _agents_json():
     try:
-        with open(os.path.join(pack_dir(), "agents.json"), encoding="utf-8") as f:
-            return json.load(f)
+        pack = pack_dir()
+        raw = javis_safe_io.read_regular(os.path.join(pack, "agents.json"), AGENTS_JSON_CAP, owned_dir=pack)
+        return json.loads(raw.decode("utf-8"))
     except Exception:
         return {}
 
@@ -1594,6 +1601,14 @@ def cmd_review_prompt(args):
                  "것으로 본다 — 파일이 없으면 미제출이며 라운드는 종결되지 않는다.")
     lines.append("회신: `cys send --queued --to master \"[리뷰] ...\"` (자동 Return 배달 — "
                  "타이핑 가드 안전·send-key 불필요).")
+    # ADD-REVIEWSEND(2026-11-30 오너 지시 · R-10): 긴 의뢰문을 입력창에 넣으면 codex 가 붙여넣기의 Enter 를 삼킨다 —
+    #   본문은 파일, 좌석에는 한 줄만(javis_review_send.py), 배달 확인은 리뷰어의 ack 파일만.
+    _to = "reviewer-%s" % args.reviewer if getattr(args, "reviewer", None) else "<리뷰어 역할>"
+    lines.append("전달(보내는 쪽): 이 의뢰문은 파일로 저장해 `python3 \"%s\" --to %s --body <파일>` 로 보낸다 — "
+                 "긴 글을 `cys send` + Return 으로 리뷰어 입력창에 넣지 마라(codex 는 붙여넣기의 Enter 를 삼킨다)."
+                 % (os.path.join(pack_dir(), "bin", "javis_review_send.py"), _to))
+    lines.append("받는 쪽: 포인터 한 줄(`[review-request <id>] …`)을 받으면 그 파일을 읽고 **확인(ack) 파일을 먼저** "
+                 "쓴 뒤 리뷰하라.")
     print("\n".join(lines))
     return 0
 
@@ -2158,10 +2173,8 @@ def _summary_told(line):
         return True
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = "%s.tmp.%d" % (path, os.getpid())
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"told": (told + [key])[-50:]}, f)
-        os.replace(tmp, path)
+        # owned_dir = the pack (a stable root, never the target's own folder); 0o666 = what open(tmp, "w") made
+        javis_safe_io.write_atomic(path, json.dumps({"told": (told + [key])[-50:]}), pack_dir(), mode=0o666)
     except Exception:                            # noqa: BLE001 — 표식 실패 = 다음 호출에 다시 낸다(HH7)
         pass
     return False
@@ -2343,6 +2356,51 @@ def _ticket_gate(prefix, args, lane_token):
     return None, extra
 
 
+GRAPH_LEDGER = "graph-ledger.jsonl"
+
+
+def _graph_ledger_row(verb, graph, node, error):
+    """The ONE writer of a 'graph-check-did-not-run' row (<pack>/round/graphs/graph-ledger.jsonl). It lives here, not in
+    javis_taskgraph, so the row is written also when that module cannot be imported."""
+    pack = pack_dir()
+    d = os.path.join(pack, "round", "graphs")
+    os.makedirs(d, exist_ok=True)
+    row = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "verb": verb, "graph": graph, "node": node,
+           "event": "graph-check-did-not-run", "error": error}
+    # owned_dir = the pack, so a linked round/ or round/graphs/ is refused (codex M1); 0o666 = what open(.., "a") made
+    javis_safe_io.append_owned(os.path.join(d, GRAPH_LEDGER), json.dumps(row, ensure_ascii=False) + "\n", pack,
+                               mode=0o666)
+
+
+def _graph_step(prefix, args):
+    """The task-graph step of a ticket builder (0.15.2 · S1-TASKGRAPH): `(rc, lines for the ticket)`.
+    rc None = the ticket goes out. Without --graph / --node nothing runs and javis_taskgraph is never imported
+    (a single ticket is a 1-node graph and passes at once). A refusal is a SHAPE verdict on this node only (a closed
+    list); anything else that fails - the import included - never stops the ticket: it carries the line
+    'GRAPH CHECK DID NOT RUN: <error>' and one ledger row is written here."""
+    graph, node = getattr(args, "graph", None), getattr(args, "node", None)
+    if graph is None and node is None:
+        return None, []
+    if not graph or not node:
+        print("[%s] --graph and --node go together (the work's graph and this ticket's node in it)" % prefix,
+              file=sys.stderr)
+        return 2, []
+    try:
+        import javis_taskgraph
+        lines, rc, error = javis_taskgraph.ticket_step(prefix, graph, node, pack_dir())
+    except Exception as e:  # the tool is missing or broken - not a verdict on the graph
+        lines, rc, error = [], None, "%s: %s" % (type(e).__name__, e)
+    if error is None:
+        return rc, lines
+    msg = "GRAPH CHECK DID NOT RUN: %s" % error
+    print("[%s] %s" % (prefix, msg), file=sys.stderr)
+    try:
+        _graph_ledger_row(prefix, graph, node, error)
+    except OSError as le:
+        print("[%s] graph ledger row not written: %s" % (prefix, le), file=sys.stderr)
+    return None, [msg]
+
+
 def cmd_task_prompt(args):
     # 역할명은 kebab-case만 — 오류 메시지·launch 안내 명령에 그대로 보간되므로 위생 처리(주입 차단).
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", args.to):
@@ -2481,6 +2539,10 @@ def cmd_task_prompt(args):
     gate_rc, extra = _ticket_gate("task-prompt", args, lane)
     if gate_rc is not None:
         return gate_rc
+    graph_rc, graph_lines = _graph_step("task-prompt", args)
+    if graph_rc is not None:
+        return graph_rc
+    extra = graph_lines + extra
     ticket = build_task_ticket(args.task, args.scope, success, args.to, rules=rules,
                                output_format=getattr(args, "output_format", None),
                                prereq_block=prereq, dont=getattr(args, "dont", None),
@@ -2527,9 +2589,14 @@ def cmd_phase_plan(args):
     gate_rc, extra = _ticket_gate("phase-plan", args, None)
     if gate_rc is not None:
         return gate_rc
+    graph_rc, graph_lines = _graph_step("phase-plan", args)
+    if graph_rc is not None:
+        return graph_rc
     n = len(phases)
     tickets = []
     index = {"task": args.task, "scope": args.scope, "phases": []}
+    if graph_lines:
+        index["graph"] = {"graph": args.graph, "node": args.node, "lines": graph_lines}
     for i, name in enumerate(phases, start=1):
         pid = "P%d" % i
         # 각 Phase는 자기완결 — 독립 세션이 이 티켓만 보고도 완수하도록 직전 Phase 산출물·
@@ -2547,13 +2614,17 @@ def cmd_phase_plan(args):
         index["phases"].append({"id": pid, "name": name, "status": "pending"})
     p = phase_index_path(args.task)
     os.makedirs(os.path.dirname(p), exist_ok=True)
-    with open(p, "w", encoding="utf-8") as f:
-        json.dump(index, f, ensure_ascii=False, indent=2)
+    try:  # owned_dir = the pack; 0o666 = what open(p, "w") made
+        javis_safe_io.write_atomic(p, json.dumps(index, ensure_ascii=False, indent=2), pack_dir(), mode=0o666)
+    except javis_safe_io.Refused as e:  # a refused index (Windows: always) prints no ticket, as an unwritable one did
+        print("[phase-plan] PHASE index not written (%s) - no ticket printed" % e, file=sys.stderr)
+        return 1
     # 사람이 읽는 티켓들(각 Phase 자기완결) + 기계 인덱스 경로를 출력.
     blocks = []
     blocks.append("[phase-plan] Task를 %d개 자기완결 Phase로 분해 — 인덱스: %s" % (n, p))
     blocks.append("실행: 코드는 claude -p를 띄우지 않는다. 아래 Phase 티켓을 Workflow "
                   "pipeline 또는 cys 워커로 순차 위임하라(각 Phase 독립 세션·메인 컨텍스트 보존).")
+    blocks.extend(graph_lines)
     for pid, name, ticket in tickets:
         blocks.append("")
         blocks.append("════════ %s · %s ════════" % (pid, name))
@@ -4159,13 +4230,17 @@ def append_round_event(task, rec, lock=True):
                         need_nl = f.read(1) != b"\n"
             except OSError:
                 need_nl = False
-            with open(p, "a", encoding="utf-8") as f:
-                if need_nl:
-                    f.write("\n")
-                f.write(line)
-                if not _fsync(f):
-                    print("[round] 주의: 사이드카 fsync 실패 — 바이트는 보이지만 **내구성은 "
-                          "미상**이다(전원 장애 시 유실 가능).", file=sys.stderr)
+            try:
+                # owned_dir = the pack; 0o666 = what open(p, "a") made
+                javis_safe_io.append_owned(p, ("\n" if need_nl else "") + line, pack_dir(), mode=0o666, fsync=True)
+            except javis_safe_io.Refused:
+                raise
+            except OSError:
+                # append_owned raises an fsync error after the whole write; the old _fsync(f) caught it: same notice, True.
+                if _appended_since(p, before, line) is not True:
+                    raise
+                print("[round] 주의: 사이드카 fsync 실패 — 바이트는 보이지만 **내구성은 "
+                      "미상**이다(전원 장애 시 유실 가능).", file=sys.stderr)
         return True
     except OSError as e:
         # ★쓰기 후 되읽기(주인님 규율: 반환값은 반영의 증거가 아니다 · codex R2 blocking-2):
@@ -5124,8 +5199,11 @@ def cmd_silent_failure_catalog(args):
         print("[silent-failure-catalog] 정합: %d개 항목 (SILENT_FAILURES 파생)" % len(SILENT_FAILURES))
         return 0
     os.makedirs(os.path.dirname(p), exist_ok=True)
-    with open(p, "w", encoding="utf-8") as f:
-        f.write(rendered)
+    try:  # owned_dir = the pack; 0o666 = what open(p, "w") made
+        javis_safe_io.write_atomic(p, rendered, pack_dir(), mode=0o666)
+    except javis_safe_io.Refused as e:  # refused (Windows: always): exit 1 as an unwritable catalog did, no traceback
+        print("[silent-failure-catalog] not written (%s)" % e, file=sys.stderr)
+        return 1
     print("[silent-failure-catalog] 재생성: %s (%d개 항목)" % (p, len(SILENT_FAILURES)))
     return 0
 
@@ -6437,6 +6515,12 @@ def main():
     tp.add_argument("--no-survival-gate", action="store_true",
                     help="생존 게이트 생략(D5 일회용 fresh 경로 — 워커 surface가 실행 시점에 생성될 때만). "
                          "평시 위임엔 쓰지 마라(상시 워커 생존 확인이 안전).")
+    tp.add_argument("--graph", default=None,
+                    help="the work's task graph: a work id (<pack>/round/graphs/<id>.tg) or an absolute path; with --node. "
+                         "Refused when the graph or node is missing, the graph has a cycle, or a flag on this node is "
+                         "unruled (javis_taskgraph.py). Without it the ticket is a 1-node graph and is unchanged")
+    tp.add_argument("--node", default=None, help="this ticket's node id in --graph (the ticket then carries its NEEDS / "
+                                                 "NEEDED BY / SEAT ORDER / ORDER lines)")
 
     pp = sub.add_parser("phase-plan",
                         help="Task를 자기완결 Phase 티켓으로 분해 (영상 N6 — Task/Phase 순차)")
@@ -6454,6 +6538,10 @@ def main():
                          "4대 행동지침③). 미지정 시 티켓 byte-동일")
     pp.add_argument("--repair", default=None,
                     help="수리 티켓(R-<숫자>) — 작업 배정 관문이 보류여도 낸다(0.15.0 · RULINGS H3/I1/Q4)")
+    pp.add_argument("--graph", default=None,
+                    help="the work's task graph (work id or absolute path), with --node: one check for the node; its "
+                         "node lines go into the plan header and the PHASE index (javis_taskgraph.py)")
+    pp.add_argument("--node", default=None, help="this plan's node id in --graph")
 
     ri = sub.add_parser("round-init"); ri.add_argument("--task", required=True)
     rl = sub.add_parser(

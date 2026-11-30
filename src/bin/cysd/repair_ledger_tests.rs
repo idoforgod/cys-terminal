@@ -251,8 +251,9 @@ fn role_table_census_every_verb_every_caller() {
     }
     // T4 (RULINGS CI6 (b)): the READ verb `grant_status` joined the table — 28 → 29 verbs (old
     // expectation `assert_eq!(checked, 28 * callers.len());`)
-    assert_eq!(VERB_CLASSES.len(), 29);
-    assert_eq!(checked, 29 * callers.len());
+    // ADD-SMALL3 K1: `close_defect` / `merge_defect` joined the table — 29 → 31 verbs
+    assert_eq!(VERB_CLASSES.len(), 31);
+    assert_eq!(checked, 31 * callers.len());
     // a verb not in the table is refused for every caller, the master included
     for (_, c) in &callers {
         assert_eq!(
@@ -560,6 +561,187 @@ fn report_aggregates_excludes_and_joins() {
     .unwrap();
     assert_eq!(x["accepted"], false);
     assert!(x["excluded"].is_string());
+}
+
+// ───────────────────────────── core (program-body) defects: never volunteered (ADD-COREQUIET) ─────────────────────────────
+
+/// Owner order 2026-11-30: a program-body defect (`report` with `core`) is in no list and no count unless asked
+/// (`list` with `include_core`), where it carries the plain line. An already-open row is marked by one re-report.
+#[test]
+fn core_defects_are_left_out_of_lists_and_counts_unless_asked() {
+    let r = rig("corequiet");
+    let w = seat(3, "worker");
+    let plain = r.call(T0, &w, "report", json!({"file": "bin/a.py", "error": "ValueError: bad"})).unwrap();
+    let old = r.call(T0, &w, "report", json!({"file": "cysd", "error": "PanicError: queue"})).unwrap();
+    let l = r.call(T0, &human(), "list", json!({})).unwrap();
+    assert_eq!(l["open_defects"], 2, "control: an unmarked row is reported");
+    let marked = r
+        .call(T0, &w, "report", json!({"file": "cysd", "error": "PanicError: queue", "core": true}))
+        .unwrap();
+    assert_eq!(old["signature"], marked["signature"]);
+    let l = r.call(T0, &human(), "list", json!({})).unwrap();
+    let sigs: Vec<Value> = l["defects"].as_array().unwrap().iter().map(|d| d["signature"].clone()).collect();
+    assert_eq!(sigs, vec![plain["signature"].clone()], "the default list shows the ordinary defect only");
+    assert_eq!(l["open_defects"], 1, "the default count excludes the core defect");
+    assert_eq!(r.call(T0, &human(), "status", json!({})).unwrap()["open_defects"], 1);
+    // a later report without the mark does not take the mark away
+    r.call(T0, &w, "report", json!({"file": "cysd", "error": "PanicError: queue"})).unwrap();
+    assert_eq!(r.call(T0, &human(), "list", json!({})).unwrap()["open_defects"], 1);
+    let all = r.call(T0, &human(), "list", json!({"include_core": true})).unwrap();
+    assert_eq!(all["defects"].as_array().unwrap().len(), 2);
+    assert_eq!(all["open_defects"], 1, "counts never include a core defect");
+    let rows = all["defects"].as_array().unwrap();
+    let c = rows.iter().find(|d| d["signature"] == marked["signature"]).unwrap();
+    assert_eq!(c["core"], true);
+    let note = c["note"].as_str().unwrap_or_default();
+    assert!(note.contains("본체") && note.contains("하실 일은 없습니다"), "{note}");
+    let o = rows.iter().find(|d| d["signature"] == plain["signature"]).unwrap();
+    assert!(o.get("note").is_none() && o.get("core").is_none(), "an ordinary row is unchanged: {o}");
+}
+
+/// The mark cannot silence a pack defect: refused for a file of the pack (on disk, or shipped and missing); nothing is
+/// written. A begin refused for a path outside the pack names the way to file a program-body defect.
+#[test]
+fn the_core_mark_is_refused_for_a_pack_file_and_begin_names_it() {
+    let r = rig("corerefuse");
+    let w = seat(3, "worker");
+    for file in ["bin/a.py", "./bin/a.py", "hooks/session-start.sh"] {
+        let e = r
+            .call(T0, &w, "report", json!({"file": file, "error": "ValueError: bad", "core": true}))
+            .expect_err(file);
+        assert!(e.message.contains("팩 파일"), "{file}: {}", e.message);
+    }
+    // fail closed: a stat that fails for another reason than not-found refuses the mark (unix: a path through a file)
+    #[cfg(unix)]
+    {
+        let e = r
+            .call(T0, &w, "report", json!({"file": "bin/a.py/x", "error": "ValueError: bad", "core": true}))
+            .expect_err("a path through a file");
+        assert!(e.message.contains("팩 파일"), "{}", e.message);
+    }
+    assert_eq!(r.call(T0, &human(), "list", json!({"include_core": true})).unwrap()["defects"], json!([]));
+    let e = r
+        .call(T0, &w, "begin", json!({"trigger": "owner_order", "files": ["/usr/local/bin/cysd"]}))
+        .unwrap_err();
+    assert!(e.message.contains("report --core"), "{}", e.message);
+}
+
+/// ADD-COREQUIET FIX 1: two lanes over one ledger; lane A's pack has a custom file lane B's pack lacks.
+fn two_lanes(tag: &str) -> (Rig, Rig) {
+    let a = rig(tag);
+    let mut b = rig(&format!("{tag}-b"));
+    b.root = a.root.clone();
+    b.lane = LaneKey("dept-b".into());
+    std::fs::write(a.pack.join("bin/custom.py"), b"print('c')\n").unwrap();
+    (a, b)
+}
+
+fn cq_report(r: &Rig, file: &str, core: bool) -> Value {
+    r.call(T0, &seat(3, "worker"), "report", json!({"file": file, "error": "ValueError: broken local helper", "core": core})).unwrap()
+}
+
+/// (rows of the default list, its open count, `status`'s open count)
+fn cq_seen(r: &Rig) -> (usize, u64, u64) {
+    let l = r.call(T0, &human(), "list", json!({})).unwrap();
+    let s = r.call(T0, &human(), "status", json!({})).unwrap();
+    (l["defects"].as_array().unwrap().len(), l["open_defects"].as_u64().unwrap(), s["open_defects"].as_u64().unwrap())
+}
+
+/// (rows of the full list, rows of it marked core, its open count)
+fn cq_all(r: &Rig) -> (usize, usize, u64) {
+    let l = r.call(T0, &human(), "list", json!({"include_core": true})).unwrap();
+    let rows = l["defects"].as_array().unwrap();
+    let core = rows.iter().filter(|d| d["core"] == true && d["note"].is_string()).count();
+    (rows.len(), core, l["open_defects"].as_u64().unwrap())
+}
+
+/// Cell 1 (review r1 CQ-1): lane A can repair its custom file; lane B, which lacks it, marks the same signature core.
+#[test]
+fn corequiet_cell1_plain_in_a_then_core_in_b_stays_shown_and_counted() {
+    let (a, b) = two_lanes("cqc1");
+    let first = cq_report(&a, "bin/custom.py", false);
+    assert!(a.call(T0, &seat(3, "worker"), "report", json!({"file": "bin/custom.py", "error": "x", "core": true})).is_err(), "control: lane A has the file");
+    assert_eq!(cq_seen(&a), (1, 1, 1), "control");
+    assert_eq!(cq_report(&b, "bin/custom.py", true)["signature"], first["signature"]);
+    assert_eq!(cq_seen(&a), (1, 1, 1), "one lane's mark must not hide the row another lane can repair");
+    assert_eq!(cq_seen(&b), (1, 1, 1));
+    assert_eq!(cq_all(&a), (1, 0, 1), "a mixed signature is not shown as core");
+}
+
+/// Cell 2: the other order.
+#[test]
+fn corequiet_cell2_core_in_b_then_plain_in_a_is_shown_and_counted() {
+    let (a, b) = two_lanes("cqc2");
+    cq_report(&b, "bin/custom.py", true);
+    assert_eq!(cq_seen(&b), (0, 0, 0), "control: one lane only, marked");
+    cq_report(&a, "bin/custom.py", false);
+    assert_eq!(cq_seen(&a), (1, 1, 1));
+    assert_eq!(cq_all(&a), (1, 0, 1));
+}
+
+/// Cell 3: hidden once EVERY lane that filed it marked it; never counted then, also in the full list.
+#[test]
+fn corequiet_cell3_core_in_both_lanes_is_hidden_and_never_counted() {
+    let (a, b) = two_lanes("cqc3");
+    cq_report(&a, "cysd", true);
+    cq_report(&b, "cysd", false);
+    assert_eq!(cq_seen(&a), (1, 1, 1), "lane B has not marked it");
+    cq_report(&b, "cysd", true);
+    assert_eq!(cq_seen(&a), (0, 0, 0));
+    assert_eq!(cq_seen(&b), (0, 0, 0));
+    assert_eq!(cq_all(&a), (1, 1, 0), "the full list shows it with the line and counts nothing");
+}
+
+/// Cell 4 (kept behaviour): one lane only - a re-report marks its open row.
+#[test]
+fn corequiet_cell4_one_lane_re_report_marks_the_open_row() {
+    let r = rig("cqc4");
+    cq_report(&r, "cysd", false);
+    assert_eq!(cq_seen(&r), (1, 1, 1), "control");
+    cq_report(&r, "cysd", true);
+    assert_eq!(cq_seen(&r), (0, 0, 0));
+    assert_eq!(cq_all(&r), (1, 1, 0));
+}
+
+/// Cell 5: a lane with no row (never filed, or the row is gone) says nothing; a row that cannot be read is doubt.
+#[test]
+fn corequiet_cell5_an_absent_row_says_nothing_an_unreadable_row_keeps_it_shown() {
+    let (a, b) = two_lanes("cqc5");
+    let sig = cq_report(&a, "cysd", true)["signature"].as_str().unwrap().to_string();
+    assert_eq!(cq_seen(&a), (0, 0, 0), "lane B never filed it");
+    cq_report(&b, "cysd", false);
+    assert_eq!(cq_seen(&a), (1, 1, 1));
+    let row = a.root.join("intake").join("dept-b").join(format!("{sig}.json"));
+    std::fs::remove_file(&row).unwrap();
+    assert_eq!(cq_seen(&a), (0, 0, 0), "lane B's row is gone");
+    std::fs::write(&row, b"{").unwrap();
+    assert_eq!(cq_seen(&a), (1, 1, 1), "lane B's row cannot be read");
+    let l = a.call(T0, &human(), "list", json!({})).unwrap();
+    assert_eq!(l["intake_unreadable"].as_array().unwrap().len(), 1);
+}
+
+/// Cell 6: a lane folder that cannot be listed is doubt; a stray file next to the lane folders is not a lane.
+#[cfg(unix)]
+#[test]
+fn corequiet_cell6_an_unlistable_lane_keeps_it_shown_a_stray_file_does_not() {
+    let r = rig("cqc6");
+    cq_report(&r, "cysd", true);
+    std::fs::write(r.root.join("intake").join(".DS_Store"), b"x").unwrap();
+    assert_eq!(cq_seen(&r), (0, 0, 0), "a stray file");
+    std::os::unix::fs::symlink(r.root.join("nowhere"), r.root.join("intake").join("dept-gone")).unwrap();
+    assert_eq!(cq_seen(&r), (1, 1, 1), "a lane folder that cannot be listed");
+}
+
+/// Cell 7: a mark made while a lane lacked the file is taken back by that lane's next plain report once it has it.
+#[test]
+fn corequiet_cell7_a_plain_report_from_a_lane_that_now_has_the_file_takes_the_mark_back() {
+    let r = rig("cqc7");
+    cq_report(&r, "bin/later.py", true);
+    cq_report(&r, "bin/later.py", false);
+    assert_eq!(cq_seen(&r), (0, 0, 0), "control: still no such file - the mark stays");
+    std::fs::write(r.pack.join("bin/later.py"), b"print('l')\n").unwrap();
+    cq_report(&r, "bin/later.py", false);
+    assert_eq!(cq_seen(&r), (1, 1, 1), "this lane can repair it now");
 }
 
 // ───────────────────────────── the general flow (C1 1.9 / 1.10 / N1 / U2 / K1) ─────────────────────────────
@@ -3924,6 +4106,196 @@ fn bj5_one_open_repair_per_file() {
     assert_ne!(p["repair"], json!(done));
 }
 
+// ───────────────────────── 0.15.2 ADD-WINREPAIR (W1–W3): no dead end ─────────────────────────
+
+/// One verb on a chosen platform form, with `hooks/*` boot-critical.
+fn call_on(
+    r: &Rig,
+    windows: bool,
+    now: f64,
+    who: &Caller,
+    sub: &str,
+    p: Value,
+) -> Result<Value, VerbError> {
+    let mut c = r.ctx(now, &hooks_boot, &pass);
+    c.windows = windows;
+    handle_with(&c, who, sub, &p)
+}
+
+fn open_on(r: &Rig, windows: bool, now: f64, who: &Caller, files: &[&str]) -> Result<Value, VerbError> {
+    call_on(
+        r,
+        windows,
+        now,
+        who,
+        "begin",
+        json!({"trigger": "owner_order", "files": files}),
+    )
+}
+
+fn opened(r: &Rig, windows: bool, who: &Caller, files: &[&str]) -> String {
+    open_on(r, windows, T0, who, files).unwrap()["repair"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// The first instant at which a lease taken at `T0` is expired (past its grace).
+fn after_expiry() -> f64 {
+    T0 + (cys::repair::types::LEASE_SECS + cys::repair::grant::EXPIRY_GRACE_SECS) as f64 + 1.0
+}
+
+fn assert_ended(r: &Rig, id: &str) {
+    let rec = r.record_of(id);
+    assert_eq!(rec.state, RepairState::Reverted, "{id} was not ended");
+    assert!(
+        rec.lock.is_none() && rec.pending_request.is_none() && rec.approval.is_none(),
+        "{id}: an ended repair kept its lock, request or approval"
+    );
+}
+
+/// W1: a repair that was NEVER applied is ended by `revert` — on Windows too, boot-critical
+/// included; no live file changes; its files are free again.
+#[test]
+fn winrepair_w1_unapplied_revert_ends_the_repair() {
+    let w = seat(3, "worker");
+    for windows in [true, false] {
+        let r = rig("wr-w1");
+        let id = opened(&r, windows, &w, &["hooks/h.sh"]);
+        std::fs::write(staged(&r, &id), b"#!/bin/sh\necho candidate\n").unwrap();
+        let live = std::fs::read(r.pack.join("hooks/h.sh")).unwrap();
+        let v = call_on(&r, windows, T0 + 1.0, &w, "revert", json!({"repair": id}))
+            .unwrap_or_else(|e| panic!("windows={windows}: {}", e.message));
+        assert_eq!(
+            (v["reverted"].as_bool(), v["ended_unapplied"].as_bool()),
+            (Some(true), Some(true)),
+            "{v}"
+        );
+        assert_ended(&r, &id);
+        assert_eq!(std::fs::read(r.pack.join("hooks/h.sh")).unwrap(), live);
+        let p = open_on(&r, windows, T0 + 2.0, &seat(13, "worker-3"), &["hooks/h.sh"]).unwrap();
+        assert_eq!(p["begin"], "new", "{p}");
+    }
+    // 승인 대기 with a request still pending
+    let r = rig("wr-w1-wait");
+    let (id, _) = awaiting_approval(&r, false);
+    let v = call_on(&r, true, T0 + 1.0, &w, "revert", json!({"repair": id}))
+        .unwrap_or_else(|e| panic!("{}", e.message));
+    assert_eq!(v["ended_unapplied"], json!(true), "{v}");
+    assert_ended(&r, &id);
+}
+
+/// W1 negatives: another seat's live lock, a live file that differs from the pre-image, or an
+/// apply intent on disk each leave the repair exactly as it was.
+#[test]
+fn winrepair_w1_revert_never_ends_what_may_have_touched_live() {
+    let w = seat(3, "worker");
+    let r = rig("wr-w1-other");
+    let id = opened(&r, false, &w, &["bin/a.py"]);
+    let before = r.record_of(&id);
+    let e = call_on(&r, false, T0 + 1.0, &seat(13, "worker-3"), "revert", json!({"repair": id}))
+        .unwrap_err();
+    assert_eq!(e.code, "repair_locked", "{}", e.message);
+    assert_eq!(r.record_of(&id), before);
+    // the live file was edited (not committed)
+    std::fs::write(r.pack.join("bin/a.py"), b"print('half done')\n").unwrap();
+    let e = call_on(&r, false, T0 + 1.0, &w, "revert", json!({"repair": id})).unwrap_err();
+    assert!(
+        e.message.contains("끝내지도 않았습니다") && e.message.contains("bin/a.py"),
+        "{}",
+        e.message
+    );
+    assert_eq!(r.record_of(&id), before);
+    // an apply intent: an apply may have begun
+    let r = rig("wr-w1-intent");
+    let id = opened(&r, false, &w, &["bin/a.py"]);
+    let dir = ledger::repair_dir_in(&r.root, &RepairId::parse(&id).unwrap()).join("intents");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("base.json"), b"{}\n").unwrap();
+    let before = r.record_of(&id);
+    call_on(&r, false, T0 + 1.0, &w, "revert", json!({"repair": id})).unwrap_err();
+    assert_eq!(r.record_of(&id), before);
+}
+
+/// W2: a never-applied repair whose lease expired no longer blocks a new `begin` on its files; it
+/// is ended with one ledger line and named in the reply. Inside the grace it still blocks.
+#[test]
+fn winrepair_w2_expired_unapplied_is_ended_by_a_new_begin() {
+    let w = seat(3, "worker");
+    let other = seat(13, "worker-3");
+    for windows in [true, false] {
+        let r = rig("wr-w2");
+        let old = opened(&r, windows, &w, &["bin/a.py", "bin/b.py"]);
+        let e = open_on(&r, windows, after_expiry() - 1.0, &other, &["bin/a.py"]).unwrap_err();
+        assert!(e.message.contains(&old), "{}", e.message);
+        assert_eq!(r.record_of(&old).state, RepairState::InProgress);
+        let p = open_on(&r, windows, after_expiry(), &other, &["bin/a.py"])
+            .unwrap_or_else(|e| panic!("windows={windows}: {}", e.message));
+        assert_eq!(p["begin"], "new", "{p}");
+        assert_eq!(p["ended_expired"], json!([old]), "{p}");
+        assert_ended(&r, &old);
+        let line = r.record_of(&old).methods.last().cloned().unwrap_or_default();
+        assert!(line.contains("기한"), "no ledger line: {line:?}");
+    }
+}
+
+/// W2 negatives: a changed live file or a pending approval request keeps the BJ5 refusal, and a
+/// refused start ends NOTHING — not even the other repair that could have been ended.
+#[test]
+fn winrepair_w2_expired_but_not_endable_still_blocks_and_nothing_is_ended() {
+    let w = seat(3, "worker");
+    let other = seat(13, "worker-3");
+    let r = rig("wr-w2-edited");
+    let clean = opened(&r, false, &w, &["bin/a.py"]);
+    let edited = opened(&r, false, &w, &["hooks/h.sh", "bin/c.py"]);
+    std::fs::write(r.pack.join("bin/c.py"), b"print('half done')\n").unwrap();
+    let e = open_on(&r, false, after_expiry(), &other, &["bin/a.py", "bin/c.py"]).unwrap_err();
+    assert_eq!(e.code, "repair_precondition");
+    assert!(
+        e.message.contains(&edited) && e.message.contains("BJ5"),
+        "{}",
+        e.message
+    );
+    for id in [&clean, &edited] {
+        assert_eq!(r.record_of(id).state, RepairState::InProgress, "{id}");
+    }
+    assert_eq!(ledger::list_ids_in(&r.root).len(), 2);
+    let r = rig("wr-w2-pending");
+    let (id, mut rec) = awaiting_approval(&r, false);
+    rec.pending_request = Some(("fp-pending".into(), after_expiry() + 600.0));
+    ledger::write_record_in(&r.root, &rec).unwrap();
+    let e = open_on(&r, false, after_expiry(), &other, &["hooks/h.sh", "bin/a.py"]).unwrap_err();
+    assert!(e.message.contains(&id), "{}", e.message);
+    assert_eq!(r.record_of(&id).state, RepairState::AwaitingApproval);
+}
+
+/// W3: where a boot-critical submit is held, a bundle mixing boot-critical and ordinary files is
+/// refused before anything is written or ended; each alone starts.
+#[test]
+fn winrepair_w3_mixed_bundle_refused_where_boot_critical_is_held() {
+    let w = seat(3, "worker");
+    let r = rig("wr-w3");
+    let e = open_on(&r, true, T0, &w, &["hooks/h.sh", "bin/a.py"]).unwrap_err();
+    assert_eq!(e.code, "repair_precondition");
+    for part in ["hooks/h.sh", "bin/a.py", "따로"] {
+        assert!(e.message.contains(part), "{part}: {}", e.message);
+    }
+    assert!(ledger::list_ids_in(&r.root).is_empty(), "a refused begin wrote a repair");
+    let a = opened(&r, true, &w, &["bin/a.py"]);
+    opened(&r, true, &w, &["hooks/h.sh"]);
+    // a refused start ends nothing
+    let e = open_on(&r, true, after_expiry(), &w, &["hooks/h.sh", "bin/a.py", "bin/b.py"]);
+    assert!(e.is_err(), "{e:?}");
+    assert_eq!(r.record_of(&a).state, RepairState::InProgress);
+    // macOS: the approval path is on, the bundle is allowed; an existing one is still picked up
+    if cfg!(target_os = "macos") {
+        let r = rig("wr-w3-mac");
+        let id = opened(&r, false, &w, &["hooks/h.sh", "bin/a.py"]);
+        let p = open_on(&r, true, T0 + 1.0, &w, &["hooks/h.sh", "bin/a.py"]).unwrap();
+        assert_eq!(p["repair"], json!(id), "{p}");
+    }
+}
+
 // ───────────────────────────── T3d (RULINGS DA1–DA5; codex J4) ─────────────────────────────
 
 /// RULINGS DA1: a target that is the SAME FILE as a rule document or a system-locked file (a real
@@ -5066,5 +5438,349 @@ fn ww2_a_shipped_file_renamed_by_case_keeps_the_vendors_name() {
             (json!(vendor), json!([rep["signature"]]), vec![vendor.to_string()], vec![vendor.to_string()], false),
             "typed {typed:?}: report rel · joined · record · tombstone · the file back after the install"
         );
+    }
+}
+
+// ───────────────── ADD-SMALL3 K1: close / merge a defect (head 605 #052426a, owner order 2026-11-30) ─────────────────
+
+fn k1_report(r: &Rig, now: f64, file: &str, error: &str) -> String {
+    r.call(now, &seat(3, "worker"), "report", json!({"file": file, "error": error})).unwrap()["signature"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// (`list`'s open_defects, `list`'s row of `sig`)
+fn k1_list(r: &Rig, now: f64, sig: &str) -> (u64, Value) {
+    let l = r.call(now, &human(), "list", json!({})).unwrap();
+    let row = l["defects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["signature"] == sig)
+        .cloned()
+        .unwrap_or(Value::Null);
+    (l["open_defects"].as_u64().unwrap(), row)
+}
+
+fn k1_decisions_path(r: &Rig) -> PathBuf {
+    r.root.join("intake-decisions").join("base.jsonl")
+}
+
+fn k1_decision_lines(r: &Rig) -> Vec<Value> {
+    std::fs::read_to_string(k1_decisions_path(r))
+        .unwrap_or_default()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+fn k1_code(r: &Rig, now: f64, who: &Caller, verb: &str, p: Value) -> String {
+    match r.call(now, who, verb, p) {
+        Ok(v) => format!("ok {v}"),
+        Err(e) => e.code,
+    }
+}
+
+#[test]
+fn k1_close_defect_leaves_the_open_count_and_a_later_report_reopens_it() {
+    let r = rig("k1-close");
+    let w = seat(3, "worker");
+    let a = k1_report(&r, T0, "bin/a.py", "ValueError: bad");
+    assert_eq!(k1_list(&r, T0, &a).0, 1);
+    let c = r
+        .call(T0 + 1.0, &w, "close_defect", json!({"signature": a, "reason": "  not a product defect  "}))
+        .unwrap();
+    assert_eq!(
+        (c["action"].clone(), c["signature"].clone(), c["open_defects"].clone()),
+        (json!("close"), json!(a), json!(0)),
+        "{c}"
+    );
+    let (open, row) = k1_list(&r, T0 + 2.0, &a);
+    assert_eq!((open, row["open"].clone()), (0, json!(false)), "{row}");
+    assert_eq!(
+        (row["closed"]["reason"].clone(), row["closed"]["by"].clone()),
+        (json!("not a product defect"), json!("worker")),
+        "{row}"
+    );
+    assert_eq!(r.call(T0 + 2.0, &human(), "status", json!({})).unwrap()["open_defects"], 0);
+    // one ledger line; the intake row is still there (nothing is deleted)
+    let lines = k1_decision_lines(&r);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(
+        (lines[0]["action"].clone(), lines[0]["signature"].clone(), lines[0]["reason"].clone()),
+        (json!("close"), json!(a), json!("not a product defect"))
+    );
+    assert_eq!(row["count"], 1);
+    // closing a closed defect is refused and writes nothing
+    assert_eq!(
+        k1_code(&r, T0 + 3.0, &w, "close_defect", json!({"signature": a, "reason": "again"})),
+        "repair_precondition"
+    );
+    assert_eq!(k1_decision_lines(&r).len(), 1);
+    // the same failure seen again AFTER the close reopens it
+    assert_eq!(k1_report(&r, T0 + 10.0, "bin/a.py", "ValueError: bad"), a);
+    let (open, row) = k1_list(&r, T0 + 11.0, &a);
+    assert_eq!(
+        (open, row["open"].clone(), row["closed"].clone()),
+        (1, json!(true), Value::Null),
+        "{row}"
+    );
+    r.call(T0 + 12.0, &w, "close_defect", json!({"signature": a, "reason": "seen again, still not ours"}))
+        .unwrap();
+    assert_eq!(k1_list(&r, T0 + 13.0, &a).0, 0);
+}
+
+#[test]
+fn k1_merge_defect_moves_it_under_the_target_and_nothing_is_deleted() {
+    let r = rig("k1-merge");
+    let w = seat(3, "worker");
+    let a = k1_report(&r, T0, "bin/a.py", "ValueError: bad");
+    let b = k1_report(&r, T0, "hooks/h.sh", "E: other");
+    let c = k1_report(&r, T0, "bin/a.py", "KeyError: x");
+    let m = r
+        .call(T0 + 1.0, &w, "merge_defect", json!({"signature": a, "into": b, "reason": "same cause"}))
+        .unwrap();
+    assert_eq!(
+        (m["action"].clone(), m["into"].clone(), m["open_defects"].clone()),
+        (json!("merge"), json!(b), json!(2)),
+        "{m}"
+    );
+    let (open, row_a) = k1_list(&r, T0 + 2.0, &a);
+    assert_eq!(
+        (open, row_a["open"].clone(), row_a["merged_into"].clone()),
+        (2, json!(false), json!(b)),
+        "{row_a}"
+    );
+    assert_eq!(k1_list(&r, T0 + 2.0, &b).1["open"], true);
+    // a merged defect can be neither merged again, closed, nor merged into (so no cycle is written)
+    for (verb, p) in [
+        ("merge_defect", json!({"signature": a, "into": c, "reason": "r"})),
+        ("close_defect", json!({"signature": a, "reason": "r"})),
+        ("merge_defect", json!({"signature": b, "into": a, "reason": "r"})),
+    ] {
+        assert_eq!(k1_code(&r, T0 + 3.0, &w, verb, p.clone()), "repair_precondition", "{verb} {p}");
+    }
+    // closing the target closes the group; a closed target cannot be merged into
+    r.call(T0 + 4.0, &w, "close_defect", json!({"signature": b, "reason": "fixed upstream"})).unwrap();
+    assert_eq!(k1_list(&r, T0 + 5.0, &b).0, 1, "only the third stays open");
+    assert_eq!(
+        k1_code(&r, T0 + 5.0, &w, "merge_defect", json!({"signature": c, "into": b, "reason": "r"})),
+        "repair_precondition"
+    );
+    assert_eq!(k1_decision_lines(&r).len(), 2);
+    // the merged source seen again reopens the target, never the source
+    assert_eq!(k1_report(&r, T0 + 10.0, "bin/a.py", "ValueError: bad"), a);
+    let (open, row_b) = k1_list(&r, T0 + 11.0, &b);
+    assert_eq!((open, row_b["open"].clone()), (2, json!(true)), "{row_b}");
+    let row_a = k1_list(&r, T0 + 11.0, &a).1;
+    assert_eq!((row_a["open"].clone(), row_a["count"].clone()), (json!(false), json!(2)), "{row_a}");
+}
+
+/// A chain (a into b, b into c) and a decision of another lane: both count when read.
+#[test]
+fn k1_chain_and_other_lane_decisions_are_followed() {
+    let r = rig("k1-chain");
+    let w = seat(3, "worker");
+    let a = k1_report(&r, T0, "bin/a.py", "ValueError: bad");
+    let b = k1_report(&r, T0, "hooks/h.sh", "E: other");
+    let c = k1_report(&r, T0, "bin/a.py", "KeyError: x");
+    r.call(T0 + 1.0, &w, "merge_defect", json!({"signature": a, "into": b, "reason": "r"})).unwrap();
+    r.call(T0 + 2.0, &w, "merge_defect", json!({"signature": b, "into": c, "reason": "r"})).unwrap();
+    let mut ctx = r.ctx(T0 + 3.0, &general, &pass);
+    ctx.lane = LaneKey("dept-5".into());
+    handle_with(&ctx, &w, "close_defect", &json!({"signature": c, "reason": "r"})).unwrap();
+    assert!(r.root.join("intake-decisions").join("dept-5.jsonl").is_file());
+    assert_eq!(k1_list(&r, T0 + 4.0, &c).0, 0);
+    k1_report(&r, T0 + 5.0, "bin/a.py", "ValueError: bad");
+    let (open, row) = k1_list(&r, T0 + 6.0, &c);
+    assert_eq!((open, row["open"].clone()), (1, json!(true)), "{row}");
+}
+
+/// A lane whose defect was merged into another lane's defect still finds the open group among its
+/// own: the report gate counts an open row only for the lanes it lists (RULINGS AD5).
+#[test]
+fn k1_a_merge_target_lists_the_lanes_of_what_was_merged_into_it() {
+    let r = rig("k1-lanes");
+    let w = seat(3, "worker");
+    let mut other = r.ctx(T0, &general, &pass);
+    other.lane = LaneKey("dept-5".into());
+    let said = handle_with(&other, &w, "report", &json!({"file": "bin/a.py", "error": "ValueError: bad"})).unwrap();
+    let a = said["signature"].as_str().unwrap().to_string();
+    let b = k1_report(&r, T0, "hooks/h.sh", "E: other");
+    r.call(T0 + 1.0, &w, "merge_defect", json!({"signature": a, "into": b, "reason": "same cause"})).unwrap();
+    let row = k1_list(&r, T0 + 2.0, &b).1;
+    assert_eq!(
+        (row["open"].clone(), row["lanes"].clone()),
+        (json!(true), json!(["base", "dept-5"])),
+        "{row}"
+    );
+}
+
+/// ADD-SMALL3 x ADD-COREQUIET (head 605 rebase order: doubt = shown): a counted defect merged with a hidden core one
+/// stays shown and counted, whichever way round the merge goes.
+#[test]
+fn k1_a_counted_defect_merged_with_a_core_one_stays_shown_and_counted() {
+    for into_core in [true, false] {
+        let r = rig(if into_core { "k1-into-core" } else { "k1-from-core" });
+        let w = seat(3, "worker");
+        let plain = k1_report(&r, T0, "bin/a.py", "ValueError: bad");
+        let core = r
+            .call(T0, &w, "report", json!({"file": "cysd", "error": "PanicError: queue", "core": true}))
+            .unwrap()["signature"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(cq_seen(&r), (1, 1, 1), "control: the core one is hidden and never counted");
+        let (source, target) = if into_core { (&plain, &core) } else { (&core, &plain) };
+        let m = r
+            .call(T0 + 1.0, &w, "merge_defect", json!({"signature": source, "into": target, "reason": "same cause"}))
+            .unwrap();
+        assert_eq!(m["open_defects"], 1, "into_core={into_core}: {m}");
+        let (_, open, status_open) = cq_seen(&r);
+        assert_eq!((open, status_open), (1, 1), "into_core={into_core}");
+        let (_, row) = k1_list(&r, T0 + 2.0, target);
+        assert_eq!(
+            (row["open"].clone(), row.get("core").is_none()),
+            (json!(true), true),
+            "into_core={into_core}: the target stands for a counted defect: {row}"
+        );
+    }
+}
+
+#[test]
+fn k1_close_and_merge_refusals_write_nothing() {
+    let r = rig("k1-refuse");
+    let w = seat(3, "worker");
+    let a = k1_report(&r, T0, "bin/a.py", "ValueError: bad");
+    let b = k1_report(&r, T0, "hooks/h.sh", "E: other");
+    // a signature and a stated reason are required; the reason is bounded
+    for (verb, p) in [
+        ("close_defect", json!({"signature": a})),
+        ("close_defect", json!({"signature": a, "reason": "   "})),
+        ("close_defect", json!({"signature": a, "reason": "x".repeat(2001)})),
+        ("close_defect", json!({"reason": "r"})),
+        ("merge_defect", json!({"signature": a, "reason": "r"})),
+        ("merge_defect", json!({"signature": a, "into": b})),
+        ("merge_defect", json!({"signature": a, "into": a, "reason": "r"})),
+    ] {
+        assert_eq!(k1_code(&r, T0 + 1.0, &w, verb, p.clone()), "invalid_params", "{verb} {p}");
+    }
+    assert_eq!(
+        k1_code(&r, T0 + 1.0, &w, "close_defect", json!({"signature": "00", "reason": "r"})),
+        "not_found"
+    );
+    assert_eq!(
+        k1_code(&r, T0 + 1.0, &w, "merge_defect", json!({"signature": a, "into": "00", "reason": "r"})),
+        "not_found"
+    );
+    // only a worker seat
+    for who in [seat(1, "master"), seat(4, "cso"), seat(7, "reviewer-codex"), human(), detached()] {
+        for (verb, p) in [
+            ("close_defect", json!({"signature": a, "reason": "r"})),
+            ("merge_defect", json!({"signature": a, "into": b, "reason": "r"})),
+        ] {
+            assert_eq!(k1_code(&r, T0 + 1.0, &who, verb, p), "acl_denied", "{verb} {who:?}");
+        }
+    }
+    assert_eq!(k1_decision_lines(&r).len(), 0);
+    assert_eq!(k1_list(&r, T0 + 2.0, &a).0, 2);
+}
+
+#[test]
+fn k1_an_unreadable_decision_line_is_listed_ignored_and_kept() {
+    let r = rig("k1-bad");
+    let w = seat(3, "worker");
+    let a = k1_report(&r, T0, "bin/a.py", "ValueError: bad");
+    let path = k1_decisions_path(&r);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"{torn").unwrap(); // no final newline
+    let l = r.call(T0, &human(), "list", json!({})).unwrap();
+    assert_eq!(l["open_defects"], 1);
+    assert!(
+        l["intake_unreadable"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m.as_str().unwrap().contains("base.jsonl")),
+        "{l}"
+    );
+    r.call(T0 + 1.0, &w, "close_defect", json!({"signature": a, "reason": "r"})).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.starts_with("{torn\n"), "{text}");
+    assert_eq!(text.lines().count(), 2, "{text}");
+    assert_eq!(k1_list(&r, T0 + 2.0, &a).0, 0);
+}
+
+/// A decision file that cannot be read whole (here: a link) is never written over.
+#[cfg(unix)]
+#[test]
+fn k1_an_unreadable_decision_file_is_never_overwritten() {
+    let r = rig("k1-link");
+    let w = seat(3, "worker");
+    let a = k1_report(&r, T0, "bin/a.py", "ValueError: bad");
+    let path = k1_decisions_path(&r);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let elsewhere = r.pack.join("bin/a.py");
+    std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
+    let before = std::fs::read(&elsewhere).unwrap();
+    let got = k1_code(&r, T0 + 1.0, &w, "close_defect", json!({"signature": a, "reason": "r"}));
+    assert_eq!(got, "repair_corrupt", "{got}");
+    assert_eq!(std::fs::read(&elsewhere).unwrap(), before);
+    assert!(std::fs::symlink_metadata(&path).unwrap().file_type().is_symlink());
+    let l = r.call(T0 + 2.0, &human(), "list", json!({})).unwrap();
+    assert_eq!(l["open_defects"], 1);
+    assert!(!l["intake_unreadable"].as_array().unwrap().is_empty(), "{l}");
+}
+
+// ───────────────── ADD-SMALL3 K2: `begin` given a file outside the pack ─────────────────
+
+#[test]
+fn k2_begin_refuses_a_file_outside_the_pack_by_name() {
+    let r = rig("k2");
+    let w = seat(3, "worker");
+    let outside = r.pack.parent().unwrap().join("elsewhere");
+    std::fs::create_dir_all(outside.join("bin")).unwrap();
+    std::fs::write(outside.join("bin/out.py"), b"x\n").unwrap();
+    let want = outside.join("bin/out.py").display().to_string();
+    // a name typed from the caller's folder that is no pack file: refused, the file named
+    for files in [json!(["bin/out.py"]), json!(["bin/a.py", "bin/out.py"])] {
+        let got = r.call(T0, &w, "begin", json!({"trigger": "owner_order", "files": files, "cwd": outside}));
+        let e = got.err().unwrap_or_else(|| panic!("{files}: a repair was started for a file outside the pack"));
+        assert_eq!(e.code, "invalid_params", "{e:?}");
+        assert!(e.message.contains(&want) && e.message.contains("수리는 팩 파일만"), "{e:?}");
+    }
+    // an absolute path and a `..` path: the same sentence, the typed path named
+    for typed in [want.clone(), "../elsewhere/bin/out.py".to_string()] {
+        let e = r
+            .call(T0, &w, "begin", json!({"trigger": "owner_order", "files": [typed], "cwd": outside}))
+            .unwrap_err();
+        assert_eq!(e.code, "invalid_params", "{e:?}");
+        assert!(e.message.contains(&typed) && e.message.contains("수리는 팩 파일만"), "{e:?}");
+    }
+    let l = r.call(T0, &human(), "list", json!({})).unwrap();
+    assert!(l["repairs"].as_array().unwrap().is_empty(), "{l}");
+}
+
+#[test]
+fn k2_begin_still_takes_pack_files() {
+    // (a pack file that the caller's folder also holds · a new file that exists nowhere · no cwd)
+    for (tag, files, send_cwd) in [
+        ("k2-both", "bin/a.py", true),
+        ("k2-new", "bin/new.py", true),
+        ("k2-old", "hooks/new.sh", false),
+    ] {
+        let r = rig(tag);
+        let outside = r.pack.parent().unwrap().join("elsewhere");
+        std::fs::create_dir_all(outside.join("bin")).unwrap();
+        std::fs::write(outside.join("bin/a.py"), b"y\n").unwrap();
+        let mut p = json!({"trigger": "owner_order", "files": [files]});
+        if send_cwd {
+            p["cwd"] = json!(outside);
+        }
+        let b = r
+            .call(T0, &seat(3, "worker"), "begin", p.clone())
+            .unwrap_or_else(|e| panic!("{p}: {e:?}"));
+        assert!(b["repair"].is_string(), "{b}");
     }
 }

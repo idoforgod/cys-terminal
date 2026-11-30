@@ -29,6 +29,13 @@ from collections import defaultdict, deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from queue import Empty, Full, Queue
 sys.dont_write_bytecode = True  # (0.14.56) SEAL-1 layer 4: before the spool leaf loader below (check_seal4, DESIGN-r3 §1)
+# R-14 s1-home (INTEG-CIROWS3): the bundled python runs this file with -I, so the script folder is NOT on sys.path and
+#   the javis_home resolver below would never load (silent fallback to the old default). Pack convention
+#   (javis_checklist.py, javis_boot_node.py); contract tests/test_import_guard.py: nothing touches sys.path between
+#   this guard and the sibling import.
+_SELF_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SELF_DIR not in sys.path:
+    sys.path.append(_SELF_DIR)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WEB_DIR = os.path.join(ROOT, "web")
@@ -109,7 +116,24 @@ BACKLOG_FX_SECS = 90.0   # 이보다 오래된 이벤트는 상태만 반영, fx
 CMD_MAX_LEN = 2000       # 조작 지시 텍스트 상한
 
 # 오피스 디테일 v1.1 (§DESIGN-office-detail-v11) — EVT spool·칸반·verdict·전광판 데이터
-JAVIS_ROOT = os.environ.get("JAVIS_ROOT") or os.path.expanduser("~/Desktop/CYSjavis")
+def _work_folder():
+    """S1-HOME: the ONE resolver of the owner's work folder (recorded path, else Desktop/cysjavis or the existing one)."""
+    # Missing, broken (a syntax error is not an ImportError), failing (prints, exits) or not-a-path-answering resolver
+    # (S1-HOME FIX 1, gemini r1): this file keeps its output, its stderr and its exit, and uses the old default.
+    import contextlib
+    import io
+    try:
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            import javis_home
+            p = javis_home.work_folder()
+        if isinstance(p, str) and os.path.isabs(p):
+            return p
+    except (Exception, SystemExit):
+        pass
+    return os.path.expanduser("~/Desktop/cysjavis")
+
+
+JAVIS_ROOT = os.environ.get("JAVIS_ROOT") or _work_folder()
 TASKS_DIR = os.path.join(JAVIS_ROOT, "_round", "tasks")
 ROUND_DIR = os.path.join(JAVIS_ROOT, "_round")
 TRANSCRIPTS_DB = os.path.expanduser("~/.cys/transcripts.db")

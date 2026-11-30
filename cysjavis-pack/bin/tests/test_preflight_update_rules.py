@@ -417,6 +417,128 @@ class LedgerKinds(Rig):
         self.run_check("c62_pack_heal_ledger", "C62", fix=False)
         self.assertEqual(self.wakes(log), [], "report 모드는 관찰만")
 
+    # ── S1-BUG1 M47 B / T12 (RULING-S1-BUG1-11 B · -12): the lines the 0.15.2 line swap LEFT go to the head seat ONCE per list:
+    #    file, line number, new line (payload - a digest cuts the reason at 300 chars, never the payload). A line already a whole
+    #    line of the live file is not listed (the seat added it). The same list is not repeated; a changed list is one new notice.
+    CSO = "directives/CSO_DIRECTIVE.md"
+
+    def swap_rig(self, live_lines):
+        log = self._wake_rig()
+        os.makedirs(os.path.join(self.pack, "directives"), exist_ok=True)
+        with open(os.path.join(self.pack, self.CSO), "w", encoding="utf-8") as f:
+            f.write("\n".join(live_lines) + "\n")
+        self.ledger({self.CSO: {"kind": "new-pending", "side": self.CSO + ".new", "version": "0.15.2", "ts": 1}})
+        return log
+
+    def audit(self, *entries):
+        with open(os.path.join(self.pack, ".merge-audit.jsonl"), "a", encoding="utf-8") as f:
+            for e in entries:
+                f.write(json.dumps(e, ensure_ascii=False) + "\n")
+
+    def swap_entry(self, left_lines, rel=None, outcome="changed"):
+        return {"action": "line-swap", "file": rel or self.CSO, "table": "0.15.2", "replaced": 3,
+                "left": len(left_lines), "left_lines": left_lines, "backup": "x", "outcome": outcome,
+                "version": "0.15.2", "ts": 1}
+
+    def swap_wakes(self, log):
+        return [x for x in self.wakes(log) if "line-swap-left" in x]
+
+    @staticmethod
+    def payload(w):
+        return json.loads(w[w.index("--payload") + 1])
+
+    def test_m47_t12_line_swap_left_is_one_notice_per_list(self):
+        log = self.swap_rig(["# CSO", "edited command line", "other"])
+        self.audit({"action": "take-new", "file": self.CSO, "ts": 1},
+                   self.swap_entry([{"line": 2, "new": "NEW-A ; echo \"rc=$?\""}, {"line": None, "new": "NEW-B"}]))
+        for _ in range(3):
+            self.run_check("c62_pack_heal_ledger", "C62")
+        w = self.swap_wakes(log)
+        self.assertEqual(len(w), 1, "the same list is noticed once")
+        self.assertIn("master", w[0], "to the head seat's queue")
+        key = w[0][w[0].index("--idempotency-key") + 1]
+        self.assertTrue(key.startswith("line-swap-left-pack-"), key)
+        self.assertEqual(self.payload(w[0]), {"line_swap_left": [
+            {"file": self.CSO, "line": 2, "new": "NEW-A ; echo \"rc=$?\""},
+            {"file": self.CSO, "line": None, "new": "NEW-B"}]}, "file, line number, new line - nothing else")
+        reason = w[0][w[0].index("--reason") + 1]
+        self.assertIn("2", reason)
+        self.assertLessEqual(len(reason), 300, "the reason fits a digest line uncut; the lines ride in the payload")
+        self.assertIn("line-swap-left", self.delivered())
+        # a later entry for the same file is the one that counts; a changed list = one new notice, then quiet
+        self.audit(self.swap_entry([{"line": None, "new": "NEW-B"}], outcome="nothing-to-do"))
+        self.run_check("c62_pack_heal_ledger", "C62")
+        self.run_check("c62_pack_heal_ledger", "C62")
+        w = self.swap_wakes(log)
+        self.assertEqual(len(w), 2, "a changed list is noticed once more")
+        self.assertEqual(self.payload(w[1]), {"line_swap_left": [{"file": self.CSO, "line": None, "new": "NEW-B"}]})
+
+    def test_m47_t12_a_line_already_in_the_file_is_not_listed(self):
+        log = self.swap_rig(["# CSO", "NEW-B", "other"])
+        self.audit(self.swap_entry([{"line": 2, "new": "NEW-A"}, {"line": None, "new": "NEW-B"}]))
+        self.run_check("c62_pack_heal_ledger", "C62")
+        w = self.swap_wakes(log)
+        self.assertEqual(len(w), 1)
+        self.assertEqual(self.payload(w[0]), {"line_swap_left": [{"file": self.CSO, "line": 2, "new": "NEW-A"}]})
+        # the seat adds the last one: nothing is left, nothing more is sent
+        with open(os.path.join(self.pack, self.CSO), "a", encoding="utf-8") as f:
+            f.write("NEW-A\n")
+        self.run_check("c62_pack_heal_ledger", "C62")
+        self.assertEqual(len(self.swap_wakes(log)), 1)
+
+    def test_m47_t12_nothing_left_or_no_ledger_or_report_mode_sends_nothing(self):
+        log = self.swap_rig(["# CSO"])
+        self.run_check("c62_pack_heal_ledger", "C62")                       # no .merge-audit.jsonl
+        self.audit(self.swap_entry([]), {"action": "line-swap", "file": "x", "left_lines": "not a list"}, )
+        with open(os.path.join(self.pack, ".merge-audit.jsonl"), "a", encoding="utf-8") as f:
+            f.write("{not json\n")
+        self.run_check("c62_pack_heal_ledger", "C62")                       # left 0 + broken rows
+        self.audit(self.swap_entry([{"line": 1, "new": "NEW-A"}]))
+        self.run_check("c62_pack_heal_ledger", "C62", fix=False)            # report mode only observes
+        self.assertEqual(self.swap_wakes(log), [])
+        os.remove(os.path.join(self.pack, ".merge-audit.jsonl"))
+        os.mkfifo(os.path.join(self.pack, ".merge-audit.jsonl"))           # not a regular file: not read, no hang
+        self.run_check("c62_pack_heal_ledger", "C62")
+        self.assertEqual(self.swap_wakes(log), [])
+
+    def test_m47_t12_other_notices_unchanged(self):
+        # the existing enqueue call carries no --payload (the helper's default path is the old command line)
+        log = self._wake_rig()
+        self.ledger({"bin/a.py": {"kind": "user-kept", "side": "bin/a.py.new", "version": "0.15.0", "ts": 1}})
+        self.run_check("c62_pack_heal_ledger", "C62")
+        w = [x for x in self.wakes(log) if "parked-merge" in x]
+        self.assertEqual(len(w), 1)
+        self.assertNotIn("--payload", w[0])
+
+    def test_m47_z4_the_fallback_list_reaches_the_head_when_the_ledger_cannot_be_written(self):
+        # M47 fix Z4 (codex-2 r4 M47-M4, saved case audit_failure): the ledger path is a folder, so the install kept the left lines
+        # in <pack>/.line-swap-left.json instead - the head notice still lists them (once), file / line / new line as in T12.
+        log = self.swap_rig(["# CSO", "edited command line"])
+        os.makedirs(os.path.join(self.pack, ".merge-audit.jsonl"))
+        with open(os.path.join(self.pack, ".line-swap-left.json"), "w", encoding="utf-8") as f:
+            json.dump({self.CSO: {"outcome": "not-changed:audit-failed", "ts": 1,
+                                  "left_lines": [{"line": 2, "new": "NEW-A"}, {"line": None, "new": "NEW-B"}]}}, f)
+        self.run_check("c62_pack_heal_ledger", "C62")
+        self.run_check("c62_pack_heal_ledger", "C62")
+        w = self.swap_wakes(log)
+        self.assertEqual(len(w), 1, "the left lines reach the head once")
+        self.assertEqual(self.payload(w[0]), {"line_swap_left": [
+            {"file": self.CSO, "line": 2, "new": "NEW-A"}, {"file": self.CSO, "line": None, "new": "NEW-B"}]})
+
+    def test_m47_z4_a_ledger_line_after_the_fallback_wins(self):
+        # the fallback entry is removed when a later ledger line for the file is written; a stale one (the install could not
+        # remove it) never outranks a ledger line with a later ts.
+        log = self.swap_rig(["# CSO"])
+        with open(os.path.join(self.pack, ".line-swap-left.json"), "w", encoding="utf-8") as f:
+            json.dump({self.CSO: {"outcome": "not-changed:audit-failed", "ts": 1, "left_lines": [{"line": 2, "new": "OLD"}]}}, f)
+        e = self.swap_entry([{"line": None, "new": "NEW-B"}])
+        e["ts"] = 2
+        self.audit(e)
+        self.run_check("c62_pack_heal_ledger", "C62")
+        w = self.swap_wakes(log)
+        self.assertEqual(len(w), 1)
+        self.assertEqual(self.payload(w[0]), {"line_swap_left": [{"file": self.CSO, "line": None, "new": "NEW-B"}]})
+
 
 class NoticeMarksRealQueue(Rig):
     """★T2i(RULINGS EC6): 실제 큐(`javis_wakeup.py` enqueue)와 실제 drain(드라이런 — 배달 명령을 실행하지 않고 대기열을 비운다)으로

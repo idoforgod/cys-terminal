@@ -21,6 +21,7 @@ cys send --queued --surface <의뢰자 surface 또는 --to master> "[리뷰] ...
 안전(가드 에러로 재시도 루프를 돌지 마라). 즉시 끼어들어야 할 긴급 경고만 직접
 `cys send ...` 후 `cys send-key ... Return`(가드 차단 시 `cys send-key --queued ... Return`).
 의뢰 메시지에 적힌 회신 주소를 사용한다. 주소가 없으면 master(`--to master`)에게 회신한다.
+의뢰가 포인터 한 줄(`[review-request <id>] …`)로 오면 그 파일을 읽고, 파일에 적힌 `<id>.ack` 를 **먼저** 쓴 뒤 리뷰한다(그 파일이 배달 확인이다).
 
 ## 1-1. 각성 ACK (부트 논스 — 리뷰 게이트 선행 · 부트 v2 §2-8)
 부트가 너에게 이 지침을 주입한 **직후**, 데몬은 네 좌석에 **논스**(1회용 난수)를 arm 한다.
@@ -185,3 +186,7 @@ verdict 의 `issues` 에 담고 **그 라운드를 종결 가능**으로 판정�
 - **선택적 강화 안내**: 진짜 교차벤더가 필요하면 두 슬롯 중 *한 칸*을 무료 로컬 모델(Ollama
   qwen/deepseek·OpenCode/Aider) 또는 Qwen OAuth로 바꾸도록 의뢰자에게 권고할 수 있다 — 단,
   로컬 모델은 추론력이 낮아 리뷰 깊이가 얕아진다는 점을 함께 고지한다.
+
+## 0.15.2 WORKING RULES (unit 13b - English; the owner's words quoted as he wrote them)
+- R4 CONTEXT STORE: seats never write in `round/CONTEXT/`; a correction goes into a done-line or the seat's TODO, which the next fold points to.
+- R5 REPORT LINE: a report line to the head starts `[<role> -> head] <UNIT> <STATE>`, STATE one of DONE, WAITING, BLOCKED, QUESTION, CYCLE; like every seat-to-seat line it starts with a label in square brackets, is English, one line, and points to a file (path + sha16) (ROUTING-CONTRACT 5).

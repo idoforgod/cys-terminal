@@ -5015,7 +5015,7 @@ pub(crate) fn publish_ctx_guard(
         // ★(RR2-ROLE-2) 재배달 — 같은 통보(같은 fire_id)를 집행 시도가 사이클을 끝내지 못한 뒤 한 번 더 알린다(새 발화 아님).
         "redelivery": source == "redelivery",
         "action": format!(
-            "cys cycle-agent --fire {fire_id} (저장→검증→clear→복원) 집행 대상 — MASTER_DIRECTIVE §컨텍스트 사이클 · rc 87 = \
+            "cys cycle-agent --fire {fire_id}; echo \"rc=$?\" (저장→검증→clear→복원) 집행 대상 — MASTER_DIRECTIVE §컨텍스트 사이클 · rc 87 = \
              그 통보 뒤 사이클이 이미 끝남(재집행 금지) · rc 88 = 다른 집행자의 사이클이 진행 중(송신 0건 · 기다리거나 다시 \
              집행하지 말고 턴을 끝낸다 — 그 시도가 clear 전에 끝나면 데몬이 이 통보를 한 번 재배달한다 · redelivery)"
         ),
@@ -6803,6 +6803,9 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     // denies creator close. Keep the TTL transfer proof separate.
                     if let Some(cs) = caller_pid.and_then(|p| resolve_caller_surface(daemon, p)) {
                         let _ = s.creator_surface.set(cs);
+                        // ADD-SMALL3 K3: who launched this seat, with the role it has now
+                        let role = daemon.get_surface(cs).and_then(|c| c.role.lock().unwrap().clone());
+                        let _ = s.created_by.set(crate::state::CreatedBy { surface: cs, role });
                         record_create_owner(daemon, s.id, cs);
                     }
                     // ★결함8 창작자 기록 — pane 귀속과 **무관하게** caller_pid 가 있으면 항상.
@@ -7192,6 +7195,27 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             };
             // followup 모드: 대상이 조용해질 때 배달자(watchdog 틱)가 순서대로 주입
             if queued_param || converted {
+                // ★S1-QUIET (owner rule ①, RULING-S1-QUIET-01): a CLASSED machine line for a head / CEO seat (role master) that
+                //   needs no ruling goes to the lane's seat-line ledger INSTEAD of the queue - nothing is enqueued, so it adds no
+                //   wait and never holds a queue head. No class, an unknown / corrupt class, an up class, another seat, or a
+                //   ledger that cannot be written -> queued exactly as before (cys::seat_lines decides; nothing else does).
+                if let Some(class) = params.get("class").and_then(|v| v.as_str()) {
+                    let role = if daemon.roles.lock().unwrap().get("master").copied() == Some(sid) { "master" } else { "other" };
+                    let outcome = cys::seat_lines::Outcome {
+                        rc: params.get("rc").and_then(Value::as_i64),
+                        missing: params.get("missing").and_then(Value::as_u64),
+                    };
+                    let state = crate::state::state_dir(&daemon.socket_path);
+                    match cys::seat_lines::ledger_or_deliver(&state, role, Some(class), &outcome, &text, &cys::surface_ref(sid), crate::state::now_epoch()) {
+                        cys::seat_lines::Routed::Ledgered => {
+                            return Reply::Single(ok_response(&id, json!({"surface_id": sid, "ledgered": true, "class": class})));
+                        }
+                        cys::seat_lines::Routed::Deliver(_, Some(err)) => {
+                            eprintln!("[cysd] S1-QUIET seat-line ledger not written ({err}) - the line is queued as before");
+                        }
+                        cys::seat_lines::Routed::Deliver(_, None) => {}
+                    }
+                }
                 // ★G1(W2-A): from = 검증된 발신 surface_ref 우선, 부재 시 클라이언트 from 문자열
                 // (관측·폐기 통지용 — 신원 판정은 여전히 커널 peer 기반 verified_from이 한다).
                 let entry_from = verified_from.map(cys::surface_ref).or_else(|| {
@@ -11273,7 +11297,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                         let input = s.pending_input.lock().unwrap_or_else(|e| e.into_inner());
                         (input.human, input.in_paste)
                     };
-                    json!({
+                    let mut row = json!({
                         "surface_id": s.id,
                         "surface_ref": surface_ref(s.id),
                         "role": s.role.lock().unwrap().clone(),
@@ -11373,7 +11397,13 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                         // (W4) 파서 패닉 격리 재발 관측 — surface별 누적·마지막 발생 시각.
                         "parser_panics": s.parser_panics.load(Ordering::Relaxed),
                         "last_parser_panic": *s.last_parser_panic.lock().unwrap(),
-                    })
+                    });
+                    // ADD-SMALL3 K3: the seat that created this one (role as at creation) · null = none. Set after the literal:
+                    // one more key inside it exceeds the `json!` recursion limit.
+                    row["created_by"] = s.created_by.get().map_or(Value::Null, |c| {
+                        json!({"surface_id": c.surface, "surface_ref": surface_ref(c.surface), "role": c.role})
+                    });
+                    row
                 })
                 .collect();
             drop(surfaces);
@@ -12320,6 +12350,24 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
         }
 
         // ─── T4-15 짝 기능: 미배달 큐 검사·철회 ───
+        // ★S1-QUIET (RULING-S1-QUIET-01): `cys lines` - the lines that were not delivered to a head / CEO seat, read from the
+        //   lane's seat-line ledger on demand (read only; by class and since). The daemon owns the path (its state dir).
+        "seat_lines.read" => {
+            let filter = cys::seat_lines::Filter {
+                key: params.get("class").and_then(|v| v.as_str()).map(str::to_string),
+                since: params.get("since").and_then(Value::as_f64),
+            };
+            let state = crate::state::state_dir(&daemon.socket_path);
+            let ledger = state.join(cys::seat_lines::LEDGER_FILE);
+            match cys::seat_lines::read(&state, &filter) {
+                // FIX 1 Q3: rows that do not parse (torn / corrupt) are reported, never dropped silently; cut_bytes = the byte cap
+                Ok(out) => Reply::Single(ok_response(
+                    &id,
+                    json!({"ledger": ledger.display().to_string(), "rows": out.rows, "torn": out.torn, "cut_bytes": out.cut_bytes}),
+                )),
+                Err(e) => Reply::Single(err_response(&id, "seat_lines_read", &format!("{}: {e}", ledger.display()))),
+            }
+        }
         "queue.list" => {
             let filter_sid = resolve_surface_id(&params);
             // ★B3 #11: 전문(`text`)은 **요청 시에만** 싣는다. 기본 응답은 preview 80자 그대로라
@@ -26084,6 +26132,38 @@ mod tests {
         }
     }
 
+    /// ADD-SMALL3 K3 (head 605 #052426a, owner order 2026-11-30): `org.status` names who created
+    /// each seat — the role the creator had then; `null` when no seat created it.
+    #[test]
+    fn k3_status_names_the_creator_of_a_seat() {
+        let daemon = isolated_daemon();
+        let creator = make_surface(&daemon, Some("master"));
+        let plain = make_surface(&daemon, None);
+        let pid = 993_319;
+        bind_caller(&daemon, pid, creator);
+        let made = create_surface_rpc(&daemon, Some("worker"), Some(pid));
+        assert_eq!(made["ok"], true, "{made}");
+        let child = made["result"]["surface_id"].as_u64().unwrap();
+        // a later role change of the creator does not rewrite the record; the 120 s transfer proof
+        // (`surface.list.created_by`) plays no part
+        *daemon.get_surface(creator).unwrap().role.lock().unwrap() = Some("cso".into());
+        daemon.create_owner.lock().unwrap().clear();
+        let req = Request { id: json!(1), method: "org.status".into(), params: json!({}) };
+        let Reply::Single(resp) = dispatch(&daemon, req, None) else { panic!("reply") };
+        let rows = resp["result"]["surfaces"].as_array().unwrap().clone();
+        let row = |sid: u64| {
+            rows.iter().find(|r| r["surface_id"] == sid).cloned().unwrap_or_else(|| panic!("no row {sid}"))
+        };
+        assert_eq!(
+            row(child).get("created_by"),
+            Some(&json!({"surface_id": creator, "surface_ref": format!("surface:{creator}"), "role": "master"}))
+        );
+        assert_eq!(row(plain).get("created_by"), Some(&Value::Null));
+        for sid in [child, creator, plain] {
+            let _ = governance::close_surface(&daemon, sid, governance::CloseCause::Reap);
+        }
+    }
+
     fn queue_clear_rpc(daemon: &Arc<Daemon>, surface_id: u64, caller_pid: Option<u32>) -> Value {
         let req = Request {
             id: json!(1),
@@ -27122,6 +27202,101 @@ mod tests {
             .filter(|e| e["name"] == json!("queue.migrated"))
             .count();
         assert_eq!(after, 1, "이관 0건이면 이벤트도 없다");
+    }
+
+    /// ★S1-QUIET BAR 3 (RULING-S1-QUIET-01): a CLASSED no-ruling line for a master seat goes to the lane's seat-line ledger and
+    /// never enters the queue - a burst of 200 leaves the queue depth 0, each send returns at once (measured per line); an up
+    /// class, an unknown class or no class is queued exactly as before; a non-master seat is never routed.
+    #[test]
+    fn s1quiet_classed_no_ruling_lines_for_a_master_go_to_the_ledger_not_the_queue() {
+        let _g = ACL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (daemon, _dir, _pack_env) = daemon_with_acl("s1quiet-ledger", r#"{ "default": "allow", "rules": [] }"#);
+        let m = v7_pane(&daemon, "master", 999_481);
+        let send = |n: u64, params: Value| {
+            let t0 = std::time::Instant::now();
+            let Reply::Single(r) = dispatch(&daemon, Request { id: json!(n), method: "surface.send_text".into(), params }, None) else {
+                panic!("expected a single reply");
+            };
+            (r, t0.elapsed())
+        };
+        let mut worst = std::time::Duration::ZERO;
+        for i in 0..200u64 {
+            let (r, took) = send(i, json!({"surface_id": m.id, "text": format!("[CSO] status {i}"), "queued": true, "class": "cso.status"}));
+            worst = worst.max(took);
+            assert_eq!(r["ok"], json!(true), "{r}");
+            assert_eq!(r["result"]["ledgered"], json!(true), "line {i} was not ledgered: {r}");
+        }
+        assert_eq!(m.pending_queue.lock().unwrap().len(), 0, "the 200 ledger-bound lines left the queue depth 0");
+        let led = cys::seat_lines::read(&crate::state::state_dir(&daemon.socket_path), &Default::default()).unwrap().rows;
+        assert_eq!(led.len(), 200, "every ledger-bound line is in the ledger");
+        eprintln!("S1-QUIET bar 3: worst time per ledgered send {worst:?}");
+        assert!(worst < std::time::Duration::from_millis(250), "a ledgered send took {worst:?}");
+        // up / unknown / no class: queued as before
+        for (n, class) in [(300u64, Some("queue.block")), (301, Some("no.such.sender")), (302, None)] {
+            let mut p = json!({"surface_id": m.id, "text": format!("[x] line {n}"), "queued": true});
+            if let Some(c) = class {
+                p["class"] = json!(c);
+            }
+            let (r, _) = send(n, p);
+            assert_eq!(r["result"]["queued"], json!(true), "{class:?} must be queued: {r}");
+        }
+        assert_eq!(m.pending_queue.lock().unwrap().len(), 3);
+        // a non-master seat with a no-ruling class: queued as before
+        let w = v7_pane(&daemon, "worker", 999_482);
+        let (r, _) = send(400, json!({"surface_id": w.id, "text": "[CSO] status", "queued": true, "class": "cso.status"}));
+        assert_eq!(r["result"]["queued"], json!(true), "a worker seat is never routed: {r}");
+    }
+
+    /// ★S1-QUIET BAR 4 (daemon side): `seat_lines.read` (behind `cys lines`) returns the ledgered lines with the ledger path,
+    /// by class and since - read only.
+    #[test]
+    fn s1quiet_seat_lines_read_returns_the_ledgered_lines() {
+        let _g = ACL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (daemon, _dir, _pack_env) = daemon_with_acl("s1quiet-read", r#"{ "default": "allow", "rules": [] }"#);
+        let m = v7_pane(&daemon, "master", 999_484);
+        let call = |n: u64, method: &str, params: Value| {
+            let Reply::Single(r) = dispatch(&daemon, Request { id: json!(n), method: method.into(), params }, None) else {
+                panic!("expected a single reply");
+            };
+            r
+        };
+        for (n, class) in [(1u64, "cso.status"), (2, "supervisor.no-spawn")] {
+            // rc 0 = the sender's own clean outcome (supervisor.no-spawn needs it since FIX 1 Q1: only why=expired is routine)
+            let r = call(n, "surface.send_text", json!({"surface_id": m.id, "text": format!("[x] {class}"), "queued": true, "class": class, "rc": 0}));
+            assert_eq!(r["result"]["ledgered"], json!(true), "{r}");
+        }
+        let all = call(3, "seat_lines.read", json!({}));
+        assert_eq!(all["ok"], json!(true), "{all}");
+        assert_eq!(all["result"]["rows"].as_array().map(|a| a.len()), Some(2), "{all}");
+        assert!(all["result"]["ledger"].as_str().unwrap_or("").ends_with(cys::seat_lines::LEDGER_FILE), "{all}");
+        let one = call(4, "seat_lines.read", json!({"class": "supervisor.no-spawn"}));
+        assert_eq!(one["result"]["rows"][0]["text"], json!("[x] supervisor.no-spawn"), "{one}");
+        assert_eq!(one["result"]["rows"].as_array().map(|a| a.len()), Some(1));
+        let none = call(5, "seat_lines.read", json!({"since": 9.0e12}));
+        assert_eq!(none["result"]["rows"].as_array().map(|a| a.len()), Some(0), "{none}");
+        assert_eq!(m.pending_queue.lock().unwrap().len(), 0, "reading changes nothing");
+    }
+
+    /// ★S1-QUIET BAR 2 (daemon side): the ledger cannot be written -> the classed line is QUEUED (never lost, never silent).
+    #[test]
+    fn s1quiet_an_unwritable_ledger_queues_the_line() {
+        let _g = ACL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (daemon, _dir, _pack_env) = daemon_with_acl("s1quiet-unwritable", r#"{ "default": "allow", "rules": [] }"#);
+        let m = v7_pane(&daemon, "master", 999_483);
+        std::fs::create_dir_all(crate::state::state_dir(&daemon.socket_path).join(cys::seat_lines::LEDGER_FILE)).unwrap();
+        let Reply::Single(r) = dispatch(
+            &daemon,
+            Request {
+                id: json!(1),
+                method: "surface.send_text".into(),
+                params: json!({"surface_id": m.id, "text": "[CSO] status", "queued": true, "class": "cso.status"}),
+            },
+            None,
+        ) else {
+            panic!("expected a single reply");
+        };
+        assert_eq!(r["result"]["queued"], json!(true), "{r}");
+        assert_eq!(m.pending_queue.lock().unwrap().len(), 1);
     }
 
     /// ★(0.14.39 · WP-C-input) 입력 진단 필드는 기존 큐 행에 가산된다.

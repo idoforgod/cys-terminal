@@ -3600,6 +3600,646 @@ pub fn append_merge_audit(dir: &Path, entry: &serde_json::Value) -> Result<(), S
         .map_err(|e| format!("감사 원장 쓰기 실패 {}: {e}", path.display()))
 }
 
+// ── ★S1-BUG1 M47 (RULING-S1-BUG1-11 · -12): line-exact swap for EDITED user-class directives — install side ──────────────
+// The decision is pure (`crate::pack_line_swap`); this block adds what an install must do around it: the guard-4 skip
+// (CEO-promoted MASTER), the read-only skip, the backup beside the file BEFORE the write, the write with the file's own
+// permission bits, and one `.merge-audit.jsonl` line per changed outcome (action "line-swap" - guard 2 reads only
+// keep-mine / rollback, so this entry never blocks a later automatic update). Called from the user-owned
+// `Keep { new_pending: true }` branch of the install sweep and, without writes, from the plan (plan = actual).
+
+/// What the swap will do (or did) to one file - shared by the plan and the install.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LineSwapDecision {
+    pub swap: crate::pack_line_swap::Swap,
+    /// None = the file may change; Some(why) = not changed ("ceo-promoted" | "read-only").
+    pub blocked: Option<&'static str>,
+}
+
+impl LineSwapDecision {
+    /// The ledger outcome word for this decision (before IO: a backup or write failure changes it at install).
+    pub fn outcome(&self) -> String {
+        match self.blocked {
+            Some(why) => format!("not-changed:{why}"),
+            None if self.swap.replaced.is_empty() => "nothing-to-do".to_string(),
+            None => "changed".to_string(),
+        }
+    }
+    /// Lines the file gets: 0 when it is not changed (the plan and the ledger both report it so).
+    pub fn replaced_n(&self) -> usize {
+        if self.blocked.is_some() {
+            0
+        } else {
+            self.swap.replaced.len()
+        }
+    }
+    /// The lines the notice carries: all table lines when the file is not changed, else the edited and absent ones.
+    pub fn left(&self) -> Vec<crate::pack_line_swap::Left> {
+        if self.blocked.is_some() {
+            self.swap.left_all()
+        } else {
+            self.swap.left()
+        }
+    }
+}
+
+/// One line for `cys pack-plan` and the install report - the SAME text from both, so plan and install are comparable.
+pub fn line_swap_summary(rel: &str, outcome: &str, replaced: usize, left: usize) -> String {
+    format!("{rel} — {outcome}: replace {replaced} · leave {left}")
+}
+
+/// A file the user made read-only (no owner-write bit, or an immutable flag) is never changed: an atomic rename would
+/// replace it anyway and so overrule the user's own protection.
+pub fn line_swap_read_only(path: &Path) -> bool {
+    let Ok(m) = std::fs::metadata(path) else { return true };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if m.permissions().mode() & 0o200 == 0 {
+            return true;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt;
+        // UF_IMMUTABLE 0x2 · SF_IMMUTABLE 0x20000 (sys/stat.h)
+        if m.st_flags() & (0x2 | 0x2_0000) != 0 {
+            return true;
+        }
+    }
+    #[cfg(windows)]
+    {
+        if m.permissions().readonly() {
+            return true;
+        }
+    }
+    false
+}
+
+/// The pure decision plus the two install facts. None = the table has no entry for `rel`.
+pub fn decide_line_swap(dir: &Path, rel: &str, disk: &str, ceo_promoted: bool) -> Option<LineSwapDecision> {
+    let swap = crate::pack_line_swap::line_swap(rel, disk)?;
+    let blocked = if rel == MASTER_DIRECTIVE_REL && ceo_promoted {
+        Some("ceo-promoted") // RULING-12 choice 9 (b): skipped like guard 4 - its lines go to the notice
+    } else if !swap.replaced.is_empty() && line_swap_read_only(&dir.join(rel)) {
+        Some("read-only")
+    } else {
+        None
+    };
+    Some(LineSwapDecision { swap, blocked })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// M47 test seam: the backup of the line swap fails (the file must then stay as it is).
+    static FAIL_LINE_SWAP_BACKUP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// M47 fix Z1 test seam: runs right before the live file is swapped (an editor writing the file at that moment).
+    static LINE_SWAP_BEFORE_SWAP: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
+    /// M47 targeted W1 test seam (codex-2 r5 R5-M1): runs AFTER the final check, right at the commit (an outside editor writing
+    /// the file then).
+    static LINE_SWAP_AT_COMMIT: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
+    /// M47 targeted W2 test seams (codex-2 r5 R5-M2): runs inside the backup step after its bytes are written, before its fsync
+    /// (a paused writer); and makes that fsync fail.
+    static LINE_SWAP_BACKUP_BEFORE_SYNC: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
+    static FAIL_LINE_SWAP_BACKUP_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// M47 fix bar test seam: the live file's swap write fails (a fault at that write step).
+    static FAIL_LINE_SWAP_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// M47 fix Z3 test seam: runs right before the backup is written (another installer publishing the same name then).
+    static LINE_SWAP_BEFORE_BACKUP_WRITE: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The last line-swap ledger entry for `rel` (None = none, or the ledger cannot be read).
+fn last_line_swap_entry(dir: &Path, rel: &str) -> Option<serde_json::Value> {
+    let StartRead::Bytes(b) = read_start_meta(&dir.join(MERGE_AUDIT_FILE)) else { return None };
+    String::from_utf8_lossy(&b)
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|v| {
+            v.get("action").and_then(|a| a.as_str()) == Some("line-swap")
+                && v.get("file").and_then(|f| f.as_str()) == Some(rel)
+        })
+        .last()
+}
+
+/// M47 fix Z1: the line swap's lock = an exclusive `flock` on the directive's FOLDER (its descriptor). It creates no file, so a
+/// transactional update has nothing extra to announce or undo (WJ1 census), and the folder is never replaced by the swap, so
+/// every installer of that pack waits on the same lock. The returned handle holds the lock until dropped. Non-Unix: None.
+/// INTEG-RUST-SAFEIO M5 (rust census REPORT s3): the longest a line swap waits for its folder lock. The daemon-start install
+/// runs the swap before the socket bind, so a holder that never lets go may cost this bounded delay, never the daemon; a
+/// holder doing its own swap needs milliseconds. Past the bound the file stays as it is (`not-changed:lock-failed`).
+const LINE_SWAP_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(750);
+
+fn lock_line_swap_folder(folder: &Path) -> Option<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(folder)
+            .ok()?;
+        // M5: never an open-ended wait - LOCK_NB, retried until LINE_SWAP_LOCK_WAIT, then a stated give-up.
+        let deadline = std::time::Instant::now() + LINE_SWAP_LOCK_WAIT;
+        loop {
+            if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                return Some(f);
+            }
+            let e = std::io::Error::last_os_error();
+            let busy = matches!(e.raw_os_error(), Some(libc::EWOULDBLOCK) | Some(libc::EINTR));
+            if !busy || std::time::Instant::now() >= deadline {
+                let why = if busy { format!("held by another process for {} ms", LINE_SWAP_LOCK_WAIT.as_millis()) } else { e.to_string() };
+                eprintln!("[pack] line swap: no lock on {} ({why}) - the file is left as it is", folder.display());
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = folder;
+        None
+    }
+}
+
+/// M47 fix Z4: when the audit ledger cannot take a line-swap line, the lines left in that file are kept here instead
+/// (`{rel: {outcome, ts, left_lines}}`) so the head notice (javis_preflight `_line_swap_left`) still lists them; a later
+/// ledger line for the same file removes its entry.
+pub const LINE_SWAP_LEFT_FALLBACK: &str = ".line-swap-left.json";
+
+/// The backup beside the file, written and flushed BEFORE the live file changes. A name already taken by other bytes is a
+/// failure (nothing is overwritten); the same bytes already there count as done.
+/// ★M47 fix Z2 (codex-2 r4 M47-M3): created with the directive's own mode from its first handle (never umask-default) and
+/// durable (parent folder synced).
+/// ★M47 fix Z3 (codex-2 r4 M47-M2): the name is created EXCLUSIVELY (O_CREAT|O_EXCL) - a backup another run published under
+/// it is never replaced or rewritten; this run then takes `<name>-1`, `-2`, ... A name already holding these same bytes is
+/// reused (a retry makes no second copy). Returns the name used; a failed write removes only the copy this call created.
+/// ★M47 targeted W2 (codex-2 r5 R5-M2): PUBLICATION by link. The bytes are written under a PRIVATE temp name (O_EXCL, the
+/// directive's mode, fsync); only then is the temp hard-linked to its final unique name - link() fails if that name exists, so
+/// a final name only ever appears complete and synced, and is never replaced. Only a FINAL-named backup with the same bytes is
+/// reused. Cleanup removes only this call's own temp name, never a final backup.
+fn line_swap_backup(folder: &Path, base: &str, bytes: &[u8], mode: Option<u32>) -> std::io::Result<String> {
+    use std::io::Write;
+    #[cfg(test)]
+    {
+        if FAIL_LINE_SWAP_BACKUP.with(|f| f.get()) {
+            return Err(std::io::Error::other("injected backup failure"));
+        }
+    }
+    let same_final = |p: &Path| matches!(read_start_meta(p), StartRead::Bytes(b) if b == bytes);
+    // a final-named backup with these bytes already exists = reuse it (finals are only ever published complete)
+    for i in 0..LINE_SWAP_BACKUP_TRIES {
+        let name = if i == 0 { base.to_string() } else { format!("{base}-{i}") };
+        if same_final(&folder.join(&name)) {
+            return Ok(name);
+        }
+    }
+    // 1) the private temp: written, mode set exactly, synced
+    let mut got = None;
+    for _ in 0..crate::TMP_NAME_TRIES {
+        let cand = crate::tmp_path_for(folder, base);
+        match create_tmp_with_mode(&cand, mode) {
+            Ok(f) => {
+                got = Some((cand, f));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let (tmp, mut f) = got.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::AlreadyExists, "no free temp name"))?;
+    let written = (|| -> std::io::Result<()> {
+        if let Some(m) = mode {
+            apply_mode_exact(&f, m)?;
+        }
+        f.write_all(bytes)?;
+        #[cfg(test)]
+        LINE_SWAP_BACKUP_BEFORE_SYNC.with(|h| {
+            if let Some(f) = h.borrow().as_ref() {
+                f()
+            }
+        });
+        #[cfg(test)]
+        if FAIL_LINE_SWAP_BACKUP_SYNC.with(|f| f.get()) {
+            return Err(std::io::Error::other("injected backup sync failure"));
+        }
+        f.sync_all()
+    })();
+    drop(f);
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp); // this call's own temp only
+        return Err(e);
+    }
+    // 2) publication: link() the synced temp to the first free final name (exclusive - an existing name is never replaced)
+    #[cfg(test)]
+    LINE_SWAP_BEFORE_BACKUP_WRITE.with(|h| {
+        if let Some(f) = h.borrow().as_ref() {
+            f()
+        }
+    });
+    let mut published: Option<String> = None;
+    let mut last_err: Option<std::io::Error> = None;
+    for i in 0..LINE_SWAP_BACKUP_TRIES {
+        let name = if i == 0 { base.to_string() } else { format!("{base}-{i}") };
+        let fin = folder.join(&name);
+        if let Err(e) = announce_placement(&fin, Some(bytes)) {
+            last_err = Some(e);
+            break;
+        }
+        match std::fs::hard_link(&tmp, &fin) {
+            Ok(()) => {
+                published = Some(name);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if same_final(&fin) {
+                    published = Some(name); // another run published these same bytes first - reuse its final backup
+                    break;
+                }
+            }
+            Err(e) => {
+                last_err = Some(e);
+                break;
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&tmp); // the temp name only; a final name is never removed here
+    match published {
+        Some(name) => {
+            sync_parent_dir(&folder.join(&name), folder)?;
+            Ok(name)
+        }
+        None => Err(last_err.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::AlreadyExists, "no free backup name"))),
+    }
+}
+
+/// ★M47 targeted W1: exchanges the two names ATOMICALLY (each name then holds the other's object). macOS renamex_np
+/// RENAME_SWAP, Linux (glibc) renameat2 RENAME_EXCHANGE; anywhere else, or a file system that refuses it,
+/// `ErrorKind::Unsupported` (the caller then leaves the file as it is - never check-then-rename).
+fn exchange_paths(a: &Path, b: &Path) -> std::io::Result<()> {
+    #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let ca = std::ffi::CString::new(a.as_os_str().as_bytes()).map_err(std::io::Error::other)?;
+        let cb = std::ffi::CString::new(b.as_os_str().as_bytes()).map_err(std::io::Error::other)?;
+        #[cfg(target_os = "macos")]
+        let rc = unsafe { libc::renamex_np(ca.as_ptr(), cb.as_ptr(), libc::RENAME_SWAP) };
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        let rc = unsafe { libc::renameat2(libc::AT_FDCWD, ca.as_ptr(), libc::AT_FDCWD, cb.as_ptr(), libc::RENAME_EXCHANGE) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let e = std::io::Error::last_os_error();
+        return match e.raw_os_error() {
+            Some(libc::ENOTSUP) | Some(libc::EINVAL) | Some(libc::ENOSYS) => {
+                Err(std::io::Error::new(std::io::ErrorKind::Unsupported, format!("atomic exchange refused: {e}")))
+            }
+            _ => Err(e),
+        };
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = (a, b);
+        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "no atomic exchange on this platform"))
+    }
+}
+
+/// The result of [`exchange_commit`].
+enum Commit {
+    /// The swap stands; the displaced object (= the planned bytes) is at this temp path.
+    Done(PathBuf),
+    /// An editor's object was displaced and has been put back: nothing swapped.
+    EditedBack,
+    /// An editor's object was displaced and could NOT be put back: the swap stands, the editor's object is kept at this path.
+    EditedKeptAt(PathBuf),
+}
+
+/// ★M47 targeted W1 (codex-2 r5 R5-M1): writes `new` to an owned temp in the live file's folder (O_EXCL, the exact mode,
+/// fsync), exchanges it ATOMICALLY with the live name, and compares the displaced object with `planned`. A failure before the
+/// exchange removes only this call's temp.
+fn exchange_commit(path: &Path, folder: &Path, new: &[u8], planned: &[u8], mode: Option<u32>) -> std::io::Result<Commit> {
+    use std::io::Write;
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no file name"))?;
+    let mut got = None;
+    for _ in 0..crate::TMP_NAME_TRIES {
+        let cand = crate::tmp_path_for(folder, fname);
+        match create_tmp_with_mode(&cand, mode) {
+            Ok(f) => {
+                got = Some((cand, f));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let (tmp, mut f) = got.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::AlreadyExists, "no free temp name"))?;
+    let prep = (|| -> std::io::Result<()> {
+        if let Some(m) = mode {
+            apply_mode_exact(&f, m)?;
+        }
+        f.write_all(new)?;
+        f.sync_all()?;
+        announce_placement(path, Some(new))
+    })();
+    drop(f);
+    if let Err(e) = prep {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    #[cfg(test)]
+    LINE_SWAP_AT_COMMIT.with(|h| {
+        if let Some(f) = h.borrow().as_ref() {
+            f()
+        }
+    });
+    if let Err(e) = exchange_paths(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    // the bounded, non-blocking start-path reader (EC5 census) - unreadable = not the planned bytes = undo
+    let same = matches!(read_start_meta(&tmp), StartRead::Bytes(b) if b == planned);
+    if same {
+        let _ = sync_parent_dir(path, folder);
+        return Ok(Commit::Done(tmp));
+    }
+    match exchange_paths(&tmp, path) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&tmp); // now this call's own new text
+            let _ = sync_parent_dir(path, folder);
+            Ok(Commit::EditedBack)
+        }
+        Err(_) => Ok(Commit::EditedKeptAt(tmp)),
+    }
+}
+
+/// How many backup names one swap may try (`<name>`, `<name>-1` .. `-63`) before it gives up (the file is then not changed).
+const LINE_SWAP_BACKUP_TRIES: usize = 64;
+
+/// ★M47 targeted W0 (TICKET-S1-BUG1-M47-TARGETED): the line swap's mode. `Swap` changes the byte-equal lines in place;
+/// `Notice` touches NO directive and makes NO backup - the head notice lists every line that would be swapped (path + line),
+/// once per list. The shipped default is the head's decision after verification (LINE_SWAP_MODE_DEFAULT); the environment
+/// variable CYS_LINE_SWAP_MODE (`swap` | `notice`) overrides it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineSwapMode {
+    Swap,
+    Notice,
+}
+
+/// The shipped default mode (the head sets it after verifying W1 / W2; FALLBACK = Notice).
+pub const LINE_SWAP_MODE_DEFAULT: LineSwapMode = LineSwapMode::Swap;
+
+/// The mode in effect: CYS_LINE_SWAP_MODE (`swap` | `notice`), else [`LINE_SWAP_MODE_DEFAULT`].
+pub fn line_swap_mode() -> LineSwapMode {
+    match std::env::var("CYS_LINE_SWAP_MODE").ok().as_deref().map(str::trim) {
+        Some("swap") => LineSwapMode::Swap,
+        Some("notice") => LineSwapMode::Notice,
+        _ => LINE_SWAP_MODE_DEFAULT,
+    }
+}
+
+/// Install side for one file. Returns the ledger entry when one was appended (None = nothing to record: no entry for
+/// `rel`, or the same outcome as the last recorded one - the step is idempotent). The mode is [`line_swap_mode`].
+pub fn apply_line_swap(
+    dir: &Path,
+    rel: &str,
+    disk: &str,
+    ceo_promoted: bool,
+    target_version: &str,
+    now_ts: u64,
+) -> Option<serde_json::Value> {
+    apply_line_swap_in(dir, rel, disk, ceo_promoted, target_version, now_ts, line_swap_mode())
+}
+
+/// [`apply_line_swap`] with the mode given (tests run both).
+fn apply_line_swap_in(
+    dir: &Path,
+    rel: &str,
+    disk: &str,
+    ceo_promoted: bool,
+    target_version: &str,
+    now_ts: u64,
+    mode: LineSwapMode,
+) -> Option<serde_json::Value> {
+    // ★M47 fix Z1 (codex-2 r4 M47-M1): one installer at a time per directive folder, and the plan, the backup and the swap all
+    //   come from the live bytes read under that lock - the install's `disk` snapshot can be older, and a line the owner added
+    //   since is never lost. Unix: no lock = no swap (the file stays; the notice lists every line). Elsewhere there is no lock
+    //   yet; the re-read and the check right before the swap still hold.
+    let path = dir.join(rel);
+    let lock = lock_line_swap_folder(path.parent().unwrap_or(dir));
+    let lock_ok = cfg!(not(unix)) || lock.is_some();
+    let live: Option<String> = match read_start_meta(&path) {
+        StartRead::Bytes(b) => String::from_utf8(b).ok(),
+        _ => None,
+    };
+    let d = decide_line_swap(dir, rel, live.as_deref().unwrap_or(disk), ceo_promoted)?;
+    let mut outcome = d.outcome();
+    let mut replaced = d.replaced_n();
+    let mut left = d.left();
+    let mut backup: Option<String> = None;
+    // ★M47 fix Z5 (codex-2 r4 M47-C1): a symlinked directive is SKIPPED with a notice - the owner's link and its target (which
+    //   may be outside the pack) stay exactly as they are; every table line goes to the head notice.
+    let is_link = std::fs::symlink_metadata(&path).map(|m| m.file_type().is_symlink()).unwrap_or(false);
+    // ★W0: notice mode touches no directive and makes no backup - every line that would be swapped goes to the notice.
+    let notice = mode == LineSwapMode::Notice;
+    if d.blocked.is_none() && !d.swap.replaced.is_empty() && (notice || is_link || !lock_ok || live.is_none()) {
+        outcome = if notice {
+            "not-changed:notice-mode"
+        } else if is_link {
+            "not-changed:symlink"
+        } else if lock_ok {
+            "not-changed:read-failed"
+        } else {
+            "not-changed:lock-failed"
+        }
+        .to_string();
+        replaced = 0;
+        left = d.swap.left_all();
+        eprintln!("[init-pack] ⚠ line-swap {rel}: {outcome} - the file is not changed");
+    } else if let (true, Some(live)) = (d.blocked.is_none() && !d.swap.replaced.is_empty(), live.as_deref()) {
+        let stamp = chrono::DateTime::<chrono::Utc>::from_timestamp(now_ts as i64, 0)
+            .map(|t| t.format("%Y%m%dT%H%M%SZ").to_string())
+            .unwrap_or_else(|| now_ts.to_string());
+        let fname = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let base = format!("{fname}.pre-line-swap-{stamp}");
+        let folder = path.parent().map(Path::to_path_buf).unwrap_or_else(|| dir.to_path_buf());
+        // Any failure below leaves the file as it was: the ledger says so and the notice carries every table line.
+        let mut not_changed = |why: &str| {
+            outcome = format!("not-changed:{why}");
+            replaced = 0;
+            left = d.swap.left_all();
+        };
+        // The directive's mode, for the backup (Z2: no broader than the source from its first handle) and the swap.
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::metadata(&path).ok().map(|m| m.permissions().mode() & 0o7777)
+        };
+        #[cfg(not(unix))]
+        let mode: Option<u32> = None;
+        // Z4 (codex-2 r4 M47-M4) record-first: the pending line (every table line as left - what the notice must list if this
+        // never settles) is in the ledger BEFORE the file can change; no line = no swap (the settled line below then goes to the
+        // fallback list the notice also reads). W1: the backup is published after the commit, so the settled line names it.
+        let pending = line_swap_entry(rel, "pending", d.replaced_n(), &d.swap.left_all(), None, target_version, now_ts);
+        let recorded = match append_merge_audit(dir, &pending) {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!("[init-pack] ⚠ line-swap {rel}: ledger line not written ({e}) - the file is not changed");
+                false
+            }
+        };
+        #[cfg(test)]
+        LINE_SWAP_BEFORE_SWAP.with(|h| {
+            if let Some(f) = h.borrow().as_ref() {
+                f()
+            }
+        });
+        // Z1: an early refusal when the live file already moved since the plan (the exchange below is what makes the commit safe).
+        let unchanged = matches!(read_start_meta(&path), StartRead::Bytes(b) if b == live.as_bytes());
+        if !recorded {
+            not_changed("audit-failed");
+        } else if !unchanged {
+            eprintln!("[init-pack] ⚠ line-swap {rel}: the file changed during the swap - it is kept as it is now");
+            not_changed("changed-during-swap");
+        } else {
+            #[cfg(test)]
+            let injected = FAIL_LINE_SWAP_WRITE.with(|f| f.get());
+            #[cfg(not(test))]
+            let injected = false;
+            // ★W1 (codex-2 r5 R5-M1): commit by ATOMIC EXCHANGE - never check-then-rename. The displaced object is exactly what
+            //   was live at the commit: equal to the planned bytes -> it is the backup; different (an editor wrote the file) ->
+            //   the exchange is undone at once and the editor's object stays live.
+            let committed = if injected {
+                Err(std::io::Error::other("injected write failure"))
+            } else {
+                exchange_commit(&path, &folder, d.swap.text.as_bytes(), live.as_bytes(), mode)
+            };
+            match committed {
+                Ok(Commit::Done(displaced)) => match line_swap_backup(&folder, &base, live.as_bytes(), mode) {
+                    Ok(bname) => {
+                        let _ = std::fs::remove_file(&displaced);
+                        backup = Some(bname);
+                    }
+                    Err(e) => match exchange_paths(&displaced, &path) {
+                        // no published backup = no swap: the original goes back to the live name
+                        Ok(()) => {
+                            let _ = std::fs::remove_file(&displaced);
+                            eprintln!("[init-pack] ⚠ line-swap {rel}: backup failed ({e}) - the swap is undone, the file is as before");
+                            not_changed("backup-failed");
+                        }
+                        Err(e2) => {
+                            // the swap stands; the original is kept whole under the temp name (named as the backup)
+                            eprintln!("[init-pack] ⚠ line-swap {rel}: backup failed ({e}) and the undo failed ({e2}) - the original is kept at {}", displaced.display());
+                            backup = displaced.file_name().map(|n| n.to_string_lossy().into_owned());
+                        }
+                    },
+                },
+                Ok(Commit::EditedBack) => {
+                    eprintln!("[init-pack] ⚠ line-swap {rel}: the file was edited during the swap - the editor's file is kept live, nothing swapped");
+                    not_changed("edited-during-swap");
+                }
+                Ok(Commit::EditedKeptAt(other)) => {
+                    // the swap stands; the editor's object could not be put back and is kept whole under the temp name
+                    eprintln!("[init-pack] ⚠ line-swap {rel}: edited during the swap and the undo failed - the editor's file is kept at {}", other.display());
+                    backup = other.file_name().map(|n| n.to_string_lossy().into_owned());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+                    eprintln!("[init-pack] ⚠ line-swap {rel}: no atomic exchange here ({e}) - the file is not changed, every line goes to the notice");
+                    not_changed("no-atomic-exchange");
+                }
+                Err(e) => {
+                    eprintln!("[init-pack] ⚠ line-swap {rel}: write failed ({e}) - the file is as before");
+                    not_changed("write-failed");
+                }
+            }
+        }
+    }
+    let left_lines: Vec<serde_json::Value> =
+        left.iter().map(|l| serde_json::json!({"line": l.line, "new": l.new})).collect();
+    // One ledger line per changed outcome: a file changed now is always recorded; otherwise only when the state (outcome +
+    // the lines left) differs from the last recorded one - "changed" then counts as the state it left behind.
+    let state = |o: &str| if o == "changed" { "nothing-to-do".to_string() } else { o.to_string() };
+    let same = match last_line_swap_entry(dir, rel) {
+        Some(e) => {
+            state(e.get("outcome").and_then(|o| o.as_str()).unwrap_or("")) == state(&outcome)
+                && e.get("left_lines").and_then(|l| l.as_array()).map(|a| a.as_slice()) == Some(left_lines.as_slice())
+        }
+        None => outcome == "nothing-to-do" && left_lines.is_empty(),
+    };
+    if replaced == 0 && same {
+        return None;
+    }
+    let entry = line_swap_entry(rel, &outcome, replaced, &left, backup.as_deref(), target_version, now_ts);
+    record_line_swap(dir, rel, &entry);
+    Some(entry)
+}
+
+/// One line-swap ledger entry (the pending line before a swap and the settled line after it are built here alike).
+fn line_swap_entry(
+    rel: &str,
+    outcome: &str,
+    replaced: usize,
+    left: &[crate::pack_line_swap::Left],
+    backup: Option<&str>,
+    version: &str,
+    ts: u64,
+) -> serde_json::Value {
+    let left_lines: Vec<serde_json::Value> =
+        left.iter().map(|l| serde_json::json!({"line": l.line, "new": l.new})).collect();
+    serde_json::json!({
+        "action": "line-swap", "file": rel, "table": crate::pack_line_swap::table().tag,
+        "replaced": replaced, "left": left_lines.len(), "left_lines": left_lines,
+        "backup": backup, "outcome": outcome, "version": version, "ts": ts,
+    })
+}
+
+/// ★M47 fix Z4 (codex-2 r4 M47-M4): a line-swap record goes into the audit ledger; when the ledger cannot take it, the file's
+/// left lines go into [`LINE_SWAP_LEFT_FALLBACK`] instead (the head notice reads both). A ledger line removes the file's
+/// fallback entry. Returns true when the ledger took the line.
+fn record_line_swap(dir: &Path, rel: &str, entry: &serde_json::Value) -> bool {
+    match append_merge_audit(dir, entry) {
+        Ok(()) => {
+            if let Err(e) = put_line_swap_fallback(dir, rel, None) {
+                eprintln!("[init-pack] ⚠ line-swap {rel}: stale entry in {LINE_SWAP_LEFT_FALLBACK} not removed ({e})");
+            }
+            true
+        }
+        Err(e) => {
+            eprintln!("[init-pack] ⚠ line-swap {rel}: ledger line not written ({e}) - the left lines are kept in {LINE_SWAP_LEFT_FALLBACK}");
+            if let Err(e2) = put_line_swap_fallback(dir, rel, Some(entry)) {
+                eprintln!("[init-pack] ⚠ line-swap {rel}: {LINE_SWAP_LEFT_FALLBACK} not written either ({e2})");
+            }
+            false
+        }
+    }
+}
+
+/// Sets (Some) or removes (None) the fallback entry of `rel`; no file and nothing to remove = no write.
+fn put_line_swap_fallback(dir: &Path, rel: &str, entry: Option<&serde_json::Value>) -> std::io::Result<()> {
+    let p = dir.join(LINE_SWAP_LEFT_FALLBACK);
+    let mut map = match read_start_meta(&p) {
+        StartRead::Bytes(b) => serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&b).unwrap_or_default(),
+        _ => serde_json::Map::new(),
+    };
+    match entry {
+        Some(e) => {
+            map.insert(
+                rel.to_string(),
+                serde_json::json!({"outcome": e["outcome"], "ts": e["ts"], "left_lines": e["left_lines"]}),
+            );
+        }
+        None => {
+            if map.remove(rel).is_none() {
+                return Ok(());
+            }
+        }
+    }
+    let bytes = serde_json::to_vec_pretty(&serde_json::Value::Object(map)).map_err(std::io::Error::other)?;
+    announce_placement(&p, Some(&bytes))?;
+    write_atomic_durable(&p, &bytes)
+}
+
 /// ★T3(D7 · v2 §4 이식 ①): 계보 kind — merged·conflicted 원장 항목은 계보 포인터(capture·
 /// base_side)를 갖는 영속 kind 다. 무규칙 upsert 는 rel 당 1항목 계약(upsert_pending)상 이
 /// 포인터를 지운다 — 아래 upsert_pending_v2 가 유일한 보존 경로다.
@@ -3789,6 +4429,7 @@ pub struct InstallPlan {
     pub user_kept: Vec<String>,           // ★가: 사용자 파일 유지 + vendor 신버전 <파일>.new 보관(합치기 = 워커)
     pub vendor_first: Vec<String>,        // ★나: 기동 필수 충돌 — vendor 본 우선 + 사용자본 시각별 보관(다시 입히기 = 워커+승인)
     pub keep_absent: Vec<String>,         // ★마: 수리 장부의 묘비 — 부재 유지(만들지 않음)
+    pub line_swap: Vec<String>,           // ★S1-BUG1 M47: edited user-class directive — byte-equal shipped lines swapped (line_swap_summary)
     pub unchanged: usize,                 // 최신(변화 없음)
     pub prune_delete: Vec<String>,        // 폐기 파일 제거(비수정)
     pub prune_keep_modified: Vec<String>, // 폐기됐지만 수정본이라 보존
@@ -3899,7 +4540,16 @@ fn plan_install_core(
                     plan.create.push(rel.to_string());
                 }
             }
-            FileAction::Keep { new_pending: true, .. } => plan.merge_new.push(rel.to_string()),
+            FileAction::Keep { new_pending: true, .. } => {
+                plan.merge_new.push(rel.to_string());
+                // ★S1-BUG1 M47: the same decision the install takes (plan = actual) - shown when it does or leaves something.
+                if let Some(d) = disk.as_deref().and_then(|d| decide_line_swap(dir, rel, d, facts.ceo_promoted)) {
+                    let left = d.left().len();
+                    if d.replaced_n() > 0 || left > 0 {
+                        plan.line_swap.push(line_swap_summary(rel, &d.outcome(), d.replaced_n(), left));
+                    }
+                }
+            }
             FileAction::Keep { .. } => {
                 // 비-System(user·seed-once) — 스코프 인지 판정(dept soul 은 SeedOnce 라도 동일 분류).
                 if ownership_scoped(rel, scope) != Ownership::System
@@ -6846,6 +7496,19 @@ pub fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
                     }
                 }
                 if new_pending {
+                    // ★S1-BUG1 M47: in an EDITED user-class directive, byte-equal shipped lines become the new lines
+                    //   (backup first, one ledger line per changed outcome); everything else stays - the `.new` below as today.
+                    if let Some(d) = disk.as_deref() {
+                        if let Some(e) = apply_line_swap(&dir, rel, d, facts.ceo_promoted, target_version, now_ts) {
+                            let n = |k: &str| e.get(k).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                            // ★PO1: in the transactional path (pack-update) stdout is the machine records - stderr there.
+                            install_human_line!(
+                                transactional,
+                                "[init-pack] line-swap {}",
+                                line_swap_summary(rel, e["outcome"].as_str().unwrap_or("?"), n("replaced"), n("left"))
+                            );
+                        }
+                    }
                     // user-owned 보존 + 임베드 신버전 병치(idempotent) — '영구 동결'을 '보이는 병합 대기'로.
                     let new_path = dir.join(format!("{rel}.new"));
                     if read_start_meta(&new_path).text().as_deref() != Some(content) {
@@ -9372,6 +10035,9 @@ pub fn role_directive_path(role: &str) -> Option<PathBuf> {
         r if r.starts_with("worker") => "WORKER_DIRECTIVE.md",
         r if r.starts_with("cso") => "CSO_DIRECTIVE.md",
         r if r.starts_with("reviewer") => "REVIEWER_DIRECTIVE.md",
+        // ★S1-SUPERVISOR 19b S5 (head 605): the overseer seat has its own directive; while the file is missing a launch
+        //   refuses (compose_directive cannot read it) - never the WORKER fallback of an unknown role.
+        r if r.starts_with("overseer") => "OVERSEER_DIRECTIVE.md",
         _ => return None,
     };
     Some(pack_dir().join("directives").join(file))
@@ -10877,6 +11543,16 @@ mod tests {
             ("reviewer-codex", "REVIEWER_DIRECTIVE.md"),
         ] {
             assert_eq!(dir_file(role).as_deref(), Some(file), "role={role}");
+        }
+    }
+
+    /// ★S1-SUPERVISOR 19b S5 (head 605): the overseer seat has its own directive - never the WORKER fallback of an unknown
+    /// role (a worker-briefed overseer would work instead of watching).
+    #[test]
+    fn role_directive_overseer_has_its_own_file() {
+        let _lock = PACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for role in ["overseer", "overseer-2"] {
+            assert_eq!(dir_file(role).as_deref(), Some("OVERSEER_DIRECTIVE.md"), "role={role}");
         }
     }
 
@@ -12706,6 +13382,27 @@ mod tests {
                 ownership_scoped(rel, PackScope::Dept),
                 "dept 차등 과잉(soul 외 등급 변조 금지): {rel}"
             );
+        }
+        // 13c (HANDOVER-13c T2/T3): CORE and FULL ship in the embedded pack, System in base AND department scope (no
+        //   ownership-table change), not boot-critical. MEASURED consequence of 0.15.0 M11 (classify_update): an untouched
+        //   copy is replaced when the vendor advances, but a LOCALLY EDITED copy is not replaced by the vendor text -
+        //   vendor not advanced = KeepDrift, vendor advanced = UserKept (Merge3 with a verified base). HANDOVER T3's
+        //   "replaced at update" holds only if CORE gets a boot-critical row (then VendorFirst) - a shared-registry row,
+        //   reported to the head, not added here.
+        for rel in ["directives/ABSOLUTE_RULES.md", "directives/ABSOLUTE_RULES_FULL.md"] {
+            assert!(PACK_ALL.iter().any(|(r, _)| *r == rel), "{rel} is not in the embedded pack");
+            assert!(!boot_critical_rel(rel), "{rel}: a boot-critical row changes the edited-copy rows below");
+            for scope in [PackScope::Base, PackScope::Dept] {
+                assert_eq!(ownership_scoped(rel, scope), Ownership::System, "{rel} {scope:?}");
+                let (old, new, edited) = ("# CORE v1\n", "# CORE v2\n", "# CORE v1 + an edit\n");
+                let h_old = content_hash(old);
+                assert_eq!(super::decide_file_action(rel, new, true, Some(old), Some(&h_old), false, scope, None),
+                           FileAction::Write { heal_user_copy: false }, "{rel} {scope:?}: untouched copy is updated");
+                assert_eq!(super::decide_file_action(rel, old, true, Some(edited), Some(&h_old), false, scope, None),
+                           FileAction::KeepDrift, "{rel} {scope:?}: edited copy, vendor not advanced");
+                assert!(matches!(super::decide_file_action(rel, new, true, Some(edited), Some(&h_old), false, scope, None),
+                                 FileAction::UserKept { .. }), "{rel} {scope:?}: edited copy, vendor advanced");
+            }
         }
         // pack_scope_of: 부서 판정 규칙 등재소(dept_scope_of) 재사용 핀.
         assert_eq!(pack_scope_of(Path::new("/h/.cys/pack")), PackScope::Base);
@@ -22237,5 +22934,881 @@ mod m11_tests {
             assert!(std::fs::symlink_metadata(dst.join(l)).unwrap().file_type().is_symlink(), "{l} 은 링크로 남는다");
         }
         assert_eq!(std::fs::read_link(dst.join("skills/dangling")).unwrap(), PathBuf::from("/nonexistent/x"));
+    }
+}
+
+/// ★S1-BUG1 M47 (RULING-S1-BUG1-11 · -12) — the install side of the line-exact swap: T5-T10 here (T1-T4 · T11 in
+/// `pack_line_swap`, T14 in src/bin/cys.rs), and T13 = the #[ignore] READ-ONLY dry run over this machine's lanes.
+/// Temporary packs only (live packs are read, never written, and only by T13).
+#[cfg(test)]
+mod m47_line_swap_tests {
+    use super::*;
+    use crate::pack_line_swap::{line_swap, table, v0151_text_for_tests as v0151};
+
+    const CSO: &str = "directives/CSO_DIRECTIVE.md";
+    const MASTER: &str = MASTER_DIRECTIVE_REL;
+
+    fn embedded(rel: &str) -> &'static str {
+        PACK_ALL.iter().find(|(r, _)| *r == rel).map(|(_, c)| *c).expect("embedded")
+    }
+
+    struct Rig {
+        base: PathBuf,
+        pack: PathBuf,
+        _g: std::sync::MutexGuard<'static, ()>,
+        _cap: EnvGuard,
+    }
+
+    impl Rig {
+        fn new(tag: &str) -> Rig {
+            // A broken v0.15.1 fixture panics HERE, before PACK_ENV_LOCK is held - so it fails these tests only and cannot
+            // poison the lock for the other pack tests (integration triage 2026-11-26: 1 helper panic -> 70 PoisonError reds).
+            let _ = (v0151(CSO), v0151(MASTER));
+            let g = PACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let base = std::env::temp_dir().join(format!("cys-m47-{tag}-{}-{:?}", std::process::id(), std::thread::current().id()));
+            let _ = std::fs::remove_dir_all(&base);
+            let pack = base.join("pack");
+            std::fs::create_dir_all(pack.join("directives")).unwrap();
+            let cap = EnvGuard::set("CYS_PACK_CAPTURES_DIR", base.join("captures"));
+            Rig { base, pack, _g: g, _cap: cap }
+        }
+        fn write(&self, rel: &str, content: &str) {
+            std::fs::write(self.pack.join(rel), content).unwrap();
+        }
+        fn read(&self, rel: &str) -> String {
+            std::fs::read_to_string(self.pack.join(rel)).unwrap()
+        }
+        fn items() -> [(&'static str, &'static str); 2] {
+            [(CSO, embedded(CSO)), (MASTER, embedded(MASTER))]
+        }
+        fn install(&self) {
+            install_into_with(self.pack.clone(), Self::items().iter().copied(), false, "9.9.9", false, false,
+                              PackScope::Base, None, None, &UpdateSources::none())
+                .expect("install_into_with");
+        }
+        fn plan(&self) -> InstallPlan {
+            plan_install_with(&self.pack, &Self::items(), false, "9.9.9", &UpdateSources::none())
+        }
+        fn audit(&self, rel: &str) -> Vec<serde_json::Value> {
+            std::fs::read_to_string(self.pack.join(MERGE_AUDIT_FILE))
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+                .filter(|v| v["action"] == "line-swap" && v["file"] == rel)
+                .collect()
+        }
+        fn backups(&self, rel: &str) -> Vec<PathBuf> {
+            let p = self.pack.join(rel);
+            let stem = format!("{}.pre-line-swap-", p.file_name().unwrap().to_string_lossy());
+            let mut v: Vec<PathBuf> = std::fs::read_dir(p.parent().unwrap())
+                .unwrap()
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|q| q.file_name().unwrap().to_string_lossy().starts_with(&stem))
+                .collect();
+            v.sort();
+            v
+        }
+    }
+
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.base);
+        }
+    }
+
+    /// An EDITED CSO: v0.15.1, table line 1 (CSO:115) edited (one trailing space), table line 3 (CSO:269) removed, one lane
+    /// line added. Expected: 3 replaced (CSO:131 · :309 · :321), 1 edited (line 115), 1 absent.
+    fn edited_cso() -> String {
+        let es: Vec<_> = table().entries.iter().filter(|e| e.rel == CSO).collect();
+        let mut lines: Vec<String> = v0151(CSO).split('\n').map(str::to_string).collect();
+        let i0 = lines.iter().position(|l| *l == es[0].old).unwrap();
+        lines[i0].push(' ');
+        lines.retain(|l| *l != es[2].old);
+        let last = lines.len() - 1;
+        lines.insert(last, "<!-- a lane hand-down line -->".to_string());
+        lines.join("\n")
+    }
+
+    fn n(v: &serde_json::Value, k: &str) -> usize {
+        v[k].as_u64().unwrap_or(u64::MAX) as usize
+    }
+
+    /// T5 - an edited install: only the byte-equal lines change, one backup = the file before, the `.new` and `new-pending`
+    /// stay as today, one ledger line; a second install adds nothing (idempotent).
+    #[test]
+    fn t5_edited_install_swaps_backs_up_records_once_and_keeps_the_new_copy() {
+        let r = Rig::new("t5");
+        let before = edited_cso();
+        r.write(CSO, &before);
+        r.install();
+        let want = line_swap(CSO, &before).unwrap();
+        assert_eq!((want.replaced.len(), want.left_edited.len(), want.left_absent.len()), (3, 1, 1), "fixture");
+        assert_eq!(r.read(CSO), want.text, "only the byte-equal lines changed");
+        let b = r.backups(CSO);
+        assert_eq!(b.len(), 1, "one backup beside the file");
+        assert_eq!(std::fs::read_to_string(&b[0]).unwrap(), before, "backup = the file before the swap");
+        assert_eq!(r.read(&format!("{CSO}.new")), embedded(CSO), "the .new copy as today");
+        assert_eq!(load_merge_pending(&r.pack).get(CSO).and_then(|e| e["kind"].as_str()), Some("new-pending"));
+        let all = r.audit(CSO);
+        // Z4 record-first: the pending line (every table line as left) before the change, then the settled line.
+        assert_eq!(all.len(), 2, "two ledger lines: pending, then settled");
+        assert_eq!((all[0]["outcome"].as_str(), n(&all[0], "left")), (Some("pending"), 5));
+        let a = &all[1..];
+        assert_eq!(a[0]["outcome"], "changed");
+        assert_eq!((n(&a[0], "replaced"), n(&a[0], "left")), (3, 2));
+        assert_eq!(a[0]["table"], "0.15.2");
+        assert_eq!(a[0]["backup"].as_str(), b[0].file_name().map(|f| f.to_string_lossy().into_owned()).as_deref());
+        let ll = a[0]["left_lines"].as_array().unwrap();
+        assert!(ll.iter().any(|l| l["line"] == 115 && l["new"] == want.left_edited[0].new.as_str()));
+        assert!(ll.iter().any(|l| l["line"].is_null() && l["new"] == want.left_absent[0].new.as_str()));
+        // second install: nothing more
+        r.install();
+        assert_eq!(r.read(CSO), want.text);
+        assert_eq!(r.backups(CSO).len(), 1, "no second backup");
+        assert_eq!(r.audit(CSO).len(), 2, "no further ledger line");
+    }
+
+    /// Z1 (codex-2 r4 M47-M1, saved case `stale_snapshot`): the install's snapshot is older than the live file - a line the
+    /// owner added after that read is never lost: it is in the live file after the step, and in the backup when one is made.
+    #[test]
+    fn z1_a_line_added_after_the_install_read_is_never_lost() {
+        let r = Rig::new("z1a");
+        let snapshot = edited_cso();
+        let live = format!("{snapshot}OWNER NEW EDIT AFTER INSTALL READ\n");
+        r.write(CSO, &live);
+        let e = apply_line_swap(&r.pack, CSO, &snapshot, false, "9.9.9", 1_795_000_000).expect("an entry");
+        let now = r.read(CSO);
+        assert!(now.contains("OWNER NEW EDIT AFTER INSTALL READ"), "the owner's new line is lost from the live file: {e}");
+        if e["outcome"] == "changed" {
+            assert_eq!(now, line_swap(CSO, &live).unwrap().text, "the swap is planned from the live bytes");
+            let b = r.backups(CSO);
+            assert_eq!(b.len(), 1);
+            assert_eq!(std::fs::read_to_string(&b[0]).unwrap(), live, "the backup holds the live bytes, new line included");
+        } else {
+            assert_eq!(now, live, "not changed = byte-identical");
+        }
+    }
+
+    /// Z1 - the live file changes between the plan and the swap (an editor writes it then): the newer bytes stay, the swap of
+    /// that file is refused, and the entry says why.
+    #[test]
+    fn z1_a_change_during_the_swap_is_kept_and_the_swap_refused() {
+        let r = Rig::new("z1b");
+        let before = edited_cso();
+        r.write(CSO, &before);
+        let newer = format!("{before}EDITOR WROTE THIS DURING THE SWAP\n");
+        let (p, n2) = (r.pack.join(CSO), newer.clone());
+        LINE_SWAP_BEFORE_SWAP.with(|h| *h.borrow_mut() = Some(Box::new(move || std::fs::write(&p, &n2).unwrap())));
+        let e = apply_line_swap(&r.pack, CSO, &before, false, "9.9.9", 1_795_000_001);
+        LINE_SWAP_BEFORE_SWAP.with(|h| *h.borrow_mut() = None);
+        assert_eq!(r.read(CSO), newer, "the newer bytes are overwritten");
+        let e = e.expect("an entry");
+        assert_eq!(e["outcome"], "not-changed:changed-during-swap", "{e}");
+        assert_eq!(n(&e, "replaced"), 0);
+    }
+
+    /// Z2 (codex-2 r4 M47-M3, saved case `backup_privacy`): a private 0600 directive under umask 022 - the backup is created
+    /// with the directive's own mode, never the umask default (0644 would let other local users read the owner's notes).
+    #[cfg(unix)]
+    #[test]
+    fn z2_the_backup_has_the_directive_mode_not_the_umask_default() {
+        use std::os::unix::fs::PermissionsExt;
+        let r = Rig::new("z2");
+        let before = edited_cso();
+        r.write(CSO, &before);
+        let p = r.pack.join(CSO);
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let old = unsafe { libc::umask(0o022) };
+        let e = apply_line_swap(&r.pack, CSO, &before, false, "9.9.9", 1_795_000_002);
+        unsafe { libc::umask(old) };
+        let e = e.expect("an entry");
+        assert_eq!(e["outcome"], "changed", "{e}");
+        let b = r.backups(CSO);
+        assert_eq!(b.len(), 1);
+        let bm = std::fs::metadata(&b[0]).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(bm, 0o600, "backup mode {bm:o} - must be the directive's 0600");
+        assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o7777, 0o600, "the live file keeps 0600");
+    }
+
+    /// Z3 (codex-2 r4 M47-M2, saved case `concurrent_backup_replace`): another installer publishes a backup under the same
+    /// name between this run's check and its write - that backup is never replaced; this run's backup takes another name.
+    #[test]
+    fn z3_a_backup_published_by_another_run_is_never_replaced() {
+        let r = Rig::new("z3");
+        let before = edited_cso();
+        r.write(CSO, &before);
+        let ts = 1_795_000_003u64;
+        let stamp = chrono::DateTime::<chrono::Utc>::from_timestamp(ts as i64, 0).unwrap().format("%Y%m%dT%H%M%SZ").to_string();
+        let other = r.pack.join(format!("{CSO}.pre-line-swap-{stamp}"));
+        let theirs = format!("{before}OWNER EDIT B\n");
+        let (o2, t2) = (other.clone(), theirs.clone());
+        LINE_SWAP_BEFORE_BACKUP_WRITE.with(|h| *h.borrow_mut() = Some(Box::new(move || std::fs::write(&o2, &t2).unwrap())));
+        let e = apply_line_swap(&r.pack, CSO, &before, false, "9.9.9", ts);
+        LINE_SWAP_BEFORE_BACKUP_WRITE.with(|h| *h.borrow_mut() = None);
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), theirs, "the other run's backup was replaced");
+        let e = e.expect("an entry");
+        if e["outcome"] == "changed" {
+            let mine = r.pack.join("directives").join(e["backup"].as_str().unwrap());
+            assert_ne!(mine, other, "this run's backup must take another name");
+            assert_eq!(std::fs::read_to_string(&mine).unwrap(), before, "this run's backup = its own live bytes");
+        }
+    }
+
+    /// Z4 (codex-2 r4 M47-M4, saved case `audit_failure`): the audit ledger cannot be written (its path is a folder) - the swap
+    /// of that file is refused (record-first), the file stays byte for byte, the result says so, and the head notice still gets
+    /// every left line from the fallback list.
+    #[test]
+    fn z4_an_unwritable_ledger_refuses_the_swap_and_the_notice_keeps_the_lines() {
+        let r = Rig::new("z4a");
+        let before = edited_cso();
+        r.write(CSO, &before);
+        std::fs::create_dir(r.pack.join(MERGE_AUDIT_FILE)).unwrap();
+        let e = apply_line_swap(&r.pack, CSO, &before, false, "9.9.9", 1_795_000_004).expect("an entry");
+        assert_eq!(r.read(CSO), before, "the file changed although its record could not be written");
+        assert_eq!(e["outcome"], "not-changed:audit-failed", "{e}");
+        assert_eq!(n(&e, "replaced"), 0);
+        let want = line_swap(CSO, &before).unwrap().left_all().len();
+        let fb = std::fs::read_to_string(r.pack.join(LINE_SWAP_LEFT_FALLBACK)).expect("the fallback list");
+        let fb: serde_json::Value = serde_json::from_str(&fb).unwrap();
+        assert_eq!(fb[CSO]["left_lines"].as_array().map(|a| a.len()), Some(want), "{fb}");
+    }
+
+    /// Z4 - record-first: when the live file changes, a ledger line for that change already exists (pending, every line as
+    /// left), and after the swap the last line for the file is the settled one.
+    #[test]
+    fn z4_the_ledger_line_exists_before_the_file_changes() {
+        let r = Rig::new("z4b");
+        let before = edited_cso();
+        r.write(CSO, &before);
+        let seen = std::rc::Rc::new(std::cell::Cell::new(false));
+        let (s2, pack) = (seen.clone(), r.pack.clone());
+        LINE_SWAP_BEFORE_SWAP.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                let t = std::fs::read_to_string(pack.join(MERGE_AUDIT_FILE)).unwrap_or_default();
+                s2.set(t.lines().any(|l| l.contains("\"line-swap\"") && l.contains("\"pending\"")));
+            }))
+        });
+        let e = apply_line_swap(&r.pack, CSO, &before, false, "9.9.9", 1_795_000_005);
+        LINE_SWAP_BEFORE_SWAP.with(|h| *h.borrow_mut() = None);
+        assert!(seen.get(), "no ledger line existed when the file changed");
+        assert_eq!(e.expect("an entry")["outcome"], "changed");
+        assert_eq!(r.audit(CSO).last().unwrap()["outcome"], "changed", "the last line is the settled one");
+    }
+
+    /// Z4 - recovery: once the ledger can be written again, the next run swaps, records in the ledger and clears the file's
+    /// fallback entry (the ledger line is then the one the notice reads).
+    #[test]
+    fn z4_after_recovery_the_ledger_wins_and_the_fallback_entry_is_cleared() {
+        let r = Rig::new("z4c");
+        let before = edited_cso();
+        r.write(CSO, &before);
+        std::fs::create_dir(r.pack.join(MERGE_AUDIT_FILE)).unwrap();
+        let _ = apply_line_swap(&r.pack, CSO, &before, false, "9.9.9", 1_795_000_006);
+        std::fs::remove_dir(r.pack.join(MERGE_AUDIT_FILE)).unwrap();
+        let e = apply_line_swap(&r.pack, CSO, &before, false, "9.9.9", 1_795_000_007).expect("an entry");
+        assert_eq!(e["outcome"], "changed", "{e}");
+        let fb = std::fs::read_to_string(r.pack.join(LINE_SWAP_LEFT_FALLBACK)).unwrap_or_else(|_| "{}".into());
+        let fb: serde_json::Value = serde_json::from_str(&fb).unwrap();
+        assert!(fb.get(CSO).is_none(), "the fallback entry stays after a ledger line: {fb}");
+    }
+
+    /// INTEG-RUST-SAFEIO M5 (rust census REPORT s3): the line swap's folder lock waited in flock(LOCK_EX) with no end, so any
+    /// process holding a flock on that pack folder stopped the daemon-start install before the socket bind. Now the wait is
+    /// bounded: while another descriptor holds the lock, apply_line_swap gives up within the bound with the stated outcome
+    /// `not-changed:lock-failed` (the file stays as it is, the notice lists its lines); with the lock free it swaps.
+    #[cfg(unix)]
+    #[test]
+    fn rsafe_m5_line_swap_lock_wait_is_bounded_and_stated() {
+        use std::os::unix::io::AsRawFd;
+        let r = Rig::new("rsafe-m5");
+        let before = edited_cso();
+        r.write(CSO, &before);
+        let folder = r.pack.join(CSO).parent().unwrap().to_path_buf();
+        let holder = std::fs::File::open(&folder).unwrap();
+        assert_eq!(unsafe { libc::flock(holder.as_raw_fd(), libc::LOCK_EX) }, 0, "the holder takes the folder lock");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (pack, text) = (r.pack.clone(), before.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(apply_line_swap(&pack, CSO, &text, false, "9.9.9", 1_795_000_051));
+        });
+        // wallclock: guard - a flock wait with no end never returns; 2 s only tells blocked from returned
+        let got = rx.recv_timeout(std::time::Duration::from_secs(2));
+        drop(holder); // also releases a waiter that is stuck on the old code
+        let e = got.expect("the line swap waited for the held folder lock for 2 s (daemon start would not bind)").expect("an entry");
+        assert_eq!(e["outcome"], "not-changed:lock-failed", "{e}");
+        assert_eq!(r.read(CSO), before, "no swap without the lock");
+        let ctl = apply_line_swap(&r.pack, CSO, &before, false, "9.9.9", 1_795_000_052).expect("an entry");
+        assert_ne!(ctl["outcome"], "not-changed:lock-failed", "control: with the lock free the swap runs: {ctl}");
+    }
+
+    /// Z5 (codex-2 r4 M47-C1, saved case `symlink`): a symlinked directive is SKIPPED with a notice (decided: the owner's link
+    /// and its target stay exactly as they are - the target may be outside the pack; every table line goes to the head notice).
+    #[cfg(unix)]
+    #[test]
+    fn z5_a_symlinked_directive_is_skipped_with_a_notice() {
+        let r = Rig::new("z5");
+        let before = edited_cso();
+        let target = r.pack.join("linked-original.md");
+        std::fs::write(&target, &before).unwrap();
+        std::os::unix::fs::symlink(&target, r.pack.join(CSO)).unwrap();
+        let e = apply_line_swap(&r.pack, CSO, &before, false, "9.9.9", 1_795_000_008).expect("an entry");
+        let p = r.pack.join(CSO);
+        assert!(std::fs::symlink_metadata(&p).unwrap().file_type().is_symlink(), "the link was replaced by a regular file");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), before, "the target changed");
+        assert_eq!(e["outcome"], "not-changed:symlink", "{e}");
+        assert_eq!(n(&e, "left"), line_swap(CSO, &before).unwrap().left_all().len(), "every table line goes to the notice");
+        assert!(r.backups(CSO).is_empty(), "no backup for a skipped file");
+    }
+
+    // ── M47 fix bar (TICKET-S1-BUG1-M47-FIX): codex-2 r4's saved cases re-run from their own inputs over the REAL apply_line_swap
+    //    (m47_cases.py: BASE = "PRIVATE OWNER NOTES" + the CSO table's OLD lines + one unrelated line; its modes; ts 1795478400),
+    //    and a fault at every write step (backup, pending line, live write, settled line).
+    const SAVED_TS: u64 = 1_795_478_400;
+
+    fn saved_base() -> String {
+        let olds: Vec<&str> = table().entries.iter().filter(|e| e.rel == CSO).map(|e| e.old.as_str()).collect();
+        format!("PRIVATE OWNER NOTES\n{}\nEdited unrelated line stays.\n", olds.join("\n"))
+    }
+
+    #[cfg(unix)]
+    fn mode_of(p: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(p).unwrap().permissions().mode() & 0o7777
+    }
+
+    #[cfg(unix)]
+    fn set_mode(p: &Path, m: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+    }
+
+    /// How many lines the head notice reads for CSO: the fallback entry when there is one (Z4), else the last ledger line.
+    fn notice_left(r: &Rig) -> usize {
+        let fb: serde_json::Value = std::fs::read_to_string(r.pack.join(LINE_SWAP_LEFT_FALLBACK))
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or(serde_json::Value::Null);
+        if let Some(a) = fb[CSO]["left_lines"].as_array() {
+            return a.len();
+        }
+        let a = std::fs::read_to_string(r.pack.join(MERGE_AUDIT_FILE)).unwrap_or_default();
+        a.lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .filter(|v| v["action"] == "line-swap" && v["file"] == CSO)
+            .last()
+            .and_then(|v| v["left_lines"].as_array().map(|a| a.len()))
+            .unwrap_or(usize::MAX)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn z0_the_saved_cases_give_the_outcome_their_fix_names() {
+        let base = saved_base();
+        let first = table().entries.iter().find(|e| e.rel == CSO).unwrap().old.clone();
+        let all = line_swap(CSO, &base).unwrap().left_all().len();
+        {
+            // normal (0601, one table line edited) + idempotent
+            let r = Rig::new("s-normal");
+            let t = base.replacen(&first, &format!("{first} USER EDIT"), 1);
+            r.write(CSO, &t);
+            set_mode(&r.pack.join(CSO), 0o601);
+            let e = apply_line_swap(&r.pack, CSO, &t, false, "0.15.2", SAVED_TS).unwrap();
+            assert_eq!(e["outcome"], "changed", "normal: {e}");
+            assert_eq!(mode_of(&r.pack.join(CSO)), 0o601, "normal: live mode");
+            assert_eq!(std::fs::read_to_string(&r.backups(CSO)[0]).unwrap(), t, "normal: backup = the bytes before");
+            assert!(r.read(CSO).contains(&format!("{first} USER EDIT")), "normal: the edited line kept");
+            assert!(apply_line_swap(&r.pack, CSO, &r.read(CSO), false, "0.15.2", SAVED_TS).is_none(), "idempotent");
+            assert_eq!(r.audit(CSO).len(), 2, "idempotent: pending + settled, nothing more");
+        }
+        {
+            // backup_privacy (0600 under umask 022)
+            let r = Rig::new("s-private");
+            r.write(CSO, &base);
+            set_mode(&r.pack.join(CSO), 0o600);
+            let old = unsafe { libc::umask(0o022) };
+            let e = apply_line_swap(&r.pack, CSO, &base, false, "0.15.2", SAVED_TS);
+            unsafe { libc::umask(old) };
+            assert_eq!(e.unwrap()["outcome"], "changed");
+            assert_eq!(mode_of(&r.backups(CSO)[0]), 0o600, "backup_privacy: backup mode");
+        }
+        {
+            // readonly (0444)
+            let r = Rig::new("s-readonly");
+            r.write(CSO, &base);
+            set_mode(&r.pack.join(CSO), 0o444);
+            let e = apply_line_swap(&r.pack, CSO, &base, false, "0.15.2", SAVED_TS).unwrap();
+            assert_eq!((r.read(CSO) == base, r.backups(CSO).len(), n(&e, "left")), (true, 0, all), "readonly: {e}");
+            set_mode(&r.pack.join(CSO), 0o644);
+        }
+        {
+            // stale_snapshot: the owner's new line after the install read survives in the live file and the backup
+            let r = Rig::new("s-stale");
+            let latest = format!("{base}OWNER NEW EDIT AFTER INSTALL READ\n");
+            r.write(CSO, &latest);
+            let e = apply_line_swap(&r.pack, CSO, &base, false, "0.15.2", SAVED_TS).unwrap();
+            assert_eq!(e["outcome"], "changed", "stale_snapshot: {e}");
+            assert!(r.read(CSO).contains("OWNER NEW EDIT"), "stale_snapshot: edit in live");
+            assert!(std::fs::read_to_string(&r.backups(CSO)[0]).unwrap().contains("OWNER NEW EDIT"), "stale_snapshot: edit in backup");
+        }
+        {
+            // audit_failure: the ledger path is a folder - not changed, and the notice still lists every line
+            let r = Rig::new("s-audit");
+            r.write(CSO, &base);
+            std::fs::create_dir(r.pack.join(MERGE_AUDIT_FILE)).unwrap();
+            let e = apply_line_swap(&r.pack, CSO, &base, false, "0.15.2", SAVED_TS).unwrap();
+            assert_eq!((e["outcome"].as_str(), r.read(CSO) == base, notice_left(&r)), (Some("not-changed:audit-failed"), true, all));
+        }
+        {
+            // symlink: skipped with a notice, link and target kept
+            let r = Rig::new("s-link");
+            let target = r.pack.join("linked-original.md");
+            std::fs::write(&target, &base).unwrap();
+            std::os::unix::fs::symlink(&target, r.pack.join(CSO)).unwrap();
+            let e = apply_line_swap(&r.pack, CSO, &base, false, "0.15.2", SAVED_TS).unwrap();
+            assert_eq!(e["outcome"], "not-changed:symlink");
+            assert!(std::fs::symlink_metadata(r.pack.join(CSO)).unwrap().file_type().is_symlink());
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), base);
+        }
+        {
+            // concurrent_backup_replace: while this run is at its commit (W1: the exchange; before W1 this was the backup step) the
+            // owner writes OWNER EDIT B and the other run publishes its backup under the same name - both survive; this run
+            // undoes its exchange (the displaced object is not the planned bytes)
+            let r = Rig::new("s-conc");
+            r.write(CSO, &base);
+            let stamp = chrono::DateTime::<chrono::Utc>::from_timestamp(SAVED_TS as i64, 0).unwrap().format("%Y%m%dT%H%M%SZ").to_string();
+            let other = r.pack.join(format!("{CSO}.pre-line-swap-{stamp}"));
+            let updated = format!("{base}OWNER EDIT B\n");
+            let (o2, u2, live) = (other.clone(), updated.clone(), r.pack.join(CSO));
+            LINE_SWAP_AT_COMMIT.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move || {
+                    std::fs::write(&live, &u2).unwrap();
+                    if !o2.exists() {
+                        std::fs::write(&o2, &u2).unwrap();
+                    }
+                }))
+            });
+            let a = apply_line_swap(&r.pack, CSO, &base, false, "0.15.2", SAVED_TS);
+            LINE_SWAP_AT_COMMIT.with(|h| *h.borrow_mut() = None);
+            assert_eq!(a.unwrap()["outcome"], "not-changed:edited-during-swap");
+            assert_eq!(std::fs::read_to_string(&other).unwrap(), updated, "the other run's backup is intact");
+            assert_eq!(r.read(CSO), updated, "OWNER EDIT B is in the live file");
+            let b = apply_line_swap(&r.pack, CSO, &base, false, "0.15.2", SAVED_TS + 1).unwrap();
+            assert_eq!(b["outcome"], "changed");
+            assert!(r.read(CSO).contains("OWNER EDIT B"), "the next run keeps OWNER EDIT B");
+        }
+    }
+
+    /// A fault at every write step leaves the file byte-identical or fully swapped (never half), and the notice still names
+    /// every left line.
+    #[test]
+    fn z0_a_fault_at_every_write_step_leaves_whole_files_and_a_full_notice() {
+        let base = saved_base();
+        let all = line_swap(CSO, &base).unwrap().left_all().len();
+        let swapped = line_swap(CSO, &base).unwrap();
+        let after_n = swapped.left().len();
+        for step in ["backup", "pending-line", "live-write", "settled-line"] {
+            let r = Rig::new(&format!("f-{step}"));
+            r.write(CSO, &base);
+            match step {
+                "backup" => FAIL_LINE_SWAP_BACKUP.with(|f| f.set(true)),
+                "pending-line" => std::fs::create_dir(r.pack.join(MERGE_AUDIT_FILE)).unwrap(),
+                "live-write" => FAIL_LINE_SWAP_WRITE.with(|f| f.set(true)),
+                _ => {
+                    let pack = r.pack.clone();
+                    LINE_SWAP_BEFORE_SWAP.with(|h| {
+                        *h.borrow_mut() = Some(Box::new(move || {
+                            std::fs::rename(pack.join(MERGE_AUDIT_FILE), pack.join("audit-moved-away")).unwrap();
+                            std::fs::create_dir(pack.join(MERGE_AUDIT_FILE)).unwrap();
+                        }))
+                    });
+                }
+            }
+            let e = apply_line_swap(&r.pack, CSO, &base, false, "0.15.2", SAVED_TS);
+            FAIL_LINE_SWAP_BACKUP.with(|f| f.set(false));
+            FAIL_LINE_SWAP_WRITE.with(|f| f.set(false));
+            LINE_SWAP_BEFORE_SWAP.with(|h| *h.borrow_mut() = None);
+            let e = e.expect("an entry");
+            let now = r.read(CSO);
+            assert!(now == base || now == swapped.text, "{step}: the file is half-written");
+            let want = if now == base { all } else { after_n };
+            assert_eq!(notice_left(&r), want, "{step}: the notice does not name every left line ({e})");
+            assert_eq!(e["outcome"] == "changed", now == swapped.text, "{step}: the result does not match the disk ({e})");
+        }
+    }
+
+    /// W0 (TICKET-S1-BUG1-M47-TARGETED): notice mode touches NO directive and makes NO backup; the entry lists every line that
+    /// would be swapped (with its line number) and the lines left; once per list. Control: swap mode changes the file.
+    #[test]
+    fn w0_notice_mode_touches_no_file_and_lists_every_line() {
+        let r = Rig::new("w0n");
+        let before = edited_cso();
+        r.write(CSO, &before);
+        let listing = |r: &Rig| {
+            let mut v: Vec<(String, Vec<u8>)> = std::fs::read_dir(r.pack.join("directives"))
+                .unwrap()
+                .flatten()
+                .map(|e| (e.file_name().to_string_lossy().into_owned(), std::fs::read(e.path()).unwrap_or_default()))
+                .collect();
+            v.sort();
+            v
+        };
+        let pre = listing(&r);
+        let e = apply_line_swap_in(&r.pack, CSO, &before, false, "9.9.9", 1_795_000_010, LineSwapMode::Notice).expect("an entry");
+        assert_eq!(listing(&r), pre, "notice mode changed directives/ (a file or a backup)");
+        assert_eq!(e["outcome"], "not-changed:notice-mode", "{e}");
+        let want = line_swap(CSO, &before).unwrap();
+        assert_eq!(n(&e, "left"), want.left_all().len());
+        let ll = e["left_lines"].as_array().unwrap();
+        for rep in &want.replaced {
+            assert!(ll.iter().any(|l| l["new"] == rep.new.as_str() && l["line"] == serde_json::json!(rep.line)),
+                    "the would-be-swapped line {:?} is not listed with its line", rep.new);
+        }
+        assert!(apply_line_swap_in(&r.pack, CSO, &before, false, "9.9.9", 1_795_000_011, LineSwapMode::Notice).is_none(), "once per list");
+        let c = apply_line_swap_in(&r.pack, CSO, &before, false, "9.9.9", 1_795_000_012, LineSwapMode::Swap).expect("an entry");
+        assert_eq!((c["outcome"].as_str(), r.read(CSO)), (Some("changed"), want.text.clone()), "control: swap mode swaps");
+    }
+
+    /// W1 (codex-2 r5 R5-M1, the outside-editor barrier case): an editor writes the file AFTER the final check, right at the
+    /// commit - the editor's bytes stay live (the exchange puts them back), the file is listed as edited during the swap, and no
+    /// backup claims a swap that did not happen.
+    #[test]
+    fn w1_an_editor_write_at_the_commit_is_kept_live() {
+        let r = Rig::new("w1");
+        let before = edited_cso();
+        r.write(CSO, &before);
+        let newer = format!("{before}EDITOR LINE AT THE COMMIT\n");
+        let (p, n2) = (r.pack.join(CSO), newer.clone());
+        LINE_SWAP_AT_COMMIT.with(|h| *h.borrow_mut() = Some(Box::new(move || std::fs::write(&p, &n2).unwrap())));
+        let e = apply_line_swap_in(&r.pack, CSO, &before, false, "9.9.9", 1_795_000_020, LineSwapMode::Swap);
+        LINE_SWAP_AT_COMMIT.with(|h| *h.borrow_mut() = None);
+        assert_eq!(r.read(CSO), newer, "the editor's write at the commit was lost");
+        let e = e.expect("an entry");
+        assert_eq!(e["outcome"], "not-changed:edited-during-swap", "{e}");
+        assert_eq!(n(&e, "replaced"), 0);
+        assert!(e["backup"].is_null(), "no backup is named for a swap that did not happen: {e}");
+    }
+
+    /// W2 (codex-2 r5 R5-M2, the paused-writer backup case): while a backup's bytes are written but not yet synced, no
+    /// FINAL-named backup may exist - another run would take equal bytes there for a finished backup and reuse it, and the
+    /// writer's failure cleanup would then delete a recovery object that run relies on. A failed sync undoes the swap and the
+    /// run leaves no temp of its own behind.
+    #[test]
+    fn w2_an_unfinished_backup_is_never_visible_under_its_final_name() {
+        let r = Rig::new("w2");
+        let before = edited_cso();
+        r.write(CSO, &before);
+        let ts = 1_795_000_030u64;
+        let stamp = chrono::DateTime::<chrono::Utc>::from_timestamp(ts as i64, 0).unwrap().format("%Y%m%dT%H%M%SZ").to_string();
+        let fin = r.pack.join(format!("{CSO}.pre-line-swap-{stamp}"));
+        let seen = std::rc::Rc::new(std::cell::Cell::new(false));
+        let (s2, f2) = (seen.clone(), fin.clone());
+        LINE_SWAP_BACKUP_BEFORE_SYNC.with(|h| *h.borrow_mut() = Some(Box::new(move || s2.set(f2.exists()))));
+        FAIL_LINE_SWAP_BACKUP_SYNC.with(|f| f.set(true));
+        let e = apply_line_swap_in(&r.pack, CSO, &before, false, "9.9.9", ts, LineSwapMode::Swap);
+        LINE_SWAP_BACKUP_BEFORE_SYNC.with(|h| *h.borrow_mut() = None);
+        FAIL_LINE_SWAP_BACKUP_SYNC.with(|f| f.set(false));
+        assert!(!seen.get(), "an unfinished backup was visible under its final name (another run could reuse it)");
+        assert_eq!(r.read(CSO), before, "a failed backup undoes the swap");
+        assert_eq!(e.expect("an entry")["outcome"], "not-changed:backup-failed");
+        let leftovers: Vec<String> = std::fs::read_dir(r.pack.join("directives"))
+            .unwrap()
+            .flatten()
+            .map(|d| d.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp") || n.contains(".pre-line-swap-"))
+            .collect();
+        assert!(leftovers.is_empty(), "the run left files behind: {leftovers:?}");
+    }
+
+    /// W0 - the mode in effect: CYS_LINE_SWAP_MODE overrides the shipped default; anything else keeps the default.
+    #[test]
+    fn w0_the_mode_comes_from_the_environment_or_the_default() {
+        let _r = Rig::new("w0m"); // holds PACK_ENV_LOCK for the variable
+        {
+            let _e = EnvGuard::set("CYS_LINE_SWAP_MODE", "notice");
+            assert_eq!(line_swap_mode(), LineSwapMode::Notice);
+        }
+        {
+            let _e = EnvGuard::set("CYS_LINE_SWAP_MODE", "swap");
+            assert_eq!(line_swap_mode(), LineSwapMode::Swap);
+        }
+        {
+            let _e = EnvGuard::set("CYS_LINE_SWAP_MODE", "bogus");
+            assert_eq!(line_swap_mode(), LINE_SWAP_MODE_DEFAULT, "an unknown value keeps the shipped default");
+        }
+    }
+
+    /// T6 - the backup fails: the file stays byte for byte; the ledger says why and lists every table line.
+    #[test]
+    fn t6_backup_failure_leaves_the_file_untouched() {
+        let r = Rig::new("t6");
+        let before = edited_cso();
+        r.write(CSO, &before);
+        FAIL_LINE_SWAP_BACKUP.with(|f| f.set(true));
+        r.install();
+        FAIL_LINE_SWAP_BACKUP.with(|f| f.set(false));
+        assert_eq!(r.read(CSO), before, "file untouched");
+        assert!(r.backups(CSO).is_empty());
+        // W1: the backup is published after the commit (from the displaced object), so the pending line comes first; when the
+        // backup fails the swap is undone and the settled line says so.
+        let a = r.audit(CSO);
+        assert_eq!(a.len(), 2, "pending, then settled");
+        assert_eq!(a[0]["outcome"], "pending");
+        let a = &a[1..];
+        assert_eq!(a[0]["outcome"], "not-changed:backup-failed");
+        assert_eq!((n(&a[0], "replaced"), n(&a[0], "left")), (0, 5), "all 5 table lines go to the notice");
+    }
+
+    /// T7 - a read-only file (0444) is never changed and keeps its mode; no backup is made.
+    #[cfg(unix)]
+    #[test]
+    fn t7_read_only_file_is_never_changed() {
+        use std::os::unix::fs::PermissionsExt;
+        let r = Rig::new("t7");
+        let before = edited_cso();
+        r.write(CSO, &before);
+        let p = r.pack.join(CSO);
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o444)).unwrap();
+        r.install();
+        let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(mode, 0o444, "mode kept");
+        assert_eq!(r.read(CSO), before, "file untouched");
+        assert!(r.backups(CSO).is_empty(), "no backup when nothing is written");
+        let a = r.audit(CSO);
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0]["outcome"], "not-changed:read-only");
+        assert_eq!(n(&a[0], "left"), 5);
+    }
+
+    /// T8 - a never-edited file is replaced whole by the existing rule (바); the line step never runs on it.
+    #[test]
+    fn t8_never_edited_file_is_replaced_whole_without_a_line_swap() {
+        let r = Rig::new("t8");
+        let v = v0151(CSO);
+        r.write(CSO, &v);
+        let m: std::collections::BTreeMap<String, String> = [(CSO.to_string(), content_hash(&v))].into_iter().collect();
+        std::fs::write(r.pack.join(INSTALL_MANIFEST), serde_json::to_string(&m).unwrap()).unwrap();
+        r.install();
+        assert_eq!(r.read(CSO), embedded(CSO), "whole file by rule 바");
+        assert!(r.backups(CSO).is_empty());
+        assert!(r.audit(CSO).is_empty(), "no line-swap entry");
+        assert!(!r.pack.join(format!("{CSO}.new")).exists());
+    }
+
+    /// INSTALL CLAIM (TICKET-INTEG-LINESWAP-FIXTURE, on the merged 0.15.2 files): a real v0.15.1 CSO_DIRECTIVE.md that was
+    /// never edited is replaced whole by the shipped 0.15.2 file - with its install record, and without one (the previous-vendor
+    /// table); one the user edited keeps every user byte, gets exactly the 5 table lines, and a `.new` copy of the shipped file.
+    /// Expectations come from the shipped file, the table and the hash-checked fixture - not from the install code.
+    #[test]
+    fn install_claim_unedited_v0151_cso_is_replaced_whole_edited_keeps_its_text_gets_5_lines_and_new() {
+        let old = v0151(CSO);
+        let shipped = embedded(CSO);
+        assert_ne!(old, shipped, "precondition: 0.15.2 ships a CSO file different from v0.15.1");
+        let es: Vec<_> = table().entries.iter().filter(|e| e.rel == CSO).collect();
+        assert_eq!(es.len(), 5);
+        let record = |r: &Rig| {
+            let m: std::collections::BTreeMap<String, String> = [(CSO.to_string(), content_hash(&old))].into_iter().collect();
+            std::fs::write(r.pack.join(INSTALL_MANIFEST), serde_json::to_string(&m).unwrap()).unwrap();
+        };
+        // unedited, with and without the install record: the whole shipped file, no line swap, no `.new`
+        for with_record in [true, false] {
+            let r = Rig::new(if with_record { "claim-unedited-rec" } else { "claim-unedited-norec" });
+            r.write(CSO, &old);
+            if with_record {
+                record(&r);
+            }
+            r.install();
+            assert_eq!(r.read(CSO), shipped, "unedited (record {with_record}): replaced whole by the shipped 0.15.2 file");
+            assert!(!r.pack.join(format!("{CSO}.new")).exists(), "unedited (record {with_record}): no .new");
+            assert!(r.backups(CSO).is_empty() && r.audit(CSO).is_empty(), "unedited (record {with_record}): no line swap");
+        } // each rig is dropped before the next takes PACK_ENV_LOCK
+        // edited: a prose line changed and a line added by the user, no table line touched
+        let r = Rig::new("claim-edited");
+        let olds: std::collections::HashSet<&str> = es.iter().map(|e| e.old.as_str()).collect();
+        let mut lines: Vec<String> = old.split('\n').map(str::to_string).collect();
+        let prose = lines.iter().position(|l| !l.is_empty() && !olds.contains(l.as_str())).unwrap();
+        lines[prose].push_str(" (user edit)");
+        let last = lines.len() - 1;
+        lines.insert(last, "<!-- the user's own line -->".to_string());
+        let edited = lines.join("\n");
+        r.write(CSO, &edited);
+        record(&r);
+        r.install();
+        let after = r.read(CSO);
+        let (a, b): (Vec<&str>, Vec<&str>) = (edited.split('\n').collect(), after.split('\n').collect());
+        assert_eq!(a.len(), b.len(), "edited: one line for one line");
+        let mut swapped = 0;
+        for i in 0..a.len() {
+            match es.iter().find(|e| e.old == a[i]) {
+                Some(e) => {
+                    assert_eq!(b[i], e.new, "edited: table line {} becomes the table's new line", i + 1);
+                    swapped += 1;
+                }
+                None => assert_eq!(b[i], a[i], "edited: user line {} kept byte for byte", i + 1),
+            }
+        }
+        assert_eq!(swapped, 5, "edited: exactly the 5 table lines");
+        let shipped_lines: Vec<&str> = shipped.split('\n').collect();
+        for e in &es {
+            assert_eq!(shipped_lines.iter().filter(|l| **l == e.new).count(), 1, "the swapped-in line is a shipped line, once");
+        }
+        assert_eq!(r.read(&format!("{CSO}.new")), shipped, "edited: .new = the shipped 0.15.2 file");
+        assert_eq!(load_merge_pending(&r.pack).get(CSO).and_then(|e| e["kind"].as_str()), Some("new-pending"));
+    }
+
+    /// RULING-CI-GREEN-BOTTLENECK R4 (head 605, 2026-11-30) - an EDITED v0.15.1 MASTER keeps every line the table does not
+    /// name, also the one 0.15.2 changed outside the table (line 285, the program-body defect sentence): no further table
+    /// row in 0.15.2. The new text is parked in `.new` with a merge-pending entry.
+    #[test]
+    fn install_edited_v0151_master_keeps_line_285_and_parks_the_new_text() {
+        let old = v0151(MASTER);
+        let shipped = embedded(MASTER);
+        let es: Vec<_> = table().entries.iter().filter(|e| e.rel == MASTER).collect();
+        let (was, now): (Vec<&str>, Vec<&str>) = (old.split('\n').collect(), shipped.split('\n').collect());
+        const L285: usize = 284; // 0-based
+        assert_ne!(was[L285], now[L285], "precondition: 0.15.2 ships another line 285");
+        assert!(!es.iter().any(|e| e.old == was[L285]), "precondition: the table does not name line 285");
+        let r = Rig::new("master-edited-285");
+        let edited = format!("{old}<!-- the user's own line -->\n");
+        r.write(MASTER, &edited);
+        let record: std::collections::BTreeMap<String, String> = [(MASTER.to_string(), content_hash(&old))].into_iter().collect();
+        std::fs::write(r.pack.join(INSTALL_MANIFEST), serde_json::to_string(&record).unwrap()).unwrap();
+        r.install();
+        let after = r.read(MASTER);
+        let (a, b): (Vec<&str>, Vec<&str>) = (edited.split('\n').collect(), after.split('\n').collect());
+        assert_eq!(a.len(), b.len(), "edited: one line for one line");
+        let mut swapped = 0;
+        for i in 0..a.len() {
+            match es.iter().find(|e| e.old == a[i]) {
+                Some(e) => {
+                    assert_eq!(b[i], e.new, "edited: table line {} becomes the table's new line", i + 1);
+                    swapped += 1;
+                }
+                None => assert_eq!(b[i], a[i], "edited: line {} kept byte for byte", i + 1),
+            }
+        }
+        assert_eq!(swapped, es.len(), "edited: every table line, nothing else");
+        assert_eq!(b[L285], was[L285], "edited: line 285 stays the file's own");
+        assert_eq!(r.read(&format!("{MASTER}.new")), shipped, "edited: .new = the shipped 0.15.2 file");
+        assert_eq!(load_merge_pending(&r.pack).get(MASTER).and_then(|e| e["kind"].as_str()), Some("new-pending"));
+    }
+
+    /// T9 - a CEO-promoted MASTER is skipped like guard 4 (RULING-12 choice 9 b): byte for byte unchanged (header and body),
+    /// its 6 table lines go to the notice with their line numbers; the CSO in the same install is still swapped.
+    #[test]
+    fn t9_ceo_promoted_master_is_skipped_and_its_lines_go_to_the_notice() {
+        let r = Rig::new("t9");
+        let ceo = format!("# CEO (master of master)\nCEO header line{}{}", CEO_SEPARATOR, v0151(MASTER));
+        r.write(MASTER, &ceo);
+        let cso = edited_cso();
+        r.write(CSO, &cso);
+        r.install();
+        assert_eq!(r.read(MASTER), ceo, "CEO-promoted MASTER byte for byte");
+        assert!(r.backups(MASTER).is_empty());
+        let a = r.audit(MASTER);
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0]["outcome"], "not-changed:ceo-promoted");
+        assert_eq!((n(&a[0], "replaced"), n(&a[0], "left")), (0, 6));
+        assert!(a[0]["left_lines"].as_array().unwrap().iter().all(|l| l["line"].as_u64().is_some()), "line numbers given");
+        assert_eq!(r.read(CSO), line_swap(CSO, &cso).unwrap().text, "CSO still swapped");
+    }
+
+    /// T10 - `cys pack-plan` shows the same line the install records (plan = actual), and nothing for a never-edited file.
+    #[test]
+    fn t10_plan_shows_what_the_install_does() {
+        let r = Rig::new("t10");
+        r.write(CSO, &edited_cso());
+        let ceo = format!("# CEO\nh{}{}", CEO_SEPARATOR, v0151(MASTER));
+        r.write(MASTER, &ceo);
+        let p = r.plan();
+        assert_eq!(p.line_swap.len(), 2, "{:?}", p.line_swap);
+        r.install();
+        for rel in [CSO, MASTER] {
+            let a = r.audit(rel);
+            let a = a.last().unwrap(); // the settled line (Z4: a change is preceded by its pending line)
+            let want = line_swap_summary(rel, a["outcome"].as_str().unwrap(), n(a, "replaced"), n(a, "left"));
+            assert!(p.line_swap.contains(&want), "plan {:?} lacks {want}", p.line_swap);
+        }
+        drop(r); // the rig holds PACK_ENV_LOCK: a second rig on this thread would wait for itself (sampled hang, 11-24)
+        let r2 = Rig::new("t10b");
+        let v = v0151(CSO);
+        r2.write(CSO, &v);
+        let m: std::collections::BTreeMap<String, String> = [(CSO.to_string(), content_hash(&v))].into_iter().collect();
+        std::fs::write(r2.pack.join(INSTALL_MANIFEST), serde_json::to_string(&m).unwrap()).unwrap();
+        assert!(r2.plan().line_swap.iter().all(|l| !l.starts_with(CSO)), "never-edited: no line-swap line");
+    }
+
+    /// T13 - READ-ONLY dry run over this machine's lanes (~/.cys/pack + ~/.cys/pack-dept-*), the product's own plan on the
+    /// two directives: must reproduce FIX2-M46 under RULING-12 (b) - 81 replaced, 16 edited + 18 absent left, 6 to the notice
+    /// (base CEO MASTER), 4 lanes whole-file. Asserts the listing (names, sizes, mtimes) of every lane's root and
+    /// directives/ is identical before and after (no write). Run by hand: `cargo test --lib m47_line_swap_tests::t13 -- --ignored`.
+    #[test]
+    #[ignore]
+    fn t13_dry_run_over_this_machines_lanes_reproduces_m46() {
+        let _g = PACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = PathBuf::from(std::env::var("HOME").expect("HOME"));
+        let mut lanes: Vec<PathBuf> = std::fs::read_dir(home.join(".cys"))
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                let n = p.file_name().unwrap().to_string_lossy().into_owned();
+                (n == "pack" || n.starts_with("pack-dept-")) && std::fs::symlink_metadata(p).map(|m| m.is_dir()).unwrap_or(false)
+            })
+            .collect();
+        lanes.sort();
+        let listing = |p: &Path| -> Vec<(String, u64, i128)> {
+            let mut v = Vec::new();
+            for d in [p.to_path_buf(), p.join("directives")] {
+                for e in std::fs::read_dir(&d).unwrap().flatten() {
+                    let m = std::fs::symlink_metadata(e.path()).unwrap();
+                    let t = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos() as i128).unwrap_or(-1);
+                    v.push((e.path().to_string_lossy().into_owned(), m.len(), t));
+                }
+            }
+            v.sort();
+            v
+        };
+        let before: Vec<_> = lanes.iter().map(|p| listing(p)).collect();
+        let items = [(CSO, embedded(CSO)), (MASTER, embedded(MASTER))];
+        let (mut replaced, mut edited, mut absent, mut notice, mut whole) = (0, 0, 0, 0, 0usize);
+        let mut per_lane = Vec::new();
+        for p in &lanes {
+            for rel in [CSO, MASTER] {
+                let m = std::fs::symlink_metadata(p.join(rel)).expect("live directive");
+                #[cfg(target_os = "macos")]
+                {
+                    use std::os::macos::fs::MetadataExt;
+                    assert_eq!(m.st_flags() & 0x4000_0000, 0, "dataless {} - not opened", p.join(rel).display());
+                }
+                let _ = m;
+            }
+            let plan = plan_install_with(p, &items, false, "0.15.2", &UpdateSources::for_live_pack(p));
+            assert!(plan.blocked.is_none(), "{}: {:?}", p.display(), plan.blocked);
+            whole += plan.update.iter().filter(|r| *r == CSO || *r == MASTER).count();
+            for rel in [CSO, MASTER] {
+                if !plan.merge_new.iter().any(|r| r == rel) {
+                    continue;
+                }
+                let disk = std::fs::read_to_string(p.join(rel)).unwrap();
+                let d = decide_line_swap(p, rel, &disk, ceo_promoted_in(p)).unwrap();
+                if d.blocked.is_some() {
+                    notice += d.left().len();
+                } else {
+                    replaced += d.swap.replaced.len();
+                    edited += d.swap.left_edited.len();
+                    absent += d.swap.left_absent.len();
+                }
+                per_lane.push(format!("{} {rel}: {}", p.display(), line_swap_summary(rel, &d.outcome(), d.replaced_n(), d.left().len())));
+            }
+        }
+        let after: Vec<_> = lanes.iter().map(|p| listing(p)).collect();
+        println!("M47 T13 lanes={} whole-file files={whole} replaced={replaced} edited={edited} absent={absent} notice={notice}", lanes.len());
+        for l in &per_lane {
+            println!("  {l}");
+        }
+        assert_eq!(before, after, "the dry run wrote nothing");
+        assert_eq!(lanes.len(), 15);
+        assert_eq!((replaced, edited, absent, notice), (81, 16, 18, 6));
+        assert_eq!(whole, 8, "4 lanes x 2 files whole-file by rule 바");
     }
 }

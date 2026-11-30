@@ -496,6 +496,35 @@ pub fn generic_block_free_text(text: &str) -> (String, usize) {
     (collapse_ws(&s), removed)
 }
 
+/// INTEG-MISSION-AUTOCONT (RULING C): the Claude Code client's own auto-continuation prompt - machine text the client
+/// makes in-process (no ledger row, no label, no marker tag). ONE source of truth is `HARNESS_EXACT` in
+/// `cysjavis-pack/bin/javis_open_orders.py`; this copy is checked against that dict at test time by
+/// `tests::client_autocont_table_equals_the_open_orders_dict`. Matched on the captured bytes, never on the clause
+/// split + join form (python `_client_autocont_texts`).
+pub const CLIENT_AUTOCONT_EXACT: [&str; 1] = [
+    "Your claude.ai usage limit has reset. Continue the task you were working on when the limit was reached; \
+     do not repeat work that is already complete.",
+];
+
+/// Layer-0 reason for [`CLIENT_AUTOCONT_EXACT`] (python `CLIENT_AUTOCONT_REASON`).
+pub const CLIENT_AUTOCONT_REASON: &str = "the Claude Code client's own auto-continuation prompt (whole text = \
+     javis_open_orders HARNESS_EXACT) - machine text, not an owner mission";
+
+/// A first line that is exactly the client's auto-continuation prompt is machine text: drop it, so the owner's own
+/// line(s) after it decide the mission (python `drop_client_autocont_line`). Only the whole text or a whole first
+/// line - the client text quoted inside an owner line stays the owner's.
+pub fn drop_client_autocont_line(prompt: &str) -> &str {
+    let p = prompt.trim_start_matches(is_py_space);
+    for t in CLIENT_AUTOCONT_EXACT.iter() {
+        if let Some(rest) = p.strip_prefix(t) {
+            if rest.is_empty() || rest.starts_with('\n') || rest.starts_with('\r') {
+                return rest;
+            }
+        }
+    }
+    prompt
+}
+
 /// 층0 판정 — 이 프롬프트가 harness·도구가 **프로세스 내부에서** 합성한 알림인가.
 ///
 /// 반환 `Some(사유)` 면 기계, `None` 이면 통과. 부작용 0(대장·원장 무접촉).
@@ -517,6 +546,10 @@ pub fn generic_block_free_text(text: &str) -> (String, usize) {
 pub fn harness_origin(prompt: &str) -> Option<String> {
     if prompt.trim().is_empty() {
         return None;
+    }
+    if CLIENT_AUTOCONT_EXACT.contains(&prompt.trim_matches(is_py_space)) {
+        // INTEG-MISSION-AUTOCONT: the whole text is the client's
+        return Some(CLIENT_AUTOCONT_REASON.to_string());
     }
     let chars: Vec<char> = prompt.chars().collect();
     let mut note = String::new();
@@ -2067,10 +2100,13 @@ pub struct MissionExtract {
 ///   ② 질의·인용절 제외 — "오늘 뭐부터 할까?" 는 **보고 요구**지 임무가 아니다
 ///   ③ ack 단독절 제외 — "응"·"ok"
 ///   ④ 남은 문자수 < [`MISSION_MIN_CHARS`] → 임무 없음
+///
+/// A first line that is exactly the client's auto-continuation prompt is dropped first
+/// ([`drop_client_autocont_line`], INTEG-MISSION-AUTOCONT).
 pub fn extract_mission(prompt: &str) -> MissionExtract {
     let mut kept: Vec<String> = Vec::new();
     let mut dropped: Vec<&'static str> = Vec::new();
-    for c in split_clauses(prompt) {
+    for c in split_clauses(drop_client_autocont_line(prompt)) {
         if crate::declaration::is_declaration_clause(&c) {
             dropped.push("선언절");
             continue;
@@ -2570,6 +2606,65 @@ mod tests {
         gen_text(&it["text"])
     }
 
+    /// Keys of a python dict literal `NAME = { "k1" "k2": "v", ... }` whose keys and values are plain double-quoted
+    /// string literals (adjacent literals concatenate, `#` comments allowed). Any other form panics, so a reshaped
+    /// dict fails loudly instead of comparing an empty list.
+    fn python_dict_str_keys(src: &str, head: &str) -> Vec<String> {
+        let start = src.find(head).unwrap_or_else(|| panic!("{head:?} not found in the python source"));
+        let mut it = src[start + head.len()..].chars();
+        let (mut keys, mut part, mut in_value, mut have) = (Vec::new(), String::new(), false, false);
+        while let Some(c) = it.next() {
+            match c {
+                c if c.is_whitespace() => {}
+                '#' => {
+                    for d in it.by_ref() {
+                        if d == '\n' {
+                            break;
+                        }
+                    }
+                }
+                '"' => {
+                    let mut lit = String::new();
+                    loop {
+                        match it.next() {
+                            Some('"') => break,
+                            Some('\\') => panic!("escapes are not supported in the dict literal"),
+                            Some(d) => lit.push(d),
+                            None => panic!("unterminated string literal in the dict"),
+                        }
+                    }
+                    if !in_value {
+                        part.push_str(&lit);
+                    }
+                    have = true;
+                }
+                ':' if !in_value && have => {
+                    keys.push(std::mem::take(&mut part));
+                    (in_value, have) = (true, false);
+                }
+                ',' if in_value && have => (in_value, have) = (false, false),
+                '}' if (in_value && have) || (!in_value && !have) => break,
+                other => panic!("unexpected {other:?} in the dict literal"),
+            }
+        }
+        assert!(!keys.is_empty(), "{head:?} holds no keys");
+        keys
+    }
+
+    /// RULING C (INTEG-MISSION-AUTOCONT): [`CLIENT_AUTOCONT_EXACT`] must equal the keys of `HARNESS_EXACT` in
+    /// `cysjavis-pack/bin/javis_open_orders.py` - the open-items unit owns the table. Read at TEST time (not
+    /// `include_str!`) so a tree without the unit fails this one test, not the whole test build.
+    #[test]
+    fn client_autocont_table_equals_the_open_orders_dict() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("cysjavis-pack/bin/javis_open_orders.py");
+        let src = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let mut py = python_dict_str_keys(&src, "HARNESS_EXACT = {");
+        let mut rs: Vec<String> = CLIENT_AUTOCONT_EXACT.iter().map(|s| s.to_string()).collect();
+        py.sort();
+        rs.sort();
+        assert_eq!(rs, py, "CLIENT_AUTOCONT_EXACT differs from HARNESS_EXACT in javis_open_orders.py - change both");
+    }
+
     /// 거대 검체를 파일에 그대로 싣지 않으려 `{"repeat":{"unit","times"}}` 로 적힌 본문을 편다.
     /// `text`(층0·층2)·`prompt`·`body`(층1)가 같은 지시자를 쓰므로 값 단위로 일반화한다.
     fn gen_text(t: &serde_json::Value) -> String {
@@ -2684,6 +2779,29 @@ mod tests {
             }
         }
         assert!(fails.is_empty(), "층0 파리티 이탈 {}건:\n  - {}", fails.len(), fails.join("\n  - "));
+    }
+
+    /// INTEG-MISSION-AUTOCONT: the corpus `mission_extract` section was read by the python self-test only, while the
+    /// LIVE mission writer is this module (`cys hook user-prompt-submit`). Every case runs through the Rust
+    /// [`extract_mission`] too (an expected `{"repeat": …}` mission is built like the text).
+    #[test]
+    fn mission_extract_matches_python_corpus() {
+        let c = corpus();
+        let items = c["mission_extract"].as_array().expect("mission_extract array missing");
+        assert!(items.len() >= 14, "the mission_extract corpus shrank: {}", items.len());
+        let mut fails: Vec<String> = Vec::new();
+        for it in items {
+            let name = it["name"].as_str().unwrap_or("?");
+            let want = match &it["expect"]["mission"] {
+                serde_json::Value::Null => None,
+                v => Some(gen_text(v)),
+            };
+            let got = extract_mission(&item_text(it)).mission;
+            if got != want {
+                fails.push(format!("{name}: mission expected {want:?} / got {got:?}"));
+            }
+        }
+        assert!(fails.is_empty(), "mission_extract parity broken in {} case(s):\n  - {}", fails.len(), fails.join("\n  - "));
     }
 
     /// ★H-MISSION-R3(층0-c 파리티): 기동 명령문 필터. 2026-09-03 실사고 문자열이 코퍼스에 있다.
