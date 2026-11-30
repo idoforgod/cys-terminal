@@ -19277,16 +19277,57 @@ mod tests {
         daemon.bus.tail(80).into_iter().filter(|ev| ev["name"] == "queue.input_pending_reset").count()
     }
 
+    /// Paint an empty composer and run the two ticks inside a window without PTY output; returns (count, human share,
+    /// reset events). A new Windows seat still prints its start-up output, which lands on a prompt painted at once (the
+    /// 0.15.2-rc1 Windows red: the count of 5 stayed). `after_paint` is where a cell forces such output.
+    fn emptydraft_on_empty_composer(
+        daemon: &Arc<Daemon>,
+        s: &Arc<crate::state::Surface>,
+        mut after_paint: impl FnMut(),
+    ) -> (u64, u64, usize) {
+        crate::state::test_until_no_pty_output(s, "ADD-EMPTYDRAFT empty composer", || {
+            paint_prompt(s, "", "");
+            after_paint();
+            let count = emptydraft_two_ticks(daemon, s);
+            (count, s.pending_input.lock().unwrap().human, emptydraft_resets(daemon))
+        })
+    }
+
     #[test]
     fn emptydraft_idle_seat_stale_count_resets_on_an_empty_composer() {
         let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let pack = empty_pack_dir("ed-empty");
         let _env = QueueEnvGuard::set(&[("CYS_PACK_DIR", pack.to_str().unwrap()), ("CYS_QUEUE_QUIET_SECS", "1")]);
         let (daemon, s) = emptydraft_seat("ed-empty");
-        paint_prompt(&s, "", "");
-        assert_eq!(emptydraft_two_ticks(&daemon, &s), 0, "empty composer + quiet: the stale count must clear with an empty queue");
-        assert_eq!(s.pending_input.lock().unwrap().human, 0, "the human share clears too (cycle-agent reads it)");
-        assert_eq!(emptydraft_resets(&daemon), 1);
+        assert_eq!(
+            emptydraft_on_empty_composer(&daemon, &s, || ()),
+            (0, 0, 1),
+            "empty composer + quiet: the stale count and its human share (cycle-agent reads it) clear with an empty queue, \
+             one reset event · exited={} agent_backed={} screen={:?}",
+            s.exited.load(AtomicOrdering::Relaxed),
+            crate::alert_route::seat_is_agent_backed(&s),
+            s.parser.lock().unwrap().screen().contents().trim_end()
+        );
+    }
+
+    /// The same with start-up output forced over the first painted prompt — the Windows shape, on every OS.
+    #[test]
+    fn emptydraft_idle_reset_waits_out_output_printed_over_the_prompt() {
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let pack = empty_pack_dir("ed-late");
+        let _env = QueueEnvGuard::set(&[("CYS_PACK_DIR", pack.to_str().unwrap()), ("CYS_QUEUE_QUIET_SECS", "1")]);
+        let (daemon, s) = emptydraft_seat("ed-late");
+        let mut paints = 0;
+        let got = emptydraft_on_empty_composer(&daemon, &s, || {
+            paints += 1;
+            if paints == 1 {
+                s.output_gen.fetch_add(1, AtomicOrdering::AcqRel);
+                s.parser.lock().unwrap().process(b"\x1b[2J\x1b[H");
+                s.output_gen.fetch_add(1, AtomicOrdering::AcqRel);
+            }
+        });
+        assert!(paints >= 2, "the forced output must void the first window");
+        assert_eq!(got, (0, 0, 1));
     }
 
     /// The grey next-input suggestion (all dim) is not a draft (D1, measured platforms only).

@@ -1435,6 +1435,19 @@ jobs:
           [ $((ran + failed)) -eq 17 ] && [ "$skipped" -eq 8 ] || { echo "::error::Windows map counts changed (run $((ran + failed)) of 17, skipped $skipped of 8)"; exit 1; }
           [ "$failed" -eq 0 ]
 
+      # WIN-GATE-PROBE (0.15.2): measurement only. The role gate hook under Git Bash with native python: forbidden Write inputs of
+      #   1..300 KiB, mktemp working / failing, role from env, from the daemon (stub cys) and none. FACT lines report what an
+      #   exported variable over 32,767 characters does to the next program. BLOCKING by design: a restricted role whose forbidden
+      #   write passes (or a cell that cannot be judged) makes this job red, so the branch run is red and the tag waits for a
+      #   product fix. No-role rows are printed and never fail. `always()`: an earlier red must not skip the measurement.
+      - name: Role gate size probe (oversized hook input - Windows measurement - blocking)
+        if: always()
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          set -uo pipefail
+          PROBE_BASH="$(cygpath -w "$BASH")" python scripts/tests/win_gate_probe.py
+
       - name: Setup Bun (화면 검체용)
         uses: oven-sh/setup-bun@v2
 

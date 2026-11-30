@@ -44,7 +44,7 @@
 //   + resources/overseer_thresholds.json
 //   + round/RESTORE_CARD_TEMPLATE.md
 //   + skills/smart-work/SKILL.md
-// generated from : 1451bf37d399eb1acf336b694d40148cfe39b608
+// generated from : 92d4d9dee7764868d4a385493770921ce0e922fb
 
 /// `(rel, &[sha256 of that path's content in each prior release where it differed])`.
 /// Sorted by `rel`; [`prev_vendor_hashes`] relies on that for a binary search.

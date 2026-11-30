@@ -126,6 +126,19 @@ capgate_gated_role() {   # 게이트 대상 역할인가(캐시 권위 경계 ·
   return 1
 }
 
+# BYTES of the hook input, not characters: what one environment string can carry is counted in bytes (Linux) or in
+# UTF-16 units (Windows - never more than the bytes).  `local LC_ALL=C` ends with the function (bash 3.2 measured).
+capgate_input_bytes() {
+  local LC_ALL=C
+  _cg_inlen=${#CAPGATE_INPUT}
+}
+
+capgate_hold_cso() {   # the CSO's size hold: a deny with its reason and exit 0 (one refused call, never a dead seat)
+  echo "role-capability-gate: 임시 파일 생성 불가 + 대용량 입력(30,000바이트 초과) — 판정 불능이라 보류한다" >&2
+  printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"[CSO 능력 게이트] 훅 입력이 너무 커서(>30,000바이트) 임시 파일 없이는 판정할 수 없다 — 판정 불능은 통과가 아니다. 본문을 나눠 저장하거나 TMPDIR 쓰기 권한을 복구하라"}}'
+  exit 0
+}
+
 capgate_resolve_role() {
   CAPGATE_ROLE_SOURCE="none"
   CYS_SURFACE_ROLE_RESOLVED=""
@@ -315,8 +328,12 @@ else
     CAPGATE_INPUT_TMP="$CAPGATE_TMP_IN"
     export CAPGATE_INPUT_TMP
   else
+    # ★no temp file: the input rides the environment, and one environment string has a platform limit (Linux 131,072
+    #   bytes per string; Windows 32,767 characters per variable).  Exported here, before the role lookup, an oversized
+    #   input stopped every program of the lookup from starting: the role was lost and the call passed.  So it stays a
+    #   variable that is not exported until the size hold below has run (`unset` first: an inherited export would stay).
+    unset CAPGATE_INPUT
     CAPGATE_INPUT="$(cat)" || { echo "role-capability-gate: cannot read stdin" >&2; exit 0; }
-    export CAPGATE_INPUT
   fi
   # ★역할 해소는 **인터프리터 판정보다 먼저** 한다 — python 부재 분기가 역할을 알아야
   #   reviewer(fail-closed exit 2)와 CSO(fail-open 강등)를 가를 수 있다.
@@ -333,27 +350,36 @@ else
   #   못 한다(큰 쓰기를 막는 검사가 큰 쓰기 때문에 시작하지 못하는 구조 — 종전 결함의 재발).
   #   그 상태는 '판정 불능'이므로 게이트 대상 역할에서는 **보류(deny)** 로 접는다(좌석 사망이
   #   아니라 한 번의 거부 + 사유다). 비대상 역할은 종전대로 통과한다.
+  #   The limit is 30,000 BYTES: every shipped and CI platform carries that in one environment string.  Either role
+  #   candidate being restricted is enough, because over the limit the judge never sees the input.
   _cg_inlen=0
-  [ -n "${CAPGATE_INPUT:-}" ] && _cg_inlen=${#CAPGATE_INPUT}
-  if [ -z "${CAPGATE_TMP_IN:-}" ] && [ "$_cg_inlen" -gt 262144 ]; then
+  [ -n "${CAPGATE_INPUT:-}" ] && capgate_input_bytes
+  if [ -z "${CAPGATE_TMP_IN:-}" ] && [ "$_cg_inlen" -gt 30000 ]; then
     case "${CAPGATE_ROLE_ALT:-}" in   # 19b FIX 1 V2: an overseer candidate fails closed whatever the other one is
       overseer*)
-        echo "role-capability-gate: 임시 파일 생성 불가 + 대용량 입력 — 판정 불능(fail-closed · overseer 후보)" >&2
+        echo "role-capability-gate: 임시 파일 생성 불가 + 대용량 입력(30,000바이트 초과) — 판정 불능(fail-closed · overseer 후보)" >&2
         exit 2 ;;
       mgrloop-run*)   # S1-WIRING-MGRLOOP: the nightly run seat fails closed like the overseer (RULING-S1-MGRLOOP-01 point 1)
-        echo "role-capability-gate: no temp file and a big input - undecidable (fail-closed, a mgrloop-run candidate)" >&2
+        echo "role-capability-gate: no temp file and a big input (over 30,000 bytes) - undecidable (fail-closed, a mgrloop-run candidate)" >&2
         exit 2 ;;
     esac
     case "${CYS_SURFACE_ROLE:-}" in
       reviewer*|planner|planner-*|overseer*|mgrloop-run*)
-        echo "role-capability-gate: 임시 파일 생성 불가 + 대용량 입력 — 판정 불능(fail-closed)" >&2
+        echo "role-capability-gate: 임시 파일 생성 불가 + 대용량 입력(30,000바이트 초과) — 판정 불능(fail-closed)" >&2
         exit 2 ;;
-      cso*)
-        echo "role-capability-gate: 임시 파일 생성 불가 + 대용량 입력 — 판정 불능이라 보류한다" >&2
-        printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"[CSO 능력 게이트] 훅 입력이 너무 커서(>256KB) 임시 파일 없이는 판정할 수 없다 — 판정 불능은 통과가 아니다. 본문을 나눠 저장하거나 TMPDIR 쓰기 권한을 복구하라"}}'
-        exit 0 ;;
+      cso*) capgate_hold_cso ;;
+    esac
+    # the first candidate is unrestricted but the other one is not: held as well
+    case "${CAPGATE_ROLE_ALT:-}" in
+      reviewer*|planner|planner-*)
+        echo "role-capability-gate: 임시 파일 생성 불가 + 대용량 입력(30,000바이트 초과) — 판정 불능(fail-closed · reviewer/planner 후보)" >&2
+        exit 2 ;;
+      cso*) capgate_hold_cso ;;
     esac
   fi
+  # no temp file: only here does the input go into the environment.  A call with a restricted candidate and an oversized
+  # input left above; one with none (worker, master, no role) is judged as before.
+  [ -n "${CAPGATE_TMP_IN:-}" ] || export CAPGATE_INPUT
   if [ -z "${CYS_PY:-}" ]; then
     [ -n "${CAPGATE_TMP_IN:-}" ] && rm -f "$CAPGATE_TMP_IN" 2>/dev/null
     case "${CAPGATE_ROLE_ALT:-}" in   # 19b FIX 1 V2: an overseer candidate fails closed whatever the other one is

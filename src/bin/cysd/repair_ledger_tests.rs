@@ -4245,28 +4245,35 @@ fn winrepair_w2_expired_unapplied_is_ended_by_a_new_begin() {
 fn winrepair_w2_expired_but_not_endable_still_blocks_and_nothing_is_ended() {
     let w = seat(3, "worker");
     let other = seat(13, "worker-3");
-    let r = rig("wr-w2-edited");
-    let clean = opened(&r, false, &w, &["bin/a.py"]);
-    let edited = opened(&r, false, &w, &["hooks/h.sh", "bin/c.py"]);
-    std::fs::write(r.pack.join("bin/c.py"), b"print('half done')\n").unwrap();
-    let e = open_on(&r, false, after_expiry(), &other, &["bin/a.py", "bin/c.py"]).unwrap_err();
-    assert_eq!(e.code, "repair_precondition");
-    assert!(
-        e.message.contains(&edited) && e.message.contains("BJ5"),
-        "{}",
-        e.message
-    );
-    for id in [&clean, &edited] {
-        assert_eq!(r.record_of(id).state, RepairState::InProgress, "{id}");
+    // Where a boot-critical submit is held (`windows = true` here, and every host but macOS) a bundle mixing the two
+    // kinds is refused at `begin` (W3), so each repair below holds one kind there.
+    for windows in [true, false] {
+        let held = cys::repair::platform::boot_critical_held(windows);
+        let edited_files: &[&str] = if held { &["bin/c.py"] } else { &["hooks/h.sh", "bin/c.py"] };
+        let over_pending: &[&str] = if held { &["hooks/h.sh", "hooks/new.sh"] } else { &["hooks/h.sh", "bin/a.py"] };
+        let r = rig("wr-w2-edited");
+        let clean = opened(&r, windows, &w, &["bin/a.py"]);
+        let edited = opened(&r, windows, &w, edited_files);
+        std::fs::write(r.pack.join("bin/c.py"), b"print('half done')\n").unwrap();
+        let e = open_on(&r, windows, after_expiry(), &other, &["bin/a.py", "bin/c.py"]).unwrap_err();
+        assert_eq!(e.code, "repair_precondition");
+        assert!(
+            e.message.contains(&edited) && e.message.contains("BJ5"),
+            "windows={windows}: {}",
+            e.message
+        );
+        for id in [&clean, &edited] {
+            assert_eq!(r.record_of(id).state, RepairState::InProgress, "{id}");
+        }
+        assert_eq!(ledger::list_ids_in(&r.root).len(), 2);
+        let r = rig("wr-w2-pending");
+        let (id, mut rec) = awaiting_approval(&r, false);
+        rec.pending_request = Some(("fp-pending".into(), after_expiry() + 600.0));
+        ledger::write_record_in(&r.root, &rec).unwrap();
+        let e = open_on(&r, windows, after_expiry(), &other, over_pending).unwrap_err();
+        assert!(e.message.contains(&id), "windows={windows}: {}", e.message);
+        assert_eq!(r.record_of(&id).state, RepairState::AwaitingApproval);
     }
-    assert_eq!(ledger::list_ids_in(&r.root).len(), 2);
-    let r = rig("wr-w2-pending");
-    let (id, mut rec) = awaiting_approval(&r, false);
-    rec.pending_request = Some(("fp-pending".into(), after_expiry() + 600.0));
-    ledger::write_record_in(&r.root, &rec).unwrap();
-    let e = open_on(&r, false, after_expiry(), &other, &["hooks/h.sh", "bin/a.py"]).unwrap_err();
-    assert!(e.message.contains(&id), "{}", e.message);
-    assert_eq!(r.record_of(&id).state, RepairState::AwaitingApproval);
 }
 
 /// W3: where a boot-critical submit is held, a bundle mixing boot-critical and ordinary files is
@@ -5751,12 +5758,15 @@ fn k2_begin_refuses_a_file_outside_the_pack_by_name() {
         assert!(e.message.contains(&want) && e.message.contains("수리는 팩 파일만"), "{e:?}");
     }
     // an absolute path and a `..` path: the same sentence, the typed path named
-    for typed in [want.clone(), "../elsewhere/bin/out.py".to_string()] {
+    // (the third entry gives every OS the shape of a Windows absolute path)
+    let windows_shaped = r"C:\work\elsewhere\bin/out.py".to_string();
+    for typed in [want.clone(), "../elsewhere/bin/out.py".to_string(), windows_shaped] {
         let e = r
             .call(T0, &w, "begin", json!({"trigger": "owner_order", "files": [typed], "cwd": outside}))
             .unwrap_err();
         assert_eq!(e.code, "invalid_params", "{e:?}");
-        assert!(e.message.contains(&typed) && e.message.contains("수리는 팩 파일만"), "{e:?}");
+        // the path rule quotes the typed path Debug-style: a Windows path shows its backslashes doubled
+        assert!(e.message.contains(&format!("{typed:?}")) && e.message.contains("수리는 팩 파일만"), "{e:?}");
     }
     let l = r.call(T0, &human(), "list", json!({})).unwrap();
     assert!(l["repairs"].as_array().unwrap().is_empty(), "{l}");

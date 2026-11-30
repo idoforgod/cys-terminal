@@ -249,6 +249,12 @@ class _HookEnv(unittest.TestCase):
                            capture_output=True, text=True, timeout=90)
         return HookRun(r.returncode, r.stdout, r.stderr)
 
+    def assertHeld(self, r, what):
+        """DENIED on either road of the shell's size hold: exit 2, or exit 0 WITH the deny JSON.  A bare exit 0 lets the
+        tool run and must be red; so must any other exit (a non-blocking hook error lets the tool run too)."""
+        self.assertTrue(r.rc == 2 or (r.rc == 0 and r.denied),
+                        "%s: NOT denied: rc=%d out=%r err=%r" % (what, r.rc, r.out[:300], r.err[-300:]))
+
 
 class HookRoleResolution(_HookEnv):
     """역할 해소·캐시 — self-test 가 건드리지 못하는 층."""
@@ -391,6 +397,152 @@ class HookDegradation(_HookEnv):
         r = self.run_hook("Bash", {"command": "cys status --json"}, CYS_ROLE="cso")
         self.assertEqual(r.rc, 0)
         self.assertEqual(r.out.strip(), "", "허용인데 stdout 에 출력이 있다: %r" % r.out)
+
+
+class NoTempLargeInput(_HookEnv):
+    """LINUX-GATE2 (0.15.2): the no-temp road.  There the input rides the environment, and one environment string has a
+    platform limit (Linux 131,072 bytes per string; Windows 32,767 characters per variable; macOS ARG_MAX 1 MiB in all).
+    Exported before the role lookup, an oversized input stopped every external command of the lookup from starting, and a
+    judge that cannot start passes the call.  The size hold now runs on a variable that is not exported: over 30,000 BYTES
+    every restricted candidate is held with nothing exported; a seat with no restricted candidate is judged as before."""
+
+    LIMIT = 30000
+    BIG = 1200000                       # over macOS ARG_MAX and over Linux's per-string cap: a real failing exec on both
+    SIZE_WORD = "30,000"                # in the CSO's hold reason
+    HELD_ERR = "30,000"                 # in the stderr line of every size hold
+
+    def setUp(self):
+        super().setUp()
+        farm = self.root / "nomktemp"
+        farm.mkdir()
+        link_tool_farm(farm, lambda n: n != "mktemp")
+        self.path = os.pathsep.join([str(self.fakebin), str(farm)])
+
+    def write(self, size=40000, target="/nonexistent-repo/a.rs", **env):
+        return self.run_hook("Write", {"file_path": target, "content": "x" * size}, PATH=self.path, **env)
+
+    def assertSizeHeld(self, r, role, what):
+        """The size hold's own two outcomes, not the judge's deny: cso = exit 0 + deny JSON that names the limit; every
+        other restricted role = exit 2."""
+        if role.startswith("cso"):
+            self.assertEqual(r.rc, 0, "%s: rc=%d err=%r" % (what, r.rc, r.err[-300:]))
+            self.assertTrue(r.denied, "%s: no deny JSON: out=%r err=%r" % (what, r.out[:300], r.err[-300:]))
+            self.assertIn(self.SIZE_WORD, r.reason, "%s: not the size hold: %r" % (what, r.reason[:200]))
+        else:
+            self.assertEqual(r.rc, 2, "%s: not held: rc=%d out=%r err=%r" % (what, r.rc, r.out[:200], r.err[-300:]))
+        self.assertIn(self.HELD_ERR, r.err, "%s: not the size hold: %r" % (what, r.err[-300:]))
+
+    def test_env_role_over_the_limit_is_held(self):
+        for role in ("cso", "reviewer-codex", "planner", "overseer", "mgrloop-run-fresh-1"):
+            with self.subTest(role=role):
+                self.assertSizeHeld(self.write(CYS_ROLE=role), role, "env role %s, 40,000 bytes" % role)
+
+    def test_a_role_only_the_daemon_knows_is_held_at_every_size(self):
+        """No CYS_ROLE: the lookup is the only source of the role, so it must still be able to start a program."""
+        for role in ("cso", "reviewer-codex", "overseer"):
+            for size in (200000, self.BIG):
+                with self.subTest(role=role, size=size):
+                    self.fake_cys(role=role)
+                    r = self.write(size, CYS_SURFACE_ID="7")
+                    self.assertSizeHeld(r, role, "daemon role %s, %d bytes" % (role, size))
+
+    def test_a_role_only_the_cache_knows_is_held(self):
+        for role in ("cso", "reviewer-codex", "overseer"):
+            with self.subTest(role=role):
+                self.fake_cys(role="", rc=3)
+                self.plant_cache(role)
+                r = self.write(self.BIG, CYS_SURFACE_ID="7")
+                self.assertSizeHeld(r, role, "cached role %s, lookup failed" % role)
+
+    def test_a_restricted_candidate_on_either_side_is_held(self):
+        """The lookup failed and the env and the cache disagree: one restricted candidate is enough, whichever it is."""
+        for env_role, cached, holder in (("worker", "reviewer-codex", "reviewer-codex"), ("worker", "planner", "planner"),
+                                         ("worker", "cso", "cso"), ("cso", "overseer", "overseer"),
+                                         ("master", "mgrloop-run-fresh-1", "mgrloop-run-fresh-1"),
+                                         ("cso", "reviewer-codex", "cso"), ("reviewer-codex", "cso", "reviewer-codex")):
+            with self.subTest(env=env_role, cached=cached):
+                self.fake_cys(role="", rc=3)
+                self.plant_cache(cached)
+                r = self.write(CYS_ROLE=env_role, CYS_SURFACE_ID="7")
+                self.assertSizeHeld(r, holder, "env %s | cache %s" % (env_role, cached))
+
+    def test_under_the_limit_the_judge_decides(self):
+        todo = str(self.home / ".cys" / "state" / "cso" / "note.md")
+        for role, allowed in (("cso", todo), ("reviewer-codex", "/tmp/review-notes.md"), ("overseer", None)):
+            with self.subTest(role=role, cell="forbidden"):
+                r = self.write(20000, CYS_ROLE=role)
+                self.assertEqual(r.rc, 0, "rc=%d %r" % (r.rc, r.err[-300:]))
+                self.assertTrue(r.denied, "a forbidden write passed: %r %r" % (r.out[:200], r.err[-300:]))
+                self.assertNotIn(self.HELD_ERR, r.err, "held by size, not judged")
+            if allowed:
+                with self.subTest(role=role, cell="allowed"):
+                    r = self.write(20000, target=allowed, CYS_ROLE=role)
+                    self.assertEqual((r.rc, r.out.strip()), (0, ""), "an allowed write was stopped: %r %r" % (r.out[:300], r.err[-300:]))
+
+    def _payload_of(self, size, role="reviewer-codex"):
+        """A Write whose whole hook input is exactly `size` bytes (the harness serialises it the same way as run_hook)."""
+        def doc(n):
+            return json.dumps({"session_id": "s-1", "tool_name": "Write",
+                               "tool_input": {"file_path": "/nonexistent-repo/a.rs", "content": "x" * n}})
+        n = size - len(doc(0))
+        self.assertEqual(len(doc(n)), size)
+        return "x" * n
+
+    def test_the_limit_is_exact(self):
+        for size, held in ((self.LIMIT, False), (self.LIMIT + 1, True)):
+            with self.subTest(size=size):
+                r = self.run_hook("Write", {"file_path": "/nonexistent-repo/a.rs", "content": self._payload_of(size)},
+                                  PATH=self.path, CYS_ROLE="reviewer-codex")
+                if held:
+                    self.assertSizeHeld(r, "reviewer-codex", "%d bytes" % size)
+                else:
+                    self.assertEqual((r.rc, r.denied), (0, True), "not judged at the limit: rc=%d %r" % (r.rc, r.err[-300:]))
+
+    def test_the_limit_counts_bytes_not_characters(self):
+        """11,000 Hangul characters are 33,000 bytes: under a UTF-8 locale a character count would judge them."""
+        for loc in ("en_US.UTF-8", "C.UTF-8"):
+            probe = subprocess.run([SH, "-c", 'x="$1"; printf %s "${#x}"', "_", "\uac00"],
+                                   env={"LC_ALL": loc, "PATH": "/usr/bin:/bin"}, capture_output=True, text=True, timeout=30)
+            if probe.stdout == "1":
+                break
+        else:
+            self.skipTest("no UTF-8 locale counts characters here: bytes and characters cannot be told apart")
+        payload = json.dumps({"session_id": "s-1", "tool_name": "Write",
+                              "tool_input": {"file_path": "/nonexistent-repo/a.rs", "content": "\uac00" * 11000}},
+                             ensure_ascii=False).encode("utf-8")
+        self.assertTrue(len(payload) > self.LIMIT > len(payload.decode("utf-8")), "the specimen does not discriminate")
+        env = dict(self.env, PATH=self.path, CYS_ROLE="reviewer-codex", LC_ALL=loc)
+        r = subprocess.run([SH, str(HOOK)], input=payload, env=env, capture_output=True, timeout=90)
+        self.assertEqual(r.returncode, 2, "counted characters, not bytes: rc=%d out=%r err=%r"
+                         % (r.returncode, r.stdout[:200], r.stderr[-300:]))
+
+    def test_a_seat_with_no_restricted_candidate_is_judged_as_before(self):
+        """Unchanged: worker / master / an unresolved role over the limit are not held, and the judge still receives the
+        input (an input it cannot read would be reported as a degraded gate)."""
+        for what, env, daemon in (("env worker", {"CYS_ROLE": "worker"}, None),
+                                  ("daemon master", {"CYS_SURFACE_ID": "7"}, ("master", 0)),
+                                  ("unresolved", {"CYS_SURFACE_ID": "7"}, ("", 3))):
+            with self.subTest(what):
+                if daemon:
+                    self.fake_cys(role=daemon[0], rc=daemon[1])
+                r = self.write(**env)
+                self.assertEqual((r.rc, r.out.strip()), (0, ""), "%s: rc=%d %r %r" % (what, r.rc, r.out[:200], r.err[-300:]))
+                self.assertNotIn("게이트 강등", r.err, "%s: the judge did not receive the input" % what)
+                self.assertNotIn(self.HELD_ERR, r.err, "%s: held" % what)
+
+    def test_the_two_road_check_is_not_satisfied_by_a_pass(self):
+        """Control for assertHeld: every shape that lets the tool run is red."""
+        deny = '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"r"}}'
+        allow = deny.replace('"deny"', '"allow"')
+        warn = '{"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":"w"}}'
+        for what, bad in (("bare exit 0", HookRun(0, "", "")), ("exit 0, allow JSON", HookRun(0, allow, "")),
+                          ("exit 0, warning JSON", HookRun(0, warn, "")), ("exit 0, two objects", HookRun(0, warn + "\n" + deny, "")),
+                          ("exit 1 with a deny JSON", HookRun(1, deny, "")), ("exit 126", HookRun(126, "", ""))):
+            with self.subTest(what):
+                with self.assertRaises(AssertionError):
+                    self.assertHeld(bad, what)
+        self.assertHeld(HookRun(2, "", ""), "exit 2")
+        self.assertHeld(HookRun(0, deny + "\n", ""), "exit 0 with a deny JSON")
 
 
 class HookBudgetCounter(_HookEnv):
@@ -2258,12 +2410,12 @@ class OverseerGate(_HookEnv):
         self.plant_cache("overseer")
         r = self.run_hook("Bash", {"command": "ls"}, CYS_ROLE="cso", CYS_SURFACE_ID="7", PATH=str(d), CYS_PY="")
         self.assertEqual(r.rc, 2, "ambiguous overseer|cso without python is not fail-closed: rc=%d %r %r" % (r.rc, r.out, r.err))
-        # the same with python but no mktemp and a > 256 KB input (the shell's big-input branch), and with an unreadable input
-        # (the judge's undecidable branch): an overseer candidate fails closed (exit 2), never the CSO's degrade (exit 0)
+        # the same with python but no mktemp and an input over the shell's size limit (its big-input hold), and with an
+        # unreadable input (the judge's undecidable branch): an overseer candidate is denied, never the CSO's degrade
         os.unlink(d / "mktemp")
         r = self.run_hook("Write", {"file_path": "/nonexistent-repo/a.rs", "content": "x" * 300000},
                           CYS_ROLE="cso", CYS_SURFACE_ID="7", PATH=str(d))
-        self.assertEqual(r.rc, 2, "ambiguous overseer|cso with a big input and no mktemp is not fail-closed: rc=%d %r" % (r.rc, r.err))
+        self.assertHeld(r, "ambiguous overseer|cso with a big input and no mktemp")
         self.fake_cys(role="", rc=3)
         self.plant_cache("overseer")
         HookInputHandoff._destroy_input(self)
@@ -2585,7 +2737,7 @@ class MgrloopRunGate(_HookEnv):
         os.unlink(d / "mktemp")
         r = self.run_hook("Write", {"file_path": "/nonexistent-repo/a.rs", "content": "x" * 300000},
                           CYS_ROLE="cso", CYS_SURFACE_ID="7", PATH=str(d))
-        self.assertEqual(r.rc, 2, "ambiguous mgrloop-run|cso, big input, no mktemp is not fail-closed: rc=%d %r" % (r.rc, r.err))
+        self.assertHeld(r, "ambiguous mgrloop-run|cso, big input, no mktemp")
         self.fake_cys(role="", rc=3)
         self.plant_cache(self.ROLE)
         HookInputHandoff._destroy_input(self)
