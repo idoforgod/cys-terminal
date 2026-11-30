@@ -35008,7 +35008,7 @@ mod h_machine_hold_tests {
     /// ★(0.14.56 · PKG1-M1) 92 -> **103**: class C +11 recorder-seat specimens of the `authoritative` hold axis (`pkg1_*`:
     /// agent_queue_tests 2 · boot_supervisor 2 · channels 1 · handlers 2 · schedule 4). Renamed `_of_103` (the CI comment too).
     #[test]
-    fn r2f_dm_windows_ignore_attributes_are_exactly_the_decided_set_of_103() {
+    fn r2f_dm_windows_ignore_attributes_are_exactly_the_decided_set_of_104() {
         const REASON_A: &str = "S21 제출 정착·창 위 CR 보류는 유닉스 한정(send_settle_applies)";
         const REASON_B: &str = "윈도우 기본 H 마스크는 draft 축을 끈다(hold_axes_default(true)) — 이 검체는 유닉스 기본(draft 축) 동작을 본다";
         const REASON_C: &str = "좌석 명령이 POSIX 셸 문법";
@@ -35137,6 +35137,8 @@ mod h_machine_hold_tests {
             ("schedule", "pkg1_s5_jammed_job_lapses_after_the_bound_with_one_event", 'C'),
             ("schedule", "pkg1_s5b_the_oldest_authoritative_entry_governs_the_bound", 'C'),
             ("schedule", "pkg1_s7_the_monotonic_insertion_age_governs_not_the_wall_clock", 'C'),
+            // (0.15.2 WIN-WP17) class C +1: the late start-up output specimen runs a POSIX shell seat command.
+            ("agent_queue_tests", "wp17_r2_upper_draft_waits_out_start_up_output_before_painting", 'C'),
         ];
         let needle = concat!("#[cfg_attr(not(unix), ", "ignore = \"");
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/bin/cysd");
@@ -35166,9 +35168,9 @@ mod h_machine_hold_tests {
         want_sorted.sort();
         let missing: Vec<_> = got.iter().filter(|entry| !want_sorted.contains(entry)).collect();
         let extra: Vec<_> = want_sorted.iter().filter(|entry| !got.contains(entry)).collect();
-        assert_eq!(want.len(), 103, "union registry must contain 103 entries; missing={missing:?}; extra={extra:?}");
-        assert_eq!(got.len(), 103, "윈도우 `ignore` 가 {}건이다(결정 103건) — 새로 더했거나 뺐다: {got:?}", got.len());
-        assert_eq!(got, want_sorted, "윈도우 `ignore` 집합이 결정한 103건과 다르다 — 목록과 `ignore` 사유를 함께 고쳐라");
+        assert_eq!(want.len(), 104, "union registry must contain 104 entries; missing={missing:?}; extra={extra:?}");
+        assert_eq!(got.len(), 104, "윈도우 `ignore` 가 {}건이다(결정 104건) — 새로 더했거나 뺐다: {got:?}", got.len());
+        assert_eq!(got, want_sorted, "윈도우 `ignore` 집합이 결정한 104건과 다르다 — 목록과 `ignore` 사유를 함께 고쳐라");
     }
 }
 
