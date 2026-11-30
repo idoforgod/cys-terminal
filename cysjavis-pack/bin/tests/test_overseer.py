@@ -218,7 +218,7 @@ class Lane:
         if now is not None:
             e["OVERSEER_NOW"] = iso(now)
         e.update(extra or {})
-        return e
+        return {k: v for k, v in e.items() if v is not None}          # extra={"NAME": None} = the variable is unset
 
     def run(self, *args, now=None, extra=None):
         p = subprocess.run([sys.executable, "-I", "-B", SCRIPT] + [str(a) for a in args], env=self.env(now, extra),
@@ -1730,6 +1730,41 @@ def b19_tgt_read_tail():
         shutil.rmtree(td, ignore_errors=True)
 
 
+def refl_f7_base_lane():
+    """REFL F7: a command job of the BASE daemon carries no CYS_SOCKET (ctxstore/lane_key.lane_args_from_env) - the round
+    must still read the base state folder (~/.local/state/cys) and raise the waiting head."""
+    for label, sockval in (("unset", None), ("empty", "")):
+        L = Lane()
+        try:
+            home = os.path.join(L.root, "home")
+            state, pack = os.path.join(home, ".local", "state", "cys"), os.path.join(home, ".cys", "pack")
+            L.db.close()
+            os.makedirs(os.path.dirname(state))
+            os.makedirs(os.path.dirname(pack))
+            os.rename(L.state, state)
+            os.rename(L.pack, pack)
+            L.state, L.pack, L.ov = state, pack, os.path.join(pack, "round", "overseer")
+            L.sock = L.base_sock = os.path.join(state, "cys.sock")
+            L.db = sqlite3.connect(os.path.join(state, "analytics.db"))
+            deaf_head_lane(L, None)
+            x_pending(L)
+            rc, out = L.run("round", "--queue-file", L.qf, now=T("10:40"),
+                            extra={"HOME": home, "CYS_SOCKET": sockval, "CYS_PACK_DIR": None})
+            screen = []
+            d = os.path.join(L.ov, "owner-screen")
+            for f in sorted(os.listdir(d)) if os.path.isdir(d) else []:
+                if f.endswith(".jsonl"):
+                    screen += L.jl(os.path.join(d, f))
+            found = [f for f in L.fin() if f.get("seat") == "master"]
+            check("REFL-F7 CYS_SOCKET %s: the base state folder is found and the waiting head is raised" % label,
+                  rc == 0 and bool(found), (rc, out[-300:], [f.get("seat") for f in L.fin()]))
+            check("REFL-F7 CYS_SOCKET %s: single-lane route - the finding is on the owner's screen file, no other socket is queued"
+                  % label, any("master" in x.get("line", "") for x in screen) and all(q.get("socket") == L.base_sock for q in L.queue()),
+                  ([x.get("line", "")[:160] for x in screen], [q.get("socket") for q in L.queue()]))
+        finally:
+            L.close()
+
+
 def main():
     # ---------------------------------------------------------------- P1 S1 deaf head
     L = Lane()
@@ -2352,6 +2387,7 @@ def main():
     safeio_p3()
     safeio_fix1()
     safeio_fix1_close()
+    refl_f7_base_lane()
 
     if FAILS:
         print("FAILED %d: %s" % (len(FAILS), ", ".join(FAILS)))

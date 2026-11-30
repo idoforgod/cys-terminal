@@ -961,8 +961,8 @@ pub const CENSUS_PINS: &[(&str, &str, &str, &str, usize, &str)] = &[
         "pin",
         "",
         "",
-        6353,
-        "4716340b6787da3b4acba00a299143bfa8f8d01bf456ee825b57d01a4d94d95d",
+        6470,
+        "3c2b5ed1a85067b61e80f99a5d7abf872640b1f390cab9a6eac6423cf493a490",
     ),
     (
         "hooks/_lib.sh",

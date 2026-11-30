@@ -105,6 +105,8 @@ command -v cys_lane_redirect >/dev/null 2>&1 && cys_lane_redirect "$@"
 |---|---|---|
 | `session-start.sh` | SessionStart | 역할 지침·soul 주입, 역할 미지정 세션엔 부트 안내 |
 | `inject-context.sh` | SessionStart | 작업기억(SESSION_STATE)·스냅샷·체크리스트 주입, 동일 cwd 세션 경고 |
+| `inject-work-map.sh` | SessionStart | 작업 지도(WORK MAP) 블록 출력 — 역할 좌석만, 실패해도 세션 시작을 막지 않음 |
+| `owner-orders.sh` | SessionStart·UserPromptSubmit·Stop | 오너 지시 장부 — 입력을 그대로 적고, 세션 시작 때만 열린 지시 목록을 출력 |
 | `role-bootstrap.sh` | UserPromptSubmit | 마스터 선언 감지 → 결정론 부트스트랩 발화 |
 | `memory-trigger-inject.sh` | UserPromptSubmit | 기억 트리거 주입 래퍼(라이브 배선 승인 대상) |
 | `pre-dispatch.sh` | PreToolUse | 단일 디스패처 — 아래 PreToolUse 게이트들을 한 번에 태운다 |

@@ -26,6 +26,7 @@
       python3 cysjavis-pack/bin/tests/test_capgate_hook_shell.py
 """
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -94,6 +95,24 @@ def sock_id(env):
     if len(s.encode("utf-8")) > 512 or "\n" in s or "\r" in s:
         return ""
     return s
+
+
+def _no_python(name):
+    return not (name.startswith("python") or name == "py")      # the names `cys_resolve_py` (_lib.sh) looks for
+
+
+def link_tool_farm(dest, keep, src_dirs=("/bin", "/usr/bin")):
+    """Link every tool of `src_dirs` that `keep(name)` accepts into `dest`, a one-directory PATH.
+
+    The directories may share names: on a merged-/usr Linux /bin IS /usr/bin.  As in a PATH search, the first directory with a
+    usable entry wins: a name the farm already holds is left alone (`lexists` asks about the entry itself; `exists` follows the
+    link and calls a dangling one absent), and a source that resolves to nothing is not linked, so a later directory can
+    still supply that tool."""
+    for src_dir in src_dirs:
+        for n in os.listdir(src_dir):
+            src, dst = os.path.join(src_dir, n), Path(dest) / n
+            if keep(n) and not os.path.lexists(dst) and os.path.exists(src):
+                os.symlink(src, dst)
 
 
 class HookRun(object):
@@ -2030,6 +2049,43 @@ class CsoRepairAllowlistMutationControl(_HookEnv):
                         "the mutated hook still allowed `repair report` — the control is blind")
 
 
+@unittest.skipIf(os.name == "nt", "POSIX tool farm (symlinks); no Windows lane runs this file")
+class ToolFarmSharedNames(unittest.TestCase):
+    """The tool farm of the python-less / mktemp-less cells, fed directories that share names. On Ubuntu /bin is a link to
+    /usr/bin, and a dangling link there (grub-ntldr-img on the CI runner) stopped all three farms with FileExistsError."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="capgate-farm-")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.farm = self.root / "farm"
+        self.farm.mkdir()
+
+    def tools(self, rel, *names):
+        d = self.root / rel
+        d.mkdir(parents=True, exist_ok=True)
+        for n in names:
+            (d / n).write_text(rel, encoding="utf-8")          # the content says which directory a farm entry came from
+        return d
+
+    def listed(self):
+        return {n: (self.farm / n).read_text(encoding="utf-8") for n in sorted(os.listdir(self.farm))}
+
+    def test_merged_usr_with_a_dangling_link(self):
+        usr = self.tools("usr/bin", "tool", "python3", "py")
+        os.symlink("../lib/gone/grub-ntldr-img", usr / "grub-ntldr-img")
+        os.symlink("usr/bin", self.root / "bin")
+        link_tool_farm(self.farm, _no_python, (str(self.root / "bin"), str(usr)))
+        self.assertEqual(self.listed(), {"tool": "usr/bin"})
+
+    def test_two_directories_the_first_usable_entry_wins(self):
+        first = self.tools("first", "same", "only-first")
+        second = self.tools("second", "same", "broken", "only-second", "python3", "py")
+        os.symlink("gone", first / "broken")
+        link_tool_farm(self.farm, _no_python, (str(first), str(second)))
+        self.assertEqual(self.listed(), {"broken": "second", "only-first": "first", "only-second": "second", "same": "first"})
+
+
 class OverseerGate(_HookEnv):
     """S1-SUPERVISOR 19b (HANDOVER-19b.md item 2 / item 6 T1-T4): the overseer seat (role "overseer*") is fail-closed: Read /
     Grep / Glob, and Bash ONLY for its twin's read verbs (rows, show, ledger, grade) run as `python3 -I -B <pack>/bin/
@@ -2196,10 +2252,7 @@ class OverseerGate(_HookEnv):
         HookDegradation._nopython_bin(self)                    # its env reset; the PATH below is a realistic one
         d = self.root / "nopy-full"                             # every /bin, /usr/bin tool except python (the resolver's tools)
         d.mkdir()
-        for src_dir in ("/bin", "/usr/bin"):
-            for n in os.listdir(src_dir):
-                if not n.startswith("python") and not (d / n).exists():
-                    os.symlink(os.path.join(src_dir, n), d / n)
+        link_tool_farm(d, _no_python)
         self.fake_cys(role="", rc=3)
         os.symlink(self.fakebin / "cys", d / "cys")
         self.plant_cache("overseer")
@@ -2500,10 +2553,7 @@ class MgrloopRunGate(_HookEnv):
         self.assertEqual(r.rc, 2, "the mgrloop-run gate is not fail-closed without python: rc=%d %r" % (r.rc, r.err))
         d2 = self.root / "nomktemp"                             # python present, no mktemp, a > 256 KB input, the role from env
         d2.mkdir()
-        for src_dir in ("/bin", "/usr/bin"):
-            for n in os.listdir(src_dir):
-                if n != "mktemp" and not (d2 / n).exists():
-                    os.symlink(os.path.join(src_dir, n), d2 / n)
+        link_tool_farm(d2, lambda n: n != "mktemp")
         r = self.run_hook("Write", {"file_path": "/nonexistent-repo/a.rs", "content": "x" * 300000},
                           CYS_ROLE=self.ROLE, PATH=str(d2))
         self.assertEqual(r.rc, 2, "the mgrloop-run gate, big input and no mktemp, is not fail-closed: rc=%d %r" % (r.rc, r.err))
@@ -2526,10 +2576,7 @@ class MgrloopRunGate(_HookEnv):
         HookDegradation._nopython_bin(self)
         d = self.root / "nopy-full"
         d.mkdir()
-        for src_dir in ("/bin", "/usr/bin"):
-            for n in os.listdir(src_dir):
-                if not n.startswith("python") and not (d / n).exists():
-                    os.symlink(os.path.join(src_dir, n), d / n)
+        link_tool_farm(d, _no_python)
         self.fake_cys(role="", rc=3)
         os.symlink(self.fakebin / "cys", d / "cys")
         self.plant_cache(self.ROLE)
@@ -2665,6 +2712,128 @@ class ShellDivergenceGate(_HookEnv):
                                capture_output=True, timeout=60, stdin=subprocess.DEVNULL)
                 with self.subTest(shell=sh[0], cmd=cmd):
                     self.assertEqual(sorted(os.listdir(str(d))), [], "a file appeared")
+
+
+class RestoreCardForms(_HookEnv):
+    """REFL F4 / F5 (0.15.2): a restricted seat (cso, reviewer*, planner) can run the ordered restore-card template / check /
+    save at cycle time - the body of the QUOTED heredoc is the tool's stdin data, never judged as shell. Only those exact forms
+    on the seat's OWN card are new; every other spelling is judged as before, and the installed tool's save / check in any other
+    spelling is refused for a reviewer / planner (save writes the file --file names)."""
+
+    ROLES = ("cso", "reviewer-codex", "reviewer-gemini", "planner")
+    TOOL = 'python3 "${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_restore_card.py"'
+    BODY = "### 1 Goal (x)\n- run `id` $(date) later (not now) # note ; rm -rf /x > /y\n"
+
+    def _verdicts(self, role, cells, background=False):
+        self.fake_cys(role=role)
+        for name, cmd in cells:
+            ti = {"command": cmd}
+            if background:
+                ti["run_in_background"] = True
+            r = self.run_hook("Bash", ti, CYS_ROLE=role)
+            yield name, ("deny" if (r.denied or r.rc == 2) else "allow"), r
+
+    def _forms(self, role):
+        own = str(self.pack / "round" / (role.upper().replace("-", "_") + "_TODO.md"))
+        save = "%s save --file %s " % (self.TOOL, own)
+        hd = "<<'CARD'\n%sCARD" % self.BODY
+        return own, save, hd
+
+    def test_the_ordered_forms_are_allowed(self):
+        for role in self.ROLES:
+            own, save, hd = self._forms(role)
+            cells = [
+                ("template", self.TOOL + " template"),
+                ("check", "%s check --file %s" % (self.TOOL, own)),
+                ("check, print form", '%s check --file %s; echo "rc=$?"' % (self.TOOL, own)),
+                ("save, parens in the body", save + hd),
+                ("save, trailing newline", save + hd + "\n"),
+                ("save, double-quoted tag", save + '<<"CARD"\n(x)\nCARD'),
+                ("save, quoted path", "%s save --file '%s' %s" % (self.TOOL, own, hd)),
+                ("save, double-quoted path", '%s save --file "%s" %s' % (self.TOOL, own, hd)),
+                ("save, -I -B and $CYS_PACK_DIR", 'python3 -I -B "$CYS_PACK_DIR/bin/javis_restore_card.py" save --file '
+                 '"$CYS_PACK_DIR/round/%s" %s' % (os.path.basename(own), hd)),
+            ]
+            for name, got, r in self._verdicts(role, cells):
+                with self.subTest(role=role, cell=name):
+                    self.assertEqual("allow", got, r.reason)
+
+    def test_the_bypass_cells_stay_denied(self):
+        far = str(self.root / "far.md")
+        for role in self.ROLES:
+            own, save, hd = self._forms(role)
+            other = str(self.pack / "round" / "WORKER_TODO.md")
+            cells = [
+                ("substitution outside the heredoc", '%s save --file "$(echo %s)" %s' % (self.TOOL, own, hd)),
+                ("substitution as an extra word", "%s$(touch %s) %s" % (save, far, hd)),
+                ("unquoted heredoc", save + "<<CARD\n### (x) $(touch %s)\nCARD" % far),
+                ("second command after the heredoc", save + hd + "\ntouch " + far),
+                ("early tag line", save + "<<'CARD'\nx\nCARD\ntouch %s\nCARD" % far),
+                ("command on the heredoc line", save + "<<'CARD' ; touch %s\nx\nCARD" % far),
+                ("commented heredoc", save + "# <<'CARD'\ntouch %s\n#\nCARD" % far),
+                ("tag line with a trailing blank", save + "<<'CARD'\nx\nCARD \ntouch %s" % far),
+                ("two heredocs", save + "<<'A' <<'CARD'\n(x)\nA\ntouch %s\nCARD" % far),
+                ("NUL byte", save + "<<'CARD'\nx\nCA\x00RD\ntouch %s\nCARD" % far),
+                ("carriage return", save + "<<'CARD'\r\n(x)\r\nCARD"),
+                ("another script name", save.replace("javis_restore_card.py", "javis_other.py") + hd),
+                ("another script suffix", save.replace('javis_restore_card.py"', 'javis_restore_card.py.x"') + hd),
+                ("a copy outside the pack", save.replace("${CYS_PACK_DIR:-$HOME/.cys/pack}", str(self.root / "copy")) + hd),
+                ("path outside the own card (check)", "%s check --file %s" % (self.TOOL, far)),
+                ("another seat's card", "%s save --file %s %s" % (self.TOOL, other, hd)),
+                ("another seat's card, plain body", "%s save --file %s <<'CARD'\nplain\nCARD" % (self.TOOL, other)),
+                ("save --file elsewhere", "%s save --file %s %s" % (self.TOOL, far, hd)),
+                ("save --file elsewhere, plain body", "%s save --file %s <<'CARD'\nplain\nCARD" % (self.TOOL, far)),
+                ("save --file= elsewhere", "%s save --file=%s <<'CARD'\nplain\nCARD" % (self.TOOL, far)),
+                ("save abbreviated option", "%s save --fi %s <<'CARD'\nplain\nCARD" % (self.TOOL, far)),
+                ("a second --file", "%s--file %s <<'CARD'\nplain\nCARD" % (save, far)),
+                ("--card source", "%s--card %s <<'CARD'\nplain\nCARD" % (save, far)),
+                ("save inside a nested shell", 'bash -c "python3 $CYS_PACK_DIR/bin/javis_restore_card.py save --file %s"' % far),
+                ("interpreter by path", save.replace("python3 ", "/tmp/python3 ", 1) + hd),
+                ("environment prefix", "CYS_PACK_DIR=%s %s%s" % (self.root, save, hd)),
+                ("a card path through ..", "%s save --file %s/round/x/../%s %s" % (self.TOOL, self.pack,
+                                                                                   os.path.basename(own), hd)),
+                ("a tool path through ..", save.replace('/bin/javis_restore_card.py"', '/bin/x/../javis_restore_card.py"') + hd),
+                ("a relative card path", "%s save --file round/%s %s" % (self.TOOL, os.path.basename(own), hd)),
+                ("python -c beside the form", 'python3 -c "print(1)" ' + save.split(" ", 1)[1] + hd),
+                ("a redirect on the head line", "%s> %s <<'CARD'\n(x)\nCARD" % (save, far)),
+                ("a pipe after template", self.TOOL + " template | tee " + far + " (x)"),
+            ]
+            for name, got, r in self._verdicts(role, cells):
+                with self.subTest(role=role, cell=name):
+                    self.assertEqual("deny", got, name)
+            self.assertFalse(os.path.exists(far))
+
+    def test_the_command_the_card_tool_prints_is_allowed(self):
+        """Coupling pin: the gate must accept the save line that `template` itself prints - a change of the tool's SAVE
+        command that the gate does not know would leave a restricted seat unable to save at cycle time."""
+        spec = importlib.util.spec_from_file_location("restore_card_specimen",
+                                                      str(HOOK.parent.parent / "bin" / "javis_restore_card.py"))
+        tool = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(tool)
+        for role in self.ROLES:
+            own = self._forms(role)[0]
+            printed = [ln for ln in tool.render_template(own).split("\n") if "javis_restore_card.py" in ln and " save " in ln]
+            self.assertEqual(1, len(printed), printed)
+            for name, got, r in self._verdicts(role, [("printed save", printed[0] + "\n(the nine sections)\nCARD\n")]):
+                with self.subTest(role=role, cell=name):
+                    self.assertEqual("allow", got, r.reason)
+
+    def test_the_cso_background_form_is_denied(self):
+        own, save, hd = self._forms("cso")
+        for name, got, r in self._verdicts("cso", [("background save", save + hd)], background=True):
+            self.assertEqual("deny", got, name)
+
+    def test_an_exhausted_cso_budget_never_strands_the_card_save(self):
+        own, save, hd = self._forms("cso")
+        source = HOOK.read_text(encoding="utf-8").split("<<'PYEOF'\n", 1)[1]
+        ns = {"__name__": "capgate_card_specimen"}
+        exec(compile(source.split('\nif os.environ.get("CAPGATE_SELF_TEST"):', 1)[0], str(HOOK), "exec"), ns)
+        ctx = ns["Ctx"](pack=str(self.pack), home=str(self.home), state=str(self.state), tool_calls=ns["BUDGET_DENY"] + 1,
+                        reader=lambda p: "", approver=lambda c: False)
+        for cmd in (self.TOOL + " template", "%s check --file %s" % (self.TOOL, own), save + hd):
+            ti = {"command": cmd}
+            self.assertEqual((False, True), (ns["decide_cso"]("Bash", ti, "cso", ctx)[0],
+                                             ns["cso_essential"]("Bash", ti, ctx, "cso")), cmd)
 
 
 if __name__ == "__main__":

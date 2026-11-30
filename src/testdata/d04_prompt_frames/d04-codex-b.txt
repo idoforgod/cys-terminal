@@ -1,0 +1,32 @@
+• Ran abc defghijk
+  └ {
+      "lmnopq": {
+    … +7 lines (ctrl + t to view transcript)
+      "rstuvwx": "0.12.34"
+    }
+
+• Ran yzabcd5 - <<'AB'
+  │ efghij kl, mnopqrs
+  │ tuvwx = yz.abcdefg.hij('CDE_FGHI_JKLMN')
+  │ … +7 lines
+  └ 가나 다라마
+
+• Ran klmnop6 - <<'OP'
+  │ qrstuv wxyzabcd, efgh, ijklmno, pqrstuvwxy
+  │ zabc = defghij.Qklm('/Rnopq/rstu/Svwxyza/TUVbcdef/
+  │ … +77 lines
+  └ {
+      "ghij_klm": "78901234W567890X",
+    … +77 lines (ctrl + t to view transcript)
+    nopqrstu-vwxyz-abcdefg-12345678/
+    hijklmnopqr-stuvwxyz-90123456Y789012Z.abcd
+
+• [바사] 아자차카타파 하가나②(efghijkl-mnopq)다라마 — 바
+  사 아자
+
+  done 1:38 AM
+ 
+ 
+» Ask Codex to do anything
+ 
+  gpt-6-astra ultra · ~ · ABC D3 차카 타파하가 나다라마

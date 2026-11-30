@@ -58,7 +58,10 @@ jobs:
   #   부채 V4(무검증 베이스라인)의 재생산이다. 예산이 문제면 트리거(on:)를 좁혀라.
   win-health:
     runs-on: windows-latest
-    timeout-minutes: 55
+    # 0.15.2 recalculation (WIN-RC1, run 46396661554; the 55/30 min figures in the tables below are the old limits): job cancelled
+    #   at 55.2 min, full cysd step cut at 30 min 10 s (2663 of 3254). Estimate: that step about 33 min, job about 58 (~11 new tests
+    #   unmeasured); the step at its full 45 -> job about 70. The release gate waits 45 min: tag only after the branch run ends.
+    timeout-minutes: 75
     env:
       # ★Windows 러너 stdout 기본 cp1252 방어(run 31395642155): 한글 검체 title 인쇄가
       #   UnicodeEncodeError 로 죽어 실기 판정 전체가 관측 불능이 되던 결함. 러너 main 진입부
@@ -635,7 +638,7 @@ jobs:
       - name: cargo test --bin cysd 감독자 축 (Windows 실기 · IG-31 · 비차단 A10 1단계)
         id: cysd_win
         continue-on-error: true
-        timeout-minutes: 30
+        timeout-minutes: 45
         shell: bash
         run: |
           # ★-e 를 명시적으로 끈다(U4 C4-①). GitHub `shell: bash` 는 `bash -eo pipefail` 로 돌고
@@ -896,7 +899,7 @@ jobs:
             msg="outcome=success 인데 rc 표지가 없다 — 스텝 구조가 바뀌었거나 표지 쓰기가 실패했다(통과로 읽지 마라)"
           else
             kind="절단"; level="error"
-            msg="rc 표지 없음(cargo 가 끝나기 전에 종료) · outcome=${outcome} · 경과 ${el}(상한 30분) · 마지막으로 시작한 검체: ${last:-판독 불가} — 비차단이라 런은 초록이다"
+            msg="rc 표지 없음(cargo 가 끝나기 전에 종료) · outcome=${outcome} · 경과 ${el}(상한 45분) · 마지막으로 시작한 검체: ${last:-판독 불가} — 비차단이라 런은 초록이다"
           fi
           # 워크플로 명령 이스케이프(% · CR · LF) — 로그에서 온 문자열이 주석을 깨지 않게.
           esc() { printf '%s' "$1" | sed -e 's/%/%25/g' | tr -d '\r' | awk 'BEGIN{ORS="%0A"}{print}' | sed -e 's/%0A$//'; }
@@ -911,7 +914,7 @@ jobs:
             echo "|---|---|"
             echo "| 스텝 outcome / conclusion | ${outcome} / ${CYSD_CONCLUSION:-?} — continue-on-error 라 실패·절단도 conclusion 은 success |"
             echo "| cargo rc | ${rc:-없음(rc 표지 없음 — 미실행이거나 끝나기 전에 종료됨)} |"
-            echo "| 경과 | ${el} (스텝 상한 30분) |"
+            echo "| 경과 | ${el} (스텝 상한 45분) |"
             echo "| test result | ${summary:-없음} |"
             echo "| 실패 검체 | ${names:-없음} |"
             echo "| 마지막으로 시작한 검체 | ${last:-없음} |"

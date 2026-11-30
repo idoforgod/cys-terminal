@@ -694,9 +694,10 @@ class EvalboxTest(unittest.TestCase):
 
     def check_incomplete_readers(self, d, run):
         """the five readers and an incomplete folder c2 (no case.json) next to a complete case c1"""
+        named = os.path.realpath(d)  # the tool prints real paths; d may be another spelling (Windows 8.3 RUNNER~1)
         rc, out, err = run("list")
         self.assertIn("INCOMPLETE c2", out, out + err)
-        self.assertIn(d, out)
+        self.assertIn(named, out)
         self.assertIn("cases 1", out)
         rc, out, err = run("due", "--model", "m")
         self.assertIn("due for model m: 1 of 1", out, out + err)
@@ -711,7 +712,7 @@ class EvalboxTest(unittest.TestCase):
         rc, out, err = run(*self.add_args("c2"))
         self.assertEqual(rc, 1, out + err)
         self.assertIn("REFUSED", out)
-        self.assertIn(d, out)
+        self.assertIn(named, out)
         self.assertEqual(sorted(os.listdir(d)), ["task.md"])
         self.assertEqual(self.read(os.path.join(d, "task.md")), "half\n")
 
@@ -720,6 +721,18 @@ class EvalboxTest(unittest.TestCase):
         none treats it as a case."""
         self.assertEqual(self.b.add("c1")[0], 0)
         self.check_incomplete_readers(self.plant_incomplete(), lambda *a: self.b.run(*a))
+
+    @unittest.skipUnless(os.name == "posix" and CAN_SYMLINK, "the second spelling is modelled with a symbolic link (POSIX)")
+    def test_h3_readers_name_the_real_folder_when_home_is_spelled_through_an_alias(self):
+        """A model of the Windows runner, whose temp folder is spelled with its 8.3 short name (RUNNER~1) while the tool
+        prints the long one: HOME is a second spelling of the real folder."""
+        real = os.path.join(self.b.tmp, "long-profile-name")
+        os.rename(self.b.home, real)
+        os.symlink(real, self.b.home)
+        self.assertEqual(self.b.add("c1")[0], 0)
+        d = self.plant_incomplete()
+        self.assertNotIn(d, os.path.realpath(d), "fixture: the spelled folder must not be part of the real one")
+        self.check_incomplete_readers(d, lambda *a: self.b.run(*a))
 
     def run_nodirfd(self, *args):
         return self.run_swapped("none", "", *args, nodirfd=True)

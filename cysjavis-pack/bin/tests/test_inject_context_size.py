@@ -255,6 +255,61 @@ class StillOverAfterEveryCutIsLoud(unittest.TestCase):
         self.assertTrue(any(l.startswith("▶ ") for l in r.stdout.split("\n")))
 
 
+RSI_HEAD = "■ RSI 자산 — 최근 lesson 헤드"
+RSI_PTR = "(RSI 자산 헤드 생략 — 출력 상한"
+
+
+def rsi_ledger(s, width):
+    """RSI_LEDGER.md beside the seat's SESSION_STATE; the hook shows the last four lesson heads (`width` characters each)."""
+    with open(os.path.join(os.path.dirname(s.state), "RSI_LEDGER.md"), "w", encoding="utf-8") as fh:
+        fh.write("# RSI ledger (fixture)\n" + "".join("- [2026-11-%02d] **lesson %02d %s** body\n" % (i, i, "k" * width)
+                                                  for i in range(1, 5)))
+
+
+class TheRsiHeadsAreCuttable(unittest.TestCase):
+    """REFL F8: the RSI heads are appended after the working memory. When they cannot fit they become one pointer line (the
+    last of the allowed cuts); CORE and the restore note stay. Heads that fit are shown."""
+
+    def test_heads_that_cannot_fit_become_one_pointer_line(self):
+        # 40-character heads on a seat whose working memory is already cut to the limit (the finding), and very long heads
+        for kind, role, width in (("ceo", "master", 40), ("ceo", "master", 1500), ("hub", "worker", 1500), ("dept", "master", 40)):
+            s = Seat(kind, role)
+            self.addCleanup(s.cleanup)
+            rsi_ledger(s, width)
+            for src in ("startup", "resume"):
+                with self.subTest(seat="%s/%s" % (kind, role), source=src, width=width):
+                    r = s.run(src)
+                    f = facts(r.stdout)
+                    _REPORT.append("rsi full    %s/%s %-8s w%-5d chars %5d CORE %d/%d pointer %d loud %s" % (
+                        kind, role, src, width, f["chars"], f["core_text"], f["core_whole"], r.stdout.count(RSI_PTR), f["loud"]))
+                    self.assertEqual(r.returncode, 0, r.stderr[-400:])
+                    self.assertLessEqual(f["chars"], LIMIT, "output %d characters" % f["chars"])
+                    self.assertEqual((f["core_text"], f["core_whole"]), (1, 1), "CORE text once, whole")
+                    self.assertTrue(r.stdout.startswith(CORE_HEAD))
+                    self.assertTrue(any(l.startswith("\u25b6 ") for l in r.stdout.split("\n")), "the restore note kept")
+                    self.assertEqual((r.stdout.count(RSI_PTR), RSI_HEAD in r.stdout), (1, False))
+                    self.assertFalse(f["loud"])
+
+    def test_heads_that_fit_are_shown(self):
+        s = Seat("ceo", "master", state=b"# SESSION_STATE\n- one open line\n")
+        self.addCleanup(s.cleanup)
+        # real room: a short soul, a short CORE and no BOOT_SNAPSHOT (with the shipped CORE alone a master seat has less room
+        # than the heads block needs, so its heads are always the pointer line)
+        for rel in ("soul.md", os.path.join("directives", "ABSOLUTE_RULES.md")):
+            with open(os.path.join(s.pack, rel), "w", encoding="utf-8") as fh:
+                fh.write("# short fixture file\n")
+        os.remove(os.path.join(os.path.dirname(s.state), "BOOT_SNAPSHOT.md"))
+        base = facts(s.run("startup").stdout)["chars"]
+        self.assertLessEqual(base, LIMIT - 900, "the fixture has room for the heads (output without a ledger: %d)" % base)
+        rsi_ledger(s, 40)
+        r = s.run("startup")
+        f = facts(r.stdout)
+        _REPORT.append("rsi room    ceo/master startup chars %5d (without ledger %d) heads %s" % (f["chars"], base, RSI_HEAD in r.stdout))
+        self.assertEqual(r.returncode, 0, r.stderr[-400:])
+        self.assertLessEqual(f["chars"], LIMIT)
+        self.assertEqual((RSI_HEAD in r.stdout, RSI_PTR in r.stdout), (True, False))
+
+
 class ThePoisonGateScansEveryPrintedByte(unittest.TestCase):
     def _cut(self, s):
         r = s.run("clear")

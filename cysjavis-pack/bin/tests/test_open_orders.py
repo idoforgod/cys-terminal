@@ -1428,6 +1428,63 @@ check("ML-d (item 2) the same paste sent again 2,667 s later: "
       len(od) == 1 and od[0]["received"] == 2 and [r.get("cls") for r in ld].count("DUP") == 2,
       ([o["received"] for o in od], [r.get("cls") for r in ld]))
 
+# ---------------------------------------------------------------------------------------------------------- L wiring (REFL F6)
+# The release notes say owner orders are recorded and a new seat reads its work map: both hooks must be REGISTERED, with a
+# declared timeout, and the registered command must do the work. A department lane layout is used because preflight refuses
+# to register a temporary pack anywhere else.
+WH = tempfile.mkdtemp(prefix="oo-wire-", dir=TMP)
+whome = os.path.join(WH, "home")
+wpack = os.path.join(whome, ".cys", "pack-dept-t9")
+wacct = os.path.join(whome, ".cys", "claude-dept-t9")
+shutil.copytree(PACK_SRC, wpack, ignore=shutil.ignore_patterns("tests", "__pycache__"))
+os.makedirs(wacct)
+wr(os.path.join(wacct, "settings.json"), "{}\n")
+wstub = os.path.join(WH, "stub")
+wr(os.path.join(wstub, "cys"), '#!/bin/sh\n[ "$1" = surface-role ] && { echo worker; exit 0; }\nexit 3\n')
+os.chmod(os.path.join(wstub, "cys"), 0o755)
+wenv = dict(sub_env(whome), CYS_PACK_DIR=wpack, CYS_ACCOUNT_DIR=wacct, PATH="/usr/bin:/bin:/usr/sbin:/sbin")
+wp = subprocess.run([sys.executable, "-B", os.path.join(wpack, "bin", "javis_preflight.py"), "--only", "C28.self-correction",
+                     "--fix"], capture_output=True, env=wenv, timeout=300, cwd=WH)
+with open(os.path.join(wacct, "settings.json"), encoding="utf-8") as f:
+    wset = json.load(f)
+reg = {}
+for ev, blocks in (wset.get("hooks") or {}).items():
+    for b in blocks:
+        for h in b.get("hooks") or []:
+            for name in ("owner-orders.sh", "inject-work-map.sh"):
+                if name in (h.get("command") or ""):
+                    reg.setdefault((name, ev), []).append((h.get("command"), h.get("timeout"), b.get("matcher")))
+got = sorted((n, e, len(v), v[0][1], v[0][2]) for (n, e), v in reg.items())
+check("L01 preflight registers owner-orders.sh once on UserPromptSubmit, SessionStart and Stop, timeouts 10 / 15 / 15",
+      wp.returncode == 0 and [g for g in got if g[0] == "owner-orders.sh"] == [
+          ("owner-orders.sh", "SessionStart", 1, 15, None), ("owner-orders.sh", "Stop", 1, 15, None),
+          ("owner-orders.sh", "UserPromptSubmit", 1, 10, None)], (wp.returncode, got, wp.stdout.decode("utf-8", "replace")[-200:]))
+check("L02 preflight registers inject-work-map.sh once on SessionStart, timeout 10",
+      [g for g in got if g[0] == "inject-work-map.sh"] == [("inject-work-map.sh", "SessionStart", 1, 10, None)], got)
+
+
+def registered(name, ev, pl, extra):
+    cmd = (reg.get((name, ev)) or [("exit 97", None, None)])[0][0]
+    e = dict(wenv, PATH=wstub + ":" + wenv["PATH"], CYS_SURFACE_ID="601", **extra)
+    p = subprocess.run(["/bin/sh", "-c", cmd], input=json.dumps(pl).encode("utf-8"), capture_output=True, env=e, timeout=60)
+    return p.returncode, p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
+
+
+WORDS = "배선 확인용 오너 지시 한 줄."
+rc, out, err = registered("owner-orders.sh", "UserPromptSubmit", payload(WORDS, "s-wire"), {"CYS_ROLE": "master"})
+check("L03 the registered prompt command: rc 0, nothing on stdout", rc == 0 and out == "", (rc, out[:200], err[:200]))
+rc, out, err = run(["--pack", wpack, "open"], wenv)
+check("L04 end to end: `open` lists the prompt the registered hook captured", rc == 0 and WORDS in out, (rc, out[:300], err[:300]))
+rc, out, err = registered("inject-work-map.sh", "SessionStart", {"hook_event_name": "SessionStart", "source": "startup"}, {})
+check("L05 the registered work map command: rc 0, one WORK MAP block for the seat", rc == 0 and out.startswith("WORK MAP"),
+      (rc, out[:300], err[:300]))
+spec = importlib.util.spec_from_file_location("preflight_under_test", os.path.join(BIN, "javis_preflight.py"))
+PF = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(PF)
+check("L06 neither hook is a boot lifeline (not in the awakening manifest, not in the expected lifelines)",
+      not [x for x in ("owner-orders.sh", "inject-work-map.sh")
+           if x in PF.EXPECTED_LIFELINES or x in PF.AWAKENING_SCRIPTS], PF.EXPECTED_LIFELINES)
+
 shutil.rmtree(TMP, ignore_errors=True)
 if fails:
     print("%d FAIL: %s" % (len(fails), ", ".join(fails[:20])))

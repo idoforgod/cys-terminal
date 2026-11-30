@@ -136,6 +136,12 @@ jobs:
           #   값 = {레인: {조건 원문(공백 정리): 사유}}. 등재된 조건만 통과하고, 등재 없는 조건은
           #   실패다(ALLOWED 와 같은 마찰). 조건 원문은 `if:` 뒤 문자열과 **정확히** 같아야 한다.
           ALLOWED_STEP_CONDITIONS = {
+              "ci-branch": {
+                  "always()":
+                      "CI-RUNALL (0.15.2): the macOS pack steps and both Unix PTY steps run even after an earlier red step, so "
+                      "one push shows every red file. `always()` cannot skip a step and the job still ends red. Only this exact "
+                      "text is registered: every other condition stays refused.",
+              },
               "release": {
                   "matrix.target == 'aarch64-apple-darwin'":
                       "build 잡은 3레그 매트릭스(arm64 · x86_64 크로스 · windows)다 — 팩 스위트는 레그와 "
@@ -1005,9 +1011,13 @@ jobs:
       #       터졌다(C-1 의 역방향 비대칭). 위 '팩 스위트 레인 대조' 스텝이 이 계급을 기계로 막는다.
       # 예산: 네 스위트 합쳐 약 1s(로컬 측정 · 61+11+30종 + 공유상수).
       - name: 유령 todo·선언 소비자 회귀 + HUD 브리지 스큐 + 스탬프 (macOS)
+        if: always()
         shell: bash
         run: |
           set -euo pipefail
+          # CI-RUNALL (0.15.2): every listed file runs; a red or missing file is counted and fails the step at its end.
+          ran=0
+          failed=0
           # ★W8(2026-08-16): v4-repair 스위트 3종 편입 — 부서 이름검증(`launch --help` 실사고 회귀 핀)·
           #   preflight C03 두 축 상태기계·CONTENT_PINS↔디렉티브 패리티(P0 스큐 봉인). 전부 격리
           #   HOME/목 바이너리 하네스라 러너 자기완결(라이브 무접촉) — 3완전 레인 동시 등재(대칭).
@@ -1186,10 +1196,18 @@ jobs:
                    test_rules_13b_placed test_rules_13c_hooks test_rules_13c_pins test_rules_13c_release test_inject_context_size test_mission_harness_filter \
                    test_hud_bridge_0144_specimen test_hud_bridge_0144_unit test_intake_exit_contract test_mission_anomaly_emit test_resource_gate_bg_class test_computer_use_audit; do
             f="cysjavis-pack/bin/tests/$t.py"
-            [ -f "$f" ] || { echo "테스트 파일 누락: $f (git add 누락 의심)" >&2; exit 1; }
+            [ -f "$f" ] || { echo "::error::테스트 파일 누락: $f (git add 누락 의심)" >&2; failed=$((failed+1)); continue; }
             echo "== $t (mac) =="
-            CYS_PACK_DIR="$(mktemp -d)" python3 "$f"
+            rc=0
+            CYS_PACK_DIR="$(mktemp -d)" python3 "$f" || rc=$?
+            ran=$((ran+1))
+            echo "pack suite: $t rc=$rc"
+            if [ "$rc" -ne 0 ]; then
+              echo "::error::pack suite: $t rc=$rc (macOS)" >&2
+              failed=$((failed+1))
+            fi
           done
+          echo "pack suite: ran=$ran failed=$failed"
           # ★0.15.2 INTEG-CIROWS: the work-context store suite of S1-CONTEXT (unit 20) - tests/ctxstore, 183 tests, run through
           #   its one binding run_inherited.py (the unit's ROWS NEEDED 8). macOS lanes only: the store swaps records with
           #   renameatx_np and copies with clonefileat (macOS calls). Not a `test_` token, so the lane gate does not see it - the
@@ -1238,6 +1256,8 @@ jobs:
             fi
             tail -3 "/tmp/wpd-$c.log"
           done
+          # CI-RUNALL verdict: a red file of the loop above fails the step here, after the checks that follow it have run.
+          [ "$failed" -eq 0 ] || { echo "pack suite: failed=$failed (see the ::error lines above)" >&2; exit 1; }
           # ★W-CI2(2026-08-21): Wave 2 좌석 래치 회귀 핀 test_seat_latch_negation 편입(위 루프
           #   말미 · 실측 0.007s·19케이스 · 순수 픽스처·서브프로세스 0·라이브 무접촉) — 리뷰어
           #   2기 공통 지적: 이 핀이 어느 CI 레인에서도 0회 실행이었다. 봉인 대상은 awakened_at
@@ -1273,7 +1293,10 @@ jobs:
       #     초록 금지) ②rc 를 잡은 뒤 **파싱보다 먼저** 로그 꼬리를 방출한다(보고가 실패 하류에
       #     있으면 적색의 이유가 사라진다) ③트리거 대조 완료 — 이 파일은 `branches: ['feat/**',
       #     'fix/**']` 이고 통합 브랜치 `fix/0.14.30-bugfix` 가 `fix/**` 에 매치한다(실측).
+      # CI-RUNALL (0.15.2): `if: always()` below only adds a run after an earlier red step (the job still ends red); the
+      #   "no if:" rule above is about conditions that can skip a step.
       - name: 팩 검체 — 레인·상태 격리군 (IG-35 1단계 · macOS)
+        if: always()
         shell: bash
         run: |
           set -u
@@ -1304,7 +1327,10 @@ jobs:
       #     (`env -u`). 라이브 데몬·오너 홈 무접촉 — 훅 검체는 자기 HOME 도 임시로 고정한다.
       #   ★`if:` 를 달지 않는다(돌지 않는 초록 금지) · 파일 부재와 비정상 종료는 그대로 실패다.
       #   실측(로컬): 네 검체 합 약 1.6s + self-test 0.2s.
+      # CI-RUNALL (0.15.2): `if: always()` below only adds a run after an earlier red step (the job still ends red); the
+      #   "no if:" rule above is about conditions that can skip a step.
       - name: 팩 검체 — 자원 게이트·함대CPU·역할 좌석 (WP-7 R3 3레인 등재 · macOS)
+        if: always()
         shell: bash
         run: |
           set -u
@@ -1346,7 +1372,10 @@ jobs:
       #   (파일→등재)은 이제 scripts/lane-parity-rehearsal.sh 3단계가 잰다.
       #   실측(로컬 · 아래와 같은 격리 env · 2026-09-10): 14s · 0s · 1s · 4s · 전건 rc=0.
       #   전용 스텝·격리 env·`if:` 없음(레그 고정 제외)의 근거는 위 WP-7 스텝과 같다.
+      # CI-RUNALL (0.15.2): `if: always()` below only adds a run after an earlier red step (the job still ends red); the
+      #   "no if:" rule above is about conditions that can skip a step.
       - name: 팩 검체 — 수용 검체 4종 (D3 3레인 등재 · macOS)
+        if: always()
         shell: bash
         run: |
           set -u
@@ -1529,6 +1558,7 @@ jobs:
       #     (unbound variable · 로컬 맥 실측) `LC_ALL=C` 뒤로는 그 함정도 없다 — 이 줄을 지우지 마라.
       #   · 한계: 러너가 스텝을 잘라 내면(취소·잡 타임아웃) 판독 코드는 돌지 않는다 — 그때 남는 것은 `tee` 가 흘린 러너 로그뿐이다(익명으로는 읽히지 않는다).
       - name: Unix PTY allocator tests (macOS, blocking)
+        if: always()
         shell: bash
         run: |
           set -euo pipefail
@@ -2009,7 +2039,8 @@ jobs:
   # ★`if:` 없음 · `continue-on-error` 없음 — 돌지 않는 초록도, 붉어도 통과하는 초록도 금지.
   ubuntu-pack-suite:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # CI-RUNALL: all listed files now run even after a red one (about 26-31 min from earlier log timings).
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
@@ -2046,6 +2077,9 @@ jobs:
         run: |
           set -euo pipefail
           echo "== [pack][ubuntu] release.yml pack-artifacts 와 동일 토큰 집합 · 동일 env 격리 =="
+          # CI-RUNALL (0.15.2): every listed file runs; a red or missing file is counted and fails the step at its end.
+          ran=0
+          failed=0
           # ★0.15.2 INTEG-CIROWS3 (RULING-INTEG-DRYRUN-01 R-8/R-10) - 6 tokens on the line after the CIROWS-2 line:
           #   test_rules_13b_placed / 13c_hooks / 13c_pins / 13c_release (S1-RULES, dryrun R-8), test_inject_context_size
           #   (INTEG-INJECT-SIZE), test_mission_harness_filter (AUTOCONT check 14z; leaves lane-parity's UNREGISTERED_OK
@@ -2113,21 +2147,31 @@ jobs:
                    test_rules_13b_placed test_rules_13c_hooks test_rules_13c_pins test_rules_13c_release test_inject_context_size test_mission_harness_filter \
                    test_hud_bridge_0144_specimen test_hud_bridge_0144_unit test_intake_exit_contract test_mission_anomaly_emit test_resource_gate_bg_class test_computer_use_audit; do
             f="cysjavis-pack/bin/tests/$t.py"
-            [ -f "$f" ] || { echo "선언·유령집계 테스트 파일 누락: $f (git add 누락 의심)" >&2; exit 1; }
+            [ -f "$f" ] || { echo "::error::선언·유령집계 테스트 파일 누락: $f (git add 누락 의심)" >&2; failed=$((failed+1)); continue; }
             echo "== [pack] declared-state test: $t =="
-            if ! CYS_PACK_DIR="$(mktemp -d)" python3 "$f"; then
+            rc=0
+            CYS_PACK_DIR="$(mktemp -d)" python3 "$f" || rc=$?
+            ran=$((ran+1))
+            echo "pack suite: $t rc=$rc"
+            if [ "$rc" -ne 0 ]; then
               echo "::error::[pack] 선언·유령집계 게이트 실패($t) — 배송 팩 회귀. 서명 전 차단." >&2
-              exit 1
+              failed=$((failed+1))
             fi
           done
           # ★0.15.2 INTEG-CIROWS: tests/ctxstore (S1-CONTEXT) runs in the macOS lanes only - renameatx_np / clonefileat are
           #   macOS calls (read, not measured on Linux). Said here, not left silent.
           echo "SKIP (linux) cysjavis-pack/bin/tests/ctxstore/run_inherited.py - macOS calls (renameatx_np, clonefileat); the macOS lanes run it"
+          # CI-RUNALL verdict: the step fails here, after every listed file has run.
+          echo "pack suite: ran=$ran failed=$failed"
+          [ "$failed" -eq 0 ] || exit 1
 
+      # CI-RUNALL (0.15.2): both PTY steps run even after a red suite step; the job still ends red. `always()` cannot skip them.
       - name: Setup Rust for Unix PTY vendor tests
+        if: always()
         uses: dtolnay/rust-toolchain@stable
 
       - name: Unix PTY allocator tests (Linux, blocking)
+        if: always()
         shell: bash
         run: |
           set -euo pipefail

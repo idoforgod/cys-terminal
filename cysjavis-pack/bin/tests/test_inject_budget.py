@@ -48,13 +48,25 @@ def big_soul(n_big=40000):
     return ("# soul\n## 작은 절\n짧다.\n## 큰 절\n" + "가" * (n_big // 3) + "\n## 중간 절\n" + "x\n" * 300)
 
 
-def run_tool(*args, env=None):
+# runs the tool with a stdout that ends lines with CRLF - what text-mode stdout does on Windows
+CRLF_CHILD = ("import runpy, sys\n"
+              "sys.stdout.reconfigure(newline='\\r\\n')\n"
+              "sys.argv = sys.argv[1:]\n"
+              "runpy.run_path(sys.argv[0], run_name='__main__')\n")
+
+
+def spawn_tool(args, env=None, child=(TOOL,)):
     e = dict(os.environ if env is None else env)
     # -X utf8 = the UTF-8 mode a cys pane gives the tool (PYTHONUTF8=1, which -I drops): without it a Windows pipe is in
     # the ANSI code page and the Korean section titles cannot be printed
-    p = subprocess.run([sys.executable, "-X", "utf8", "-I", "-B", TOOL] + list(args), env=e,
-                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
-    return p.returncode, p.stdout.decode("utf-8", "replace") + p.stderr.decode("utf-8", "replace")
+    return subprocess.run([sys.executable, "-X", "utf8", "-I", "-B", *child] + list(args), env=e,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+
+
+def run_tool(*args, env=None, child=(TOOL,)):
+    p = spawn_tool(args, env=env, child=child)
+    out = p.stdout.decode("utf-8", "replace") + p.stderr.decode("utf-8", "replace")
+    return p.returncode, out.replace("\r\n", "\n")  # the checks split on "\n"; Windows writes CRLF
 
 
 class Rig(object):
@@ -96,11 +108,24 @@ class ToolTest(unittest.TestCase):
         self.r.close()
 
     def test_b1_report_and_sections_largest_first(self):
-        self.r.put("soul.md", big_soul())
+        self.check_b1(big_soul())
+
+    def test_b1_same_report_through_a_crlf_stdout(self):
+        """Windows on any host: a CRLF soul.md and a child whose stdout ends lines with CRLF - the same report."""
+        soul = big_soul().replace("\n", "\r\n")
+        child = ("-c", CRLF_CHILD, TOOL)
+        self.check_b1(soul, child)
+        raw = spawn_tool(self.r.args(), child=child).stdout
+        self.assertIn(b"\r\n", raw, "fixture: the child did not write CRLF")
+        self.assertNotIn(b"\r\r\n", raw, "the tool passed an input CR through into its output")
+
+    def check_b1(self, soul, child=(TOOL,)):
+        """the B1 checks on one soul.md"""
+        self.r.put("soul.md", soul)
         self.r.put("directives/WORKER_DIRECTIVE.md", "# w\n" + "line\n" * 250)
         self.r.put("memory/MEMORY.md", "# m\n- one\n")
         self.r.put("cfg:CLAUDE.md", "# c\nrule\n")
-        rc, out = run_tool(*self.r.args())
+        rc, out = run_tool(*self.r.args(), child=child)
         self.assertEqual(rc, 0, out)
         rows = {m.group(2): m.group(1) for m in re.finditer(r"(?m)^(OVER|ok)\s+.*?\s(soul|directive|memory|CLAUDE\.md)\s", out)}
         self.assertEqual(rows, {"soul": "OVER", "directive": "OVER", "memory": "ok", "CLAUDE.md": "ok"}, out)

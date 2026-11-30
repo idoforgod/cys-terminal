@@ -15,7 +15,9 @@ Commands (stdlib only; safe under python3 -I -B):
   template [--role R] [--file F]   print the nine headers with one-line hints and the save command
   save --file F [--card PATH]      write the card (from PATH or stdin) as the top block; ALWAYS writes when the file is readable;
                                    prints the machine check as WARN lines; rc 0 = written, 1 = existing file unreadable or the
-                                   write refused by javis_safe_io - e.g. a linked folder (not touched), 2 = usage
+                                   write refused by javis_safe_io - e.g. a linked folder (not touched), 2 = usage.
+                                   Only a card block with its own end line is replaced or moved to the history: after a
+                                   damaged or missing end line the text stays where it is, as ordinary text (a WARN line)
   check --file F [--cycle-start EPOCH] [--orders-json PATH]
                                    machine check only; rc 0 = no warning, 3 = warnings. NOT wired into any cycle step.
   hook [--role R] [--orders-file F | --orders-cmd CMD] [--now T]
@@ -106,6 +108,8 @@ PREV_END = "<!-- restore-card v1 previous end -->"
 BEGIN_RE = re.compile(r"^<!-- restore-card v1 begin saved=(\S+) -->$")
 PREV_RE = re.compile(r"^<!-- restore-card v1 previous saved=(\S+) -->$")
 HEADER_RE = re.compile(r"^###[ \t]+([1-9])[ \t]+(.+?)[ \t]*$")
+# REFL-CARD F1: a line that is wholly one restore-card comment, complete or cut short - the four markers and a damaged one
+MARK_LIKE_RE = re.compile(r"^<!--\s*restore[- ]?card\b(?:(?!-->).)*(?:-->)?$", re.I)
 DECL_RE = re.compile(r"^<!-- javis:todo ")
 PATH_RE = re.compile(r"(?:~|[A-Za-z]:)?[\w.~-]*(?:[/\\][\w.~+@-]+)+")
 STAMP_FMT = "%Y-%m-%dT%H:%M:%SZ"
@@ -204,12 +208,26 @@ def template_body():
     return "\n".join(out) + "\n"
 
 
-def render_template(path=None):
+def _shell_arg(path, windows=None):
+    """REFL-CARD F9: the card file as ONE bash word for the printed save line. A leading ~ keeps meaning the home folder (the
+    shell expanded it in the bare form). Windows: a drive path is written with / (native Python and Git Bash take it; a bare
+    backslash is an escape to the shell); a \\\\server path keeps its backslashes, quoted (MSYS rewrites a leading //).
+    A path that needs no quoting is printed bare."""
+    if windows is None:
+        windows = os.name == "nt"
+    if path.startswith("~"):
+        path = os.path.expanduser(path)
+    if windows and not path.startswith("\\\\"):
+        path = path.replace("\\", "/")
+    return shlex.quote(path)
+
+
+def render_template(path=None, windows=None):
     target = path or "<your card file>"
     return ("RESTORE CARD v1 - fill every section (write 'none' if a section is empty), English, at most %d characters, "
             "keep the nine headers in this order. Your card file: %s\n\n%s\nSAVE (replaces the top card; the previous one "
             "moves to the history at the end of the same file):\n%s\n<the nine sections>\nCARD\n"
-            % (CARD_CAP, target, template_body(), SAVE_CMD % target))
+            % (CARD_CAP, target, template_body(), SAVE_CMD % (_shell_arg(path, windows) if path else target)))
 
 
 # ── parse ────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -232,8 +250,23 @@ def _is_preamble(line, seen_title):
     return (not seen_title) and s.startswith("# ")
 
 
-def split_file(text):
-    """-> (preamble_lines, active_block_lines or None, at_top, rest_lines, history_blocks[list of line lists])."""
+def _block_end(body, i, end, closed_only):
+    """The index of the line that ends the block opened at body[i]: the first `end` line, else len(body). closed_only
+    (REFL-CARD F1, the writer): None unless that `end` line is there and no other card marker, whole or damaged, stands
+    before it - a damaged or missing end line must never make the following text part of a block that is replaced, moved or
+    dropped. Not seen: a DELETED end line with the same end line quoted alone further down, before any other marker."""
+    j = i + 1
+    while j < len(body) and body[j].strip() != end:
+        if closed_only and MARK_LIKE_RE.match(body[j].strip()):
+            return None
+        j += 1
+    return None if closed_only and j == len(body) else j
+
+
+def split_file(text, closed_only=False):
+    """-> (preamble_lines, active_block_lines or None, at_top, rest_lines, history_blocks[list of line lists]).
+    closed_only=False (the readers): a block with no end line runs to the end of the file, so check and the printer still
+    see a damaged card. closed_only=True (build_text): only a complete block is one; any other marker line stays in rest."""
     lines = text.split("\n")
     active, at_top, rest, history = None, False, [], []
     pre_end = 0
@@ -249,20 +282,18 @@ def split_file(text):
     while i < len(body):
         line = body[i]
         if active is None and BEGIN_RE.match(line.strip()):
-            j = i + 1
-            while j < len(body) and body[j].strip() != END_LINE:
-                j += 1
-            active = body[i:j + 1]
-            at_top = (i == 0)
-            i = j + 1
-            continue
+            j = _block_end(body, i, END_LINE, closed_only)
+            if j is not None:
+                active = body[i:j + 1]
+                at_top = (i == 0)
+                i = j + 1
+                continue
         if PREV_RE.match(line.strip()):
-            j = i + 1
-            while j < len(body) and body[j].strip() != PREV_END:
-                j += 1
-            history.append(body[i:j + 1])
-            i = j + 1
-            continue
+            j = _block_end(body, i, PREV_END, closed_only)
+            if j is not None:
+                history.append(body[i:j + 1])
+                i = j + 1
+                continue
         rest.append(line)
         i += 1
     return preamble, active, at_top, rest, history
@@ -410,7 +441,7 @@ def _normalize_card(card_text):
     keep = []
     for line in (card_text or "").replace("\r\n", "\n").split("\n"):
         s = line.strip()
-        if BEGIN_RE.match(s) or PREV_RE.match(s) or s in (END_LINE, PREV_END, TITLE):
+        if MARK_LIKE_RE.match(s) or s == TITLE:  # the writer never puts into a card what it reads as a marker
             continue
         keep.append(line.rstrip())
     while keep and not keep[0].strip():
@@ -422,9 +453,10 @@ def _normalize_card(card_text):
 
 def build_text(old_text, card_text, now=None):
     """Pure: the new file text. Preamble (TODO declaration, title) stays first; the new card follows; the rest of the file is
-    kept in order; the previous card becomes the newest history block at the end; at most HISTORY_KEEP history blocks."""
+    kept in order; the previous card becomes the newest history block at the end; at most HISTORY_KEEP history blocks.
+    Only a complete block (its own end line) is replaced or moved to the history; a damaged one stays as ordinary text."""
     stamp = _stamp_now(now)
-    preamble, active, _at_top, rest, history = split_file(old_text or "")
+    preamble, active, _at_top, rest, history = split_file(old_text or "", closed_only=True)
     block = [BEGIN_FMT % stamp, TITLE] + _normalize_card(card_text).split("\n") + [END_LINE]
     if active is not None:
         prev = parse_block(active)
@@ -495,6 +527,14 @@ def save(path, card_text, now=None):
         javis_safe_io.warn_unsupported_once("cycle log / card")
         _legacy_card_write(path, data)
     res = check_text(new, card_path=path, cycle_start=None)
+    new_lines = new.split("\n")
+    loose = [ln.strip() for k, ln in enumerate(new_lines) for rx, end in ((BEGIN_RE, END_LINE), (PREV_RE, PREV_END))
+             if rx.match(ln.strip()) and _block_end(new_lines, k, end, True) is None]
+    if loose:  # REFL-CARD F1: said, never repaired by the tool
+        res["ok"] = False
+        res["warn"].append("%d card marker line(s) stand without its end line (damaged or missing) - the text there is kept "
+                           "as ordinary text, nothing was moved or dropped; repair or delete it by hand: %s"
+                           % (len(loose), loose[0][:80]))
     return 0, {"path": path, "stamp": stamp, "old_bytes": len(old.encode("utf-8")),
                "new_bytes": len(new.encode("utf-8")), "check": res}
 

@@ -2141,6 +2141,10 @@ def bash_write_reason(command, _depth=0, ctx=None, role=None):
                 i = nxt
                 cmd_pos = False
                 continue
+            if base in CSO_PY_INTERPRETERS:                       # ★REFL F5: the card tool's save / check
+                _misuse = restore_card_misuse(tokens, i, ctx)
+                if _misuse:
+                    return True, _misuse
             if base in WRITE_SHELL_BUILDERS:
                 if builder_is_write(base, tokens, i, ctx, role):
                     return True, ("빌드 도구 `%s` 세그먼트가 명령 수준 변형이다(모르는 하위 "
@@ -2632,6 +2636,113 @@ def _resolve_pack_token(tok, ctx):
     return s
 
 
+# ── restore card (REFL F4 / F5 · 0.15.2) ────────────────────────────────────
+# The cycle save orders a restricted seat to run the installed card tool: `template`, then `save --file <own card>` with the
+# card text in a QUOTED heredoc (and `check --file <own card>`). Exactly those spellings are new: the head line is words only
+# (no operator, substitution, comment, glob or second redirect), the quoted heredoc body is the tool's stdin (no shell expands
+# or runs it, so it is not judged as shell) and nothing follows the tag line. Every other command is judged as before.
+RESTORE_CARD_TOOL = "javis_restore_card.py"
+_RC_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")      # a NUL or CR can move where the shell ends the heredoc
+_RC_HEREDOC = re.compile(r"<<[ \t]*(?:'([A-Za-z_][A-Za-z0-9_]*)'|\"([A-Za-z_][A-Za-z0-9_]*)\")[ \t]*\Z")
+_RC_WORD = re.compile(r"[ \t]*(?:\"([^\"`\\]*)\"|'([^']*)'|([A-Za-z0-9_./:~+,@%=-]+))(?=[ \t]|\Z)")
+
+
+def _rc_words(head):
+    """[(quoting, text)] of a head line made of plain, single- or double-quoted words only - else None."""
+    words, i, head = [], 0, head.rstrip(" \t")
+    while i < len(head):
+        m = _RC_WORD.match(head, i)
+        if not m:
+            return None
+        words.extend((q, t) for q, t in zip(("dq", "sq", "bare"), m.groups()) if t is not None)
+        i = m.end()
+    return words
+
+
+def _rc_path(word, ctx):
+    """The path a head-line word names after the shell's own expansion - None when that cannot be told."""
+    quoting, text = word
+    if any(x in text for x in SENTINELS):                     # this gate's own quoting marks never name a file
+        return None
+    if quoting == "dq":
+        return None if text.startswith("~") else _resolve_pack_token(text, ctx)
+    if quoting == "bare" and text.startswith("~/"):
+        text = ctx.home + text[1:]
+    elif text.startswith(("~", "=")) or (quoting == "bare" and "~" in text):
+        return None
+    return None if "$" in text else text
+
+
+def _rc_same(path, expected, ctx):
+    """`path` names exactly `expected`: an absolute spelling without `..` (the shell's program follows a link before it
+    goes up; a text normalisation does not), the same file name, the same place once links are resolved."""
+    if not path or not (os.path.isabs(path) or re.match(r"[A-Za-z]:[\\/]", path)):
+        return False
+    parts = path.replace("\\", "/").split("/")
+    if ".." in parts or parts[-1] != os.path.basename(expected):
+        return False
+    got = _norm(path, ctx.home)
+    return bool(got) and _fold(got) == _fold(_norm(expected, ctx.home))
+
+
+def restore_card_form(command, ctx, role):
+    """why|None - `command` is EXACTLY one of the ordered restore-card forms of the restricted seat `role`."""
+    own = reviewer_own_todo_name(role)
+    if not own or not isinstance(command, str) or _RC_CONTROL.search(command):
+        return None
+    head, _nl, rest = command.partition("\n")
+    tag = None
+    m = _RC_HEREDOC.search(head)
+    if m:
+        tag, head = m.group(1) or m.group(2), head[:m.start()]
+    words = _rc_words(head)
+    if not words or words[0][0] != "bare" or words[0][1] not in CSO_PY_INTERPRETERS:
+        return None
+    k = 1
+    while k < len(words) and words[k] in (("bare", "-I"), ("bare", "-B")):
+        k += 1
+    if k >= len(words) or not _rc_same(_rc_path(words[k], ctx), os.path.join(ctx.pack, "bin", RESTORE_CARD_TOOL), ctx):
+        return None
+    args = words[k + 1:]
+    if args == [("bare", "template")]:
+        verb = "template"
+    elif (len(args) == 3 and args[0] in (("bare", "check"), ("bare", "save")) and args[1] == ("bare", "--file")
+          and _rc_same(_rc_path(args[2], ctx), os.path.join(ctx.pack, "round", own), ctx)):
+        verb = args[0][1]
+    else:
+        return None
+    if verb == "save":
+        lines = rest.split("\n")
+        if tag is None or tag not in lines or any(lines[lines.index(tag) + 1:]):
+            return None
+    elif tag is not None or rest.strip("\n"):
+        return None
+    return "restore card %s (own card %s)" % (verb, own)
+
+
+def restore_card_misuse(tokens, i, ctx):
+    """why|None - a reviewer / planner command runs the installed card tool's `save` or `check` in a spelling that
+    restore_card_form did not accept (save writes whatever file --file names, so every other spelling is a write)."""
+    ctx = Ctx() if ctx is None else ctx
+    j = i + 1
+    while j < len(tokens) and not is_separator(tokens[j]) and tokens[j].startswith("-"):
+        j += 2 if _txt(tokens[j]) in ("-X", "-W") else 1
+    if j >= len(tokens) or is_separator(tokens[j]):
+        return None
+    script = _resolve_token(tokens[j], ctx)
+    tool = os.path.join(ctx.pack, "bin", RESTORE_CARD_TOOL)
+    if script is None or _fold(_norm(script, ctx.home)) != _fold(_norm(tool, ctx.home)):
+        return None
+    for t in tokens[j + 1:]:
+        if is_separator(t):
+            break
+        if _txt(t) in ("save", "check"):
+            return ("the installed restore-card tool's `%s` runs only as: <interpreter> "
+                    "\"${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/%s\" save --file <your own card> <<'CARD' (card text, then a line "
+                    "CARD, nothing after it), or check --file <your own card>" % (_txt(t), RESTORE_CARD_TOOL))
+    return None
+
+
 def _py_segment_verdict(tokens, ctx):
     """(ok, reason, essential) — 인터프리터 + `<pack>/bin/javis_*.py <sub>` 형태.
 
@@ -2954,17 +3065,20 @@ def print_rc_core(command, ctx):
     return core
 
 
-def cso_bash_verdict(command, ti, ctx, _form_cut=False):
+def cso_bash_verdict(command, ti, ctx, _form_cut=False, role="cso"):
     """(deny, reason, essential) — 전 세그먼트가 허용 접두여야 통과."""
     if not isinstance(command, str) or not command.strip():
         return False, "빈 명령", False
     if ctx.background or ti.get("run_in_background"):
         return True, ("백그라운드 실행(`run_in_background`)은 CSO 경계 밖이다 — "
                       "종결 없는 관측을 도구 필드로 요청하는 경로다"), False
+    _card = restore_card_form(command, ctx, role)      # ★REFL F4: the cycle save's own forms (cycle-essential)
+    if _card:
+        return False, _card, True
     if not _form_cut:
         _core = print_rc_core(command, ctx)
         if _core is not None:          # S1-BUG1 road B: the command before the print form, judged as ever
-            return cso_bash_verdict(_core, ti, ctx, _form_cut=True)
+            return cso_bash_verdict(_core, ti, ctx, _form_cut=True, role=role)
     segs, redirects, err = cso_split(command, ctx)
     if err:
         return True, err, False
@@ -3305,7 +3419,7 @@ def _read_tool_essential(tool, ti, ctx):
     return False
 
 
-def _cso_verdict(tool, tool_input, ctx):
+def _cso_verdict(tool, tool_input, ctx, role="cso"):
     """(block, reason, essential). 판정 순서는 **도구 이름 → 경로 → 상한 → 예산**으로 고정한다 —
     면제(essential)를 먼저 돌려주면 허용 경로·64KB 검사를 건너뛴다(codex 지적)."""
     ti = tool_input if isinstance(tool_input, dict) else {}
@@ -3340,7 +3454,7 @@ def _cso_verdict(tool, tool_input, ctx):
                           "`~/.cys/state/cso/logs/` 로 이관하고 다시 시도하라" % detail), False
         essential = is_cso_state_file(path, ctx.home)
     elif tool == "Bash":
-        deny, why, essential = cso_bash_verdict(ti.get("command"), ti, ctx)
+        deny, why, essential = cso_bash_verdict(ti.get("command"), ti, ctx, role=role)
         if deny:
             return True, ("%s — 게이트 deny 는 고장이 아니라 **승인 요청 신호**다: 보류하고 "
                           "master 에 사유 1줄을 상신하라(§1-1)" % why), False
@@ -3355,13 +3469,13 @@ def _cso_verdict(tool, tool_input, ctx):
 
 
 def decide_cso(tool, tool_input, role, ctx):
-    b, r, _e = _cso_verdict(tool, tool_input, ctx)
+    b, r, _e = _cso_verdict(tool, tool_input, ctx, role)
     return b, r
 
 
-def cso_essential(tool, tool_input, ctx):
+def cso_essential(tool, tool_input, ctx, role="cso"):
     """CSO 정책에서 **허용이면서 사이클 필수**인가(역할 미확정 교집합 판정의 예외 축)."""
-    b, _r, e = _cso_verdict(tool, tool_input, ctx)
+    b, _r, e = _cso_verdict(tool, tool_input, ctx, role)
     return (not b) and e
 
 
@@ -3384,7 +3498,7 @@ def decide_multi(tool, tool_input, roles, ctx=None):
     for r, b, _why in verdicts:
         # 19b FIX 1 V2 (gemini major 1 (3)): an overseer candidate is watch-only - no CSO cycle exception opens a write
         if is_cso(r) and not b and not any(is_overseer(x) or is_mgrloop_run(x) for x in roles) and cso_essential(
-                tool, tool_input, ctx if ctx is not None else Ctx()):
+                tool, tool_input, ctx if ctx is not None else Ctx(), r):
             return False, ("역할 미확정(후보 %s) — CSO 사이클 필수 도구는 통과한다"
                            % "|".join(roles))
     r, why = blocked[0]
@@ -3415,6 +3529,9 @@ def decide(tool, tool_input, role, ctx=None):
         cmd = tool_input.get("command") if isinstance(tool_input, dict) else ""
         if not isinstance(cmd, str) or not cmd:
             return False, "empty bash"
+        _card = restore_card_form(print_rc_core(cmd, rctx) or cmd, rctx, role)      # ★REFL F5
+        if _card:
+            return False, _card
         _w, _wwhy = bash_write_reason(cmd, ctx=rctx, role=role)
         if _w:
             return True, ("reviewer/planner may not run write-shell"

@@ -393,6 +393,16 @@
    ]
   },
   {
+   "call": "open(path, \"a\", encoding=\"utf-8\")",
+   "file": "cysjavis-pack/bin/javis_orchestra.py",
+   "func": "_legacy_event_append",
+   "n": 1,
+   "reason": "UNSAFE/minor: open(path, \"a\", encoding=\"utf-8\") in _legacy_event_append - the sidecar append of v0.15.1, called only by append_round_event for the reviewer row's verdict binding after javis_safe_io.is_platform_unsupported (refusal reason \"unsupported\": Windows, or a POSIX without dir_fd); a refused file on a supported platform is never retried raw (test_safeio_s1_taskgraph LinkedFolder + ForcedWindows). Measured on macOS with the Windows branch forced; Windows not run.",
+   "seen": [
+    "REFL-CARD"
+   ]
+  },
+  {
    "call": "open(rec, encoding=\"utf-8\")",
    "file": "cysjavis-pack/bin/javis_orchestra.py",
    "func": "_owner_token_line",

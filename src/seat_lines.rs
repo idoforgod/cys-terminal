@@ -32,7 +32,9 @@ pub const CLASS_TABLE: &[ClassRow] = &[
     ClassRow { key: "supervisor.no-spawn", sender: "daemon boot supervisor: a declared team did not start (rc 0 = why=expired only)", route: "ledger; up Ruling if rc!=0" },
     ClassRow { key: "alert.context-threshold", sender: "daemon alert route: the CSO's own context threshold (the CSO cannot clear itself - master clears it)", route: "up F2" },
     ClassRow { key: "alert.exhaustion-guard", sender: "account exhaustion guard: an unsustainable-burn alarm (quota toward a fleet stop)", route: "up FleetStop" },
-    ClassRow { key: "cycle.result", sender: "cycle jobs: cys cycle-agent --detach result", route: "ledger; up F2 if rc!=0" },
+    // ★REFL F3: `own` - the head / CEO seat that ordered the job waits for this ONE line before it touches the target
+    //   (MASTER_DIRECTIVE / CEO_TEMPLATE); quieting a clean one left the seat waiting and the target idle.
+    ClassRow { key: "cycle.result", sender: "cycle jobs: cys cycle-agent --detach result", route: "own" },
     ClassRow { key: "queue.expired", sender: "daemon queue: an item expired undelivered (revive / drop is a ruling)", route: "up Ruling" },
     ClassRow { key: "queue.block", sender: "head-queue-guard / queue.starved / input_pending at a master", route: "up F1b" },
     ClassRow { key: "seat.dead", sender: "surface.exited / a dead or blank seat", route: "up F4" },
@@ -450,7 +452,7 @@ mod tests {
     #[test]
     fn bar1_the_72h_replay_routes_every_line_as_measured() {
         let mut got = std::collections::BTreeMap::<(String, &'static str), usize>::new();
-        let (mut rows, mut false_quiet, mut not_ledgered, mut ruled) = (0, Vec::new(), Vec::new(), 0);
+        let (mut rows, mut false_quiet, mut not_ledgered, mut ruled, mut owned) = (0, Vec::new(), Vec::new(), 0, 0);
         for line in REPLAY.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()) {
             let c: Vec<&str> = line.split('\t').collect();
             assert_eq!(c.len(), 5, "fixture row: {line:?}");
@@ -466,6 +468,12 @@ mod tests {
                         not_ledgered.push(format!("row {rows} {seat} {key} {outcome:?} -> {} ({r:?})", class(&r)));
                     }
                 }
+                // ★REFL F3 (head ruling 2026-11-30): the oracle called a clean cycle result routine; the ordering seat's rules make
+                //   it wait for that line, so the ruling outranks the oracle: the seat's own procedure, delivered.
+                "own:ruling" => {
+                    owned += 1;
+                    assert_eq!((key, &r), ("cycle.result", &Route::Own), "row {rows} {seat}");
+                }
                 "up" | "own" | "deliver" => {
                     if !r.delivers() {
                         false_quiet.push(format!("row {rows} {seat} {key} {outcome:?} -> ledger, oracle {expect}"));
@@ -478,9 +486,10 @@ mod tests {
         assert!(false_quiet.is_empty(), "{} lines the oracle needs delivered were quieted: {false_quiet:?}", false_quiet.len());
         assert!(not_ledgered.is_empty(), "{} routine lines were not ledgered: {not_ledgered:?}", not_ledgered.len());
         assert_eq!(ruled, 1, "the one head-ruled cell");
+        assert_eq!(owned, 15, "REFL F3: the clean cycle results of the replay");
         let g = |s: &str, c: &'static str| got.get(&(s.to_string(), c)).copied().unwrap_or(0);
-        assert_eq!((g("head", "ledger"), g("head", "delivered")), (23, 39), "head: 22 oracle-ledger + 1 ruled cell");
-        assert_eq!((g("CEO153", "ledger"), g("CEO153", "delivered")), (17, 123), "CEO");
+        assert_eq!((g("head", "ledger"), g("head", "delivered")), (9, 53), "head: 8 oracle-ledger + 1 ruled cell (14 cycle results own)");
+        assert_eq!((g("CEO153", "ledger"), g("CEO153", "delivered")), (16, 124), "CEO (1 cycle result own)");
     }
 
     /// BAR 1 - the two cells of seat 605 go to the ledger; a phoenix run with missing > 0 (or a failed run, or no count
@@ -495,7 +504,10 @@ mod tests {
         for o in [Outcome { rc: Some(0), missing: Some(3) }, Outcome { rc: Some(1), missing: Some(0) }, Outcome { rc: Some(0), missing: None }] {
             assert_eq!(route("master", Some("schedule.phoenix-snapshot-6h"), &o), Route::Up(Why::F3), "{o:?}");
         }
-        assert_eq!(route("master", Some("cycle.result"), &Outcome { rc: Some(2), missing: None }), Route::Up(Why::F2));
+        // ★REFL F3: a cycle result is the ordering seat's own procedure - delivered whatever the rc.
+        for rc in [Some(0), Some(2), None] {
+            assert_eq!(route("master", Some("cycle.result"), &Outcome { rc, missing: None }), Route::Own, "rc {rc:?}");
+        }
     }
 
     /// BAR 2 - fail toward delivery: no key, an unknown key, a corrupt row, a duplicated key -> delivered.

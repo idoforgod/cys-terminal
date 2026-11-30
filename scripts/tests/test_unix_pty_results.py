@@ -117,7 +117,8 @@ class WorkflowControls(unittest.TestCase):
         steps = [extract_step(str(WORKFLOW), name) for name in STEPS]
         self.assertEqual(steps[0]["run"], steps[1]["run"])
         for step in steps:
-            self.assertNotIn("if", step)
+            # CI-RUNALL: the step runs even after an earlier red step; `always()` is the one condition that cannot skip it
+            self.assertEqual(step.get("if"), "always()")
             self.assertNotIn("continue-on-error", step)
             self.assertEqual(step["shell"], "bash")
 

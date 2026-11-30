@@ -1,14 +1,14 @@
 # seat	key	rc	missing	expect - SYNTHETIC rows (seat_lines_replay_gen.py; regenerate, do not edit by hand)
 head	cso.status			ledger
 head	alert.context-threshold			up
-head	cycle.result	0		ledger
-head	own.wakeup			own
 head	schedule.phoenix-snapshot-6h	0	0	ledger
+head	own.wakeup			own
+head	cso.status			ledger
 head	approval			up
 head	queue.expired			up
-head	cso.status			ledger
+head	schedule.phoenix-snapshot-6h	0	0	ledger
 head				deliver
-head	cycle.result	0		ledger
+head	cso.status			ledger
 head	cycle.result	1		up
 head	own.procedure			own
 head	schedule.phoenix-snapshot-6h	0	0	ledger
@@ -16,46 +16,46 @@ head	queue.block			up
 head	cso.status			ledger
 head	seat.dead			up
 head	job.audit	3		up
-head	cycle.result	0		ledger
+head	schedule.phoenix-snapshot-6h	0	0	ledger
 head	alert.exhaustion-guard			up
 head				up
-head	schedule.phoenix-snapshot-6h	0	0	ledger
+head	cycle.result	0		own:ruling
 head	guard.disk	1		up
-head	cso.status			ledger
+head	cycle.result	0		own:ruling
 head				up
 head	fleet.stop			up
 head	schedule.learn-ttl-audit	1		up
-head	cycle.result	0		ledger
+head	cycle.result	0		own:ruling
 head	schedule.phoenix-drill-weekly	1		up
-head	schedule.phoenix-snapshot-6h	0	0	ledger
+head	cycle.result	0		own:ruling
 head				up
 head	alert.context-threshold			up
 head	own.wakeup			own
-head	cso.status			ledger
+head	cycle.result	0		own:ruling
 head	approval			up
-head	cycle.result	0		ledger
+head	cycle.result	0		own:ruling
 head				up
 head	queue.expired			up
 head				deliver
-head	schedule.phoenix-snapshot-6h	0	0	ledger
+head	cycle.result	0		own:ruling
 head	cycle.result	1		up
-head	cso.status			ledger
+head	cycle.result	0		own:ruling
 head	own.procedure			own
-head	cycle.result	0		ledger
+head	cycle.result	0		own:ruling
 head	queue.block			up
 head				up
 head	seat.dead			up
-head	schedule.phoenix-snapshot-6h	0	0	ledger
+head	cycle.result	0		own:ruling
 head	job.audit	3		up
-head	cso.status			ledger
+head	cycle.result	0		own:ruling
 head	alert.exhaustion-guard			up
 head	guard.disk	1		up
-head	cycle.result	0		ledger
+head	cycle.result	0		own:ruling
 head	fleet.stop			up
-head	schedule.phoenix-snapshot-6h	0	0	ledger
+head	cycle.result	0		own:ruling
 head	schedule.learn-ttl-audit	1		up
 head	schedule.phoenix-drill-weekly	1		up
-head	cso.status			ledger
+head	cycle.result	0		own:ruling
 head				up
 head	alert.context-threshold			up
 head	supervisor.no-spawn	0		ledger:ruling
@@ -67,7 +67,7 @@ CEO153				deliver
 CEO153	cycle.result	1		up
 CEO153	own.procedure			own
 CEO153	queue.block			up
-CEO153	cycle.result	0		ledger
+CEO153	schedule.phoenix-snapshot-6h	0	0	ledger
 CEO153	seat.dead			up
 CEO153				up
 CEO153				up
@@ -77,21 +77,21 @@ CEO153	guard.disk	1		up
 CEO153	fleet.stop			up
 CEO153				up
 CEO153				up
-CEO153	schedule.phoenix-snapshot-6h	0	0	ledger
+CEO153	cso.status			ledger
 CEO153	schedule.learn-ttl-audit	1		up
 CEO153	schedule.phoenix-drill-weekly	1		up
 CEO153	alert.context-threshold			up
 CEO153	own.wakeup			own
 CEO153	approval			up
 CEO153	queue.expired			up
-CEO153	cso.status			ledger
+CEO153	schedule.phoenix-snapshot-6h	0	0	ledger
 CEO153				deliver
 CEO153	cycle.result	1		up
 CEO153	own.procedure			own
 CEO153				up
 CEO153	queue.block			up
 CEO153	seat.dead			up
-CEO153	cycle.result	0		ledger
+CEO153	cso.status			ledger
 CEO153				up
 CEO153				up
 CEO153	job.audit	3		up
@@ -114,7 +114,7 @@ CEO153	queue.block			up
 CEO153	seat.dead			up
 CEO153	job.audit	3		up
 CEO153				up
-CEO153	cycle.result	0		ledger
+CEO153	schedule.phoenix-snapshot-6h	0	0	ledger
 CEO153	alert.exhaustion-guard			up
 CEO153	guard.disk	1		up
 CEO153				up
@@ -126,7 +126,7 @@ CEO153				up
 CEO153	schedule.phoenix-drill-weekly	1		up
 CEO153				up
 CEO153	alert.context-threshold			up
-CEO153	schedule.phoenix-snapshot-6h	0	0	ledger
+CEO153	cso.status			ledger
 CEO153	own.wakeup			own
 CEO153				up
 CEO153				up
@@ -143,7 +143,7 @@ CEO153				up
 CEO153				deliver
 CEO153	cycle.result	1		up
 CEO153				up
-CEO153	cso.status			ledger
+CEO153	schedule.phoenix-snapshot-6h	0	0	ledger
 CEO153	own.procedure			own
 CEO153	queue.block			up
 CEO153				up
@@ -152,7 +152,7 @@ CEO153	seat.dead			up
 CEO153	job.audit	3		up
 CEO153	alert.exhaustion-guard			up
 CEO153	guard.disk	1		up
-CEO153	cycle.result	0		ledger
+CEO153	cso.status			ledger
 CEO153	fleet.stop			up
 CEO153	schedule.learn-ttl-audit	1		up
 CEO153	schedule.phoenix-drill-weekly	1		up
@@ -171,7 +171,7 @@ CEO153	job.audit	3		up
 CEO153	alert.exhaustion-guard			up
 CEO153	guard.disk	1		up
 CEO153	fleet.stop			up
-CEO153	cycle.result	0		ledger
+CEO153	schedule.phoenix-snapshot-6h	0	0	ledger
 CEO153	schedule.learn-ttl-audit	1		up
 CEO153	schedule.phoenix-drill-weekly	1		up
 CEO153				up
@@ -181,20 +181,20 @@ CEO153	alert.context-threshold			up
 CEO153				up
 CEO153	own.wakeup			own
 CEO153	approval			up
-CEO153	schedule.phoenix-snapshot-6h	0	0	ledger
+CEO153	cso.status			ledger
 CEO153	queue.expired			up
 CEO153				deliver
 CEO153	cycle.result	1		up
 CEO153	own.procedure			own
 CEO153	queue.block			up
 CEO153	seat.dead			up
-CEO153	cso.status			ledger
+CEO153	schedule.phoenix-snapshot-6h	0	0	ledger
 CEO153	job.audit	3		up
 CEO153	alert.exhaustion-guard			up
 CEO153	guard.disk	1		up
 CEO153	fleet.stop			up
 CEO153	schedule.learn-ttl-audit	1		up
-CEO153	cycle.result	0		ledger
+CEO153	cycle.result	0		own:ruling
 CEO153	schedule.phoenix-drill-weekly	1		up
 CEO153	alert.context-threshold			up
 CEO153	own.wakeup			own

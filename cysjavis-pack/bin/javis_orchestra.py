@@ -3116,7 +3116,8 @@ def commit_round_row(args, path, row, binding=None, rnd=None, std=None):
         if binding is not None:
             b = dict(binding)
             b["row_ordinal"] = axis_row_count(rows, rnd, std) + 1
-            if not append_round_event(task, b, lock=False):
+            # REFL-CARD F11: without this binding there is no reviewer row; v0.15.1 wrote it where safe-io refuses writes
+            if not append_round_event(task, b, lock=False, legacy_if_unsupported=True):
                 return COMMIT_REFUSED, ("증거 결속(사이드카) 기록 실패 — 결속 없는 행은 낡은 "
                                         "결속과 결합해 거짓 종결을 만든다. 디스크·권한을 고친 뒤 "
                                         "다시 기록하라(장부 행은 남기지 않았다)"), None
@@ -4197,7 +4198,17 @@ class _null_ctx(object):
         return False
 
 
-def append_round_event(task, rec, lock=True):
+def _legacy_event_append(path, text):
+    """REFL-CARD F11: v0.15.1's sidecar append (open "a" + fsync notice). Called ONLY by append_round_event, for the reviewer
+    row's verdict binding, after javis_safe_io reported the PLATFORM unsupported (Windows); no link guard here, as v0.15.1."""
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(text)
+        if not _fsync(f):
+            print("[round] 주의: 사이드카 fsync 실패 — 바이트는 보이지만 **내구성은 "
+                  "미상**이다(전원 장애 시 유실 가능).", file=sys.stderr)
+
+
+def append_round_event(task, rec, lock=True, legacy_if_unsupported=False):
     """감사 이벤트 1건 append. 반환 True = **디스크에 남았다**.
 
     ★반환값을 무시하지 마라(codex R1 blocking-1): 이벤트가 남지 않았는데 장부 행만 남으면
@@ -4233,8 +4244,13 @@ def append_round_event(task, rec, lock=True):
             try:
                 # owned_dir = the pack; 0o666 = what open(p, "a") made
                 javis_safe_io.append_owned(p, ("\n" if need_nl else "") + line, pack_dir(), mode=0o666, fsync=True)
-            except javis_safe_io.Refused:
-                raise
+            except javis_safe_io.Refused as e:
+                # REFL-CARD F11: only for the caller that asks, and only for an unsupported platform - never for a refused
+                #   file (link, FIFO, hard link) on a supported one.
+                if not (legacy_if_unsupported and javis_safe_io.is_platform_unsupported(e)):
+                    raise
+                javis_safe_io.warn_unsupported_once("round-log verdict binding")
+                _legacy_event_append(p, ("\n" if need_nl else "") + line)
             except OSError:
                 # append_owned raises an fsync error after the whole write; the old _fsync(f) caught it: same notice, True.
                 if _appended_since(p, before, line) is not True:

@@ -1127,6 +1127,14 @@ mod tests {
             false,
         ),
         (
+            "bin/javis_open_orders.py",
+            C::HookDep,
+            K::PyCompile,
+            "",
+            None,
+            false,
+        ),
+        (
             "bin/javis_orchestra.py",
             C::StartScript,
             K::PyCompile,
@@ -1152,6 +1160,14 @@ mod tests {
         ),
         (
             "bin/javis_restore_card.py",
+            C::HookDep,
+            K::PyCompile,
+            "",
+            None,
+            false,
+        ),
+        (
+            "bin/javis_role.py",
             C::HookDep,
             K::PyCompile,
             "",
@@ -1272,11 +1288,27 @@ mod tests {
             true,
         ),
         (
+            "hooks/inject-work-map.sh",
+            C::Hook,
+            K::HookReplay,
+            "SessionStart",
+            Some(10),
+            false,
+        ),
+        (
             "hooks/inject_gate.py",
             C::HookDep,
             K::PyCompile,
             "",
             None,
+            false,
+        ),
+        (
+            "hooks/owner-orders.sh",
+            C::Hook,
+            K::HookReplay,
+            "SessionStart,Stop,UserPromptSubmit",
+            Some(15),
             false,
         ),
         (

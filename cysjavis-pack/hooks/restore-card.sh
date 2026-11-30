@@ -34,5 +34,5 @@ case "$(command -v cys_resolve_role)" in
 esac
 case "$(command -v cys_native_path)" in '') ;; *) _rc_py="$(cys_native_path "$_rc_py")" ;; esac
 
-"$CYS_PY" -I -B "$_rc_py" hook --role "$_rc_role"
+"$CYS_PY" -I -B -X utf8 "$_rc_py" hook --role "$_rc_role"
 exit 0

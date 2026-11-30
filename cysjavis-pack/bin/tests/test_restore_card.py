@@ -18,6 +18,9 @@ What it guards (the head's ruling ADDENDUM-1 2026-11-23, points 5.1-5.5):
                after the card ("THE SEAT WORKED <n> AFTER THIS CARD"), and lists the orders an optional ledger source (file or
                command; unit 14) holds after the card's stamp under "RECEIVED AFTER THIS CARD - not in the card below"; with no
                source it prints "order ledger not installed - orders after <stamp> are not shown". Never a failure: exit 0.
+  I REFL-CARD  a damaged or missing end line never lets a save move or drop the text after it (rc 0, said in a WARN); the
+               printed save line, run by bash, writes the named file (space, backslash, quote; Windows branch modelled); both
+               SessionStart hooks of this unit print UTF-8 under a forced code page (skipped, said, where the host has none).
 Sealed: temporary directories, isolated HOME, no daemon (CYS_SURFACE_ID / CYS_SOCKET removed), live files untouched.
 Output: PASS/FAIL lines; exit 1 on any failure; RESTORE-CARD-OK when all pass.
 """
@@ -1065,6 +1068,191 @@ check("H-W1d the real /bin/sh hook with the unsupported branch forced: card + th
       not timed and rc == 0 and "H-CARD-END" in out and out.count(RULED_W) == 1, (rc, round(sec, 2), out[-400:], err[-200:]))
 check("H-W1e ... and the record is not written", rd(os.path.join(pkh, "round", "_restore_card", "WORKER_3.session.json"))
       == '{"sessions": []}', rd(os.path.join(pkh, "round", "_restore_card", "WORKER_3.session.json")))
+
+# ─── I REFL-CARD (reflection 0.15.2: F1 damaged end line, F9 printed save line, F10 hook under a code page) ────────────
+print("[I] REFL-CARD")
+ITEMS = ["- [ ] item-%02d" % i for i in range(40)]
+BODY = "\n".join(ITEMS) + "\n\n## Notes\n- kept note\n"
+
+
+def refl_file(name, how):
+    """A seat file with a saved card, 40 items below it and the named damage to one marker line.
+    -> (path, the text from the damaged block's first line to the end of the file: ordinary text that must stay whole)."""
+    pk = os.path.join(ROOT, "refl-" + name)
+    p = os.path.join(pk, "round", "SESSION_STATE.md" if how.startswith("master") else "WORKER_9_TODO.md")
+    wr(p, "<!-- javis:todo v1 owner=x -->\n# T\n")
+    MOD.save(p, good_card(pk, {7: "CARD-ONE"}), now=T0)
+    if "history" in how:
+        MOD.save(p, good_card(pk, {7: "CARD-TWO"}), now=T0 + 10)
+    if how == "history-middle":
+        MOD.save(p, good_card(pk, {7: "CARD-THREE"}), now=T0 + 20)
+    t = rd(p) + "\n" + BODY
+    end = MOD.PREV_END if "history" in how else MOD.END_LINE
+    assert end in t, (how, t)
+    if how in ("end-changed", "master-end-changed", "history-changed", "history-middle"):
+        t = t.replace(end, end[:-1], 1)
+    elif how in ("end-deleted", "history-deleted"):
+        t = t.replace(end + "\n", "", 1)
+    elif how == "end-wrong-kind":
+        t = t.replace(end, MOD.PREV_END, 1)
+    elif how == "end-changed-history-follows":
+        t = rd(p).replace(MOD.END_LINE, "<!-- restore-card v1 end", 1) + "\n" + BODY
+    elif how == "quoted-previous-marker":
+        t = rd(p) + "\n" + MOD.PREV_FMT % "quoted-in-notes" + "\n" + BODY
+    elif how == "end-changed-end-quoted-later":
+        t = t.replace(end, "<!-- restore-card v1 end - ->", 1) + "\n```\n" + end + "\n```\n"
+    wr(p, t)
+    if how == "quoted-previous-marker":
+        start = t.index(MOD.PREV_FMT % "quoted-in-notes")
+    elif "history" in how and how != "end-changed-history-follows":
+        start = t.index("<!-- restore-card v1 previous saved=")
+        if how == "history-middle":
+            stop = t.index("<!-- restore-card v1 previous saved=", start + 10)
+            return p, t[start:stop].rstrip("\n")
+    else:
+        start = t.index("<!-- restore-card v1 begin")
+    if how == "end-changed-history-follows":
+        return p, t[start:t.index("<!-- restore-card v1 previous saved=")].rstrip("\n")
+    return p, t[start:].rstrip("\n")
+
+
+for how in ("end-changed", "end-deleted", "end-wrong-kind", "end-changed-history-follows", "master-end-changed",
+            "history-changed", "history-deleted", "history-middle", "quoted-previous-marker", "end-changed-end-quoted-later"):
+    p, whole = refl_file(how, how)
+    seen = []
+    for k in range(4):
+        r = run_cli(["save", "--file", p], stdin=good_card(ROOT, {7: "SAVE-%d" % k}), env={"CYS_PACK_DIR": os.path.dirname(os.path.dirname(p))})
+        now_t = rd(p)
+        seen.append((r.returncode, sum(1 for i in ITEMS if i in now_t.split("\n")), whole in now_t))
+    check("I1 %s: 4 saves keep 40 of 40 items and the damaged text whole" % how,
+          seen == [(0, 40, True)] * 4, seen)
+    act = MOD.split_file(rd(p))
+    check("I1 %s: the new card is the top block and ends properly" % how,
+          act[2] is True and act[1] and act[1][-1] == MOD.END_LINE and "SAVE-3" in "\n".join(act[1]), (act[1] or [])[-3:])
+    check("I1 %s: the save says that a card marker stands without its end line" % how,
+          "without its end line" in r.stdout and "WARN" in r.stdout, r.stdout[-500:])
+pk = os.path.join(ROOT, "refl-marks-in-input")
+p = os.path.join(pk, "round", "WORKER_9_TODO.md")
+for k in range(2):
+    MOD.save(p, good_card(pk, {7: "SAVE-%d\n<!-- restore-card v1 end --\n<!-- restore-card v2 note -->\nquoted <!-- restore-card v1 end --> stays" % k}))
+t = rd(p)
+check("I1 a card never carries a line the writer reads as a marker (dropped as the exact markers are); a quoted one stays",
+      t.count("<!-- restore-card v1 end --\n") == 0 and "v2 note" not in t and "quoted <!-- restore-card v1 end --> stays" in t
+      and len(MOD.split_file(t, closed_only=True)[4]) == 1 and not [x for x in MOD.split_file(t, closed_only=True)[3] if x.strip()], t[-900:])
+p, _whole = refl_file("reader", "end-changed")
+check("I2 readers unchanged: check still says the damaged top block has no end marker",
+      any("no end marker" in w for w in MOD.check_text(rd(p))["warn"]), MOD.check_text(rd(p))["warn"])
+r = run_cli(["hook", "--role", "worker-9"], stdin=json.dumps({"source": "clear"}), env={"CYS_PACK_DIR": os.path.dirname(os.path.dirname(p))})
+check("I2 readers unchanged: the hook still prints the damaged top card", r.returncode == 0 and "CARD-ONE" in r.stdout, r.stdout[:300])
+pk = os.path.join(ROOT, "refl-healthy")
+p = os.path.join(pk, "round", "WORKER_9_TODO.md")
+wr(p, "# T\n\n" + BODY)
+out = []
+for k in range(5):
+    out.append(run_cli(["save", "--file", p], stdin=good_card(pk, {7: "SAVE-%d" % k}), env={"CYS_PACK_DIR": pk}))
+t = rd(p)
+parts = MOD.split_file(t)
+check("I3 healthy file as before: items whole, 3 history blocks, newest first",
+      BODY.rstrip("\n") in t and len(parts[4]) == MOD.HISTORY_KEEP and "SAVE-3" in "\n".join(parts[4][0]) and "SAVE-0" not in t, t[:600])
+check("I3 healthy file as before: no marker warning", all("without its end line" not in x.stdout and "CHECK: OK" in x.stdout for x in out),
+      out[-1].stdout)
+
+
+def template_line(cwd, target, env):
+    r = run_cli_in(cwd, ["template", "--file", target], env=env)
+    return [x for x in r.stdout.split("\n") if " save --file " in x][-1]
+
+
+def run_cli_in(cwd, args, env):
+    e = {k: v for k, v in os.environ.items() if k in ("PATH", "LANG", "LC_ALL", "TMPDIR")}
+    e.update(env)
+    return subprocess.run([sys.executable, "-I", "-B", MODULE] + args, capture_output=True, text=True, env=e, cwd=cwd, timeout=30)
+
+
+def tree(d):
+    return set(os.path.join(b, f) for b, _s, fs in os.walk(d) for f in fs)
+
+
+for label, name in (("plain", "plain/WORKER_1_TODO.md"), ("space", "with space/WORKER 1_TODO.md"),
+                    ("backslash", "C:\\Users\\x\\WORKER_1_TODO.md"), ("apostrophe", "o'brien/WORKER_1_TODO.md"),
+                    ("shell-characters", "a$HOME (x);&/WORKER_1_TODO.md"), ("korean", "\ud329 \ud3f4\ub354/WORKER_1_TODO.md")):
+    cwd = os.path.join(ROOT, "refl-t-" + label)
+    target = os.path.join(cwd, name)
+    wr(target, "# T\n")
+    tenv = {"HOME": os.environ["HOME"], "CYS_PACK_DIR": PACK_SRC,
+            "PATH": os.path.dirname(sys.executable) + os.pathsep + os.environ.get("PATH", "")}
+    line = template_line(cwd, target, tenv)
+    before = tree(cwd)
+    b = subprocess.run(["bash", "-c", line + "\n" + good_card(ROOT, {7: "VIA-BASH-" + label}) + "CARD\n"], cwd=cwd,
+                       capture_output=True, text=True, env=tenv, timeout=30)
+    check("I4 %s path: the printed save line, run by bash, writes exactly the named file" % label,
+          b.returncode == 0 and "VIA-BASH-" + label in rd(target) and tree(cwd) == before,
+          (b.returncode, b.stderr[-200:], sorted(tree(cwd) - before), line))
+    if label == "plain":
+        check("I4 plain path: printed unchanged (no quoting)", line.endswith(" save --file %s <<'CARD'" % target), line)
+cwd = os.path.join(ROOT, "refl-t-tilde")
+os.makedirs(cwd)
+wr(os.path.join(os.environ["HOME"], "WORKER_1_TODO.md"), "# T\n")
+tenv = {"HOME": os.environ["HOME"], "CYS_PACK_DIR": PACK_SRC,
+        "PATH": os.path.dirname(sys.executable) + os.pathsep + os.environ.get("PATH", "")}
+line = template_line(cwd, "~/WORKER_1_TODO.md", tenv)
+b = subprocess.run(["bash", "-c", line + "\n" + good_card(ROOT, {7: "VIA-BASH-TILDE"}) + "CARD\n"], cwd=cwd,
+                   capture_output=True, text=True, env=tenv, timeout=30)
+check("I4 a ~ path still means the home folder",
+      b.returncode == 0 and "VIA-BASH-TILDE" in rd(os.path.join(os.environ["HOME"], "WORKER_1_TODO.md")) and not tree(cwd),
+      (b.returncode, b.stderr[-200:], line))
+
+
+def bash_word(word):
+    return subprocess.run(["bash", "-c", "printf '%s' " + word], capture_output=True, text=True, timeout=30).stdout
+
+
+for label, raw, want in (("drive", "C:\\Users\\x\\.cys\\pack\\round\\WORKER_1_TODO.md", "C:/Users/x/.cys/pack/round/WORKER_1_TODO.md"),
+                         ("drive with a space", "C:\\Users\\x\\a b\\round\\WORKER_1_TODO.md", "C:/Users/x/a b/round/WORKER_1_TODO.md"),
+                         ("network share", "\\\\srv\\share\\round\\WORKER_1_TODO.md", "\\\\srv\\share\\round\\WORKER_1_TODO.md")):
+    try:
+        text = MOD.render_template(raw, windows=True)
+    except TypeError as e:
+        text = "no windows branch: %s" % e
+    line = [x for x in text.split("\n") if " save --file " in x]
+    word = line[-1].split(" save --file ", 1)[1].rsplit(" <<", 1)[0] if line else ""
+    check("I5 Windows branch (modelled on this host), %s: bash hands save the path" % label,
+          bool(word) and bash_word(word) == want and ("Your card file: %s\n" % raw) in text, (word, text[:200]))
+
+
+def forced(loc):
+    r = subprocess.run([sys.executable, "-I", "-B", "-c", "import sys; print(sys.stdout.encoding)"], capture_output=True, text=True,
+                       env={"LC_ALL": loc, "PATH": os.environ.get("PATH", "")}, timeout=30)
+    return r.stdout.strip().lower().replace("-", "").replace("_", "") not in ("utf8", "")
+
+
+WORDS = "\ud55c\uae00 \uce74\ub4dc \u2014 dash"
+cpk = os.path.join(ROOT, "refl-cp")
+MOD.save(os.path.join(cpk, "round", "WORKER_3_TODO.md"), good_card(cpk, {7: WORDS}))
+seat = os.path.join(cpk, "round", "CONTEXT", "seat", "worker-3")
+wr(os.path.join(seat, "2026-11-29.md"), "# entry\n")
+wr(os.path.join(seat, "2026-11-29.json"), json.dumps({
+    "covered": "2026-11-29", "counts": {"sent": 1, "sent_with_file": 1, "sent_typed": 0, "received": 1}, "units": {},
+    "open": {"open": 1, "file": "round/%s.md" % WORDS, "commit": "abc"}}, ensure_ascii=False))
+shutil.copytree(BIN, os.path.join(cpk, "bin"), ignore=shutil.ignore_patterns("tests", "__pycache__"))
+shim = os.path.join(ROOT, "refl-py-with-role.sh")          # adds --role only: the hook's own interpreter flags are kept
+wr(shim, "#!/bin/sh\nexec '%s' \"$@\" --role worker-3\n" % sys.executable)
+os.chmod(shim, 0o755)
+MAPHOOK = os.path.join(PACK_SRC, "hooks", "inject-work-map.sh")
+for loc in ("ko_KR.CP949", "ko_KR.eucKR", "en_US.ISO8859-1"):
+    if not forced(loc):
+        print("SKIP I6 %s: this host does not force that code page" % loc)
+        continue
+    for label, hook_path, py, head in (("restore-card.sh", HOOK, sys.executable, b"[RESTORE CARD] role=worker-3 source=clear"),
+                                       ("inject-work-map.sh", MAPHOOK, shim, b"WORK MAP - ")):
+        e = {"HOME": os.environ["HOME"], "CYS_ROLE": "worker-3", "CYS_PACK_DIR": cpk, "CYS_PY": py, "LC_ALL": loc, "LANG": loc,
+             "PATH": os.environ.get("PATH", "")}
+        r = subprocess.run(["/bin/sh", hook_path], input=json.dumps({"source": "clear"}).encode(), capture_output=True, env=e, timeout=30)
+        check("I6 %s under %s: prints its block, Korean and the dash as UTF-8 bytes" % (label, loc),
+              r.returncode == 0 and r.stdout.startswith(head) and WORDS.encode("utf-8") in r.stdout,
+              (r.returncode, len(r.stdout), r.stderr[-300:]))
+check("I7 both hooks start Python in UTF-8 mode",
+      '"$CYS_PY" -I -B -X utf8 "$_rc_py" hook' in rd(HOOK) and '-I -B -X utf8 "$PACK/bin/javis_context_given.py"' in rd(MAPHOOK))
 
 shutil.rmtree(ROOT, ignore_errors=True)
 if fails:

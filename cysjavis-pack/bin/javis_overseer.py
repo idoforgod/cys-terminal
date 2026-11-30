@@ -94,7 +94,12 @@ def ov_dir():
 
 
 def lane_socket():
-    return os.environ.get("CYS_SOCKET", "")
+    """The lane's daemon socket. The BASE daemon gives its command jobs no CYS_SOCKET, so unset or empty is the base socket
+    (REFL F7; the rule of ctxstore/lane_key.lane_args_from_env). Windows is left as it was (its base socket is a pipe name)."""
+    sock = os.environ.get("CYS_SOCKET") or ""
+    if sock or os.name == "nt":
+        return sock
+    return os.path.join(os.path.realpath(os.path.expanduser("~")), ".local", "state", "cys", "cys.sock")
 
 
 def state_dir():

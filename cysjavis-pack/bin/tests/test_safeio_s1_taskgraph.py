@@ -15,6 +15,8 @@ append_round_event, cmd_silent_failure_catalog, javis_taskgraph.write_plan):
                  existing private file that the accepted code rewrote in place keeps its mode.
   ForcedWindows  javis_safe_io._NT forced True: every writer is refused "unsupported" and its caller lands in its
                  fail-safe branch (no exception out of the command = no traceback, nothing half written).
+                 One ruled exception (REFL-CARD F11): the reviewer row's verdict binding of `round-log --verdict-json` is
+                 written with the v0.15.1 append there, so the review gate can converge; other round events stay refused.
 
     python3 -I -B cysjavis-pack/bin/tests/test_safeio_s1_taskgraph.py
 """
@@ -161,6 +163,19 @@ class _PackBase(unittest.TestCase):
             ok = orch.append_round_event("T", {"event": "fixture"}, lock=lock)
         return ok, err.getvalue()
 
+    def reviewer_log(self, evaluator, rnd=1):
+        """`round-log --verdict-json` of one reviewer, as the command line runs it. -> (rc, stdout, stderr, verdict path)."""
+        vj = os.path.join(self.tmp, "verdict-%s-%d.json" % (evaluator, rnd))
+        with open(vj, "w", encoding="utf-8") as f:
+            json.dump({"verdict": "ACCEPT", "justification": "read", "issues": [],
+                       "evidence": [{"claim": "c", "ref": "f.py:1", "verified": True}]}, f)
+        argv = ["javis_orchestra.py", "round-log", "--task", "T", "--round", str(rnd), "--evaluator", evaluator,
+                "--verdict-json", vj]
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = orch.main()
+        return rc, out.getvalue(), err.getvalue(), vj
+
     def graph_file(self, folder):
         os.makedirs(folder, exist_ok=True)
         with open(os.path.join(folder, "w1.tg"), "w", encoding="utf-8") as f:
@@ -218,6 +233,19 @@ class LinkedFolder(_PackBase):
         ok, err = self.round_event(lock=False)
         self.assertFalse(ok, err)
         self.assertEqual(self.files_under(self.outside), [])
+
+    def test_reviewer_binding_to_a_linked_sidecar_is_refused_not_retried_raw(self):
+        # REFL-CARD F11: the old append is for an UNSUPPORTED platform only - a refused file on this one stays refused
+        os.makedirs(os.path.join(self.pack, "round"))
+        sink = os.path.join(self.outside, "sink.jsonl")
+        with open(sink, "w", encoding="utf-8"):
+            pass
+        os.symlink(sink, orch.round_events_path("T"))
+        rc, _out, err, _vj = self.reviewer_log("gemini")
+        self.assertEqual(rc, 2, err)
+        self.assertEqual(os.path.getsize(sink), 0, err)
+        self.assertNotIn("safe-io unsupported", err)
+        self.assertEqual(orch.parse_rounds(orch.round_path("T")), [])
 
     def test_catalog_round_link(self):
         self.link("round", self.outside)
@@ -349,6 +377,49 @@ class ForcedWindows(_PackBase):
     def test_round_event_is_not_recorded(self):
         ok, err = self.round_event()
         self.assertFalse(ok, err)
+        self.assertFalse(os.path.exists(orch.round_events_path("T")))
+
+    def test_reviewer_round_log_writes_the_rows_and_the_gate_reads_them(self):
+        # REFL-CARD F11: v0.15.1 wrote the reviewer row on Windows; gate-status cannot converge without it
+        said = mock.patch.object(javis_safe_io, "_UNSUPPORTED_SAID", [])
+        said.start()
+        self.addCleanup(said.stop)
+        shas, errs = {}, ""
+        for ev in ("gemini", "codex"):
+            rc, _out, err, vj = self.reviewer_log(ev)
+            self.assertEqual(rc, 0, err)
+            errs += err
+            with open(vj, "rb") as f:
+                shas[(1, ev)] = orch.sha256_bytes(f.read())
+        verdicts = orch.gate_verdicts(orch.parse_rounds(orch.round_path("T")), 1)
+        self.assertEqual((verdicts["gemini"], verdicts["codex"]), (True, True))
+        events = orch.read_round_events("T")
+        self.assertEqual([e.get("event") for e in events], ["verdict_src", "verdict_src"])
+        bound = orch.verdict_bindings(events, "T")[0]
+        self.assertEqual({k: v["sha256"] for k, v in bound.items()}, shas)
+        self.assertEqual(errs.count("safe-io unsupported on this platform - round-log verdict binding"), 1, errs)
+
+    def test_reviewer_binding_keeps_a_torn_last_line_apart(self):
+        # the first reviewer opens the round; a torn line is then left at the sidecar's end; completing the round is allowed
+        rc, _out, err, _vj = self.reviewer_log("gemini")
+        self.assertEqual(rc, 0, err)
+        p = orch.round_events_path("T")
+        with open(p, "ab") as f:
+            f.write(b'{"torn')
+        rc, _out, err, _vj = self.reviewer_log("codex")
+        self.assertEqual(rc, 0, err)
+        with open(p, "rb") as f:
+            lines = f.read().split(b"\n")
+        self.assertEqual(lines[1], b'{"torn')
+        got = json.loads(lines[2].decode("utf-8"))
+        self.assertEqual((got["event"], got["evaluator"]), ("verdict_src", "codex"))
+
+    def test_override_and_stop_events_stay_refused(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            orch.commit_override("T", orch.round_path("T"), {"round": 2, "stop_round": 1, "reason": "r"})
+            stop = orch._record_stagnation_stop("T", 1, 2, ["w"], True, [])
+        self.assertFalse(stop)
         self.assertFalse(os.path.exists(orch.round_events_path("T")))
 
     def test_catalog_exits_1(self):

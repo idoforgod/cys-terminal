@@ -433,7 +433,11 @@ GRILL_AGENTS_PINS = ["AskUserQuestion", "grill_gate", "20 distinct", "30 for com
 # inject/save 는 .config 구체계에서 패키지로 이관, reflect-scan·commit-nudge 는 신규.
 SELFCORR_HOOKS = [
     ("restore-card.sh", [("SessionStart", None)]),
+    # REFL F6: the open-order ledger (capture on every prompt, list at a session start - registered before inject-context.sh,
+    # ingest at Stop) and the work map block. Both fail open; neither is a boot lifeline (not in AWAKENING_HOOKS).
+    ("owner-orders.sh", [("UserPromptSubmit", None), ("SessionStart", None), ("Stop", None)]),
     ("inject-context.sh", [("SessionStart", None)]),
+    ("inject-work-map.sh", [("SessionStart", None)]),
     ("save-state.sh", [("Stop", None), ("PreCompact", None)]),
     ("reflect-scan.sh", [("Stop", None), ("SessionEnd", None)]),
     ("commit-memory-nudge.sh", [("PostToolUse", "Bash")]),
@@ -997,6 +1001,12 @@ HOOK_TIMEOUT_S = {
     #   상한이다 — 그래서 넉넉하되 무한이 아니어야 한다.
     ("role-capability-gate.sh", "PreToolUse"): 15,
     ("restore-card.sh", "SessionStart"): 10,
+    # REFL F6: the hooks bound their own work (prompt 2 s, start / stop 4 s, work map 2.5 s); cold runs measured 2026-11-30
+    # on a Mac: prompt <= 0.3 s, start / stop <= 1.8 s, work map <= 0.5 s
+    ("owner-orders.sh", "UserPromptSubmit"): 10,
+    ("owner-orders.sh", "SessionStart"): 15,
+    ("owner-orders.sh", "Stop"): 15,
+    ("inject-work-map.sh", "SessionStart"): 10,
 }
 
 # ★U-21 롤백 스위치(축 1지점) — Rust `pack::hook_timeout_axis_legacy_from` 의 파이썬 미러.

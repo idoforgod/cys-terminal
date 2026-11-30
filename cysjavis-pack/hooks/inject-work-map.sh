@@ -10,5 +10,5 @@
 command -v cys_lane_redirect >/dev/null 2>&1 && cys_lane_redirect "$@"
 PACK="${CYS_PACK_DIR:-$HOME/.cys/pack}"
 [ -f "$PACK/bin/javis_context_given.py" ] || exit 0
-"${CYS_PY:-python3}" -I -B "$PACK/bin/javis_context_given.py" --pack "$PACK"
+"${CYS_PY:-python3}" -I -B -X utf8 "$PACK/bin/javis_context_given.py" --pack "$PACK"
 exit 0

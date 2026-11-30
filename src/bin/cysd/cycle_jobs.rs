@@ -527,9 +527,8 @@ fn finish(daemon: &Arc<Daemon>, job: &Job, rc: Option<i32>, secs: f64, summary: 
     );
     pump(daemon);
     let text = result_text(&done, job.spec.target_role.as_deref());
-    // ★S1-QUIET (RULING-S1-QUIET-01): a clean result (rc 0) for a head / CEO seat needs no ruling - it goes to the lane's
-    //   seat-line ledger instead of the queue; rc != 0 or none (F2), another seat, or a ledger that cannot be written ->
-    //   queued as before.
+    // ★S1-QUIET (RULING-S1-QUIET-01) + REFL F3: the class table decides. Its `cycle.result` row is `own` - the seat that
+    //   ordered the job waits for this line - so every result is queued; only a `ledger` row would keep one out of the queue.
     if result_ledgered(daemon, done.requester, &text, done.rc) {
         daemon.bus.publish(
             "cycle.detach_result_ledgered",
@@ -545,7 +544,7 @@ fn finish(daemon: &Arc<Daemon>, job: &Job, rc: Option<i32>, secs: f64, summary: 
 }
 
 /// ★S1-QUIET: the result line for the requesting seat through the class table (key `cycle.result`, the job's own rc); true =
-/// written to the seat-line ledger (not queued).
+/// written to the seat-line ledger (not queued) - false for every line while the row is `own` (REFL F3).
 fn result_ledgered(daemon: &Arc<Daemon>, requester: u64, text: &str, rc: Option<i32>) -> bool {
     let role = if daemon.roles.lock().unwrap().get("master").copied() == Some(requester) { "master" } else { "other" };
     let outcome = cys::seat_lines::Outcome { rc: rc.map(i64::from), missing: None };
@@ -601,22 +600,23 @@ fn deliver(daemon: Arc<Daemon>, id: u64, requester: u64, text: String) {
 mod tests {
     use super::*;
 
-    /// ★S1-QUIET: a clean cycle result (rc 0) for the head / CEO seat goes to the seat-line ledger; a failed one (rc != 0 or no
-    /// rc = F2) and a result for another seat are queued as before; finish routes before it starts the delivery thread.
+    /// ★REFL F3 (was S1-QUIET's "a clean result is ledgered"): the seat that ordered a detached cycle waits for the ONE result line
+    /// before it touches the target (MASTER_DIRECTIVE / CEO_TEMPLATE), so no cycle result is quieted - not even a clean one for
+    /// the head / CEO seat. Why the old expectation changed: ledgering rc 0 left the waiting seat and its target idle.
     #[test]
-    fn s1quiet_a_clean_cycle_result_for_the_master_is_ledgered() {
+    fn reflf3_no_cycle_result_is_quieted_for_the_master() {
         let dir = std::env::temp_dir().join(format!("cys-s1q-cycle-{}-{:?}", std::process::id(), std::thread::current().id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let daemon = Daemon::new(dir.join("cysd.sock"));
         daemon.roles.lock().unwrap().insert("master".into(), 50);
         let text = "[cycle-result] surface:61(worker-2) fire=- rc=0 — clear ok · job 3 · 41초 · 요청 surface:50";
-        assert!(result_ledgered(&daemon, 50, text, Some(0)), "a clean result for the master is not ledgered");
-        let rows = cys::seat_lines::read(&crate::state::state_dir(&daemon.socket_path), &Default::default()).unwrap().rows;
-        assert_eq!((rows.len(), rows[0].key.as_str()), (1, "cycle.result"));
-        assert!(!result_ledgered(&daemon, 50, text, Some(1)), "rc 1 = F2: queued");
-        assert!(!result_ledgered(&daemon, 50, text, None), "no rc = not clean: queued");
+        for rc in [Some(0), Some(86), Some(1), None] {
+            assert!(!result_ledgered(&daemon, 50, text, rc), "rc {rc:?}: the ordering seat's result was ledgered, not queued");
+        }
         assert!(!result_ledgered(&daemon, 51, text, Some(0)), "not the master seat: queued");
+        let rows = cys::seat_lines::read(&crate::state::state_dir(&daemon.socket_path), &Default::default()).unwrap().rows;
+        assert_eq!(rows.len(), 0, "a cycle result was written to the seat-line ledger");
         // wiring (markers split so this test cannot match itself): finish routes before it spawns the delivery thread
         let src = include_str!("cycle_jobs.rs");
         let start = concat!("let text = result_text(&done, ", "job.spec.target_role.as_deref());");
@@ -624,6 +624,34 @@ mod tests {
         let body = src.split(start).nth(1).expect("finish").split(end).next().unwrap();
         assert!(body.contains("result_ledgered("), "finish does not route the result");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ★REFL F3 (the bar): a cycle job that ends rc 0 puts its result into the ordering head / CEO seat's queue exactly once,
+    /// through `finish`, the job's real end path.
+    #[cfg(unix)]
+    #[test]
+    fn reflf3_a_clean_cycle_job_queues_one_result_to_the_ordering_master() {
+        let daemon = crate::team_gate_tests::tmp_daemon("reflf3-cycle", false);
+        let seat = daemon.create_surface(None, Some("sleep 30".into()), None, Some("master".into()), 24, 80).expect("seat");
+        daemon.roles.lock().unwrap().insert("master".into(), seat.id);
+        daemon.surfaces.lock().unwrap().insert(seat.id, seat.clone());
+        let mut ordered = spec(61, false, 5, None);
+        ordered.requester = seat.id;
+        let job = Job { id: 7, spec: ordered, state: JobState::Running { pid: 0, since: 0.0 }, accepted_at: 0.0 };
+        finish(&daemon, &job, Some(0), 41.0, "clear ok".into());
+        let results = || -> Vec<String> {
+            seat.pending_queue.lock().unwrap().iter().filter(|e| e.text.starts_with(RESULT_TAG)).map(|e| e.text.clone()).collect()
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10); // wallclock: guard - a hang guard only
+        while results().is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300)); // a second copy would land here
+        let got = results();
+        assert_eq!(got.len(), 1, "the ordering seat must hold exactly one result line: {got:?}"); // wallclock: aging the 300 ms sleep above lets a second copy (a double-delivery regression) arrive; a slow machine can only miss it, never fail a correct tree
+        assert!(got[0].contains(" rc=0 ") && got[0].contains("job 7"), "{}", got[0]);
+        let delivered = daemon.cycle_jobs.lock().unwrap().recent.iter().find(|d| d.id == 7).map(|d| d.delivered);
+        assert_eq!(delivered, Some(true), "the job record does not say the result was queued");
     }
 
     fn spec(target: u64, priority: bool, headroom: i32, verifier_sid: Option<u64>) -> Spec {

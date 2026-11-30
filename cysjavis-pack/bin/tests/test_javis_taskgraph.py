@@ -20,6 +20,7 @@ import io
 import json
 import os
 import random
+import shlex
 import shutil
 import subprocess
 import sys
@@ -545,18 +546,34 @@ class Step(unittest.TestCase):
         self.assertIn("ruled=same-file-two-seats~B", err)
 
     def test_ruled_passes_with_the_three_node_lines(self):
+        self.check_ruled_three_node_lines()
+
+    @unittest.skipIf(NT, "a Windows pack path always needs quoting; this models one on a POSIX host")
+    def test_ruled_node_lines_with_a_pack_path_that_must_be_quoted(self):
+        outer = self.pack
+        self.addCleanup(shutil.rmtree, outer, True)
+        self.pack = os.path.join(outer, "John Smith\\RUNNER~1")  # one POSIX folder name: space, backslash, tilde
+        os.makedirs(os.path.join(self.pack, "round", "graphs"))
+        lines = self.check_ruled_three_node_lines()
+        self.assertIn("python3 '", lines[0], "fixture: the printed tool path is not quoted")
+
+    def check_ruled_three_node_lines(self):
         self.graph("node A seat=w1 files=f\nnode B seat=w2 files=f needs=A ruled=same-file-two-seats~A:ordered-by-hand-in\n"
                    "node C seat=w2 needs=B\nnode D seat=w2")
         lines, rc, err = self.step("B")
         self.assertIsNone(rc, err)
         self.assertEqual(len(lines), 4)
         self.assertIn("NEEDS: A (open)", lines[0])
-        self.assertIn("javis_task.py create B --id B --blocked-by A", lines[0])
+        # the printed command is shell-quoted (a Windows path always is): read it back as the shell would
+        self.assertEqual(shlex.split(lines[0].split(" runs: ", 1)[1]),
+                         ["python3", os.path.join(self.pack, "bin", "javis_task.py"), "create", "B", "--id", "B",
+                          "--blocked-by", "A"])
         self.assertIn("NEEDED BY: C (w2)", lines[1])
         self.assertIn("SEAT ORDER (w2): before: D | this: B | after: C", lines[2])
         self.assertEqual(os.path.isfile(os.path.join(self.pack, "round", "graphs", "w1.plan.txt")), not NT)
         if NT:
             self.assertIn("plan NOT WRITTEN", err)
+        return lines
 
     def test_order_token_gives_the_fourth_line_and_never_refuses(self):
         # added by the head's line of 2026-11-24 (S1-CONTEXT measured 6 of 12 tickets naming their owner order)

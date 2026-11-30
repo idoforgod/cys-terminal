@@ -333,7 +333,8 @@ _esc() { printf '%s' "$1" | sed 's/\\/\\\\/g'; }
 #   fit     - run once at the end of the post phase when the output is over 9,500: the fewest cuts in the approved order,
 #             then as much excerpt as fits - (1) the L2 excerpt trimmed at a line boundary (+ the read-on line), (2) the
 #             BOOT_SNAPSHOT block -> one pointer line, (3) the soul title list dropped (its "read the whole soul" pointer line
-#             stays). Never cut: CORE, pointer, warning, restore / gate lines. Still over -> one loud size line.
+#             stays), (4) last (REFL F8): the RSI lesson heads block -> one pointer line.
+#             Never cut: CORE, pointer, warning, restore / gate lines. Still over -> one loud size line.
 # Pieces are found by their exact text (count must be 1); the pieces are this hook's own escaped text (doubled backslashes,
 # literal \n), which render() undoes exactly. Any failure leaves OUT as it was plus one notice line (never silent).
 IFS= read -r -d '' _IC_FITPY <<'CYS_FITPY' || :
@@ -343,7 +344,8 @@ LIMIT = 9500
 RO = "■ read on: {f} from byte {n} - the working-memory excerpt above stops here (hook output cap 9,500 characters)"
 SNAP = "■ 도구 산출 스냅샷(BOOT_SNAPSHOT) — 출력 상한 9,500자로 본문 생략: 읽어라 {f} ({b} B)"
 L0 = "(soul 절 제목 목록 생략 — 출력 상한 9,500자 · 위 cat 명령으로 soul 전문을 읽어라)"
-LOUD = "⚠ hook output {n} characters > 9,500 after every allowed cut (working-memory excerpt, BOOT_SNAPSHOT, soul title list) - read the files named above"
+RSI = "(RSI 자산 헤드 생략 — 출력 상한 · 읽어라 _round/RSI_LEDGER.md)"
+LOUD = "⚠ hook output {n} characters > 9,500 after every allowed cut (working-memory excerpt, BOOT_SNAPSHOT, soul title list{r}) - read the files named above"
 def render(s):
     return re.sub(r"\\(\\|n)", lambda m: "\\" if m.group(1) == "\\" else "\n", s)
 def esc(s):
@@ -409,33 +411,40 @@ elif mode == "fit":
     ll = E.get("_IC_L0_LIST", "")
     l0_ok = ll != "" and out.count(ll) == 1
     l0_p = esc(L0) + "\\n"
-    def size(k, snap, l0):
+    rb = E.get("_IC_RSI_BLK", "")
+    rsi_ok = rb != "" and out.count(rb) == 1
+    rsi_p = esc(RSI) + "\\n\\n"
+    def size(k, snap, l0, rsi):
         t = total
         if l2: t += rl(s_k(k)) - rl(S)
         if snap: t += rl(snap_p) - rl(sb)
         if l0: t += rl(l0_p) - rl(ll)
+        if rsi: t += rl(rsi_p) - rl(rb)
         return t
     plan = None
-    plans = [(False, False)]                       # the approved order: each cut is added only when the ones before it
+    plans = [(False, False, False)]                # the approved order: each cut is added only when the ones before it
     if snap_ok:                                    # are not enough; a cut that has nothing to cut is skipped, not a stop
-        plans.append((True, False))
+        plans.append((True, False, False))
     if l0_ok:
-        plans.append((snap_ok, True))
-    for snap, l0 in plans:
+        plans.append((snap_ok, True, False))
+    if rsi_ok:
+        plans.append((snap_ok, l0_ok, True))
+    for snap, l0, rsi in plans:
         ks = range(len(G), -1, -1) if l2 else [None]
         for k in ks:
-            if size(k, snap, l0) <= LIMIT:
-                plan = (k, snap, l0); break
+            if size(k, snap, l0, rsi) <= LIMIT:
+                plan = (k, snap, l0, rsi); break
         if plan: break
     loud = plan is None
     if loud:
-        plan = (0 if l2 else None, snap_ok, l0_ok)
-    k, snap, l0 = plan
+        plan = (0 if l2 else None, snap_ok, l0_ok, rsi_ok)
+    k, snap, l0, rsi = plan
     if l2: out = out.replace(S, s_k(k), 1)
     if snap: out = out.replace(sb, snap_p, 1)
     if l0: out = out.replace(ll, l0_p, 1)
+    if rsi: out = out.replace(rb, rsi_p, 1)
     if loud:
-        out += esc(LOUD.format(n=size(*plan))) + "\\n"
+        out += esc(LOUD.format(n=size(*plan), r=", RSI heads" if rsi_ok else "")) + "\\n"
     put(out + "\x1e")
 CYS_FITPY
 
@@ -856,22 +865,24 @@ _ic_restore_note
 printf 'OUT\0%s\0' "$OUT"
 
 # ---------- RSI 자산 자동 주입 (오너 자동트리거 · startup/resume · master 결정 D1=4·D2=포인터) ----------
+_IC_RSI_BLK=""   # REFL F8: kept whole so the post-phase fit can replace it with one pointer line (cut (4))
 if { [ "$SOURCE" = "startup" ] || [ "$SOURCE" = "resume" ]; } && [ -n "$STATE" ]; then
   RSI_DIR="$(dirname "$STATE")"   # ledger 는 SESSION_STATE 와 동일 _round (STATE_DIR 은 master 에서 프로젝트루트라 부적합)
   RSI_LEDGER="$RSI_DIR/RSI_LEDGER.md"
   if [ -f "$RSI_LEDGER" ]; then
     RSI_HEADS="$(grep '^- \[' "$RSI_LEDGER" | tail -4 | sed -E 's/(\*\*[^*]*\*\*).*/\1/' | _gate | sed 's/\\/\\\\/g')"
     if [ -n "$RSI_HEADS" ]; then
-      OUT="${OUT}■ RSI 자산 — 최근 lesson 헤드 (작동 시작 자동 상기 · 전문은 _round/RSI_LEDGER.md)\n"
-      OUT="${OUT}${RSI_HEADS}\n"
-      OUT="${OUT}▶ RSI 자산 skill: 방어코드·보안게이트·입력검증=defensive-security-gate / 반복개선·자기평가(RSI)=eval-driven-self-improvement 발동.\n"
-      OUT="${OUT}▶ RSI 집행(2026-06-07): auto-Elevate 전 rsi-gate(_round/autopilot/rsi-gate.sh)로 EFEC/AMI 기계검증(exit0 허가·exit2 proposal강등). 상세 RSI_PROTOCOL §4.2 EFEC 일가.\n\n"
+      _IC_RSI_BLK="■ RSI 자산 — 최근 lesson 헤드 (작동 시작 자동 상기 · 전문은 _round/RSI_LEDGER.md)\n"
+      _IC_RSI_BLK="${_IC_RSI_BLK}${RSI_HEADS}\n"
+      _IC_RSI_BLK="${_IC_RSI_BLK}▶ RSI 자산 skill: 방어코드·보안게이트·입력검증=defensive-security-gate / 반복개선·자기평가(RSI)=eval-driven-self-improvement 발동.\n"
+      _IC_RSI_BLK="${_IC_RSI_BLK}▶ RSI 집행(2026-06-07): auto-Elevate 전 rsi-gate(_round/autopilot/rsi-gate.sh)로 EFEC/AMI 기계검증(exit0 허가·exit2 proposal강등). 상세 RSI_PROTOCOL §4.2 EFEC 일가.\n\n"
+      OUT="${OUT}${_IC_RSI_BLK}"
     fi
   fi
 fi
 
 # ---------- INTEG-INJECT-SIZE (RULING-S1-RULES-13bc-05 + the head's 00:5x ruling): the output stays <= 9,500 characters ----------
-# Measured as the controller will print it (printf '%b'); over the cap -> the fit mode of _IC_FITPY (cuts (1)-(3), loud line).
+# Measured as the controller will print it (printf '%b'); over the cap -> the fit mode of _IC_FITPY (cuts (1)-(4), loud line).
 # The restore / gate note above is in place before the fit and is never cut. Not measured or not fitted -> one notice line.
 _IC_TOTAL=$(printf '%b' "$OUT" | "$CYS_PY" -B -c 'import sys
 sys.path[:] = [x for x in sys.path if x]
@@ -880,7 +891,7 @@ case "$_IC_TOTAL" in
   ''|*[!0-9]*) OUT="${OUT}⚠ hook output size not measured - the 9,500-character fit did not run\n" ;;
   *)
     if [ "$_IC_TOTAL" -gt 9500 ]; then
-      _IC_FIT=$(_IC_TOTAL="$_IC_TOTAL" "$CYS_PY" -B -c "$_IC_FITPY" fit 2>/dev/null)
+      _IC_FIT=$(_IC_TOTAL="$_IC_TOTAL" _IC_RSI_BLK="$_IC_RSI_BLK" "$CYS_PY" -B -c "$_IC_FITPY" fit 2>/dev/null)
       case "$_IC_FIT" in
         *$'\036') OUT="${_IC_FIT%$'\036'}" ;;
         *) OUT="${OUT}⚠ hook output ${_IC_TOTAL} characters - the 9,500-character fit did not run (nothing was cut)\n" ;;
