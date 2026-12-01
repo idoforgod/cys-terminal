@@ -1,0 +1,483 @@
+# MEASUREMENT ONLY. Probe branch cut from tag v0.15.2: never merged, never tagged.
+# Question: right after a first install of an app, can it install the Claude CLI by itself with the vendor's
+# one-line installer, on clean GitHub-hosted runners?
+# This workflow uses no actions, no secrets and no token (permissions: none), logs in nowhere, uploads nothing and
+# writes nothing to the repository. Everything it learns is in its own log, in lines that start with "REC|".
+# A green job means "every record was taken", NOT "the install worked": read the REC lines.
+name: claude-cli-install-probe
+
+on:
+  push:
+    branches:
+      - probe/claude-cli-install-0153
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  windows:
+    name: win ${{ matrix.os }} ${{ matrix.shell }} ${{ matrix.mode }}
+    runs-on: ${{ matrix.os }}
+    # long enough for three installer children to hit their own time limit and still be recorded
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, windows-11-arm]
+        shell: [powershell, pwsh]
+        # typed: the one-liner in the step's own session. app: the same one-liner in a child process with no
+        # window, closed stdin, the registry PATH and execution policy Restricted (if that leaves no claude.exe,
+        # once more with Bypass). blocked: download host blocked (policy Bypass, so that only the network differs).
+        mode: [typed, app, blocked]
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    env:
+      LEG: ${{ matrix.os }}-${{ matrix.shell }}-${{ matrix.mode }}
+      MODE: ${{ matrix.mode }}
+      PROBE_SHELL: ${{ matrix.shell }}
+    steps:
+      - name: Helpers
+        run: |
+          $lib = @'
+          $ErrorActionPreference = 'Continue'
+          $ProgressPreference = 'SilentlyContinue'
+          $RecFile = Join-Path $env:RUNNER_TEMP 'rec.txt'
+          $LocalBin = Join-Path $env:USERPROFILE '.local\bin'
+          $ClaudeExe = Join-Path $LocalBin 'claude.exe'
+          $OneLiner = 'irm https://claude.ai/install.ps1 | iex'
+          function Rec($key, $value) {
+            $v = ([string]$value) -replace '[\r\n]+', ' '
+            if ($v.Length -gt 600) { $v = $v.Substring(0, 600) }
+            $line = "REC|$($env:LEG)|$key=$v"
+            Write-Host $line
+            Add-Content -Path $RecFile -Value $line -Encoding utf8
+          }
+          function ShellExe {
+            if ($env:PROBE_SHELL -eq 'powershell') { return (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') }
+            return (Get-Command pwsh).Source
+          }
+          function RegistryPath {
+            return ([Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User'))
+          }
+          # A child with no console window and closed stdin, the way an app would start it.
+          function Run-NoWindow($file, $arguments, $pathValue, $seconds) {
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $file
+            $psi.Arguments = $arguments
+            $psi.UseShellExecute = $false
+            $psi.CreateNoWindow = $true
+            $psi.RedirectStandardInput = $true
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            if ($pathValue) { $psi.EnvironmentVariables['Path'] = $pathValue }
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            try { $p = [System.Diagnostics.Process]::Start($psi) }
+            catch { return @{ rc = 'start-failed'; seconds = 0; out = ''; err = [string]$_ } }
+            $p.StandardInput.Close()
+            $o = $p.StandardOutput.ReadToEndAsync()
+            $e = $p.StandardError.ReadToEndAsync()
+            if ($p.WaitForExit($seconds * 1000)) { $rc = $p.ExitCode } else { $rc = "timeout-after-$seconds-s"; try { $p.Kill() } catch {} }
+            $sw.Stop()
+            $out = if ($o.Wait(30000)) { $o.Result } else { '(stdout still held open)' }
+            $err = if ($e.Wait(30000)) { $e.Result } else { '(stderr still held open)' }
+            return @{ rc = $rc; seconds = [int]$sw.Elapsed.TotalSeconds; out = [string]$out; err = [string]$err }
+          }
+          function Show($label, $r) {
+            Write-Host "---- $label stdout"; ($r.out -split "`n") | Select-Object -First 60 | ForEach-Object { Write-Host "OUT| $_" }
+            Write-Host "---- $label stderr"; ($r.err -split "`n") | Select-Object -First 60 | ForEach-Object { Write-Host "ERR| $_" }
+          }
+          function VersionByPath($key) {
+            if (-not (Test-Path $ClaudeExe)) { Rec $key 'no-file'; return }
+            $o = & $ClaudeExe --version 2>&1
+            Rec $key "rc=$LASTEXITCODE out=$o"
+          }
+          function VersionByName($key) {
+            $c = Get-Command claude -ErrorAction SilentlyContinue
+            if (-not $c) { Rec $key 'not-found-by-name'; return }
+            $o = & claude --version 2>&1
+            Rec $key "rc=$LASTEXITCODE at=$($c.Source) out=$o"
+          }
+          function PathState($key) {
+            $inProc = @($env:Path -split ';' | Where-Object { $_.TrimEnd('\') -ieq $LocalBin }).Count -gt 0
+            $user = @(([string][Environment]::GetEnvironmentVariable('Path', 'User')) -split ';' | Where-Object { $_.TrimEnd('\') -ieq $LocalBin }).Count -gt 0
+            $mach = @(([string][Environment]::GetEnvironmentVariable('Path', 'Machine')) -split ';' | Where-Object { $_.TrimEnd('\') -ieq $LocalBin }).Count -gt 0
+            Rec $key "process=$inProc user=$user machine=$mach"
+          }
+          function Leftovers($key) {
+            $items = @()
+            foreach ($d in @($LocalBin, (Join-Path $env:USERPROFILE '.local\share\claude\versions'), (Join-Path $env:USERPROFILE '.claude\downloads'))) {
+              if (Test-Path $d) { $items += @(Get-ChildItem -Force $d | ForEach-Object { "$($_.FullName.Replace($env:USERPROFILE, '~'))[$($_.Length)]" }) }
+              else { $items += "$($d.Replace($env:USERPROFILE, '~'))[absent]" }
+            }
+            Rec $key ($items -join ' ; ')
+          }
+          '@
+          Set-Content -Path (Join-Path $env:RUNNER_TEMP 'lib.ps1') -Value $lib -Encoding utf8
+          exit 0
+
+      - name: Facts before anything
+        run: |
+          . (Join-Path $env:RUNNER_TEMP 'lib.ps1')
+          $os = Get-CimInstance Win32_OperatingSystem
+          Rec 'os' "$($os.Caption) build $($os.BuildNumber)"
+          Rec 'shell' "$($PSVersionTable.PSVersion) 64bit=$([Environment]::Is64BitProcess) arch=$($env:PROCESSOR_ARCHITECTURE) wow=$($env:PROCESSOR_ARCHITEW6432)"
+          $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+          Rec 'user' "elevated_admin=$admin"
+          Rec 'execution_policy' ((Get-ExecutionPolicy -List | ForEach-Object { "$($_.Scope)=$($_.ExecutionPolicy)" }) -join ' ')
+          Rec 'tls' ([Net.ServicePointManager]::SecurityProtocol)
+          foreach ($n in 'git', 'node') { $c = Get-Command $n -ErrorAction SilentlyContinue; Rec "tool_$n" $(if ($c) { $c.Source } else { 'absent' }) }
+          $w = & where.exe git 2>&1; Rec 'control_where_git' "rc=$LASTEXITCODE"
+          $w = & where.exe claude 2>&1; $wrc = $LASTEXITCODE
+          $c = Get-Command claude -ErrorAction SilentlyContinue
+          Rec 'before_claude' "where_rc=$wrc get_command=$(if ($c) { $c.Source } else { 'none' }) file_in_local_bin=$(Test-Path $ClaudeExe)"
+          PathState 'before_path'
+          Leftovers 'before_files'
+          try { $m = Get-MpComputerStatus -ErrorAction Stop; Rec 'defender' "service=$($m.AMServiceEnabled) antivirus=$($m.AntivirusEnabled) realtime=$($m.RealTimeProtectionEnabled)" } catch { Rec 'defender' "unreadable: $_" }
+          Rec 'profile_before' (Test-Path $PROFILE.CurrentUserAllHosts)
+          # Positive controls for the two checks made on the installed file.
+          $ctl = Join-Path $env:RUNNER_TEMP 'zone-control.txt'
+          Set-Content -Path $ctl -Value 'control'
+          Set-Content -Path $ctl -Stream Zone.Identifier -Value '[ZoneTransfer]', 'ZoneId=3'
+          Rec 'control_zone' $(if (Get-Item -Path $ctl -Stream Zone.Identifier -ErrorAction SilentlyContinue) { 'detected' } else { 'NOT-detected' })
+          Rec 'control_signature' (Get-AuthenticodeSignature (Join-Path $env:SystemRoot 'System32\cmd.exe')).Status
+          exit 0
+
+      - name: Script bytes (hash and first lines only)
+        run: |
+          . (Join-Path $env:RUNNER_TEMP 'lib.ps1')
+          $f = Join-Path $env:RUNNER_TEMP 'install.ps1'
+          $w = & curl.exe -sS -L --max-time 60 -o $f -w '%{http_code} %{url_effective}' https://claude.ai/install.ps1 2>&1
+          Rec 'script_fetch' "curl_rc=$LASTEXITCODE $w"
+          if (Test-Path $f) {
+            Rec 'script_sha256' "$((Get-FileHash $f -Algorithm SHA256).Hash.ToLower()) bytes=$((Get-Item $f).Length)"
+            Get-Content $f -TotalCount 40 | ForEach-Object { Write-Host "SCRIPT| $_" }
+          } else { Rec 'script_sha256' 'no-file' }
+          exit 0
+
+      - name: First install, typed in this session
+        if: ${{ !cancelled() && matrix.mode == 'typed' }}
+        run: |
+          . (Join-Path $env:RUNNER_TEMP 'lib.ps1')
+          Rec 'install_started' (Get-Date -Format o)
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          $thrown = 'none'
+          try {
+            irm https://claude.ai/install.ps1 | iex
+            $ok = $?
+          } catch {
+            $ok = $false
+            $thrown = [string]$_
+          }
+          $sw.Stop()
+          $leftStrict = $false
+          try { $null = $probeUndefinedVariable } catch { $leftStrict = $true }
+          $leftEap = $ErrorActionPreference
+          Set-StrictMode -Off
+          $ErrorActionPreference = 'Continue'
+          Rec 'install_rc' "ok=$ok lastexitcode=$global:LASTEXITCODE seconds=$([int]$sw.Elapsed.TotalSeconds) error=$thrown"
+          Rec 'session_left_changed' "strict_mode_on=$leftStrict error_action=$leftEap"
+          VersionByName 'same_step_version_by_name'
+          VersionByPath 'same_step_version_by_path'
+          PathState 'same_step_path'
+          exit 0
+
+      - name: First install, as an app would start it
+        if: ${{ !cancelled() && matrix.mode == 'app' }}
+        run: |
+          . (Join-Path $env:RUNNER_TEMP 'lib.ps1')
+          $exe = ShellExe
+          $pol = Run-NoWindow $exe '-NoProfile -NonInteractive -ExecutionPolicy Restricted -Command "Get-ExecutionPolicy"' (RegistryPath) 120
+          Rec 'app_child_policy' "rc=$($pol.rc) value=$($pol.out)"
+          Rec 'install_started' (Get-Date -Format o)
+          $r = Run-NoWindow $exe "-NoProfile -NonInteractive -ExecutionPolicy Restricted -Command `"$OneLiner`"" (RegistryPath) 900
+          Show 'install' $r
+          Rec 'install_rc' "child_rc=$($r.rc) seconds=$($r.seconds)"
+          VersionByName 'same_step_version_by_name'
+          VersionByPath 'same_step_version_by_path'
+          PathState 'same_step_path'
+          $policy = 'Restricted'
+          if (-not (Test-Path $ClaudeExe)) {
+            $policy = 'Bypass'
+            $r = Run-NoWindow $exe "-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command `"$OneLiner`"" (RegistryPath) 900
+            Show 'install-bypass' $r
+            Rec 'install_bypass_rc' "child_rc=$($r.rc) seconds=$($r.seconds)"
+            VersionByPath 'bypass_version_by_path'
+          }
+          Set-Content -Path (Join-Path $env:RUNNER_TEMP 'policy.txt') -Value $policy
+          exit 0
+
+      - name: New step (new process, no new login)
+        if: ${{ !cancelled() && matrix.mode != 'blocked' }}
+        run: |
+          . (Join-Path $env:RUNNER_TEMP 'lib.ps1')
+          if (-not (Select-String -Path $RecFile -Pattern '\|install_rc=' -Quiet)) { Rec 'install_rc' 'install-step-ended-before-it-could-record' }
+          VersionByName 'new_step_version_by_name'
+          VersionByPath 'new_step_version_by_path'
+          PathState 'new_step_path'
+          $r = Run-NoWindow (Join-Path $env:SystemRoot 'System32\cmd.exe') '/d /c claude --version' (RegistryPath) 120
+          Rec 'registry_path_process_version_by_name' "rc=$($r.rc) out=$($r.out) err=$($r.err)"
+          if (Test-Path $ClaudeExe) {
+            $r = Run-NoWindow $ClaudeExe '--version' $null 120
+            Rec 'no_console_version' "rc=$($r.rc) seconds=$($r.seconds) out=$($r.out) err=$($r.err)"
+          } else { Rec 'no_console_version' 'no-file' }
+          exit 0
+
+      - name: The installed file
+        if: ${{ !cancelled() && matrix.mode != 'blocked' }}
+        run: |
+          . (Join-Path $env:RUNNER_TEMP 'lib.ps1')
+          Leftovers 'after_files'
+          $files = @()
+          if (Test-Path $ClaudeExe) { $files += Get-Item $ClaudeExe }
+          $vd = Join-Path $env:USERPROFILE '.local\share\claude\versions'
+          if (Test-Path $vd) { $files += @(Get-ChildItem -File $vd) }
+          if (-not $files) { Rec 'signature' 'no-file'; Rec 'zone_identifier' 'no-file' }
+          foreach ($f in $files) {
+            $n = $f.FullName.Replace($env:USERPROFILE, '~')
+            $s = Get-AuthenticodeSignature $f.FullName
+            Rec 'signature' "$n status=$($s.Status) signer=$($s.SignerCertificate.Subject)"
+            $z = Get-Item -Path $f.FullName -Stream Zone.Identifier -ErrorAction SilentlyContinue
+            Rec 'zone_identifier' "$n $(if ($z) { 'present: ' + ((Get-Content -Path $f.FullName -Stream Zone.Identifier) -join ' ') } else { 'absent' })"
+            Rec 'installed_sha256' "$n $((Get-FileHash $f.FullName -Algorithm SHA256).Hash.ToLower())"
+          }
+          try { Rec 'defender_detections' @(Get-MpThreatDetection -ErrorAction Stop).Count } catch { Rec 'defender_detections' "unreadable: $_" }
+          Rec 'profile_after' (Test-Path $PROFILE.CurrentUserAllHosts)
+          exit 0
+
+      - name: Second run
+        if: ${{ !cancelled() && matrix.mode != 'blocked' }}
+        run: |
+          . (Join-Path $env:RUNNER_TEMP 'lib.ps1')
+          $pf = Join-Path $env:RUNNER_TEMP 'policy.txt'
+          $flag = ''
+          if (Test-Path $pf) { $flag = "-ExecutionPolicy $(Get-Content $pf -TotalCount 1)" }
+          $r = Run-NoWindow (ShellExe) "-NoProfile -NonInteractive $flag -Command `"$OneLiner`"" (RegistryPath) 900
+          Show 'second' $r
+          Rec 'second_rc' "child_rc=$($r.rc) seconds=$($r.seconds) flag=$flag"
+          VersionByPath 'second_version_by_path'
+          Leftovers 'second_files'
+          PathState 'second_path'
+          exit 0
+
+      - name: Download host blocked
+        if: ${{ !cancelled() && matrix.mode == 'blocked' }}
+        run: |
+          . (Join-Path $env:RUNNER_TEMP 'lib.ps1')
+          $probeUrl = 'https://downloads.claude.ai/claude-code-releases/latest'
+          $w = & curl.exe -sS -o NUL --max-time 30 -w '%{http_code}' $probeUrl 2>&1
+          Rec 'block_control_before' "curl_rc=$LASTEXITCODE $w"
+          $hosts = Join-Path $env:SystemRoot 'System32\drivers\etc\hosts'
+          Add-Content -Path $hosts -Value "`n127.0.0.1 downloads.claude.ai`n::1 downloads.claude.ai"
+          $null = & ipconfig.exe /flushdns
+          $w = & curl.exe -sS -o NUL --max-time 30 -w '%{http_code}' $probeUrl 2>&1
+          Rec 'block_control_after' "curl_rc=$LASTEXITCODE $w"
+          $exe = ShellExe
+          $r = Run-NoWindow $exe "-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command `"$OneLiner`"" (RegistryPath) 600
+          Show 'blocked-one-liner' $r
+          Rec 'blocked_one_liner' "child_rc=$($r.rc) seconds=$($r.seconds)"
+          $saved = Join-Path $env:RUNNER_TEMP 'install.ps1'
+          if (Test-Path $saved) {
+            $r = Run-NoWindow $exe "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$saved`"" (RegistryPath) 600
+            Show 'blocked-saved-script' $r
+            Rec 'blocked_saved_script' "child_rc=$($r.rc) seconds=$($r.seconds)"
+          } else { Rec 'blocked_saved_script' 'no-saved-script' }
+          Leftovers 'after_files'
+          VersionByPath 'blocked_version_by_path'
+          exit 0
+
+      - name: Records (red = a record is missing)
+        if: ${{ !cancelled() }}
+        run: |
+          . (Join-Path $env:RUNNER_TEMP 'lib.ps1')
+          $need = @('os', 'shell', 'before_claude', 'script_sha256', 'control_where_git', 'control_zone', 'control_signature')
+          if ($env:MODE -eq 'blocked') { $need += 'block_control_before', 'block_control_after', 'blocked_one_liner', 'blocked_saved_script', 'blocked_version_by_path' }
+          else { $need += 'install_started', 'install_rc', 'new_step_version_by_name', 'new_step_version_by_path', 'registry_path_process_version_by_name', 'no_console_version', 'signature', 'zone_identifier', 'second_rc', 'second_version_by_path' }
+          if ($env:MODE -eq 'app') { $need += 'same_step_version_by_path' }
+          $all = Get-Content $RecFile
+          $all | ForEach-Object { Write-Host $_ }
+          $missing = @($need | Where-Object { $k = $_; -not ($all | Where-Object { $_ -like "*|$k=*" }) })
+          Write-Host "RECORDS leg=$($env:LEG) lines=$(@($all).Count) missing=$($missing.Count) $($missing -join ',')"
+          if ($missing.Count -gt 0) { exit 1 }
+          exit 0
+
+  macos:
+    name: mac ${{ matrix.os }} ${{ matrix.mode }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, macos-26-intel]
+        mode: [typed, app, blocked]
+    defaults:
+      run:
+        shell: bash
+    env:
+      LEG: ${{ matrix.os }}-${{ matrix.mode }}
+      MODE: ${{ matrix.mode }}
+      APP_PATH: /usr/bin:/bin:/usr/sbin:/sbin
+    steps:
+      - name: Helpers
+        run: |
+          cat > "$RUNNER_TEMP/lib.sh" <<'LIB'
+          set +e +o pipefail
+          REC_FILE="$RUNNER_TEMP/rec.txt"
+          CLAUDE_BIN="$HOME/.local/bin/claude"
+          rec() { printf 'REC|%s|%s=%s\n' "$LEG" "$1" "$(printf '%s' "$2" | tr '\n\r' '  ' | cut -c1-600)" | tee -a "$REC_FILE"; }
+          version_by_path() {
+            if [ ! -e "$CLAUDE_BIN" ]; then rec "$1" no-file; return; fi
+            o="$("$CLAUDE_BIN" --version 2>&1 </dev/null)"; rec "$1" "rc=$? out=$o"
+          }
+          version_by_name() {
+            p="$(command -v claude)"; if [ -z "$p" ]; then rec "$1" not-found-by-name; return; fi
+            o="$(claude --version 2>&1 </dev/null)"; rec "$1" "rc=$? at=$p out=$o"
+          }
+          leftovers() {
+            o=""
+            for d in "$HOME/.local/bin" "$HOME/.local/share/claude/versions" "$HOME/.claude/downloads"; do
+              if [ -d "$d" ]; then o="$o ${d#"$HOME"/}: $(ls -A "$d" | tr '\n' ' ');"; else o="$o ${d#"$HOME"/}: absent;"; fi
+            done
+            rec "$1" "$o"
+          }
+          LIB
+          echo "lib rc=$?"
+
+      - name: Facts before anything
+        run: |
+          . "$RUNNER_TEMP/lib.sh"
+          rec os "$(sw_vers -productName) $(sw_vers -productVersion) $(uname -m) translated=$(sysctl -n sysctl.proc_translated 2>&1)"
+          rec user "uid=$(id -u) admin_group=$(id -Gn | tr ' ' '\n' | grep -c -x admin)"
+          command -v git; rec control_command_v_git "rc=$?"
+          p="$(command -v claude)"; r=$?; rec before_claude "command_v_rc=$r path=${p:-none} file_in_local_bin=$([ -e "$CLAUDE_BIN" ] && echo yes || echo no)"
+          leftovers before_files
+          mkdir -p "$RUNNER_TEMP/profiles-before"
+          for f in .zshrc .zprofile .zshenv .bash_profile .bashrc .profile; do if [ -f "$HOME/$f" ]; then cp -p "$HOME/$f" "$RUNNER_TEMP/profiles-before/$f"; fi; done
+          c="$RUNNER_TEMP/quarantine-control"; echo control > "$c"; xattr -w com.apple.quarantine '0081;00000000;probe;' "$c"
+          rec control_quarantine "$(xattr "$c" | grep -c com.apple.quarantine)"
+          rec gatekeeper "$(spctl --status 2>&1)"
+          exit 0
+
+      - name: Script bytes (hash and first lines only)
+        run: |
+          . "$RUNNER_TEMP/lib.sh"
+          f="$RUNNER_TEMP/install.sh"
+          w="$(curl -sS -L --max-time 60 -o "$f" -w '%{http_code} %{url_effective}' https://claude.ai/install.sh 2>&1)"; rec script_fetch "curl_rc=$? $w"
+          if [ -f "$f" ]; then rec script_sha256 "$(shasum -a 256 "$f" | cut -d' ' -f1) bytes=$(wc -c < "$f" | tr -d ' ')"; head -40 "$f" | sed 's/^/SCRIPT| /'; else rec script_sha256 no-file; fi
+          exit 0
+
+      - name: First install, typed in this step
+        if: ${{ !cancelled() && matrix.mode == 'typed' }}
+        run: |
+          . "$RUNNER_TEMP/lib.sh"
+          rec install_started "$(date -u +%FT%TZ)"
+          S=$SECONDS
+          curl -fsSL https://claude.ai/install.sh | bash
+          codes=("${PIPESTATUS[@]}")
+          rec install_rc "curl=${codes[0]} bash=${codes[1]} seconds=$((SECONDS - S))"
+          version_by_name same_step_version_by_name
+          version_by_path same_step_version_by_path
+          exit 0
+
+      - name: First install, as an app would start it
+        if: ${{ !cancelled() && matrix.mode == 'app' }}
+        run: |
+          . "$RUNNER_TEMP/lib.sh"
+          rec install_started "$(date -u +%FT%TZ)"
+          S=$SECONDS
+          env -i HOME="$HOME" USER="$USER" PATH="$APP_PATH" /bin/bash -c 'curl -fsSL https://claude.ai/install.sh | bash; echo "PIPESTATUS ${PIPESTATUS[*]}"' </dev/null > "$RUNNER_TEMP/install.out" 2>&1
+          rc=$?
+          sed 's/^/OUT| /' "$RUNNER_TEMP/install.out"
+          rec install_rc "shell_rc=$rc $(grep PIPESTATUS "$RUNNER_TEMP/install.out") seconds=$((SECONDS - S))"
+          version_by_name same_step_version_by_name
+          version_by_path same_step_version_by_path
+          exit 0
+
+      - name: New step, new shells
+        if: ${{ !cancelled() && matrix.mode != 'blocked' }}
+        run: |
+          . "$RUNNER_TEMP/lib.sh"
+          version_by_name new_step_version_by_name
+          version_by_path new_step_version_by_path
+          o="$(env -i HOME="$HOME" USER="$USER" TERM=dumb /bin/zsh -lic 'command -v claude; claude --version' 2>&1 </dev/null)"; rec new_login_zsh_version_by_name "rc=$? out=$o"
+          o="$(env -i HOME="$HOME" USER="$USER" PATH="$APP_PATH" /bin/sh -c 'command -v claude; claude --version' 2>&1 </dev/null)"; rec app_path_process_version_by_name "rc=$? out=$o"
+          if [ -e "$CLAUDE_BIN" ]; then
+            o="$(env -i HOME="$HOME" PATH="$APP_PATH" "$CLAUDE_BIN" --version 2>&1 </dev/null)"; rec no_console_version "rc=$? out=$o"
+          else rec no_console_version no-file; fi
+          exit 0
+
+      - name: The installed file and profiles
+        if: ${{ !cancelled() && matrix.mode != 'blocked' }}
+        run: |
+          . "$RUNNER_TEMP/lib.sh"
+          leftovers after_files
+          if [ -e "$CLAUDE_BIN" ]; then
+            real="$(readlink -f "$CLAUDE_BIN")"
+            rec installed_path "${real#"$HOME"/}"
+            rec installed_sha256 "$(shasum -a 256 "$real" | cut -d' ' -f1)"
+            rec quarantine "$(xattr "$real" 2>&1 | tr '\n' ' ') (empty = no attribute)"
+            codesign --verify --strict "$real"; rec codesign_verify "rc=$?"
+            rec codesign_who "$(codesign -dv --verbose=2 "$real" 2>&1 | grep -E 'Authority|TeamIdentifier|flags')"
+            o="$(spctl -a -vv -t exec "$real" 2>&1)"; rec spctl "rc=$? $o"
+          else rec quarantine no-file; fi
+          n=0
+          for f in .zshrc .zprofile .zshenv .bash_profile .bashrc .profile; do
+            if [ -f "$HOME/$f" ] || [ -f "$RUNNER_TEMP/profiles-before/$f" ]; then
+              a="$RUNNER_TEMP/profiles-before/$f"; [ -f "$a" ] || a=/dev/null
+              b="$HOME/$f"; [ -f "$b" ] || b=/dev/null
+              if ! cmp -s "$a" "$b"; then n=$((n + 1)); rec profile_changed "$f: $(diff "$a" "$b" | grep -E '^[<>]' | tr '\n' ' ')"; fi
+            fi
+          done
+          rec profiles_changed_count "$n"
+          exit 0
+
+      - name: Second run
+        if: ${{ !cancelled() && matrix.mode != 'blocked' }}
+        run: |
+          . "$RUNNER_TEMP/lib.sh"
+          S=$SECONDS
+          env -i HOME="$HOME" USER="$USER" PATH="$APP_PATH" /bin/bash -c 'curl -fsSL https://claude.ai/install.sh | bash; echo "PIPESTATUS ${PIPESTATUS[*]}"' </dev/null > "$RUNNER_TEMP/second.out" 2>&1
+          rc=$?
+          sed 's/^/OUT| /' "$RUNNER_TEMP/second.out"
+          rec second_rc "shell_rc=$rc $(grep PIPESTATUS "$RUNNER_TEMP/second.out") seconds=$((SECONDS - S))"
+          version_by_path second_version_by_path
+          leftovers second_files
+          exit 0
+
+      - name: Download host blocked
+        if: ${{ !cancelled() && matrix.mode == 'blocked' }}
+        run: |
+          . "$RUNNER_TEMP/lib.sh"
+          u=https://downloads.claude.ai/claude-code-releases/latest
+          w="$(curl -sS -o /dev/null --max-time 30 -w '%{http_code}' "$u" 2>&1)"; rec block_control_before "curl_rc=$? $w"
+          printf '127.0.0.1 downloads.claude.ai\n::1 downloads.claude.ai\n' | sudo tee -a /etc/hosts
+          sudo dscacheutil -flushcache
+          w="$(curl -sS -o /dev/null --max-time 30 -w '%{http_code}' "$u" 2>&1)"; rec block_control_after "curl_rc=$? $w"
+          S=$SECONDS
+          env -i HOME="$HOME" USER="$USER" PATH="$APP_PATH" /bin/bash -c 'curl -fsSL https://claude.ai/install.sh | bash; echo "PIPESTATUS ${PIPESTATUS[*]}"' </dev/null > "$RUNNER_TEMP/blocked.out" 2>&1
+          rc=$?
+          sed 's/^/OUT| /' "$RUNNER_TEMP/blocked.out"
+          rec blocked_one_liner "shell_rc=$rc $(grep PIPESTATUS "$RUNNER_TEMP/blocked.out") seconds=$((SECONDS - S))"
+          if [ -f "$RUNNER_TEMP/install.sh" ]; then
+            env -i HOME="$HOME" USER="$USER" PATH="$APP_PATH" /bin/bash "$RUNNER_TEMP/install.sh" </dev/null > "$RUNNER_TEMP/blocked-saved.out" 2>&1
+            rc=$?
+            sed 's/^/OUT| /' "$RUNNER_TEMP/blocked-saved.out"
+            rec blocked_saved_script "rc=$rc"
+          else rec blocked_saved_script no-saved-script; fi
+          leftovers after_files
+          version_by_path blocked_version_by_path
+          exit 0
+
+      - name: Records (red = a record is missing)
+        if: ${{ !cancelled() }}
+        run: |
+          . "$RUNNER_TEMP/lib.sh"
+          need="os before_claude script_sha256 control_command_v_git control_quarantine"
+          if [ "$MODE" = blocked ]; then need="$need block_control_before block_control_after blocked_one_liner blocked_saved_script blocked_version_by_path"
+          else need="$need install_started install_rc same_step_version_by_path new_step_version_by_name new_step_version_by_path new_login_zsh_version_by_name app_path_process_version_by_name no_console_version quarantine second_rc second_version_by_path"; fi
+          cat "$REC_FILE"
+          missing=""; count=0
+          for k in $need; do if ! grep -q -F "|$k=" "$REC_FILE"; then missing="$missing $k"; count=$((count + 1)); fi; done
+          echo "RECORDS leg=$LEG lines=$(wc -l < "$REC_FILE" | tr -d ' ') missing=$count$missing"
+          if [ "$count" -gt 0 ]; then exit 1; fi
+          exit 0
