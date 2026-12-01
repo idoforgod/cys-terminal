@@ -1,0 +1,948 @@
+# MEASUREMENT ONLY. Same probe branch, cut from tag v0.15.2: never merged, never tagged.
+# Question: right after a first install of an app, can it also install the OpenAI Codex CLI and the Antigravity CLI
+# (agy), and all three CLIs one after another, with each vendor's own one-line installer, on clean hosted runners?
+# Commands are the vendors' published ones. No actions, no secrets, no token (permissions: none), no login, nothing
+# uploaded, nothing written to the repository. Results are the log lines that start with "REC|".
+# A green job means "every record was taken", NOT "the install worked": read the REC lines.
+name: cli-autoinstall-3-probe
+
+on:
+  push:
+    branches:
+      - probe/claude-cli-install-0153
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  windows:
+    name: win ${{ matrix.os }} ${{ matrix.shell }} ${{ matrix.cli }} ${{ matrix.mode }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, windows-11-arm]
+        shell: [powershell, pwsh]
+        cli: [codex, agy]
+        # typed: the vendor line in the step's own session. app: the same line in a child process with no window,
+        # closed stdin and the registry PATH. blocked: the download hosts blocked. all: three CLIs in one such child.
+        # path: "command not found" after an install - reproduce it, tell it from "not installed", try three repairs.
+        mode: [typed, app, blocked]
+        include:
+          - { os: windows-latest, shell: powershell, cli: all, mode: all }
+          - { os: windows-11-arm, shell: powershell, cli: all, mode: all }
+          - { os: windows-latest, shell: powershell, cli: claude, mode: path }
+          - { os: windows-latest, shell: powershell, cli: codex, mode: path }
+          - { os: windows-latest, shell: powershell, cli: agy, mode: path }
+          - { os: windows-11-arm, shell: powershell, cli: claude, mode: path }
+          - { os: windows-11-arm, shell: powershell, cli: codex, mode: path }
+          - { os: windows-11-arm, shell: powershell, cli: agy, mode: path }
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    env:
+      LEG: ${{ matrix.os }}-${{ matrix.shell }}-${{ matrix.cli }}-${{ matrix.mode }}
+      MODE: ${{ matrix.mode }}
+      CLI: ${{ matrix.cli }}
+      PROBE_SHELL: ${{ matrix.shell }}
+    steps:
+      - name: Helpers
+        run: |
+          $lib = @'
+          $ErrorActionPreference = 'Continue'
+          $ProgressPreference = 'SilentlyContinue'
+          $RecFile = Join-Path $env:RUNNER_TEMP 'rec.txt'
+          $HostsFile = Join-Path $env:SystemRoot 'System32\drivers\etc\hosts'
+          $Ps5 = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+          function Spec($name) {
+            switch ($name) {
+              'claude' { return @{ Name = 'claude'; Url = 'https://claude.ai/install.ps1'; Bin = (Join-Path $env:USERPROFILE '.local\bin\claude.exe'); Product = 'claude'; Policy = 'Restricted'; Probe = ''; Block = @() } }
+              'codex' { return @{ Name = 'codex'; Url = 'https://chatgpt.com/codex/install.ps1'; Bin = (Join-Path $env:LOCALAPPDATA 'Programs\OpenAI\Codex\bin\codex.exe'); Product = 'codex'; Policy = 'ByPass'; Probe = 'https://releases.openai.com/codex/install.ps1'; Block = @('releases.openai.com', 'github.com', 'api.github.com', 'objects.githubusercontent.com', 'release-assets.githubusercontent.com') } }
+              'agy' { return @{ Name = 'agy'; Url = 'https://antigravity.google/cli/install.ps1'; Bin = (Join-Path $env:LOCALAPPDATA 'agy\bin\agy.exe'); Product = '~/.local/bin/agy'; Policy = 'Restricted'; Probe = 'https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/windows_amd64.json'; Block = @('antigravity-cli-auto-updater-974169037036.us-central1.run.app', 'storage.googleapis.com') } }
+            }
+          }
+          function Names { if ($env:CLI -eq 'all') { return @('claude', 'agy', 'codex') }; return @($env:CLI) }
+          function Rec($key, $value) {
+            $v = ([string]$value) -replace '[\r\n]+', ' '
+            if ($v.Length -gt 600) { $v = $v.Substring(0, 600) }
+            $line = "REC|$($env:LEG)|$key=$v"
+            Write-Host $line
+            Add-Content -Path $RecFile -Value $line -Encoding utf8
+          }
+          function ShellExe {
+            if ($env:PROBE_SHELL -eq 'powershell') { return $Ps5 }
+            return (Get-Command pwsh).Source
+          }
+          function RegistryPath {
+            return ([Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User'))
+          }
+          # The folders the app adds to the PATH of its terminal panes (read from its source), after the registry PATH.
+          function PanePath {
+            $u = $env:USERPROFILE
+            $extra = @("$u\.local\bin", "$($env:APPDATA)\npm", "$($env:LOCALAPPDATA)\cys-npm\bin", "$($env:LOCALAPPDATA)\cys-npm", "$($env:LOCALAPPDATA)\npm", "$($env:LOCALAPPDATA)\Microsoft\WinGet\Links", "$u\.claude\local", "$u\.claude\local\node_modules\.bin")
+            return ((RegistryPath) + ';' + ($extra -join ';'))
+          }
+          # A child with no console window and closed stdin, the way an app would start it.
+          function Run-NoWindow($file, $arguments, $pathValue, $seconds, $extraEnv) {
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $file
+            $psi.Arguments = $arguments
+            $psi.UseShellExecute = $false
+            $psi.CreateNoWindow = $true
+            $psi.RedirectStandardInput = $true
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            if ($pathValue) { $psi.EnvironmentVariables['Path'] = $pathValue }
+            if ($extraEnv) { foreach ($k in $extraEnv.Keys) { $psi.EnvironmentVariables[$k] = $extraEnv[$k] } }
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            try { $p = [System.Diagnostics.Process]::Start($psi) }
+            catch { return @{ rc = 'start-failed'; seconds = 0; out = ''; err = [string]$_ } }
+            $p.StandardInput.Close()
+            $oms = New-Object System.IO.MemoryStream
+            $ems = New-Object System.IO.MemoryStream
+            $o = $p.StandardOutput.BaseStream.CopyToAsync($oms)
+            $e = $p.StandardError.BaseStream.CopyToAsync($ems)
+            if ($p.WaitForExit($seconds * 1000)) { $rc = $p.ExitCode } else { $rc = "timeout-after-$seconds-s"; try { $p.Kill() } catch {} }
+            $sw.Stop()
+            $seconds_run = [int]$sw.Elapsed.TotalSeconds
+            $oDone = $o.Wait(30000)
+            $eDone = $e.Wait(5000)
+            $out = [Text.Encoding]::UTF8.GetString($oms.ToArray())
+            $err = [Text.Encoding]::UTF8.GetString($ems.ToArray())
+            return @{ rc = $rc; seconds = $seconds_run; out = $out; err = $err; held = -not ($oDone -and $eDone) }
+          }
+          function Show($label, $r) {
+            Write-Host "---- $label stdout"; ($r.out -split "`n") | Select-Object -First 80 | ForEach-Object { Write-Host "OUT| $_" }
+            Write-Host "---- $label stderr"; ($r.err -split "`n") | Select-Object -First 80 | ForEach-Object { Write-Host "ERR| $_" }
+          }
+          function InstallArgs($spec, $policy) { return "-NoProfile -NonInteractive -ExecutionPolicy $policy -Command `"irm $($spec.Url) | iex`"" }
+          # CODEX_NON_INTERACTIVE is the vendor script's own switch; an app would set it.
+          function AppEnv { return @{ CODEX_NON_INTERACTIVE = '1' } }
+          function VersionByPath($key, $spec) {
+            if (-not (Test-Path $spec.Bin)) { Rec $key 'no-file'; return }
+            $r = Run-NoWindow $spec.Bin '--version' $null 120 $null
+            Rec $key "rc=$($r.rc) seconds=$($r.seconds) out=$($r.out) err=$($r.err)"
+          }
+          # What the app would type into a pane, with the pane's PATH.
+          function Typed($key, $command) {
+            # 98 stays if the command never ran (a name that is not found sets no exit code of its own)
+            $r = Run-NoWindow $Ps5 "-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command `"`$global:LASTEXITCODE = 98; $command --version; exit `$LASTEXITCODE`"" (PanePath) 120 $null
+            Rec $key "rc=$($r.rc) typed='$command --version' out=$($r.out) err=$($r.err)"
+          }
+          function PathState($key, $dir) {
+            $d = $dir.TrimEnd('\')
+            $inProc = @($env:Path -split ';' | Where-Object { $_.TrimEnd('\') -ieq $d }).Count -gt 0
+            $user = @(([string][Environment]::GetEnvironmentVariable('Path', 'User')) -split ';' | Where-Object { $_.TrimEnd('\') -ieq $d }).Count -gt 0
+            $mach = @(([string][Environment]::GetEnvironmentVariable('Path', 'Machine')) -split ';' | Where-Object { $_.TrimEnd('\') -ieq $d }).Count -gt 0
+            Rec $key "process=$inProc user=$user machine=$mach dir=$($dir.Replace($env:USERPROFILE, '~'))"
+          }
+          function UserPath($key) { Rec $key (([string][Environment]::GetEnvironmentVariable('Path', 'User')).Replace($env:USERPROFILE, '~')) }
+          function Folders($key) {
+            $dirs = @("$($env:USERPROFILE)\.local\bin", "$($env:USERPROFILE)\.local\share\claude", "$($env:USERPROFILE)\.claude", "$($env:USERPROFILE)\.codex", "$($env:LOCALAPPDATA)\Programs\OpenAI", "$($env:LOCALAPPDATA)\agy", "$($env:LOCALAPPDATA)\antigravity", "$($env:USERPROFILE)\.gemini")
+            $items = foreach ($d in $dirs) {
+              $n = $d.Replace($env:USERPROFILE, '~')
+              if (Test-Path $d) {
+                $sum = (Get-ChildItem -LiteralPath $d -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum
+                $top = @(Get-ChildItem -LiteralPath $d -Force -ErrorAction SilentlyContinue | Select-Object -First 8 | ForEach-Object { $_.Name }) -join ','
+                "$n[$([int]($sum / 1MB))MB: $top]"
+              } else { "$n[absent]" }
+            }
+            Rec $key ($items -join ' ; ')
+          }
+          function FileFacts($prefix, $spec) {
+            if (-not (Test-Path $spec.Bin)) { Rec "${prefix}signature" 'no-file'; Rec "${prefix}zone_identifier" 'no-file'; return }
+            $f = Get-Item -LiteralPath $spec.Bin
+            $s = Get-AuthenticodeSignature $f.FullName
+            Rec "${prefix}signature" "status=$($s.Status) signer=$($s.SignerCertificate.Subject)"
+            $z = Get-Item -LiteralPath $f.FullName -Stream Zone.Identifier -ErrorAction SilentlyContinue
+            Rec "${prefix}zone_identifier" $(if ($z) { 'present' } else { 'absent' })
+            Rec "${prefix}installed_file" "$($f.FullName.Replace($env:USERPROFILE, '~')) bytes=$($f.Length) sha256=$((Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToLower())"
+          }
+          function FreeMB { return [int]((Get-PSDrive -Name ($env:SystemDrive.TrimEnd(':'))).Free / 1MB) }
+          # A command typed into a NEW terminal of one of three shells, with the given PATH.
+          function In-Shell($shell, $command, $pathValue) {
+            if ($shell -eq 'cmd') { return Run-NoWindow (Join-Path $env:SystemRoot 'System32\cmd.exe') "/v:on /d /c $command & echo errorlevel=!errorlevel!" $pathValue 90 $null }
+            $exe = $Ps5
+            if ($shell -eq 'pwsh') { $exe = (Get-Command pwsh).Source }
+            $inner = "try { $command; `$c = `$LASTEXITCODE } catch { Write-Output ('caught=' + `$_.Exception.GetType().FullName); Write-Output `$_.Exception.Message; `$c = 97 }; exit `$c"
+            return Run-NoWindow $exe "-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command `"$inner`"" $pathValue 90 $null
+          }
+          function Shells($key, $command, $pathValue) {
+            foreach ($s in 'ps5', 'pwsh', 'cmd') { $r = In-Shell $s $command $pathValue; Rec "${key}_$s" "rc=$($r.rc) out=$($r.out) err=$($r.err)" }
+          }
+          # Where a vendor or a package manager may have put the program: the file check that tells "installed but not
+          # on PATH" from "not installed".
+          function Places($key, $name) {
+            $c = @("$($env:USERPROFILE)\.local\bin\$name.exe", "$($env:LOCALAPPDATA)\Programs\OpenAI\Codex\bin\$name.exe", "$($env:LOCALAPPDATA)\agy\bin\$name.exe", "$($env:APPDATA)\npm\$name.cmd", "$($env:LOCALAPPDATA)\Microsoft\WinGet\Links\$name.exe")
+            $found = @($c | Where-Object { Test-Path -LiteralPath $_ } | ForEach-Object { $_.Replace($env:USERPROFILE, '~') })
+            Rec $key "found=$($found.Count) $($found -join ' ; ')"
+          }
+          function Send-SettingChange {
+            if (-not ('ProbeNative.User32' -as [type])) { Add-Type -Namespace ProbeNative -Name User32 -MemberDefinition '[System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true, CharSet = System.Runtime.InteropServices.CharSet.Auto)] public static extern System.IntPtr SendMessageTimeout(System.IntPtr hWnd, uint Msg, System.UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out System.UIntPtr lpdwResult);' }
+            $res = [UIntPtr]::Zero
+            $script:LastBroadcast = [string][ProbeNative.User32]::SendMessageTimeout([IntPtr]0xffff, 0x1A, [UIntPtr]::Zero, 'Environment', 2, 5000, [ref]$res)
+          }
+          # The USER Path value exactly as stored (variables not expanded) with its registry kind. Never the machine PATH.
+          function Get-UserPathRaw {
+            $k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment')
+            $v = $k.GetValue('Path', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+            $kind = 'absent'
+            if ($null -ne $v) { $kind = [string]$k.GetValueKind('Path') }
+            $k.Close()
+            return @{ raw = [string]$v; kind = $kind }
+          }
+          function Set-UserPathRaw($raw, $kind) {
+            $k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+            if ($kind -eq 'absent') { $k.DeleteValue('Path', $false) } else { $k.SetValue('Path', $raw, [Microsoft.Win32.RegistryValueKind]$kind) }
+            $k.Close()
+            Send-SettingChange
+          }
+          function Repair-UserPath($dir, $prepend) {
+            $s = Get-UserPathRaw
+            $parts = @($s.raw -split ';' | Where-Object { $_ })
+            $has = @($parts | Where-Object { [Environment]::ExpandEnvironmentVariables($_).TrimEnd('\') -ieq $dir.TrimEnd('\') }).Count
+            if ($has -gt 0) { return "already-present entries=$($parts.Count) for_dir=$has" }
+            $kind = $s.kind
+            if ($kind -eq 'absent') { $kind = 'ExpandString' }
+            if ($prepend) { $new = @($dir) + $parts } else { $new = $parts + @($dir) }
+            Set-UserPathRaw ($new -join ';') $kind
+            return "added entries=$($new.Count) kind=$kind"
+          }
+          '@
+          Set-Content -Path (Join-Path $env:RUNNER_TEMP 'lib.ps1') -Value $lib -Encoding utf8
+          exit 0
+
+      - name: Facts before anything
+        run: |
+          . (Join-Path $env:RUNNER_TEMP 'lib.ps1')
+          $os = Get-CimInstance Win32_OperatingSystem
+          Rec 'os' "$($os.Caption) build $($os.BuildNumber)"
+          Rec 'shell' "$($PSVersionTable.PSVersion) arch=$($env:PROCESSOR_ARCHITECTURE) wow=$($env:PROCESSOR_ARCHITEW6432)"
+          $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+          Rec 'user' "elevated_admin=$admin"
+          Rec 'execution_policy' ((Get-ExecutionPolicy -List | ForEach-Object { "$($_.Scope)=$($_.ExecutionPolicy)" }) -join ' ')
+          foreach ($n in 'git', 'node', 'npm') { $c = Get-Command $n -ErrorAction SilentlyContinue; Rec "tool_$n" $(if ($c) { $c.Source } else { 'absent' }) }
+          $w = & where.exe git 2>&1; Rec 'control_where_git' "rc=$LASTEXITCODE"
+          foreach ($n in 'claude', 'agy', 'codex') {
+            $c = Get-Command $n -ErrorAction SilentlyContinue
+            Rec "before_$n" "by_name=$(if ($c) { $c.Source } else { 'none' }) vendor_file=$(Test-Path (Spec $n).Bin)"
+          }
+          UserPath 'before_user_path'
+          Folders 'before_folders'
+          try { $m = Get-MpComputerStatus -ErrorAction Stop; Rec 'defender' "antivirus=$($m.AntivirusEnabled) realtime=$($m.RealTimeProtectionEnabled)" } catch { Rec 'defender' "unreadable: $_" }
+          Rec 'profile_before' (Test-Path $PROFILE.CurrentUserAllHosts)
+          Rec 'free_mb_before' (FreeMB)
+          $ctl = Join-Path $env:RUNNER_TEMP 'zone-control.txt'
+          Set-Content -Path $ctl -Value 'control'
+          Set-Content -Path $ctl -Stream Zone.Identifier -Value '[ZoneTransfer]', 'ZoneId=3'
+          Rec 'control_zone' $(if (Get-Item -Path $ctl -Stream Zone.Identifier -ErrorAction SilentlyContinue) { 'detected' } else { 'NOT-detected' })
+          Rec 'control_signature' (Get-AuthenticodeSignature (Join-Path $env:SystemRoot 'System32\cmd.exe')).Status
+          exit 0
+
+      - name: Script bytes (hash and first lines only)
+        run: |
+          . (Join-Path $env:RUNNER_TEMP 'lib.ps1')
+          foreach ($n in Names) {
+            $f = Join-Path $env:RUNNER_TEMP "install-$n.ps1"
+            $w = & curl.exe -sS -L --max-time 90 -o $f -w '%{http_code} %{url_effective}' (Spec $n).Url 2>&1
+            Rec "${n}_script_fetch" "curl_rc=$LASTEXITCODE $w"
+            if (Test-Path $f) {
+              Rec "${n}_script_sha256" "$((Get-FileHash $f -Algorithm SHA256).Hash.ToLower()) bytes=$((Get-Item $f).Length)"
+              Get-Content $f -TotalCount 30 | ForEach-Object { Write-Host "SCRIPT| $_" }
+            } else { Rec "${n}_script_sha256" 'no-file' }
+          }
+          exit 0
+
+      - name: First install, vendor line typed in this session
+        if: ${{ !cancelled() && matrix.mode == 'typed' }}
+        timeout-minutes: 10
+        run: |
+          . (Join-Path $env:RUNNER_TEMP 'lib.ps1')
+          Rec 'stdin_redirected' ([Console]::IsInputRedirected)
+          Rec 'install_started' (Get-Date -Format o)
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          $thrown = 'none'
+          try {
+            if ($env:CLI -eq 'codex') {
+              powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 | iex"
+            } else {
+              irm https://antigravity.google/cli/install.ps1 | iex
+            }
+            $ok = $?
+          } catch {
+            $ok = $false
+            $thrown = [string]$_
+          }
+          $sw.Stop()
+          $leftStrict = $false
+          try { $null = $probeUndefinedVariable } catch { $leftStrict = $true }
+          $leftEap = $ErrorActionPreference
+          Set-StrictMode -Off
+          $ErrorActionPreference = 'Continue'
+          Rec 'install_rc' "ok=$ok lastexitcode=$global:LASTEXITCODE seconds=$([int]$sw.Elapsed.TotalSeconds) error=$thrown"
+          Rec 'session_left_changed' "strict_mode_on=$leftStrict error_action=$leftEap"
+          VersionByPath 'same_step_version_by_path' (Spec $env:CLI)
+          exit 0
+
+      - name: First install, as an app would start it
+        if: ${{ !cancelled() && matrix.mode == 'app' }}
+        run: |
+          . (Join-Path $env:RUNNER_TEMP 'lib.ps1')
+          $spec = Spec $env:CLI
+          $exe = ShellExe
+          Rec 'install_started' (Get-Date -Format o)
+          $r = Run-NoWindow $exe (InstallArgs $spec $spec.Policy) (RegistryPath) 600 (AppEnv)
+          Show 'install' $r
+          Rec 'install_rc' "child_rc=$($r.rc) seconds=$($r.seconds) policy=$($spec.Policy) pipes_held_open=$($r.held)"
+          VersionByPath 'same_step_version_by_path' $spec
+          $policy = $spec.Policy
+          if (-not (Test-Path $spec.Bin) -and $policy -ne 'ByPass') {
+            $policy = 'ByPass'
+            $r = Run-NoWindow $exe (InstallArgs $spec $policy) (RegistryPath) 600 (AppEnv)
+            Show 'install-bypass' $r
+            Rec 'install_bypass_rc' "child_rc=$($r.rc) seconds=$($r.seconds)"
+            VersionByPath 'bypass_version_by_path' $spec
+          }
+          Set-Content -Path (Join-Path $env:RUNNER_TEMP 'policy.txt') -Value $policy
+          exit 0
+
+      - name: New step, what was installed and what the app would find
+        if: ${{ !cancelled() && (matrix.mode == 'typed' || matrix.mode == 'app') }}
+        run: |
+          . (Join-Path $env:RUNNER_TEMP 'lib.ps1')
+          $spec = Spec $env:CLI
+          if (-not (Select-String -Path $RecFile -Pattern '\|install_rc=' -Quiet)) { Rec 'install_rc' 'install-step-ended-before-it-could-record' }
+          VersionByPath 'new_step_version_by_path' $spec
+          $c = Get-Command $env:CLI -ErrorAction SilentlyContinue
+          Rec 'new_step_found_by_name' $(if ($c) { $c.Source } else { 'not-found-by-name' })
+          $r = Run-NoWindow (Join-Path $env:SystemRoot 'System32\cmd.exe') "/d /c $($env:CLI) --version" (RegistryPath) 120 $null
+          Rec 'registry_path_process_version_by_name' "rc=$($r.rc) out=$($r.out) err=$($r.err)"
+          Typed 'as_the_app_types_it' $spec.Product
+          if ($env:CLI -eq 'agy') { Typed 'control_tilde_form_at_vendor_folder' '~/AppData/Local/agy/bin/agy' }
+          PathState 'path_state' (Split-Path -Parent $spec.Bin)
+          UserPath 'after_user_path'
+          FileFacts '' $spec
+          Folders 'after_folders'
+          Rec 'profile_after' (Test-Path $PROFILE.CurrentUserAllHosts)
+          Rec 'free_mb_after' (FreeMB)
+          try { Rec 'defender_detections' @(Get-MpThreatDetection -ErrorAction Stop).Count } catch { Rec 'defender_detections' "unreadable: $_" }
+          exit 0
+
+      - name: Second run
+        if: ${{ !cancelled() && (matrix.mode == 'typed' || matrix.mode == 'app') }}
+        run: |
+          . (Join-Path $env:RUNNER_TEMP 'lib.ps1')
+          $spec = Spec $env:CLI
+          $pf = Join-Path $env:RUNNER_TEMP 'policy.txt'
+          $policy = $spec.Policy
+          if (Test-Path $pf) { $policy = Get-Content $pf -TotalCount 1 }
+          $r = Run-NoWindow (ShellExe) (InstallArgs $spec $policy) (RegistryPath) 600 (AppEnv)
+          Show 'second' $r
+          Rec 'second_rc' "child_rc=$($r.rc) seconds=$($r.seconds) policy=$policy pipes_held_open=$($r.held)"
+          VersionByPath 'second_version_by_path' $spec
+          UserPath 'second_user_path'
+          exit 0
+
+      - name: Download hosts blocked
+        if: ${{ !cancelled() && matrix.mode == 'blocked' }}
+        run: |
+          . (Join-Path $env:RUNNER_TEMP 'lib.ps1')
+          $spec = Spec $env:CLI
+          $exe = ShellExe
+          $orig = Join-Path $env:RUNNER_TEMP 'hosts.orig'
+          Copy-Item -LiteralPath $HostsFile -Destination $orig -Force
+          $saved = Join-Path $env:RUNNER_TEMP "install-$($env:CLI).ps1"
+          try {
+            $w = & curl.exe -sS -o NUL --max-time 30 -w '%{http_code}' $spec.Probe 2>&1
+            Rec 'block_control_before' "curl_rc=$LASTEXITCODE $w"
+            $lines = foreach ($h in $spec.Block) { "127.0.0.1 $h"; "::1 $h" }
+            Add-Content -Path $HostsFile -Value (@('') + $lines)
+            $null = & ipconfig.exe /flushdns
+            $w = & curl.exe -sS -o NUL --max-time 30 -w '%{http_code}' $spec.Probe 2>&1
+            Rec 'block_control_after' "curl_rc=$LASTEXITCODE $w"
+            $r = Run-NoWindow $exe (InstallArgs $spec 'ByPass') (RegistryPath) 600 (AppEnv)
+            Show 'blocked-one-liner' $r
+            Rec 'blocked_one_liner' "child_rc=$($r.rc) seconds=$($r.seconds)"
+            $r = Run-NoWindow $exe "-NoProfile -NonInteractive -ExecutionPolicy ByPass -File `"$saved`"" (RegistryPath) 600 (AppEnv)
+            Show 'blocked-saved-script' $r
+            Rec 'blocked_saved_script' "child_rc=$($r.rc) seconds=$($r.seconds)"
+            VersionByPath 'blocked_version_by_path' $spec
+            Folders 'blocked_folders'
+            if ($env:CLI -eq 'codex') {
+              # Only the first download host blocked: does the vendor script's second source work?
+              Copy-Item -LiteralPath $orig -Destination $HostsFile -Force
+              Add-Content -Path $HostsFile -Value @('', '127.0.0.1 releases.openai.com', '::1 releases.openai.com')
+              $null = & ipconfig.exe /flushdns
+              $w = & curl.exe -sS -o NUL --max-time 30 -w '%{http_code}' $spec.Probe 2>&1
+              Rec 'fallback_block_control' "curl_rc=$LASTEXITCODE $w"
+              $r = Run-NoWindow $exe "-NoProfile -NonInteractive -ExecutionPolicy ByPass -File `"$saved`"" (RegistryPath) 600 (AppEnv)
+              Show 'fallback' $r
+              Rec 'fallback_saved_script' "child_rc=$($r.rc) seconds=$($r.seconds)"
+              VersionByPath 'fallback_version_by_path' $spec
+            }
+          } finally {
+            Copy-Item -LiteralPath $orig -Destination $HostsFile -Force
+            $null = & ipconfig.exe /flushdns
+            Rec 'hosts_restored' ((Get-FileHash $HostsFile).Hash -eq (Get-FileHash $orig).Hash)
+          }
+          exit 0
+
+      - name: All three in one app-style child
+        if: ${{ !cancelled() && matrix.mode == 'all' }}
+        run: |
+          . (Join-Path $env:RUNNER_TEMP 'lib.ps1')
+          $seq = Join-Path $env:RUNNER_TEMP 'seq.ps1'
+          $seqLog = Join-Path $env:RUNNER_TEMP 'seq.log'
+          $body = @('$ErrorActionPreference = ''Continue''', "`$ps5 = '$Ps5'", "`$log = '$seqLog'", '$total = [Diagnostics.Stopwatch]::StartNew()')
+          foreach ($n in Names) {
+            $s = Spec $n
+            $body += "`$sw = [Diagnostics.Stopwatch]::StartNew()"
+            $body += "& `$ps5 -NoProfile -NonInteractive -ExecutionPolicy ByPass -Command 'irm $($s.Url) | iex'"
+            $body += "Add-Content -Path `$log -Value (`"SEQ $n rc=`$LASTEXITCODE seconds=`$([int]`$sw.Elapsed.TotalSeconds)`")"
+          }
+          $body += 'Add-Content -Path $log -Value ("SEQ total seconds=$([int]$total.Elapsed.TotalSeconds)")'
+          Set-Content -Path $seq -Value $body -Encoding utf8
+          Get-Content $seq | ForEach-Object { Write-Host "SEQSCRIPT| $_" }
+          Rec 'install_started' (Get-Date -Format o)
+          $r = Run-NoWindow $Ps5 "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$seq`"" (RegistryPath) 1800 (AppEnv)
+          Show 'sequence' $r
+          Rec 'install_rc' "child_rc=$($r.rc) seconds=$($r.seconds) pipes_held_open=$($r.held)"
+          if (Test-Path $seqLog) { foreach ($line in (Get-Content $seqLog | Where-Object { $_ -like 'SEQ *' })) { $p = $line -split ' ', 3; Rec "seq_$($p[1])" $p[2] } }
+          foreach ($n in Names) {
+            $s = Spec $n
+            VersionByPath "${n}_version_by_path" $s
+            Typed "${n}_as_the_app_types_it" $s.Product
+            PathState "${n}_path_state" (Split-Path -Parent $s.Bin)
+            FileFacts "${n}_" $s
+          }
+          Typed 'control_tilde_form_at_vendor_folder' '~/AppData/Local/agy/bin/agy'
+          Typed 'control_tilde_form_in_local_bin' '~/.local/bin/claude'
+          UserPath 'after_user_path'
+          Folders 'after_folders'
+          $dup = @(foreach ($n in Names) { @(& where.exe $n 2>$null) | ForEach-Object { $_ } })
+          Rec 'where_after' (($dup -join ' ; ').Replace($env:USERPROFILE, '~'))
+          Rec 'free_mb_after' (FreeMB)
+          try { Rec 'defender_detections' @(Get-MpThreatDetection -ErrorAction Stop).Count } catch { Rec 'defender_detections' "unreadable: $_" }
+          exit 0
+
+      - name: PATH repair
+        if: ${{ !cancelled() && matrix.mode == 'path' }}
+        run: |
+          . (Join-Path $env:RUNNER_TEMP 'lib.ps1')
+          $n = $env:CLI
+          $spec = Spec $n
+          $typed = "$n --version"
+          if ($n -eq 'claude') { $typed = 'claude --dangerously-skip-permissions' }
+          $orig = Get-UserPathRaw
+          Rec 'orig_user_path' "kind=$($orig.kind) chars=$($orig.raw.Length)"
+          # 1. reproduce: truly absent first, then installed
+          Places 'places_before_install' $n
+          Shells 'repro_absent' $typed (RegistryPath)
+          $r = Run-NoWindow $Ps5 (InstallArgs $spec 'ByPass') (RegistryPath) 600 (AppEnv)
+          Show 'path-install' $r
+          Rec 'install_rc' "child_rc=$($r.rc) seconds=$($r.seconds)"
+          Places 'places_after_install' $n
+          $now = Get-UserPathRaw
+          Rec 'installer_changed_user_path' "$($now.raw -cne $orig.raw) added=$((@($now.raw -split ';' | Where-Object { $_ -and (@($orig.raw -split ';') -notcontains $_) }) -join ';').Replace($env:USERPROFILE, '~'))"
+          Shells 'repro_installed' $typed (RegistryPath)
+          # 3a. full path, nothing changed
+          VersionByPath 'fix_a_full_path' $spec
+          if ($n -eq 'claude' -and (Test-Path $spec.Bin)) {
+            foreach ($sub in 'doctor', 'update') {
+              $r = Run-NoWindow $spec.Bin $sub (RegistryPath) 120 $null
+              Show "a-$sub" $r
+              Rec "fix_a_$sub" "rc=$($r.rc) mentions_path=$([bool](($r.out + $r.err) -match 'PATH')) out=$($r.out) err=$($r.err)"
+            }
+          }
+          # 3b. the app's own panes only: the PATH the app composes (by reading), emulated - no app is run here
+          Shells 'fix_b_pane_path' "$n --version" (PanePath)
+          # 3c. persistent user PATH through the registry, kind preserved, change broadcast
+          $dir = Split-Path -Parent $spec.Bin
+          $base = Get-UserPathRaw
+          Rec 'fix_c_repair' (Repair-UserPath $dir $false)
+          Rec 'fix_c_broadcast_return' $script:LastBroadcast
+          $c = Get-Command $n -ErrorAction SilentlyContinue
+          Rec 'fix_c_already_running_process' $(if ($c) { "finds $($c.Source)" } else { 'does-not-find-it' })
+          Shells 'fix_c_new_process' "$n --version" (RegistryPath)
+          Rec 'fix_c_second_run' (Repair-UserPath $dir $false)
+          Set-UserPathRaw $base.raw $base.kind
+          $back = Get-UserPathRaw
+          Rec 'fix_c_undo' "same_value=$($back.raw -ceq $base.raw) same_kind=$($back.kind -eq $base.kind)"
+          Shells 'fix_c_after_undo' "$n --version" (RegistryPath)
+          if ($n -eq 'claude' -and (Test-Path $spec.Bin)) {
+            # 4a. a stored variable: the vendor page's method against the registry method
+            $seed = '%USERPROFILE%\probe-expand;C:\probe-plain'
+            Set-UserPathRaw $seed 'ExpandString'
+            $cur = [Environment]::GetEnvironmentVariable('PATH', 'User')
+            [Environment]::SetEnvironmentVariable('PATH', "$cur;$dir", 'User')
+            $s = Get-UserPathRaw
+            Rec 'f_variable_vendor_method' "kind=$($s.kind) keeps_variable=$($s.raw.Contains('%USERPROFILE%'))"
+            Set-UserPathRaw $seed 'ExpandString'
+            $null = Repair-UserPath $dir $false
+            $s = Get-UserPathRaw
+            Rec 'f_variable_registry_method' "kind=$($s.kind) keeps_variable=$($s.raw.Contains('%USERPROFILE%'))"
+            # 4b. setx against a long Path
+            $long = ((1..60 | ForEach-Object { "C:\probe-long-folder-number-$_" }) -join ';')
+            Set-UserPathRaw $long 'ExpandString'
+            $w = (& setx.exe PATH "$long;$dir" 2>&1) -join ' '
+            $rc = $LASTEXITCODE
+            $s = Get-UserPathRaw
+            Rec 'f_setx_long' "rc=$rc before_chars=$($long.Length) after_chars=$($s.raw.Length) dir_kept=$($s.raw.EndsWith($dir)) said=$w"
+            Set-UserPathRaw $long 'ExpandString'
+            $null = Repair-UserPath $dir $false
+            $s = Get-UserPathRaw
+            Rec 'f_registry_long' "before_chars=$($long.Length) after_chars=$($s.raw.Length) dir_kept=$($s.raw.EndsWith($dir))"
+            Set-UserPathRaw $base.raw $base.kind
+            # 4c. a folder with a space and Korean characters (built from code points)
+            $kor = -join ([char]0xD55C, [char]0xAE00)
+            $odd = Join-Path $env:PUBLIC "probe $kor home\.local\bin"
+            $null = New-Item -ItemType Directory -Force -Path $odd
+            Copy-Item -LiteralPath $spec.Bin -Destination (Join-Path $odd 'claude.exe')
+            Rec 'f_odd_folder_repair' (Repair-UserPath $odd $false)
+            Shells 'f_odd_folder_new_process' 'claude --version' (RegistryPath)
+            $r = In-Shell 'ps5' '(Get-Command claude).Source.Length; (Get-Command claude).Source.Contains([string][char]0xD55C)' (RegistryPath)
+            Rec 'f_odd_folder_source_has_korean' "rc=$($r.rc) out=$($r.out)"
+            Set-UserPathRaw $base.raw $base.kind
+            $home2 = Join-Path $env:PUBLIC "probe $kor home2"
+            $null = New-Item -ItemType Directory -Force -Path $home2
+            $r = Run-NoWindow $Ps5 (InstallArgs $spec 'ByPass') (RegistryPath) 600 @{ USERPROFILE = $home2; HOME = $home2 }
+            Show 'odd-home-install' $r
+            $b2 = Join-Path $home2 '.local\bin\claude.exe'
+            $v = 'no-file'
+            if (Test-Path -LiteralPath $b2) { $q = Run-NoWindow $b2 '--version' $null 120 @{ USERPROFILE = $home2; HOME = $home2 }; $v = "rc=$($q.rc) out=$($q.out) err=$($q.err)" }
+            Rec 'f_odd_home_install' "child_rc=$($r.rc) seconds=$($r.seconds) file=$(Test-Path -LiteralPath $b2) version: $v"
+            # 4d. an older copy from npm that is already on PATH: which one wins after each repair
+            $npmDir = Join-Path $env:APPDATA 'npm'
+            $w = & npm.cmd install -g --prefix "$npmDir" '@anthropic-ai/claude-code@2.1.241' 2>&1
+            Rec 'f_npm_install' "rc=$LASTEXITCODE file=$(Test-Path (Join-Path $npmDir 'claude.cmd'))"
+            $null = Repair-UserPath $npmDir $false
+            $with = Get-UserPathRaw
+            Shells 'f_old_copy_only' 'claude --version' (RegistryPath)
+            Rec 'f_old_then_append' (Repair-UserPath $dir $false)
+            Shells 'f_old_after_append' 'claude --version' (RegistryPath)
+            $r = In-Shell 'cmd' 'where claude' (RegistryPath); Rec 'f_old_after_append_where' $r.out
+            Set-UserPathRaw $with.raw $with.kind
+            Rec 'f_old_then_prepend' (Repair-UserPath $dir $true)
+            Shells 'f_old_after_prepend' 'claude --version' (RegistryPath)
+            $r = In-Shell 'cmd' 'where claude' (RegistryPath); Rec 'f_old_after_prepend_where' $r.out
+            Set-UserPathRaw $base.raw $base.kind
+            Rec 'f_policy_blocks_environment_edit' 'not-measured'
+          }
+          Set-UserPathRaw $orig.raw $orig.kind
+          $end = Get-UserPathRaw
+          Rec 'user_path_put_back' "same_value=$($end.raw -ceq $orig.raw) same_kind=$($end.kind -eq $orig.kind)"
+          exit 0
+
+      - name: Records (red = a record is missing)
+        if: ${{ !cancelled() }}
+        run: |
+          . (Join-Path $env:RUNNER_TEMP 'lib.ps1')
+          $need = @('os', 'shell', 'before_codex', 'before_agy', 'control_where_git', 'control_zone', 'control_signature', 'free_mb_before')
+          foreach ($n in Names) { $need += "${n}_script_sha256" }
+          if ($env:MODE -eq 'blocked') {
+            $need += 'block_control_before', 'block_control_after', 'blocked_one_liner', 'blocked_saved_script', 'blocked_version_by_path', 'hosts_restored'
+            if ($env:CLI -eq 'codex') { $need += 'fallback_block_control', 'fallback_saved_script', 'fallback_version_by_path' }
+          } elseif ($env:MODE -eq 'path') {
+            $need += 'orig_user_path', 'places_before_install', 'places_after_install', 'install_rc', 'installer_changed_user_path', 'fix_a_full_path', 'fix_c_repair', 'fix_c_broadcast_return', 'fix_c_already_running_process', 'fix_c_second_run', 'fix_c_undo', 'user_path_put_back'
+            foreach ($k in 'repro_absent', 'repro_installed', 'fix_b_pane_path', 'fix_c_new_process', 'fix_c_after_undo') { foreach ($s in 'ps5', 'pwsh', 'cmd') { $need += "${k}_$s" } }
+            if ($env:CLI -eq 'claude') {
+              $need += 'fix_a_doctor', 'fix_a_update', 'f_variable_vendor_method', 'f_variable_registry_method', 'f_setx_long', 'f_registry_long', 'f_odd_folder_repair', 'f_odd_home_install', 'f_npm_install', 'f_old_then_append', 'f_old_after_append_where', 'f_old_then_prepend', 'f_old_after_prepend_where', 'f_policy_blocks_environment_edit'
+              foreach ($k in 'f_odd_folder_new_process', 'f_old_copy_only', 'f_old_after_append', 'f_old_after_prepend') { foreach ($s in 'ps5', 'pwsh', 'cmd') { $need += "${k}_$s" } }
+            }
+          } elseif ($env:MODE -eq 'all') {
+            $need += 'install_started', 'install_rc', 'seq_claude', 'seq_agy', 'seq_codex', 'seq_total', 'after_user_path', 'free_mb_after', 'control_tilde_form_in_local_bin'
+            foreach ($n in Names) { $need += "${n}_version_by_path", "${n}_as_the_app_types_it", "${n}_signature" }
+          } else {
+            $need += 'install_started', 'install_rc', 'new_step_version_by_path', 'registry_path_process_version_by_name', 'as_the_app_types_it', 'path_state', 'signature', 'zone_identifier', 'second_rc', 'second_version_by_path'
+            if ($env:MODE -eq 'app') { $need += 'same_step_version_by_path' }
+          }
+          $all = Get-Content $RecFile
+          $all | ForEach-Object { Write-Host $_ }
+          $missing = @($need | Where-Object { $k = $_; -not ($all | Where-Object { $_ -like "*|$k=*" }) })
+          Write-Host "RECORDS leg=$($env:LEG) lines=$(@($all).Count) missing=$($missing.Count) $($missing -join ',')"
+          if ($missing.Count -gt 0) { exit 1 }
+          exit 0
+
+  macos:
+    name: mac ${{ matrix.os }} ${{ matrix.cli }} ${{ matrix.mode }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, macos-26-intel]
+        cli: [codex, agy]
+        mode: [typed, app, blocked]
+        include:
+          - { os: macos-26, cli: all, mode: all }
+          - { os: macos-26-intel, cli: all, mode: all }
+          - { os: macos-26, cli: claude, mode: path }
+          - { os: macos-26, cli: codex, mode: path }
+          - { os: macos-26, cli: agy, mode: path }
+          - { os: macos-26-intel, cli: claude, mode: path }
+          - { os: macos-26-intel, cli: codex, mode: path }
+          - { os: macos-26-intel, cli: agy, mode: path }
+    defaults:
+      run:
+        shell: bash
+    env:
+      LEG: ${{ matrix.os }}-${{ matrix.cli }}-${{ matrix.mode }}
+      MODE: ${{ matrix.mode }}
+      CLI: ${{ matrix.cli }}
+      APP_PATH: /usr/bin:/bin:/usr/sbin:/sbin
+    steps:
+      - name: Helpers
+        run: |
+          cat > "$RUNNER_TEMP/lib.sh" <<'LIB'
+          set +e +o pipefail
+          REC_FILE="$RUNNER_TEMP/rec.txt"
+          rec() { printf 'REC|%s|%s=%s\n' "$LEG" "$1" "$(printf '%s' "$2" | tr '\n\r' '  ' | cut -c1-600)" | tee -a "$REC_FILE"; }
+          limit() { perl -e 'alarm shift @ARGV; exec @ARGV' "$@"; }
+          names() { if [ "$CLI" = all ]; then echo "claude agy codex"; else echo "$CLI"; fi; }
+          url_of() { case "$1" in claude) echo https://claude.ai/install.sh;; codex) echo https://chatgpt.com/codex/install.sh;; agy) echo https://antigravity.google/cli/install.sh;; esac; }
+          sh_of() { case "$1" in codex) echo sh;; *) echo bash;; esac; }
+          bin_of() { echo "$HOME/.local/bin/$1"; }
+          typed_of() { case "$1" in agy) echo '~/.local/bin/agy';; *) echo "$1";; esac; }
+          version_by_path() {
+            b="$(bin_of "$2")"; if [ ! -e "$b" ]; then rec "$1" no-file; return; fi
+            o="$(limit 120 "$b" --version 2>&1 </dev/null)"; rec "$1" "rc=$? out=$o"
+          }
+          # What the app would type into a pane, with the pane's PATH (system PATH with ~/.local/bin appended).
+          typed() { o="$(limit 120 env -i HOME="$HOME" USER="$USER" PATH="$APP_PATH:$HOME/.local/bin" /bin/sh -c "$2 --version" 2>&1 </dev/null)"; rec "$1" "rc=$? typed='$2 --version' out=$o"; }
+          # The vendor line in a child with a GUI app's environment: no terminal, closed stdin, system PATH.
+          app_child() {
+            limit 900 env -i HOME="$HOME" USER="$USER" SHELL=/bin/zsh PATH="$APP_PATH" CODEX_NON_INTERACTIVE=1 /bin/bash -c "curl -fsSL $(url_of "$1") | $(sh_of "$1"); echo \"PIPESTATUS \${PIPESTATUS[*]}\"" </dev/null > "$2" 2>&1
+          }
+          folders() {
+            o=""
+            for d in .local/bin .local/share/claude .claude .codex .gemini .cache/antigravity; do
+              if [ -d "$HOME/$d" ]; then o="$o $d[$(du -sk "$HOME/$d" 2>/dev/null | cut -f1)KB: $(ls -A "$HOME/$d" | head -8 | tr '\n' ',')];"; else o="$o $d[absent];"; fi
+            done
+            rec "$1" "$o"
+          }
+          file_facts() {
+            b="$(bin_of "$2")"
+            if [ ! -e "$b" ]; then rec "$1quarantine" no-file; return; fi
+            real="$(readlink -f "$b")"
+            rec "$1installed_file" "${real#"$HOME"/} bytes=$(/usr/bin/stat -f %z "$real") sha256=$(shasum -a 256 "$real" | cut -d' ' -f1) type=$(file -b "$real" | cut -c1-80)"
+            rec "$1quarantine" "$(xattr "$real" 2>&1 | tr '\n' ' ') (empty = no attribute)"
+            codesign --verify --strict "$real"; rec "$1codesign_verify" "rc=$?"
+            rec "$1codesign_who" "$(codesign -dv --verbose=2 "$real" 2>&1 | grep -E 'Authority|TeamIdentifier')"
+          }
+          profiles_changed() {
+            n=0
+            for f in .zshrc .zprofile .zshenv .bash_profile .bashrc .profile; do
+              a="$RUNNER_TEMP/profiles-before/$f"; [ -f "$a" ] || a=/dev/null
+              b="$HOME/$f"; [ -f "$b" ] || b=/dev/null
+              if ! cmp -s "$a" "$b"; then n=$((n + 1)); rec "$1profile_changed" "$f: $(diff "$a" "$b" | grep -E '^[<>]' | tr '\n' ' ')"; fi
+            done
+            rec "$1profiles_changed_count" "$n"
+          }
+          LIB
+          echo "lib rc=$?"
+
+      - name: Facts before anything
+        run: |
+          . "$RUNNER_TEMP/lib.sh"
+          rec os "$(sw_vers -productName) $(sw_vers -productVersion) $(uname -m)"
+          rec user "uid=$(id -u) shell=$SHELL"
+          command -v git; rec control_command_v_git "rc=$?"
+          for n in node npm brew; do p="$(command -v "$n")"; rec "tool_$n" "${p:-absent}"; done
+          rec before_path "$PATH"
+          for n in claude agy codex; do p="$(command -v "$n")"; rec "before_$n" "by_name=${p:-none} file_in_local_bin=$([ -e "$(bin_of "$n")" ] && echo yes || echo no)"; done
+          folders before_folders
+          mkdir -p "$RUNNER_TEMP/profiles-before"
+          for f in .zshrc .zprofile .zshenv .bash_profile .bashrc .profile; do if [ -f "$HOME/$f" ]; then cp -p "$HOME/$f" "$RUNNER_TEMP/profiles-before/$f"; fi; done
+          c="$RUNNER_TEMP/quarantine-control"; echo control > "$c"; xattr -w com.apple.quarantine '0081;00000000;probe;' "$c"
+          rec control_quarantine "$(xattr "$c" | grep -c com.apple.quarantine)"
+          rec free_kb_before "$(df -k "$HOME" | awk 'NR==2{print $4}')"
+          exit 0
+
+      - name: Script bytes (hash and first lines only)
+        run: |
+          . "$RUNNER_TEMP/lib.sh"
+          for n in $(names); do
+            f="$RUNNER_TEMP/install-$n.sh"
+            w="$(curl -sS -L --max-time 90 -o "$f" -w '%{http_code} %{url_effective}' "$(url_of "$n")" 2>&1)"; rec "${n}_script_fetch" "curl_rc=$? $w"
+            if [ -f "$f" ]; then rec "${n}_script_sha256" "$(shasum -a 256 "$f" | cut -d' ' -f1) bytes=$(wc -c < "$f" | tr -d ' ')"; head -30 "$f" | sed 's/^/SCRIPT| /'; else rec "${n}_script_sha256" no-file; fi
+          done
+          exit 0
+
+      - name: First install, vendor line typed in this step
+        if: ${{ !cancelled() && matrix.mode == 'typed' }}
+        timeout-minutes: 10
+        run: |
+          . "$RUNNER_TEMP/lib.sh"
+          rec install_started "$(date -u +%FT%TZ)"
+          S=$SECONDS
+          if [ "$CLI" = codex ]; then
+            curl -fsSL https://chatgpt.com/codex/install.sh | sh
+            codes=("${PIPESTATUS[@]}")
+          else
+            curl -fsSL https://antigravity.google/cli/install.sh | bash
+            codes=("${PIPESTATUS[@]}")
+          fi
+          rec install_rc "curl=${codes[0]} shell=${codes[1]} seconds=$((SECONDS - S))"
+          version_by_path same_step_version_by_path "$CLI"
+          exit 0
+
+      - name: First install, as an app would start it
+        if: ${{ !cancelled() && matrix.mode == 'app' }}
+        run: |
+          . "$RUNNER_TEMP/lib.sh"
+          rec install_started "$(date -u +%FT%TZ)"
+          S=$SECONDS
+          app_child "$CLI" "$RUNNER_TEMP/install.out"
+          rc=$?
+          sed 's/^/OUT| /' "$RUNNER_TEMP/install.out"
+          rec install_rc "shell_rc=$rc $(grep PIPESTATUS "$RUNNER_TEMP/install.out") seconds=$((SECONDS - S))"
+          version_by_path same_step_version_by_path "$CLI"
+          exit 0
+
+      - name: New step, what was installed and what the app would find
+        if: ${{ !cancelled() && (matrix.mode == 'typed' || matrix.mode == 'app') }}
+        run: |
+          . "$RUNNER_TEMP/lib.sh"
+          version_by_path new_step_version_by_path "$CLI"
+          p="$(command -v "$CLI")"; rec new_step_found_by_name "${p:-not-found-by-name}"
+          o="$(limit 120 env -i HOME="$HOME" USER="$USER" TERM=dumb /bin/zsh -lic "command -v $CLI; $CLI --version" 2>&1 </dev/null)"; rec new_login_zsh_version_by_name "rc=$? out=$o"
+          o="$(limit 120 env -i HOME="$HOME" USER="$USER" PATH="$APP_PATH" /bin/sh -c "$CLI --version" 2>&1 </dev/null)"; rec system_path_process_version_by_name "rc=$? out=$o"
+          typed as_the_app_types_it "$(typed_of "$CLI")"
+          file_facts "" "$CLI"
+          folders after_folders
+          profiles_changed ""
+          rec free_kb_after "$(df -k "$HOME" | awk 'NR==2{print $4}')"
+          exit 0
+
+      - name: Second run
+        if: ${{ !cancelled() && (matrix.mode == 'typed' || matrix.mode == 'app') }}
+        run: |
+          . "$RUNNER_TEMP/lib.sh"
+          S=$SECONDS
+          app_child "$CLI" "$RUNNER_TEMP/second.out"
+          rc=$?
+          sed 's/^/OUT| /' "$RUNNER_TEMP/second.out"
+          rec second_rc "shell_rc=$rc $(grep PIPESTATUS "$RUNNER_TEMP/second.out") seconds=$((SECONDS - S))"
+          version_by_path second_version_by_path "$CLI"
+          profiles_changed second_
+          exit 0
+
+      - name: Download hosts blocked
+        if: ${{ !cancelled() && matrix.mode == 'blocked' }}
+        run: |
+          . "$RUNNER_TEMP/lib.sh"
+          case "$CLI" in
+            codex) probe=https://releases.openai.com/codex/install.sh; hosts="releases.openai.com github.com api.github.com objects.githubusercontent.com release-assets.githubusercontent.com";;
+            agy) probe=https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/darwin_arm64.json; hosts="antigravity-cli-auto-updater-974169037036.us-central1.run.app storage.googleapis.com";;
+          esac
+          cp /etc/hosts "$RUNNER_TEMP/hosts.orig"
+          block() { for h in "$@"; do printf '127.0.0.1 %s\n::1 %s\n' "$h" "$h"; done | sudo tee -a /etc/hosts; sudo dscacheutil -flushcache; }
+          saved() {
+            limit 600 env -i HOME="$HOME" USER="$USER" SHELL=/bin/zsh PATH="$APP_PATH" CODEX_NON_INTERACTIVE=1 "/bin/$(sh_of "$CLI")" "$RUNNER_TEMP/install-$CLI.sh" </dev/null > "$1" 2>&1
+          }
+          w="$(curl -sS -o /dev/null --max-time 30 -w '%{http_code}' "$probe" 2>&1)"; rec block_control_before "curl_rc=$? $w"
+          block $hosts
+          w="$(curl -sS -o /dev/null --max-time 30 -w '%{http_code}' "$probe" 2>&1)"; rec block_control_after "curl_rc=$? $w"
+          S=$SECONDS
+          limit 600 env -i HOME="$HOME" USER="$USER" SHELL=/bin/zsh PATH="$APP_PATH" CODEX_NON_INTERACTIVE=1 /bin/bash -c "curl -fsSL $(url_of "$CLI") | $(sh_of "$CLI"); echo \"PIPESTATUS \${PIPESTATUS[*]}\"" </dev/null > "$RUNNER_TEMP/blocked.out" 2>&1
+          rc=$?
+          sed 's/^/OUT| /' "$RUNNER_TEMP/blocked.out"
+          rec blocked_one_liner "shell_rc=$rc $(grep PIPESTATUS "$RUNNER_TEMP/blocked.out") seconds=$((SECONDS - S))"
+          saved "$RUNNER_TEMP/blocked-saved.out"; rc=$?
+          sed 's/^/OUT| /' "$RUNNER_TEMP/blocked-saved.out"
+          rec blocked_saved_script "rc=$rc"
+          version_by_path blocked_version_by_path "$CLI"
+          folders blocked_folders
+          if [ "$CLI" = codex ]; then
+            # Only the first download host blocked: does the vendor script's second source work?
+            sudo cp "$RUNNER_TEMP/hosts.orig" /etc/hosts
+            block releases.openai.com
+            w="$(curl -sS -o /dev/null --max-time 30 -w '%{http_code}' "$probe" 2>&1)"; rec fallback_block_control "curl_rc=$? $w"
+            saved "$RUNNER_TEMP/fallback.out"; rc=$?
+            sed 's/^/OUT| /' "$RUNNER_TEMP/fallback.out"
+            rec fallback_saved_script "rc=$rc"
+            version_by_path fallback_version_by_path "$CLI"
+          fi
+          sudo cp "$RUNNER_TEMP/hosts.orig" /etc/hosts
+          sudo dscacheutil -flushcache
+          rec hosts_restored "$(cmp -s /etc/hosts "$RUNNER_TEMP/hosts.orig" && echo True || echo False)"
+          exit 0
+
+      - name: All three in one app-style child
+        if: ${{ !cancelled() && matrix.mode == 'all' }}
+        run: |
+          . "$RUNNER_TEMP/lib.sh"
+          seq="$RUNNER_TEMP/seq.sh"
+          { echo 'T=$SECONDS'
+            for n in $(names); do
+              echo 'S=$SECONDS'
+              echo "curl -fsSL $(url_of "$n") | $(sh_of "$n")"
+              echo "echo \"SEQ $n curl=\${PIPESTATUS[0]} shell=\${PIPESTATUS[1]} seconds=\$((SECONDS - S))\""
+            done
+            echo 'echo "SEQ total seconds=$((SECONDS - T))"'; } > "$seq"
+          # each CLI's result line reads PIPESTATUS directly after its own pipeline
+          sed 's/^/SEQSCRIPT| /' "$seq"
+          rec install_started "$(date -u +%FT%TZ)"
+          S=$SECONDS
+          limit 1500 env -i HOME="$HOME" USER="$USER" SHELL=/bin/zsh PATH="$APP_PATH" CODEX_NON_INTERACTIVE=1 /bin/bash "$seq" </dev/null > "$RUNNER_TEMP/seq.out" 2>&1
+          rc=$?
+          sed 's/^/OUT| /' "$RUNNER_TEMP/seq.out"
+          rec install_rc "shell_rc=$rc seconds=$((SECONDS - S))"
+          while read -r tag name rest; do rec "seq_$name" "$rest"; done < <(grep '^SEQ ' "$RUNNER_TEMP/seq.out")
+          for n in $(names); do
+            version_by_path "${n}_version_by_path" "$n"
+            typed "${n}_as_the_app_types_it" "$(typed_of "$n")"
+            o="$(limit 120 env -i HOME="$HOME" USER="$USER" TERM=dumb /bin/zsh -lic "command -v $n; $n --version" 2>&1 </dev/null)"; rec "${n}_new_login_zsh_version_by_name" "rc=$? out=$o"
+            file_facts "${n}_" "$n"
+          done
+          rec local_bin_listing "$(ls -l "$HOME/.local/bin" 2>&1 | tail -n +2 | awk '{print $9, $10, $11}' | tr '\n' ';')"
+          folders after_folders
+          profiles_changed ""
+          rec free_kb_after "$(df -k "$HOME" | awk 'NR==2{print $4}')"
+          exit 0
+
+      - name: PATH repair
+        if: ${{ !cancelled() && matrix.mode == 'path' }}
+        run: |
+          . "$RUNNER_TEMP/lib.sh"
+          n="$CLI"
+          typed_cmd="$n --version"
+          if [ "$n" = claude ]; then typed_cmd="claude --dangerously-skip-permissions"; fi
+          H="$HOME"
+          # A command typed into a NEW shell of each kind (Terminal.app opens a login interactive zsh).
+          in_shell() {
+            case "$1" in
+              zsh_login_interactive) limit 90 env -i HOME="$H" USER="$USER" TERM=dumb /bin/zsh -lic "$2" </dev/null 2>&1;;
+              zsh_login) limit 90 env -i HOME="$H" USER="$USER" /bin/zsh -lc "$2" </dev/null 2>&1;;
+              bash_login) limit 90 env -i HOME="$H" USER="$USER" /bin/bash -lc "$2" </dev/null 2>&1;;
+              pane_path) limit 90 env -i HOME="$H" USER="$USER" PATH="$APP_PATH:$H/.local/bin" /bin/zsh -lc "$2" </dev/null 2>&1;;
+            esac
+          }
+          shells() { for s in zsh_login_interactive zsh_login bash_login; do o="$(in_shell "$s" "$2")"; rec "$1_$s" "rc=$? out=$o"; done; }
+          places() {
+            found=""
+            for p in "$H/.local/bin/$n" "/usr/local/bin/$n" "/opt/homebrew/bin/$n" "$(npm prefix -g 2>/dev/null)/bin/$n"; do if [ -e "$p" ]; then found="$found $p"; fi; done
+            rec "$1" "found:$found"
+          }
+          line='export PATH="$HOME/.local/bin:$PATH"'
+          line_after='export PATH="$PATH:$HOME/.local/bin"'
+          mark_a='# >>> probe path >>>'
+          mark_z='# <<< probe path <<<'
+          # repair FILE [LINE]: one marked block; nothing when the line is there; nothing when the file cannot be written
+          repair() {
+            l="${2:-$line}"
+            if [ -f "$1" ] && grep -qF -- "$l" "$1"; then echo already-present; return; fi
+            if [ -e "$1" ] && [ ! -w "$1" ]; then echo read-only; return; fi
+            if printf '\n%s\n%s\n%s\n' "$mark_a" "$l" "$mark_z" >> "$1"; then echo added; else echo write-failed; fi
+          }
+          undo() { if [ -f "$1" ]; then /usr/bin/sed -i '' "/^$mark_a\$/,/^$mark_z\$/d" "$1"; fi; }
+          state() { for f in .zshrc .zprofile .zshenv .bash_profile .bashrc .profile; do if [ -e "$H/$f" ]; then printf '%s:%s ' "$f" "$(shasum -a 256 "$H/$f" | cut -c1-12)"; else printf '%s:absent ' "$f"; fi; done; }
+          # 1. reproduce: truly absent first, then installed
+          places places_before_install
+          shells repro_absent "$typed_cmd"
+          o="$(in_shell pane_path "$typed_cmd")"; rec repro_absent_pane_path "rc=$? out=$o"
+          app_child "$n" "$RUNNER_TEMP/path-install.out"; rec install_rc "shell_rc=$? $(grep PIPESTATUS "$RUNNER_TEMP/path-install.out")"
+          sed 's/^/OUT| /' "$RUNNER_TEMP/path-install.out"
+          places places_after_install
+          rec profiles_after_install "$(state)"
+          shells repro_installed "$typed_cmd"
+          o="$(in_shell pane_path "$typed_cmd" )"; rec repro_installed_pane_path "rc=$? out=$(printf '%s' "$o" | head -c 300)"
+          # 3a. full path, nothing changed
+          version_by_path fix_a_full_path "$n"
+          if [ "$n" = claude ] && [ -e "$(bin_of claude)" ]; then
+            for sub in doctor update; do
+              o="$(limit 120 env -i HOME="$H" USER="$USER" PATH="$APP_PATH" "$(bin_of claude)" "$sub" </dev/null 2>&1)"; rc=$?
+              printf '%s\n' "$o" | sed "s/^/OUT| a-$sub /" | head -60
+              rec "fix_a_$sub" "rc=$rc mentions_path=$(printf '%s' "$o" | grep -c PATH) out=$o"
+            done
+          fi
+          # 3b. the app's own panes only: system PATH with ~/.local/bin appended (by reading), emulated
+          o="$(in_shell pane_path "$n --version")"; rec fix_b_pane_path "rc=$? out=$o"
+          # 3c. a line in the user's own profile
+          mkdir -p "$RUNNER_TEMP/keep"
+          for f in .zshrc .zprofile .bash_profile .profile; do if [ -f "$H/$f" ]; then cp -p "$H/$f" "$RUNNER_TEMP/keep/$f"; fi; done
+          rec profiles_before_repair "$(state)"
+          bt="$H/.profile"; if [ -f "$H/.bash_profile" ]; then bt="$H/.bash_profile"; fi
+          for target in "$H/.zshrc" "$H/.zprofile" "$bt"; do
+            name="$(basename "$target" | tr -d '.')"
+            existed=no; [ -e "$target" ] && existed=yes
+            rec "fix_c_${name}_repair" "$(repair "$target") existed=$existed"
+            shells "fix_c_${name}_new_shell" "$n --version"
+            rec "fix_c_${name}_second_run" "$(repair "$target") blocks=$(grep -cF -- "$mark_a" "$target")"
+            undo "$target"
+            rec "fix_c_${name}_undo" "blocks=$(grep -cF -- "$mark_a" "$target") existed_before=$existed"
+            if [ "$existed" = no ]; then rm -f "$target"; fi
+          done
+          rec profiles_after_undo "$(state)"
+          # 4. failure shapes, each on a throw-away home of its own
+          newhome() { H="$RUNNER_TEMP/$1"; mkdir -p "$H/.local/bin"; if [ -e "$HOME/.local/bin/$n" ]; then cp -L "$HOME/.local/bin/$n" "$H/.local/bin/$n"; fi; }
+          newhome home-readonly
+          : > "$H/.zprofile"; chmod 444 "$H/.zprofile"
+          rec f_readonly_repair "$(repair "$H/.zprofile" 2>&1)"
+          o="$(in_shell zsh_login "$n --version")"; rec f_readonly_new_shell "rc=$? out=$o"
+          chmod 644 "$H/.zprofile"
+          newhome home-rewritten
+          rec f_rewritten_repair "$(repair "$H/.zprofile")"
+          echo 'export PATH=/usr/bin:/bin' >> "$H/.zprofile"
+          o="$(in_shell zsh_login "$n --version")"; rec f_rewritten_by_another_tool "rc=$? out=$o"
+          newhome home-bash
+          echo 'export PROBE_MARK=kept' > "$H/.profile"
+          o="$(in_shell bash_login 'echo "mark=${PROBE_MARK:-lost}"')"; rec f_bash_before "rc=$? out=$o"
+          rec f_bash_naive_repair "$(repair "$H/.bash_profile")"
+          o="$(in_shell bash_login "echo \"mark=\${PROBE_MARK:-lost}\"; $n --version")"; rec f_bash_naive_after "rc=$? out=$o"
+          if [ "$n" = claude ] && [ -e "$HOME/.local/bin/claude" ]; then
+            kor="$(printf '\355\225\234\352\270\200')"
+            newhome "probe $kor home"
+            rec f_odd_home_repair "$(repair "$H/.zprofile")"
+            shells f_odd_home_new_shell 'claude --version'
+            H2="$RUNNER_TEMP/probe $kor home2"; mkdir -p "$H2"
+            env -i HOME="$H2" USER="$USER" SHELL=/bin/zsh PATH="$APP_PATH" /bin/bash -c 'curl -fsSL https://claude.ai/install.sh | bash; echo "PIPESTATUS ${PIPESTATUS[*]}"' </dev/null > "$RUNNER_TEMP/odd-home.out" 2>&1
+            rc=$?; sed 's/^/OUT| odd /' "$RUNNER_TEMP/odd-home.out"
+            v=no-file; if [ -e "$H2/.local/bin/claude" ]; then v="$(limit 120 env -i HOME="$H2" "$H2/.local/bin/claude" --version 2>&1 </dev/null)"; v="rc=$? $v"; fi
+            rec f_odd_home_install "shell_rc=$rc $(grep PIPESTATUS "$RUNNER_TEMP/odd-home.out") version: $v"
+            np="$RUNNER_TEMP/npm-old"
+            npm install -g --prefix "$np" '@anthropic-ai/claude-code@2.1.241' > "$RUNNER_TEMP/npm.out" 2>&1
+            rec f_npm_install "rc=$? file=$([ -e "$np/bin/claude" ] && echo yes || echo no) node=$(command -v node)"
+            nodedir="$(dirname "$(command -v node)")"
+            for how in append prepend; do
+              newhome "home-npm-$how"
+              printf 'export PATH="%s:%s:$PATH"\n' "$np/bin" "$nodedir" > "$H/.zprofile"
+              o="$(in_shell zsh_login 'claude --version')"; rec "f_old_copy_only_$how" "rc=$? out=$o"
+              l="$line"; if [ "$how" = append ]; then l="$line_after"; fi
+              rec "f_old_then_${how}" "$(repair "$H/.zprofile" "$l")"
+              o="$(in_shell zsh_login 'command -v claude; claude --version')"; rec "f_old_after_${how}" "rc=$? out=$o"
+            done
+          fi
+          H="$HOME"
+          for f in .zshrc .zprofile .bash_profile .profile; do if [ -f "$RUNNER_TEMP/keep/$f" ]; then cp -p "$RUNNER_TEMP/keep/$f" "$H/$f"; fi; done
+          rec profiles_put_back "$(state)"
+          exit 0
+
+      - name: Records (red = a record is missing)
+        if: ${{ !cancelled() }}
+        run: |
+          . "$RUNNER_TEMP/lib.sh"
+          need="os before_codex before_agy control_command_v_git control_quarantine free_kb_before"
+          for n in $(names); do need="$need ${n}_script_sha256"; done
+          if [ "$MODE" = blocked ]; then
+            need="$need block_control_before block_control_after blocked_one_liner blocked_saved_script blocked_version_by_path hosts_restored"
+            if [ "$CLI" = codex ]; then need="$need fallback_block_control fallback_saved_script fallback_version_by_path"; fi
+          elif [ "$MODE" = path ]; then
+            need="$need places_before_install places_after_install install_rc profiles_after_install repro_absent_pane_path repro_installed_pane_path fix_a_full_path fix_b_pane_path profiles_before_repair profiles_after_undo profiles_put_back f_readonly_repair f_readonly_new_shell f_rewritten_repair f_rewritten_by_another_tool f_bash_before f_bash_naive_repair f_bash_naive_after"
+            for s in zsh_login_interactive zsh_login bash_login; do need="$need repro_absent_$s repro_installed_$s"; for f in zshrc zprofile; do need="$need fix_c_${f}_new_shell_$s"; done; done
+            for f in zshrc zprofile; do need="$need fix_c_${f}_repair fix_c_${f}_second_run fix_c_${f}_undo"; done
+            if [ "$CLI" = claude ]; then need="$need fix_a_doctor fix_a_update f_odd_home_repair f_odd_home_new_shell_zsh_login f_odd_home_install f_npm_install f_old_copy_only_append f_old_then_append f_old_after_append f_old_copy_only_prepend f_old_then_prepend f_old_after_prepend"; fi
+          elif [ "$MODE" = all ]; then
+            need="$need install_started install_rc seq_claude seq_agy seq_codex seq_total local_bin_listing free_kb_after"
+            for n in $(names); do need="$need ${n}_version_by_path ${n}_as_the_app_types_it ${n}_quarantine"; done
+          else
+            need="$need install_started install_rc new_step_version_by_path new_login_zsh_version_by_name system_path_process_version_by_name as_the_app_types_it quarantine profiles_changed_count second_rc second_version_by_path"
+            if [ "$MODE" = app ]; then need="$need same_step_version_by_path"; fi
+          fi
+          cat "$REC_FILE"
+          missing=""; count=0
+          for k in $need; do if ! grep -q -F "|$k=" "$REC_FILE"; then missing="$missing $k"; count=$((count + 1)); fi; done
+          echo "RECORDS leg=$LEG lines=$(wc -l < "$REC_FILE" | tr -d ' ') missing=$count$missing"
+          if [ "$count" -gt 0 ]; then exit 1; fi
+          exit 0

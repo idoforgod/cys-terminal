@@ -6,10 +6,8 @@
 # A green job means "every record was taken", NOT "the install worked": read the REC lines.
 name: claude-cli-install-probe
 
+# The push trigger was removed after its run (46640724229), so that a later push to this branch does not run it again.
 on:
-  push:
-    branches:
-      - probe/claude-cli-install-0153
   workflow_dispatch:
 
 permissions: {}
