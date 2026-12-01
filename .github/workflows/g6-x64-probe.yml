@@ -1,0 +1,175 @@
+name: g6-x64-probe
+
+# Measurement only. Runs the Gatekeeper gates on the two v0.15.2 draft DMGs, each on a
+# native runner. This branch is never merged and never tagged.
+#
+# Each leg runs the commands scripts/release-postprocess.py runs for the DMG of the
+# runner's own architecture, in the same order: release-gate-gatekeeper.sh, then
+# verify-gatekeeper-user-path.sh, with no CYS_GATE_* variable set. The GitHub token is
+# not passed to either gate (neither reads it).
+#
+# Nothing is written to the repository or to the release. contents: write is here only
+# because GitHub shows a draft release to tokens with push access; the token is given
+# to the download step alone and is not persisted by checkout.
+
+on:
+  push:
+    branches: ['probe/g6-x64-v0.15.2']
+
+permissions: {}
+
+jobs:
+  userpath:
+    name: user path ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: macos-26-intel
+            machine: x86_64
+            dmg: cys_0.15.2_x64.dmg
+            sha256: 84a2edd358cbaecc8fc17022ef82bb208e4cb1f1f29bc99c06ee89120b0a983a
+          - arch: aarch64
+            runner: macos-26
+            machine: arm64
+            dmg: cys_0.15.2_aarch64.dmg
+            sha256: bbdebaea22526ca09718fa5361a0837ec53c5a2c99ca660e0f6588a392f59fa0
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      DMG_NAME: ${{ matrix.dmg }}
+    steps:
+      - name: Runner facts (fail unless native architecture and Gatekeeper enabled)
+        env:
+          WANT_MACHINE: ${{ matrix.machine }}
+        run: |
+          set +e
+          set -u
+          machine="$(uname -m)"
+          echo "uname -m: $machine"
+          sw_vers
+          echo "cpu: $(sysctl -n machdep.cpu.brand_string)"
+          translated="$(sysctl -in sysctl.proc_translated)"
+          echo "proc_translated: ${translated:-absent}"
+          gk="$(spctl --status 2>&1)"
+          echo "spctl --status: $gk"
+          if [ "$machine" != "$WANT_MACHINE" ] || [ "${translated:-0}" = "1" ]; then
+            echo "::error::RIG PRECONDITION: wanted native $WANT_MACHINE, got $machine (translated=${translated:-absent})"
+            exit 1
+          fi
+          if [ "$gk" != "assessments enabled" ]; then
+            echo "::error::RIG PRECONDITION: Gatekeeper assessments are not enabled here - no gate verdict"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download the draft DMG and check the pinned sha256
+        id: pin
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WANT_SHA: ${{ matrix.sha256 }}
+        run: |
+          set -euo pipefail
+          dir="$HOME/cys-release-backup/v0.15.2-assets"
+          mkdir -p "$dir"
+          gh release download v0.15.2 --repo "$GITHUB_REPOSITORY" --pattern "$DMG_NAME" --dir "$dir"
+          got="$(shasum -a 256 "$dir/$DMG_NAME" | awk '{print $1}')"
+          echo "file       : $DMG_NAME"
+          echo "bytes      : $(stat -f %z "$dir/$DMG_NAME")"
+          echo "sha256 got : $got"
+          echo "sha256 want: $WANT_SHA"
+          if [ "$got" != "$WANT_SHA" ]; then
+            echo "::error::PIN MISMATCH: this is not the measured candidate - no gate verdict"
+            exit 1
+          fi
+          echo "SHA PIN OK"
+
+      - name: Static gate (the postprocess lane runs it first on this DMG)
+        id: static
+        env:
+          TAG: v0.15.2
+        run: |
+          bash scripts/release-gate-gatekeeper.sh "$HOME/cys-release-backup/v0.15.2-assets/$DMG_NAME"
+
+      - name: User-path gate (verify-gatekeeper-user-path.sh)
+        id: gate
+        if: ${{ !cancelled() && steps.pin.outcome == 'success' }}
+        env:
+          TAG: v0.15.2
+        run: |
+          set +e
+          bash scripts/verify-gatekeeper-user-path.sh "$HOME/cys-release-backup/v0.15.2-assets/$DMG_NAME" 2>&1 | tee "$RUNNER_TEMP/userpath.log"
+          rc=${PIPESTATUS[0]}
+          echo "USER-PATH GATE rc=$rc"
+          exit "$rc"
+
+      - name: Strict verdict (rc 0 alone is not enough - 6-A and 6-B must have run)
+        if: ${{ !cancelled() && steps.gate.outcome != 'skipped' }}
+        run: |
+          set +e
+          log="$RUNNER_TEMP/userpath.log"
+          echo "----- verdict block -----"
+          grep -E '^(PASS|FAIL|UNMEASURED) |^═══' "$log"
+          pass="$(grep -c '^PASS ' "$log")"
+          fail="$(grep -c '^FAIL ' "$log")"
+          unmeasured="$(grep -c '^UNMEASURED ' "$log")"
+          echo "----- counts -----"
+          echo "PASS=$pass FAIL=$fail UNMEASURED=$unmeasured"
+          bad=0
+          need() {
+            if grep -q -e "$1" "$log"; then echo "ok  : $2"; else echo "MISS: $2"; bad=1; fi
+          }
+          need '^PASS ③ ' 'step 3: the installed copy inherited quarantine'
+          need '^PASS ④ .*accepted source=Notarized Developer ID' 'step 4: assessed as Notarized Developer ID'
+          need '^PASS ⑥-A ' 'step 6-A ran and passed'
+          need '^PASS ⑥-B ' 'step 6-B ran and passed'
+          need '^═══ 9 PASS / 0 FAIL ═══$' 'summary line is 9 PASS / 0 FAIL'
+          if grep -q 'override=' "$log"; then echo "MISS: an assessment override appears in the log"; bad=1; fi
+          if [ "$pass" != 9 ] || [ "$fail" != 0 ] || [ "$unmeasured" != 0 ]; then bad=1; fi
+          echo "STRICT VERDICT rc=$bad"
+          exit "$bad"
+
+      - name: Independent reading (information only, never changes the verdict)
+        if: ${{ !cancelled() && steps.pin.outcome == 'success' }}
+        run: |
+          set +e
+          work="$(mktemp -d "$RUNNER_TEMP/reading.XXXXXX")"
+          work="$(cd "$work" && pwd -P)"
+          qval="0081;$(printf '%x' "$(date +%s)");Chrome;$(uuidgen)"
+          cp "$HOME/cys-release-backup/v0.15.2-assets/$DMG_NAME" "$work/copy.dmg"
+          xattr -w com.apple.quarantine "$qval" "$work/copy.dmg"
+          echo "set on dmg copy   : $(xattr -p com.apple.quarantine "$work/copy.dmg" 2>&1)"
+          mkdir "$work/mnt" "$work/probe"
+          hdiutil attach "$work/copy.dmg" -mountpoint "$work/mnt" -nobrowse -readonly -noverify -noautoopen > "$work/attach.log" 2>&1
+          echo "attach rc=$?"
+          echo "mount line        : $(mount | grep -F " $work/mnt " | sed "s|$work|<work>|g")"
+          src="$(find "$work/mnt" -maxdepth 2 -name 'cys.app' -type d -print -quit)"
+          cp -R "$src" "$work/probe/cys-a"
+          echo "copy rc=$?"
+          py="$(find "$work/probe/cys-a/Contents" \( -type f -o -type l \) -perm +111 -name 'python3' -print -quit)"
+          echo "probe python      : ${py#"$work"/}"
+          echo "xattr probe folder: $(xattr -p com.apple.quarantine "$work/probe/cys-a" 2>&1 | sed "s|$work|<work>|g")"
+          echo "xattr probe python: $(xattr -p com.apple.quarantine "$py" 2>&1 | sed "s|$work|<work>|g")"
+          total="$(find "$work/probe/cys-a" -type f | wc -l | tr -d ' ')"
+          marked="$(find "$work/probe/cys-a" -type f -xattrname com.apple.quarantine | wc -l | tr -d ' ')"
+          echo "files in probe copy with quarantine: $marked of $total"
+          mkdir -p "$work/control.app/Contents/MacOS"
+          printf '#!/bin/sh\nexit 0\n' > "$work/control.app/Contents/MacOS/control"
+          chmod +x "$work/control.app/Contents/MacOS/control"
+          xattr -w com.apple.quarantine "$qval" "$work/control.app"
+          out="$(spctl --assess --type execute --verbose=4 "$work/control.app" 2>&1)"
+          rc=$?
+          echo "rejection control (unsigned bundle, expect non-zero): rc=$rc $(printf '%s' "$out" | tr '\n' ' ' | sed "s|$work|<work>|g")"
+          echo "DevToolsSecurity  : $(DevToolsSecurity -status 2>&1)"
+          hdiutil detach "$work/mnt" -force > "$work/detach.log" 2>&1
+          echo "detach rc=$?"
+          exit 0
