@@ -1546,15 +1546,22 @@ def cmd_review_prompt(args):
         lines.extend("  " + b for b in _inv)
     lines.append("")
     lines.append("리뷰 형식: [문제점] [논쟁점] [다음 단계 조언] — 각 지적에 파일:라인 또는 구체 근거.")
-    lines.append("근거 없는 인상비평·칭찬만 하는 리뷰 금지. 결함을 찾는 것이 직무다.")
+    # 작업 지침 R5·R8: 요구마다 답하고, 정확성 빈틈만 보고하고, 같은 종류가 되풀이되면 방법을 바꾸게 한다.
+    lines.append("요구사항마다 '충족' 또는 '미충족'으로 답하고 근거를 붙인다. 요구사항은 위의 평가 기준이고, "
+                 "평가 기준이 없으면 과업에 적힌 내용이다.")
+    lines.append("지적은 정확성에 영향을 주는 빈틈(요구 미충족·틀린 결과·데이터 손실·보안 구멍·크래시)만 보고하고, "
+                 "문체·표현 지적은 하지 않는다.")
+    lines.append("빈틈이 없으면 없다고 답한다. 근거 없는 인상 평가나 칭찬만 적은 답은 리뷰가 아니다.")
+    lines.append("같은 종류의 지적이 라운드마다 되풀이되면 그 사실을 말하고, 패치를 하나 더 얹는 대신 접근 방식을 "
+                 "바꾸는 안을 낸다.")
     # ★전환 게이트 §9-7-2 부수 2: 라운드 목표는 고정 향상률이 아니라 "잠근 합격 기준"이다
     # (운영계약 §7-1 통과 조건 · §7-6 고정 향상률 문구 전면 금지). 점수(0-100)는 §6-4가
     # 금지한다 — 평균·다수결 affordance 차단. 이 줄은 라운드 무관하게 항상 주입된다.
     lines.append("통과 조건: **잠근 합격 기준의 미달 항목 0** — 점수(0-100)·고정 향상률 목표는 금지. "
                  "판정은 verdict enum(ACCEPT|REVISE|BLOCK|ESCALATE) + evidence(file:line)로만 한다.")
     if rnd and rnd > 1:
-        lines.append("라운드 %d: 직전 산출물을 해당 분야 최고 전문가 관점으로 재귀적 개선 관점에서 "
-                     "평가한다(단순 코드수정 금지). 이 라운드의 종결 조건도 위 통과 조건과 같다." % rnd)
+        lines.append("라운드 %d: 직전 지적이 해결됐는지 확인하고, 수정에서 새로 생긴 정확성 문제를 본다. "
+                     "이 라운드의 종결 조건도 위 통과 조건과 같다." % rnd)
     # ★A8(2026-09-04 CEO 지시 · dept-1 상신): verdict 의 **파일 정본화**를 의뢰문이 강제한다.
     #   round-log 가 리뷰어 행에 `--verdict-json <파일>` 을 요구하는 것과 짝이며, 좌석 큐·화면
     #   캡처만 남아 판정 근거가 휘발되는 경로를 닫는다. 평가자 표기는 `--reviewer`(gemini|codex)를
@@ -2000,7 +2007,7 @@ def _todo_lines_recipient(lines, recipient):
                      "추측하지 말고 파일을 만들지 말고 master 에 보고하라 — 이 티켓은 경로 없이 진행하는 것을 "
                      "허락하지 않는다." % (ref, why))
 
-def build_task_ticket(task, scope, success, to_role, rules, output_format=None, prereq_block="", dont=None, tier_hint=None, probes=None, task_id=None, liveness_note=None, recipient=None):
+def build_task_ticket(task, scope, success, to_role, rules, output_format=None, prereq_block="", dont=None, tier_hint=None, probes=None, task_id=None, liveness_note=None, recipient=None, inputs=None, check=None, evidence=None, stops_at=None, result_to=None, waits_for_owner=None):
     """위임 티켓 본문 생성. rules는 필수 — 호출자가 추출 성패를 알고 명시 주입한다
     (기본값 경유의 무경고 폴백 경로 제거 · self-test는 rules 주입으로 밀폐 검증).
     tier_hint(R2 1단계): 권장 실행 등급 정보 1줄(강제 아님·None이면 라인 부재 → byte-identical).
@@ -2014,7 +2021,10 @@ def build_task_ticket(task, scope, success, to_role, rules, output_format=None, 
     지정 시 머리 둘째 줄에 싣는다 — 수신자도 그 사실을 본다. None 이면 라인 부재 → byte-identical.
     recipient(0.14.56 #6 · CEO ruling ebe80812 §1): `--surface` 로 지정된 수신 좌석 `{surface, role|None, why}`.
     None(=`--surface` 없음)이면 todo 세 줄이 0.14.55 바이트 그대로다(`_todo_lines_issuer`). 지정 시 수신 좌석 생산자
-    두 줄과 우회 줄이다(`_todo_lines_recipient`)."""
+    두 줄과 우회 줄이다(`_todo_lines_recipient`).
+    inputs · check · evidence · stops_at · result_to · waits_for_owner(작업 지침 R4·R6·R7·R11): 넘겨받는 입력,
+    직접 돌릴 검사와 기대 결과, 보고에 담을 증거, 무인 실행의 정지 조건·결과를 보낼 곳·오너 확인을 기다릴 일.
+    값이 있을 때만 한 줄씩 싣고 끝 개행·공백은 뗀다. None·빈 값·공백뿐인 값이면 라인 부재 → byte-identical."""
     bullets = rules
     lines = []
     lines.append("[작업 위임 — 절대 강조 4규칙 포함 · work management 앵커]")
@@ -2032,6 +2042,12 @@ def build_task_ticket(task, scope, success, to_role, rules, output_format=None, 
         lines.append("산출 형식(이 형식·구조로 산출하라 — W8 4-part output-format): %s" % output_format)
     if tier_hint:
         lines.append("권장 실행 등급(정보·강제 아님 — 작업 난이도 참고용): %s" % tier_hint)
+    for label, value in (("넘겨받은 입력", inputs), ("확인 검사(명령과 기대 결과)", check),
+                         ("완료 보고에 담을 증거", evidence), ("무인 실행에서 멈추는 조건", stops_at),
+                         ("무인 실행의 결과를 보낼 곳", result_to),
+                         ("무인 실행에서 오너 확인을 기다릴 일", waits_for_owner)):
+        if value and value.strip():
+            lines.append("%s: %s" % (label, value.rstrip()))
     lines.append("")
     lines.append("절대 강조 4규칙 (WORKER_DIRECTIVE §3 — 모든 작업에 적용·위반 금지):")
     lines.extend("  " + b for b in bullets)
@@ -2548,7 +2564,9 @@ def cmd_task_prompt(args):
                                prereq_block=prereq, dont=getattr(args, "dont", None),
                                tier_hint=getattr(args, "tier", None),
                                probes=_split_csv(getattr(args, "probes", None)),
-                               task_id=task_id, liveness_note=liveness_note, recipient=recipient)
+                               task_id=task_id, liveness_note=liveness_note, recipient=recipient,
+                               **{k: getattr(args, k, None) for k in ("inputs", "check", "evidence", "stops_at",
+                                                                     "result_to", "waits_for_owner")})
     print(ticket if not extra else ticket + "\n" + "\n".join(extra))
     return 0
 
@@ -6509,6 +6527,24 @@ def main():
     tp.add_argument("--dont", default=None,
                     help="무접촉(do-not-touch) — 워커가 절대 수정·삭제·리팩터·포맷하지 말 "
                          "파일/영역(외과적 변경 음의 경계·4대 행동지침③). 미지정 시 티켓 byte-동일")
+    # 작업 지침 R4·R6·R7·R11 선택 플래그 — 지정할 때만 티켓에 한 줄. 필수 아님.
+    tp.add_argument("--inputs", default=None,
+                    help="넘겨받는 입력 — 설명이 아니라 그것 자체(파일 경로·원문 인용·오류 출력)와 미리 정한 선호. "
+                         "미지정·빈 값이면 티켓 byte-동일")
+    tp.add_argument("--check", default=None,
+                    help="받는 좌석이 직접 돌려 통과·실패를 읽을 검사와 기대 결과(예: '<명령> 이 rc 0'). "
+                         "미지정·빈 값이면 티켓 byte-동일")
+    tp.add_argument("--evidence", default=None,
+                    help="완료 보고에 담을 증거(예: 돌린 명령과 그 출력, 비교한 두 값). 티켓에 싣는 문구다 — 장부의 "
+                         "done 증거는 javis_task.py set-status 의 같은 이름 플래그가 받는다. 미지정·빈 값이면 티켓 byte-동일")
+    tp.add_argument("--stops-at", default=None,
+                    help="무인 실행(지켜보는 사람이 없는 실행)이 멈추는 조건(턴·비용·계정 한도 등). "
+                         "미지정·빈 값이면 티켓 byte-동일")
+    tp.add_argument("--result-to", default=None,
+                    help="무인 실행의 결과를 보낼 곳. 미지정·빈 값이면 티켓 byte-동일")
+    tp.add_argument("--waits-for-owner", default=None,
+                    help="무인 실행에서 오너 확인 전에는 하지 않을 일(되돌릴 수 없는 일 등). "
+                         "미지정·빈 값이면 티켓 byte-동일")
     tp.add_argument("--tier", default=None,
                     help="권장 실행 등급 정보 1줄 주입(trivial/standard/heavy — 강제 아님·R2 1단계·"
                          "javis_route suggested_node와 정합). 미지정 시 티켓 byte-동일")

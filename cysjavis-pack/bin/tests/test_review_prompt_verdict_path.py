@@ -32,6 +32,7 @@
 """
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -315,6 +316,58 @@ try:
     check("20b 판정 파일이 있으면 리뷰어 행이 기록된다(라운드 종결)",
           r_ok.returncode == 0 and "| 3 | codex |" in _ledger_txt and "ACCEPT" in _ledger_txt,
           repr((r_ok.returncode, r_ok.stderr[-300:], _ledger_txt[-300:])))
+
+    # ㉑ 작업 지침 R5·R8 — 요구마다 충족/미충족 · 정확성 빈틈만(문체 제외) · 같은 종류가 되풀이되면 접근 방식 변경.
+    #   밀어붙이는 두 문장은 없다. 라운드·평가자·앵커 역할·평가 기준 유무와 무관하게 같은 세 가지가 실린다.
+    def run_g(extra, enc=None):
+        env = dict(os.environ)
+        env["CYS_PACK_DIR"] = pack_a
+        for k in ("JAVIS_PACK_DIR", "AITERM_PACK_DIR", "AITERM_JARVIS_DIR"):
+            env.pop(k, None)
+        env["JAVIS_ROOT"] = pack_a
+        env["PYTHONPATH"] = BIN
+        env["PATH"] = ""
+        if enc:
+            env["PYTHONIOENCODING"] = enc
+        return subprocess.run([PY, ORC, "review-prompt", "--task", "G21", "--scope", "bin/x.py"] + extra,
+                              capture_output=True, text=True, encoding="utf-8", timeout=90, env=env)
+
+    NEW_POINTS = (("충족·미충족", "'충족' 또는 '미충족'"), ("정확성만", "정확성에 영향을 주는"),
+                  ("문체 제외", "문체·표현 지적은 하지 않는다"), ("되풀이", "같은 종류의 지적"),
+                  ("접근 변경", "접근 방식을 바꾸는"))
+    OLD_LINES = ("결함을 찾는 것이 직무다", "칭찬만 하는 리뷰 금지", "최고 전문가", "재귀적 개선")
+    for label, extra in (("r1", ["--reviewer", "codex"]),
+                         ("r3", ["--reviewer", "gemini", "--round", "3"]),
+                         ("reviewer2", ["--reviewer-role", "reviewer2", "--round", "2"]),
+                         ("success", ["--success", "SC-ZZZ", "--round", "1"])):
+        rr = run_g(extra)
+        rows = rr.stdout.split("\n")
+        for name, tok in NEW_POINTS:
+            check("21 %s: %s (정확히 1번)" % (label, name), rr.returncode == 0 and rr.stdout.count(tok) == 1,
+                  "rc=%s n=%d" % (rr.returncode, rr.stdout.count(tok)))
+        check("21 %s: 밀어붙이는 옛 문장 0" % label, not [t for t in OLD_LINES if t in rr.stdout],
+              repr([t for t in OLD_LINES if t in rr.stdout]))
+        fmt = next((i for i, ln in enumerate(rows) if ln.startswith("리뷰 형식:")), -1)
+        gate = next((i for i, ln in enumerate(rows) if ln.startswith("통과 조건:")), -1)
+        block = rows[fmt + 1:gate] if 0 <= fmt < gate else []
+        check("21 %s: 세 가지는 '리뷰 형식'과 '통과 조건' 사이" % label,
+              all(any(tok in ln for ln in block) for _n, tok in NEW_POINTS), repr(block))
+        later = [ln for ln in rows if ln.startswith("라운드 ")]
+        if "--round" in extra and extra[extra.index("--round") + 1] != "1":
+            n = extra[extra.index("--round") + 1]
+            check("21 %s: 라운드 %s 줄 1개 · 평문 · 종결 조건 유지" % (label, n),
+                  len(later) == 1 and later[0].startswith("라운드 %s: 직전 지적이 해결됐는지" % n)
+                  and "종결 조건도 위 통과 조건과 같다" in later[0], repr(later))
+        else:
+            check("21 %s: 1라운드에는 라운드 줄 없음" % label, later == [], repr(later))
+        plain = block + later
+        marks = [m for m in ("*", "★", "⚠", "⛔", "절대") if any(m in ln for ln in plain)]
+        caps = [w for ln in plain for w in re.findall(r"\b[A-Z]{2,}\b", ln)]
+        check("21 %s: 새 문장에 강조 표시 0(별표·경고 기호·'절대'·대문자 낱말)" % label,
+              bool(block) and not marks and not caps, repr((marks, caps)))
+    rw = run_g(["--round", "2"], enc="cp1252")
+    check("21 cp1252 파이프에서도 rc 0 · 새 문장 UTF-8", rw.returncode == 0
+          and all(tok in rw.stdout for _n, tok in NEW_POINTS), repr((rw.returncode, rw.stderr[-200:])))
 finally:
     shutil.rmtree(root, ignore_errors=True)
 

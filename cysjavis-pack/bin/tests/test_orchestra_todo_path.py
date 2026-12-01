@@ -487,6 +487,143 @@ r_h = subprocess.run([PY, ORCH, "task-prompt", "--help"], capture_output=True, t
 check("X7 task-prompt --help 에 <lane>/surface:N 형식", r_h.returncode == 0 and "<lane>/surface:N" in r_h.stdout,
       "rc=%s" % r_h.returncode)
 
+# ── G. 작업 지침 선택 플래그(R4·R6·R7·R11) — 주면 그 줄 하나만 늘고, 안 주면 티켓 바이트가 그대로다 ──────────────
+GUIDE = (  # (build_task_ticket 인자, task-prompt 플래그, 티켓 줄 머리)
+    ("inputs", "--inputs", "넘겨받은 입력: "),
+    ("check", "--check", "확인 검사(명령과 기대 결과): "),
+    ("evidence", "--evidence", "완료 보고에 담을 증거: "),
+    ("stops_at", "--stops-at", "무인 실행에서 멈추는 조건: "),
+    ("result_to", "--result-to", "무인 실행의 결과를 보낼 곳: "),
+    ("waits_for_owner", "--waits-for-owner", "무인 실행에서 오너 확인을 기다릴 일: "),
+)
+OLD_PARAMS = ["task", "scope", "success", "to_role", "rules", "output_format", "prereq_block", "dont", "tier_hint",
+              "probes", "task_id", "liveness_note", "recipient"]
+NEW_PARAMS = [k for k, _f, _h in GUIDE]
+
+
+def added_lines(base, new):
+    """new 가 base 에 줄을 끼워 넣기만 한 것이면 끼운 줄 목록, 아니면 None(바뀌거나 사라진 줄이 있다)."""
+    b, n = base.split("\n"), new.split("\n")
+    out, i = [], 0
+    for ln in n:
+        if i < len(b) and ln == b[i]:
+            i += 1
+        else:
+            out.append(ln)
+    return out if i == len(b) else None
+
+
+g_base = ticket("worker")
+for key, _flag, label in GUIDE:
+    value = "V-%s /tmp/x.log" % key
+    t = ticket("worker", **{key: value})
+    extra = added_lines(g_base, t)
+    check("G1 %s → 그 줄 하나만 늘어난다" % key, extra == [label + value], repr(extra if extra is not None else t[:300]))
+    rows = t.split("\n")
+    at = rows.index(label + value) if label + value in rows else -1
+    rules_at = next((i for i, ln in enumerate(rows) if ln.startswith("절대 강조 4규칙 (")), -1)
+    check("G1 %s 줄은 4규칙 블록보다 앞(작업 설명 부)" % key, 0 < at < rules_at - 1, "at=%s rules=%s" % (at, rules_at))
+    rcp = {"surface": 7, "role": "worker"}
+    check("G1 %s — --surface 형식 티켓에서도 그 줄 하나만" % key,
+          added_lines(ticket("worker", recipient=rcp), ticket("worker", recipient=rcp, **{key: value}))
+          == [label + value])
+
+all_kw = {k: "V-" + k for k in NEW_PARAMS}
+want_all = [label + "V-" + key for key, _f, label in GUIDE]
+check("G2 여섯 개를 함께 주면 여섯 줄이 정해진 순서로", added_lines(g_base, ticket("worker", **all_kw)) == want_all,
+      repr(added_lines(g_base, ticket("worker", **all_kw))))
+check("G2 인자 순서를 뒤집어 줘도 같은 티켓",
+      ticket("worker", **dict(reversed(list(all_kw.items())))) == ticket("worker", **all_kw)
+      and ticket("worker", **all_kw) != g_base)
+
+# G3·G4 — 빈 값·공백뿐인 값·끝 개행
+for blank in (None, "", "   ", "\n", " \r\n\t"):
+    check("G3 여섯 개 모두 %r → 플래그 없는 티켓과 바이트 동일" % blank,
+          ticket("worker", **{k: blank for k in NEW_PARAMS}) == g_base)
+for key, _flag, label in GUIDE:
+    check("G4 %s 값의 끝 개행·공백은 빈 줄을 만들지 않는다" % key,
+          ticket("worker", **{key: "v\n"}) == ticket("worker", **{key: "v"})
+          and ticket("worker", **{key: "v  \r\n\n"}) == ticket("worker", **{key: "v"})
+          and added_lines(g_base, ticket("worker", **{key: "v\n"})) == [label + "v"])
+multi = "첫 줄\n  둘째 줄(들여쓰기 보존)"
+check("G4 여러 줄 값은 속을 그대로 싣는다(오류 출력·원문)",
+      added_lines(g_base, ticket("worker", inputs=multi)) == ["넘겨받은 입력: 첫 줄", "  둘째 줄(들여쓰기 보존)"])
+check("G4 플래그 없는 티켓은 개행으로 끝나지 않는다(종전 그대로)", not g_base.endswith("\n"))
+
+# G5 — 인자 순서: 새 인자는 맨 뒤에만 붙는다(종전 위치 인자 호출이 같은 티켓을 낸다)
+import inspect  # noqa: E402
+import re  # noqa: E402
+params = list(inspect.signature(orch.build_task_ticket).parameters)
+check("G5 종전 인자 13개의 순서 그대로 · 새 인자는 그 뒤", params == OLD_PARAMS + NEW_PARAMS, repr(params))
+old_values = ["T", "S", "C", "worker", orch.FALLBACK_RULES, "F", "P-BLOCK", "D", "heavy", ["submit"], "t-1", "L",
+              {"surface": 7, "role": "worker"}]
+check("G5 종전 위치 인자 전부 = 이름 인자 호출과 같은 티켓(새 줄 0)",
+      orch.build_task_ticket(*old_values) == orch.build_task_ticket(**dict(zip(OLD_PARAMS, old_values)))
+      and not any(h in orch.build_task_ticket(*old_values) for _k, _f, h in GUIDE))
+
+# G6 — 새 인자를 None·빈 값으로 넘겨도 0.14.55 골든 바이트 그대로
+if os.sep == "/":
+    with pack_env(GOLDEN_PACK), mock.patch("time.strftime", side_effect=_fixed_date):
+        for role, (fname, _pin) in GOLDEN.items():
+            with open(os.path.join(SELF, "fixtures", fname), "rb") as f:
+                exp = f.read()
+            for blank in (None, ""):
+                try:
+                    cur = orch.build_task_ticket("T-PIN", "S-PIN", "C-PIN", role, rules=orch.FALLBACK_RULES,
+                                                 **{k: blank for k in NEW_PARAMS}).encode("utf-8")
+                except TypeError as e:
+                    cur = str(e).encode("utf-8")
+                check("G6 새 인자 %r → 골든과 바이트 동일(%s)" % (blank, role), golden_mismatch(cur, exp) is None)
+
+
+# G7 — CLI: 플래그가 티켓에 실리고, 순서·빈 값이 결과를 바꾸지 않는다
+def run_cli(*extra, **env_extra):
+    return subprocess.run([PY, ORCH, "task-prompt", "--task", "T", "--scope", "S", "--success", "C",
+                           "--no-survival-gate"] + list(extra), capture_output=True, text=True, encoding="utf-8",
+                          env=dict(env, **env_extra), timeout=60)
+
+
+c_base = run_cli()
+pairs = [[flag, "V-" + key] for key, flag, _h in GUIDE]
+c_fwd = run_cli(*[a for p in pairs for a in p])
+c_rev = run_cli(*[a for p in reversed(pairs) for a in p])
+check("G7 CLI 여섯 플래그 → 여섯 줄만 늘어난다",
+      c_base.returncode == 0 and c_fwd.returncode == 0 and added_lines(c_base.stdout, c_fwd.stdout) == want_all,
+      "rc=%s se=%r" % (c_fwd.returncode, c_fwd.stderr[-200:]))
+check("G7 CLI 플래그 순서를 바꿔도 stdout 바이트 동일", c_rev.returncode == 0 and c_rev.stdout == c_fwd.stdout)
+for key, flag, label in GUIDE:
+    one = run_cli(flag, "V-" + key)
+    check("G7 CLI %s 하나 → 그 줄 하나만" % flag,
+          one.returncode == 0 and added_lines(c_base.stdout, one.stdout) == [label + "V-" + key],
+          "rc=%s se=%r" % (one.returncode, one.stderr[-160:]))
+    for blank in ("", "  ", "\n"):
+        empty = run_cli(flag, blank)
+        check("G7 CLI %s %r → 플래그 없는 stdout 과 바이트 동일" % (flag, blank),
+              empty.returncode == 0 and empty.stdout == c_base.stdout, "rc=%s" % empty.returncode)
+
+# G8 — 새 플래그가 종전에 통하던 줄임 표기를 모호하게 만들지 않는다(argparse 접두 해소)
+OLD_FLAGS = ["--help", "--task", "--scope", "--success", "--to", "--surface", "--output-format", "--requires-skills",
+             "--related-memory", "--manifest", "--phase", "--dont", "--tier", "--probes", "--task-id", "--repair",
+             "--merge", "--owner-token", "--owner-token-path", "--no-survival-gate", "--graph", "--node"]
+usage = run_cli("--help").stdout.split("\n\n", 1)[0]
+have = set(re.findall(r"(?<![\w-])--[a-z][a-z-]*", usage)) | {"--help"}
+check("G8 task-prompt 옵션 = 종전 + 새 여섯", have == set(OLD_FLAGS) | {f for _k, f, _h in GUIDE},
+      repr(sorted(have ^ (set(OLD_FLAGS) | {f for _k, f, _h in GUIDE}))))
+broken = []
+for old in OLD_FLAGS:
+    for n in range(3, len(old)):
+        prefix = old[:n]
+        if [o for o in OLD_FLAGS if o.startswith(prefix)] == [old] and \
+                any(f.startswith(prefix) for _k, f, _h in GUIDE):
+            broken.append(prefix)
+check("G8 종전에 하나로 해소되던 줄임 표기가 그대로", not broken, repr(broken))
+
+# G9 — Windows 서구 코드 페이지 파이프(cp1252): 새 줄이 있어도 죽지 않는다(출력은 UTF-8 고정)
+c_win = run_cli(*[a for p in pairs for a in p], PYTHONIOENCODING="cp1252")
+check("G9 PYTHONIOENCODING=cp1252 에서도 rc 0 · 새 줄 UTF-8",
+      c_win.returncode == 0 and all(w in c_win.stdout for w in want_all), "rc=%s se=%r" % (c_win.returncode,
+                                                                                    c_win.stderr[-200:]))
+
 print("\n=== %d/%d PASS ===" % (checked[0] - len(fails), checked[0]))
 if fails:
     print("FAIL: %s" % fails, file=sys.stderr)
