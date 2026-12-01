@@ -90,6 +90,11 @@ enum Command {
     /// List surfaces
     List,
     /// Inject text into a surface's stdin (no trailing newline; follow with send-key Return)
+    ///
+    /// On an AGENT seat a plain send types nothing yet: the text is HELD for up to 60 s until a `send-key Return` from
+    /// the same caller (same --socket), and this command prints `HELD ...` instead of `OK`. Press that Return, or use
+    /// --queued instead (one or the other). Without it the text is NOT delivered; it is kept and shown by
+    /// `cys queue list --held --full`. A shell seat is typed into at once, as before.
     Send {
         #[arg(long)]
         surface: Option<String>,
@@ -1041,6 +1046,10 @@ enum QueueAction {
         /// 에 `expired:true`, 텍스트 행은 age 열이 `exp:<age>s` 다.
         #[arg(long)]
         expired: bool,
+        /// Show held bodies instead of the queue: plain sends still waiting for their Return, and those kept after they
+        /// were not delivered (newest first; --full prints the text)
+        #[arg(long, conflicts_with = "expired")]
+        held: bool,
     },
     /// Drop all undelivered queued messages for a surface
     Clear { surface: String },
@@ -4073,12 +4082,103 @@ fn decisions_screen(day: &str, path: &std::path::Path, lines: &[String], total: 
 /// (one job carries body and CR). An old daemon has no such keys and keeps printing `OK`. No approval narrowing applies
 /// to that ticket, so the aux line names only the TTL.
 fn send_result_lines(queued: bool, r: &Value, tag: &str) -> (Option<String>, String) {
+    // ★(0153 SEND-HELD) a body the daemon holds has not been typed or queued: never `OK`.
+    if r["held"].as_str() == Some("awaiting_submit") {
+        return (None, format!("{}{tag}", held_send_line(r)));
+    }
     if !(queued || r["queued"].as_bool() == Some(true)) {
         return (None, format!("OK{tag}"));
     }
     let aux = (r["converted"].as_str() == Some("one_job") && r["return_absorb"].as_bool() == Some(true))
         .then(|| plain_absorb_aux_line(r["return_absorb_secs"].as_u64().unwrap_or(0), None));
     (aux, format!("QUEUED (depth {}){}{tag}", r["depth"], queue_durable_suffix(r)))
+}
+
+/// ★(0153 SEND-HELD) The stdout line of a held `cys send` (pure): what happened, the window, the two ways to deliver and
+/// where the text goes otherwise. One line, first word `HELD`, and never the upper-case word the queued line starts with
+/// (`javis_review_send.py` reads that word in this stdout as "queued by the daemon").
+fn held_send_line(r: &Value) -> String {
+    let rid = r["request_id"].as_str().unwrap_or("?");
+    let surface = r["surface_id"].as_u64().map(surface_ref).unwrap_or_else(|| "?".into());
+    let secs = r["window_ms"].as_u64().unwrap_or(0) / 1000;
+    let replaced = r["superseded"]
+        .as_str()
+        .map(|old| format!(" It replaced your held request {old}, which is kept."))
+        .unwrap_or_default();
+    // A daemon older than this CLI holds the body and discards it: promise the record only when the reply says so.
+    let fate = if r["keeps_undelivered"].as_bool() == Some(true) {
+        "the text is kept: cys queue list --held --full"
+    } else {
+        "this daemon (older than this cys) discards the text, so keep your own copy"
+    };
+    format!(
+        "HELD (not typed, not delivered yet) request {rid} on {surface}: press Return from the same caller within \
+         {secs} s - cys send-key --surface {surface} Return - or send it again with --queued instead (one or the other). \
+         With neither it is NOT delivered; {fate}.{replaced}"
+    )
+}
+
+/// ★(0153 SEND-HELD) The stdout line of a `send-key Return` that submitted none of a held body the daemon named (pure);
+/// `None` = an ordinary reply, printed as before. The key itself was typed (or queued) exactly as before.
+fn send_key_unbound_line(r: &Value, sid: u64, tag: &str) -> Option<String> {
+    let u = r.get("held_unbound")?;
+    let rid = u["request_id"].as_str().unwrap_or("?");
+    let whose = if u["own_caller"].as_bool() == Some(true) { "your" } else { "another caller's" };
+    let key = if r["queued"].as_bool() == Some(true) {
+        format!("a bare Return is waiting in the queue (queue depth {})", r["depth"])
+    } else {
+        "Return typed".to_string()
+    };
+    let why = match u["state"].as_str().unwrap_or("?") {
+        "waiting" => "it is still held for its own caller's Return".to_string(),
+        "expired" => "its window had closed; it was not delivered, and pressing Return again will not send it".to_string(),
+        other => format!("it was not delivered ({other}), and pressing Return again will not send it"),
+    };
+    Some(format!(
+        "KEY-ONLY {key} on {}: {whose} held text, request {rid}, was NOT submitted by it - {why}. \
+         See: cys queue list --held --full{tag}",
+        surface_ref(sid)
+    ))
+}
+
+/// ★(0153 SEND-HELD) One row of `cys queue list --held`: id, seat, state, caller, age, length, preview (tab-separated).
+fn held_list_row(e: &Value) -> String {
+    let cell = |k: &str| e[k].as_str().unwrap_or("-").replace(['\t', '\n', '\r'], " ");
+    format!(
+        "{}\t{}\t{}\t{}\t{}s\t{}\t{}",
+        cell("id"),
+        cell("surface_ref"),
+        cell("state"),
+        cell("from"),
+        e["age_secs"].as_u64().unwrap_or(0),
+        e["chars"].as_u64().map(|n| n.to_string()).unwrap_or_else(|| "-".into()),
+        cell("preview")
+    )
+}
+
+/// ★(0153 SEND-HELD) Print the held view. A daemon older than this CLI ignores `held` and answers with queue rows: the
+/// missing `held:true` is an error, never shown as the held list.
+fn held_list_print(r: &Value, as_json: bool, full: bool) -> Result<(), String> {
+    if r["held"].as_bool() != Some(true) {
+        return Err("this daemon cannot list held bodies (it is older than this cys)".into());
+    }
+    let entries = r["entries"].as_array().cloned().unwrap_or_default();
+    if as_json {
+        println!("{}", Value::Array(entries));
+        return Ok(());
+    }
+    if entries.is_empty() {
+        println!("(no held text)");
+    }
+    for e in entries {
+        println!("{}", held_list_row(&e));
+        if full {
+            for line in queue_list_full_block(&e) {
+                println!("{line}");
+            }
+        }
+    }
+    Ok(())
 }
 
 /// ★B3 `cys send` 본문의 큐 1회 전환 판정(순수) — send-key 와 같은 근거·같은 보수성.
@@ -6502,9 +6602,12 @@ fn run(command: Command) -> i32 {
                 let mut any_fallback = false;
                 // ★(0.14.42 · A2) 흡수도 같다 — 'OK' 를 덧붙이면 직접 제출로 오독한다(rc 는 0).
                 let mut any_absorbed = false;
+                // ★(0153 SEND-HELD) a Return that submitted none of a held body is no `OK` either.
+                let mut any_unbound = false;
                 for sid in sids {
                     let mut sid_fallback = false;
                     let mut sid_absorbed = false;
+                    let mut sid_unbound = false;
                     let tag = if multi { format!(" → surface:{sid}") } else { String::new() };
                     for key in &keys {
                         let r = match request(
@@ -6542,6 +6645,12 @@ fn run(command: Command) -> i32 {
                                     alert_prose(&line); // ★TOAST
                                 }
                                 warn_if_daemon_paused();
+                                if let Some(unbound) = send_key_unbound_line(&r2, sid, &tag) {
+                                    println!("{unbound}");
+                                    sid_unbound = true;
+                                    any_unbound = true;
+                                    continue;
+                                }
                                 println!("QUEUED (depth {depth}){}", queue_durable_suffix(&r2));
                                 sid_fallback = true;
                                 any_fallback = true;
@@ -6553,6 +6662,12 @@ fn run(command: Command) -> i32 {
                             report_return_absorbed(&r, &tag);
                             sid_absorbed = true;
                             any_absorbed = true;
+                            continue;
+                        }
+                        if let Some(unbound) = send_key_unbound_line(&r, sid, &tag) {
+                            println!("{unbound}");
+                            sid_unbound = true;
+                            any_unbound = true;
                             continue;
                         }
                         if queued {
@@ -6570,11 +6685,11 @@ fn run(command: Command) -> i32 {
                             }
                         }
                     }
-                    if multi && !sid_fallback && !sid_absorbed {
+                    if multi && !sid_fallback && !sid_absorbed && !sid_unbound {
                         println!("OK → surface:{sid}");
                     }
                 }
-                if !multi && !queued && !any_fallback && !any_absorbed {
+                if !multi && !queued && !any_fallback && !any_absorbed && !any_unbound {
                     println!("OK");
                 }
                 Ok(())
@@ -6709,7 +6824,16 @@ fn run(command: Command) -> i32 {
 
         Command::Queue { action } => {
             return match action {
-                QueueAction::List { surface, json: as_json, full, expired } => parse_explicit_surface(&surface)
+                // ★(0153 SEND-HELD) the held-body view is its own arm; the queue rows below are unchanged.
+                QueueAction::List { surface, json: as_json, full, held: true, .. } => parse_explicit_surface(&surface)
+                    .and_then(|sid| request("queue.list", json!({"surface_id": sid, "held": true, "full": full})))
+                    .and_then(|r| held_list_print(&r, as_json, full))
+                    .map(|()| 0)
+                    .unwrap_or_else(|e| {
+                        eprintln!("error: {e}");
+                        1
+                    }),
+                QueueAction::List { surface, json: as_json, full, expired, held: false } => parse_explicit_surface(&surface)
                     .and_then(|sid| {
                         request(
                             "queue.list",
@@ -60836,4 +60960,85 @@ mod e_modal_cli_tests {
         assert_eq!(calls[0]["params"]["queued"], json!(false));
     }
 
+}
+
+// ── 0153 SEND-HELD: what `cys send` / `send-key` / `queue list` say about a held body (RULING bar 1-4) ─────────────
+#[cfg(test)]
+mod held_0153_cli_tests {
+    use super::*;
+
+    fn held_reply() -> Value {
+        json!({"surface_id": 7, "sent": true, "request_id": "w1-2", "held": "awaiting_submit", "window_ms": 60_000,
+               "keeps_undelivered": true})
+    }
+
+    /// A held body is never answered `OK`: a distinct first word, the window, how to complete it, where it goes.
+    #[test]
+    fn a_held_reply_prints_held_with_the_way_to_complete_it() {
+        let (aux, line) = send_result_lines(false, &held_reply(), "");
+        assert!(aux.is_none(), "{aux:?}");
+        assert!(line.starts_with("HELD "), "the first word must not be OK: {line}");
+        for needle in ["not delivered", "w1-2", "60 s", "cys send-key --surface surface:7 Return", "--queued", "cys queue list --held --full"] {
+            assert!(line.contains(needle), "missing {needle:?}: {line}");
+        }
+        assert!(!line.contains("QUEUED"), "javis_review_send.py reads `QUEUED` in this stdout as delivered-by-queue: {line}");
+        assert!(!line.contains('\n'), "one line: {line}");
+        let mut replaced = held_reply();
+        replaced["superseded"] = json!("w1-1");
+        let (_, line) = send_result_lines(false, &replaced, " → surface:7");
+        assert!(line.contains("w1-1") && line.ends_with(" → surface:7"), "{line}");
+        // An older daemon (0.15.2) holds the body and discards it at expiry: its reply has no `keeps_undelivered`, so
+        // nothing may claim the text is kept.
+        let mut old = held_reply();
+        old.as_object_mut().expect("object").remove("keeps_undelivered");
+        let (_, line) = send_result_lines(false, &old, "");
+        assert!(line.starts_with("HELD ") && line.contains("discards") && line.contains("--queued"), "{line}");
+        assert!(!line.contains("queue list --held") && !line.contains("is kept"), "an older daemon keeps nothing: {line}");
+        // Control: the answers that were right stay byte-identical.
+        assert_eq!(send_result_lines(false, &json!({"surface_id": 7, "sent": true}), "").1, "OK");
+        assert!(send_result_lines(true, &json!({"surface_id": 7, "queued": true, "depth": 1}), "").1.starts_with("QUEUED (depth 1)"));
+    }
+
+    /// A Return that submitted no held text says so instead of `OK` / `QUEUED`.
+    #[test]
+    fn a_return_that_owes_a_held_body_does_not_print_ok() {
+        let unbound = |state: &str, own: bool| json!({"surface_id": 7, "sent": true, "held_unbound": {"request_id": "w1-2", "state": state, "own_caller": own}});
+        for (state, own) in [("expired", true), ("waiting", false), ("expired", false), ("seat_closed", true)] {
+            let line = send_key_unbound_line(&unbound(state, own), 7, "").unwrap_or_default();
+            assert!(line.starts_with("KEY-ONLY "), "{state}/{own}: {line:?}");
+            for needle in ["Return", "NOT submitted", "w1-2", "cys queue list --held --full"] {
+                assert!(line.contains(needle), "{state}/{own} missing {needle:?}: {line}");
+            }
+            assert!(!line.contains("QUEUED") && !line.contains('\n'), "{line}");
+        }
+        let mut queued = unbound("expired", true);
+        queued["queued"] = json!(true);
+        queued["depth"] = json!(3);
+        let line = send_key_unbound_line(&queued, 7, " → surface:7").unwrap_or_default();
+        assert!(line.starts_with("KEY-ONLY ") && line.contains("queue depth 3") && line.ends_with(" → surface:7"), "{line:?}");
+        assert!(send_key_unbound_line(&json!({"surface_id": 7, "sent": true}), 7, "").is_none(), "an ordinary Return is unchanged");
+        // Wiring: the send-key arm prints it and then suppresses its closing OK.
+        let src = include_str!("cys.rs");
+        let arm = src.split("Command::SendKey { surface, to, queued, keys").nth(1).expect("SendKey");
+        let arm = arm.split("Command::SetStatus").next().unwrap();
+        assert!(arm.contains("send_key_unbound_line(") && arm.contains("!any_unbound") && arm.contains("!sid_unbound"), "KEY-ONLY suppresses OK");
+    }
+
+    /// `cys send --help` says what happens to a plain send, and `queue list` can show held bodies.
+    #[test]
+    fn the_help_says_what_a_plain_send_does_and_the_list_has_a_held_view() {
+        use clap::{CommandFactory, Parser};
+        let mut cmd = <Cli as CommandFactory>::command();
+        let long = cmd.find_subcommand_mut("send").expect("send").render_long_help().to_string();
+        for needle in ["HELD", "60 s", "send-key", "--queued", "cys queue list --held"] {
+            assert!(long.contains(needle), "send --help lacks {needle:?}:\n{long}");
+        }
+        for args in [vec!["cys", "queue", "list", "--held"], vec!["cys", "queue", "list", "--held", "--full", "--surface", "surface:7"]] {
+            assert!(Cli::try_parse_from(&args).is_ok(), "{args:?}");
+        }
+        assert!(Cli::try_parse_from(["cys", "queue", "list", "--held", "--expired"]).is_err(), "two different views");
+        let row = held_list_row(&json!({"id": "w1-2", "surface_ref": "surface:7", "state": "expired", "from": "surface:3",
+                                        "age_secs": 65, "chars": 12, "preview": "a\tb\nc"}));
+        assert_eq!(row.split('\t').collect::<Vec<_>>(), ["w1-2", "surface:7", "expired", "surface:3", "65s", "12", "a b c"], "{row:?}");
+    }
 }

@@ -3681,40 +3681,143 @@ const BOUND_OUTCOME_UNKNOWN: &str = "bound_outcome_unknown";
 /// Explicit undelivered disposition of held bodies (never typed by it; a `bound_outcome_unknown` body may already have
 /// been typed by its own write, and its note says so): one event each. Internal signal
 /// only (owner rule 2026-10-12: queue-block signals stay, owner-visible display does not).
+/// ★(0153 SEND-HELD) An acknowledged body is never just dropped: before the event, each one joins the durable record WITH
+/// its text ([`store_held_line`] - `queue.list held:true` shows it) and is noted on the seat's table so a Return that
+/// binds nothing can name it. The event bus still carries no text (`kept` says whether the record file took it;
+/// `pending:true` = not yet, the line waits in memory).
 fn dispose_held_bodies(
     daemon: &Daemon,
-    sid: u64,
+    surface: &crate::state::Surface,
     bodies: Vec<crate::submit_assoc::HeldBody>,
     reason: &str,
     superseded_by: Option<&str>,
     now: std::time::Instant,
 ) {
+    if bodies.is_empty() {
+        return;
+    }
+    let sid = surface.id;
+    let role = surface.role.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let note = if reason == BOUND_OUTCOME_UNKNOWN {
         "This body was bound to its Return and written with it as one request, which stopped with an unknown outcome: part \
          or all of the body may have been typed and its Return may not have been. It is no longer held and will not be \
          typed again; read the seat before sending it again."
     } else {
         "A body sent without its own Return was held untyped and was not delivered; nothing was typed. \
-         Send it again with its Return (cys send then cys send-key Return within the window, or --queued)."
+         Its text is kept (cys queue list --held --full). Send it again with its Return (cys send then cys send-key \
+         Return within the window, or --queued)."
     };
     for b in bodies {
-        daemon.bus.publish(
-            "surface.submit_undelivered",
-            "surface",
-            Some(sid),
-            json!({
-                "surface_ref": cys::surface_ref(sid),
-                "request_id": b.request_id,
-                "reason": reason,
-                "superseded_by": superseded_by,
-                "held_ms": now.saturating_duration_since(b.received_at).as_millis() as u64,
-                "window_ms": crate::submit_assoc::LEGACY_ASSOCIATION_WINDOW_MS,
-                "chars": b.text.chars().count(),
-                "text_sha256": crate::delivery::digest_text(&b.text),
-                "note": note,
-            }),
-        );
+        let mut payload = json!({
+            "surface_ref": cys::surface_ref(sid),
+            "request_id": b.request_id,
+            "reason": reason,
+            "superseded_by": superseded_by,
+            "held_ms": now.saturating_duration_since(b.received_at).as_millis() as u64,
+            "window_ms": crate::submit_assoc::LEGACY_ASSOCIATION_WINDOW_MS,
+            "chars": b.text.chars().count(),
+            "text_sha256": crate::delivery::digest_text(&b.text),
+            "note": note,
+        });
+        let mut record = payload.clone();
+        record["surface_id"] = json!(sid);
+        record["role"] = json!(role);
+        record["from"] = json!(b.caller.label());
+        record["text"] = json!(b.text);
+        let kept = store_held_line(daemon, held_line(record));
+        surface.submit_assoc.lock().unwrap_or_else(|e| e.into_inner()).note_lost(&b, reason, now);
+        payload["kept"] = json!(kept);
+        if !kept {
+            payload["pending"] = json!(true);
+            payload["note"] = json!(format!("{note} {HELD_PENDING_NOTE}"));
+        }
+        daemon.bus.publish("surface.submit_undelivered", "surface", Some(sid), payload);
     }
+}
+
+/// ★(0153 SEND-HELD) A seat leaving the daemon (close or reap) disposes what it still held, so those bodies are recorded
+/// like any other undelivered one instead of disappearing with the seat.
+pub(crate) fn dispose_held_on_seat_close(daemon: &Daemon, surface: &crate::state::Surface) {
+    let held = surface.submit_assoc.lock().unwrap_or_else(|e| e.into_inner()).drain_all();
+    dispose_held_bodies(daemon, surface, held, "seat_closed", None, std::time::Instant::now());
+}
+
+/// ★(0153 SEND-HELD) What a Return that submitted nothing of a held body says about it (`None` = nothing owed). The
+/// caller is resolved outside the table lock (native process reads).
+fn held_unbound_note(
+    daemon: &Daemon,
+    surface: &crate::state::Surface,
+    verified_from: Option<u64>,
+    caller_pid: Option<u32>,
+    params: &Value,
+) -> Option<Value> {
+    let now = std::time::Instant::now();
+    if !surface.submit_assoc.lock().unwrap_or_else(|e| e.into_inner()).owes_a_note(now) {
+        return None;
+    }
+    let caller = submit_caller_key(daemon, verified_from, caller_pid, params);
+    let u = surface.submit_assoc.lock().unwrap_or_else(|e| e.into_inner()).unbound(caller.as_ref(), now)?;
+    Some(json!({"request_id": u.request_id, "state": u.state, "own_caller": u.own_caller}))
+}
+
+/// Newest held bodies listed by `queue.list held:true`.
+const HELD_LIST_MAX: usize = 200;
+
+/// ★(0153 SEND-HELD) `queue.list held:true`: every body still waiting for its Return, then the kept record of the ones
+/// that were not delivered, newest first - first those not yet written to the record file (`stored:false`). Read only;
+/// `full` adds the text.
+fn held_list_entries(daemon: &Daemon, filter_sid: Option<u64>, full: bool) -> Vec<Value> {
+    let preview = |t: &str| -> String { t.chars().take(80).map(|c| if c.is_control() { ' ' } else { c }).collect() };
+    let wall = crate::state::now_epoch();
+    let now = std::time::Instant::now();
+    let mut out: Vec<Value> = Vec::new();
+    let seats: Vec<Arc<crate::state::Surface>> = daemon.surfaces.lock().unwrap().values().cloned().collect();
+    for s in seats.iter().filter(|s| filter_sid.is_none_or(|f| f == s.id)) {
+        let role = s.role.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let t = s.submit_assoc.lock().unwrap_or_else(|e| e.into_inner());
+        for b in t.records() {
+            let mut row = json!({"id": b.request_id, "surface_id": s.id, "surface_ref": cys::surface_ref(s.id), "role": role,
+                "state": "waiting", "from": b.caller.label(), "age_secs": now.saturating_duration_since(b.received_at).as_secs(),
+                "chars": b.text.chars().count(), "preview": preview(&b.text)});
+            if full {
+                row["text"] = json!(b.text);
+            }
+            out.push(row);
+        }
+    }
+    let record_row = |v: &Value| -> Option<Value> {
+        let p = &v["payload"];
+        if filter_sid.is_some_and(|f| p["surface_id"].as_u64() != Some(f)) {
+            return None;
+        }
+        let text = p["text"].as_str();
+        let mut row = json!({"id": p["request_id"], "surface_id": p["surface_id"], "surface_ref": p["surface_ref"],
+            "role": p["role"], "state": p["reason"], "from": p["from"],
+            "age_secs": (wall - v["ts"].as_f64().unwrap_or(wall)).max(0.0) as u64, "chars": p["chars"],
+            "preview": text.map(preview).unwrap_or_else(|| "(text not kept across a daemon restart)".into())});
+        if full {
+            row["text"] = json!(text);
+        }
+        Some(row)
+    };
+    // held across the file read, so a line the tick is writing is listed once
+    let pending = daemon.held_undelivered_pending.lock().unwrap_or_else(|e| e.into_inner());
+    for mut row in pending.iter().rev().filter_map(&record_row) {
+        row["state"] = json!(format!("{} (not yet stored)", row["state"].as_str().unwrap_or("?")));
+        row["stored"] = json!(false);
+        out.push(row);
+    }
+    let path = crate::state::state_dir(&daemon.socket_path).join(crate::state::HELD_UNDELIVERED_LOG);
+    let mut kept: Vec<Value> = Vec::new();
+    for file in [path.with_extension("jsonl.1"), path] {
+        // by bytes: a line a crash cut inside a character hides only itself
+        let bytes = std::fs::read(file).unwrap_or_default();
+        kept.extend(bytes.split(|b| *b == b'\n').filter_map(|l| serde_json::from_slice::<Value>(l).ok()).filter_map(|v| record_row(&v)));
+    }
+    drop(pending);
+    out.extend(kept.into_iter().rev());
+    out.truncate(HELD_LIST_MAX);
+    out
 }
 
 /// Dispose this seat's held bodies whose window closed or whose agent changed.
@@ -3724,8 +3827,8 @@ pub(crate) fn sweep_held_submits_on(daemon: &Daemon, s: &crate::state::Surface, 
         let mut t = s.submit_assoc.lock().unwrap_or_else(|e| e.into_inner());
         (t.take_stale(epoch), t.expire(cutoff))
     });
-    dispose_held_bodies(daemon, s.id, stale, "agent_changed", None, now);
-    dispose_held_bodies(daemon, s.id, expired, "expired", None, now);
+    dispose_held_bodies(daemon, s, stale, "agent_changed", None, now);
+    dispose_held_bodies(daemon, s, expired, "expired", None, now);
 }
 
 /// Watchdog tick: sweep every seat that holds a body.
@@ -3751,9 +3854,9 @@ pub(crate) fn sync_held_bodies(daemon: &Daemon) {
             "chars": b.chars,
             "text_sha256": b.text_sha256,
             "note": "A body sent without its own Return was held untyped when the daemon restarted; it was not delivered and \
-                     nothing was typed. Send it again with its Return.",
+                     nothing was typed. Its text is not kept across a restart: send it again with its Return.",
         });
-        append_held_undelivered(&dir, &payload);
+        store_held_line(daemon, held_line(payload.clone()));
         daemon.bus.publish("surface.submit_undelivered", "surface", None, payload);
     }
     let surfaces: Vec<Arc<crate::state::Surface>> = daemon.surfaces.lock().unwrap().values().cloned().collect();
@@ -3773,6 +3876,18 @@ pub(crate) fn sync_held_bodies(daemon: &Daemon) {
             });
         }
     }
+    // ★(0153 SEND-HELD FIX 1) a line still pending is not stored yet: it stays named here, so a restart reports it
+    for l in daemon.held_undelivered_pending.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        let p = &l["payload"];
+        held.push(crate::state::PersistedHeldBody {
+            request_id: p["request_id"].as_str().unwrap_or_default().to_string(),
+            surface_id: p["surface_id"].as_u64().or_else(|| p["previous_surface_id"].as_u64()).unwrap_or(0),
+            role: p["role"].as_str().map(str::to_string),
+            held_at: l["ts"].as_f64().unwrap_or(wall) - p["held_ms"].as_f64().unwrap_or(0.0) / 1000.0,
+            chars: p["chars"].as_u64().unwrap_or(0) as usize,
+            text_sha256: p["text_sha256"].as_str().unwrap_or_default().to_string(),
+        });
+    }
     held.sort_by(|a, b| a.request_id.cmp(&b.request_id));
     let ids: Vec<String> = held.iter().map(|b| b.request_id.clone()).collect();
     let mut written = daemon.held_bodies_written.lock().unwrap_or_else(|e| e.into_inner());
@@ -3791,18 +3906,113 @@ pub(crate) fn sync_held_bodies(daemon: &Daemon) {
     }
 }
 
-/// Append one disposed held body to the durable evidence log (rotated once past 1 MiB; a failure is not fatal - the event
-/// was published).
-fn append_held_undelivered(dir: &std::path::Path, payload: &Value) {
-    use std::io::Write;
+const HELD_PENDING_NOTE: &str = "The record file could not be written yet: the text waits in memory (cys queue list \
+    --held --full shows it as not yet stored) and is retried; a daemon restart before it is written loses the text.";
+
+/// One line of the held record.
+fn held_line(payload: Value) -> Value {
+    json!({"ts": crate::state::now_epoch(), "event": "surface.submit_undelivered", "payload": payload})
+}
+
+/// ★(0153 SEND-HELD FIX 1) A line is not consumed until the record file holds it: it joins the pending set, the set is
+/// written oldest first, and what cannot be written waits there for the next tick ([`flush_held_pending`]). The set is
+/// bounded ([`crate::state::HELD_PENDING_MAX`], [`crate::state::HELD_PENDING_MAX_BYTES`]): past it the oldest lines are
+/// dropped, logged and named on the bus without their text. Nothing here ever types a body. `true` = this line is stored.
+fn store_held_line(daemon: &Daemon, line: Value) -> bool {
+    let size = |l: &Value| l.to_string().len();
+    let mut dropped: Vec<Value> = Vec::new();
+    let waiting = {
+        let mut q = daemon.held_undelivered_pending.lock().unwrap_or_else(|e| e.into_inner());
+        q.push_back(line);
+        write_held_pending(daemon, &mut q);
+        let mut bytes: usize = q.iter().map(size).sum();
+        while q.len() > 1 && (q.len() > crate::state::HELD_PENDING_MAX || bytes > crate::state::HELD_PENDING_MAX_BYTES) {
+            let Some(old) = q.pop_front() else { break };
+            bytes -= size(&old);
+            dropped.push(old);
+        }
+        q.len()
+    };
+    if waiting > 0 {
+        eprintln!("[cysd] submit-held: {} could not be written; {waiting} undelivered bodies wait in memory",
+                  crate::state::HELD_UNDELIVERED_LOG);
+    }
+    for old in dropped {
+        let mut p = old["payload"].clone();
+        if let Some(o) = p.as_object_mut() {
+            o.remove("text");
+        }
+        p["note"] = json!("The record file could not be written and too many bodies waited for it: this one's text is lost. \
+                           It was not delivered: send it again from your own copy.");
+        eprintln!("[cysd] submit-held: LOST the text of undelivered request {} ({} chars): {} cannot be written and the \
+                   pending set is full", p["request_id"], p["chars"], crate::state::HELD_UNDELIVERED_LOG);
+        let sid = p["surface_id"].as_u64();
+        daemon.bus.publish("surface.submit_undelivered_dropped", "surface", sid, p);
+    }
+    waiting == 0
+}
+
+/// Write the pending lines oldest first; stop at the first one the file does not take.
+fn write_held_pending(daemon: &Daemon, q: &mut std::collections::VecDeque<Value>) {
+    let dir = crate::state::state_dir(&daemon.socket_path);
+    while q.front().is_some_and(|l| append_held_line(&dir, l, std::fs::File::sync_data)) {
+        q.pop_front();
+    }
+}
+
+/// The tick's retry of the lines still pending.
+fn flush_held_pending(daemon: &Daemon) {
+    write_held_pending(daemon, &mut daemon.held_undelivered_pending.lock().unwrap_or_else(|e| e.into_inner()));
+}
+
+/// Append one line to the durable record (one `write_all` per line under one lock; owner-only on unix - it holds message
+/// text; rotated to `.1` past [`crate::state::HELD_RECORD_ROTATE_BYTES`]). A line an earlier crash cut off is closed with
+/// a newline first, so it never swallows this one. `false` = not recorded: the file is put back to its former length (a
+/// half-written or unsynced line would come twice on the retry) and the caller keeps the line. `sync` is
+/// `File::sync_data` in the daemon.
+pub(crate) fn append_held_line(dir: &std::path::Path, line: &Value, sync: fn(&std::fs::File) -> std::io::Result<()>) -> bool {
+    use std::io::{Read, Seek, Write};
+    static RECORD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = RECORD.lock().unwrap_or_else(|e| e.into_inner());
     let path = dir.join(crate::state::HELD_UNDELIVERED_LOG);
-    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 1 << 20) {
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > crate::state::HELD_RECORD_ROTATE_BYTES) {
         let _ = std::fs::rename(&path, path.with_extension("jsonl.1"));
     }
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = writeln!(f, "{}", json!({"ts": crate::state::now_epoch(), "event": "surface.submit_undelivered", "payload": payload}));
-        let _ = f.sync_data();
+    let mut text = format!("{line}\n");
+    let mut open = std::fs::OpenOptions::new();
+    open.create(true).read(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.mode(0o600);
     }
+    let Ok(mut f) = open.open(&path) else { return false };
+    #[cfg(unix)]
+    {
+        // a record an earlier release created keeps its old mode until this
+        use std::os::unix::fs::PermissionsExt;
+        if f.set_permissions(std::fs::Permissions::from_mode(0o600)).is_err() {
+            return false;
+        }
+    }
+    let Ok(before) = f.metadata().map(|m| m.len()) else { return false };
+    if before > 0 {
+        let mut last = [0u8; 1];
+        if f.seek(std::io::SeekFrom::End(-1)).and_then(|_| f.read_exact(&mut last)).is_err() {
+            return false;
+        }
+        if last[0] != b'\n' {
+            text.insert(0, '\n');
+        }
+    }
+    let done = f.write_all(text.as_bytes()).and_then(|()| sync(&f)).is_ok();
+    if !done {
+        // a second handle: on Windows an append-only handle cannot shorten the file
+        if let Ok(w) = std::fs::OpenOptions::new().write(true).open(&path) {
+            let _ = w.set_len(before);
+        }
+    }
+    done
 }
 
 pub(crate) fn sweep_held_submits(daemon: &Daemon) {
@@ -3811,6 +4021,7 @@ pub(crate) fn sweep_held_submits(daemon: &Daemon) {
     for s in seats {
         sweep_held_submits_on(daemon, &s, now);
     }
+    flush_held_pending(daemon); // ★(0153 SEND-HELD FIX 1) lines the record file did not take yet
     sync_held_bodies(daemon); // ★(0.14.52 · S-a C7e) expiries and agent changes leave the durable record too
 }
 
@@ -3908,8 +4119,12 @@ fn hold_direct_body(
         fence == DirectFence::Fenced,
     );
     let held = surface.submit_assoc.lock().unwrap_or_else(|e| e.into_inner()).hold(body);
+    let mut superseded: Option<String> = None;
     match held {
-        Ok(Some(old)) => dispose_held_bodies(daemon, sid, vec![old], "superseded", Some(&request_id), now),
+        Ok(Some(old)) => {
+            superseded = Some(old.request_id.clone());
+            dispose_held_bodies(daemon, surface, vec![old], "superseded", Some(&request_id), now)
+        }
         Ok(None) => {}
         Err(_) => {
             return err_response(
@@ -3931,11 +4146,14 @@ fn hold_direct_body(
                "window_ms": crate::submit_assoc::LEGACY_ASSOCIATION_WINDOW_MS}),
     );
     *surface.last_cmd_ack.lock().unwrap() = Some(crate::state::now_epoch());
-    ok_response(
-        id,
-        json!({"surface_id": sid, "sent": true, "request_id": request_id, "held": "awaiting_submit",
-               "window_ms": crate::submit_assoc::LEGACY_ASSOCIATION_WINDOW_MS}),
-    )
+    // `keeps_undelivered`: an older daemon holds and then discards, so a newer CLI promises the record only on this key.
+    let mut result = json!({"surface_id": sid, "sent": true, "request_id": request_id, "held": "awaiting_submit",
+                            "window_ms": crate::submit_assoc::LEGACY_ASSOCIATION_WINDOW_MS, "keeps_undelivered": true});
+    // ★(0153 SEND-HELD) the caller is told which of its bodies this one replaced (it is kept, not typed)
+    if let Some(old) = superseded {
+        result["superseded"] = json!(old);
+    }
+    ok_response(id, result)
 }
 
 /// Settlement of one direct agent write (design 4.5): bookkeeping only after the writer's terminal.
@@ -4069,12 +4287,12 @@ impl DirectSettle {
             }
             T::WrittenBody { .. } | T::WrittenSubmitted { .. } | T::PartialExact { .. } => {
                 if self.clear_first {
-                    dispose_held_bodies(daemon, self.sid, bodies, "cleared", None, now);
+                    dispose_held_bodies(daemon, s, bodies, "cleared", None, now);
                 }
             }
             T::PartialUnknown { .. } => {
                 let reason = if self.clear_first { "clear_outcome_unknown" } else { BOUND_OUTCOME_UNKNOWN };
-                dispose_held_bodies(daemon, self.sid, bodies, reason, None, now);
+                dispose_held_bodies(daemon, s, bodies, reason, None, now);
             }
         }
     }
@@ -4133,7 +4351,7 @@ fn restore_held_body(daemon: &Daemon, surface: &crate::state::Surface, body: cra
         })
     };
     if let Some((b, newer)) = refused {
-        dispose_held_bodies(daemon, surface.id, vec![b], "superseded", newer.as_deref(), std::time::Instant::now());
+        dispose_held_bodies(daemon, surface, vec![b], "superseded", newer.as_deref(), std::time::Instant::now());
     }
 }
 
@@ -7949,6 +8167,11 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     });
                 }
             }
+            // ★(0153 SEND-HELD) Nothing was bound: if a held body waits here or was lately lost, the reply of the paths
+            //   below names it, so this Return does not answer like a delivery. What is typed is unchanged.
+            let held_unbound = (bytes.as_slice() == b"\r" && surface.agent_meta.lock().unwrap().is_some())
+                .then(|| held_unbound_note(daemon, &surface, verified_from, caller_pid, &params))
+                .flatten();
             // ★(0.14.42 · A2 D3) 짝 Return 흡수 판정 — ACL 뒤(발신자는 자기 짝 Return 만 억제할 수
             //   있다) · queued 팔·타이핑 가드·D-12 **앞**. 흡수는 쓰기 1회를 억제만 한다(새 쓰기·적재 0).
             //   `pair_return` 은 신 CLI 의 단일 `send-key Return|Enter` 만 싣는다 — inject_text·cycle
@@ -8111,6 +8334,9 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     if let AbsorbVerdict::Miss(why) = verdict {
                         result["absorb_miss"] = json!(why.as_str());
                     }
+                }
+                if let Some(u) = &held_unbound {
+                    result["held_unbound"] = u.clone();
                 }
                 return Reply::Single(ok_response(&id, result));
             }
@@ -8352,6 +8578,9 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             if let Some((AbsorbVerdict::Miss(AbsorbMiss::ApprovalLive), _)) = absorb {
                 result["absorbed"] = json!(false);
                 result["absorb_miss"] = json!(AbsorbMiss::ApprovalLive.as_str());
+            }
+            if let Some(u) = held_unbound {
+                result["held_unbound"] = u;
             }
             Reply::Single(ok_response(&id, result))
         }
@@ -12370,6 +12599,12 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
         }
         "queue.list" => {
             let filter_sid = resolve_surface_id(&params);
+            // ★(0153 SEND-HELD) the held-body view: waiting bodies and the kept record (`held:true` in the reply tells a
+            //   new CLI that this daemon answered it).
+            if params.get("held").and_then(Value::as_bool).unwrap_or(false) {
+                let full = params.get("full").and_then(Value::as_bool).unwrap_or(false);
+                return Reply::Single(ok_response(&id, json!({"held": true, "entries": held_list_entries(daemon, filter_sid, full)})));
+            }
             // ★B3 #11: 전문(`text`)은 **요청 시에만** 싣는다. 기본 응답은 preview 80자 그대로라
             //   행 계약(cols[3]=preview)·팩 파서(javis_boot_node)·응답 크기가 전부 불변이다.
             //   opt-in 으로 두는 이유: 큐에는 수천 자 본문이 쌓일 수 있고, 목록 조회가 그것을

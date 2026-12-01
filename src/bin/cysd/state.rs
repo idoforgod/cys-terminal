@@ -1317,8 +1317,16 @@ pub struct PersistedHeldBody {
 }
 
 pub const HELD_BODIES_FILE: &str = "submit-held.json";
-/// Durable evidence of held bodies a restart disposed (one JSON line each; rotated to `.1` past 1 MiB).
+/// ★(0153 SEND-HELD) Durable record of held bodies that were not delivered (one JSON line each, listed by `queue.list
+/// held:true`): every disposal keeps the body's text (owner-only file); a daemon-restart disposal names the body but has
+/// no text (`submit-held.json` never stores it). Rotated to `.1` past [`HELD_RECORD_ROTATE_BYTES`], one generation kept.
 pub const HELD_UNDELIVERED_LOG: &str = "submit-held-undelivered.jsonl";
+pub const HELD_RECORD_ROTATE_BYTES: u64 = 4 << 20;
+/// ★(0153 SEND-HELD FIX 1) Record lines that could not be written yet wait in memory, at most this many ...
+pub const HELD_PENDING_MAX: usize = 64;
+/// ... and at most this many bytes of them (one rotation size, so a later write of the whole set does not rotate its own
+/// lines away). The newest line is always kept, whatever its size (one request line is at most 10 MiB).
+pub const HELD_PENDING_MAX_BYTES: usize = HELD_RECORD_ROTATE_BYTES as usize;
 
 /// Load `submit-held.json` (missing or unreadable -> nothing to dispose).
 pub(crate) fn load_held_bodies(dir: &std::path::Path) -> Vec<PersistedHeldBody> {
@@ -4256,6 +4264,10 @@ pub struct Daemon {
     pub held_bodies_restart: Mutex<Vec<PersistedHeldBody>>,
     /// ★(0.14.52 · S-a C7e) The held request ids last written to `submit-held.json` (`None` = not written this run).
     pub held_bodies_written: Mutex<Option<Vec<String>>>,
+    /// ★(0153 SEND-HELD FIX 1) Undelivered held bodies whose record line is not on disk yet, oldest first, bounded
+    /// ([`HELD_PENDING_MAX`], [`HELD_PENDING_MAX_BYTES`]); the tick retries them. Never typed. Only the record file's own
+    /// lock is taken while this one is held.
+    pub held_undelivered_pending: Mutex<VecDeque<Value>>,
     /// ★(0.14.31 · WP-5 M) **만료 복원분** — `queue-expired.json`(활성 WAL 과 **다른 파일**)에서
     /// 살아난 만료 항목(Value 통짜). 왜 파일을 가르는가: 만료 항목을 `queue-state.json` 에 함께
     /// 두면 **구 데몬(롤백)** 이 `expired_at` 을 모른 채 활성 큐로 rehome 해 배달한다(codex 설계
@@ -6613,6 +6625,7 @@ impl Daemon {
             pane_notice_requeue: Mutex::new(Vec::new()),
             held_bodies_restart: Mutex::new(load_held_bodies(&dir)),
             held_bodies_written: Mutex::new(None),
+            held_undelivered_pending: Mutex::new(VecDeque::new()),
             restored_expired: Mutex::new(restored_expired),
             queue_seq: AtomicU64::new(queue_seq_seed),
             queue_persist_lock: Mutex::new(()),

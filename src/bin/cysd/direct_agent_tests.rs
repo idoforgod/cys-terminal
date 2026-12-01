@@ -919,3 +919,295 @@ fn b360_r2_control_a_retry_after_pending_types_the_body_twice() {
     assert!(caught.is_err(), "the exactly-once pin must FAIL on a duplicated history");
     crate::agent_write::set_test_sync_settle(true);
 }
+
+// ── 0153 SEND-HELD: an acknowledged body never just vanishes (RULING-0153-SEND-IDLE-LOSS bar 1-4) ──────────────────
+
+fn held_record(fx: &Fx) -> Vec<Value> {
+    std::fs::read_to_string(fx.dir.join(crate::state::HELD_UNDELIVERED_LOG))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .map(|v| v["payload"].clone())
+        .collect()
+}
+
+fn held_list(fx: &Fx, full: bool) -> Vec<Value> {
+    let r = rpc(fx, "queue.list", json!({"held": true, "full": full}));
+    r["result"]["entries"].as_array().cloned().unwrap_or_default()
+}
+
+fn expire_all(fx: &Fx, s: &Arc<Surface>) {
+    s.submit_assoc.lock().unwrap().backdate(Duration::from_millis(crate::submit_assoc::LEGACY_ASSOCIATION_WINDOW_MS + 1));
+    crate::handlers::sweep_held_submits(&fx.daemon);
+}
+
+/// The reporter's call (a plain send, no Return): while it waits it is listed, and after expiry its TEXT is in the durable
+/// record and in `queue.list held`. The event bus still carries no text; the record is owner-only on unix.
+#[test]
+fn held_0153_an_expired_body_is_kept_with_its_text_and_listed() {
+    let fx = fx("0153-kept");
+    let s = seat(&fx, true);
+    let held = send(&fx, &s, 900, "KEPT-0153 first line\nsecond line");
+    assert_eq!(held["result"]["keeps_undelivered"], true, "the reply says this daemon keeps what it does not deliver: {held}");
+    let a = id_of(&held);
+    let waiting = held_list(&fx, true);
+    assert_eq!(waiting.len(), 1, "a waiting body is listed: {waiting:?}");
+    assert_eq!(waiting[0]["id"], json!(a));
+    assert_eq!(waiting[0]["state"], "waiting");
+    assert_eq!(waiting[0]["text"], "KEPT-0153 first line\nsecond line");
+    expire_all(&fx, &s);
+    assert!(written_ids(&fx).is_empty(), "still never typed");
+    let rec = held_record(&fx);
+    assert_eq!(rec.len(), 1, "one record per disposal: {rec:?}");
+    assert_eq!(rec[0]["request_id"], json!(a));
+    assert_eq!(rec[0]["reason"], "expired");
+    assert_eq!(rec[0]["surface_id"], json!(s.id));
+    assert_eq!(rec[0]["from"], "from:900");
+    assert_eq!(rec[0]["text"], "KEPT-0153 first line\nsecond line", "the body itself is kept: {rec:?}");
+    let listed = held_list(&fx, true);
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0]["state"], "expired");
+    assert_eq!(listed[0]["text"], "KEPT-0153 first line\nsecond line");
+    let short = held_list(&fx, false);
+    assert!(short[0].get("text").is_none() && short[0]["preview"].as_str().is_some_and(|p| p.contains("KEPT-0153") && !p.contains('\n')), "{short:?}");
+    let gone = undelivered_events(&fx);
+    assert_eq!(gone.len(), 1, "{gone:?}");
+    assert!(gone[0]["payload"].get("text").is_none() && !gone[0].to_string().contains("KEPT-0153"), "the bus carries no body text: {gone:?}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(fx.dir.join(crate::state::HELD_UNDELIVERED_LOG)).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "the record holds message text: owner-only, got {mode:o}");
+    }
+}
+
+fn undelivered_events(fx: &Fx) -> Vec<Value> {
+    events(fx, "surface.submit_undelivered")
+}
+
+/// A late Return of the body's own caller binds nothing - and says so instead of answering like a delivery.
+#[test]
+fn held_0153_a_late_return_says_the_text_was_not_submitted() {
+    let fx = fx("0153-late");
+    let s = seat(&fx, true);
+    let a = id_of(&send(&fx, &s, 900, "answered late"));
+    s.submit_assoc.lock().unwrap().backdate(Duration::from_millis(65_000));
+    let k = ret(&fx, &s, 900);
+    assert!(k["result"].get("bound").is_none(), "{k}");
+    assert_eq!(k["result"]["held_unbound"]["request_id"], json!(a), "the late Return must name the text it did not submit: {k}");
+    assert_eq!(k["result"]["held_unbound"]["state"], "expired", "{k}");
+    assert_eq!(k["result"]["held_unbound"]["own_caller"], true, "{k}");
+    assert!(written_ids(&fx).is_empty());
+}
+
+/// A Return from another caller - inside the window or just after it - says whose text it did not submit.
+#[test]
+fn held_0153_another_callers_return_says_the_text_was_not_submitted() {
+    let fx = fx("0153-other");
+    let s = seat(&fx, true);
+    let a = id_of(&send(&fx, &s, 900, "only 900 submits this one"));
+    let k = ret(&fx, &s, 901);
+    assert!(k["result"].get("bound").is_none(), "{k}");
+    assert_eq!(k["result"]["held_unbound"]["request_id"], json!(a), "{k}");
+    assert_eq!(k["result"]["held_unbound"]["state"], "waiting", "{k}");
+    assert_eq!(k["result"]["held_unbound"]["own_caller"], false, "{k}");
+    assert_eq!(s.submit_assoc.lock().unwrap().ids(), [a.clone()], "the body stays held for its own caller");
+    // A second seat: the bare Return above opens the first seat's S21 split hold, a different gate from this one.
+    let s2 = seat(&fx, true);
+    let b = id_of(&send(&fx, &s2, 900, "expires before another caller's Return"));
+    expire_all(&fx, &s2);
+    let k = ret(&fx, &s2, 902);
+    assert_eq!(k["result"]["held_unbound"]["request_id"], json!(b), "just expired: {k}");
+    assert_eq!(k["result"]["held_unbound"]["state"], "expired", "{k}");
+    assert_eq!(k["result"]["held_unbound"]["own_caller"], false, "{k}");
+}
+
+/// A queued Return that binds nothing says the same.
+#[test]
+fn held_0153_a_queued_return_from_another_caller_says_so() {
+    let fx = fx("0153-qret");
+    let s = seat(&fx, true);
+    let a = id_of(&send(&fx, &s, 900, "held while another queues a Return"));
+    let k = rpc(&fx, "surface.send_key", json!({"surface_id": s.id, "key": "Return", "queued": true, "from": "surface:901"}));
+    assert_eq!(k["result"]["queued"], true, "{k}");
+    assert_eq!(k["result"]["held_unbound"]["request_id"], json!(a), "{k}");
+}
+
+/// Control: a Return with nothing held, a Return that binds, and a shell seat answer exactly as before.
+#[test]
+fn held_0153_a_return_that_owes_nothing_says_nothing() {
+    let fx = fx("0153-control");
+    let s = seat(&fx, true);
+    let k = ret(&fx, &s, 900);
+    assert!(k["result"].get("held_unbound").is_none(), "{k}");
+    let s2 = seat(&fx, true);
+    let a = id_of(&send(&fx, &s2, 900, "bound as before"));
+    let other = id_of(&send(&fx, &s2, 901, "still waiting for 901"));
+    let k = ret(&fx, &s2, 900);
+    assert_eq!(k["result"]["request_id"], json!(a), "{k}");
+    assert!(k["result"].get("held_unbound").is_none(), "a bound Return delivered its own text: {k}");
+    assert_eq!(s2.submit_assoc.lock().unwrap().ids(), [other]);
+    let sh = seat(&fx, false);
+    let k = ret(&fx, &sh, 900);
+    assert!(k["result"].get("held_unbound").is_none(), "{k}");
+}
+
+/// A replacing send names the body it replaced, and the replaced text is kept.
+#[test]
+fn held_0153_a_replacing_send_names_and_keeps_the_replaced_body() {
+    let fx = fx("0153-replace");
+    let s = seat(&fx, true);
+    let a = id_of(&send(&fx, &s, 900, "replaced body A"));
+    let r = send(&fx, &s, 900, "body B");
+    assert_eq!(r["result"]["superseded"], json!(a), "{r}");
+    let rec = held_record(&fx);
+    assert!(rec.iter().any(|p| p["request_id"] == json!(a) && p["reason"] == "superseded" && p["text"] == "replaced body A"), "{rec:?}");
+}
+
+/// Closing or reaping the seat keeps what it still held (today it disappears with the seat).
+#[test]
+fn held_0153_closing_the_seat_keeps_its_held_body() {
+    let fx = fx("0153-close");
+    let s = seat(&fx, true);
+    let a = id_of(&send(&fx, &s, 900, "held when the seat closes"));
+    crate::governance::close_surface(&fx.daemon, s.id, crate::governance::CloseCause::OwnerClose).expect("close");
+    let rec = held_record(&fx);
+    assert!(rec.iter().any(|p| p["request_id"] == json!(a) && p["reason"] == "seat_closed" && p["text"] == "held when the seat closes"), "{rec:?}");
+    assert!(held_list(&fx, true).iter().any(|e| e["id"] == json!(a)), "still listed after the seat is gone");
+}
+
+// ── 0153 SEND-HELD FIX 1 (review r1 F1): a held body is not consumed until its record line is written ────────────────
+
+fn record_path(fx: &Fx) -> std::path::PathBuf {
+    fx.dir.join(crate::state::HELD_UNDELIVERED_LOG)
+}
+
+/// The reviewer's fixture: the record path is a directory, so the append fails. The body stays listed with its text and
+/// is reported as not yet stored (event `kept:false pending:true`); once the path works the line is written exactly once.
+#[test]
+fn held_0153_fix1_a_body_whose_record_cannot_be_written_is_not_lost() {
+    let fx = fx("0153-f1-dir");
+    std::fs::create_dir(record_path(&fx)).unwrap();
+    let s = seat(&fx, true);
+    let a = id_of(&send(&fx, &s, 900, "UNWRITABLE-0153 body"));
+    expire_all(&fx, &s);
+    let listed = held_list(&fx, true);
+    assert_eq!(listed.len(), 1, "the only copy of the body is gone: {listed:?}");
+    assert_eq!((&listed[0]["id"], &listed[0]["text"]), (&json!(a), &json!("UNWRITABLE-0153 body")), "{listed:?}");
+    assert_eq!(listed[0]["state"], "expired (not yet stored)", "{listed:?}");
+    assert_eq!(listed[0]["stored"], false, "{listed:?}");
+    assert_eq!(listed[0]["surface_id"], json!(s.id), "{listed:?}");
+    let ev = undelivered_events(&fx);
+    assert_eq!(ev.len(), 1, "{ev:?}");
+    assert_eq!((&ev[0]["payload"]["kept"], &ev[0]["payload"]["pending"]), (&json!(false), &json!(true)), "{ev:?}");
+    assert!(!ev[0].to_string().contains("UNWRITABLE-0153"), "the bus carries no body text: {ev:?}");
+    crate::handlers::sweep_held_submits(&fx.daemon); // still failing: it stays, once
+    assert_eq!(held_list(&fx, true).len(), 1);
+    std::fs::remove_dir(record_path(&fx)).unwrap();
+    crate::handlers::sweep_held_submits(&fx.daemon);
+    crate::handlers::sweep_held_submits(&fx.daemon);
+    let rec = held_record(&fx);
+    assert_eq!(rec.len(), 1, "written exactly once: {rec:?}");
+    assert_eq!(rec[0]["text"], "UNWRITABLE-0153 body");
+    let listed = held_list(&fx, true);
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0]["state"], "expired", "{listed:?}");
+    assert!(listed[0].get("stored").is_none(), "{listed:?}");
+    assert!(written_ids(&fx).is_empty(), "never typed");
+}
+
+/// A line cut by a crash (here inside a multi-byte character, no newline) neither hides the records before it nor
+/// swallows the next one.
+#[test]
+fn held_0153_fix1_a_cut_record_line_hides_nothing() {
+    let fx = fx("0153-f1-cut");
+    let old = json!({"ts": 1.0, "event": "surface.submit_undelivered",
+                     "payload": {"request_id": "old-1", "reason": "expired", "text": "EARLIER body"}});
+    let mut bytes = format!("{old}\n").into_bytes();
+    bytes.extend_from_slice(b"{\"ts\":2.0,\"payload\":{\"text\":\"\xed\x95");
+    std::fs::write(record_path(&fx), &bytes).unwrap();
+    let s = seat(&fx, true);
+    let a = id_of(&send(&fx, &s, 900, "after the cut"));
+    expire_all(&fx, &s);
+    let listed = held_list(&fx, true);
+    let ids: Vec<&Value> = listed.iter().map(|e| &e["id"]).collect();
+    assert_eq!(ids, [&json!(a), &json!("old-1")], "newest first, the cut line alone is skipped: {listed:?}");
+    assert_eq!(listed[0]["text"], "after the cut");
+}
+
+/// The pending set is bounded (64 lines): the oldest are dropped with an event that names them without their text, and
+/// every line still pending is written once the path works.
+#[test]
+fn held_0153_fix1_the_pending_set_is_bounded_and_names_what_it_drops() {
+    let fx = fx("0153-f1-bound");
+    std::fs::create_dir(record_path(&fx)).unwrap();
+    let s = seat(&fx, true);
+    // each send replaces the one before it: 69 undelivered bodies, the 70th still waiting
+    let ids: Vec<String> = (0..70).map(|i| id_of(&send(&fx, &s, 900, &format!("bounded-0153 {i}")))).collect();
+    let listed = held_list(&fx, false);
+    assert_eq!(listed.len(), 1 + 64, "one waiting + 64 pending, got {}", listed.len());
+    assert_eq!((&listed[0]["state"], &listed[1]["id"]), (&json!("waiting"), &json!(ids[68])), "newest pending first");
+    let dropped = events(&fx, "surface.submit_undelivered_dropped");
+    let named: Vec<&Value> = dropped.iter().map(|e| &e["payload"]["request_id"]).collect();
+    assert_eq!(named, ids[..5].iter().map(|i| json!(i)).collect::<Vec<_>>().iter().collect::<Vec<_>>(), "{dropped:?}");
+    assert!(!dropped.iter().any(|e| e.to_string().contains("bounded-0153")), "no text on the bus");
+    std::fs::remove_dir(record_path(&fx)).unwrap();
+    crate::handlers::sweep_held_submits(&fx.daemon);
+    let rec = held_record(&fx);
+    assert_eq!((rec.len(), &rec[0]["request_id"], &rec[63]["request_id"]), (64, &json!(ids[5]), &json!(ids[68])));
+}
+
+/// A write the disk does not confirm leaves the file as it was (no half line, no second copy on the retry), and a record
+/// folder that is missing takes the line once it exists.
+#[test]
+fn held_0153_fix1_an_unconfirmed_write_is_taken_back() {
+    let fx = fx("0153-f1-sync");
+    let line = json!({"ts": 1.0, "payload": {"request_id": "r1", "text": "confirmed or not at all"}});
+    std::fs::write(record_path(&fx), b"{\"ts\":0}\n").unwrap();
+    let fail: fn(&std::fs::File) -> std::io::Result<()> = |_| Err(std::io::Error::other("sync refused"));
+    for _ in 0..3 {
+        assert!(!crate::handlers::append_held_line(&fx.dir, &line, fail));
+        assert_eq!(std::fs::read(record_path(&fx)).unwrap(), b"{\"ts\":0}\n", "the unconfirmed line stayed in the file");
+    }
+    assert!(crate::handlers::append_held_line(&fx.dir, &line, std::fs::File::sync_data));
+    assert_eq!(held_record(&fx).iter().filter(|p| p["request_id"] == "r1").count(), 1);
+    let missing = fx.dir.join("not-there");
+    assert!(!crate::handlers::append_held_line(&missing, &line, std::fs::File::sync_data));
+    std::fs::create_dir(&missing).unwrap();
+    assert!(crate::handlers::append_held_line(&missing, &line, std::fs::File::sync_data));
+}
+
+/// The pending set is bounded in bytes too: large bodies push the oldest out, and what is kept is all there after the
+/// write (it does not rotate itself away).
+#[test]
+fn held_0153_fix1_the_pending_set_is_bounded_in_bytes() {
+    let fx = fx("0153-f1-bytes");
+    std::fs::create_dir(record_path(&fx)).unwrap();
+    let s = seat(&fx, true);
+    let body = |i: usize| format!("{i}-{}", "x".repeat(1_500_000));
+    let ids: Vec<String> = (0..5).map(|i| id_of(&send(&fx, &s, 900, &body(i)))).collect();
+    // 4 replaced bodies of 1.5 MB against a 4 MiB bound: the two oldest go
+    let dropped: Vec<Value> = events(&fx, "surface.submit_undelivered_dropped").iter().map(|e| e["payload"]["request_id"].clone()).collect();
+    assert_eq!(dropped, [json!(ids[0]), json!(ids[1])]);
+    std::fs::remove_dir(record_path(&fx)).unwrap();
+    crate::handlers::sweep_held_submits(&fx.daemon);
+    let listed = held_list(&fx, false);
+    let got: Vec<&Value> = listed.iter().map(|e| &e["id"]).collect();
+    assert_eq!(got, [&json!(ids[4]), &json!(ids[3]), &json!(ids[2])], "waiting, then the two kept ones");
+}
+
+/// A restart while a line is still pending is not silent: the next daemon names the body as undelivered (its text is not
+/// kept across a restart).
+#[test]
+fn held_0153_fix1_a_restart_while_pending_still_names_the_body() {
+    let fx = fx("0153-f1-restart");
+    std::fs::create_dir(record_path(&fx)).unwrap();
+    let s = seat(&fx, true);
+    let a = id_of(&send(&fx, &s, 900, "pending across a restart"));
+    expire_all(&fx, &s);
+    let d2 = Daemon::new(fx.dir.join("cysd.sock"));
+    crate::handlers::sync_held_bodies(&d2);
+    let ev: Vec<Value> = d2.bus.tail(2000).into_iter().filter(|e| e["name"] == "surface.submit_undelivered").collect();
+    assert_eq!(ev.len(), 1, "{ev:?}");
+    assert_eq!((&ev[0]["payload"]["request_id"], &ev[0]["payload"]["reason"]), (&json!(a), &json!("daemon_restart")), "{ev:?}");
+}

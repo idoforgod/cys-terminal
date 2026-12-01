@@ -23,6 +23,13 @@ pub const LEGACY_ASSOCIATION_WINDOW_MS: u64 = 60_000;
 /// Held bodies per seat; a full table refuses the new body (the caller keeps it).
 pub const MAX_HELD_PER_SURFACE: usize = 16;
 
+/// ★(0153 SEND-HELD) How long a body that was lost (disposed without its own Return) is still named to a Return that
+/// binds nothing - its own caller's or any other's (a script whose Return runs under another parent process): ten
+/// minutes after the loss. Later such a Return is an ordinary key press. Naming is all it does: nothing is typed or revived.
+pub const LOST_NOTE_MS: u64 = 600_000;
+/// Lost bodies remembered per seat (ids and caller only, never the text).
+pub const MAX_LOST_PER_SURFACE: usize = MAX_HELD_PER_SURFACE;
+
 /// The caller a held body belongs to (IMPL-PLAN I4 as narrowed by C5B-PLAN I9), in this order:
 /// the daemon-resolved caller surface; else the request's self-declared `from` seat (the same
 /// `Claimed` grade the Return-absorb tickets use for cross-socket callers - it can only get a body
@@ -33,6 +40,36 @@ pub enum CallerKey {
     Surface(u64),
     Claimed(u64),
     Process { parent_pid: u32, parent_birth_us: u64 },
+}
+
+impl CallerKey {
+    /// Display form for the held-body record and its listing (never used for binding): the verified seat, the
+    /// self-declared seat, or the sender's parent process.
+    pub fn label(&self) -> String {
+        match self {
+            CallerKey::Surface(n) => format!("surface:{n}"),
+            CallerKey::Claimed(n) => format!("from:{n}"),
+            CallerKey::Process { parent_pid, .. } => format!("pid:{parent_pid}"),
+        }
+    }
+}
+
+/// ★(0153 SEND-HELD) A body that left the table without being submitted by its own Return.
+#[derive(Debug)]
+struct Lost {
+    request_id: String,
+    caller: CallerKey,
+    reason: String,
+    at: Instant,
+}
+
+/// ★(0153 SEND-HELD) What a Return that submitted none of a held body must say: which body, its state (`waiting` or the
+/// disposal reason) and whether it is the Return's own caller's.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Unbound {
+    pub request_id: String,
+    pub state: String,
+    pub own_caller: bool,
 }
 
 /// One untyped body awaiting its submit. Not Clone: moves/restores retain its residency identity.
@@ -84,9 +121,38 @@ pub enum Associate {
 #[derive(Debug, Default)]
 pub struct AssociationTable {
     held: Vec<HeldBody>,
+    /// Newest last; bounded by [`MAX_LOST_PER_SURFACE`].
+    lost: Vec<Lost>,
 }
 
 impl AssociationTable {
+    /// ★(0153 SEND-HELD) Remember that `body` was disposed (`reason`) without its own Return.
+    pub fn note_lost(&mut self, body: &HeldBody, reason: &str, at: Instant) {
+        if self.lost.len() >= MAX_LOST_PER_SURFACE {
+            self.lost.remove(0);
+        }
+        self.lost.push(Lost { request_id: body.request_id.clone(), caller: body.caller.clone(), reason: reason.to_string(), at });
+    }
+
+    /// Whether any body waits here or was lost lately enough to be named (cheap: asked before the caller is resolved).
+    pub fn owes_a_note(&self, now: Instant) -> bool {
+        !self.held.is_empty()
+            || self.lost.iter().any(|l| now.saturating_duration_since(l.at) <= Duration::from_millis(LOST_NOTE_MS))
+    }
+
+    /// The body a Return of `caller` that bound nothing at `now` has to name, newest first: the caller's own waiting one,
+    /// the caller's own lost one, any waiting one, any lost one (lost ones for [`LOST_NOTE_MS`]). `None` = nothing owed.
+    pub fn unbound(&self, caller: Option<&CallerKey>, now: Instant) -> Option<Unbound> {
+        let own = |k: &CallerKey| caller.is_some_and(|c| c == k);
+        let lost_within = |l: &Lost, ms: u64| now.saturating_duration_since(l.at) <= Duration::from_millis(ms);
+        let waiting = |b: &HeldBody| Unbound { request_id: b.request_id.clone(), state: "waiting".into(), own_caller: own(&b.caller) };
+        let gone = |l: &Lost| Unbound { request_id: l.request_id.clone(), state: l.reason.clone(), own_caller: own(&l.caller) };
+        self.held.iter().rev().find(|b| own(&b.caller)).map(waiting)
+            .or_else(|| self.lost.iter().rev().find(|l| own(&l.caller) && lost_within(l, LOST_NOTE_MS)).map(gone))
+            .or_else(|| self.held.last().map(waiting))
+            .or_else(|| self.lost.iter().rev().find(|l| lost_within(l, LOST_NOTE_MS)).map(gone))
+    }
+
     /// Hold a body. A body of the same caller and generation already held is superseded and
     /// returned (`Ok(Some(old))`: the caller records it as undelivered). A full table refuses the
     /// new body and gives it back (`Err`, no silent eviction of another caller's body).
@@ -461,6 +527,40 @@ mod tests {
         drop((first, second, bound));
     }
 
+    /// ★(0153 SEND-HELD) What a Return that bound nothing names, and for how long: the caller's own waiting body, then
+    /// its own lost one, then anyone's waiting one, then anyone's lost one (lost ones for ten minutes). Never the text,
+    /// never a binding; the memory stays bounded.
+    #[test]
+    fn held_0153_unbound_names_own_first_and_forgets_on_the_horizon() {
+        let t0 = Instant::now();
+        let (me, other) = (CallerKey::Surface(7), CallerKey::Process { parent_pid: 4242, parent_birth_us: 1 });
+        let (own_ms, any_ms) = (Duration::from_millis(LOST_NOTE_MS), Duration::from_millis(LOST_NOTE_MS));
+        let mut t = AssociationTable::default();
+        assert!(!t.owes_a_note(t0) && t.unbound(Some(&me), t0).is_none());
+        t.note_lost(&body("mine", me.clone(), 1, t0), "expired", t0);
+        let said = |t: &AssociationTable, c: Option<&CallerKey>, at: Instant| t.unbound(c, at).map(|u| (u.request_id, u.state, u.own_caller));
+        assert_eq!(said(&t, Some(&me), t0 + own_ms), Some(("mine".into(), "expired".into(), true)));
+        assert_eq!(said(&t, Some(&me), t0 + own_ms + MS), None);
+        assert!(!t.owes_a_note(t0 + own_ms + MS));
+        assert_eq!(said(&t, Some(&other), t0 + any_ms), Some(("mine".into(), "expired".into(), false)));
+        assert_eq!(said(&t, None, t0 + any_ms), Some(("mine".into(), "expired".into(), false)), "an unresolved caller is told too");
+        assert_eq!(said(&t, Some(&other), t0 + any_ms + MS), None);
+        // Another caller's waiting body does not hide the caller's own lost one.
+        t.hold(body("theirs", other.clone(), 1, t0)).unwrap();
+        assert_eq!(said(&t, Some(&me), t0 + MS).map(|s| s.0), Some("mine".into()));
+        assert_eq!(said(&t, Some(&CallerKey::Surface(9)), t0 + MS), Some(("theirs".into(), "waiting".into(), false)));
+        assert_eq!(said(&t, Some(&other), t0 + MS), Some(("theirs".into(), "waiting".into(), true)));
+        for i in 0..(MAX_LOST_PER_SURFACE + 3) {
+            t.note_lost(&body(&format!("l{i}"), me.clone(), 1, t0), "superseded", t0);
+        }
+        assert_eq!(t.lost.len(), MAX_LOST_PER_SURFACE);
+        assert_eq!(said(&t, Some(&me), t0 + MS).map(|s| s.0), Some(format!("l{}", MAX_LOST_PER_SURFACE + 2)), "newest first");
+        assert_eq!(t.ids(), ["theirs"], "naming never binds or drops");
+        assert_eq!(me.label(), "surface:7");
+        assert_eq!(CallerKey::Claimed(900).label(), "from:900");
+        assert_eq!(other.label(), "pid:4242");
+    }
+
     /// ★(0.14.56 · P1 r2 §10-5 N1) A token binds only for the body's own caller: another caller or an unresolved one
     /// (`None`) binds nothing and leaves the body held. Mutants M-N1a (drop the caller match) and M-N1b (an unresolved
     /// caller binds by the token alone) each turn this red.
@@ -474,5 +574,27 @@ mod tests {
         assert_eq!(table.ids(), ["n1"], "a refused token Return leaves the body held");
         let bound = table.take_received_token(&received, "n1", Some(&CallerKey::Claimed(900)), 4, now + MS);
         assert_eq!(bound.map(|b| b.request_id), Some("n1".to_string()));
+    }
+
+    /// ★(0153 SEND-HELD FIX 1 · review r1 F2) Another caller's Return is told about a lost body as long as the caller's own
+    /// is: just past one window (60.001 s) and at ten minutes it is named; past ten minutes it is an ordinary key press.
+    /// Clock cells only, no sleep.
+    #[test]
+    fn held_0153_fix1_another_callers_return_is_told_as_long_as_the_own_callers() {
+        let t0 = Instant::now();
+        let (me, other) = (CallerKey::Surface(7), CallerKey::Claimed(8));
+        let mut t = AssociationTable::default();
+        t.note_lost(&body("mine", me.clone(), 1, t0), "expired", t0);
+        let said = |c: Option<&CallerKey>, ms: u64| t.unbound(c, t0 + Duration::from_millis(ms)).map(|u| (u.request_id, u.own_caller));
+        for ms in [60_000, 60_001, 600_000] {
+            assert_eq!(said(Some(&other), ms), Some(("mine".into(), false)), "another caller at {ms} ms");
+            assert_eq!(said(None, ms), Some(("mine".into(), false)), "an unresolved caller at {ms} ms");
+            assert_eq!(said(Some(&me), ms), Some(("mine".into(), true)), "the own caller at {ms} ms");
+            assert!(t.owes_a_note(t0 + Duration::from_millis(ms)), "{ms} ms");
+        }
+        for c in [Some(&other), None, Some(&me)] {
+            assert_eq!(said(c, 600_001), None, "past ten minutes: {c:?}");
+        }
+        assert!(!t.owes_a_note(t0 + Duration::from_millis(600_001)));
     }
 }
