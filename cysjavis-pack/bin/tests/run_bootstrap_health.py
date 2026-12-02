@@ -10478,6 +10478,54 @@ def h_doc_7():
     return "C71 실재·의미표 4키·WARN=resume_arg 단독·스키마(1,2,3) 파리티 · 계측검증=%s" % calib
 
 
+_NON_WINDOWS_CFG = re.compile(r"cfg!?\(\s*(?:not\(\s*windows\s*\)|unix|target_os\s*=\s*\"(?:macos|linux)\")")
+
+
+def _rust_call_reaches_windows(text, name):
+    """True when `text` calls `name(` at least once OUTSIDE a non-Windows cfg: the call's own statement and every block that
+    encloses it inside `text` are checked for `#[cfg(not(windows))]` / `cfg!(unix)`-style guards on the line that opens the
+    block (or the line above it)."""
+    for m in re.finditer(r"(?<![A-Za-z0-9_])" + re.escape(name) + r"\(", text):
+        if re.search(r"fn\s+$", text[max(0, m.start() - 8):m.start()]):
+            continue  # a definition, not a call
+        lines = text[:m.start()].split("\n")
+        guarded = bool(_NON_WINDOWS_CFG.search(lines[-1])) or (len(lines) > 1 and bool(_NON_WINDOWS_CFG.search(lines[-2])))
+        depth, i = 0, m.start() - 1
+        while not guarded and i >= 0:
+            ch = text[i]
+            if ch == "}":
+                depth += 1
+            elif ch == "{":
+                if depth == 0:
+                    head = text[:i].split("\n")
+                    opener = head[-1] + "\n" + (head[-2] if len(head) > 1 else "")
+                    guarded = bool(_NON_WINDOWS_CFG.search(opener))
+                else:
+                    depth -= 1
+            i -= 1
+        if not guarded:
+            return True
+    return False
+
+
+def _span_reaches_runtime_path(src, span):
+    """H-DOC-8 runtime half: the span calls inject_runtime_path itself, OR calls a TOP-LEVEL helper of the same file (a
+    `fn` at column 0 - a same-named fn in a test module is indented and does not count) whose body calls it. Calls under a
+    non-Windows cfg do not count either way (the requirement is the Windows bundled runtime)."""
+    if _rust_call_reaches_windows(span, "inject_runtime_path"):
+        return True
+    for name in sorted(set(re.findall(r"(?<![A-Za-z0-9_:.])([a-z_][a-z0-9_]*)\(", span))):
+        for d in re.finditer(r"\nfn " + re.escape(name) + r"\(", src):
+            attrs = src[:d.start()].split("\n")[-2:]  # the attribute lines right above the definition
+            if any(_NON_WINDOWS_CFG.search(a) for a in attrs):
+                continue  # a non-Windows definition does not carry the Windows requirement
+            end = src.find("\n}", d.start() + 1)
+            body = src[d.start():end if end > 0 else len(src)]
+            if _rust_call_reaches_windows(body, "inject_runtime_path") and _rust_call_reaches_windows(span, name):
+                return True
+    return False
+
+
 @specimen("H-DOC-8", "W4", "팀 부트 진입점 전수가 단일 계약(폴백 포함 typed 소비 + 강등 신호)", ["B5"])
 def h_doc_8():
     """B5(RC1·RC3): 팀 부트 진입점이 셋(훅 체인 / GUI 버튼 / 산문 §0)이었고 GUI 만 **체인을
@@ -10497,7 +10545,9 @@ def h_doc_8():
     # ① 1차 = 훅과 **같은 체인**
     need("javis_bootstrap.py" in seg, "GUI 1차 경로가 부트 체인이 아니다(B5 미착지)")
     need('.arg("run")' in seg, "체인 서브커맨드(run) 호출 부재")
-    need("inject_runtime_path" in seg, "동봉 runtime PATH 주입 부재(Windows 에서 python 해소 실패)")
+    # ★(0.15.3 ROTATE-PIN-FIX · head 610) the requirement is "the team-boot command gets the bundled runtime on PATH",
+    #   not "the call is spelled inside this span": ROTATE-STALE-ROLE moved it into a same-file helper the span calls.
+    need(_span_reaches_runtime_path(gui, seg), "동봉 runtime PATH 주입 부재(Windows 에서 python 해소 실패)")
     # ② 폴백 = cys boot --json 직접 + typed 강등 신호(조용한 강등 금지)
     need('.arg("boot")' in seg and '.arg("--json")' in seg, "폴백이 typed 계약을 소비하지 않는다")
     need('"boot-degraded"' in seg, "강등이 조용하다(typed 신호 부재)")

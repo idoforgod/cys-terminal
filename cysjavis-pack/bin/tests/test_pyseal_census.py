@@ -569,7 +569,9 @@ RUST_SPAWN_PIN = {  # Rust 핀 expected 와 동일 값(2026-08-26 실측 · 2026
     "src/bin/cysd/boot_supervisor.rs": 1,  # run_ensure_team · .env 직봉인
     "src/bin/cysd/native_publication_transition_tests.rs": 1,  # Existing Rust mirror: sealed supervisor.
     "src/bin/cysd/main.rs": 2,             # office-bridge(tokio 직봉인) + self-test 게이트
-    "src-tauri/src/main.rs": 4,            # orchestra/resource-gate/boot/org · inject_runtime_path
+    "src-tauri/src/main.rs": 3,            # orchestra/resource-gate/boot · inject_runtime_path
+    # 0.15.3 ROTATE-STALE-ROLE moved one test spawn out of main.rs (Rust pin updated in 090a11ae; this mirror was missed)
+    "src-tauri/src/stale_role_tests.rs": 1,  # test rig spawn, sealed by apply_orchestra_boot_env
 }
 _ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)  # Rust to_ascii_lowercase 동형
 

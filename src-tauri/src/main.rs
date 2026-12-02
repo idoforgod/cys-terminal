@@ -16971,6 +16971,39 @@ echo {PROBE_BEGIN_MARK_D}; which -a cysd-no-such-binary-xyz; echo {PROBE_END_MAR
         assert!(seg.contains("--json"), "폴백이 typed 계약을 소비하지 않는다");
     }
 
+    /// ★0.15.3 ROTATE-PIN-FIX (head 610): the requirement health pin H-DOC-8 protects - "the team-boot command gets the
+    /// bundled runtime on PATH" (Windows: python3.exe / bash.exe) - measured on the BUILT command, not on the span's text.
+    /// ROTATE-STALE-ROLE moved `inject_runtime_path` out of `spawn_orchestra_boot` into `apply_orchestra_boot_env`, which
+    /// the span's `apply_env` closure calls for both the chain and the fallback command. RED when the helper loses the call
+    /// (the env pairs go) or the span stops calling the helper (the source half).
+    #[test]
+    fn team_boot_command_gets_the_bundled_runtime_on_path() {
+        let envs = |cmd: &std::process::Command| -> Vec<(String, Option<String>)> {
+            cmd.get_envs()
+                .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned())))
+                .collect()
+        };
+        let mut want = std::process::Command::new("true");
+        inject_runtime_path(&mut want);
+        let want = envs(&want);
+        assert!(want.iter().any(|(k, v)| k == "PATH" && v.is_some()), "premise: inject_runtime_path sets PATH here: {want:?}");
+        for (socket, pack, sref) in [(None, None, None), (Some("/x/cys-dept-a/cys.sock"), Some("/x/pack-dept-a"), Some("surface:3"))] {
+            let mut got = std::process::Command::new("true");
+            apply_orchestra_boot_env(&mut got, socket, pack.map(std::path::Path::new), sref);
+            let got = envs(&got);
+            for pair in &want {
+                assert!(got.contains(pair), "team-boot command lost {:?} of inject_runtime_path (socket {socket:?}): {got:?}", pair.0);
+            }
+        }
+        let src = include_str!("main.rs");
+        let start = src.find("\nfn spawn_orchestra_boot").expect("team-boot function gone");
+        let end = start + src[start..].find("\nfn emit_boot_signal").expect("span end gone");
+        assert!(
+            src[start..end].contains("apply_orchestra_boot_env(cmd, socket.as_deref()"),
+            "spawn_orchestra_boot no longer builds its commands through apply_orchestra_boot_env"
+        );
+    }
+
     /// ★G34 GUI 지점: 부서 소켓 주입은 **레인 팩과 쌍**이어야 하고, 유도는 lib 단일 소스를 쓴다.
     #[test]
     fn dept_master_injects_lane_pack_pair() {
