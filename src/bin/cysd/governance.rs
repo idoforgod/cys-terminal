@@ -8254,6 +8254,9 @@ pub(crate) struct PromptObs {
     /// [`after_cursor_dim_of`] inside the SAME parser lock as `line` (one frame). `None` = no glyph after the cursor or the
     /// cursor is off-screen (a missing reading is not a value).
     pub(crate) after_cursor_dim: Option<bool>,
+    /// ★(0.15.3 · U1 · owner defect ledger rows 7/10) The pane's width in columns, read in the SAME parser lock as `screen`
+    /// (0 = not read). Only [`cys::readiness::clipped_placeholder_render`] uses it: a clip happens at the right edge.
+    pub(crate) pane_cols: u16,
 }
 
 impl PromptObs {
@@ -8333,6 +8336,7 @@ fn observe_prompt_ext(s: &Arc<crate::state::Surface>, markers: &[String], want_b
             alt_screen,
             block: None,
             after_cursor_dim: None,
+            pane_cols: cols,
         };
     }
     let before_all = screen.contents_between(cr, 0, cr, cc);
@@ -8390,6 +8394,7 @@ fn observe_prompt_ext(s: &Arc<crate::state::Surface>, markers: &[String], want_b
         alt_screen,
         block,
         after_cursor_dim,
+        pane_cols: cols,
     }
 }
 
@@ -8690,6 +8695,12 @@ fn prompt_gate_input_with_approval(
         Some(ComposerVerdict::Draft) | Some(ComposerVerdict::Unknown) => None,
     };
     let quiet = queue_quiet_secs();
+    // ★(0.15.3 · U1 · owner defect ledger rows 7/10) A narrow pane clips the codex placeholder at its right edge and the
+    //   exact-match rule then kept the seat BLOCKED_ALT_SCREEN forever (dept-5 surface:615, 1942 s). The clip proven against
+    //   THIS frame's width stands in for the placeholder on the layout axis only; the input axis and every other reader
+    //   keep the declared placeholder. Fail direction: no proof = the declared placeholder = the old refusal.
+    let clipped_placeholder = cys::readiness::clipped_placeholder_render(&obs.screen, marker, placeholder, obs.pane_cols);
+    let layout_placeholder = clipped_placeholder.as_deref().or(placeholder);
     PromptGateInput {
         marker_seen: obs.marker_seen,
         input,
@@ -8723,7 +8734,7 @@ fn prompt_gate_input_with_approval(
                 cys::readiness::composer_layout_static_ok(
                     screen,
                     marker,
-                    placeholder,
+                    layout_placeholder,
                     cys::readiness::idle_quiet_from(Some(obs.quiet_secs as f64)),
                 )
             }),
@@ -22174,6 +22185,7 @@ mod tests {
             alt_screen: false,
             block: None,
             after_cursor_dim: dim,
+            pane_cols: 0,
         }
     }
 
@@ -22333,6 +22345,7 @@ mod tests {
             alt_screen: false,
             block: None,
             after_cursor_dim: None,
+            pane_cols: 0,
         };
         let cases: Vec<(&str, &str, String, &str, V)> = vec![
             ("RECORDED claude-bare-multiline", "❯",
@@ -22427,6 +22440,7 @@ mod tests {
                 alt_screen: false,
                 block: None,
                 after_cursor_dim: dim,
+                pane_cols: 0,
             };
             let recorded = comp.get("verdict").and_then(|v| v.as_str()).unwrap_or("-").to_string();
             tsv.push_str(&format!(
@@ -23556,6 +23570,61 @@ mod tests {
         assert!(s.pending_queue.lock().unwrap().is_empty(), "codex » composer 는 배달 자격; blocked_reason={}", blocked_reason(&s));
     }
 
+    /// ★(0.15.3 · U1 · owner defect ledger rows 7/10) A codex seat in a NARROW pane (alt-screen) whose placeholder is clipped
+    /// at the right edge receives its queued message. The frame is the live dept-5 surface:615 frame of 2026-12-02 09:18 that
+    /// held a review request 1942 s with `alt_screen (fullscreen, prompt layout not confirmed)` until the head widened the pane
+    /// (round/_evidence/awaken-20261202/screen7-615.txt, 23 cols). The gate stays closed for the user's own text at the edge,
+    /// for a busy frame, for a frame still printing, and for the same clipped text away from the edge (a wide pane).
+    #[test]
+    fn u1_codex_narrow_pane_clipped_placeholder_delivers() {
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_pack, _env) = wp5_env("u1-codex-narrow");
+        let (daemon, s) = wp5_seat("u1-codex-narrow", "codex");
+        let frame = |composer: &'static str, busy: &[&'static str]| -> Vec<&'static str> {
+            let mut v: Vec<&'static str> = vec![
+                "  'DIRECTIVE-ACK-' 그", "  리고 '84947704'", " ", " ", "• DIRECTIVE-ACK-", "  84947704", " ",
+                "  Worked for 2s • 7:44 ", "  AM                   ", " ",
+            ];
+            v.extend_from_slice(busy);
+            v.extend_from_slice(&[" ", composer, " ", "  GPT-6-Luna medium ·", "  ~/dev · 검토 지침 확", "  인", "  ← for agents     ⚠ 2"]);
+            v
+        };
+        let reset = |s: &Arc<crate::state::Surface>| {
+            *s.last_queue_delivery_at.lock().unwrap() = None;
+            s.set_pending_input(0);
+            *s.queue_blocked.lock().unwrap() = None;
+        };
+        let run = |cols: u16, lines: &[&str], quiet: u64, body: &str| -> (bool, String) {
+            reset(&s);
+            s.parser.lock().unwrap().set_size(24, cols);
+            let e = daemon.next_queue_entry(body.into(), None, "test");
+            s.pending_queue.lock().unwrap().push_back(e);
+            let row = lines.iter().position(|l| l.starts_with('›')).expect("composer row") as u16;
+            paint_screen(&s, lines, row, 2, true);
+            quiet_since(&s, quiet);
+            tick(&daemon);
+            let delivered = s.pending_queue.lock().unwrap().is_empty();
+            let why = blocked_reason(&s);
+            s.pending_queue.lock().unwrap().clear();
+            (delivered, why)
+        };
+        // stays closed: the user's own text at the edge (cursor moved Home), a busy frame, a frame still printing, a wide pane
+        let (d, why) = run(23, &frame("› fix the failing test", &[]), 5, "[u1] user text");
+        assert!(!d && why.starts_with("alt_screen"), "user text at the edge: delivered={d} why={why}");
+        let (d, why) = run(23, &frame("› Ask Codex to do anyt", &["• Working (1s •", "  esc to interrupt)"]), 5, "[u1] busy");
+        assert!(!d && why.starts_with("busy"), "busy frame: delivered={d} why={why}");
+        let (d, why) = run(23, &frame("› Ask Codex to do anyt", &["• Working (1s • esc to", "  interrupt)"]), 0, "[u1] printing");
+        assert!(!d, "a frame still printing (busy word split by the wrap): delivered, why={why}");
+        let (d, why) = run(110, &frame("› Ask Codex to do anyt", &[]), 5, "[u1] wide");
+        assert!(!d && why.starts_with("alt_screen"), "clipped text away from the edge: delivered={d} why={why}");
+        // control: the head's remedy (pane widened, whole placeholder) delivers before and after the change
+        let (d, why) = run(110, &frame("› Ask Codex to do anything", &[]), 5, "[u1] widened");
+        assert!(d, "widened pane with the whole placeholder must deliver: {why}");
+        // THE DEFECT: the narrow pane, placeholder clipped at the right edge, idle and quiet
+        let (d, why) = run(23, &frame("› Ask Codex to do anyt", &[]), 5, "[u1] narrow");
+        assert!(d, "narrow codex pane (live 615 frame) must deliver; blocked_reason={why}");
+    }
+
     /// ★(0.14.31 · 리뷰 R1 · claude minor 7) **codex 작업 중 프레임은 배달 자격이 아니다** —
     /// 2026-09-07 19:08 로컬 PTY 실측(codex-cli 0.153.4 · `impl/R2-WP5-queue-codex-busy-frame-1908.txt`).
     ///
@@ -23887,6 +23956,7 @@ mod tests {
             alt_screen: true,
             block: None,
             after_cursor_dim: None,
+            pane_cols: 0,
         };
         for knob in ["1", "3", "30"] {
             let _knob = QueueEnvGuard::set(&[("CYS_QUEUE_QUIET_SECS", knob)]);
@@ -24253,6 +24323,7 @@ mod tests {
             alt_screen: alt,
             block: None,
             after_cursor_dim: None,
+            pane_cols: 0,
         };
         let b = |w: &'static str| PromptGate::Blocked(w);
         let cases: Vec<(&str, PromptGate, super::PromptObs, bool, crate::repaint::ScreenObs)> = vec![
@@ -31254,6 +31325,7 @@ after-tick liveness alone does not attribute a clock defect",
             alt_screen: false,
             block: None,
             after_cursor_dim: None,
+            pane_cols: 0,
         };
         assert_eq!(input_line_visibility(&base(), None), (Some(false), Some(false)));
         let mut o = base();
@@ -31313,6 +31385,7 @@ after-tick liveness alone does not attribute a clock defect",
             alt_screen: false,
             block: None,
             after_cursor_dim: None,
+            pane_cols: 0,
         }
     }
 

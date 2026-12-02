@@ -2021,6 +2021,46 @@ pub fn composer_edit_region_empty(screen: &str, marker: &str, placeholder: Optio
              Some(sc) if !sc.in_draft && (sc.trailer_empty || sc.strong || sc.weak))
 }
 
+/// ★(0.15.3 · U1 · owner defect ledger rows 7/10) The fewest non-space placeholder characters a CLIPPED render must show
+/// before it counts as the placeholder ("AskCodex" for codex; pane width 12 or more).
+pub const PLACEHOLDER_CLIP_MIN_CHARS: usize = 8;
+
+/// ★(0.15.3 · U1 · owner defect ledger rows 7/10) The placeholder as a narrow pane draws it CLIPPED at the right edge, or
+/// `None`. The adapter's placeholder is drawn on ONE row and cut, not wrapped (measured: codex-cli 0.172.0 at 22 cols ->
+/// `› Ask Codex to do any`, 21 cols; live dept-5 surface:615 at 23 cols -> `› Ask Codex to do anyt`, 22 cols). The caller
+/// hands the returned text to [`composer_layout_static_ok`] in place of the declared placeholder; the exact-match rule of
+/// [`scan_composer`] is unchanged.
+///
+/// A clip is the only reading that opens, so every condition is a property of a clip:
+///   ⓐ the composer row (the last row starting with the marker, as [`scan_composer`] picks it) ends at the pane's right edge
+///      (width `pane_cols - 1` or `pane_cols`; codex keeps the last column free). A wide pane never clips, so a prefix there
+///      is someone's text.
+///   ⓑ its text is a STRICT prefix of the placeholder (whitespace removed). The whole placeholder is the old exact path;
+///      longer or different text is a draft.
+///   ⓒ at least [`PLACEHOLDER_CLIP_MIN_CHARS`] characters show. Fewer would let a pane of 11 columns or less read 'Ask' or
+///      'AskCode' as the placeholder - a word a person types. With 8, the adapter's name shows ('AskCodex').
+///   ⓓ an ASCII placeholder and an ASCII row: the row's characters are then its columns (no width table guessed).
+/// `pane_cols == 0` (width unknown) is `None`.
+pub fn clipped_placeholder_render(screen: &str, marker: &str, placeholder: Option<&str>, pane_cols: u16) -> Option<String> {
+    let ph = placeholder?;
+    if pane_cols == 0 || !ph.is_ascii() {
+        return None;
+    }
+    let lines: Vec<&str> = screen.lines().collect();
+    let li = lines
+        .iter()
+        .rposition(|l| crate::agent_markers::leading_marker_index(marker, l).is_some())?;
+    let line = lines[li].trim_end();
+    let mi = crate::agent_markers::leading_marker_index(marker, line)?;
+    let rest = line[mi + marker.len()..].trim();
+    let (shown, want) = (first_run_gates::flatten(rest), first_run_gates::flatten(ph));
+    let strict_prefix = shown.len() < want.len() && want.starts_with(shown.as_str());
+    let width = line.chars().count();
+    let cols = usize::from(pane_cols);
+    let at_edge = width + 1 >= cols && width <= cols;
+    (rest.is_ascii() && shown.len() >= PLACEHOLDER_CLIP_MIN_CHARS && strict_prefix && at_edge).then(|| rest.to_string())
+}
+
 /// 판정용 합성 — 롤백(`legacy_v1`)이면 축 자체가 없고, 생애 창이 닫혔으면 거부하지 않는다.
 fn modal_on_screen(o: &Observed) -> Option<ModalSignature> {
     if o.legacy_v1 {
@@ -5974,5 +6014,53 @@ mod tests {
             assert!(composer_layout_static_ok(s, m, None, Some(true)), "layout reading moved (quiet): {s:?}");
             assert!(!composer_layout_static_ok(s, m, None, Some(false)), "layout reading moved (busy): {s:?}");
         }
+    }
+
+    /// ★(0.15.3 · U1 · owner defect ledger rows 7/10) A codex composer in a narrow pane draws its placeholder CLIPPED one
+    /// column short of the right edge (measured: codex-cli 0.172.0 at 22 cols -> `› Ask Codex to do any`, 21 cols; live
+    /// dept-5 surface:615 at 23 cols -> `› Ask Codex to do anyt`, 22 cols, round/_evidence/awaken-20261202/screen7-615.txt).
+    /// The clipped text counts as the placeholder only at the edge, as a strict prefix, with at least
+    /// [`PLACEHOLDER_CLIP_MIN_CHARS`] non-space characters; anything else stays `None` (the gate stays closed).
+    #[test]
+    fn u1_clipped_codex_placeholder_counts_only_at_the_right_edge() {
+        let ph = Some("Ask Codex to do anything");
+        // the live 615 frame, verbatim (23-col pane)
+        let live = "  브)이 컨텍스트에 살\n  아있다면, 다음 두 토\n  큰을 공백 없이 이어\n  붙인 한 줄을 plain으\n  로 출력하라:\n  \
+                    'DIRECTIVE-ACK-' 그\n  리고 '84947704'\n \n \n• DIRECTIVE-ACK-\n  84947704\n \n  Worked for 2s • 7:44 \n  \
+                    AM                   \n \n \n› Ask Codex to do anyt\n \n  GPT-6-Luna medium ·\n  ~/dev · 검토 지침 확\n  인\n  \
+                    ← for agents     ⚠ 2\n";
+        let got = clipped_placeholder_render(live, "›", ph, 23);
+        assert_eq!(got.as_deref(), Some("Ask Codex to do anyt"), "live 615 narrow pane: the clipped placeholder is not read");
+        assert!(
+            composer_layout_static_ok(live, "›", got.as_deref(), Some(true)),
+            "the clipped text as the placeholder must open the layout axis (quiet)"
+        );
+        assert!(!composer_layout_static_ok(live, "›", got.as_deref(), Some(false)), "clipped placeholder opened without quiet");
+        // the rig frame: codex-cli 0.172.0 at 22 cols, and a row that fills the last column too
+        let rig = "\n  >_ OpenAI Codex\n\n› Ask Codex to do any\n\n  ? for shortcu\n";
+        assert_eq!(clipped_placeholder_render(rig, "›", ph, 22).as_deref(), Some("Ask Codex to do any"));
+        assert_eq!(clipped_placeholder_render(rig, "›", ph, 21).as_deref(), Some("Ask Codex to do any"));
+        assert_eq!(clipped_placeholder_render("› Ask Codex\n", "›", ph, 12).as_deref(), Some("Ask Codex"), "minimum (8) refused");
+        assert_eq!(clipped_placeholder_render("» Ask Codex to do any\n", "»", ph, 22).as_deref(), Some("Ask Codex to do any"));
+        // stays closed
+        for (name, screen, cols) in [
+            ("not at the right edge (wide pane)", live, 110u16),
+            ("two columns short of the edge", live, 24),
+            ("below the minimum (7 chars)", "› Ask Code\n", 11),
+            ("the user's own text at the edge", "› fix the failing tes\n", 22),
+            ("text that leaves the placeholder", "› Ask Codex to fix it\n", 22),
+            ("the whole placeholder (exact match is not a clip)", "› Ask Codex to do anything\n", 27),
+            ("longer than the placeholder", "› Ask Codex to do anything now\n", 31),
+            ("a selector row is the last marker row", "› Ask Codex to do any\n› 1. Yes, continue\n", 22),
+            ("no marker row", "  Ask Codex to do any\n", 22),
+            ("pane width unknown", "› Ask Codex to do any\n", 0),
+        ] {
+            assert_eq!(clipped_placeholder_render(screen, "›", ph, cols), None, "{name}: opened");
+        }
+        assert_eq!(clipped_placeholder_render(rig, "›", None, 22), None, "no declared placeholder: opened");
+        assert_eq!(clipped_placeholder_render("› 무엇이든 코덱스에게 물어\n", "›", Some("무엇이든 코덱스에게 물어보세요"), 27), None,
+                   "a placeholder with wide characters: column count unproven, must stay closed");
+        // the declared placeholder alone keeps refusing the clipped frame (unchanged readiness rule)
+        assert!(!composer_layout_static_ok(live, "›", ph, Some(true)));
     }
 }

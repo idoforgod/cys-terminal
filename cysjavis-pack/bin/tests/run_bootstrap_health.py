@@ -8800,7 +8800,10 @@ def h_pred_8():
     #   그 밖의 count() 는 종전대로 적색이고, 면제 식이 늘거나 사라져도 적색이다.
     geometry = ("let lead = line.chars().take_while(|c| is_box(*c)).count();",
                 "let trail = rest.iter().rev().take_while(|c| is_box(**c)).count();",
-                "let box_width = trailer.first().filter(|l| is_rule_line(l)).map(|l| l.trim_end().chars().count());")
+                "let box_width = trailer.first().filter(|l| is_rule_line(l)).map(|l| l.trim_end().chars().count());",
+                # ★(0.15.3 U1 · rows 7/10) clipped_placeholder_render measures the DISPLAY WIDTH of one composer row to
+                #   prove a cut at the pane's right edge - geometry of one line, not a count of marker appearances.
+                "let width = line.chars().count();")
     judged = judge
     for g in geometry:
         need(judge.count(g) == 1, "면제한 상자 문자 계수 식이 판정부에 정확히 1건이 아니다(%d): %s" % (judge.count(g), g))
