@@ -2044,8 +2044,8 @@ pub fn seat_in_use(rate_account: Option<&str>, current: Option<&str>, alive: boo
     seat_in_use_tri(rate_account, current, alive, is_claude) != Some(false)
 }
 
-/// ★순수: 경보 적격 = `live` ∧ (`in_use != Some(false)` ∨ 관측 나이 ≤ `stale_secs`). `stale_secs == 0` 은 이 규칙을 끈다(`live` 만 — 0.14.42 동작).
-/// 판정 불가(`None`)는 사용 중으로 본다 · 나이가 비유한(NaN)이면 '넘지 않음'으로 본다(둘 다 경보를 지우는 쪽으로 오판하지 않는다).
+/// ★순수: 경보 적격 = `live` ∧ (`in_use == Some(true)` ∨ 관측 나이 ≤ `stale_secs`). `stale_secs == 0` 은 이 규칙을 끈다(`live` 만 — 0.14.42 동작).
+/// Unknown in-use (`None`) is eligible only inside the limit (0.15.3 U4) · 나이가 비유한(NaN)이면 '넘지 않음'으로 본다(경보를 지우는 쪽으로 오판하지 않는다).
 pub fn alert_eligible(live: bool, in_use: Option<bool>, age: f64, stale_secs: f64) -> bool {
     if !live {
         return false;
@@ -2053,7 +2053,9 @@ pub fn alert_eligible(live: bool, in_use: Option<bool>, age: f64, stale_secs: f6
     if stale_secs <= 0.0 {
         return true;
     }
-    in_use != Some(false) || !(age > stale_secs)
+    // ★0.15.3 U4(owner defect ledger rows 16/17): only a seat KNOWN to be in use keeps an old reading eligible. Unknown in-use (None) used to
+    // count as in use, so a reading hours old was re-published as a fresh crit every REMIND period after a re-login.
+    in_use == Some(true) || !(age > stale_secs)
 }
 
 /// 계정 축 경보 입력 한 행(창 단위) — `rate_window_live` 인 창만 행이 된다. `eligible=false` 인 행이 '신선도 규칙으로 빠진' 창이다.
@@ -3726,7 +3728,7 @@ mod tests {
             let _ = std::fs::remove_dir_all(&home);
         }
 
-        /// 판정 불가 = 사용 중: 좌석 폴더의 신원 파일이 사라져 읽을 수 없으면(결측 ≠ 미사용) +1801초에도 경보를 유지한다(진짜 한도 경보를 지우는 쪽으로 오판하지 않는다).
+        /// Unreadable identity (in-use unknown): the alert stays inside the stale limit; since 0.15.3 U4 a reading past the limit is held and resolved once as stale (it used to be re-published every REMIND period - owner defect ledger rows 16/17).
         #[test]
         fn b3_unreadable_identity_keeps_the_account_alert() {
             let (d, dir, home, f) = b3_fixture("s3");
@@ -3744,8 +3746,9 @@ mod tests {
             for dt in [70.0, 1799.0, 1801.0] {
                 crate::governance::check_alerts_with(&d, &mut fired, &cfg, t0 + dt);
             }
-            assert_eq!(account_alerts(&d, seq0, KEY_A), 2, "신원 판독 불가인데 +1801초에 A 경보가 사라졌다(REMIND 도 나가야 한다)");
-            assert!(b3_resolved(&d, seq0).is_empty(), "판정 불가 계정에 해소 알림이 나갔다");
+            // ★0.15.3 U4(owner defect ledger rows 16/17): unknown in-use past the limit is no longer re-published - held and resolved once as stale (was: 2 alerts, no resolve).
+            assert_eq!(account_alerts(&d, seq0, KEY_A), 1, "unknown in-use past the limit was re-published");
+            assert_eq!(b3_resolved(&d, seq0), vec![(KEY_A.to_string(), "stale".to_string())], "the held key must be resolved once as stale");
             crate::state::test_stop_daemon(&d);
             let _ = std::fs::remove_dir_all(&dir);
             let _ = std::fs::remove_dir_all(&home);
@@ -3912,7 +3915,9 @@ mod tests {
             assert!(e(true, Some(false), 1799.0, 1800.0));
             assert!(e(true, Some(false), 1800.0, 1800.0), "관측 나이 ≤ 1800 — 경계는 적격");
             assert!(!e(true, Some(false), 1801.0, 1800.0), "미사용 ∧ 1801초 → 부적격");
-            assert!(e(true, None, 99_999.0, 1800.0), "판정 불가 = 사용 중 — 나이와 무관하게 적격");
+            // ★0.15.3 U4: unknown in-use no longer keeps a reading older than the limit eligible (owner defect ledger rows 16/17).
+            assert!(!e(true, None, 99_999.0, 1800.0), "in-use unknown and older than the limit -> not eligible");
+            assert!(e(true, None, 1800.0, 1800.0), "in-use unknown but inside the limit -> eligible (a fresh crit is kept)");
             assert!(e(true, Some(true), 99_999.0, 1800.0), "사용 중이면 나이와 무관하게 적격");
             assert!(e(true, Some(false), f64::NAN, 1800.0), "비유한 나이는 '넘지 않음' — 경보를 지우는 쪽으로 오판하지 않는다");
             assert!(e(true, Some(false), -5.0, 1800.0), "시계 역행(음수 나이)도 적격");
@@ -4086,7 +4091,8 @@ mod tests {
             assert_eq!(v.claude_folders, vec![(ff.to_string_lossy().into_owned(), None)], "FIFO 신원은 판독 실패(None)여야 한다");
             assert_eq!(account_in_use("claude", "u-b3-a", &v), None);
             assert_eq!(rows_len, Some(1), "계정 조회가 행을 내지 못했다");
-            assert_eq!((fired_a, account_alerts(&d, seq0, KEY_A)), (true, 1), "판정 불가인데 +1801초 A 경보가 발화하지 않았다");
+            // ★0.15.3 U4: the FIFO must still block nothing (the tick returned above); unknown in-use past the limit no longer fires (was (true, 1)).
+            assert_eq!((fired_a, account_alerts(&d, seq0, KEY_A)), (false, 0), "unknown in-use past the limit fired");
             crate::state::test_stop_daemon(&d);
             let _ = std::fs::remove_dir_all(&dir);
             let _ = std::fs::remove_dir_all(&home);
@@ -4275,6 +4281,34 @@ mod tests {
             };
             assert_eq!(run("u11a", 0.0), (2, vec![]), "노브 0 인데 0.14.42 와 다르다(A 유지 + REMIND 1회 · 해소 알림 없음)");
             assert_eq!(run("u11b", 1800.0), (1, vec![(KEY_A.to_string(), "stale".to_string())]));
+        }
+
+        /// ★0.15.3 U4(owner defect ledger rows 16/17): a reading 14 h old whose in-use is UNKNOWN (identity cache empty -> None) must not be
+        /// re-published as a fresh crit every REMIND period. The first alert (fresh reading) is delivered at once as before; after the stale limit
+        /// the key is held and resolved once with reason "stale", never re-published.
+        #[test]
+        fn u4_stale_reading_with_unknown_in_use_is_not_republished_every_remind() {
+            let (d, dir, home, f) = b3_fixture("u4a");
+            let cfg = crate::alerts::AlertConfig::default();
+            let mut fired: HashMap<String, f64> = HashMap::new();
+            let _seat = b3_seat(&d, "worker-b3", "claude", Some(&f));
+            let t0 = crate::state::now_epoch();
+            let seq0 = d.bus.latest_seq();
+            const KEY_7D: &str = "account_rate:a-b3@example.test:7d";
+            assert!(note_rate_for_profile_at(&d, Some(&home), &f, &[rw("7d", 99.0, Some(t0 + 5.0 * 86_400.0))], "statusline", t0));
+            crate::governance::check_alerts_with_stale(&d, &mut fired, &cfg, t0 + 1.0, 1800.0);
+            assert_eq!(account_alerts(&d, seq0, KEY_7D), 1, "a fresh crit must be delivered at once (bar 3)");
+            // the identity can no longer be read: the cached view has no entry -> in_use None
+            d.seat_ident_cache.lock().unwrap().clear();
+            for dt in [50_400.0, 52_200.0, 54_000.0, 55_800.0] {
+                crate::governance::check_alerts_with_stale(&d, &mut fired, &cfg, t0 + dt, 1800.0);
+            }
+            let out = (account_alerts(&d, seq0, KEY_7D), b3_resolved(&d, seq0));
+            crate::state::test_stop_daemon(&d);
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::remove_dir_all(&home);
+            assert_eq!(out.0, 1, "a 14 h old reading with unknown in-use was re-published every remind period");
+            assert_eq!(out.1, vec![(KEY_7D.to_string(), "stale".to_string())], "the stale key must be resolved exactly once");
         }
 
         /// 경보 `detail` 가산 키가 실제 틱 산출물(버스 이벤트 payload)에 실린다 — observed_at · age_secs · in_use · reset_in_secs · held_secs · 기존 키 불변.

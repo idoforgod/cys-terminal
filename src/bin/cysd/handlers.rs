@@ -33728,8 +33728,9 @@ mod tests {
             for dt in [70.0, 1799.0, 1801.0] {
                 crate::governance::check_alerts_with(&daemon, &mut fired, &cfg, t + dt);
             }
-            assert_eq!(b3_alert_count(&daemon, seq0, SEAT_ALERT, seat_key), 2, "신원 판독 불가인데 +1801초에 좌석 경보가 사라졌다(REMIND 도 나가야 한다)");
-            assert!(b3_resolved(&daemon, seq0).is_empty());
+            // ★0.15.3 U4(owner defect ledger rows 16/17): unknown in-use past the limit is held and resolved once as stale (was: 2 alerts, no resolve).
+            assert_eq!(b3_alert_count(&daemon, seq0, SEAT_ALERT, seat_key), 1, "unknown in-use past the limit was re-published");
+            assert!(b3_resolved(&daemon, seq0).iter().any(|(k, r)| k == seat_key && r == "stale"), "the held seat key must be resolved as stale");
             crate::state::test_stop_daemon(&daemon);
             let _ = std::fs::remove_dir_all(&home);
         }

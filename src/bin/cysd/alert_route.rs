@@ -621,6 +621,10 @@ pub struct RouteState {
     pub suppressed_window: MinuteWindow,
     /// 미해결 집합 — 폐기 0의 보관처. 신규 도착도 여기 들어와 **같은 나이순 대기열**에서 배차된다.
     pub pending: BTreeMap<AlertKey, PendingAlert>,
+    /// ★0.15.3 U4(owner defect ledger rows 16/17): key -> epoch when the NEWEST observation's value was read (`detail.observed_at` of a
+    /// rate alert). Only keys still in `pending` are kept (pruned each dispatch pass). Not persisted: an entry restored after a restart
+    /// has no reading time and is not age-gated (it is delivered as before).
+    pub reading_at: HashMap<AlertKey, f64>,
     pub routed_total: u64,
     pub suppressed_total: u64,
     /// 상한 초과로 요약 키에 **접힌** 미해결 키 수(폐기가 아니라 접기 — 침묵 금지 카운터).
@@ -798,6 +802,18 @@ impl RouteState {
             p.reason = "admitted";
             self.pending_gen += 1;
         }
+    }
+
+    /// ★0.15.3 U4: drop a held entry that must not be delivered any more (its condition resolved, or its reading is past the age
+    /// limit). An entry already handed to the queue (`admitted_as`) is left alone - the queue owns it. Returns true when dropped.
+    pub fn drop_unadmitted(&mut self, key: &AlertKey) -> bool {
+        let dropped = matches!(self.pending.get(key), Some(p) if p.admitted_as.is_none());
+        if dropped {
+            self.pending.remove(key);
+            self.pending_gen += 1;
+        }
+        self.reading_at.remove(key);
+        dropped
     }
 
     /// ★인계 승인 — 큐가 그 항목을 확실히 가졌을(또는 이미 소비했을) 때만 원본을 놓는다.
@@ -1274,6 +1290,44 @@ impl RouteState {
         self.pending_gen += 1;
         n
     }
+}
+
+/// ★0.15.3 U4: the router's reading-age limit (seconds) = 2 x the publisher's stale limit (`CYS_ACCOUNT_ALERT_STALE_SECS`, default
+/// 1800 -> 3600). WHY 2x: the publisher accepts a reading up to the stale limit; one more remind period covers a normal hold (boot
+/// grace, 300 s cooldown, hourly cap). The knob at 0 turns the publisher rule off and this gate with it.
+pub fn reading_max_age_secs() -> f64 {
+    2.0 * crate::accounts::account_alert_stale_secs()
+}
+
+/// ★0.15.3 U4 (pure): is a reading taken at `reading_at` (epoch) too old to deliver at `epoch_now`? A clock that went backwards
+/// (negative age), a non-finite time or a limit of 0 never counts as too old (kept, the 0.15.2 behaviour).
+pub fn reading_too_old(reading_at: f64, epoch_now: f64, max_age: f64) -> bool {
+    max_age > 0.0 && reading_at.is_finite() && epoch_now - reading_at > max_age
+}
+
+/// ★0.15.3 U4: the reading time a publisher put on an `alert.*` event (`detail.observed_at`, rate alerts only). Other classes
+/// (health, exit, watchdog, queue, context.threshold) carry none and are never age-gated.
+fn payload_reading_at(event: &Value) -> Option<f64> {
+    let name = event.get("name").and_then(Value::as_str)?;
+    if !name.starts_with(ALERT_ENGINE_PREFIX) {
+        return None;
+    }
+    event.get("payload")?.get("detail")?.get("observed_at")?.as_f64()
+}
+
+/// ★0.15.3 U4: the publisher said a key is no longer active (`usage.alert_resolved{key,reason}`): drop its held, not-yet-queued
+/// entry so it is not delivered later. The key maps to the router key the way `summarize` builds it for `alert.<kind>`.
+fn handle_alert_resolved(daemon: &Arc<Daemon>, event: &Value) {
+    let Some(k) = event.get("payload").and_then(|p| p.get("key")).and_then(Value::as_str) else {
+        return;
+    };
+    let kind = k.split(':').next().unwrap_or("");
+    if kind.is_empty() {
+        return;
+    }
+    let name = format!("{ALERT_ENGINE_PREFIX}{kind}");
+    let key = AlertKey::with_detail(&name, None, key_detail(&name, &json!({"key": k})));
+    state_lock(daemon).drop_unadmitted(&key);
 }
 
 /// ★순수 판정. 순서가 계약이다.
@@ -3470,9 +3524,22 @@ pub fn handle_event(daemon: &Arc<Daemon>, event: &Value, now: Now) {
         route_office_spool(daemon, event, now);
         return;
     }
+    if event.get("name").and_then(Value::as_str) == Some("usage.alert_resolved") {
+        handle_alert_resolved(daemon, event);
+        return;
+    }
     let Some(item) = summarize(event) else {
         return;
     };
+    // ★0.15.3 U4: a rate alert built on a reading past the age limit is not delivered (and drops an older held copy of the key).
+    if let Some(ra) = payload_reading_at(event) {
+        let mut st = state_lock(daemon);
+        if reading_too_old(ra, now.epoch, reading_max_age_secs()) {
+            st.drop_unadmitted(&item.key);
+            return;
+        }
+        st.reading_at.insert(item.key.clone(), ra);
+    }
     // ★(0.14.53 · B-439) A CSO seat's OWN context.threshold goes to the master seat, not into the drop below: the CSO
     //   cannot clear itself (self-clear is refused) and master is the only seat that may cycle it, while a Claude Code
     //   master seat does not read `cys events`. It returns here, so it never reaches route_once/decide (no CSO inbox).
@@ -3725,7 +3792,13 @@ fn scan_order(a: &(&AlertKey, &PendingAlert), b: &(&AlertKey, &PendingAlert)) ->
 
 /// 반환: 이번 호출에 적재된 건수.
 pub fn dispatch(daemon: &Arc<Daemon>, now: Now) -> usize {
-    let batch = scan_batch(&state_lock(daemon));
+    let batch = {
+        let mut st = state_lock(daemon);
+        // ★0.15.3 U4: keep reading times only for keys still held (bounded by `pending`).
+        let RouteState { reading_at, pending, .. } = &mut *st;
+        reading_at.retain(|k, _| pending.contains_key(k));
+        scan_batch(&st)
+    };
     let mut routed = 0usize;
     // ★(성찰 A13 ②) `route_ctx` 는 **루프 밖에서 한 번**. 종전에는 키마다 다시 떠서
     //   `roles`→`surfaces`→`pending_queue` 3중 락을 최대 256회 잡았다(같은 자기증폭 경로).
@@ -3746,6 +3819,18 @@ pub fn dispatch(daemon: &Arc<Daemon>, now: Now) -> usize {
         let item = AlertItem { key, summary: p.summary.clone() };
         let clear_signal = is_clear_signal(&item.key, &ctx);
         if (clear_signal && clear_capped) || (!clear_signal && general_capped) {
+            continue;
+        }
+        // ★0.15.3 U4: a held alert whose reading aged past the limit during the hold is dropped, not flushed later.
+        let too_old = {
+            let mut st = state_lock(daemon);
+            let old = st.reading_at.get(&item.key).is_some_and(|ra| reading_too_old(*ra, now.epoch, reading_max_age_secs()));
+            if old {
+                st.drop_unadmitted(&item.key);
+            }
+            old
+        };
+        if too_old {
             continue;
         }
         let verdict = {
@@ -4801,6 +4886,135 @@ mod drills {
             .text
             .clone();
         assert!(text.contains("(반복 99건)"), "병합 건수는 문안에 1줄로 실린다: {text}");
+    }
+
+    /// ★0.15.3 U4 helper: an `alert.account_rate` event as governance publishes it, with the reading time in `detail.observed_at`.
+    fn u4_rate_ev(pct: f64, observed_at: f64) -> Value {
+        ev(
+            "alert.account_rate",
+            None,
+            json!({"kind": "account_rate", "key": "account_rate:a@u4.test:7d", "severity": "crit",
+                   "message": "a@u4.test 7d", "detail": {"account": "a@u4.test", "win": "7d", "used_pct": pct,
+                   "observed_at": observed_at, "age_secs": 0, "in_use": true}}),
+        )
+    }
+
+    /// ★0.15.3 U4 bar 2: a rate alert whose reading is older than the router age limit (2 x the stale limit = 3600 s) is not delivered.
+    #[test]
+    fn u4_router_drops_a_rate_alert_whose_reading_is_past_the_age_limit() {
+        let daemon = drill_daemon("u4-old");
+        let cso = seat(&daemon, "cso");
+        let now = after_grace(&daemon);
+        handle_event(&daemon, &u4_rate_ev(99.0, now.epoch - 7200.0), now);
+        assert_eq!(depth(&daemon, cso), 0, "a reading 2 h old was delivered to the CSO");
+        assert_eq!(pending_len(&daemon), 0, "a reading past the age limit must not stay held for later");
+    }
+
+    /// ★0.15.3 U4 bar 2: an alert held (boot grace) whose reading ages past the limit during the hold is dropped, not flushed later.
+    #[test]
+    fn u4_held_rate_alert_that_ages_past_the_limit_is_not_flushed_later() {
+        let daemon = drill_daemon("u4-aged");
+        let cso = seat(&daemon, "cso");
+        let early = Now::at(10.0);
+        handle_event(&daemon, &u4_rate_ev(99.0, early.epoch - 5.0), early);
+        assert_eq!((depth(&daemon, cso), pending_len(&daemon)), (0, 1), "premise: held in boot grace");
+        let later = Now::at(10.0 + 7200.0);
+        assert_eq!(reevaluate(&daemon, later), 0, "a held reading now 2 h old was delivered");
+        assert_eq!((depth(&daemon, cso), pending_len(&daemon)), (0, 0));
+    }
+
+    /// ★0.15.3 U4 bar 2: a held alert whose condition the publisher resolved (usage.alert_resolved) is dropped, not delivered later.
+    #[test]
+    fn u4_held_alert_whose_condition_resolved_is_dropped() {
+        let daemon = drill_daemon("u4-resolved");
+        let cso = seat(&daemon, "cso");
+        let early = Now::at(10.0);
+        handle_event(&daemon, &u4_rate_ev(99.0, early.epoch - 5.0), early);
+        assert_eq!(pending_len(&daemon), 1, "premise: held in boot grace");
+        handle_event(
+            &daemon,
+            &ev("usage.alert_resolved", None, json!({"key": "account_rate:a@u4.test:7d", "reason": "stale"})),
+            Now::at(20.0),
+        );
+        assert_eq!(pending_len(&daemon), 0, "the resolved alert is still held");
+        let after = Now::at(BOOT_GRACE_SECS + 100.0);
+        assert_eq!(reevaluate(&daemon, after), 0, "a resolved alert was delivered after the hold");
+        assert_eq!(depth(&daemon, cso), 0);
+    }
+
+    /// ★0.15.3 U4 bar 2/3 (guard): a burst held in boot grace delivers ONE line per key with the newest value; a fresh crit after the grace is delivered at once.
+    #[test]
+    fn u4_burst_after_a_hold_delivers_the_newest_per_key_and_a_fresh_crit_goes_at_once() {
+        let daemon = drill_daemon("u4-burst");
+        let cso = seat(&daemon, "cso");
+        let early = Now::at(10.0);
+        for pct in [95.0, 96.0, 97.0, 98.0, 99.0] {
+            handle_event(&daemon, &u4_rate_ev(pct, early.epoch - 5.0), early);
+        }
+        let after = Now::at(BOOT_GRACE_SECS + 100.0);
+        assert_eq!(reevaluate(&daemon, after), 1, "a held burst of one key must deliver exactly one line");
+        let text = daemon.get_surface(cso).unwrap().pending_queue.lock().unwrap().back().unwrap().text.clone();
+        assert!(text.contains("99"), "the delivered line must carry the newest value: {text}");
+        // a fresh crit for another key after the grace: delivered on arrival
+        let d2 = drill_daemon("u4-fresh");
+        let cso2 = seat(&d2, "cso");
+        let now = after_grace(&d2);
+        handle_event(&d2, &u4_rate_ev(99.0, now.epoch - 10.0), now);
+        assert_eq!(depth(&d2, cso2), 1, "a fresh crit was not delivered at once");
+    }
+
+    /// ★0.15.3 U4 G-R1: the age test itself - clock jump backwards (negative age), no usable time, limit 0 (knob off) are never "too old".
+    #[test]
+    fn u4_reading_too_old_table() {
+        assert!(reading_too_old(1000.0, 1000.0 + 3601.0, 3600.0));
+        assert!(!reading_too_old(1000.0, 1000.0 + 3600.0, 3600.0), "exactly at the limit is kept");
+        assert!(!reading_too_old(1000.0 + 7200.0, 1000.0, 3600.0), "clock went backwards: negative age is kept");
+        assert!(!reading_too_old(f64::NAN, 1000.0, 3600.0), "no usable reading time is kept");
+        assert!(!reading_too_old(f64::INFINITY, 1000.0, 3600.0));
+        assert!(!reading_too_old(1000.0, 99_000.0, 0.0), "limit 0 (knob off) gates nothing");
+    }
+
+    /// ★0.15.3 U4 G-R1: a rate alert with NO reading time (observed_at null or absent) is delivered as before (no gate).
+    #[test]
+    fn u4_rate_alert_without_a_reading_time_is_delivered_as_before() {
+        let daemon = drill_daemon("u4-notime");
+        let cso = seat(&daemon, "cso");
+        let now = after_grace(&daemon);
+        let mut e = u4_rate_ev(99.0, 0.0);
+        e["payload"]["detail"]["observed_at"] = Value::Null;
+        handle_event(&daemon, &e, now);
+        assert_eq!(depth(&daemon, cso), 1, "a rate alert without a reading time was not delivered");
+    }
+
+    /// ★0.15.3 U4 G-R1: two observations of ONE key (the publisher folds inputs to one per key; the router keeps the newest):
+    /// fresh-then-old drops the held fresh copy (the publisher's newest word is "old"); old-then-fresh delivers the fresh one.
+    #[test]
+    fn u4_one_key_newest_reading_decides() {
+        let daemon = drill_daemon("u4-twice-a");
+        let cso = seat(&daemon, "cso");
+        let early = Now::at(10.0);
+        handle_event(&daemon, &u4_rate_ev(99.0, early.epoch - 5.0), early);
+        handle_event(&daemon, &u4_rate_ev(98.0, early.epoch - 7200.0), Now::at(11.0));
+        assert_eq!(pending_len(&daemon), 0, "an old newest reading must drop the held copy of the key");
+        assert_eq!(reevaluate(&daemon, Now::at(BOOT_GRACE_SECS + 100.0)), 0);
+        assert_eq!(depth(&daemon, cso), 0);
+        let d2 = drill_daemon("u4-twice-b");
+        let cso2 = seat(&d2, "cso");
+        handle_event(&d2, &u4_rate_ev(98.0, early.epoch - 7200.0), early);
+        handle_event(&d2, &u4_rate_ev(99.0, early.epoch - 5.0), Now::at(11.0));
+        assert_eq!(reevaluate(&d2, Now::at(BOOT_GRACE_SECS + 100.0)), 1, "a fresh newest reading must be delivered");
+        assert_eq!(depth(&d2, cso2), 1);
+    }
+
+    /// ★0.15.3 U4 bar 3 / F2 (guard): context.threshold carries no reading time and is still delivered at once.
+    #[test]
+    fn u4_context_threshold_is_still_delivered_at_once() {
+        let daemon = drill_daemon("u4-ctx");
+        let cso = seat(&daemon, "cso");
+        let worker = seat(&daemon, "worker");
+        let now = after_grace(&daemon);
+        handle_event(&daemon, &ev("context.threshold", Some(worker), json!({"role": "worker", "context_pct": 62, "threshold": 60})), now);
+        assert_eq!(depth(&daemon, cso), 1, "context.threshold was not delivered");
     }
 
     /// ★폭풍 봉인 ②: 서로 다른 100키(쿨다운이 안 걸리는 최악)는 **시간당 상한 20**에서 멈춘다.
