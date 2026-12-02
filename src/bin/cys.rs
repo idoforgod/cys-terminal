@@ -14843,6 +14843,12 @@ fn run_boot(cwd: Option<String>, as_json: bool) -> i32 {
             // ★(0.14.31 · 리뷰 R3b · codex) 채택을 **표식 판독 실패로 미룬** 사실. 관문이 재발한 것과
             //   달리 사람이 할 조치가 없으므로(관문은 이미 통과했다) 처방 문안이 달라야 한다.
             let mut adopt_unread: Option<String> = None;
+            // ★0.15.3 A1738 (CEO condition 1): the gate this boot still holds, so a codex sign-in hold prints the same
+            //   waiting line as launch-agent (it names Ctrl+L, then `cys boot` again). Set below on both held paths.
+            let mut held_gate: Option<String> = match &recheck {
+                GateRecheck::StillHeld { gate_id, .. } => Some(gate_id.clone()),
+                _ => None,
+            };
             if let (GateRecheck::Adopt(evidence), Some(sid)) = (&recheck, sid) {
                 println!(
                     "· {agent}: 역할 '{role}' 관문 통과 확인({}) — 좌석 재사용 · 디렉티브 주입(스폰 0)",
@@ -14866,6 +14872,8 @@ fn run_boot(cwd: Option<String>, as_json: bool) -> i32 {
                         if let BootVerdict::GatePending { gate, tail } = &other {
                             if gate == GATE_ID_ADOPT_UNREAD {
                                 adopt_unread = Some(tail.clone());
+                            } else {
+                                held_gate = Some(gate.clone());
                             }
                         }
                         let why = if adopt_unread.is_some() {
@@ -14950,6 +14958,9 @@ fn run_boot(cwd: Option<String>, as_json: bool) -> i32 {
                 println!(
                     "· {agent}: 역할 '{role}' 첫기동 관문 보류({why} · {recheck_note}) — 사람 1회 조치 필요\n                   확인: `cys read-screen --surface {sref}` (스폰·회수·파괴 모두 하지 않음)"
                 );
+                if let Some(line) = held_gate.as_deref().and_then(|g| gate_signin_wait_line(g, &sref)) {
+                    println!("                   {line}");
+                }
             }
             // ★(리뷰 R3b · codex) 처방은 사유를 따라간다 — 관문이 아니라 **표식 판독 실패**로 미뤄졌으면
             //   사람이 관문을 통과시킬 것이 없다(이미 통과했다). 데몬 응답만 회복되면 다음 부트가 채택한다.
@@ -17377,6 +17388,9 @@ fn launch_on_surface_guarded(
 
 /// 0.15.3 UNIT-C item 1: one plain line when the held gate is a vendor sign-in screen (the seat waits for
 /// the user's own sign-in; no key was sent). `None` for every other gate.
+/// A1738 (CEO condition 1, carried false hold): the old sign-in text can stay on the Codex screen after sign-in and
+/// keep the seat held; Ctrl+L (Codex: clear the terminal UI, keeps the chat) removes it from the visible grid -
+/// measured in guest a1738/06-cells5.txt and pinned by inject_guard::tests::a1738_* - then `cys boot` adopts the seat.
 fn gate_signin_wait_line(gate: &str, surface: &str) -> Option<String> {
     match gate {
         GATE_ID_PANE_TOO_SHORT => Some(format!(
@@ -17385,8 +17399,8 @@ fn gate_signin_wait_line(gate: &str, surface: &str) -> Option<String> {
         )),
         "codex-signin-method" | "codex-browser-signin" => Some(format!(
             "[launch-agent] {surface}: codex 가 아직 로그인되지 않았다 — 사용자의 로그인을 기다린다 \
-             (보낸 키 0 · 연 브라우저 0). 그 화면에서 직접 로그인한 뒤 `cys boot` 을 다시 실행하라 \
-             (새 pane 을 만들지 마라)."
+             (보낸 키 0 · 연 브라우저 0). 그 화면에서 직접 로그인한 뒤, 그 pane 에서 Ctrl+L 을 한 번 눌러 \
+             지나간 로그인 메뉴 글자를 화면에서 지우고 `cys boot` 을 다시 실행하라 (새 pane 을 만들지 마라)."
         )),
         _ => None,
     }
@@ -17675,6 +17689,19 @@ mod unit_c_fix1_reused_seat_tests {
 mod gate_signin_wait_line_tests {
     use super::*;
 
+    /// ★0.15.3 A1738 (CEO condition 1): after sign-in the owner runs `cys boot`; when that boot still holds a codex
+    /// sign-in seat (the carried false hold: adoption, then the injection guard holds) its message names the same step.
+    #[test]
+    fn a1738_boot_hold_prints_the_codex_waiting_line() {
+        let src = include_str!("cys.rs");
+        let p = src.find("\nfn run_boot(").expect("run_boot");
+        let end = p + src[p..].find("\n}\n").expect("fn end");
+        let body = &src[p..end];
+        assert!(body.contains(concat!("gate_signin_wait_line", "(g, &sref)")), "cys boot's held branch does not print the codex waiting line");
+        assert!(body.contains(concat!("held_gate = Some(", "gate.clone())")), "the adopt-then-held path does not record its gate");
+        assert!(body.contains(concat!("GateRecheck::StillHeld { gate_id, .. } => Some(", "gate_id.clone())")), "the still-held path does not record its gate");
+    }
+
     #[test]
     fn codex_signin_hold_says_the_seat_waits_for_the_users_sign_in() {
         for gate in ["codex-signin-method", "codex-browser-signin"] {
@@ -17683,6 +17710,11 @@ mod gate_signin_wait_line_tests {
             assert!(line.contains("surface:7"), "{line}");
             assert!(line.contains("sign-in") || line.contains("로그인"), "{line}");
             assert!(!line.contains('\n'), "one line: {line}");
+            // ★0.15.3 A1738 condition 1: the line names the measured step that removes old sign-in text from the
+            // Codex screen (Ctrl+L, guest a1738/06-cells5.txt), THEN `cys boot` again.
+            let step = line.find("Ctrl+L").unwrap_or_else(|| panic!("{gate}: the workaround step is not named: {line}"));
+            let boot = line.find("`cys boot`").unwrap_or_else(|| panic!("{gate}: no cys boot: {line}"));
+            assert!(step < boot, "{gate}: Ctrl+L must come before cys boot: {line}");
         }
         // Every gate that is not a vendor sign-in keeps the old prescription only.
         for gate in ["theme", "folder-trust", "bypass-disclaimer", "login-method", cys::readiness::MODAL_UNKNOWN_ID] {

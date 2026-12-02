@@ -1,0 +1,40 @@
+ 
+  >_ OpenAI Codex (v0.173.0)
+     ~
+ 
+ 
+› hello
+ 
+ 
+■ {"error":"a1738 rig: 400"}
+ 
+ 
+› Choose how you want to use Codex. > 1. Sign in with ChatGPT 2. Sign in with Device Code 3. Sign in another way Press
+  enter to continue
+ 
+ 
+■ {"error":"a1738 rig: 400"}
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+› Ask Codex to do anything
+ 
+  fake-model default · ~ · hello
+  ← for agents · ? for shortcuts                                                               ⚠ 1 warning · f2 to view

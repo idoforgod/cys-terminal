@@ -2040,4 +2040,34 @@ mod tests {
             "미실측 버전 좌석에 Return 이 나갔다"
         );
     }
+
+    /// ★0.15.3 UNIT-C carry (CEO A1738 condition 2, codex r2 R2 false hold). Frames recorded in a guest clone (no
+    /// account): codex-cli 0.173.0 against a local endpoint that answers 400, the codex sign-in menu text submitted as a
+    /// prompt so it sits in Codex's own history above a ready composer, then one step (evidence
+    /// round/_evidence/0153-unit-c/a1738/06-cells5.txt). (a) The injection guard holds that frame as codex-signin-method
+    /// (the carried false hold; judging logic unchanged). (b) After Ctrl+L - Codex's "clear the terminal UI" key; it
+    /// keeps the conversation - and after /clear (new chat) the visible grid no longer carries the text and the guard sends.
+    #[test]
+    fn a1738_captured_signin_text_holds_and_ctrl_l_or_clear_lifts_it() {
+        let gs = first_run_gates::builtin();
+        let d = |screen: &str| decide(&Observed { screen, gates: &gs, awakened: Some(false), guard_off: false, readiness_legacy: false, cli_versions: &[], version_pin_legacy: false });
+        for (name, before) in [
+            ("ctrll", include_str!("testdata/a1738-codex-ctrll-before.txt")),
+            ("clear", include_str!("testdata/a1738-codex-clear-before.txt")),
+        ] {
+            assert!(before.contains("Ask Codex to do anything"), "{name}: premise - a ready composer is drawn");
+            match d(before) {
+                Decision::Hold(h) => assert_eq!(h.id, "codex-signin-method", "{name}"),
+                other => panic!("{name}: the carried false hold no longer reproduces: {other:?}"),
+            }
+        }
+        for (name, after) in [
+            ("ctrll", include_str!("testdata/a1738-codex-ctrll-after.txt")),
+            ("clear", include_str!("testdata/a1738-codex-clear-after.txt")),
+        ] {
+            assert!(after.contains("Ask Codex to do anything"), "{name}: premise - still a ready composer");
+            assert!(!after.contains("Sign in with"), "{name}: premise - the step removed the text from the visible grid");
+            assert!(matches!(d(after), Decision::Send), "{name}: still held after the step: {:?}", d(after));
+        }
+    }
 }

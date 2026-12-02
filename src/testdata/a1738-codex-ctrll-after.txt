@@ -1,0 +1,40 @@
+ 
+ 
+  >_ OpenAI Codex (v0.173.0)
+     ~
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+› Ask Codex to do anything
+ 
+  fake-model default · ~ · hello
+  ← for agents · ? for shortcuts                                                               ⚠ 1 warning · f2 to view
