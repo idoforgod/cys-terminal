@@ -805,6 +805,12 @@ fn user_allow_hosts() -> Vec<String> {
 #[tauri::command]
 fn open_url(url: String) -> Result<(), String> {
     url_host_allowed(&url)?;
+    system_open(&url)
+}
+
+/// 검사를 마친 https 주소를 시스템 브라우저로 연다(호출부가 허용 판정을 끝냈다 — `open_url` 의 allowlist,
+/// `agent_install_open_terms` 의 고정 약관 목록).
+fn system_open(url: &str) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     let r = std::process::Command::new("open").arg(&url).spawn();
     #[cfg(target_os = "windows")]
@@ -7474,6 +7480,121 @@ fn fresh_start_ack() -> Result<(), String> {
     record_install_identity(&install_identity_path(), current_install_stamp().as_deref())
 }
 
+// ───── AUTOINSTALL-A (0.15.3): CLI 자동 설치 동의 화면·엔진 (판정은 전부 `cys::agent_install` — 여기는 얇은 연결만) ─────
+// 불변식: 이 명령들의 어떤 실패도 앱 기동·좌석 시작을 막지 않는다 — 화면은 기동이 끝난 뒤 따로(await 없이) 열리고,
+// 설치는 별도 스레드에서 돌며, 실패는 결과 파일과 화면의 실패 상태로만 드러난다. 자격 증명은 읽지도 쓰지도 않는다.
+
+/// 한 앱에 설치 실행은 하나 — 두 번째 시작은 거절된다(자식을 또 낳지 않는다).
+static AGENT_INSTALL_GATE: cys::agent_install::RunGate = cys::agent_install::RunGate::new();
+
+/// (홈 문자열, LOCALAPPDATA, SHELL). 빈 값은 없는 것으로 본다.
+fn agent_install_env() -> (String, Option<String>, Option<String>) {
+    let home = cys::home_dir().to_string_lossy().into_owned();
+    let lad = std::env::var("LOCALAPPDATA").ok().filter(|s| !s.is_empty());
+    let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty());
+    (home, lad, shell)
+}
+
+/// 동의 화면이 그리는 전부 — 세 CLI 의 공급사·실행될 명령·약관, 지금 있는지(전체 경로 `--version`), 동의 기록, 진행 중 실행.
+/// `--version` 확인이 몇 초 걸릴 수 있어 블로킹 풀에서 돈다(창이 굳지 않게).
+#[tauri::command]
+async fn agent_install_view() -> Result<Value, String> {
+    tokio::task::spawn_blocking(|| {
+        use cys::agent_install as ai;
+        let (home, lad, _) = agent_install_env();
+        let home_p = cys::home_dir();
+        let consent = ai::read_consent(&home_p);
+        let probes = ai::probe_all(ai::Os::current(), &home, lad.as_deref(), ai::PROBE_TIMEOUT);
+        let result = std::fs::read_to_string(ai::result_path(&home_p)).ok();
+        ai::view_json(ai::Os::current(), &consent, &probes, AGENT_INSTALL_GATE.is_active(), result.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// 진행 상태(화면이 1초마다 묻는다 — 이벤트를 듣기 전에 끝나 버리는 경쟁이 없다). 결과 파일이 없으면 result null.
+#[tauri::command]
+fn agent_install_status() -> Value {
+    use cys::agent_install as ai;
+    let running = AGENT_INSTALL_GATE.is_active();
+    let result = std::fs::read_to_string(ai::result_path(&cys::home_dir()))
+        .ok()
+        .map(|t| ai::normalize_stale_run(&t, running))
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .unwrap_or(Value::Null);
+    json!({ "running": running, "result": result })
+}
+
+/// 사용자가 화면을 떠났다(선택 설치·지금은 아님·닫기). 기록을 쓰고, 선택 설치면 고른 CLI 의 설치를 시작한다.
+/// 기록을 쓰지 못하면 아무것도 설치하지 않고 Err(화면이 알린다 — 앱은 그대로 쓸 수 있다).
+#[tauri::command]
+fn agent_install_consent(app: AppHandle, action: String, selected: Vec<String>) -> Result<Value, String> {
+    use cys::agent_install as ai;
+    let ticked = ai::parse_selected(&selected)?;
+    let action = match action.as_str() {
+        "install_selected" => ai::ConsentAction::InstallSelected,
+        "not_now" => ai::ConsentAction::NotNow,
+        "closed" => ai::ConsentAction::Closed,
+        other => return Err(format!("unknown consent action: {other}")),
+    };
+    // FIX1 MAJOR-2: 앞선 "선택 설치" 동의를 지우지 않는다(합치거나 그대로 둔다) — 규칙은 lib 의 record_consent 한 곳.
+    let (rec, to_install) = ai::record_consent(&cys::home_dir(), action, &ticked, &ai::utc_now())?;
+    let started = !to_install.is_empty() && agent_install_start(app, to_install);
+    Ok(json!({
+        "decision": rec.decision.as_str(),
+        "selected": rec.selected.iter().map(|c| c.key()).collect::<Vec<_>>(),
+        "started": started,
+    }))
+}
+
+/// 동의 화면의 약관 링크 — 화면이 보낸 것은 (CLI 키, 번호)뿐이고 주소는 고정 목록(`Cli::terms_urls`)에서 꺼낸다.
+/// 그래서 이 명령으로는 그 목록 밖의 주소를 열 수 없다(`open_url` 의 허용 목록은 넓히지 않는다).
+#[tauri::command]
+fn agent_install_open_terms(cli: String, index: usize) -> Result<(), String> {
+    let c = cys::agent_install::Cli::from_key(&cli).ok_or_else(|| format!("unknown CLI key: {cli}"))?;
+    let url = c.terms_urls().get(index).ok_or_else(|| format!("no terms link {index} for {cli}"))?;
+    system_open(url)
+}
+
+/// 실패한 CLI 다시 설치 — 이미 "선택 설치"로 동의한 CLI 만(동의 없이 설치기를 돌리는 길을 만들지 않는다).
+#[tauri::command]
+fn agent_install_retry(app: AppHandle, selected: Vec<String>) -> Result<Value, String> {
+    use cys::agent_install as ai;
+    let want = ai::parse_selected(&selected)?;
+    let sel = ai::retry_selection(&ai::read_consent(&cys::home_dir()), &want)?;
+    if !agent_install_start(app, sel.clone()) {
+        return Err("an install is already running".to_string());
+    }
+    Ok(json!({ "started": true, "selected": sel.iter().map(|c| c.key()).collect::<Vec<_>>() }))
+}
+
+/// 설치 실행을 별도 스레드에서 시작한다. 이미 실행 중이거나 스레드를 못 만들면 false(자식 0).
+/// 결과 파일은 상태가 바뀔 때마다 쓰고(SEAM.md §1), 끝 상태를 쓴 **뒤에** `agent-install-done` 을 보낸다.
+fn agent_install_start(app: AppHandle, selected: Vec<cys::agent_install::Cli>) -> bool {
+    use cys::agent_install as ai;
+    let Some(guard) = AGENT_INSTALL_GATE.try_begin() else {
+        return false;
+    };
+    let (home, lad, shell) = agent_install_env();
+    let plan = ai::production_plan(&selected, ai::Os::current(), &home, lad.as_deref(), shell.as_deref(), &app_version());
+    std::thread::Builder::new()
+        .name("agent-install".into())
+        .spawn(move || {
+            let _guard = guard;
+            let home_p = cys::home_dir();
+            // G-WIN: Codex 의 Windows 설치기가 USER Path 값 형식을 REG_EXPAND_SZ → REG_SZ 로 바꾸는 것(RUNNER-3CLI.md X2)을
+            // 실행 뒤 되돌린다. unix 에서는 읽기가 None 이라 아무것도 하지 않는다. 쓰기 실패는 설치 결과를 바꾸지 않는다.
+            let (end, _path_kind_write) = ai::guard_user_path_kind(&ai::user_path_read, &ai::user_path_write, || {
+                ai::run_plan_safely(&plan, &mut |s| {
+                    let _ = ai::write_result(&home_p, s);
+                })
+            });
+            let payload: Value = serde_json::from_str(&ai::run_state_json(&end)).unwrap_or(Value::Null);
+            let _ = app.emit("agent-install-done", payload);
+        })
+        .is_ok()
+}
+
 /// `fresh_start_ack` 의 테스트 가능한 심장 — 기록 경로·스탬프를 주입받는다. 스탬프를 잴 수 없거나 쓰기가
 /// 실패하면 Err(사유) — 기록하지 못한 것을 성공으로 위장하지 않는다.
 fn record_install_identity(path: &std::path::Path, stamp: Option<&str>) -> Result<(), String> {
@@ -9301,6 +9422,11 @@ fn main() {
             dept_purge_preview_by_socket,
             fresh_start_check,
             fresh_start_ack,
+            agent_install_view,
+            agent_install_status,
+            agent_install_consent,
+            agent_install_retry,
+            agent_install_open_terms,
             reset_gate_status,
             factory_reset_preview,
             factory_reset_execute,

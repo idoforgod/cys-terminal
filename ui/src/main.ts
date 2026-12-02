@@ -36,6 +36,7 @@ import {
   type UpdateView,
 } from "./updatestate";
 import { planRestartInject, restartInvokeFailureReason } from "./restartplan";
+import { agentInstallAutoFlow, agentInstallMenuFlow } from "./agentinstallmodal"; // AUTOINSTALL-A(0.15.3)
 import { DEFAULT_BG, readableForeground } from "./theme";
 import { reorderWorkspace, reorderGroup } from "./reorder";
 import {
@@ -11182,6 +11183,9 @@ async function start() {
   // 사이드바 노드 신호(B3): 시작 1회 + 10s idle 폴백(이벤트 구동은 onDaemonEvent에서). CC 5s 폴링보다 가벼움.
   refreshSidebarStatus();
   setInterval(refreshSidebarStatus, 10000);
+  // ★AUTOINSTALL-A(0.15.3): 복원이 끝난 **뒤** CLI 설치 동의 화면 — await 하지 않는다(실패·거절·설치가 기동을 막지 않는다).
+  //   다른 모달(새로 시작 심문 등)이 떠 있으면 열지 않는다(agentInstallAutoFlow 안의 판정). 상단 [CLI 설치] 로 언제든 다시 연다.
+  void agentInstallAutoFlow(invoke, listen);
 }
 
 /// ★(0.14.43 · J2) 재시작 뒤 1회 판정 pull — 인앱 업데이트를 눌렀는데 설치되지 않은 채 앱이 다시 열렸으면(윈도우 스마트 앱 컨트롤 차단 등)
@@ -11381,6 +11385,7 @@ document.getElementById("cc-board-search")!.addEventListener("input", (e) => {
   renderBoardDomains();
 });
 document.getElementById("btn-update")!.addEventListener("click", () => onUpdateButton());
+document.getElementById("btn-agent-install")!.addEventListener("click", () => void agentInstallMenuFlow(invoke, listen));
 document.getElementById("btn-restart-daemon")!.addEventListener("click", () => void manualRestartAllDaemons());
 document.getElementById("btn-factory-reset")!.addEventListener("click", () => void factoryResetFlow());
 document.getElementById("btn-theme")!.addEventListener("click", (e) =>

@@ -14480,6 +14480,40 @@ fn apply_windows_agent_fallback(agent: &str, mut d: AgentDetection) -> AgentDete
     d
 }
 
+/// ★AUTOINSTALL-A(0.15.3 · 오너 2026-12-01) 전체 경로 탐침 — 맨 이름 조회(PATH)가 빈손일 때 **네이티브 설치 폴더를 전체 경로로** 묻는다.
+/// 앱(GUI)의 PATH 는 `/usr/bin:/bin:/usr/sbin:/sbin` 뿐이라 네이티브 설치(`~/.local/bin`)를 못 보고 "Claude Code CLI가 없습니다" 카드가
+/// 설치 뒤에도 남았다(MAC.md §4.2). pane PATH 는 이미 `~/.local/bin` 을 덧붙이므로 **pane 이 실행하는 것을 게이트도 본다**(Windows
+/// WP8 INV-1 과 같은 방향). 후보 목록·판정은 설치 엔진(`cys::agent_install`)과 **같은 정의처**다 — 파일이 있고 실행권이 있고
+/// `<경로> --version` 이 답해야 설치됨이다(잘린 파일을 설치됨으로 오판하지 않는다 — MAC.md §3.3).
+/// 세 CLI(claude·codex·gemini=agy) 밖의 어댑터와 이미 설치로 판정된 결과는 건드리지 않는다.
+fn apply_full_path_probe(
+    agent: &str,
+    d: AgentDetection,
+    os: cys::agent_install::Os,
+    home: &str,
+    local_app_data: Option<&str>,
+) -> AgentDetection {
+    if d.installed {
+        return d;
+    }
+    let Some(cli) = cys::agent_install::Cli::from_agent_key(agent) else {
+        return d;
+    };
+    let mut d = d;
+    for p in cys::agent_install::candidate_paths(cli, os, home, local_app_data) {
+        if !is_executable_file(&p) {
+            continue;
+        }
+        if let Some(version) = cys::agent_install::probe_version(&p, std::time::Duration::from_secs(5)) {
+            d.reason = format!("{} → 전체 경로 발견 {} ({version})", d.reason, p.display());
+            d.resolved = Some(p);
+            d.installed = true;
+            return d;
+        }
+    }
+    d
+}
+
 /// 어댑터 설치 감지의 **단일 오라클**(재감사 §3 CS-1③ · B12) — run_boot·`cys agent-detect`,
 /// 그리고 그 JSON 을 소비하는 python `detect_reviewer` 가 **같은 판정**을 쓴다(종전엔 Rust 인라인
 /// 판정과 python 자체 판정이 별개라 실행권 체크 유무가 어긋났다 = 두 오라클 불일치).
@@ -14518,7 +14552,7 @@ fn detect_agent_binary(agent: &str, agents: &Value) -> AgentDetection {
             (false, None, format!("PATH 미발견 {bin}"))
         }
     };
-    apply_windows_agent_fallback(
+    let d = apply_windows_agent_fallback(
         agent,
         AgentDetection {
             installed,
@@ -14527,7 +14561,11 @@ fn detect_agent_binary(agent: &str, agents: &Value) -> AgentDetection {
             reason,
             hint: install_hint(agent).to_string(),
         },
-    )
+    );
+    // ★AUTOINSTALL-A: 위 조회가 모두 빈손이면 설치 엔진과 같은 전체 경로 탐침으로 한 번 더 묻는다(GUI PATH 가 못 보는 네이티브 폴더).
+    let home = cys::home_dir().to_string_lossy().into_owned();
+    let local_app_data = std::env::var("LOCALAPPDATA").ok();
+    apply_full_path_probe(agent, d, cys::agent_install::Os::current(), &home, local_app_data.as_deref())
 }
 
 /// `cys agent-detect [--json]` — 어댑터별 설치 감지를 **한 곳에서** 판정해 내보낸다.
@@ -33175,6 +33213,84 @@ mod tests {
         assert_eq!(d.bin, "no-such-agent-xyz");
         assert!(!d.installed);
         let _ = std::fs::remove_dir_all(&td);
+    }
+
+    /// 전체 경로 탐침 시험용 — 공백이 든 임시 HOME 에 `.local/bin/<name>` 을 만든다(`body` = 스크립트 본문).
+    #[cfg(unix)]
+    fn probe_home(tag: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let home = std::env::temp_dir().join(format!("cys-fullpath-{tag}-{}", std::process::id())).join("h o m e");
+        let bin = home.join(".local").join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for (name, body) in files {
+            let p = bin.join(name);
+            std::fs::write(&p, body).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        home
+    }
+
+    fn undetected(bin: &str) -> AgentDetection {
+        AgentDetection {
+            installed: false,
+            bin: bin.to_string(),
+            resolved: None,
+            reason: format!("PATH 미발견 {bin}"),
+            hint: "install me".to_string(),
+        }
+    }
+
+    /// ★AUTOINSTALL-A bar 3 핀: GUI PATH 가 못 보는 네이티브 폴더 설치를 **전체 경로 `--version`** 으로 찾는다
+    /// (RED: 탐침이 없던 v0.15.2 에서는 claude 설치 뒤에도 installed:false 였다 — MAC.md §2.5).
+    #[cfg(unix)]
+    #[test]
+    fn full_path_probe_finds_a_native_folder_install_the_gui_path_misses() {
+        let home = probe_home("find", &[("claude", "#!/bin/sh\necho '2.1.333 (Claude Code)'\n"), ("agy", "#!/bin/sh\necho 1.5.21\n")]);
+        let h = home.to_string_lossy().into_owned();
+        let d = apply_full_path_probe("claude", undetected("claude"), cys::agent_install::Os::Unix, &h, None);
+        assert!(d.installed, "전체 경로 --version 이 답하면 설치됨: {}", d.reason);
+        assert_eq!(d.resolved.as_deref(), Some(home.join(".local/bin/claude").as_path()));
+        assert!(d.reason.contains("PATH 미발견") && d.reason.contains("2.1.333"), "원래 사유를 지우지 않고 발견 근거를 잇는다: {}", d.reason);
+        let g = apply_full_path_probe("gemini", undetected("agy"), cys::agent_install::Os::Unix, &h, None);
+        assert!(g.installed, "어댑터 키 gemini 는 agy 로 본다: {}", g.reason);
+        assert_eq!(g.resolved.as_deref(), Some(home.join(".local/bin/agy").as_path()));
+        let _ = std::fs::remove_dir_all(home.parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn full_path_probe_does_not_trust_a_file_that_cannot_answer_version() {
+        let home = probe_home("trunc", &[("codex", "#!/bin/sh\nexit 3\n")]);
+        let h = home.to_string_lossy().into_owned();
+        let d = apply_full_path_probe("codex", undetected("codex"), cys::agent_install::Os::Unix, &h, None);
+        assert!(!d.installed, "잘린/깨진 바이너리를 설치됨으로 보지 않는다: {}", d.reason);
+        assert!(d.resolved.is_none());
+        let none = apply_full_path_probe("claude", undetected("claude"), cys::agent_install::Os::Unix, &h, None);
+        assert!(!none.installed, "파일이 없으면 그대로 미설치");
+        let _ = std::fs::remove_dir_all(home.parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn full_path_probe_leaves_installed_results_and_other_agents_alone() {
+        let home = probe_home("alone", &[("claude", "#!/bin/sh\necho 1\n"), ("grok", "#!/bin/sh\necho 1\n")]);
+        let h = home.to_string_lossy().into_owned();
+        let mut already = undetected("claude");
+        already.installed = true;
+        already.resolved = Some(std::path::PathBuf::from("/somewhere/else/claude"));
+        let kept = apply_full_path_probe("claude", already, cys::agent_install::Os::Unix, &h, None);
+        assert_eq!(kept.resolved.as_deref(), Some(std::path::Path::new("/somewhere/else/claude")), "이미 설치로 판정된 해소 경로를 덮지 않는다");
+        let grok = apply_full_path_probe("grok", undetected("grok"), cys::agent_install::Os::Unix, &h, None);
+        assert!(!grok.installed, "세 CLI 밖의 어댑터는 이 탐침의 대상이 아니다");
+        let _ = std::fs::remove_dir_all(home.parent().unwrap());
+    }
+
+    #[test]
+    fn full_path_probe_on_windows_shaped_inputs_with_nothing_there_changes_nothing() {
+        // 호스트가 unix 여도 Windows 모양 경로를 물어 본다: 파일이 없으니 미설치 그대로(패닉·오탐 없음).
+        let d = apply_full_path_probe("claude", undetected("claude"), cys::agent_install::Os::Windows, r"C:\Users\user", Some(r"C:\Users\user\AppData\Local"));
+        assert!(!d.installed);
+        assert_eq!(d.reason, "PATH 미발견 claude");
     }
 
     /// ★MF-1 회귀 핀(P4 수정 라운드): **Windows 에서 claude 미설치 → hint 에 install.ps1**.

@@ -49,7 +49,11 @@ const CYS_BASE_EXACT: [&str; 28] = [
 
 /// ~/.cys 직하에서 격리하는 정확 이름(2차) — 배열 상수 길이 고정을 피하려 분리하지 않고
 /// 접두로 못 잡는 단건들을 이어 담는다.
-const CYS_BASE_EXACT2: [&str; 12] = [
+const CYS_BASE_EXACT2: [&str; 14] = [
+    // ★(0.15.3 AUTOINSTALL-A) CLI 자동 설치의 동의 기록과 결과 파일(`src/agent_install.rs consent_path·result_path`).
+    //   남기면 완전 초기화 뒤에도 "이미 답했다"로 읽혀 동의 화면이 다시 뜨지 않는다. `.gui-onboarded` 와 같은 등급(앱 마커).
+    "agent-cli-consent.json",
+    "agent-cli-install.json",
     // ★(0.14.31 · 독립 재유도) TTL 승인 전용 저장소와 두 저장소의 **원자적 쓰기 잔재**.
     //   0.14.31 이 `expires_at` 레코드를 `approvals-ttl.json` 으로 분리했는데 인벤토리는
     //   `approvals.json` 하나였다 → 초기화 뒤에도 미만료 승인이 남는다(시크릿을 env 로 고정한
@@ -4000,7 +4004,11 @@ mod r2f_dm_factory_reset {
     /// 이름을 더하고도 형을 안 고치면 컴파일이 깨지지만, 형을 고쳐 맞추면서 **내용 단언**을 잊는 일을 이 검체가 막는다(길이 11·24·9).
     #[test]
     fn r2f_dm_factory_reset_inventory_lists_carry_the_new_persistent_files() {
-        assert_eq!(CYS_BASE_EXACT2.len(), 12, "~/.cys 직하 정확 이름 목록(2차)의 길이");
+        assert_eq!(CYS_BASE_EXACT2.len(), 14, "~/.cys 직하 정확 이름 목록(2차)의 길이 (0.15.3 AUTOINSTALL-A: +2 CLI 설치 동의·결과 기록)");
+        for p in [crate::agent_install::consent_path(std::path::Path::new("/h")), crate::agent_install::result_path(std::path::Path::new("/h"))] {
+            let name = p.file_name().unwrap().to_string_lossy().into_owned();
+            assert!(p.parent() == Some(std::path::Path::new("/h/.cys")) && CYS_BASE_EXACT2.contains(&name.as_str()), "CLI 자동 설치 기록 {name} 이 기본 격리 목록에 없다 — 완전 초기화 뒤에도 동의 화면이 다시 뜨지 않는다");
+        }
         assert!(CYS_BASE_EXACT2.contains(&"claude-tui-written.json") && crate::claude_tui::LEDGER_FILE.ends_with("/claude-tui-written.json"), "claude tui 원장이 기본 격리 목록에 없다");
         assert!(CYS_BASE_EXACT2.contains(&".update-attempt.json"), "~/.cys/.update-attempt.json(인앱 업데이트 시도 기록)이 기본 격리 목록에 없다");
         assert_eq!(WIN_STATE_EXACT.len(), 27, "윈도우 상태 폴더 정확 이름 목록의 길이 (S1-HOME FIX 1: +2 A2 cap files)");

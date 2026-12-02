@@ -784,6 +784,20 @@ body.toast-under-modal #toasts { z-index: var(--z-toast-under-modal); }
 /* ★D3a(purge-safety 2026-07-16): 비활성이 활성과 픽셀 동일해 "눌러도 무반응"으로 오인되던 실사고 —
    #btn-ws-dept:disabled(위 113행)와 동일 관용구로 모달 버튼 전체에 비활성 시각화. */
 .modal-btns button:disabled { opacity: .5; cursor: default; }
+/* AUTOINSTALL-A(0.15.3) CLI 설치 동의·진행 창 — .modal 재사용, 세 CLI 행 + 고지문이 길어 폭·높이를 넓히고 스크롤한다. */
+.modal.agent-install { max-width: min(640px, 92vw); max-height: 86vh; overflow-y: auto; }
+.agent-install .ai-cli { margin: 0 0 12px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; font-size: 13px; }
+.agent-install .ai-cli-head { display: flex; align-items: center; gap: 4px; cursor: pointer; }
+.agent-install .ai-vendor, .agent-install .ai-src { color: #8b949e; }
+.agent-install .ai-src { font-size: 12px; margin-top: 4px; overflow-wrap: anywhere; }
+.agent-install .ai-cmd { display: block; margin-top: 4px; font-size: 12px; overflow-wrap: anywhere; white-space: pre-wrap; }
+.agent-install .ai-terms { font-size: 12px; margin-top: 4px; }
+.agent-install .ai-terms a { color: var(--accent); }
+.agent-install .ai-present { color: var(--ok); }
+.agent-install .ai-notes p { margin: 0 0 8px; font-size: 12px; }
+.agent-install .ai-error, .agent-install .ai-failed .ai-verdict, .agent-install .ai-timed_out .ai-verdict { color: var(--error); }
+.agent-install .ai-installed .ai-verdict, .agent-install .ai-present .ai-verdict { color: var(--ok); }
+.agent-install .ai-detail { margin: 6px 0 0; font-size: 11px; max-height: 12em; overflow: auto; white-space: pre-wrap; }
 /* U9 업데이트 상태 창(Update 클릭) — 본체·팩 두 행(현재→새 버전·실패 사유) + 마지막 확인 시각. .modal 재사용.
    글자색은 상태 톤(최신 초록 · 설치 가능 빨강 · 불명 주황 · 미확인 회색). 행 레이아웃은 2열 격자. */
 .modal.upd-panel { min-width: min(440px, 92vw); max-width: min(560px, 92vw); }
