@@ -8765,6 +8765,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                            "quiet_secs": quiet_secs}),
                 ));
             }
+            let mut visible_rows: Option<u16> = None;
             let text = if let Some(lines) = param_u64(&params, "lines") {
                 // Tail of the stripped scrollback line buffer.
                 let sb = surface.scrollback.lock().unwrap_or_else(|e| e.into_inner());
@@ -8777,12 +8778,13 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     .join("\n")
             } else {
                 // Accurate visible screen, reconstructed by the vt100 grid.
-                surface
+                let parser = surface
                     .parser
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .screen()
-                    .contents()
+                    .unwrap_or_else(|e| e.into_inner());
+                // ★UNIT-C FIX2: the pane height of the same frame (the CLI refuses to judge a codex sign-in on a short pane).
+                visible_rows = Some(parser.screen().size().0);
+                parser.screen().contents()
             };
             // 스냅샷 락은 위 식이 끝나며 놓였다 — quiet 표본은 스냅샷 **뒤**·세대 확인 **앞**.
             let quiet_secs = quiet_secs_consistent(&surface, gen_before);
@@ -8790,7 +8792,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 &id,
                 json!({"surface_id": sid, "surface_ref": surface_ref(sid), "text": text,
                        "latest_cursor": surface.line_count.load(Ordering::Relaxed),
-                       "quiet_secs": quiet_secs}),
+                       "quiet_secs": quiet_secs, "rows": visible_rows}),
             ))
         }
 
@@ -14522,6 +14524,26 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ★UNIT-C FIX2 (codex r1 R1/R3): the visible-screen reply carries the pane's row count, so the CLI can refuse to
+    /// judge a codex sign-in screen on a pane too short to show it (`cys.rs` CODEX_SIGNIN_JUDGE_MIN_ROWS).
+    #[test]
+    fn read_text_visible_reply_reports_the_pane_rows() {
+        let dir = std::env::temp_dir().join(format!("cys-rows-{}-{}", std::process::id(), crate::state::now_epoch() as u64));
+        let _ = std::fs::create_dir_all(&dir);
+        let daemon = Daemon::new(dir.join("cysd.sock"));
+        let s = daemon
+            .create_surface(None, Some("sleep 30".into()), None, Some("worker-rows".into()), 7, 80)
+            .expect("create surface");
+        daemon.surfaces.lock().unwrap().insert(s.id, s.clone());
+        let req = Request { id: json!(1), method: "surface.read_text".into(), params: json!({"surface_id": s.id}) };
+        let Reply::Single(resp) = dispatch(&daemon, req, None) else {
+            panic!("expected single reply");
+        };
+        assert_eq!(resp["ok"], json!(true), "read_text failed: {resp}");
+        assert_eq!(resp["result"]["rows"], json!(7), "rows missing from the visible reply: {resp}");
+        let _ = s.child.lock().unwrap().kill();
     }
 
     /// ★(0.14.31 · WP-1 H-1 · CONTRACTS B-4) `surface.read_text` 응답에 `quiet_secs`(마지막 PTY 출력

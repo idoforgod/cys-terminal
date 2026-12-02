@@ -250,6 +250,9 @@ pub struct Observed<'a> {
     pub idle_quiet: Option<bool>,
     /// 롤백 스위치 값(호출부가 [`legacy_v1`] 로 1회 읽어 넘긴다).
     pub legacy_v1: bool,
+    /// ★UNIT-C FIX2 (head 610, 2026-12-03 05:05): this seat runs the codex adapter (`agent == "codex"`). Only then does
+    /// [`gate_in_foreground`] use the codex sign-in rules; every other seat keeps the whole-frame gate answer.
+    pub codex_seat: bool,
 }
 
 /// 판정 결과.
@@ -327,6 +330,12 @@ pub fn gate_or_modal_present(screen: &str, gates: &[first_run_gates::Gate], mark
     if first_run_gates::identify(gates, screen).is_some() {
         return true;
     }
+    modal_present(screen, markers)
+}
+
+/// ★UNIT-C FIX2: the modal half of [`gate_or_modal_present`] alone (same code, split out so a caller can pair it with
+/// [`gate_in_foreground`] instead of the whole-frame gate match).
+pub fn modal_present(screen: &str, markers: &[String]) -> bool {
     if modal_signature(screen).is_some() {
         return true;
     }
@@ -334,6 +343,32 @@ pub fn gate_or_modal_present(screen: &str, gates: &[first_run_gates::Gate], mark
         .iter()
         .filter(|m| !m.trim().is_empty())
         .any(|m| modal_signature_with_marker(screen, Some(m)).is_some())
+}
+
+/// ★UNIT-C FIX2 (codex r1 R1/R2/R3; scope = head 610, 2026-12-03 05:05): the gate the screen shows in its
+/// FOREGROUND. Not a codex seat (`codex_seat == false`): exactly [`first_run_gates::identify`] - no other seat and no
+/// other gate changes (the boot window of every non-codex gate stays the constant open one). On a codex seat only:
+/// - a full corpus match, or else ONE fragment of the codex sign-in selector
+///   ([`first_run_gates::identify_signin_fragment`]) - a clipped selector still holds (R1/R3);
+/// - codex sign-in text (a `codex-` gate) that lies ABOVE a positively identified ready composer is history, not a
+///   gate (R2): the existing foreground test [`gate_block_left_behind`] for any declared marker. Undeclared/absent
+///   markers never close it (fail-closed). Every other gate keeps the whole-frame answer.
+pub fn gate_in_foreground<'a>(
+    gates: &'a [first_run_gates::Gate],
+    screen: &str,
+    markers: &[&str],
+    codex_seat: bool,
+) -> Option<&'a first_run_gates::Gate> {
+    if !codex_seat {
+        return first_run_gates::identify(gates, screen);
+    }
+    let g = first_run_gates::identify(gates, screen)
+        .or_else(|| first_run_gates::identify_signin_fragment(gates, screen))?;
+    let history = g.id.starts_with(first_run_gates::CODEX_GATE_ID_PREFIX)
+        && markers
+            .iter()
+            .any(|m| !m.trim().is_empty() && gate_block_left_behind(g, screen, Some(m)));
+    (!history).then_some(g)
 }
 
 /// ★(0.14.39 라운드3 · 성찰1 blocking ① · 성찰2 major ⑤⑥ · 부트체인 blocking) [`gate_or_modal_present`]의
@@ -395,7 +430,8 @@ fn gate_on_screen<'a>(o: &Observed<'a>) -> Option<&'a Gate> {
         // 롤백: U-13 착지 이전 판정 = 관문 축 없음.
         return None;
     }
-    let g = first_run_gates::identify(o.gates, o.screen)?;
+    // ★UNIT-C FIX2: the foreground gate (a sign-in fragment holds; sign-in history above a ready composer does not).
+    let g = gate_in_foreground(o.gates, o.screen, marker_of(o).as_slice(), o.codex_seat)?;
     if gate_axis_window_closed(o, g) {
         return None;
     }
@@ -2236,6 +2272,8 @@ mod tests {
         ("folder-trust", fixtures::FOLDER_TRUST),
         ("bypass-disclaimer", fixtures::TRUST_ECHO_THEN_DISCLAIMER),
         ("feature-announce-fullscreen", fixtures::FEATURE_FULLSCREEN),
+        ("codex-signin-method", fixtures::CODEX_SIGNIN_METHOD),
+        ("codex-browser-signin", fixtures::CODEX_BROWSER_SIGNIN),
     ];
 
     /// 실측 **정상**(온보딩 완료) 화면 — Windows 실기 캡처 전사(PROBE_RESULTS_WINDOWS.md WIN-2).
@@ -2259,6 +2297,7 @@ mod tests {
             time_fallback_reached: false,
             idle_quiet: None,
             legacy_v1: false,
+            codex_seat: false,
         }
     }
 
@@ -2292,6 +2331,143 @@ mod tests {
             o.tail_is_shell_prompt = Some(screen_tail_is_shell_prompt_on(screen, true));
             o.bare_shell = Some(screen_is_bare_shell_on(screen, true));
             assert!(matches!(judge(&o), Verdict::Ready { .. }), "{agent}");
+        }
+    }
+
+    /// 0.15.3 UNIT-C item 1: a Codex that is not signed in must never be judged ready. At v0.15.2 the valve
+    /// (alive + not a bare shell) opened on the sign-in menu, the launch injected the directive, and its Return
+    /// picked `1. Sign in with ChatGPT` (browser page opened, measured 5 of 5 in MAC.md 2.4).
+    #[test]
+    fn codex_signin_screens_are_held_not_ready() {
+        let gates = first_run_gates::builtin();
+        for (want, screen) in [
+            ("codex-signin-method", fixtures::CODEX_SIGNIN_METHOD),
+            ("codex-browser-signin", fixtures::CODEX_BROWSER_SIGNIN),
+        ] {
+            for delta in [screen, ""] {
+                for fallback in [true, false] {
+                    let mut o = obs(screen, delta, &gates);
+                    o.marker = Some("? for shortcuts");
+                    o.agent_alive = Some(true);
+                    o.time_fallback_reached = fallback;
+                    // The menu is static once drawn: with the budget spent the valve opened (codex-d1-check.out).
+                    o.idle_quiet = Some(true);
+                    match judge(&o) {
+                        Verdict::GateHeld { gate_id, human_only, .. } => {
+                            assert_eq!(gate_id, want);
+                            assert!(human_only, "{want}: sign-in is for the user only");
+                        }
+                        other => panic!("{want}: sign-in screen not held (fallback={fallback}): {other:?}"),
+                    }
+                }
+            }
+        }
+        // A pane short enough to lose the welcome and question lines (rows from `> 1.` down) is still held:
+        // the second needle `2. Sign in with Device Code` carries it. Fewer rows (the `> 1.` row gone too) are not
+        // identified - accepted residual, carried in the report (the menu is 9 rows).
+        let clipped = clip_tail(fixtures::CODEX_SIGNIN_METHOD, 7);
+        assert!(clipped.starts_with("> 1."), "premise: the clip starts at the cursor row:\n{clipped}");
+        let mut o = obs(&clipped, &clipped, &gates);
+        o.marker = Some("? for shortcuts");
+        o.agent_alive = Some(true);
+        o.time_fallback_reached = true;
+        o.idle_quiet = Some(true);
+        assert!(
+            matches!(judge(&o), Verdict::GateHeld { ref gate_id, human_only: true, .. } if gate_id == "codex-signin-method"),
+            "clipped codex menu not held: {:?}",
+            judge(&o)
+        );
+        // Control: a signed-in Codex still launches exactly as before (marker delta early, valve at the budget).
+        for (fallback, want) in [(false, Evidence::MarkerDelta), (true, Evidence::Valve)] {
+            let mut o = obs(fixtures::CODEX_SIGNED_IN, fixtures::CODEX_SIGNED_IN, &gates);
+            o.marker = Some("? for shortcuts");
+            o.agent_alive = Some(true);
+            o.time_fallback_reached = fallback;
+            o.idle_quiet = Some(true);
+            assert_eq!(judge(&o), Verdict::Ready { evidence: want }, "fallback={fallback}");
+        }
+        assert!(first_run_gates::identify(&gates, fixtures::CODEX_SIGNED_IN).is_none());
+    }
+
+    /// UNIT-C FIX2 helper: a quiet, alive codex seat at the end of the boot budget (the valve would open).
+    fn fix2_codex_obs<'a>(screen: &'a str, gates: &'a [first_run_gates::Gate]) -> Observed<'a> {
+        let mut o = obs(screen, screen, gates);
+        o.marker = Some("? for shortcuts");
+        o.agent_alive = Some(true);
+        o.time_fallback_reached = true;
+        o.idle_quiet = Some(true);
+        o.codex_seat = true;
+        o
+    }
+
+    /// UNIT-C FIX2 R2 fixture: a signed-in codex that DISPLAYS a captured sign-in screen (a log of another seat),
+    /// with its own ready composer below.
+    fn fix2_captured_menu_above_ready_composer() -> String {
+        format!("user@mac ~ % codex --no-daemon\nCodex\n› cat held-seat.log\n{}› \n  ? for shortcuts\n", fixtures::CODEX_SIGNIN_METHOD)
+    }
+
+    /// UNIT-C FIX2 R1/R3 (codex r1): a short pane that keeps only part of the 9-row selector must still hold.
+    #[test]
+    fn fix2_clipped_codex_selector_still_holds() {
+        let gates = first_run_gates::builtin();
+        let rows: Vec<&str> = fixtures::CODEX_SIGNIN_METHOD.lines().collect();
+        assert_eq!(rows.len(), 9, "recorded selector is 9 rows");
+        // bottom-kept clips (top scrolled off) and a top-kept clip (bottom cut)
+        let clips = [rows[3..].join("\n"), rows[4..].join("\n"), rows[..3].join("\n")];
+        for clip in &clips {
+            assert!(first_run_gates::identify(&gates, clip).is_none(), "premise: the full signature is gone:\n{clip}");
+            match judge(&fix2_codex_obs(clip, &gates)) {
+                Verdict::GateHeld { gate_id, human_only, .. } => {
+                    assert_eq!(gate_id, "codex-signin-method");
+                    assert!(human_only);
+                }
+                other => panic!("clipped selector judged {other:?}:\n{clip}"),
+            }
+            assert_eq!(gate_in_foreground(&gates, clip, &["? for shortcuts", "›"], true).map(|g| g.id.as_str()), Some("codex-signin-method"));
+        }
+        // 3 rows with no sign-in word left: the corpus cannot see it - that is the short-pane rule's job (cys.rs).
+        let three = rows[6..].join("\n");
+        assert!(first_run_gates::identify_signin_fragment(&gates, &three).is_none());
+    }
+
+    /// UNIT-C FIX2 R2 (codex r1): sign-in text above a positively identified ready composer is not a gate.
+    #[test]
+    fn fix2_captured_signin_text_above_a_ready_composer_is_not_a_gate() {
+        let gates = first_run_gates::builtin();
+        let screen = fix2_captured_menu_above_ready_composer();
+        assert!(first_run_gates::identify(&gates, &screen).is_some(), "premise: the whole-frame match sees it");
+        assert!(gate_in_foreground(&gates, &screen, &["? for shortcuts", "›"], true).is_none());
+        assert_eq!(judge(&fix2_codex_obs(&screen, &gates)), Verdict::Ready { evidence: Evidence::Valve });
+        // the live menu (no composer below it) still holds
+        assert!(gate_in_foreground(&gates, fixtures::CODEX_SIGNIN_METHOD, &["? for shortcuts", "›"], true).is_some());
+        assert!(matches!(judge(&fix2_codex_obs(fixtures::CODEX_SIGNIN_METHOD, &gates)), Verdict::GateHeld { .. }));
+        // no marker declared -> fail-closed: the captured text still holds
+        assert!(gate_in_foreground(&gates, &screen, &[], true).is_some());
+    }
+
+    /// UNIT-C FIX2 scope (head 610, 2026-12-03 05:05): the fragment and history rules live only on a codex seat and
+    /// only for the codex sign-in gates. A non-codex seat gets exactly the whole-frame answer; a codex seat showing a
+    /// healthy doc that mentions the claude oauth URL is not held.
+    #[test]
+    fn fix2_codex_rules_stay_on_the_codex_seat_and_the_codex_gates() {
+        let gates = first_run_gates::builtin();
+        let rows: Vec<&str> = fixtures::CODEX_SIGNIN_METHOD.lines().collect();
+        let clip = rows[3..].join("\n");
+        // not a codex seat: a clipped codex selector is the old answer (no full signature = no gate)
+        assert!(gate_in_foreground(&gates, &clip, &["❯"], false).is_none());
+        let mut o = fix2_codex_obs(&clip, &gates);
+        o.codex_seat = false;
+        assert!(!matches!(judge(&o), Verdict::GateHeld { .. }), "a non-codex seat was held by a codex fragment");
+        // a codex seat: a doc that mentions the claude oauth URL is not a codex gate fragment
+        let doc = first_run_gates::fixtures::DOC_MENTIONING_OAUTH_URL;
+        assert!(first_run_gates::identify(&gates, doc).is_none(), "premise: the corpus does not see the doc");
+        assert!(gate_in_foreground(&gates, doc, &["? for shortcuts", "›"], true).is_none());
+        // non-codex seat, any marker: exactly identify()
+        for (_, screen) in [("selector", fixtures::CODEX_SIGNIN_METHOD), ("oauth", fixtures::OAUTH_CODE)] {
+            assert_eq!(
+                gate_in_foreground(&gates, screen, &["❯"], false).map(|g| g.id.as_str()),
+                first_run_gates::identify(&gates, screen).map(|g| g.id.as_str())
+            );
         }
     }
 
@@ -4451,6 +4627,11 @@ mod tests {
             let sig = modal_signature(screen);
             if id == "oauth-code" {
                 assert!(sig.is_none(), "{id}: 텍스트 입력 창이 모달 어휘로 읽혔다");
+            } else if id.starts_with("codex-") {
+                // 0.15.3 UNIT-C: Codex screens are outside the (claude) modal vocabulary - the browser wait is text,
+                //   the menu cursor is `>` (recorded). The corpus is their net, clipped menu included
+                //   (codex_signin_screens_are_held_not_ready). Pinned as none so a vocabulary change is seen here.
+                assert!(sig.is_none(), "{id}: modal vocabulary now reads a codex screen - revisit this pin");
             } else {
                 assert!(sig.is_some(), "{id}: 관문 화면에서 모달 어휘를 못 봤다");
             }

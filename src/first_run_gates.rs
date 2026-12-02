@@ -404,6 +404,48 @@ const DEFS: &[Def] = &[
         // 전제가 그 순간 무너지고, 이후 모든 축(마커·관문·꼬리)이 같이 무효가 된다(비가역).
         absence_cost: AbsenceCost::Fatal,
     },
+    // ── ⑦ Codex sign-in method (0.15.3 UNIT-C · codex-cli 0.172.0, recorded 2026-12-02) ──────
+    // The corpus is resolved for every adapter (resolve_gate_corpus), so this gate also guards codex seats.
+    // `measured_on` stays the corpus-wide claude pin: the gate is HumanOnly, it has no action to pin.
+    Def {
+        id: "codex-signin-method",
+        title: "Codex sign-in (waiting for the user)",
+        // Second needle: a pane short enough to push the welcome and question lines off the top still shows the
+        // numbered rows. Codex draws its cursor as `>` (recorded), outside the modal vocabulary (`❯`), so the
+        // modal axis cannot be the second net here - the corpus has to be.
+        needles: &["Choose how you want to use Codex", "2. Sign in with Device Code"],
+        widget: &["Sign in with ChatGPT", "Sign in with Device Code"],
+        confirm_echo: &[],
+        passability: Passability::HumanOnly,
+        // Recorded: `> 1. Sign in with ChatGPT` has the focus.
+        default_index: Some(1),
+        action: None,
+        human_reason: Some(
+            "Codex is not signed in. The user picks a sign-in method and signs in once; a machine Return \
+             picks `Sign in with ChatGPT` and opens a browser page the user did not choose.",
+        ),
+        // Absence: the valve reads the live menu as ready, the injected Return opens the browser and the seat
+        // stays alive in the browser wait (false READY that never ends; measured 5 of 5, MAC.md 2.4).
+        absence_cost: AbsenceCost::Fatal,
+    },
+    // ── ⑧ Codex browser sign-in wait (after one Return on ⑦) ──────────────────────────────
+    Def {
+        id: "codex-browser-signin",
+        title: "Codex browser sign-in (waiting for the user)",
+        needles: &["Finish signing in via your browser"],
+        widget: &["auth.openai.com/oauth/authorize"],
+        confirm_echo: &[],
+        passability: Passability::HumanOnly,
+        default_index: None,
+        action: None,
+        human_reason: Some(
+            "Codex waits for the browser sign-in to finish. Only the user can finish it; keys sent here \
+             do nothing useful and the process stays alive.",
+        ),
+        // Absence: the process stays alive in the browser wait, so a liveness-only judge reads it as ready
+        // and injects the directive into a sign-in screen (false READY that never ends).
+        absence_cost: AbsenceCost::Fatal,
+    },
 ];
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -502,6 +544,26 @@ pub const NEEDLE_EXEMPTIONS: &[(&str, &str, &str)] = &[
         "같은 면책 대화상자의 본문 설명 줄. 헤더가 화면 폭에 접혀 잘릴 때를 위한 두 번째 축이며, \
          대화상자 밖에서는 렌더되지 않는다(수락 후 화면에 남지 않음 — 실측).",
     ),
+    (
+        "codex-signin-method",
+        "Choose how you want to use Codex",
+        "Prompt line of the Codex sign-in method menu (recorded `Choose how you want to use Codex.`, \
+         codex-cli 0.172.0). It ends with a full stop, not `?`, and is drawn only while the menu waits; \
+         a signed-in Codex never shows it.",
+    ),
+    (
+        "codex-signin-method",
+        "2. Sign in with Device Code",
+        "Numbered second row of the same Codex sign-in menu (recorded). Kept for a render whose top lines \
+         (welcome, question) scrolled off; the menu's `>` cursor is outside the modal vocabulary, so this \
+         needle is the only net for that render. A note or log naming the method has no `2.` before it.",
+    ),
+    (
+        "codex-browser-signin",
+        "Finish signing in via your browser",
+        "Instruction line of the Codex browser sign-in wait (recorded, codex-cli 0.172.0). Drawn only \
+         while that wait is open; it disappears when the sign-in finishes or is cancelled.",
+    ),
 ];
 
 /// ★관문 ↔ 오탐 대조군 **커버리지 표** (2026-08-24 · 적대 리뷰어 권고 채택).
@@ -530,6 +592,8 @@ pub const GATE_CONTROL_COVERAGE: &[(&str, &str)] = &[
     ("bypass-disclaimer", "audit-log-line"),
     ("feature-announce-fullscreen", "live-permission-prompt"),
     ("feature-announce-fullscreen", "audit-log-line"),
+    ("codex-signin-method", "doc-mentioning-codex-signin"),
+    ("codex-browser-signin", "log-mentioning-codex-oauth-url"),
 ];
 
 /// 이 문자열이 보편 토큰 단독인가(규칙 ⓒ의 판정 핵).
@@ -654,6 +718,30 @@ pub fn builtin() -> Vec<Gate> {
 /// 화면에서 관문 하나를 식별한다. 코퍼스 **선언 순서**(= 실측 등장 순서)로 첫 매칭을 돌려준다.
 pub fn identify<'a>(gates: &'a [Gate], screen: &str) -> Option<&'a Gate> {
     gates.iter().find(|g| g.matches(screen))
+}
+
+/// Id prefix of the codex gates (⑦ ⑧). [`crate::readiness::gate_in_foreground`] applies its history rule only to these.
+pub const CODEX_GATE_ID_PREFIX: &str = "codex-";
+
+/// The one gate whose fragments [`identify_signin_fragment`] looks at: the codex sign-in selector (⑦).
+pub const CODEX_SIGNIN_SELECTOR_ID: &str = "codex-signin-method";
+
+/// ★UNIT-C FIX2 (codex r1 R1/R3; scope = head 610, 2026-12-03 05:05): the codex sign-in selector clipped by a short
+/// pane loses the full needle + widget signature, and a deny-list that needs the whole signature fails toward PASS.
+/// Here ONE of the selector's own needles or widget labels is enough - only gate ⑦ ([`CODEX_SIGNIN_SELECTOR_ID`]);
+/// no other gate is looked at (a healthy screen that mentions a URL or a claude gate label must not become a hold).
+/// The caller uses this only on a codex seat; whether the text is the foreground or history above a ready composer is
+/// the caller's question ([`crate::readiness::gate_in_foreground`]).
+pub fn identify_signin_fragment<'a>(gates: &'a [Gate], screen: &str) -> Option<&'a Gate> {
+    let (norm, flat) = (normalize(screen), flatten(screen));
+    let hit = |s: &String| {
+        let (n, f) = (normalize(s), flatten(s));
+        (!n.is_empty() && norm.contains(&n)) || (!f.is_empty() && flat.contains(&f))
+    };
+    gates
+        .iter()
+        .filter(|g| g.id == CODEX_SIGNIN_SELECTOR_ID)
+        .find(|g| g.needles.iter().chain(g.widget.iter()).any(hit))
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -2227,6 +2315,41 @@ pub mod fixtures {
         \x20 2. Not now\n\
         Enter to confirm · Esc to cancel\n";
 
+    /// Codex sign-in method menu (not signed in). Recorded 2026-12-02, codex-cli 0.172.0, macOS guest,
+    /// 25 s after start with no key sent (round/_evidence/0153-claude-autoinstall/logs/codex-d1-control.out).
+    /// The default focus is `1. Sign in with ChatGPT`: one Return opens a browser page the user did not choose.
+    pub const CODEX_SIGNIN_METHOD: &str = "\x20 Welcome to Codex, OpenAI's command-line coding agent\n\
+        \x20 Choose how you want to use Codex.\n\
+        > 1. Sign in with ChatGPT\n\
+        \x20    Usage included with Plus, Pro, Business, and Enterprise plans\n\
+        \x20 2. Sign in with Device Code\n\
+        \x20    Sign in from another device with a one-time code\n\
+        \x20 3. Sign in another way\n\
+        \x20    Use an API key or another provider\n\
+        \x20 Press enter to continue\n";
+
+    /// Codex browser sign-in wait (the screen after one Return on the menu above). Recorded 2026-12-02,
+    /// codex-cli 0.172.0, pane 50 columns wide so the URL wraps
+    /// (round/_evidence/0153-claude-autoinstall/logs/codex-d1-check.out). The process stays alive here.
+    pub const CODEX_BROWSER_SIGNIN: &str = "\x20 Welcome to Codex, OpenAI's command-line coding\n\
+        agent\n\
+        \x20 Finish signing in via your browser\n\
+        \x20 If the link doesn't open automatically, press c\n\
+        to copy it:\n\
+        \x20 https://auth.openai.com/oauth/authorize?respons\n\
+        e_type=code&client_id=app_x&redirect_uri=http%3A%2F%2F127.0.0.1%3A1455%2Fau\n\
+        th%2Fcallback&state=x&originator=codex-tui\n\
+        \x20 On a remote or headless machine? Press esc and\n\
+        choose Sign in with Device Code.\n\
+        \x20 Press esc to cancel\n";
+
+    /// Control: a signed-in Codex pane at its prompt. CONSTRUCTED (not a recording): the repo's existing
+    /// codex control shape (`Codex` + `›`) plus the adapter's ready marker `? for shortcuts`.
+    pub const CODEX_SIGNED_IN: &str = "user@mac ~ % codex --no-daemon\n\
+        Codex\n\
+        › \n\
+        \x20 ? for shortcuts\n";
+
     /// 관문이 아닌 정상 화면(오탐 대조군).
     pub const READY_SHELL: &str = "> worker ready. no prompts here.\n\
         ? for shortcuts\n";
@@ -2333,6 +2456,19 @@ pub mod fixtures {
         \x20 로그인은 브라우저에서 https://claude.com/cai/oauth/authorize 로 진행한다.\n\
         \x20 코드는 사람이 1회 붙여넣는다(기계 대행 불가).\n\
         user@mac cys-terminal-rel %\n";
+
+    /// Control for `codex-signin-method`: both sign-in labels (its widget signature) appear in prose, but
+    /// the menu prompt does not. Not a gate: nothing waits for input here.
+    pub const DOC_MENTIONING_CODEX_SIGNIN: &str = "user@mac ~ % cat notes/codex.md\n\
+        \x20 Codex login: run codex once, then use Sign in with ChatGPT, or Sign in with Device Code on a\n\
+        \x20 headless machine. The seat waits until the user has signed in.\n\
+        user@mac ~ %\n";
+
+    /// Control for `codex-browser-signin`: the authorize URL (its widget signature) in a log line, without
+    /// the wait screen's instruction line.
+    pub const LOG_MENTIONING_CODEX_OAUTH_URL: &str = "user@mac ~ % tail -1 logs/codex-d1.log\n\
+        opened https://auth.openai.com/oauth/authorize?response_type=code&client_id=app_x\n\
+        user@mac ~ %\n";
 
     /// ★관문이 **아닌** 화면 전량(id, 화면). 코퍼스 자기규칙 검체가 이 표를 전수로 돈다.
     ///
@@ -2519,6 +2655,8 @@ pub mod fixtures {
         ("config-theme-setting", CONFIG_THEME_SETTING),
         ("account-status-panel", ACCOUNT_STATUS_PANEL),
         ("doc-mentioning-oauth-url", DOC_MENTIONING_OAUTH_URL),
+        ("doc-mentioning-codex-signin", DOC_MENTIONING_CODEX_SIGNIN),
+        ("log-mentioning-codex-oauth-url", LOG_MENTIONING_CODEX_OAUTH_URL),
     ];
 
     /// ★코퍼스 **밖**의 첫기동 벤더 모달(실측) — [`NON_GATE_SCREENS`] 와 **다른 표**다.
@@ -2588,7 +2726,7 @@ mod tests {
     #[test]
     fn corpus_shape_is_well_formed() {
         let gs = builtin();
-        assert_eq!(gs.len(), 6, "실측 관문은 6종이다(테마·로그인·OAuth·폴더신뢰·면책·신기능)");
+        assert_eq!(gs.len(), 8, "실측 관문은 8종이다(테마·로그인·OAuth·폴더신뢰·면책·신기능 + codex 로그인 2종 · 0.15.3)");
         let mut ids: Vec<&str> = gs.iter().map(|g| g.id.as_str()).collect();
         ids.sort_unstable();
         let n = ids.len();
@@ -3024,7 +3162,7 @@ mod tests {
             .iter()
             .find(|g| g.id == "theme")
             .expect("자기규칙 위반을 이유로 관문이 코퍼스에서 사라졌다(P4-10 결함 ②의 형태)");
-        assert_eq!(r.gates.len(), 6, "집행이 코퍼스의 관문 수를 바꿨다");
+        assert_eq!(r.gates.len(), 8, "집행이 코퍼스의 관문 수를 바꿨다");
         assert_eq!(
             theme.widget,
             builtin().iter().find(|b| b.id == "theme").unwrap().widget,
@@ -3066,6 +3204,8 @@ mod tests {
         ("folder-trust", fixtures::FOLDER_TRUST),
         ("bypass-disclaimer", fixtures::TRUST_ECHO_THEN_DISCLAIMER),
         ("feature-announce-fullscreen", fixtures::FEATURE_FULLSCREEN),
+        ("codex-signin-method", fixtures::CODEX_SIGNIN_METHOD),
+        ("codex-browser-signin", fixtures::CODEX_BROWSER_SIGNIN),
     ];
 
     /// ★★P4-10 성질 ① **사용자 주권** — 디스크 선언이 임베드·코드 정본에 덮이지 않는다.
@@ -4475,7 +4615,7 @@ mod tests {
     fn absent_or_malformed_envelope_keeps_the_builtin_corpus() {
         for env in [None, Some(&Value::Null), Some(&json!("nope")), Some(&json!([]))] {
             let r = resolve_with(env, true);
-            assert_eq!(r.gates.len(), 6, "봉투 이상이 코퍼스를 지웠다");
+            assert_eq!(r.gates.len(), 8, "봉투 이상이 코퍼스를 지웠다");
         }
     }
 
@@ -4493,7 +4633,7 @@ mod tests {
         });
         let r = resolve_with(Some(&env), true);
         assert!(matches!(r.source, Source::Merged { overridden: 1, added: 1 }));
-        assert_eq!(r.gates.len(), 7);
+        assert_eq!(r.gates.len(), 9, "8 builtin (UNIT-C: 6 claude + 2 codex) + 1 added");
         let theme = r.gates.iter().find(|g| g.id == "theme").unwrap();
         assert_eq!(theme.needles, vec!["Pick your colours".to_string()]);
         assert_eq!(theme.origin, Origin::Overridden);
@@ -4604,7 +4744,7 @@ mod tests {
         // ★빈 코퍼스는 '관문 없음'이 아니라 '눈을 감음' — 코드 정본으로 되돌린다.
         let blind = json!({"source": "replace", "gates": []});
         let r = resolve_with(Some(&blind), true);
-        assert_eq!(r.gates.len(), 6, "빈 코퍼스를 그대로 받으면 허위 ready 가 열린다");
+        assert_eq!(r.gates.len(), 8, "빈 코퍼스를 그대로 받으면 허위 ready 가 열린다");
         assert!(r.notes.iter().any(|n| n.contains("맹목")));
     }
 
@@ -4695,7 +4835,7 @@ mod tests {
         let env = json!({"source": "replace", "gates": [{"id": "x", "needles": ["y"]}]});
         let r = resolve_with(Some(&env), false);
         assert_eq!(r.source, Source::OverrideDisabled);
-        assert_eq!(r.gates.len(), 6);
+        assert_eq!(r.gates.len(), 8);
     }
 
     // ── S-1 사본 정합(Rust 측 절반) ────────────────────────────────────────

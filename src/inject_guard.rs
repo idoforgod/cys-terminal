@@ -757,6 +757,8 @@ mod tests {
         ("folder-trust", fixtures::FOLDER_TRUST),
         ("bypass-disclaimer", fixtures::TRUST_ECHO_THEN_DISCLAIMER),
         ("feature-announce-fullscreen", fixtures::FEATURE_FULLSCREEN),
+        ("codex-signin-method", fixtures::CODEX_SIGNIN_METHOD),
+        ("codex-browser-signin", fixtures::CODEX_BROWSER_SIGNIN),
     ];
 
     // ── U-14 진리표 ────────────────────────────────────────────────────────

@@ -9223,7 +9223,7 @@ def h_gate_sot_1():
          "위젯 단독 선언 금지의 1순위 대상이다")
     # 관문별로 직접 잰다 — ⓑ위젯 비어있지 않음 ⓒ보편 토큰 단독 아님.
     blocks = defs.split("    Def {")[1:]
-    need(len(blocks) == 6, "정본 Def 블록 수확 실패(%d건 — fail-closed)" % len(blocks))
+    need(len(blocks) == 8, "정본 Def 블록 수확 실패(%d건 — fail-closed)" % len(blocks))
     for blk in blocks:
         gm = re.search(r'id:\s*"([^"]+)"', blk)
         need(gm, "Def 블록에서 id 를 못 읽었다(수확기 파손)")
@@ -9236,7 +9236,7 @@ def h_gate_sot_1():
              "%s: widget 이 보편 토큰 단독(%r) — 모든 정상 화면에 있는 문자를 위젯으로 쓰면 AND 가 "
              "무의미해지고 관문이 needle 하나로 성립한다(BLOCK-1 형태 · 영구 부트 라이브락)"
              % (gid, ws))
-    notes.append("자기규칙: 위젯 AND 6/6 실재·보편토큰 단독 0 · 검체 5종 실재")
+    notes.append("자기규칙: 위젯 AND %d/%d 실재·보편토큰 단독 0 · 검체 5종 실재" % (len(blocks), len(blocks)))
 
     # ── ★대조군 커버리지 표 결박(2026-08-24 · 이종 리뷰어 [major] 채택) ──────────
     # 위 `len(blocks) == 6` 은 **그대로 둔다**(핀 삭제 금지 — 러너 헤더 ②). 여기서 하는 일은

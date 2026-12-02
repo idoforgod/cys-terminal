@@ -4512,6 +4512,14 @@ fn surface_agent_in(rows: &[Value], sid: u64) -> Option<String> {
 /// 호출부마다 다시 쓰면 "어떤 경로에서 보고된 꼬리인가"에 따라 길이·필터가 갈린다.
 use cys::terminal_screen::screen_tail_lines;
 
+/// ★UNIT-C FIX2: the visible screen and the pane's row count from ONE `surface.read_text` reply (`rows` is absent
+/// on an older daemon -> `None`).
+fn read_screen_rows(sid: u64) -> Option<(String, Option<u64>)> {
+    let r = request("surface.read_text", json!({"surface_id": sid})).ok()?;
+    let text = r["text"].as_str()?.to_string();
+    Some((text, r["rows"].as_u64()))
+}
+
 /// pane 의 현재 화면(vt100 그리드) 관측. `None` = **관측 실패**(RPC 실패·응답 스키마 스큐).
 ///
 /// ★fail-open 방향의 근거(무변): 이 가드는 종전에 없던 **추가** 안전망이다. 관측 실패의 귀결이
@@ -13163,6 +13171,7 @@ mod seat_latch_negation_tests {
             //   재료를 **생산**한다(`gate_guard_screen_with_quiet`). 프로덕션 재료를 그대로 재현한다.
             idle_quiet: Some(true),
             legacy_v1: false,
+            codex_seat: false,
         };
         let recheck =
             |screen: &'static str, alive: Option<bool>| gate_pending_recheck(cys::readiness::judge(&obs(screen, alive)));
@@ -16462,7 +16471,14 @@ fn render_launch(cmd: &str, env: &[(String, String)]) -> (String, Vec<(String, S
             .iter()
             .map(|(k, v)| (k.clone(), resolve_env_value(v)))
             .collect();
-        (cmd.to_string(), inject)
+        // 0.15.3 UNIT-C item 2: the gemini adapter's `~/.local/bin/agy` line does not exist on Windows.
+        let localappdata = std::env::var("LOCALAPPDATA").ok();
+        let home = cys::home_dir().to_string_lossy().into_owned();
+        let line = windows_agy_launch(cmd, agy_seam_path().as_deref(), localappdata.as_deref(), &home, &|p: &str| {
+            std::path::Path::new(p).is_file()
+        })
+        .unwrap_or_else(|| cmd.to_string());
+        (line, inject)
     } else {
         let mut s = String::new();
         for (k, v) in env {
@@ -16471,6 +16487,65 @@ fn render_launch(cmd: &str, env: &[(String, String)]) -> (String, Vec<(String, S
         s.push_str(&with_codex_seat_tool_vars(cmd));
         (s, Vec::new())
     }
+}
+
+/// 0.15.3 UNIT-C item 2: the gemini seat's line on Windows. The adapter line `~/.local/bin/agy ...` names a file
+/// Google's installer never creates there; it installs `%LOCALAPPDATA%\agy\bin\agy.exe` (RUNNER-3CLI.md G1, 10 of 10
+/// Windows legs: "not recognized"). For an agy line this returns the PowerShell line to type instead: the first
+/// existing candidate of (unit A's detected path, `%LOCALAPPDATA%\agy\bin\agy.exe`, `<home>\.local\bin\agy.exe`) as
+/// `& '<path>' <args>` (single quotes doubled: spaces and non-ASCII user names survive), or - none exists - ONE plain
+/// `Write-Host` line naming every path tried (the pane stays a live shell). `None` = not an agy line (typed as is).
+/// Pure: the caller passes the candidates' inputs and the existence check.
+fn windows_agy_launch(
+    cmd: &str,
+    seam_path: Option<&str>,
+    localappdata: Option<&str>,
+    home: &str,
+    exists: &dyn Fn(&str) -> bool,
+) -> Option<String> {
+    const ADAPTER: &str = "~/.local/bin/agy";
+    let args = cmd.strip_prefix(ADAPTER).filter(|rest| rest.is_empty() || rest.starts_with(' '))?;
+    let join = |dir: &str, tail: &str| format!("{}\\{tail}", dir.trim_end_matches(['\\', '/']));
+    let mut tried: Vec<String> = Vec::new();
+    for cand in [
+        seam_path.filter(|p| !p.is_empty()).map(str::to_string),
+        localappdata.filter(|l| !l.is_empty()).map(|l| join(l, "agy\\bin\\agy.exe")),
+        (!home.is_empty()).then(|| join(home, ".local\\bin\\agy.exe")),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if tried.contains(&cand) {
+            continue;
+        }
+        if exists(&cand) {
+            return Some(format!("& '{}'{args}", cand.replace('\'', "''")));
+        }
+        tried.push(cand);
+    }
+    let msg = format!("cys: agy was not found, so this seat did not start. Looked for: {}", tried.join("; "));
+    Some(format!("Write-Host '{}'", msg.replace('\'', "''")))
+}
+
+/// Unit A's detected agy path (`<home>/.cys/agent-cli-install.json`, SEAM.md rules 1 and 3): only a finished run
+/// (`state` done) whose agy verdict is `present` or `installed` with a non-empty `path`. Anything else = `None`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn agy_seam_path() -> Option<String> {
+    let text = std::fs::read_to_string(cys::home_dir().join(".cys").join("agent-cli-install.json")).ok()?;
+    agy_path_from_install_json(&text)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn agy_path_from_install_json(text: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(text).ok()?;
+    if v["state"].as_str() != Some("done") {
+        return None;
+    }
+    let agy = &v["clis"]["agy"];
+    if !matches!(agy["verdict"].as_str(), Some("present" | "installed")) {
+        return None;
+    }
+    agy["path"].as_str().filter(|p| !p.is_empty()).map(str::to_string)
 }
 
 /// ★S1 M2(3)(RULING-S1-PRODUCT-05 (3) · RULING-04 carry #2) codex 좌석이 좌석의 도구 변수를 잃지 않게 하는 변수들.
@@ -17219,6 +17294,403 @@ fn gate_close_override_once() -> bool {
     *CELL.get_or_init(|| cys::gate_pending_close_override())
 }
 
+/// ★UNIT-C FIX2 (codex r1 R1/R3, head 610 ruling 2026-12-03): the smallest codex pane on which the sign-in screen
+/// can be judged = the whole recorded selector (9 rows: welcome, question, 3 options x 2 rows, footer - codex-cli
+/// 0.172.0 codex-d1-check.out and 0.173.0 guest/08-codex-0.173-screens.txt) plus a ready composer (2 rows:
+/// `› Ask Codex to do anything` and `? for shortcuts`, same recordings). Below this a clip can hide every sign-in word.
+const CODEX_SIGNIN_JUDGE_MIN_ROWS: u64 = 11;
+/// Gate id of the short-pane hold (not a corpus gate: the pane is too short to judge, so nothing is typed).
+const GATE_ID_PANE_TOO_SHORT: &str = "pane-too-short";
+
+/// ★UNIT-C FIX2: a codex seat whose pane has fewer rows than [`CODEX_SIGNIN_JUDGE_MIN_ROWS`] cannot be judged.
+/// `rows` comes from the daemon's `surface.read_text` reply; an older daemon that does not report it gives `None`,
+/// and then this rule does not apply (the corpus and foreground checks still do).
+fn codex_pane_too_short(agent: &str, rows: Option<u64>) -> bool {
+    agent == "codex" && rows.is_some_and(|r| r < CODEX_SIGNIN_JUDGE_MIN_ROWS)
+}
+
+/// ★UNIT-C FIX2: markers that can show a ready composer on this adapter (composer markers + the ready marker), for
+/// the foreground test of [`cys::readiness::gate_in_foreground`].
+fn launch_hold_markers(spec: &Value) -> Vec<String> {
+    let mut m = composer_marker_of(spec);
+    if let Some(r) = spec["ready_marker"].as_str().filter(|r| !r.trim().is_empty()) {
+        m.push(r.to_string());
+    }
+    m
+}
+
+/// ★UNIT-C FIX1+FIX2: the hold decision on ONE screen sample of a seat where an agent already runs.
+/// Holds (Some(GatePending)) when: a codex pane is too short to judge; a gate is in the foreground
+/// ([`cys::readiness::gate_in_foreground`] - one sign-in fragment is enough, sign-in text above a ready composer is
+/// history); or a modal is on screen ([`cys::readiness::modal_present`]). No second classifier.
+fn launch_screen_hold(
+    agent: &str,
+    screen: &str,
+    rows: Option<u64>,
+    gates: &[cys::first_run_gates::Gate],
+    markers: &[String],
+) -> Option<BootVerdict> {
+    let gate = if codex_pane_too_short(agent, rows) {
+        GATE_ID_PANE_TOO_SHORT.to_string()
+    } else {
+        let ms: Vec<&str> = markers.iter().map(String::as_str).collect();
+        match cys::readiness::gate_in_foreground(gates, screen, &ms, agent == "codex") {
+            Some(g) => g.id.clone(),
+            None if cys::readiness::modal_present(screen, markers) => cys::readiness::MODAL_UNKNOWN_ID.to_string(),
+            None => return None,
+        }
+    };
+    let lines: Vec<&str> = screen.lines().collect();
+    let tail = lines[lines.len().saturating_sub(8)..].join("\n");
+    Some(BootVerdict::GatePending { gate, tail })
+}
+
+/// ★UNIT-C FIX1 (head 610 ruling B, 2026-12-03): a second `launch-agent` for the same role gets the FIRST launch's
+/// seat back from the daemon (`idempotent_reuse: true`, same role+agent+cwd key). If that seat shows a sign-in gate
+/// (or any first-run gate / modal) it types nothing and returns the gate hold (rc 78) - typing the launch line and the
+/// directive there picked 'Sign in with Device Code' in the guest (G-R1 case 3). The decision is
+/// [`launch_screen_hold`]; `boot_agent_on_surface` samples again right before its first launch write (FIX2). An
+/// unreadable screen on a reused seat also holds: nothing is typed into a seat whose screen this call could not see.
+/// A fresh seat (`reused == false`) and a reused seat without a gate go to `boot` unchanged.
+fn launch_on_surface_guarded(
+    reused: bool,
+    agent: &str,
+    read_screen: impl FnOnce() -> Option<(String, Option<u64>)>,
+    gates: &[cys::first_run_gates::Gate],
+    markers: &[String],
+    boot: impl FnOnce() -> Result<BootVerdict, String>,
+) -> Result<BootVerdict, String> {
+    if !reused {
+        return boot();
+    }
+    let Some((screen, rows)) = read_screen() else {
+        return Ok(BootVerdict::GatePending {
+            gate: GATE_REASON_RECHECK_UNOBSERVED.to_string(),
+            tail: "reused seat: the screen could not be read - nothing typed".to_string(),
+        });
+    };
+    if let Some(v) = launch_screen_hold(agent, &screen, rows, gates, markers) {
+        return Ok(v);
+    }
+    boot()
+}
+
+/// 0.15.3 UNIT-C item 1: one plain line when the held gate is a vendor sign-in screen (the seat waits for
+/// the user's own sign-in; no key was sent). `None` for every other gate.
+fn gate_signin_wait_line(gate: &str, surface: &str) -> Option<String> {
+    match gate {
+        GATE_ID_PANE_TOO_SHORT => Some(format!(
+            "[launch-agent] {surface}: pane too short to judge the sign-in screen - enlarge it and launch again \
+             (keys sent 0; at least {CODEX_SIGNIN_JUDGE_MIN_ROWS} rows)."
+        )),
+        "codex-signin-method" | "codex-browser-signin" => Some(format!(
+            "[launch-agent] {surface}: codex 가 아직 로그인되지 않았다 — 사용자의 로그인을 기다린다 \
+             (보낸 키 0 · 연 브라우저 0). 그 화면에서 직접 로그인한 뒤 `cys boot` 을 다시 실행하라 \
+             (새 pane 을 만들지 마라)."
+        )),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod windows_agy_launch_tests {
+    use super::windows_agy_launch;
+
+    const CMD: &str = "~/.local/bin/agy --dangerously-skip-permissions";
+
+    fn only(paths: &'static [&'static str]) -> impl Fn(&str) -> bool {
+        move |p: &str| paths.contains(&p)
+    }
+
+    #[test]
+    fn the_detected_path_wins_and_the_arguments_stay() {
+        let seam = r"C:\Users\user\AppData\Local\agy\bin\agy.exe";
+        let got = windows_agy_launch(CMD, Some(seam), Some(r"C:\Users\user\AppData\Local"), r"C:\Users\user", &only(&[
+            r"C:\Users\user\AppData\Local\agy\bin\agy.exe",
+        ]));
+        assert_eq!(got.as_deref(), Some(r"& 'C:\Users\user\AppData\Local\agy\bin\agy.exe' --dangerously-skip-permissions"));
+    }
+
+    #[test]
+    fn without_the_seam_the_vendor_folder_is_used_and_spaces_quotes_non_ascii_survive() {
+        let la = r"D:\Profiles\Jöhn O'Neil\AppData\Local";
+        let got = windows_agy_launch(CMD, None, Some(la), r"D:\Profiles\Jöhn O'Neil", &only(&[
+            r"D:\Profiles\Jöhn O'Neil\AppData\Local\agy\bin\agy.exe",
+        ]));
+        assert_eq!(
+            got.as_deref(),
+            Some(r"& 'D:\Profiles\Jöhn O''Neil\AppData\Local\agy\bin\agy.exe' --dangerously-skip-permissions")
+        );
+    }
+
+    #[test]
+    fn present_in_both_the_old_and_the_vendor_place_takes_the_vendor_place() {
+        let got = windows_agy_launch(CMD, None, Some(r"C:\Users\x\AppData\Local"), r"C:\Users\x", &only(&[
+            r"C:\Users\x\AppData\Local\agy\bin\agy.exe",
+            r"C:\Users\x\.local\bin\agy.exe",
+        ]));
+        assert_eq!(got.as_deref(), Some(r"& 'C:\Users\x\AppData\Local\agy\bin\agy.exe' --dangerously-skip-permissions"));
+        // Only the old place: it is still used.
+        let old = windows_agy_launch(CMD, None, Some(r"C:\Users\x\AppData\Local"), r"C:\Users\x", &only(&[
+            r"C:\Users\x\.local\bin\agy.exe",
+        ]));
+        assert_eq!(old.as_deref(), Some(r"& 'C:\Users\x\.local\bin\agy.exe' --dangerously-skip-permissions"));
+    }
+
+    #[test]
+    fn missing_agy_is_one_plain_line_naming_every_path_tried() {
+        let got = windows_agy_launch(CMD, Some(r"D:\gone\agy.exe"), Some(r"C:\Users\runner\AppData\Local"), r"C:\Users\runner", &only(&[]))
+            .expect("an agy line is never typed unchanged on Windows");
+        assert!(got.starts_with("Write-Host '") && !got.contains('\n') && !got.contains("& '"), "{got}");
+        for p in [r"D:\gone\agy.exe", r"C:\Users\runner\AppData\Local\agy\bin\agy.exe", r"C:\Users\runner\.local\bin\agy.exe"] {
+            assert!(got.contains(p), "{p} not named: {got}");
+        }
+    }
+
+    #[test]
+    fn other_lines_are_not_touched() {
+        for cmd in ["claude --dangerously-skip-permissions", "codex --yolo", "~/.local/bin/agyx --x", "echo agy"] {
+            assert_eq!(windows_agy_launch(cmd, None, Some(r"C:\L"), r"C:\H", &only(&[r"C:\L\agy\bin\agy.exe"])), None, "{cmd}");
+        }
+    }
+
+    /// SEAM.md rules 1 and 3: only a finished run with a usable agy verdict and a path counts.
+    #[test]
+    fn the_seam_path_counts_only_for_a_finished_usable_verdict() {
+        let f = |state: &str, verdict: &str, path: &str| {
+            format!(r#"{{"schema":1,"state":"{state}","clis":{{"agy":{{"selected":true,"verdict":"{verdict}","path":{path}}}}}}}"#)
+        };
+        let p = r#""D:\\Profiles\\Jöhn O'Neil\\AppData\\Local\\agy\\bin\\agy.exe""#; // JSON-escaped backslashes
+        let want = Some(r"D:\Profiles\Jöhn O'Neil\AppData\Local\agy\bin\agy.exe".to_string());
+        assert_eq!(super::agy_path_from_install_json(&f("done", "installed", p)), want);
+        assert_eq!(super::agy_path_from_install_json(&f("done", "present", p)), want);
+        assert_eq!(super::agy_path_from_install_json(&f("running", "installed", p)), None, "running is never final");
+        for v in ["failed", "timed_out", "declined", "pending"] {
+            assert_eq!(super::agy_path_from_install_json(&f("done", v, p)), None, "{v}");
+        }
+        assert_eq!(super::agy_path_from_install_json(&f("done", "installed", "null")), None);
+        assert_eq!(super::agy_path_from_install_json(&f("done", "installed", r#""""#)), None);
+        assert_eq!(super::agy_path_from_install_json("not json"), None);
+    }
+
+    /// macOS/Linux: the gemini seat's line is byte-identical to v0.15.2 (no rewrite off Windows).
+    #[cfg(not(windows))]
+    #[test]
+    fn unix_agy_line_is_unchanged() {
+        let (send, inject) = super::render_launch(CMD, &[]);
+        assert_eq!(send, CMD);
+        assert!(inject.is_empty());
+    }
+}
+
+/// ★UNIT-C FIX1 - the 2-call shape: call 1 made the seat and held on the codex sign-in menu; call 2 reuses that seat.
+/// ★UNIT-C FIX2 - the same guard on clipped / short / captured screens (codex r1 R1/R2/R3).
+#[cfg(test)]
+mod unit_c_fix1_reused_seat_tests {
+    use super::{codex_pane_too_short, gate_signin_wait_line, launch_on_surface_guarded, launch_screen_hold, BootVerdict};
+    use super::{CODEX_SIGNIN_JUDGE_MIN_ROWS, GATE_ID_PANE_TOO_SHORT};
+    use cys::first_run_gates::{builtin, fixtures};
+    use std::cell::Cell;
+
+    fn markers() -> Vec<String> {
+        vec!["›".to_string(), "? for shortcuts".to_string()]
+    }
+
+    /// Runs one launch through the production guard; `boots` counts how often the typing path (boot) was entered.
+    fn launch_rows(reused: bool, screen: Option<&str>, rows: Option<u64>, boots: &Cell<u32>) -> Result<BootVerdict, String> {
+        let screen = screen.map(String::from);
+        launch_on_surface_guarded(reused, "codex", || screen.map(|s| (s, rows)), &builtin(), &markers(), || {
+            boots.set(boots.get() + 1);
+            Ok(BootVerdict::Ready)
+        })
+    }
+
+    fn launch(reused: bool, screen: Option<&str>, boots: &Cell<u32>) -> Result<BootVerdict, String> {
+        launch_rows(reused, screen, Some(40), boots)
+    }
+
+    fn held_gate(v: &Result<BootVerdict, String>) -> Option<String> {
+        match v {
+            Ok(BootVerdict::GatePending { gate, .. }) => Some(gate.clone()),
+            _ => None,
+        }
+    }
+
+    fn rows_of(screen: &str) -> Vec<&str> {
+        screen.lines().collect()
+    }
+
+    fn captured_menu_above_ready_composer() -> String {
+        format!("user@mac ~ % codex --no-daemon\nCodex\n› cat held-seat.log\n{}› \n  ? for shortcuts\n", fixtures::CODEX_SIGNIN_METHOD)
+    }
+
+    #[test]
+    fn second_launch_types_nothing_into_a_seat_showing_the_signin_menu() {
+        let boots = Cell::new(0);
+        // call 1: a new seat (daemon made it) - the guard does not stand in the way of the first launch
+        let first = launch(false, Some("user@mac ~ % "), &boots);
+        assert!(matches!(first, Ok(BootVerdict::Ready)));
+        assert_eq!(boots.get(), 1);
+        // call 2: the daemon hands back the SAME seat, which now shows the codex sign-in menu
+        let second = launch(true, Some(fixtures::CODEX_SIGNIN_METHOD), &boots);
+        assert_eq!(boots.get(), 1, "the 2nd launch entered the typing path on a seat that shows the sign-in menu");
+        assert_eq!(held_gate(&second).as_deref(), Some("codex-signin-method"));
+        assert_eq!(cys::EXIT_GATE_PENDING, 78);
+    }
+
+    #[test]
+    fn second_launch_types_nothing_into_the_browser_wait_screen() {
+        let boots = Cell::new(0);
+        let v = launch(true, Some(fixtures::CODEX_BROWSER_SIGNIN), &boots);
+        assert_eq!(boots.get(), 0);
+        assert_eq!(held_gate(&v).as_deref(), Some("codex-browser-signin"));
+    }
+
+    #[test]
+    fn second_launch_after_the_owner_signed_in_proceeds() {
+        let boots = Cell::new(0);
+        let v = launch(true, Some(fixtures::CODEX_SIGNED_IN), &boots);
+        assert_eq!(boots.get(), 1, "a reused seat with no gate must launch as before");
+        assert!(matches!(v, Ok(BootVerdict::Ready)));
+    }
+
+    #[test]
+    fn second_launch_with_an_unreadable_screen_types_nothing() {
+        let boots = Cell::new(0);
+        let v = launch(true, None, &boots);
+        assert_eq!(boots.get(), 0);
+        assert!(held_gate(&v).is_some());
+    }
+
+    #[test]
+    fn a_new_seat_never_reads_the_screen_and_boots() {
+        let boots = Cell::new(0);
+        let read = Cell::new(0);
+        let v = launch_on_surface_guarded(false, "codex", || { read.set(read.get() + 1); None }, &builtin(), &markers(), || {
+            boots.set(boots.get() + 1);
+            Ok(BootVerdict::Ready)
+        });
+        assert_eq!((read.get(), boots.get()), (0, 1));
+        assert!(matches!(v, Ok(BootVerdict::Ready)));
+    }
+
+    /// The launch command calls the guard with the daemon's reuse flag, and boots only through it.
+    #[test]
+    fn launch_agent_routes_its_boot_through_the_guard() {
+        let src = include_str!("cys.rs");
+        let p = src.find("\nfn run_launch_agent_opts(").expect("launch-agent definition");
+        let end = p + src[p..].find("\n}\n").expect("fn end");
+        let body = &src[p..end];
+        let g = body.find("launch_on_surface_guarded(").expect("launch-agent does not call the reused-seat guard");
+        assert!(body.contains("\"idempotent_reuse\""), "the guard is not fed the daemon's reuse flag");
+        let b = body.find("boot_agent_on_surface(").expect("boot call");
+        assert!(g < b, "boot_agent_on_surface is reached outside the guard");
+        assert_eq!(body.matches("boot_agent_on_surface(").count(), 1);
+    }
+
+    // ── FIX2 R1/R3: clipped selector and short pane ──────────────────────────
+    #[test]
+    fn fix2_clipped_selector_six_rows_holds_on_the_reuse_path() {
+        let boots = Cell::new(0);
+        let six = rows_of(fixtures::CODEX_SIGNIN_METHOD)[3..].join("\n");
+        let v = launch_rows(true, Some(&six), Some(6), &boots);
+        assert_eq!(boots.get(), 0, "6-row clip typed into");
+        assert!(held_gate(&v).is_some());
+        // the same 6 rows on a tall pane (scrolled) still hold by the one-fragment rule
+        let v = launch_rows(true, Some(&six), Some(40), &boots);
+        assert_eq!(boots.get(), 0);
+        assert_eq!(held_gate(&v).as_deref(), Some("codex-signin-method"));
+    }
+
+    #[test]
+    fn fix2_three_rows_with_no_signin_word_holds_as_pane_too_short() {
+        let boots = Cell::new(0);
+        let three = rows_of(fixtures::CODEX_SIGNIN_METHOD)[6..].join("\n");
+        let v = launch_rows(true, Some(&three), Some(3), &boots);
+        assert_eq!(boots.get(), 0, "3-row pane typed into");
+        assert_eq!(held_gate(&v).as_deref(), Some(GATE_ID_PANE_TOO_SHORT));
+        let line = gate_signin_wait_line(GATE_ID_PANE_TOO_SHORT, "surface:9").expect("plain line for the short pane");
+        assert!(line.contains("pane too short to judge the sign-in screen - enlarge it and launch again"), "{line}");
+    }
+
+    #[test]
+    fn fix2_short_pane_rule_is_codex_only_and_needs_a_row_count() {
+        assert_eq!(CODEX_SIGNIN_JUDGE_MIN_ROWS, 11);
+        assert!(codex_pane_too_short("codex", Some(10)));
+        assert!(codex_pane_too_short("codex", Some(3)));
+        assert!(!codex_pane_too_short("codex", Some(11)));
+        assert!(!codex_pane_too_short("codex", None), "an older daemon without rows keeps the old behaviour");
+        assert!(!codex_pane_too_short("claude", Some(3)));
+        assert!(!codex_pane_too_short("gemini", Some(3)));
+    }
+
+    // ── FIX2 R2: captured sign-in text above a ready composer ────────────────
+    #[test]
+    fn fix2_captured_signin_text_above_a_ready_composer_launches() {
+        let boots = Cell::new(0);
+        let screen = captured_menu_above_ready_composer();
+        let v = launch_rows(true, Some(&screen), Some(40), &boots);
+        assert_eq!(boots.get(), 1, "a signed-in seat that displays a captured sign-in screen was held");
+        assert!(matches!(v, Ok(BootVerdict::Ready)));
+        assert!(launch_screen_hold("codex", &screen, Some(40), &builtin(), &markers()).is_none());
+    }
+
+    #[test]
+    fn fix2_full_menu_on_a_full_pane_still_holds() {
+        assert!(matches!(
+            launch_screen_hold("codex", fixtures::CODEX_SIGNIN_METHOD, Some(40), &builtin(), &markers()),
+            Some(BootVerdict::GatePending { ref gate, .. }) if gate == "codex-signin-method"
+        ));
+    }
+
+    // ── FIX2 new-seat path: the boot poll and the re-sample right before the first launch write ──
+    fn boot_body() -> &'static str {
+        let src = include_str!("cys.rs");
+        let p = src.find("\nfn boot_agent_on_surface(").expect("boot definition");
+        let end = p + src[p..].find("\n}\n").expect("fn end");
+        &src[p..end]
+    }
+
+    #[test]
+    fn fix2_boot_resamples_a_live_seat_right_before_the_first_launch_write() {
+        let body = boot_body();
+        let hold = body.find("launch_screen_hold(").expect("boot does not re-sample before the launch write");
+        // split literal: the census pin every_launch_path_types_the_command_launch_cmd_for_built counts
+        // the unsplit text in this region and must see only the one real render.
+        let write = body.find(concat!("render_launch", "(&cmd, &env_pairs)")).expect("launch write");
+        assert!(hold < write, "the re-sample is after the launch write");
+        assert!(body[..hold].contains("surface_agent_alive(sid) == Some(true)"), "re-sample is not limited to a live agent");
+    }
+
+    #[test]
+    fn fix2_boot_ready_is_refused_on_a_too_short_codex_pane() {
+        let body = boot_body();
+        let check = body.find("codex_pane_too_short(agent, screen[\"rows\"].as_u64())").expect("boot poll ignores the pane height");
+        let ready = body.find("ready = true;").expect("ready");
+        assert!(check < ready, "the short-pane check comes after ready");
+    }
+}
+
+#[cfg(test)]
+mod gate_signin_wait_line_tests {
+    use super::*;
+
+    #[test]
+    fn codex_signin_hold_says_the_seat_waits_for_the_users_sign_in() {
+        for gate in ["codex-signin-method", "codex-browser-signin"] {
+            let line = gate_signin_wait_line(gate, "surface:7")
+                .unwrap_or_else(|| panic!("{gate}: no sign-in line"));
+            assert!(line.contains("surface:7"), "{line}");
+            assert!(line.contains("sign-in") || line.contains("로그인"), "{line}");
+            assert!(!line.contains('\n'), "one line: {line}");
+        }
+        // Every gate that is not a vendor sign-in keeps the old prescription only.
+        for gate in ["theme", "folder-trust", "bypass-disclaimer", "login-method", cys::readiness::MODAL_UNKNOWN_ID] {
+            assert_eq!(gate_signin_wait_line(gate, "surface:7"), None, "{gate}");
+        }
+    }
+}
+
 /// 보류 처방 문안(stderr 전용 — stdout 은 surface ref 계약이 소유한다).
 ///
 /// 실측(2026-08-23 · macOS Claude Code 2.1.241 · 격리 프로필 PTY 캡처)으로 확정된 사실만 적는다:
@@ -17236,6 +17708,9 @@ fn print_gate_pending_prescription(sid: u64, role: &str, agent: &str, gate: &str
     } else {
         ""
     };
+    if let Some(line) = gate_signin_wait_line(gate, &surface_ref(sid)) {
+        eprintln!("{line}");
+    }
     eprintln!(
         "[launch-agent] ★관문 보류(gate={gate}) — {} 을(를) **닫지 않았다**. \
          데몬이 '{agent}' 프로세스 생존을 관측했다(role={role}).{modal_hint}\n\
@@ -17372,6 +17847,20 @@ fn boot_agent_on_surface(
                 }
             } else if let Some(line) = cys::claude_tui::describe(&outcome, &dir) {
                 eprintln!("[launch-agent] 렌더러 설정: {line}");
+            }
+        }
+    }
+    // ★UNIT-C FIX2 (codex r1 R3): when an agent already runs in this pane (a reused seat), sample the screen again
+    //   RIGHT BEFORE the first launch write - the FIX1 sample may have seen a splash before the gate was drawn.
+    if surface_agent_alive(sid) == Some(true) {
+        if let Some((screen, rows)) = read_screen_rows(sid) {
+            let corpus = resolve_gate_corpus(agent);
+            if let Some(v) = launch_screen_hold(agent, &screen, rows, &corpus.gates, &launch_hold_markers(spec)) {
+                eprintln!(
+                    "[launch-agent] {}: re-checked right before the launch line - a gate is showing; nothing typed",
+                    surface_ref(sid)
+                );
+                return Ok(v);
             }
         }
     }
@@ -17711,9 +18200,20 @@ fn boot_agent_on_surface(
             //   → 밸브 닫힘(마커·시간 폴백 경로는 그대로). 임계·환산은 판정부 상수 하나가 소유한다.
             idle_quiet: cys::readiness::idle_quiet_from(screen["quiet_secs"].as_f64()),
             legacy_v1: readiness_v1,
+            codex_seat: agent == "codex",
         };
         match cys::readiness::judge(&obs) {
             cys::readiness::Verdict::Ready { evidence } => {
+                // ★UNIT-C FIX2 (b): a codex pane too short to show the whole sign-in selector cannot be judged - no ready.
+                if codex_pane_too_short(agent, screen["rows"].as_u64()) {
+                    if gate_logged.as_deref() != Some(GATE_ID_PANE_TOO_SHORT) {
+                        if let Some(line) = gate_signin_wait_line(GATE_ID_PANE_TOO_SHORT, &surface_ref(sid)) {
+                            eprintln!("{line}");
+                        }
+                        gate_logged = Some(GATE_ID_PANE_TOO_SHORT.to_string());
+                    }
+                    continue;
+                }
                 // ★(리뷰 R5) 관문 증거 이월 — 위 `gate_evidence_seen` 주석 참조.
                 let leading = cys::agent_markers::pick_marker_leading_on_screen(&composer_marker, text);
                 let carry_ok = gate_carry_ok(
@@ -18415,6 +18915,7 @@ fn gate_pending_reobserve_once(sid: u64, agent: &str, marked_gate: Option<&str>)
         //   `None` 이면 밸브가 닫혀 재관측은 마커 화면 폴백만 남는다(보류 유지 · 파괴 0).
         idle_quiet,
         legacy_v1: cys::readiness::legacy_v1(),
+        codex_seat: agent == "codex",
     };
     let leading = cys::agent_markers::pick_marker_leading_on_screen(&composer_marker, &screen);
     gate_recheck_with_carry(
@@ -20614,18 +21115,29 @@ fn run_launch_agent_opts(
         //   종전엔 그 사실이 어디에도 나타나지 않아 "노드는 살아있는데 각성만 안 되는" 침묵 고장이 됐다.
         warn_if_awakening_hooks_missing(recorded_cfg.as_deref(), role, agent);
         note_lane_pack_mismatch(role); // ★U10: 레인 팩 어긋남 드러내기(stderr 1줄 · feed 0)
-        let verdict = boot_agent_on_surface(
-            sid,
-            role,
+        // ★UNIT-C FIX1: a reused seat (2nd launch of the same role) that shows a gate gets nothing typed - rc 78.
+        let reused = r["idempotent_reuse"].as_bool() == Some(true);
+        let verdict = launch_on_surface_guarded(
+            reused,
             agent,
-            &spec,
-            resume,
-            session_id.as_deref(),
-            restore,
-            cwd.as_deref(),
-            recorded_cfg.as_deref(),
-            // ★(리뷰 R2) restore 경유 기동은 보류 표식에 [RESTORE] 를 싣는다(Ready 면 run_restore 가 종전대로 주입).
-            if restore { Some(restore_directive(role)) } else { None },
+            || read_screen_rows(sid),
+            &resolve_gate_corpus(agent).gates,
+            &launch_hold_markers(&spec),
+            || {
+                boot_agent_on_surface(
+                    sid,
+                    role,
+                    agent,
+                    &spec,
+                    resume,
+                    session_id.as_deref(),
+                    restore,
+                    cwd.as_deref(),
+                    recorded_cfg.as_deref(),
+                    // ★(리뷰 R2) restore 경유 기동은 보류 표식에 [RESTORE] 를 싣는다(Ready 면 run_restore 가 종전대로 주입).
+                    if restore { Some(restore_directive(role)) } else { None },
+                )
+            },
         )?;
         // ★(W4 · B5) stdout 계약: **보류에서도** 생성한 surface ref 를 낸다. GUI(start_master)와
         //   `javis_bootstrap` 이 이 값으로 ③claim-role 을 그 pane 에 귀속시키므로, 보류를 침묵으로
@@ -26625,6 +27137,7 @@ fn adapter_ready(agent: &Option<String>, idle: bool, idle_secs: u64, scrollback_
         time_fallback_reached: false,
         idle_quiet: Some(idle && idle_secs >= QUIET_THRESHOLD_SECS),
         legacy_v1: cys::readiness::legacy_v1(),
+        codex_seat: agent.as_deref() == Some("codex"),
     };
     cys::readiness::judge(&obs).is_ready()
 }
@@ -39155,6 +39668,7 @@ mod tests {
             time_fallback_reached: true,
             idle_quiet: Some(true),
             legacy_v1: false,
+            codex_seat: false,
         };
         matches!(
             cys::readiness::judge(&obs),

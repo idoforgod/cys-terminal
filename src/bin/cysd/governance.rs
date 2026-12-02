@@ -21776,11 +21776,12 @@ mod tests {
             assert!(r["composer"].is_object() && r.get("next_cursor").is_none(), "{extra}: {r}");
             assert_eq!(r["text"], json!(screen), "{extra}: {r}");
         }
-        // No `composer` key: today's reply, key for key.
+        // No `composer` key: today's reply, key for key. ★UNIT-C FIX2 (0.15.3): `rows` (pane height of the same frame) joined the
+        // visible-screen reply - the CLI refuses to judge a codex sign-in on a too-short pane (cys.rs CODEX_SIGNIN_JUDGE_MIN_ROWS).
         let r = crate::state::test_until_no_pty_output(&s, "plain", || e0_read(&daemon, &s, false));
         let mut keys: Vec<&str> = r.as_object().unwrap().keys().map(String::as_str).collect();
         keys.sort_unstable();
-        assert_eq!(keys, ["latest_cursor", "quiet_secs", "surface_id", "surface_ref", "text"], "{r}");
+        assert_eq!(keys, ["latest_cursor", "quiet_secs", "rows", "surface_id", "surface_ref", "text"], "{r}");
         let _ = s.child.lock().unwrap().kill();
         crate::state::p1_e0_stop_daemon(&daemon);
     }

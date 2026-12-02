@@ -2110,6 +2110,10 @@ pub fn windows_user_bin_dirs(
         //   틀렸을 때의 대가는 '영원히 안 맞는 후보 1개'이고(게이트는 is_file 을 요구하고 셸은 없는
         //   PATH 항목을 무시한다) 오탐은 만들지 않으므로, 단정하지 않고 후보로만 싣는다.
         v.push(l.join("Microsoft").join("WinGet").join("Links"));
+        // ★(0.15.3 UNIT-C item 2) Google's agy installer puts `agy.exe` here (RUNNER-3CLI.md G1: 10 of 10 Windows legs
+        //   failed on the adapter's `~/.local/bin/agy`; unit A's SEAM.md rule 6). Detection and the pane PATH both read
+        //   this list, so a working agy is no longer reported missing and a bare `agy` resolves in a new pane.
+        v.push(l.join("agy").join("bin"));
     }
     // ★(0.14.53 WP8) 레거시 로컬 npm 설치 위치 — 공식 문서가 "the legacy local npm install created by
     //   older versions of Claude Code" 로 명시하고 제거 명령까지 싣는다
@@ -4713,10 +4717,12 @@ mod tests {
         // ★(0.14.53 WP8 · R2-FIX B1 으로 정정) 4→**8**. **항목 0..3 의 상대 순서는 바이트 그대로**
         //   보존했으므로 아래 두 기존 단언(fg[2]·fg[3])이 그대로 유효하다 — 그게 "도는 기계의 선택을
         //   바꾸지 않았다"의 증거다.
+        // ★(0.15.3 UNIT-C item 2) 8→**9**: `%LOCALAPPDATA%\agy\bin` (Google's agy installer, RUNNER-3CLI.md G1)
+        //   sits after WinGet/Links, before the two legacy entries; items 0..5 keep their order.
         assert_eq!(
             fg.len(),
-            8,
-            "후보 8종(.local/bin · appdata/npm · cys-npm/bin · cys-npm · localappdata/npm · WinGet/Links · .claude/local · 그 아래 node_modules/.bin): {fg:?}"
+            9,
+            "후보 9종(.local/bin · appdata/npm · cys-npm/bin · cys-npm · localappdata/npm · WinGet/Links · agy/bin · .claude/local · 그 아래 node_modules/.bin): {fg:?}"
         );
         assert!(
             fg[2].contains(NPM_PREFIX_WIN_SUBDIR) && fg[2].ends_with("bin"),
@@ -4725,9 +4731,9 @@ mod tests {
         assert!(fg[3].ends_with(NPM_PREFIX_WIN_SUBDIR), "cys-npm 루트 누락: {fg:?}");
         // ★(R2-FIX B1) 말미 두 항목은 **레거시 둘**이고 순서는 `.claude\local` → 그 아래
         //   `node_modules\.bin` 이다(선호 순서상 맨 마지막 — native 설치본이 있으면 그쪽이 먼저 잡힌다).
-        assert!(fg[6].contains(".claude") && fg[6].ends_with("local"), ".claude/local 위치: {fg:?}");
+        assert!(fg[7].contains(".claude") && fg[7].ends_with("local"), ".claude/local 위치: {fg:?}");
         assert!(
-            fg[7].contains("node_modules") && fg[7].ends_with(".bin"),
+            fg[8].contains("node_modules") && fg[8].ends_with(".bin"),
             "node_modules/.bin 말미: {fg:?}"
         );
         // 음성 대조 — 빈 %LOCALAPPDATA% 는 좌표가 아니다(빈 경로 후보를 PATH 에 흘리지 않는다).
@@ -4782,6 +4788,20 @@ mod tests {
     /// 설치 경로 하나다(code.claude.com/docs/en/setup). RED on f0ac3b0c: 두 목록 어디에도 없었다.
     /// ⚠폴더 경로 자체는 Microsoft 1차 문서 미확인(REPORT UNMEASURED-2) — 그래서 이 테스트는
     /// "그 후보가 목록에 있다"만 단언하고 "그 경로가 맞다"는 단언하지 않는다.
+    /// ★0.15.3 UNIT-C item 2 — Google's agy installer puts `agy.exe` in `%LOCALAPPDATA%\agy\bin` (RUNNER-3CLI.md G1,
+    /// SEAM.md rule 6). Without this candidate the Windows detection said "not installed" for a working agy and the
+    /// pane PATH could not resolve a bare `agy`. Only with a non-empty %LOCALAPPDATA%.
+    #[test]
+    fn agy_vendor_dir_is_a_candidate_unit_c() {
+        let home = Path::new(r"C:\Users\x");
+        let localappdata = PathBuf::from(r"C:\Users\x\AppData\Local");
+        let got = windows_user_bin_dirs(home, None, Some(&localappdata));
+        let want = localappdata.join("agy").join("bin");
+        assert_eq!(got.iter().filter(|p| **p == want).count(), 1, "agy\\bin 후보 부재/중복: {got:?}");
+        let none = windows_user_bin_dirs(home, None, None);
+        assert!(!none.iter().any(|p| p.ends_with(Path::new("agy").join("bin"))), "no LOCALAPPDATA = no agy candidate: {none:?}");
+    }
+
     #[test]
     fn winget_links_dir_is_a_candidate_wp8() {
         let home = Path::new(r"C:\Users\x");
