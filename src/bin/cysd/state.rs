@@ -1959,8 +1959,151 @@ pub enum WriteReq {
     /// runs. Refused / cancelled / partial outcomes do not end the writer loop — only a broken
     /// transport does (an exit would drop the writer, and Unix writer Drop types newline + VEOF).
     Agent(Box<crate::agent_write::AgentJob>),
+    /// 0.15.3 AUTOINSTALL-B FIX2 F2: the one write of `surface.send_text_to_idle_shell` ([`IdleShellWrite`]). The writer
+    /// runs the job's proof immediately before the native write and answers the waiting caller with what it did.
+    IdleShell(Box<IdleShellWrite>),
     #[cfg(test)]
     P1ReceiverBarrier(Vec<u8>),
+}
+
+/// 0.15.3 AUTOINSTALL-B FIX2 F2 - what the pane writer did with an idle-shell write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IdleShellOutcome {
+    /// Every byte was written and flushed.
+    Written,
+    /// The proof failed immediately before the write: zero bytes.
+    Refused(String),
+    /// The native write failed: some bytes may be on the terminal.
+    WriteFailed(String),
+}
+
+/// What the caller learns ([`IdleShellTicket::settle`]). Only `Written` may be reported as a start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IdleShellResult {
+    Written,
+    /// The writer's proof failed: zero bytes.
+    Refused(String),
+    /// The writer did not reach the job within the first bound; the caller withdrew it first: zero bytes.
+    WriterBusy,
+    /// The writer ended (the pane closed) before it took the job: zero bytes.
+    PaneGone,
+    /// The writer took the job but its answer is a failed write, or none came within the second bound.
+    Unknown(String),
+}
+
+/// Runs on the writer thread immediately before the native write; `Err` = refuse with zero bytes.
+pub type IdleShellProof = Box<dyn FnOnce() -> Result<(), String> + Send>;
+
+const IDLE_CLAIM_OPEN: u8 = 0;
+const IDLE_CLAIM_WRITER: u8 = 1;
+const IDLE_CLAIM_WITHDRAWN: u8 = 2;
+/// First bound: how long the caller waits for the writer to take the job (earlier writes go first).
+pub const IDLE_SHELL_REACH_MS: u64 = 2_000;
+/// Second bound: once the writer took the job, how long the caller waits for its answer (proof + one short write).
+pub const IDLE_SHELL_WRITE_MS: u64 = 2_000;
+
+/// 0.15.3 AUTOINSTALL-B FIX2 F2 - one idle-shell write. Exactly one side wins `claim`: the writer (it then proves and
+/// writes) or the caller withdrawing after the first bound (the writer then skips it with zero bytes).
+pub struct IdleShellWrite {
+    bytes: Vec<u8>,
+    proof: IdleShellProof,
+    claim: Arc<AtomicU8>,
+    outcome: std::sync::mpsc::SyncSender<IdleShellOutcome>,
+    #[cfg(test)]
+    before_proof: Option<IdleShellTestHook>,
+}
+
+/// The caller's half of an [`IdleShellWrite`].
+pub struct IdleShellTicket {
+    claim: Arc<AtomicU8>,
+    rx: std::sync::mpsc::Receiver<IdleShellOutcome>,
+}
+
+/// A job for the writer and the ticket the caller settles after handing the job over.
+pub fn idle_shell_write(bytes: Vec<u8>, proof: IdleShellProof) -> (IdleShellWrite, IdleShellTicket) {
+    let claim = Arc::new(AtomicU8::new(IDLE_CLAIM_OPEN));
+    // Capacity 1 and one answer per job: the writer's `try_send` never blocks.
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let job = IdleShellWrite {
+        bytes,
+        proof,
+        claim: claim.clone(),
+        outcome: tx,
+        #[cfg(test)]
+        before_proof: None,
+    };
+    (job, IdleShellTicket { claim, rx })
+}
+
+impl IdleShellWrite {
+    #[cfg(test)]
+    pub fn with_test_hook(mut self, hook: Option<IdleShellTestHook>) -> Self {
+        self.before_proof = hook;
+        self
+    }
+
+    /// Writer side. `None` = nothing was written (withdrawn or refused); `Some` = the native write's result.
+    fn run<W: Write>(self, writer: &mut W) -> Option<std::io::Result<()>> {
+        if self
+            .claim
+            .compare_exchange(IDLE_CLAIM_OPEN, IDLE_CLAIM_WRITER, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return None; // the caller withdrew after the first bound: zero bytes, nobody waits
+        }
+        #[cfg(test)]
+        if let Some(hook) = self.before_proof {
+            hook(writer);
+        }
+        if let Err(why) = (self.proof)() {
+            let _ = self.outcome.try_send(IdleShellOutcome::Refused(why));
+            return None;
+        }
+        let r = writer.write_all(&self.bytes).and_then(|_| writer.flush());
+        let _ = self.outcome.try_send(match &r {
+            Ok(()) => IdleShellOutcome::Written,
+            Err(e) => IdleShellOutcome::WriteFailed(e.to_string()),
+        });
+        Some(r)
+    }
+}
+
+impl IdleShellTicket {
+    /// Wait for the writer's answer, never longer than `reach_ms` + `write_ms` in total. A dropped job (the writer
+    /// ended: pane closed) answers at once, so a dead pane cannot hang the caller.
+    pub fn settle(self, reach_ms: u64, write_ms: u64) -> IdleShellResult {
+        use std::sync::mpsc::RecvTimeoutError;
+        let answer = |o: IdleShellOutcome| match o {
+            IdleShellOutcome::Written => IdleShellResult::Written,
+            IdleShellOutcome::Refused(why) => IdleShellResult::Refused(why),
+            IdleShellOutcome::WriteFailed(e) => IdleShellResult::Unknown(format!("the write failed ({e})")),
+        };
+        // wallclock: bounded wait for the pane writer's answer; a timeout never counts as written.
+        match self.rx.recv_timeout(std::time::Duration::from_millis(reach_ms)) {
+            Ok(o) => return answer(o),
+            Err(RecvTimeoutError::Disconnected) => {
+                return if self.claim.load(Ordering::Acquire) == IDLE_CLAIM_OPEN {
+                    IdleShellResult::PaneGone
+                } else {
+                    IdleShellResult::Unknown("the writer ended while it held the line".into())
+                };
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        if self
+            .claim
+            .compare_exchange(IDLE_CLAIM_OPEN, IDLE_CLAIM_WITHDRAWN, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return IdleShellResult::WriterBusy;
+        }
+        // wallclock: the writer holds the job (proof + one short write); bounded second wait.
+        match self.rx.recv_timeout(std::time::Duration::from_millis(write_ms)) {
+            Ok(o) => answer(o),
+            Err(RecvTimeoutError::Disconnected) => IdleShellResult::Unknown("the writer ended while it held the line".into()),
+            Err(RecvTimeoutError::Timeout) => IdleShellResult::Unknown(format!("no answer from the writer within {write_ms} ms")),
+        }
+    }
 }
 
 /// 청크 경계 상태: 미완성 ESC/UTF-8 꼬리·\r 덮어쓰기·진행 중 라인
@@ -3565,6 +3708,52 @@ thread_local! {
 #[cfg(test)]
 pub(crate) fn force_parser_panic_once() {
     FORCE_PARSER_PANIC.with(|f| f.set(true));
+}
+
+/// Test seam: runs on the writer thread after the writer took the job and before the proof (it may type through the
+/// same writer, e.g. start a foreground command).
+#[cfg(test)]
+pub type IdleShellTestHook = Box<dyn FnOnce(&mut dyn Write) + Send>;
+
+#[cfg(test)]
+static IDLE_SHELL_TEST_HOOKS: Mutex<Vec<(u32, IdleShellTestHook)>> = Mutex::new(Vec::new());
+
+/// Test seam: the next idle-shell write to the pane whose shell is `shell_pid` runs `hook` on the writer thread before
+/// its proof (keyed by the OS pid, unique across the parallel test daemons; surface ids are not).
+#[cfg(test)]
+pub fn set_idle_shell_test_hook(shell_pid: u32, hook: IdleShellTestHook) {
+    IDLE_SHELL_TEST_HOOKS.lock().unwrap_or_else(|e| e.into_inner()).push((shell_pid, hook));
+}
+
+#[cfg(test)]
+pub fn take_idle_shell_test_hook(shell_pid: u32) -> Option<IdleShellTestHook> {
+    let mut v = IDLE_SHELL_TEST_HOOKS.lock().unwrap_or_else(|e| e.into_inner());
+    let i = v.iter().position(|(p, _)| *p == shell_pid)?;
+    Some(v.remove(i).1)
+}
+
+/// FIX3 R-B test seam: runs on the RPC thread after the writer answered Written and before the settlement takes
+/// `input_gate` - the window in which the owner may type (keyed by the pane's shell pid, like the writer seam).
+#[cfg(test)]
+pub type IdleShellAfterWritten = Box<dyn FnOnce() + Send>;
+
+#[cfg(test)]
+static IDLE_SHELL_AFTER_WRITTEN: Mutex<Vec<(u32, IdleShellAfterWritten)>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub fn set_idle_shell_after_written(shell_pid: u32, hook: IdleShellAfterWritten) {
+    IDLE_SHELL_AFTER_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).push((shell_pid, hook));
+}
+
+#[cfg(test)]
+pub fn run_idle_shell_after_written(shell_pid: u32) {
+    let hook = {
+        let mut v = IDLE_SHELL_AFTER_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+        v.iter().position(|(p, _)| *p == shell_pid).map(|i| v.remove(i).1)
+    };
+    if let Some(h) = hook {
+        h();
+    }
 }
 
 #[cfg(test)]
@@ -8567,6 +8756,7 @@ pub(crate) fn run_writer_loop_tracked<W: Write, R: Into<crate::writer_gate::Queu
             WriteReq::SubmitAfterGap { .. } => "SubmitAfterGap".into(),
             WriteReq::Inject { .. } => "Inject".into(),
             WriteReq::Agent(job) => format!("Agent origin={} request={}", job.request.origin, job.request.id),
+            WriteReq::IdleShell(_) => "IdleShell".into(),
             WriteReq::P1ReceiverBarrier(_) => "P1ReceiverBarrier".into(),
         });
         let terminal_reply = matches!(&req, WriteReq::TerminalReply(_));
@@ -8596,6 +8786,18 @@ pub(crate) fn run_writer_loop_tracked<W: Write, R: Into<crate::writer_gate::Queu
                 }
                 r
             }
+            // 0.15.3 AUTOINSTALL-B FIX2 F2: the idle-shell line. The proof runs HERE, immediately before the native write;
+            //   withdrawn or refused = zero bytes and not counted as a write. A written line is a program body (the same
+            //   min-gap anchor as `Program`).
+            WriteReq::IdleShell(job) => match job.run(&mut writer) {
+                None => continue,
+                Some(r) => {
+                    if r.is_ok() {
+                        last_program_write = Some(std::time::Instant::now());
+                    }
+                    r
+                }
+            },
             // ★B2′: 제출 CR — 잔여를 **여기서, 소비 시점에** 계산한다. 이 계산이 핸들러에
             // 있으면 적체 구간에서 간격이 붕괴한다(codex 감사 R1 · SubmitAfterGap doc 참조).
             WriteReq::SubmitAfterGap { bytes, min_gap_ms, withhold } => {

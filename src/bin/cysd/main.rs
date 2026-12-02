@@ -10061,3 +10061,7 @@ mod lane_pack_mismatch_log_tests {
         assert_eq!(src.matches(concat!("if is_dept != pack_is", "_dept {")).count(), 1, "판정은 기동 경로 한 곳");
     }
 }
+
+// 0.15.3 AUTOINSTALL-B FIX2 F2 - surface.send_text_to_idle_shell with the proof inside the pane writer (test-only module).
+#[cfg(all(test, unix))]
+mod idle_shell_tests;

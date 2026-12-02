@@ -6247,7 +6247,7 @@ impl ReceivedRpc {
     /// Synchronous, before dispatch admission: bounded parameter/target/table reads only.
     /// No caller resolver, ACL file, native query, screen parser, filesystem or await here.
     pub(crate) fn from_frame(daemon: &Arc<Daemon>, req: &Request, frame: crate::rpc_receipt::PendingFrame) -> Self {
-        let scoped = matches!(req.method.as_str(), "surface.send_text" | "surface.send_key");
+        let scoped = matches!(req.method.as_str(), "surface.send_text" | "surface.send_key" | SEND_TEXT_TO_IDLE_SHELL);
         let surface = if scoped { resolve_surface_id(&req.params).and_then(|id| daemon.get_surface(id)) } else { None };
         let target = if !scoped { ReceivedTarget::Unscoped }
             else { surface.as_ref().map(|s| ReceivedTarget::Surface(Arc::downgrade(s))).unwrap_or(ReceivedTarget::Missing) };
@@ -6291,7 +6291,7 @@ pub(crate) fn dispatch_received(daemon: &Arc<Daemon>, req: Request, caller_pid: 
     let at = received.at;
     daemon.receipt_registry.note_dispatch_started(&request_id, at);
     // ★(0.14.52 · S-a C7e) The two RPCs that hold, bind or dispose untokened bodies keep their durable record current.
-    let held_may_change = matches!(req.method.as_str(), "surface.send_text" | "surface.send_key");
+    let held_may_change = matches!(req.method.as_str(), "surface.send_text" | "surface.send_key" | SEND_TEXT_TO_IDLE_SHELL);
     let reply = dispatch_method(daemon, req, caller_pid, &received);
     if held_may_change {
         sync_held_bodies(daemon);
@@ -6299,6 +6299,30 @@ pub(crate) fn dispatch_received(daemon: &Arc<Daemon>, req: Request, caller_pid: 
     drop(received); // only after handler and its bookkeeping really finish, including cancelled awaiters
     daemon.receipt_registry.note_dispatch_finished(&request_id, at);
     reply
+}
+
+/// 0.15.3 AUTOINSTALL-B FIX1 bar 2 / FIX2 F2: `surface.send_text` that types only when the pane has no role or agent
+/// and its shell itself is in the terminal's foreground, proved by the pane writer immediately before its write (see the
+/// arm and `governance::idle_shell_write_proof`, which states the LIMIT). The app's Claude auto-start is its only caller.
+pub(crate) const SEND_TEXT_TO_IDLE_SHELL: &str = "surface.send_text_to_idle_shell";
+/// Refusal code of [`SEND_TEXT_TO_IDLE_SHELL`]: zero bytes were written.
+pub(crate) const ERR_NOT_IDLE_SHELL: &str = "not_idle_shell";
+/// FIX2 F2: the pane's writer ended before it took the line: zero bytes were written.
+pub(crate) const ERR_PANE_GONE: &str = "pane_gone";
+
+/// FIX2 F2: the answer for an idle-shell line the writer did not write. Every case but `Unknown` is zero bytes.
+fn idle_shell_failure(id: &Value, r: crate::state::IdleShellResult) -> Value {
+    use crate::state::IdleShellResult as R;
+    match r {
+        R::Written => ok_response(id, json!({"outcome": "written"})), // not reached: the caller handles Written
+        R::Refused(why) => err_response(id, ERR_NOT_IDLE_SHELL, &format!("zero bytes written: {why}")),
+        R::WriterBusy => err_response(id, ERR_NOT_IDLE_SHELL, &format!(
+            "zero bytes written: the pane's writer did not reach the line within {} ms (earlier input still being written); withdrawn",
+            crate::state::IDLE_SHELL_REACH_MS)),
+        R::PaneGone => err_response(id, ERR_PANE_GONE, "zero bytes written: the pane closed before the line was written"),
+        R::Unknown(why) => err_response(id, cys::ERR_WRITE_OUTCOME_UNKNOWN,
+            &format!("the line's outcome is unknown ({why}); it is not reported as started and not retried")),
+    }
 }
 
 fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, received: &ReceivedRpc) -> Reply {
@@ -7203,7 +7227,13 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
         }
 
         // ★양방향 소켓의 핵심: 다른 pane의 PTY stdin에 텍스트를 직접 주입한다.
-        "surface.send_text" => {
+        "surface.send_text" | SEND_TEXT_TO_IDLE_SHELL => {
+            // 0.15.3 AUTOINSTALL-B FIX1 bar 2 / FIX2 F2: the same send, plus a proof that the pane has no role or agent
+            //   and its shell itself reads the terminal (governance::idle_shell_write_proof). FIX2: the binding proof runs
+            //   in the pane writer immediately before the native write (state::IdleShellWrite); the answer is the
+            //   writer's actual outcome (`outcome: "written"`, or an error = zero bytes / unknown). A new method name,
+            //   not a parameter: an older daemon answers "unknown method" and types nothing.
+            let idle_shell_only = req.method == SEND_TEXT_TO_IDLE_SHELL;
             let Some(sid) = resolve_surface_id(&params) else {
                 return Reply::Single(err_response(&id, "invalid_params", "missing surface_id"));
             };
@@ -7282,6 +7312,13 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 .get("clear_first")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            if idle_shell_only
+                && (clear_first || params.get("queued").and_then(|v| v.as_bool()).unwrap_or(false) || human || authoritative)
+            {
+                // A deferred or exempt send could land after the proof stopped being true.
+                return Reply::Single(err_response(&id, "invalid_params",
+                    "send_text_to_idle_shell is a direct machine send only (no queued, clear_first, human or authoritative); nothing was typed"));
+            }
             if clear_first {
                 // 원자 clear+paste+submit은 직접 전송 전용 — 큐 배달(quiet 대기)과 결합 불가.
                 if params
@@ -7411,6 +7448,10 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             } else {
                 (text, false, false)
             };
+            if idle_shell_only && converted {
+                return Reply::Single(err_response(&id, ERR_NOT_IDLE_SHELL,
+                    "zero bytes written: this send would be queued for later, after the shell proof; nothing was typed"));
+            }
             // followup 모드: 대상이 조용해질 때 배달자(watchdog 틱)가 순서대로 주입
             if queued_param || converted {
                 // ★S1-QUIET (owner rule ①, RULING-S1-QUIET-01): a CLASSED machine line for a head / CEO seat (role master) that
@@ -7549,6 +7590,12 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             let exempt = authoritative && authoritative_caller_ok(daemon, verified_from, caller_pid);
+            if idle_shell_only {
+                // FIX2 F2: an early refusal only - the binding proof runs in the pane writer right before the write.
+                if let Err(why) = governance::idle_shell_write_proof(&surface) {
+                    return Reply::Single(err_response(&id, ERR_NOT_IDLE_SHELL, &format!("zero bytes written: {why}")));
+                }
+            }
             // T3-13 타이핑 가드: 사람이 방금(기본 3초) 입력 중인 pane에 원격 직접 주입 금지.
             // 무음 큐잉 대신 명시 에러 — 후속 send-key Return이 사람의 미완성 입력을
             // 실행해버리는 최악 경로를 차단한다 (--queued는 quiet 대기 배달이라 허용).
@@ -7748,6 +7795,23 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 || surface.bracketed_paste.load(Ordering::Relaxed),
             );
             let write_req = send_text_write_req(&text, clear_first, human_verified, fence);
+            // 0.15.3 AUTOINSTALL-B FIX2 F2: the idle-shell line goes to the writer as its own job whose proof (no role, no
+            //   agent, the shell itself in the foreground) runs on the writer thread immediately before the native write;
+            //   the answer below waits for what the writer actually did. `None` for every other send (unchanged path).
+            let mut idle_gen_at_handoff = 0u64;
+            let (mut idle_job, idle_ticket) = if idle_shell_only {
+                let weak = Arc::downgrade(&surface);
+                let proof: crate::state::IdleShellProof = Box::new(move || match weak.upgrade() {
+                    Some(s) => governance::idle_shell_write_proof(&s),
+                    None => Err("the pane is gone".into()),
+                });
+                let (job, ticket) = crate::state::idle_shell_write(direct_fence_bytes(&text, fence).into_owned(), proof);
+                #[cfg(test)]
+                let job = job.with_test_hook(crate::state::take_idle_shell_test_hook(surface.pid));
+                (Some(job), Some(ticket))
+            } else {
+                (None, None)
+            };
             // ★(리뷰 RR1-F1-XSOCK · RV1-CS-F1-CLAIMED) 기계 잔여 소유자 등급 — 게이트 밖에서 미리 푼다(순수 · 토큰 비교뿐).
             let owner_if_residue = residue_owner(
                 verified_from,
@@ -7764,6 +7828,9 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             let written = direct_fence_bytes(&text, fence).into_owned();
             let agent_intent =
                 direct_agent_intent(agent_seat, human, machine_origin, clear_first, submit_param, &written);
+            if idle_shell_only && agent_intent.is_some() {
+                return Reply::Single(err_response(&id, ERR_NOT_IDLE_SHELL, "zero bytes written: an agent runs in this pane"));
+            }
             if agent_intent == Some(DirectAgentIntent::Held) {
                 return Reply::Single(hold_direct_body(
                     daemon, &surface, &id, &text, fence, verified_from, caller_pid, &params, received.at,
@@ -7917,6 +7984,12 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     }
                     return Reply::Single(err);
                 }
+            } else if let Some(job) = idle_job.take() {
+                if let Some(err) = try_write(&surface, crate::state::WriteReq::IdleShell(Box::new(job)), &id) {
+                    return Reply::Single(err);
+                }
+                // FIX3 R-B: the input generation at hand-off, read inside the same `input_gate` hold.
+                idle_gen_at_handoff = surface.input_gen.load(Ordering::Acquire);
             } else if let Some(err) = try_write(&surface, write_req, &id) {
                 return Reply::Single(err);
             }
@@ -7925,7 +7998,8 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             //   하므로 계수는 0 이다. 그 외 본문(사람 키·프로그램 미제출 본문)은 누적한다 —
             //   제출 CR 이 별도 send_key 로 오기 전까지 그 줄은 점유 상태다.
             // ★(0.14.52 · S-a C5b) An agent job's counters are applied by its settlement, after the terminal.
-            if agent_handle.is_none() {
+            // FIX2 F2: an idle-shell line's counters are applied after the writer's answer (below), never for zero bytes.
+            if agent_handle.is_none() && idle_ticket.is_none() {
                 // ★(0.14.31 · WP-5) 세대 동반 쓰기 — stale 리셋(governance)이 세대로 ABA 를 가른다.
                 if clear_first {
                     surface.clear_pending_input();
@@ -7955,6 +8029,30 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 }
             }
             drop(_gate); // 여기까지가 임계영역 — 이후 이벤트·에코창 갱신은 게이트 밖이다.
+            // FIX2 F2: the ACTUAL outcome. Only `Written` goes on to the success answer; the wait is bounded twice
+            //   (IDLE_SHELL_REACH_MS + IDLE_SHELL_WRITE_MS) and a dead writer answers at once.
+            if let Some(ticket) = idle_ticket {
+                match ticket.settle(crate::state::IDLE_SHELL_REACH_MS, crate::state::IDLE_SHELL_WRITE_MS) {
+                    crate::state::IdleShellResult::Written => {
+                        #[cfg(test)]
+                        crate::state::run_idle_shell_after_written(surface.pid);
+                        let _gate = surface.input_gate.lock().unwrap();
+                        // FIX3 R-B (review r3): settle only while nothing newer touched the input line since the
+                        //   hand-off (the direct agent settlement's rule, `gen_at_handoff`). Owner input counted after
+                        //   Written keeps its state; this older line's Return resets nothing newer.
+                        if surface.input_gen.load(Ordering::Acquire) == idle_gen_at_handoff {
+                            let next = surface.apply_pending_input(&direct_fence_bytes(&text, fence), crate::governance::InputOrigin::Machine);
+                            if next.count > 0 {
+                                if let Some(o) = owner_if_residue {
+                                    surface.mark_pending_input_owner(o);
+                                    surface.inject_track.note_body(&text, Some(o));
+                                }
+                            }
+                        }
+                    }
+                    other => return Reply::Single(idle_shell_failure(&id, other)),
+                }
+            }
             // ★(0.14.42 · A2 D2) 직접 send 가 성공했으면 이 발신자의 짝 Return 표는 끝났다 — 뒤따르는
             //   Return 은 이 새 본문을 제출해야 한다(clear_first 포함). 표 락은 단독 leaf(게이트 밖).
             //   ★(B) 키는 발급과 같은 규칙(`request_pair_key`) — Claimed 발신자의 직접 성공도 자기 표만 지운다
@@ -8041,6 +8139,9 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             let mut result = json!({"surface_id": sid, "sent": true});
             if let Some(h) = &agent_handle {
                 result["request_id"] = json!(h.id);
+            }
+            if idle_shell_only {
+                result["outcome"] = json!("written");
             }
             Reply::Single(ok_response(&id, result))
         }
@@ -19352,7 +19453,8 @@ mod tests {
             deny_body.contains("let settle_hint = settle_hint.filter(|_| !daemon.paused.load(Ordering::Relaxed));"),
             "정착 증명의 pause 걸름이 단일 경로에 없다"
         );
-        let arm = &prod[prod.find("\"surface.send_text\" =>").expect("send_text arm")..];
+        // unit B (0.15.3): one arm serves surface.send_text and surface.send_text_to_idle_shell
+        let arm = &prod[prod.find("\"surface.send_text\" | SEND_TEXT_TO_IDLE_SHELL =>").expect("send_text arm")..];
         let arm = &arm[..arm.find("\"surface.send_key\" =>").expect("다음 arm")];
         let retry = arm.find("DraftGateDenied::Paused").expect("pause 정착 재시도 거부");
         let d12 = arm.find("governance::draft_gate(daemon, &surface, kind)").expect("1차 D-12");
@@ -19383,7 +19485,8 @@ mod tests {
         let prod = &src[..src
             .find("\n#[cfg(test)]\nmod tests {")
             .expect("테스트 모듈 앵커 소실")];
-        let arm = &prod[prod.find("\"surface.send_text\" =>").expect("send_text arm")..];
+        // unit B (0.15.3): one arm serves surface.send_text and surface.send_text_to_idle_shell
+        let arm = &prod[prod.find("\"surface.send_text\" | SEND_TEXT_TO_IDLE_SHELL =>").expect("send_text arm")..];
         let arm = &arm[..arm.find("\"surface.send_key\" =>").expect("다음 arm")];
         let first = arm.find("submit_settle_hold(").expect("1차 분리 보류");
         let ledger = arm.find("crate::delivery::record_audited(").expect("원장 선기록");
@@ -21246,6 +21349,7 @@ mod tests {
             crate::state::WriteReq::SubmitAfterGap { .. } => "SubmitAfterGap",
             crate::state::WriteReq::Inject { .. } => "Inject",
             crate::state::WriteReq::Agent(_) => "Agent",
+            crate::state::WriteReq::IdleShell(_) => "IdleShell",
             crate::state::WriteReq::P1ReceiverBarrier(_) => "P1ReceiverBarrier",
         }
     }
@@ -33823,7 +33927,8 @@ mod tests {
         fn b3_status_arms_build_the_identity_view_before_the_surfaces_guard() {
             let src = include_str!("handlers.rs");
             for (head, next) in [
-                ("\n        \"surface.list\" => {", "\n        \"surface.send_text\" => {"),
+                // unit B (0.15.3): one arm serves surface.send_text and surface.send_text_to_idle_shell
+                ("\n        \"surface.list\" => {", "\n        \"surface.send_text\" | SEND_TEXT_TO_IDLE_SHELL => {"),
                 ("\n        \"org.status\" => {", "\n        \"control.dashboard\" => {"),
                 ("\n        \"control.dashboard\" => {", "\n        \"control.analytics\" => {"),
             ] {

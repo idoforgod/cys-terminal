@@ -49,7 +49,7 @@ const CYS_BASE_EXACT: [&str; 28] = [
 
 /// ~/.cys 직하에서 격리하는 정확 이름(2차) — 배열 상수 길이 고정을 피하려 분리하지 않고
 /// 접두로 못 잡는 단건들을 이어 담는다.
-const CYS_BASE_EXACT2: [&str; 14] = [
+const CYS_BASE_EXACT2: [&str; 17] = [
     // ★(0.15.3 AUTOINSTALL-A) CLI 자동 설치의 동의 기록과 결과 파일(`src/agent_install.rs consent_path·result_path`).
     //   남기면 완전 초기화 뒤에도 "이미 답했다"로 읽혀 동의 화면이 다시 뜨지 않는다. `.gui-onboarded` 와 같은 등급(앱 마커).
     "agent-cli-consent.json",
@@ -82,6 +82,11 @@ const CYS_BASE_EXACT2: [&str; 14] = [
     // ★(0.14.45 · 성찰 2회차 m4) Windows 좌석 classic 렌더러 기록 원장(`claude_tui::LEDGER_FILE` — cys 가 `"tui": "default"` 를 넣은 설정 폴더 목록). 계획 단계가 먼저 읽어
     //   그 항목으로 설정을 되돌리고(`claude_tui_entries`), 원장 자체는 사용 흔적이라 격리한다(남으면 다음 설치의 킬스위치 되돌림이 옛 폴더를 다시 건드린다).
     "claude-tui-written.json",
+    // 0153-B: the Claude auto-start markers (typed once / failure line shown for run id / PATH repaired for run id) -
+    //   use traces of this install; a full reset lets the next install start Claude once again (src/autostart_run.rs).
+    ".claude-autostart.json",
+    ".claude-autostart-failure.json",
+    ".claude-autostart-path.json",
 ];
 
 /// ~/.cys 직하에서 격리하는 접두. `pack-dept-<name>`(유령 `pack-dept---help` 포함),
@@ -4004,10 +4009,14 @@ mod r2f_dm_factory_reset {
     /// 이름을 더하고도 형을 안 고치면 컴파일이 깨지지만, 형을 고쳐 맞추면서 **내용 단언**을 잊는 일을 이 검체가 막는다(길이 11·24·9).
     #[test]
     fn r2f_dm_factory_reset_inventory_lists_carry_the_new_persistent_files() {
-        assert_eq!(CYS_BASE_EXACT2.len(), 14, "~/.cys 직하 정확 이름 목록(2차)의 길이 (0.15.3 AUTOINSTALL-A: +2 CLI 설치 동의·결과 기록)");
+        assert_eq!(CYS_BASE_EXACT2.len(), 17, "~/.cys 직하 정확 이름 목록(2차)의 길이 (0.15.3 AUTOINSTALL-A: +2 CLI 설치 동의·결과 기록; 0153-B: +3 auto-start markers)");
         for p in [crate::agent_install::consent_path(std::path::Path::new("/h")), crate::agent_install::result_path(std::path::Path::new("/h"))] {
             let name = p.file_name().unwrap().to_string_lossy().into_owned();
             assert!(p.parent() == Some(std::path::Path::new("/h/.cys")) && CYS_BASE_EXACT2.contains(&name.as_str()), "CLI 자동 설치 기록 {name} 이 기본 격리 목록에 없다 — 완전 초기화 뒤에도 동의 화면이 다시 뜨지 않는다");
+        }
+        for m in [crate::autostart_run::TYPED_MARKER, crate::autostart_run::FAILURE_MARKER, crate::autostart_run::PATH_MARKER] {
+            let name = m.strip_prefix(".cys/").expect("marker lives directly under ~/.cys");
+            assert!(CYS_BASE_EXACT2.contains(&name), "the auto-start marker {m} is not in the reset list");
         }
         assert!(CYS_BASE_EXACT2.contains(&"claude-tui-written.json") && crate::claude_tui::LEDGER_FILE.ends_with("/claude-tui-written.json"), "claude tui 원장이 기본 격리 목록에 없다");
         assert!(CYS_BASE_EXACT2.contains(&".update-attempt.json"), "~/.cys/.update-attempt.json(인앱 업데이트 시도 기록)이 기본 격리 목록에 없다");

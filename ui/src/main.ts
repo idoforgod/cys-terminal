@@ -10311,6 +10311,8 @@ async function start() {
   setInterval(() => void checkVersionSkew(), 5 * 60_000);
 
   await listen("daemon-event", (e) => onDaemonEvent(e.payload as Record<string, unknown>));
+  // 0153-B: the install engine (unit A) emits this after it wrote ~/.cys/agent-cli-install.json with state "done".
+  await listen("agent-install-done", () => void claudeAutostartSoon());
   // ★0.14.43(GU): 「팀 직접 만들기」 단계 표지 — Tauri(allocate_dept_daemon)가 cys-dept 의 stderr `[cys-dept] @stage <키>` 줄을 읽는 즉시 올린다.
   //   진행 id 가 맞는 대기 탭의 '지금: …' 줄만 고친다(구 팩은 표지가 없다 — 이 이벤트가 안 오면 단계 줄 없이 경과만 보인다).
   await listen("dept-create-progress", (e) => onDeptCreateProgress(e.payload));
@@ -11172,6 +11174,7 @@ async function start() {
   render();
   const first = collectSids(current().tree)[0];
   if (first != null) setFocus(first);
+  void claudeAutostartSoon(); // 0153-B: after the agent-CLI install, start Claude once in the first plain terminal
   refreshFeed();
   started = true; // 복원 완료 — 이 시점부터 인터벌 자동 입양 허용
   // ★부서 push 구독 보장(멱등): 앱이 뜰 때 **이미 살아 있던** 부서 데몬은 종전에 이벤트 포워더가
@@ -11811,3 +11814,38 @@ start()
   .finally(() => {
     startRestoringSince = null; // ★W-2 결정 A: 복원 구간은 start() 가 끝나면(정상·예외·중단) 반드시 닫힌다
   });
+
+// 0153-B (0.15.3): ask the backend to start Claude once after the agent-CLI install. Every decision lives in Rust
+// (src/autostart_run.rs); this only retries a few times while the first plain terminal is still printing or not idle yet.
+// Errors are logged, never shown as a dialog and never block the app.
+let claudeAutostartBusy = false;
+async function claudeAutostartSoon(): Promise<void> {
+  if (claudeAutostartBusy) return;
+  claudeAutostartBusy = true;
+  try {
+    for (let attempt = 0; attempt < 6; attempt++) {
+      await new Promise((r) => setTimeout(r, 3000));
+      const res = (await invoke("claude_autostart")) as {
+        typed?: boolean;
+        waiting_for_terminal?: boolean;
+        lines?: string[];
+        notice?: string | null;
+        path_notice?: string | null;
+      };
+      for (const l of res?.lines ?? []) console.info("[claude-autostart]", l);
+      // FIX1 bar 2: Claude was not started (Windows, or the terminal was not free) - one plain notice, never typed.
+      if (res?.notice) stickyToast("claude-autostart", "watchdog", "Claude", res.notice);
+      // FIX6 (CEO A1718): a CLI folder is not on PATH - show the line to paste, the file and why. Nothing is written.
+      if (res?.path_notice) {
+        stickyToast("claude-path", "system", "PATH", res.path_notice);
+        const d = stickyToasts.get("claude-path")?.el.querySelector(".toast-detail") as HTMLElement | null;
+        if (d) d.style.whiteSpace = "pre-wrap";
+      }
+      if (!res?.waiting_for_terminal) return;
+    }
+  } catch (e) {
+    console.warn("[claude-autostart]", e);
+  } finally {
+    claudeAutostartBusy = false;
+  }
+}

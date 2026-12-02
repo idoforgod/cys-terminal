@@ -671,6 +671,54 @@ pub(crate) fn foreground_is_agent(fg_pgid: Option<i32>, agent_pgid: i32) -> bool
     matches!(fg_pgid, Some(fg) if fg > 0 && agent_pgid > 0 && fg == agent_pgid)
 }
 
+/// 0.15.3 AUTOINSTALL-B FIX1 bar 2 (pure): the pane's shell itself reads the keys - the PTY foreground group
+/// (`tcgetpgrp(master)`) equals the shell's own group (`getpgid(shell pid)`). Anything else (another group: a `cat`,
+/// a REPL, a script; or either value unknown) is refused with the reason. Used by `surface.send_text_to_idle_shell`.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) fn shell_foreground_proof(fg_pgid: Option<i32>, shell_pgid: Option<i32>) -> Result<(), String> {
+    match (fg_pgid, shell_pgid) {
+        (Some(fg), Some(sh)) if fg > 0 && sh > 0 && fg == sh => Ok(()),
+        (Some(fg), Some(sh)) if fg > 0 && sh > 0 => {
+            Err(format!("another program reads this terminal (foreground group {fg}, shell group {sh})"))
+        }
+        _ => Err(format!("the terminal's foreground could not be read (foreground {fg_pgid:?}, shell {shell_pgid:?})")),
+    }
+}
+
+/// The proof for one live surface, read now. Unix: `tcgetpgrp(master)` against `getpgid(shell pid)`. Other OSes have
+/// no such proof here, so the answer is a refusal (FIX1 bar 2: the line is not typed on Windows in 0.15.3).
+pub(crate) fn surface_shell_foreground(s: &crate::state::Surface) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        let sh = unsafe { libc::getpgid(s.pid as libc::pid_t) };
+        shell_foreground_proof(s.foreground_pgid_now(), (sh > 0).then_some(sh))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = s;
+        Err("no proof that the shell itself reads this terminal exists on this OS".into())
+    }
+}
+
+/// 0.15.3 AUTOINSTALL-B FIX2 F2: the whole proof for one idle-shell line - the pane has no role and no agent, and the
+/// shell itself is in the terminal's foreground ([`surface_shell_foreground`]). The pane writer runs it immediately
+/// before the native write (`state::IdleShellWrite`); the handler runs it once more at admission only to refuse early.
+/// Takes the `role` and `agent_meta` leaf locks only (no PTY or input lock), so it is safe on the writer thread.
+///
+/// LIMIT (stated, not fixed in 0.15.3): group equality cannot tell a shell at its prompt from the same shell waiting in
+/// a builtin `read` or `select`, nor from a child that runs in the shell's own group because job control is off. In
+/// those cases the line is typed into that reader. The app's pane choice (idle, empty, quiet) narrows it; nothing here
+/// closes it.
+pub(crate) fn idle_shell_write_proof(s: &crate::state::Surface) -> Result<(), String> {
+    if let Some(role) = s.role.lock().unwrap_or_else(|e| e.into_inner()).as_deref() {
+        return Err(format!("this pane belongs to the seat {role:?}"));
+    }
+    if let Some((agent, _)) = s.agent_meta.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        return Err(format!("an agent ({agent}) runs in this pane"));
+    }
+    surface_shell_foreground(s)
+}
+
 /// ★(0.14.43 · R1F-IN ⓑ) 틱이 좌석에 적을 **에이전트 전경 그룹**(순수) — `agent_groups` = 이번 틱 엄격 일치한 에이전트 자손 pid 들의 `getpgid` 집합 P(시스템 콜이 실패한 pid 는 빠진다) ·
 /// `fg_pgid` = `tcgetpgrp(master)` · `root_pgid` = `getpgid(좌석 뿌리 프로세스)`. `fg ∈ P` 이면 `fg`, 아니면 0.
 /// ★보수 가드(티켓 대비 한 줄 추가): **전경이 뿌리 프로세스의 그룹이면 0** 이다(뿌리 그룹을 모르는 경우도 0 — 가드를 검증할 수 없다) — 작업 제어가 없는 셸(에이전트가 뿌리 셸과 같은 그룹)에서는
@@ -20696,7 +20744,13 @@ mod tests {
             //   accounting the legacy `send_key` path applies to key bytes (B1 0.14.30: CR submits, Ctrl-U/Ctrl-C cancel, other keys
             //   accumulate); it sets no count and clears nothing, so no exempt marker is lowered and the question this pin exists for does
             //   not arise. Accepted as intended by head ruling F-4 STEP 1 (B), HEAD-RULING-F4-STEP1.txt, 2026-10-30T22:37.
-            ("handlers", 0, 2, 4),
+            // ★(0.15.3 · AUTOINSTALL-B FIX2 F2) +1 apply: the idle-shell line (`surface.send_text_to_idle_shell`) is written
+            //   by the pane writer after its own proof, so its accepted bytes are counted as Machine input only after the
+            //   writer answers Written (under `input_gate`) - the same accounting the direct path applies inside the gate,
+            //   moved after the write; zero bytes written = nothing counted. It sets no count directly, but the line's
+            //   trailing Return DOES reset the count and the human share (FIX3 R-B, review r3) - so it runs only while
+            //   `input_gen` is unchanged since the hand-off: a newer owner draft is never reset by this older line.
+            ("handlers", 0, 2, 5),
             // ★(0.14.52 · S-a C6a) the set (count reset) moved into the push settlement after the written Return; +1 apply: a push
             //   stopped before its Return counts its accepted prefix as machine input (`ScheduleSettle::count_prefix`) - the line was
             //   NOT submitted, so the exempt marker is not lowered (same rule as the queue's partial-write prefix).
@@ -36249,3 +36303,17 @@ mod f3_screen_probe_tests {
 #[cfg(test)]
 #[path = "reap_due_tests.rs"]
 mod aid_s5_tests;
+
+#[cfg(test)]
+mod shell_foreground_proof_tests {
+    use super::shell_foreground_proof;
+
+    #[test]
+    fn only_the_shells_own_group_in_the_foreground_is_proof() {
+        assert_eq!(shell_foreground_proof(Some(4100), Some(4100)), Ok(()), "shell at its prompt");
+        assert!(shell_foreground_proof(Some(4177), Some(4100)).is_err(), "cat / REPL / script in the foreground");
+        for (fg, sh) in [(None, Some(4100)), (Some(4100), None), (None, None), (Some(0), Some(0)), (Some(-1), Some(-1))] {
+            assert!(shell_foreground_proof(fg, sh).is_err(), "unknown is not proof: {fg:?} {sh:?}");
+        }
+    }
+}

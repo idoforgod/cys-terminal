@@ -619,6 +619,86 @@ async fn send_input(
     }
 }
 
+/// 0153-B (0.15.3): after the agent-CLI install, start Claude ONCE in the first plain terminal of the base daemon.
+/// Thin `Host` over the daemon for `cys::autostart_run::run` (all decisions and tests live there). Runs on a blocking
+/// thread (settings merge, profile syntax check); never fails the caller - every problem is a line in `lines`.
+/// The line is typed DIRECTLY (`queued:false`) through `surface.send_text_to_idle_shell` (FIX1: shell-foreground proof at
+/// write time; never on Windows): a queued line could be typed hours later. `human:false` keeps the daemon's
+/// typing guard on, and the daemon's draft gate refuses when the input line already holds unsent bytes.
+struct AutostartHost {
+    sock: std::path::PathBuf,
+}
+
+impl cys::autostart_run::Host for AutostartHost {
+    fn home(&self) -> std::path::PathBuf {
+        cys::home_dir()
+    }
+    fn config_dir(&self) -> std::path::PathBuf {
+        std::path::PathBuf::from(cys::resolve_claude_config_dir())
+    }
+    fn login_shell(&self) -> String {
+        std::env::var("SHELL").unwrap_or_default()
+    }
+    fn pane_shell(&self) -> String {
+        std::env::var("CYS_SHELL").unwrap_or_default()
+    }
+    fn is_windows(&self) -> bool {
+        cfg!(windows)
+    }
+    fn now_stamp(&self) -> String {
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        format!("unix:{secs}")
+    }
+    fn surfaces(&self) -> Result<Vec<cys::autostart_run::SurfaceInfo>, String> {
+        let r = tauri::async_runtime::block_on(rpc_on(&self.sock, "surface.list", json!({})))?;
+        let list = r["surfaces"].as_array().cloned().unwrap_or_default();
+        Ok(list
+            .iter()
+            .filter_map(|s| {
+                Some(cys::autostart_run::SurfaceInfo {
+                    surface_id: s["surface_id"].as_u64()?,
+                    role: s["role"].as_str().map(str::to_string),
+                    agent: s["agent"].as_str().map(str::to_string),
+                    exited: s["exited"].as_bool().unwrap_or(true),
+                    pending_input_bytes: s["pending_input_bytes"].as_u64().unwrap_or(u64::MAX),
+                    pending_input_human_bytes: s["pending_input_human_bytes"].as_u64().unwrap_or(u64::MAX),
+                    input_paste_open: s["input_paste_open"].as_bool().unwrap_or(true),
+                    idle_secs: s["idle_secs"].as_u64().unwrap_or(0),
+                })
+            })
+            .collect())
+    }
+    fn send_text(&self, surface_id: u64, text: &str) -> Result<(), String> {
+        let mut params = json!({"surface_id": surface_id, "text": text, "quiet": true, "human": false,
+                                "queued": false, "machine_origin": true});
+        if let Some(t) = read_operator_token_for(&self.sock) {
+            params["owner_token"] = json!(t);
+        }
+        // FIX1 bar 2: the daemon types only after proving the pane's shell itself is in the foreground, at write time.
+        //   An older daemon does not know this method and types nothing ("unknown method") - it fails closed.
+        let resp = tauri::async_runtime::block_on(rpc_full(&self.sock, "surface.send_text_to_idle_shell", params))?;
+        cys::autostart_run::idle_shell_reply(&resp)
+    }
+    fn check_binary(&self, path: &str) -> Result<(), String> {
+        cys::claude_launch::check_binary(std::path::Path::new(path))
+    }
+    /// FIX6: the app process PATH (a login shell may differ - stated as a limit; the notice is worded conditionally).
+    fn env_path(&self) -> String {
+        std::env::var("PATH").unwrap_or_default()
+    }
+}
+
+#[tauri::command]
+async fn claude_autostart() -> Result<Value, String> {
+    let host = AutostartHost { sock: default_socket() };
+    let r = tauri::async_runtime::spawn_blocking(move || cys::autostart_run::run(&host))
+        .await
+        .map_err(|e| format!("claude autostart task failed: {e}"))?;
+    Ok(json!({"typed": r.typed, "failure_line_shown": r.failure_line_shown,
+              "waiting_for_terminal": r.waiting_for_terminal, "lines": r.lines, "notice": r.notice,
+              "path_notice": r.path_notice}))
+}
+
 /// 전출(F6-2) 핸드오프 폴백 경로용 홈 디렉토리 — cwd가 루트류(/·C:\)인 pane은
 /// 프로젝트 상대 경로(_round/handoffs)가 성립하지 않아 ~/.cys/transfers 로 폴백한다.
 #[tauri::command]
@@ -9338,6 +9418,7 @@ fn main() {
         .plugin(tauri_plugin_notification::init())
         .manage(Attachments(Mutex::new(HashMap::new())))
         .invoke_handler(tauri::generate_handler![
+            claude_autostart,
             dept_tombstone_by_socket,
             dept_tombstones,
             trash_list,
