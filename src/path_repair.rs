@@ -25,25 +25,24 @@ pub fn path_notice(clis: &[(String, String, String)], env_path: &str, windows: b
     if missing.is_empty() {
         return None;
     }
-    // FIX9 (codex r9, head ruling): inform, instruct nothing - where the CLI is, the condition, that the automatic start
-    // is not affected, that nothing was changed. Same text for every shell and for Windows.
-    let mut parts: Vec<String> = Vec::new();
+    // FIX9 (codex r9): inform, instruct nothing. FIX10 (codex r10, the reviewer's remedy): the paths are labelled as the
+    // install record's values, and nothing is asserted about a terminal ("may be missing"). Same text for every shell
+    // and for Windows. CEO A1725: each full path as the record has it - not wrapped in a command, no flags; no line
+    // when the record has no path.
+    let mut parts: Vec<String> = vec!["cys recorded these CLIs at install:".to_string()];
+    let mut dirs: Vec<&str> = Vec::new();
     for (dir, mut entries) in missing {
         entries.sort_unstable();
         entries.dedup_by(|a, b| a.0 == b.0);
-        let names: Vec<&str> = entries.iter().map(|(n, _)| *n).collect();
-        let verb = if names.len() == 1 { "is" } else { "are" };
-        parts.push(format!(
-            "{} {verb} in {dir}. If a new terminal does not find {} by name, that folder is not on its PATH.",
-            names.join(" and "),
-            names.join(" or ")
-        ));
-        // CEO A1725: each CLI's full path as the install record has it (a command that works today) - shown as it is,
-        // not wrapped in a command line, no flags; nothing when the record has no path.
         for (name, path) in entries.iter().filter(|(_, p)| !p.is_empty()) {
             parts.push(format!("{name}: {path}"));
         }
+        dirs.push(dir);
     }
+    parts.push(format!(
+        "If a new terminal does not find one by name, its folder ({}) may be missing from that terminal's PATH.",
+        dirs.join(" or ")
+    ));
     parts.push("cys starts these CLIs by their full path, so the automatic start is not affected. cys changed no file for this.".into());
     Some(parts.join("\n"))
 }
@@ -90,6 +89,11 @@ mod tests {
         for f in FORBIDDEN {
             assert!(!n.contains(f), "FIX9: contains {f:?}: {n}");
         }
+        // FIX10 (codex r10): values are labelled as recorded; nothing is asserted about a terminal.
+        assert!(n.starts_with("cys recorded these CLIs at install:\n") && n.contains(" may be missing from that terminal's PATH."), "{n}");
+        for f in ["is not on its PATH", " are in ", " is in "] {
+            assert!(!n.contains(f), "FIX10: asserts {f:?}: {n}");
+        }
     }
 
     /// FIX9: one text for every shell (zsh, bash, fish, unknown) and for a folder the old line could not quote: where
@@ -101,7 +105,7 @@ mod tests {
             let n = path_notice(&clis(&[("claude", dir)]), "/usr/bin:/bin", false).expect("a notice");
             assert_eq!(
                 n,
-                format!("claude is in {dir}. If a new terminal does not find claude by name, that folder is not on its PATH.\nclaude: {dir}/claude\n{WHY}")
+                format!("cys recorded these CLIs at install:\nclaude: {dir}/claude\nIf a new terminal does not find one by name, its folder ({dir}) may be missing from that terminal's PATH.\n{WHY}")
             );
             no_instruction(&n);
             assert!(n.contains(REASON) && !n.to_lowercase().contains("error"), "{n}");
@@ -119,7 +123,7 @@ mod tests {
         .expect("a notice");
         assert_eq!(
             n,
-            format!("claude is in C:\\Users\\user\\.local\\bin. If a new terminal does not find claude by name, that folder is not on its PATH.\nclaude: C:\\Users\\user\\.local\\bin\\claude.exe\n{WHY}")
+            format!("cys recorded these CLIs at install:\nclaude: C:\\Users\\user\\.local\\bin\\claude.exe\nIf a new terminal does not find one by name, its folder (C:\\Users\\user\\.local\\bin) may be missing from that terminal's PATH.\n{WHY}")
         );
         no_instruction(&n);
         assert!(!n.contains("user Path"), "{n}");
@@ -148,15 +152,14 @@ mod tests {
         assert_eq!(
             n,
             format!(
-                "claude and codex are in /Users/user/.local/bin. If a new terminal does not find claude or codex by name, that folder is not on its PATH.\n\
-                 claude: /Users/user/.local/bin/claude\ncodex: /Users/user/.local/bin/codex\n\
-                 agy is in /Users/user/my tools/agy/bin. If a new terminal does not find agy by name, that folder is not on its PATH.\n\
-                 agy: /Users/user/my tools/agy/bin/agy\n{WHY}"
+                "cys recorded these CLIs at install:\n\
+                 claude: /Users/user/.local/bin/claude\ncodex: /Users/user/.local/bin/codex\nagy: /Users/user/my tools/agy/bin/agy\n\
+                 If a new terminal does not find one by name, its folder (/Users/user/.local/bin or /Users/user/my tools/agy/bin) may be missing from that terminal's PATH.\n{WHY}"
             )
         );
         no_instruction(&n);
         let n = path_notice(&c, "/usr/bin:/Users/user/my tools/agy/bin", false).unwrap();
-        assert!(!n.contains("agy") && n.contains("claude and codex are in"), "{n}");
+        assert!(!n.contains("agy") && n.contains("its folder (/Users/user/.local/bin) may be missing"), "{n}");
     }
 
     /// FIX9 + CEO A1725: the full path is shown as it is (no quotes, no command wrapper, no flags); a CLI whose record
@@ -169,8 +172,9 @@ mod tests {
         ];
         let n = path_notice(&c, "/usr/bin", false).unwrap();
         assert!(n.contains("\nclaude: /Users/user/a b/bin/claude\n"), "{n}");
-        assert!(!n.contains("codex:") && n.contains("claude and codex are in /Users/user/a b/bin."), "{n}");
-        assert!(!n.contains("'") && !n.contains("--"), "no quoting, no flags: {n}");
+        assert!(!n.contains("codex:") && n.contains("its folder (/Users/user/a b/bin) may be missing"), "{n}");
+        // (FIX10: the required text has an apostrophe in "terminal's", so the check names the quote shapes around a path.)
+        assert!(!n.contains("'/") && !n.contains("\"") && !n.contains("--"), "no quoting, no flags: {n}");
         no_instruction(&n);
     }
 

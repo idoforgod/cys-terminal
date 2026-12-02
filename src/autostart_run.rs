@@ -849,7 +849,7 @@ mod tests {
         let n = r.path_notice.expect("one notice");
         let home = h.home.display().to_string();
         let dir = format!("{home}/.local/bin");
-        assert!(n.contains(&format!("claude and codex are in {dir}. If a new terminal does not find claude or codex by name")), "{n}");
+        assert!(n.starts_with("cys recorded these CLIs at install:\n") && n.contains(&format!("its folder ({dir}) may be missing")), "{n}");
         assert!(!n.contains("add this") && !n.contains(".zshrc") && !n.contains("export PATH"), "FIX9: no instruction: {n}");
         assert!(n.contains(&format!("\nclaude: {dir}/claude\ncodex: {dir}/codex\n")), "CEO A1725: full paths from the record: {n}");
         assert_eq!(std::fs::read(&zshrc).unwrap(), fixture, "profile byte-identical");
