@@ -2425,3 +2425,167 @@ fn the_daemon_never_names_local_authentication() {
         }
     }
 }
+
+// ─────────────── U5 item A: a repair 승인 대기 can be recorded to again (rows 3 + 4) ───────────────
+
+/// The worker changes the staged candidate (an amendment after the request was asked).
+fn amend(r: &Rig, id: &RepairId, body: &str) {
+    std::fs::write(r.staged(id), format!("#!/bin/sh\necho {body}\n")).unwrap();
+}
+
+/// Both reviewers sign the CURRENT staged states again (N1), as after a fresh review.
+fn resign(r: &Rig, id: &RepairId) {
+    let mut rec = r.rec(id);
+    let fp = fp_of(r, id);
+    let att = |seat: u64, role: &str, verdict: &str| Attestation {
+        seat,
+        role: role.into(),
+        verdict: verdict.into(),
+        note: "다시 검토함".into(),
+        at: T0,
+        fingerprint_sha256: fp.clone(),
+    };
+    rec.verify = Some(att(7, "reviewer-codex", "pass"));
+    rec.audit = Some(att(8, "reviewer-gemini", "ok"));
+    ledger::write_record_in(&r.root, &rec).unwrap();
+}
+
+fn note(text: &str) -> Value {
+    json!({"repair": "R-1", "note": text})
+}
+
+/// The owner's click on a request: `Err` when the request cannot be started.
+fn try_start(r: &Rig, t: &Mutex<ApprovalTable>, rid: &str, now: f64) -> Result<Value, VerbError> {
+    let eff: Arc<dyn Effects> = Arc::new(effects());
+    let waiter = |_rid: String, _nonce: String, mut child: std::process::Child| {
+        let _ = child.wait();
+    };
+    approval_start(&r.ctx(now), &json!({"request_id": rid}), t, &eff, &waiter)
+}
+
+/// Row 3: a record while the final approval is pending withdraws the request (it can never be approved
+/// afterwards), returns the repair to 진행 중, voids both signatures, and says so in the ledger and once
+/// to the fixer. A withdrawal is not an expiry (the resubmission budget is untouched).
+#[test]
+fn u5_record_while_pending_withdraws_the_request_and_returns_to_in_progress() {
+    let r = rig("u5-pend");
+    let id = r.signed_repair();
+    let t = Mutex::new(ApprovalTable::default());
+    let eff = effects();
+    let rid = pending(&r, &t, &eff, T0);
+    assert_eq!((state_of(&t, &rid), r.rec(&id).state), (ReqState::Pending, RepairState::AwaitingApproval));
+    amend(&r, &id, "fixed again");
+    let n0 = eff.delivered.lock().unwrap().len();
+    let out = record_with_table(&r.ctx(T0 + 60.0), &worker(), &note("빈 줄 하나 더"), &t, &eff)
+        .expect("a record of a repair awaiting approval was refused");
+    assert_eq!(state_of(&t, &rid), ReqState::Voided);
+    let rec = r.rec(&id);
+    assert_eq!((rec.state, rec.pending_request.clone()), (RepairState::InProgress, None));
+    assert!(rec.verify.is_none() && rec.audit.is_none(), "the signatures survived the amendment");
+    assert_eq!(rec.worker_record.as_ref().map(|w| w.fingerprint_sha256.clone()), Some(fp_of(&r, &id)));
+    assert!(
+        rec.methods.iter().any(|m| m.contains(&rid) && m.contains("철회")),
+        "the withdrawal is not in the ledger: {:?}",
+        rec.methods
+    );
+    assert!(rec.resubmits.is_empty(), "a withdrawal was counted as an expiry: {:?}", rec.resubmits);
+    assert_eq!(out["approval_request_withdrawn"], json!(rid));
+    assert_eq!(eff.delivered.lock().unwrap().len(), n0 + 1, "the fixer is told once");
+    // the withdrawn request can never be approved, and the old signatures do not cover the new bytes
+    assert!(try_start(&r, &t, &rid, T0 + 61.0).is_err(), "a withdrawn request could still be approved");
+    let e = submit(&r.ctx(T0 + 62.0), &worker(), &json!({"repair": "R-1"}), &t, &eff, Ok(())).unwrap_err();
+    assert_eq!(e.code, "target_changed", "{}", e.message);
+}
+
+/// Row 4: after the request EXPIRED the repair stays 승인 대기 with no live request (the stuck shape);
+/// a record takes it back to 진행 중 and the ledger says so. The expiry count stays as it was.
+#[test]
+fn u5_record_after_expiry_returns_to_in_progress() {
+    let r = rig("u5-exp");
+    let id = r.signed_repair();
+    let t = Mutex::new(ApprovalTable::default());
+    let eff = effects();
+    let rid = pending(&r, &t, &eff, T0);
+    sweep(&r.ctx(T0 + 1801.0), &t, &eff);
+    assert_eq!(state_of(&t, &rid), ReqState::Expired);
+    let before = r.rec(&id);
+    assert_eq!((before.state, before.pending_request.clone()), (RepairState::AwaitingApproval, None));
+    amend(&r, &id, "fixed after expiry");
+    let out = record_with_table(&r.ctx(T0 + 1900.0), &worker(), &note("만료 뒤 고침"), &t, &eff)
+        .expect("a record after the approval expired was refused");
+    let rec = r.rec(&id);
+    assert_eq!(rec.state, RepairState::InProgress);
+    assert!(
+        rec.methods.iter().any(|m| m.contains("진행 중")),
+        "the return to 진행 중 is not in the ledger: {:?}",
+        rec.methods
+    );
+    assert_eq!(rec.resubmits, before.resubmits, "the expiry count changed");
+    assert_eq!(out["approval_request_withdrawn"], Value::Null);
+}
+
+/// The table-less dispatcher (no daemon) cannot end a request: it refuses while the record still names a
+/// pending request and accepts once that request has ended.
+#[test]
+fn u5_record_without_the_table_refuses_a_live_request_and_accepts_an_ended_one() {
+    let r = rig("u5-notable");
+    let id = r.signed_repair();
+    let t = Mutex::new(ApprovalTable::default());
+    let eff = effects();
+    let rid = pending(&r, &t, &eff, T0);
+    amend(&r, &id, "fixed again");
+    let e = crate::repair::handle_with(&r.ctx(T0 + 60.0), &worker(), "record", &note("고침")).unwrap_err();
+    assert_eq!(e.code, cys::repair::types::ERR_PRECONDITION, "{}", e.message);
+    assert_eq!((state_of(&t, &rid), r.rec(&id).state), (ReqState::Pending, RepairState::AwaitingApproval));
+    sweep(&r.ctx(T0 + 1801.0), &t, &eff);
+    crate::repair::handle_with(&r.ctx(T0 + 1900.0), &worker(), "record", &note("고침"))
+        .expect("an ended request still blocks the record");
+    assert_eq!(r.rec(&id).state, RepairState::InProgress);
+}
+
+/// A request the verification is APPLYING is owned by it: a record is refused and touches nothing.
+#[test]
+fn u5_record_while_the_approved_candidate_is_applying_is_refused() {
+    let r = rig("u5-applying");
+    let id = r.signed_repair();
+    let t = Mutex::new(ApprovalTable::default());
+    let eff = effects();
+    let rid = pending(&r, &t, &eff, T0);
+    t.lock().unwrap().find_mut(&rid).unwrap().state = ReqState::Applying;
+    amend(&r, &id, "fixed again");
+    let n0 = eff.delivered.lock().unwrap().len();
+    let e = record_with_table(&r.ctx(T0 + 60.0), &worker(), &note("고침"), &t, &eff).unwrap_err();
+    assert_eq!(e.code, cys::repair::types::ERR_PRECONDITION, "{}", e.message);
+    let rec = r.rec(&id);
+    assert_eq!(state_of(&t, &rid), ReqState::Applying);
+    assert_eq!(rec.state, RepairState::AwaitingApproval);
+    assert!(rec.pending_request.is_some());
+    assert_eq!(eff.delivered.lock().unwrap().len(), n0);
+}
+
+/// G-R1 (adversarial): amended twice while approval is pending — each amendment withdraws its own
+/// request; neither can be approved afterwards; the second submission needs fresh signatures.
+#[test]
+fn u5_amended_twice_while_approval_is_pending() {
+    let r = rig("u5-twice");
+    let id = r.signed_repair();
+    let t = Mutex::new(ApprovalTable::default());
+    let eff = effects();
+    let rid1 = pending(&r, &t, &eff, T0);
+    amend(&r, &id, "second version");
+    record_with_table(&r.ctx(T0 + 10.0), &worker(), &note("둘째 판"), &t, &eff).unwrap();
+    resign(&r, &id);
+    let rid2 = pending(&r, &t, &eff, T0 + 20.0);
+    assert_eq!(state_of(&t, &rid2), ReqState::Pending);
+    amend(&r, &id, "third version");
+    record_with_table(&r.ctx(T0 + 30.0), &worker(), &note("셋째 판"), &t, &eff).unwrap();
+    assert_eq!((state_of(&t, &rid1), state_of(&t, &rid2)), (ReqState::Voided, ReqState::Voided));
+    let rec = r.rec(&id);
+    assert_eq!((rec.state, rec.pending_request.clone()), (RepairState::InProgress, None));
+    for rid in [&rid1, &rid2] {
+        assert!(rec.methods.iter().any(|m| m.contains(rid.as_str())), "{rid} not in {:?}", rec.methods);
+        assert!(try_start(&r, &t, rid, T0 + 40.0).is_err(), "{rid} could still be approved");
+    }
+    let e = submit(&r.ctx(T0 + 41.0), &worker(), &json!({"repair": "R-1"}), &t, &eff, Ok(())).unwrap_err();
+    assert_eq!(e.code, "target_changed", "{}", e.message);
+}

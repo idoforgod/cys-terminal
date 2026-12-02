@@ -590,6 +590,114 @@ pub(crate) fn submit(
     out
 }
 
+/// U5 item A: why a record ended the request (the table's reason, the fixer's one line).
+const WITHDRAWN_KO: &str =
+    "작업자가 후보를 다시 기록해 이 요청을 거두었습니다 — 새 후보는 두 서명을 다시 받고 제출합니다";
+
+/// U5 item A — the daemon's side of [`crate::repair::ApprovalWithdraw`]: the request the record names
+/// is found by its durable identity ([`pending_is`] — fingerprint + expiry); one the owner can still act
+/// on is ended `무효` through THE terminal claim ([`claim`], under the repair lock the record holds); one
+/// that is gone is reconciled exactly as `submit` does ([`reconcile_stale_pending`]); one being applied
+/// refuses the record.
+struct TableWithdraw<'t> {
+    table: &'t Mutex<ApprovalTable>,
+    consumed: &'t dyn Fn(&str) -> cys::repair::consumed::ApprovalUse,
+    /// the request this record ended — announced once after every lock
+    ended: Mutex<Option<Request>>,
+}
+
+impl TableWithdraw<'_> {
+    /// The live request serving the record's pending request, with its state.
+    fn serving(&self, rec: &RepairRecord) -> Option<(String, ReqState)> {
+        let tbl = self.table.lock().unwrap_or_else(|e| e.into_inner());
+        tbl.requests
+            .iter()
+            .find(|r| r.repair == rec.id.as_str() && pending_is(rec, r))
+            .map(|r| (r.request_id.clone(), r.state))
+    }
+}
+
+impl crate::repair::ApprovalWithdraw for TableWithdraw<'_> {
+    fn check(&self, ctx: &Ctx<'_>, rec: &RepairRecord) -> Result<(), VerbError> {
+        if rec.pending_request.is_none() {
+            return Ok(());
+        }
+        match self.serving(rec) {
+            Some((_, st)) if ENDABLE.contains(&st) => Ok(()),
+            Some((rid, ReqState::Applying)) => Err(precondition(format!(
+                "{}: 최종 승인된 후보를 지금 적용하고 있습니다({rid}) — 적용이 끝난 뒤 다시 기록하세요",
+                rec.id.as_str()
+            ))),
+            _ => {
+                // gone (ended, or a previous daemon's): settled as submit would — never when unknown
+                let tbl = self.table.lock().unwrap_or_else(|e| e.into_inner());
+                let mut probe = rec.clone();
+                match reconcile_stale_pending(ctx.now, &tbl, rec.id.as_str(), &mut probe, self.consumed) {
+                    Reconciled::Unknown(why) => Err(precondition(format!(
+                        "{}: 이전 승인이 적용에 쓰였는지 알 수 없어 기록하지 않습니다({why})",
+                        rec.id.as_str()
+                    ))),
+                    _ => Ok(()),
+                }
+            }
+        }
+    }
+
+    fn settle(&self, ctx: &Ctx<'_>, rec: &mut RepairRecord) -> Result<Option<String>, VerbError> {
+        if rec.pending_request.is_none() {
+            return Ok(None);
+        }
+        if let Some((rid, st)) = self.serving(rec) {
+            if ENDABLE.contains(&st) {
+                let r = claim(self.table, &rid, ENDABLE, ReqState::Voided, WITHDRAWN_KO, ctx.now)
+                    .ok_or_else(|| {
+                        precondition(format!(
+                            "{}: 그 사이에 승인 요청이 끝났습니다 — 다시 기록하세요",
+                            rec.id.as_str()
+                        ))
+                    })?;
+                if pending_is(rec, &r) {
+                    rec.pending_request = None;
+                }
+                *self.ended.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
+                return Ok(Some(rid));
+            }
+        }
+        let tbl = self.table.lock().unwrap_or_else(|e| e.into_inner());
+        let repair = rec.id.as_str().to_string();
+        match reconcile_stale_pending(ctx.now, &tbl, &repair, rec, self.consumed) {
+            Reconciled::Unknown(why) => Err(precondition(format!(
+                "{}: 이전 승인이 적용에 쓰였는지 알 수 없어 기록하지 않습니다({why})",
+                rec.id.as_str()
+            ))),
+            _ => Ok(None),
+        }
+    }
+}
+
+/// U5 item A (owner defect ledger rows 3 + 4): `cys repair record` with the daemon's approval table —
+/// a `승인 대기` repair can be recorded to again (the request is withdrawn first). The withdrawal is
+/// told to the fixer once, after every lock.
+pub(crate) fn record_with_table(
+    ctx: &Ctx<'_>,
+    caller: &Caller,
+    p: &Value,
+    table: &Mutex<ApprovalTable>,
+    eff: &dyn Effects,
+) -> Result<Value, VerbError> {
+    let consumed = |r: &str| eff.approval_consumed(&ctx.root, &ctx.lane, r);
+    let w = TableWithdraw {
+        table,
+        consumed: &consumed,
+        ended: Mutex::new(None),
+    };
+    let out = crate::repair::record_in(ctx, caller, p, &w);
+    if let Some(r) = w.ended.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        announce(ctx, eff, &r, ReqState::Voided, WITHDRAWN_KO, None);
+    }
+    out
+}
+
 /// RULINGS EL5 / GA8 (2): files the unknown-approval finding — the repair is remembered as reported
 /// only AFTER the ledger answered for the row (a failed write marks nothing; the next sweep or
 /// submit files it again).
@@ -2363,12 +2471,22 @@ pub(crate) fn route(
 ) -> Option<Result<Value, VerbError>> {
     if !matches!(
         sub,
-        "submit" | "approval_list" | "approval_start" | "approval_reject"
+        "submit" | "approval_list" | "approval_start" | "approval_reject" | "record"
     ) {
         return None;
     }
     let r = crate::repair::role_check(sub, caller, ctx.windows).and_then(|_| match sub {
         "submit" => handle_submit(daemon, ctx, caller, p),
+        // U5 item A: a record may withdraw the repair's approval request (the table is the daemon's)
+        "record" => record_with_table(
+            ctx,
+            caller,
+            p,
+            &daemon.repair_approvals,
+            &DaemonEffects {
+                daemon: daemon.clone(),
+            },
+        ),
         "approval_list" => Ok(approval_list(ctx, &daemon.repair_approvals)),
         "approval_start" => handle_start(daemon, ctx, p),
         _ => approval_reject(

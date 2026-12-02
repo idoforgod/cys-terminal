@@ -53,6 +53,11 @@ pub const DETECT_CORPUS_JSON: &str = include_str!("../cysjavis-pack/bin/tests/fi
 // ── 어휘(python 동일 철자) ─────────────────────────────────────────────────────────
 const SUBJECT: &str = r"(?:너는|넌|너가|네가|니가|당신은|당신이|너)";
 const MASTER: &str = r"(?:마스터|master)";
+/// U5 (0.15.3 · owner defect ledger row 12): the mission gate's ROLE-declaration set — python
+/// `javis_detect.DECL_ROLE` (same spelling). The head titles the product itself declares: 마스터/master,
+/// 부서장 (the dept identity stamp "<name> 부서장 마스터"), CEO (the base lane's master in that stamp),
+/// head (ABSOLUTE_RULES). Read only by [`is_declaration_clause`]; the master detector keeps [`MASTER`].
+const DECL_ROLE: &str = r"(?:마스터|master|부서장|head|CEO)";
 const TERM: &str = r"(?:다|야|이다|입니다|임|이야|여|로 *각성|로 *승격|가 *되|가 *돼|가 *된)";
 
 /// python `\s` 와 **정확히 같은 29 코드포인트**의 정규식 문자 클래스 본문.
@@ -259,6 +264,29 @@ fn decl_en() -> &'static Regex {
     })
 }
 
+/// U5: python `DECL_ROLE_KO` — [`decl_ko`] over the role set [`DECL_ROLE`].
+fn decl_role_ko() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| {
+        Regex::new(&format!(
+            "(?i){SUBJECT}.{{0,{FILLER_MAX}}}{DECL_ROLE}.{{0,{TERM_GAP_MAX}}}{TERM}"
+        ))
+        .expect("DECL_ROLE_KO 컴파일 실패")
+    })
+}
+
+/// U5: python `DECL_ROLE_EN` — [`decl_en`] over master / head / CEO (the last two as whole words).
+fn decl_role_en() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| {
+        let s = format!("[{PY_SPACE_CLASS}]");
+        Regex::new(&format!(
+            r"(?i)you{s}+are{s}+(?:the{s}+|our{s}+|now{s}+)*(?:master|head\b|ceo\b)"
+        ))
+        .expect("DECL_ROLE_EN 컴파일 실패")
+    })
+}
+
 fn neg_rx() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| {
@@ -278,13 +306,14 @@ fn question_rx() -> &'static Regex {
 }
 
 // ── 절 술어(공개) — `mission_gate::extract_mission` 이 유일 소비자다 ─────────────────
-/// 이 절이 **선언절**인가(`DECL_KO` ∪ `DECL_EN`). python `extract_mission` ①.
+/// 이 절이 **선언절**인가(`DECL_ROLE_KO` ∪ `DECL_ROLE_EN` — U5: the role set, not only master).
+/// python `extract_mission` ①.
 ///
 /// 정규식이 아니라 **술어를 공개**하는 이유는 [`CLAUSE_BOUNDARY`] 와 같다 — 선언 어휘의 유일
 /// 소유자는 이 모듈이고 소비자에게 필요한 것은 판정뿐이다. 정규식을 내보내면 소비자가 자기
 /// 플래그를 붙여 부르기 시작하고, 그 순간 판정이 두 벌로 갈린다.
 pub fn is_declaration_clause(clause: &str) -> bool {
-    decl_ko().is_match(clause) || decl_en().is_match(clause)
+    decl_role_ko().is_match(clause) || decl_role_en().is_match(clause)
 }
 
 /// 이 절이 **질의·인용절**인가(`QUESTION`). python `extract_mission` ②.

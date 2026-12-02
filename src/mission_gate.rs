@@ -3523,6 +3523,27 @@ mod tests {
         );
     }
 
+    /// U5 item C (owner defect ledger row 12) · F4: a declaration of the head's title alone writes NO
+    /// mission into an empty ledger (so a head with no mission still stops and reports — next-action
+    /// exit 3); the control '너는 마스터다.' behaves the same; declaration + work keeps the work.
+    #[test]
+    fn u5_head_title_declaration_alone_writes_no_mission() {
+        for prompt in ["너는 부서장이다.", "너는 CEO다.", "You are the head.", "너는 마스터다."] {
+            let d = fold_absent(prompt, &LedgerRead::Absent);
+            assert!(
+                !matches!(&d.plan, LedgerPlan::Write { mission: Some(_), .. }),
+                "a declaration-only prompt {prompt:?} wrote a mission: {:?}",
+                d.plan
+            );
+        }
+        let d = fold_absent("너는 부서장이다. 릴리스 게이트를 통과시켜라.", &LedgerRead::Absent);
+        assert!(
+            matches!(&d.plan, LedgerPlan::Write { mission: Some(m), .. } if m == "릴리스 게이트를 통과시켜라."),
+            "declaration + work lost the work: {:?}",
+            d.plan
+        );
+    }
+
     /// ★H-MISSION-R5-e: 비선언 프롬프트는 **상향만** — 있던 임무를 지우지 않는다.
     #[test]
     fn plain_prompt_only_raises_never_clears() {

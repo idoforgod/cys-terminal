@@ -189,6 +189,18 @@ DECL_KO = re.compile(SUBJECT + r".{0,%d}" % FILLER_MAX + MASTER
                      + r".{0,%d}" % TERM_GAP_MAX + TERM, re.IGNORECASE)
 DECL_EN = re.compile(r"you\s+are\s+(?:the\s+|our\s+|now\s+)*master", re.IGNORECASE)
 
+# U5 (0.15.3 · owner defect ledger row 12): the mission gate's ROLE-declaration set. A declaration of
+# the head's title alone ("너는 부서장이다.") is not an owner mission, as "너는 마스터다." is not. The
+# titles are the ones the product itself declares: 마스터/master (unchanged), 부서장 (the dept identity
+# stamp "<name> 부서장 마스터" and the directives), CEO (the base lane's master in the same stamp), head
+# (ABSOLUTE_RULES' word for the role). Only javis_mission.extract_mission (and its Rust twin
+# declaration::is_declaration_clause) reads these two; the master DETECTOR above keeps DECL_KO/DECL_EN
+# (a head-title sentence must not start the master bootstrap). Rust twin: src/declaration.rs DECL_ROLE.
+DECL_ROLE = r"(?:마스터|master|부서장|head|CEO)"
+DECL_ROLE_KO = re.compile(SUBJECT + r".{0,%d}" % FILLER_MAX + DECL_ROLE
+                          + r".{0,%d}" % TERM_GAP_MAX + TERM, re.IGNORECASE)
+DECL_ROLE_EN = re.compile(r"you\s+are\s+(?:the\s+|our\s+|now\s+)*(?:master|head\b|ceo\b)", re.IGNORECASE)
+
 # 부정 인접 억제(adv#7): 선언 자리 자체가 부정인 경우 — "너는 마스터가 아니다/말고".
 NEG = re.compile(MASTER + r"[^가-힣A-Za-z]{0,%d}(?:가|는|를)?[^가-힣A-Za-z]{0,%d}"
                  r"(?:아니|아냐|말고)" % (NEG_GAP_MAX, NEG_GAP_MAX), re.IGNORECASE)

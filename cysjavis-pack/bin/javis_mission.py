@@ -1792,7 +1792,7 @@ def extract_mission(prompt, detect):
 
     절 단위로 걸러낸다 — 문자 오프셋을 다루지 않으므로 javis_detect 의 200자 감지창에
     갇히지 않는다(임무는 선언 뒤 어디에나 올 수 있다).
-      ① 선언절(DECL_KO/DECL_EN 매치) 제외      — "너는 마스터다" 자체는 임무가 아니다
+      ① 선언절(DECL_ROLE_KO/DECL_ROLE_EN 매치) 제외 — "너는 마스터다"·"너는 부서장이다" 자체는 임무가 아니다(U5)
       ② 질의·인용절(QUESTION 매치) 제외        — "오늘 뭐부터 할까?" 는 **보고 요구**지 임무가 아니다
       ③ ack 단독절 제외                        — "응"·"ok"
       ④ 남은 문자수 < MISSION_MIN_CHARS → 임무 없음
@@ -1801,7 +1801,7 @@ def extract_mission(prompt, detect):
     clauses = split_clauses(drop_client_autocont_line(prompt), detect)
     kept, dropped = [], []
     for c in clauses:
-        if detect.DECL_KO.search(c) or detect.DECL_EN.search(c):
+        if detect.DECL_ROLE_KO.search(c) or detect.DECL_ROLE_EN.search(c):
             dropped.append(("선언절", c))
             continue
         if detect.QUESTION.search(c):
@@ -2671,6 +2671,9 @@ MISSION_CORPUS_FALLBACK = {
     # 대장 **writer**(extract_mission) 골든. reader 축들과 달리 "대장에 무엇이 쓰이는가"를 잰다.
     "mission_extract": [
         {"name": "ME-decl-only", "text": "너는 마스터이다.",
+         "expect": {"mission": None}},
+        # U5 (owner defect ledger row 12): the head's title declared alone is no mission either
+        {"name": "ME-decl-head-only", "text": "너는 부서장이다.",
          "expect": {"mission": None}},
         {"name": "ME-decl-plus-task", "text": "너는 마스터이다. 릴리스 게이트를 통과시켜라.",
          "expect": {"mission": "릴리스 게이트를 통과시켜라."}},

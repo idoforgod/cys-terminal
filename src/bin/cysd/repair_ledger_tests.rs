@@ -5794,3 +5794,47 @@ fn k2_begin_still_takes_pack_files() {
         assert!(b["repair"].is_string(), "{b}");
     }
 }
+
+// ─────────────── U5 item B (owner defect ledger row 6): begin links only OPEN defects ───────────────
+
+/// A new repair takes in only the open defects of its file — never one closed (K1) or merged into
+/// another; the symptom names only the open one.
+#[test]
+fn u5_begin_links_only_open_defects_of_the_file() {
+    let r = rig("u5-open");
+    let w = seat(3, "worker");
+    let closed = k1_report(&r, T0, "bin/a.py", "ValueError: bad");
+    let merged = k1_report(&r, T0, "bin/a.py", "TypeError: t");
+    let target = k1_report(&r, T0, "hooks/h.sh", "E: other");
+    let open = k1_report(&r, T0, "bin/a.py", "KeyError: x");
+    r.call(T0 + 1.0, &w, "close_defect", json!({"signature": closed, "reason": "not ours"})).unwrap();
+    r.call(T0 + 1.0, &w, "merge_defect", json!({"signature": merged, "into": target, "reason": "same cause"}))
+        .unwrap();
+    let begun = r
+        .call(T0 + 2.0, &w, "begin", json!({"trigger": "owner_order", "files": ["bin/a.py"]}))
+        .unwrap();
+    assert_eq!(begun["intake_signatures"], json!([open]), "{begun}");
+    let rec = r.record_of(begun["repair"].as_str().unwrap());
+    assert!(rec.symptom.contains("KeyError") && !rec.symptom.contains("ValueError") && !rec.symptom.contains("TypeError"),
+        "{}", rec.symptom);
+    // the closed and the merged defect stay unjoined in the list
+    for sig in [&closed, &merged] {
+        let row = k1_list(&r, T0 + 3.0, sig).1;
+        assert_eq!(row["joined"], Value::Null, "{row}");
+    }
+}
+
+/// G-R1 (adversarial): a defect reopened after it was closed (the same failure reported again after
+/// the close) is open again and is linked.
+#[test]
+fn u5_begin_links_a_defect_reopened_after_its_close() {
+    let r = rig("u5-reopen");
+    let w = seat(3, "worker");
+    let a = k1_report(&r, T0, "bin/a.py", "ValueError: bad");
+    r.call(T0 + 1.0, &w, "close_defect", json!({"signature": a, "reason": "not ours"})).unwrap();
+    assert_eq!(k1_report(&r, T0 + 10.0, "bin/a.py", "ValueError: bad"), a);
+    let begun = r
+        .call(T0 + 11.0, &w, "begin", json!({"trigger": "owner_order", "files": ["bin/a.py"]}))
+        .unwrap();
+    assert_eq!(begun["intake_signatures"], json!([a]), "{begun}");
+}

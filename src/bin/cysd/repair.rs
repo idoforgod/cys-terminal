@@ -615,6 +615,69 @@ pub(crate) fn file_intake_in(ctx: &Ctx<'_>, file: &str, error: &str) -> Filed {
     }
 }
 
+/// U5 item A (owner defect ledger rows 3 + 4): what `record` does about the final-approval request of a
+/// repair in `승인 대기`. The state machine:
+/// - `진행 중` / `감사 지적으로 다시 열림`: record (unchanged).
+/// - `승인 대기` with a request the owner can still act on (제출 검사 중 · 주인 승인 대기 · 본인 확인 중):
+///   the record WITHDRAWS that request first (it ends `무효` and can never be approved), then records;
+///   the repair is `진행 중` again, both signatures are void (N1), the ledger keeps one line naming the
+///   request. An approval is thereby never asked to cover bytes added after it was asked.
+/// - `승인 대기` with no live request (it expired, was voided, or a restart ended it): the record takes
+///   the repair back to `진행 중` the same way (one ledger line).
+/// - `승인 대기` while the approved candidate is being APPLIED (`적용 중`): refused — the verification
+///   owns that request (RULINGS CZ2 / DE4).
+/// - `시험 기간` / `사용 중` and the terminal states: refused (unchanged).
+///
+/// Production: the daemon's approval table (`repair_approval::record_with_table`). The table-less
+/// dispatcher ([`handle_with`], the tests) is [`NoApprovalTable`].
+pub(crate) trait ApprovalWithdraw {
+    /// Under the repair lock, before anything is changed: may this `승인 대기` repair be recorded?
+    fn check(&self, ctx: &Ctx<'_>, rec: &cys::repair::ledger::RepairRecord) -> Result<(), VerbError>;
+    /// Under the repair lock, after every other check and right before the write: end the request the
+    /// record names (its pending request is cleared). Returns the id of a request it withdrew.
+    fn settle(
+        &self,
+        ctx: &Ctx<'_>,
+        rec: &mut cys::repair::ledger::RepairRecord,
+    ) -> Result<Option<String>, VerbError>;
+}
+
+/// Without the daemon's table a request cannot be ended: a record still naming one is refused; a
+/// repair whose request has ended is recorded.
+pub(crate) struct NoApprovalTable;
+
+impl ApprovalWithdraw for NoApprovalTable {
+    fn check(&self, _ctx: &Ctx<'_>, rec: &cys::repair::ledger::RepairRecord) -> Result<(), VerbError> {
+        if rec.pending_request.is_some() {
+            return Err(VerbError::new(
+                cys::repair::types::ERR_PRECONDITION,
+                format!(
+                    "{}: 최종 승인 요청이 아직 살아 있습니다 — 데몬을 거쳐 기록하면 그 요청을 거두고 기록합니다",
+                    rec.id.as_str()
+                ),
+            ));
+        }
+        Ok(())
+    }
+    fn settle(
+        &self,
+        _ctx: &Ctx<'_>,
+        _rec: &mut cys::repair::ledger::RepairRecord,
+    ) -> Result<Option<String>, VerbError> {
+        Ok(None)
+    }
+}
+
+/// `record` with the given withdrawal (U5 item A) — the daemon passes its approval table.
+pub(crate) fn record_in(
+    ctx: &Ctx<'_>,
+    caller: &Caller,
+    params: &Value,
+    withdraw: &dyn ApprovalWithdraw,
+) -> Result<Value, VerbError> {
+    ledger_verbs::record_in(ctx, caller, params, withdraw)
+}
+
 /// The verb dispatcher behind [`handle`]: role table first, then the body.
 pub(crate) fn handle_with(
     ctx: &Ctx<'_>,
@@ -2272,11 +2335,20 @@ mod ledger_verbs {
                 ledger::populate_staging_in(&ctx.root, &id, &targets)?;
             }
             let (defects, _) = intake::load_all_in(&ctx.root);
+            // U5 item B (owner defect ledger row 6): only OPEN defects are taken in — never one closed
+            // (K1, a report after the close reopens it) or merged into another (the list's own rule)
+            let (decisions, _) = intake::load_decisions_in(&ctx.root);
+            let states = intake::defect_states(&defects, &decisions);
             let joined: Vec<intake::Defect> = defects
                 .into_iter()
                 // WW1 (RULINGS KH2): also under the mapped spelling of the row's rel (a row recorded while the
                 // file was absent, or by a build without the map, still meets the repair of its file)
                 .filter(|d| files.contains(&d.rel) || files.contains(&intake::on_disk_rel(&ctx.pack_dir, &d.rel)))
+                .filter(|d| {
+                    states
+                        .get(&d.signature)
+                        .map_or(true, |s| s.closed.is_none() && s.merged_into.is_none())
+                })
                 .collect();
             // C1 1.2 "증상": the reported symptom(s) the repair takes in (the cause is the worker's record).
             let symptom = joined
@@ -2950,6 +3022,17 @@ mod ledger_verbs {
     /// (C1 1.8 / U2). Voids both attestations (N1). A record after a failed verification, an audit finding
     /// or a commit refused by the check opens the next round (attempt + 1, max 10 — C1 1.11).
     pub(crate) fn record(ctx: &Ctx<'_>, caller: &Caller, p: &Value) -> Result<Value, VerbError> {
+        record_in(ctx, caller, p, &super::NoApprovalTable)
+    }
+
+    /// U5 item A: `record` that may withdraw the final-approval request of a `승인 대기` repair (the
+    /// state machine is on [`super::ApprovalWithdraw`]).
+    pub(crate) fn record_in(
+        ctx: &Ctx<'_>,
+        caller: &Caller,
+        p: &Value,
+        withdraw: &dyn super::ApprovalWithdraw,
+    ) -> Result<Value, VerbError> {
         let id = repair_id(p)?;
         let note = note_of(p)?;
         ctx.locked(id.as_str(), || -> Result<Value, VerbError> {
@@ -2958,6 +3041,7 @@ mod ledger_verbs {
             holder_renew(ctx, caller, &mut rec)?;
             match rec.state {
                 RepairState::InProgress | RepairState::ReopenedByAudit => {}
+                RepairState::AwaitingApproval => withdraw.check(ctx, &rec)?,
                 RepairState::Probation | RepairState::InUse => {
                     return Err(VerbError::new(
                         cys::repair::types::ERR_PRECONDITION,
@@ -3029,6 +3113,18 @@ mod ledger_verbs {
             });
             rec.verify = None;
             rec.audit = None;
+            // U5 item A: last before the write — the request is ended only when the record goes ahead
+            let mut withdrawn = None;
+            if rec.state == RepairState::AwaitingApproval {
+                withdrawn = withdraw.settle(ctx, &mut rec)?;
+                rec.state = RepairState::InProgress;
+                rec.methods.push(match &withdrawn {
+                    Some(rid) => format!(
+                        "[승인 요청 철회] {rid}: 새 기록이 후보를 바꿔 최종 승인 요청을 거두었습니다 — '진행 중'으로 돌아갑니다(두 서명은 무효)"
+                    ),
+                    None => "[승인 대기 해제] 살아 있는 최종 승인 요청이 없어(만료·무효) 새 기록과 함께 '진행 중'으로 돌아갑니다(두 서명은 무효)".to_string(),
+                });
+            }
             rec.methods.push(note.chars().take(200).collect());
             while rec.methods.len() > MAX_METHODS {
                 rec.methods.remove(0);
@@ -3045,6 +3141,7 @@ mod ledger_verbs {
                 "files": files,
                 "new_round": new_round,
                 "attestations_voided": voided,
+                "approval_request_withdrawn": withdrawn,
             })))
         })
     }

@@ -1765,6 +1765,62 @@
     "mission": "contine"
    },
    "why": "INTEG-MISSION-AUTOCONT cell (c): 'contine' alone is an owner order in the open-items unit - here a mission"
+  },
+  {
+   "name": "ME-decl-head-only",
+   "text": "너는 부서장이다.",
+   "expect": {
+    "mission": null
+   },
+   "why": "U5 (owner defect ledger row 12): a declaration of the head's title alone is not a mission (control ME-decl-only: '너는 마스터이다.')"
+  },
+  {
+   "name": "ME-decl-head-title-only",
+   "text": "너는 dept-5 부서장 마스터다.",
+   "expect": {
+    "mission": null
+   },
+   "why": "U5 (owner defect ledger row 12): the title the pack's identity stamp gives the head ('<name> 부서장 마스터') declared alone is not a mission"
+  },
+  {
+   "name": "ME-decl-ceo-only",
+   "text": "너는 CEO다.",
+   "expect": {
+    "mission": null
+   },
+   "why": "U5 (owner defect ledger row 12): the base lane's master is titled CEO in the dept identity stamp - declared alone it is not a mission"
+  },
+  {
+   "name": "ME-decl-head-en-only",
+   "text": "You are the head.",
+   "expect": {
+    "mission": null
+   },
+   "why": "U5 (owner defect ledger row 12): English twin of the head declaration (ABSOLUTE_RULES call the role 'head')"
+  },
+  {
+   "name": "ME-decl-head-plus-task",
+   "text": "너는 부서장이다. 릴리스 게이트를 통과시켜라.",
+   "expect": {
+    "mission": "릴리스 게이트를 통과시켜라."
+   },
+   "why": "U5 (owner defect ledger row 12): a declaration that also gives work is still a mission - only the declaration clause is dropped"
+  },
+  {
+   "name": "ME-decl-head-plus-wait",
+   "text": "너는 부서장이다. 대기하라.",
+   "expect": {
+    "mission": "대기하라."
+   },
+   "why": "U5 (owner defect ledger row 12): G-R1: trailing text after the declaration is the owner's instruction (here: wait) and is kept"
+  },
+  {
+   "name": "ME-head-mentioned-in-task",
+   "text": "부서장에게 보고서를 보내라.",
+   "expect": {
+    "mission": "부서장에게 보고서를 보내라."
+   },
+   "why": "U5 (owner defect ledger row 12): the title used as an ordinary word (no declaring subject) is not a declaration"
   }
  ]
 }
