@@ -49,7 +49,7 @@ cysd 데몬이 기계적으로 감시하고, 너는 그 신호를 **판단하고
   surface 이벤트 제외·데몬 부트 300s 유예이며, 억제·유예·CSO 부재로 걸린 경보는 **폐기되지 않고
   보관**돼 재평가 시 1건으로 병합 적재된다(배달은 정상 큐 게이트) — **못 받은 경보를 구독으로 보충하려
   하지 마라.** 항목은 발생 시점의 스냅샷이며 병합·지연될 수 있다: **처리 = `cys status --json` 으로 현재
-  상태 재확인 → 허용 조치 또는 보류 기록**이지 문면 단정이 아니다(AUTOPILOT_PAUSED 중엔 기록만 · §5-1). `alert.account_rate`·`alert.rate_limit` 는 본문의 `in_use=0 ∧ age>1800` 또는 `reset<0` 이면 신규 작업 제한 판단의 근거로 쓰지 않는다 — `cys status --json` 의 `alert_eligible` 로 재확인.
+  상태 재확인 → 허용 조치 또는 보류 기록**이지 문면 단정이 아니다(AUTOPILOT_PAUSED 중엔 기록만 · §5-1). `alert.account_rate`·`alert.rate_limit` 는 본문의 `in_use≠1 ∧ age>1800` ∨ `reset<0` 이면 신규 작업 제한 판단의 근거로 쓰지 않는다 — `cys status --json` 의 `alert_eligible` 로 재확인.
   목록 밖 이벤트(`pane.idle`·`master.idle` 등 info 층)는 inbox 로 오지 않는다 — 정기 점검 스냅샷으로 잡는다.
   관측은 `cys status --json` 의 `alert_route` 키(`enabled`·`routed_1h`·`suppressed_1h`·`pending`)다.
   **구 데몬 폴백**: 그 키가 없거나 `enabled=false` 면 inbox 는 오지 않는다. ⓐ 의 60분 push 는 **별도

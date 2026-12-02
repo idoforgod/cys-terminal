@@ -2045,7 +2045,8 @@ pub fn seat_in_use(rate_account: Option<&str>, current: Option<&str>, alive: boo
 }
 
 /// ★순수: 경보 적격 = `live` ∧ (`in_use == Some(true)` ∨ 관측 나이 ≤ `stale_secs`). `stale_secs == 0` 은 이 규칙을 끈다(`live` 만 — 0.14.42 동작).
-/// Unknown in-use (`None`) is eligible only inside the limit (0.15.3 U4) · 나이가 비유한(NaN)이면 '넘지 않음'으로 본다(경보를 지우는 쪽으로 오판하지 않는다).
+/// Unknown in-use (`None`) is eligible only inside the limit (0.15.3 U4; was `in_use != Some(false)`) - the CSO directive states this rule as
+/// `in_use≠1 ∧ age>1800` (pinned by test_cso_directive_rev.py) · 나이가 비유한(NaN)이면 '넘지 않음'으로 본다(경보를 지우는 쪽으로 오판하지 않는다).
 pub fn alert_eligible(live: bool, in_use: Option<bool>, age: f64, stale_secs: f64) -> bool {
     if !live {
         return false;
