@@ -4140,6 +4140,9 @@ cysd_env_clause() {   # $1=안내 문구 접두 $2=안내 문장(생략 시 'CSO
 
 cysd_role_gate() {   # $1=안내 문구 접두 $2=안내 문장(생략 시 CSO 안내). 데몬 권위가 결정하고, 없으면 종전 env 절로 강등한다.
   _crg_guidance="${2:-CSO에 요청하라.}"
+  # 0.15.3 ROTATE-STALE-ROLE (e): 데몬이 답한 거부에만 앱 복구 한 줄을 더한다. 앱은 좌석이 아니라서 아래 좌석 복구
+  #   (reclaim-role · claim-role)를 칠 수 없고, 터미널·좌석에서 연 앱은 그 좌석의 신원을 물려받는다. 판정은 그대로다.
+  _crg_app=" 앱 화면에서 누른 것이라면: 앱을 완전히 종료하고 Dock 이나 Finder 에서 다시 열어라(터미널·좌석에서 연 앱은 그 좌석의 신원을 물려받는다)."
   # ★rotate 재귀 재기동(`launch <name> --rotate` · 소켓 부재)은 **데몬 절만** 면제한다: 그 시점은
   #   이미 데몬을 죽인 뒤라 여기서 거절하면 '데몬은 죽고 등재만 남는' 반파괴가 된다 — 이 파일이
   #   validate_dept_name 을 kill **이전**에 두는 것과 같은 규율. 표식은 argv 라 상속되지 않는다
@@ -4170,14 +4173,14 @@ cysd_role_gate() {   # $1=안내 문구 접두 $2=안내 문장(생략 시 CSO �
     daemon)
       # ★I5: 데몬이 **방금** cso 라고 답했다 → stale env 를 이긴다(env 절을 건너뛴다).
       [ "$_cdrg_role" = "cso" ] && return 0
-      echo "[cys-dept] ★단일소유 강제: $1 — 데몬 권위 역할=$_cdrg_role (env 가 아니라 데몬이 신원의 정본이다·plan §8). ${_crg_guidance}" >&2
+      echo "[cys-dept] ★단일소유 강제: $1 — 데몬 권위 역할=$_cdrg_role (env 가 아니라 데몬이 신원의 정본이다·plan §8). ${_crg_guidance}${_crg_app}" >&2
       exit 7 ;;
     cache)
       # 캐시는 **거부 방향으로만** 권위다. 통과가 필요하면 `cysd_resolved_role` 이 이미
       # `--no-cache` 로 직접 확인을 시도했고 그래도 캐시면 데몬이 답하지 못한 것이다 →
       # 종전 env 절로 강등한다(새 허용 없음 · 거부 방향).
       [ "$_cdrg_role" = "cso" ] && { cysd_env_clause "$1" "${2:-}"; return 0; }
-      echo "[cys-dept] ★단일소유 강제: $1 — 데몬 권위 역할=$_cdrg_role (env 가 아니라 데몬이 신원의 정본이다·plan §8). ${_crg_guidance}" >&2
+      echo "[cys-dept] ★단일소유 강제: $1 — 데몬 권위 역할=$_cdrg_role (env 가 아니라 데몬이 신원의 정본이다·plan §8). ${_crg_guidance}${_crg_app}" >&2
       exit 7 ;;
     daemon-none|cache-none)
       # env 가 비었으면 GUI·오너 직접 실행(종전 면제 그대로)이고, env 가 역할을 주장하는데
@@ -4186,7 +4189,7 @@ cysd_role_gate() {   # $1=안내 문구 접두 $2=안내 문장(생략 시 CSO �
       # ★성찰 P9: 종전 처방 `cys claim-role cso` 는 **같은 stale 신원**(CYS_SURFACE_ID)을 다시 써서 같은 이유로 거절됐다 —
       #   좌석은 자기 env 를 못 고치므로(SessionStart 는 부모 env 를 못 고친다) lifecycle 경로가 영구히 닫혔다. `--surface` 없이
       #   되는 명령을 권하지 않는다: 실제 id 를 지목하거나 CONTRACTS §C 의 `reclaim-role --auto` 를 쓴다.
-      echo "[cys-dept] ★단일소유 강제: $1 — 데몬이 이 좌석의 역할을 모른다(CYS_ROLE=$CYS_ROLE · CYS_SURFACE_ID=${CYS_SURFACE_ID:-없음} 는 stale — 데몬 목록에 없는 신원). 복구: \`cys reclaim-role --auto\` 또는 \`cys claim-role cso --surface <cys list 로 확인한 실제 id>\` (--surface 없는 claim-role 은 같은 stale 신원을 다시 쓴다)." >&2
+      echo "[cys-dept] ★단일소유 강제: $1 — 데몬이 이 좌석의 역할을 모른다(CYS_ROLE=$CYS_ROLE · CYS_SURFACE_ID=${CYS_SURFACE_ID:-없음} 는 stale — 데몬 목록에 없는 신원). 복구: \`cys reclaim-role --auto\` 또는 \`cys claim-role cso --surface <cys list 로 확인한 실제 id>\` (--surface 없는 claim-role 은 같은 stale 신원을 다시 쓴다).${_crg_app}" >&2
       exit 7 ;;
     *) cysd_env_clause "$1" "${2:-}"; return 0 ;;   # 판정 불가·주소 없음·프리루드 부재 → 종전 env 판정만
   esac

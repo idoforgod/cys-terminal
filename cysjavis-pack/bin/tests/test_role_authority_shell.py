@@ -459,6 +459,63 @@ def _check_down_guidance(box):
           "종료·정리 동사는 CSO 안내를 그대로 유지해야 한다(CSO 가 실제로 집행 가능)")
 
 
+# ★0.15.3 ROTATE-STALE-ROLE (e): 앱에서 누른 거부에도 통하는 복구를 문면에 싣는다. 좌석 복구는 그대로 두고 한 줄만 더한다.
+#   (앱은 좌석이 아니므로 `cys reclaim-role` 도 `claim-role` 도 칠 수 없다 — 앱을 터미널·좌석에서 연 것이 원인이다.)
+#   새 강조 표시는 더하지 않는다(문면 첫머리 ★ 하나만 종전 그대로).
+APP_RECOVERY_TOKENS = ("앱", "Dock", "Finder")
+
+
+def _app_recovery_present(stderr):
+    return all(token in stderr for token in APP_RECOVERY_TOKENS)
+
+
+@case("R1 daemon does not know the seat: seat recoveries stay and the app recovery is named")
+def _app_line_daemon_none(box):
+    box.configure(CYS_ROLE="master", STUB_OUT="")
+    result = box.run(["/bin/bash", str(DEPT), "down", "some-dept"])
+    equal(result.returncode, 7, f"daemon-none 거부; stderr={result.stderr!r}")
+    equal("cys reclaim-role --auto" in result.stderr, True, "좌석 복구 1 유지")
+    equal("cys claim-role cso --surface" in result.stderr, True, "좌석 복구 2 유지")
+    equal(_app_recovery_present(result.stderr), True, f"앱 복구 한 줄; stderr={result.stderr!r}")
+
+
+@case("R2 daemon names another role: CSO guidance stays and the app recovery is named")
+def _app_line_daemon_other_role(box):
+    box.configure(CYS_ROLE="master", STUB_OUT="worker")
+    result = box.run(["/bin/bash", str(DEPT), "down", "some-dept"])
+    equal(result.returncode, 7, f"daemon-other 거부; stderr={result.stderr!r}")
+    equal("데몬 권위 역할=worker" in result.stderr, True, "데몬 권위 문면 유지")
+    equal("CSO에 요청하라" in result.stderr, True, "CSO 안내 유지")
+    equal(_app_recovery_present(result.stderr), True, f"앱 복구 한 줄; stderr={result.stderr!r}")
+
+
+@case("R3 launch refusal keeps the team-propose guidance and names the app recovery")
+def _app_line_launch(box):
+    box.configure(CYS_ROLE="cso", STUB_OUT="worker")
+    result = box.run(["/bin/bash", str(DEPT), "launch", "bad name"])
+    equal(result.returncode, 7, f"launch 거부; stderr={result.stderr!r}")
+    equal("team-propose" in result.stderr and "전문가용" in result.stderr, True, "생성 안내 유지")
+    equal(_app_recovery_present(result.stderr), True, f"앱 복구 한 줄; stderr={result.stderr!r}")
+
+
+@case("R4 the app recovery adds no new emphasis mark")
+def _app_line_no_emphasis(box):
+    box.configure(CYS_ROLE="master", STUB_OUT="")
+    result = box.run(["/bin/bash", str(DEPT), "down", "some-dept"])
+    equal(result.stderr.count("★"), 1, "★ 는 종전 첫머리 하나뿐")
+    equal(any(mark in result.stderr for mark in ("⚠", "‼", "❗", "**")), False, "새 강조 표시 없음")
+    equal(_app_recovery_present(result.stderr), True, "대조: 앱 복구 한 줄은 있다")
+
+
+@case("R5 control: daemon unreachable keeps the env-clause text byte for byte (no app line)")
+def _app_line_env_clause_unchanged(box):
+    box.configure(CYS_ROLE="master", STUB_RC=2)
+    result = box.run(["/bin/bash", str(DEPT), "down", "some-dept"])
+    equal(result.returncode, 7, f"env 절 거부; stderr={result.stderr!r}")
+    equal("(CYS_ROLE=master 차단·다중 churn 방지). CSO에 요청하라." in result.stderr, True, "종전 문면")
+    equal("Dock" in result.stderr, False, "데몬이 답하지 못한 거부에는 앱 줄을 더하지 않는다")
+
+
 def _register_bad_name(box):
     """`bad name` 을 레지스트리에 심는다 — R2 부터 면제는 **등재된 부서**에만 선다."""
     box.registry.write_text('{"depts":{"bad name":{}}}', encoding="utf-8")

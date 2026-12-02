@@ -202,6 +202,64 @@ pub fn seal_python_bytecode_in_process() {
     std::env::set_var(ENV_PY_NO_BYTECODE, PY_NO_BYTECODE_ON);
 }
 
+/// ★0.15.3 ROTATE-STALE-ROLE — the identity a SEAT carries in its environment. The owner's GUI is not a seat, but an
+/// app started from a seat's shell (and every restart that re-executes it) keeps that seat's identity, and then every
+/// `cys-dept` / `javis_org` child it spawns is judged as that seat by the lifecycle gate (measured 2026-12-02: app pid
+/// 29128 carried CYS_ROLE=master + CYS_SURFACE_ID=153, a seat no daemon lists any more -> exit 7 on rotate, create,
+/// close and purge). The keys are the four identity variables under the three prefixes `env_compat` reads
+/// (`CYS_` · `JAVIS_` · `AITERM_`). `CYS_SOCKET` / `CYS_PACK_DIR` are lane addressing, not identity: they stay.
+pub const SEAT_IDENTITY_ENV_KEYS: [&str; 12] = [
+    "CYS_ROLE",
+    "JAVIS_ROLE",
+    "AITERM_ROLE",
+    "CYS_SURFACE_ID",
+    "JAVIS_SURFACE_ID",
+    "AITERM_SURFACE_ID",
+    "CYS_SURFACE_REF",
+    "JAVIS_SURFACE_REF",
+    "AITERM_SURFACE_REF",
+    "CYS_SEAT_TOKEN",
+    "JAVIS_SEAT_TOKEN",
+    "AITERM_SEAT_TOKEN",
+];
+
+/// Strips the seat identity from ONE child the GUI spawns. Call it BEFORE any explicit `.env(..)` of the call site
+/// (a site that sets `CYS_ROLE=cso` or `CYS_SURFACE_ID=<ref>` on purpose keeps that value, because it comes after).
+/// The gate in `cys-dept` is not touched: a seat that really is a seat still carries its identity and is judged by the
+/// daemon exactly as before; only a process that is NOT a seat stops pretending to be one.
+pub fn scrub_seat_identity(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    for key in SEAT_IDENTITY_ENV_KEYS {
+        cmd.env_remove(key);
+    }
+    cmd
+}
+
+/// What `scrub_seat_identity_in_process` found: whether `CYS_SURFACE_ID` was set (the factory-reset guard needs that
+/// fact after the scrub) and how many of the identity keys it removed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InheritedSeatIdentity {
+    pub surface_id_was_set: bool,
+    pub removed: usize,
+}
+
+/// Removes the seat identity from THIS process, once, at the very start of `cys-app`'s `main` (same contract and same
+/// place as `seal_python_bytecode_in_process`: before any thread exists, `remove_var` is process-global). Everything
+/// the app starts afterwards (the daemon it spawns, the setup chains, the buttons) then inherits a clean environment,
+/// which is what an app opened from the Dock / Finder has. An OLD app that re-executes a NEW app at update hands the
+/// new one its stale environment; the new one cleans itself here. Returns what it found.
+pub fn scrub_seat_identity_in_process() -> InheritedSeatIdentity {
+    // same reading as the factory-reset guard it feeds: CYS_SURFACE_ID set and not empty = started inside a pane
+    let surface_id_was_set = std::env::var_os(ENV_SURFACE_ID).map(|v| !v.is_empty()).unwrap_or(false);
+    let mut removed = 0;
+    for key in SEAT_IDENTITY_ENV_KEYS {
+        if std::env::var_os(key).is_some() {
+            std::env::remove_var(key);
+            removed += 1;
+        }
+    }
+    InheritedSeatIdentity { surface_id_was_set, removed }
+}
+
 // ════════════════════════════════════════════════════════════════════════════
 // ★U-7 · 자식 스폰 분리 규약 단일 정의처 (detached spawn convention)
 // ════════════════════════════════════════════════════════════════════════════
@@ -3939,14 +3997,18 @@ mod tests {
         //   src/bin/cys.rs                 1곳 — 테스트(tar escape 재현·호스트 python) · 층3 바닥
         //   src/bin/cysd/boot_supervisor.rs 1곳 — run_ensure_team · `.env(ENV_PY_NO_BYTECODE)` 직봉인
         //   src/bin/cysd/main.rs           2곳 — office-bridge(tokio 직봉인) + 테스트(self-test 게이트)
-        //   src-tauri/src/main.rs          4곳 — orchestra/resource-gate/boot/org · inject_runtime_path
-        // (python_command 팩토리 경유 호출부는 구조상 봉인이라 여기 셈에 안 들어간다.)
+        //   src-tauri/src/main.rs          3곳 — orchestra/resource-gate/boot · inject_runtime_path
+        //   src-tauri/src/stale_role_tests.rs 1곳 — 테스트(0.15.3 ROTATE-STALE-ROLE 리그 ii) · apply_orchestra_boot_env
+        //                                  안의 inject_runtime_path 로 봉인
+        // (python_command 팩토리 경유 호출부는 구조상 봉인이라 여기 셈에 안 들어간다. 0.15.3: org destroy 는
+        //  gui_lifecycle_command("python3") 조립 지점 경유 — 그 안에서 inject_runtime_path 로 봉인되므로 같은 이유로 빠진다.)
         let expected: &[(&str, usize)] = &[
             ("src/bin/cys.rs", 1),
             ("src/bin/cysd/boot_supervisor.rs", 1),
             ("src/bin/cysd/main.rs", 2),
             ("src/bin/cysd/native_publication_transition_tests.rs", 1), // sealed isolated fixture supervisor
-            ("src-tauri/src/main.rs", 4),
+            ("src-tauri/src/main.rs", 3),
+            ("src-tauri/src/stale_role_tests.rs", 1), // test rig spawn, sealed by apply_orchestra_boot_env
         ];
 
         let mut found: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
@@ -8504,3 +8566,7 @@ mod bridge_probe_tests {
 // 파일 맨 끝에 두는 것은 cysd 쪽 테스트 전용 모듈 규약과 같은 이유다(첫 `#[cfg(test)]` 앵커).
 #[cfg(test)]
 mod job_name_binding_tests;
+
+// ★0.15.3 ROTATE-STALE-ROLE — seat identity scrub pins (test-only module).
+#[cfg(test)]
+mod seat_identity_scrub_tests;

@@ -5961,6 +5961,50 @@ fn inject_runtime_path(cmd: &mut std::process::Command) {
     }
 }
 
+/// ★0.15.3 ROTATE-STALE-ROLE — the ONE place a GUI-spawned lifecycle child is built (`cys-dept launch|allocate|create|
+/// down|down-sock|rotate|promote-*`, `javis_org.py destroy`). The app is not a seat; but an app started from a seat's
+/// shell (or re-executed by an older app at update) carries that seat's CYS_ROLE / CYS_SURFACE_ID / ... and the
+/// single-owner gate in `cys-dept` then refuses every button (measured 2026-12-02: exit 7 on rotate, create, close,
+/// purge). Order contract: scrub FIRST, explicit `.env(..)` of the call site AFTER (purge sets CYS_ROLE=cso on purpose).
+/// A test (`stale_role_tests`) fails when one of these children is built anywhere else.
+fn gui_lifecycle_command(program: &str) -> std::process::Command {
+    let mut cmd = std::process::Command::new(program);
+    inject_runtime_path(&mut cmd); // RC-5: bundled runtime PATH
+    cys::scrub_seat_identity(&mut cmd);
+    cmd
+}
+
+/// The cysd the app starts (`spawn_bundled_cysd`). A daemon passes its whole environment to every pane it spawns and
+/// sets CYS_ROLE only for a pane that has a role, so a daemon born with a stale CYS_ROLE hands it to role-less terminals.
+fn bundled_cysd_command(program: &std::path::Path) -> std::process::Command {
+    let mut command = std::process::Command::new(program);
+    command.stdin(std::process::Stdio::null());
+    cys::scrub_seat_identity(&mut command);
+    command
+}
+
+/// Whether CYS_SURFACE_ID was set when the app started, captured BEFORE the start-up scrub removes it
+/// (`factory_reset_execute` refuses an app that was started inside a pane).
+static LAUNCHED_INSIDE_SURFACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+fn note_launch_identity(found: cys::InheritedSeatIdentity) {
+    let _ = LAUNCHED_INSIDE_SURFACE.set(found.surface_id_was_set);
+}
+
+fn launched_inside_surface_from(captured: Option<bool>, env_surface_id: Option<&str>) -> bool {
+    // the captured start-up fact wins (the start-up scrub has removed the variable); the environment still counts so
+    // the guard never gets weaker than the base reading (tests, calls before main captured anything)
+    let in_env = env_surface_id.map(|v| !v.is_empty()).unwrap_or(false);
+    captured.unwrap_or(false) || in_env
+}
+
+fn launched_inside_surface() -> bool {
+    launched_inside_surface_from(
+        LAUNCHED_INSIDE_SURFACE.get().copied(),
+        std::env::var("CYS_SURFACE_ID").ok().as_deref(),
+    )
+}
+
 /// Ensure aitermd is running: try to connect, otherwise spawn the bundled/sibling binary.
 async fn ensure_daemon() -> Result<(), String> {
     ensure_daemon_on(&default_socket(), cys::factory_reset::reset_in_progress, spawn_bundled_cysd).await
@@ -6007,8 +6051,7 @@ fn spawn_bundled_cysd() -> Result<(), String> {
         Some(p) if p.exists() => p,
         _ => std::path::PathBuf::from(daemon_name), // fall back to PATH
     };
-    let mut command = std::process::Command::new(&program);
-    command.stdin(std::process::Stdio::null());
+    let mut command = bundled_cysd_command(&program);
     // ★W1-b: 앱-스폰 데몬의 stdout/stderr 를 기본 데몬 로그(launchd StandardErrorPath 와 동일 파일 규약)에
     // O_APPEND 로 잇는다 — 과거 Stdio::null() 로 버려, 락 경쟁 패배·데드맨 판정 등 앱-스폰 데몬의 부트
     // 진단이 통째로 증발했다(launchd-스폰 데몬만 로그가 남았다). open 실패 시 기존 null() 폴백 —
@@ -6140,8 +6183,7 @@ async fn launch_dept_daemon(app: AppHandle, name: String) -> Result<Value, Strin
     let tool = dept_tool();
     let n = name.clone();
     let out = tokio::task::spawn_blocking(move || {
-        let mut cmd = std::process::Command::new("bash");
-        inject_runtime_path(&mut cmd); // RC-5: 동봉 runtime(bash.exe) PATH 주입
+        let mut cmd = gui_lifecycle_command("bash"); // 0.15.3: runtime PATH + seat identity scrub
         cmd.arg(&tool).arg("launch").arg(&n);
         no_console(&mut cmd);
         cmd.output()
@@ -6230,8 +6272,7 @@ async fn allocate_dept_daemon(
     let stage_seen = std::sync::Arc::new(DeptStageSeen::default());
     let stage_seen_cb = stage_seen.clone();
     let out = tokio::task::spawn_blocking(move || {
-        let mut cmd = std::process::Command::new("bash");
-        inject_runtime_path(&mut cmd); // RC-5: 동봉 runtime(bash.exe) PATH 주입
+        let mut cmd = gui_lifecycle_command("bash"); // 0.15.3: runtime PATH + seat identity scrub
         cmd.arg(&tool);
         match &ck {
             Some(k) => {
@@ -6522,8 +6563,7 @@ fn dept_team_proposal_id(name: &str) -> Option<String> {
 async fn run_dept_teardown(verb: &'static str, arg: String) -> Result<(), String> {
     let tool = dept_tool();
     let out = tokio::task::spawn_blocking(move || {
-        let mut cmd = std::process::Command::new("bash");
-        inject_runtime_path(&mut cmd); // RC-5: 동봉 runtime(bash.exe) PATH 주입
+        let mut cmd = gui_lifecycle_command("bash"); // 0.15.3: runtime PATH + seat identity scrub
         cmd.arg(&tool).arg(verb).arg(&arg);
         no_console(&mut cmd);
         cmd.output()
@@ -6961,6 +7001,33 @@ fn bootstrap_chain_signal(code: Option<i32>, stdout: &str, stderr: &str) -> Boot
     }
 }
 
+/// The environment of the team-boot chain the app spawns (moved out of `spawn_orchestra_boot` unchanged, so the rig can
+/// build the same child): runtime PATH, the lane socket and pack, and the surface the claim belongs to (if any).
+fn apply_orchestra_boot_env(
+    cmd: &mut std::process::Command,
+    socket: Option<&str>,
+    lane_pack: Option<&std::path::Path>,
+    surface_ref: Option<&str>,
+) {
+    inject_runtime_path(cmd);
+    match socket {
+        Some(s) => {
+            cmd.env("CYS_SOCKET", s);
+            if let Some(p) = lane_pack {
+                cmd.env("CYS_PACK_DIR", p);
+            }
+        }
+        None => {
+            cmd.env_remove("CYS_SOCKET");
+        }
+    }
+    if let Some(sref) = surface_ref {
+        cmd.env("CYS_SURFACE_ID", sref);
+    }
+    // the window policy stays at the call site (`no_console(cmd)` in the `apply_env` closure): the spawn-policy census
+    // reads it there (lib.rs consoleless_spawns_carry_window_policy)
+}
+
 /// ★절대규칙(오너 2026-07-15): 모든 마스터(본부·부서장)는 CSO·워커·리뷰어2 팀을 반드시 갖는다.
 /// 종전에는 이 팀 스폰이 마스터 LLM의 `cys boot`(디렉티브 §0 ④) 실행에 의존했는데, dept-master가
 /// "부서장 스코프=단독 대기"를 **환각**해 boot를 건너뛰는 치명 실사고가 발생했다(2026-07-15). 산문
@@ -7000,21 +7067,7 @@ fn spawn_orchestra_boot(app: AppHandle, socket: Option<String>, surface_ref: Opt
 
         // 공통 env 배선(두 경로가 **같은 레인**을 보게 한다).
         let apply_env = |cmd: &mut std::process::Command| {
-            inject_runtime_path(cmd);
-            match &socket {
-                Some(s) => {
-                    cmd.env("CYS_SOCKET", s);
-                    if let Some(p) = &lane_pack {
-                        cmd.env("CYS_PACK_DIR", p);
-                    }
-                }
-                None => {
-                    cmd.env_remove("CYS_SOCKET");
-                }
-            }
-            if let Some(sref) = &surface_ref {
-                cmd.env("CYS_SURFACE_ID", sref);
-            }
+            apply_orchestra_boot_env(cmd, socket.as_deref(), lane_pack.as_deref(), surface_ref.as_deref());
             no_console(cmd);
         };
 
@@ -7178,10 +7231,8 @@ fn ceo_promotion_drift() -> bool {
 async fn promote_pending_ceo() -> Result<String, String> {
     let tool = dept_tool();
     let out = tokio::task::spawn_blocking(move || {
-        let mut cmd = std::process::Command::new("bash");
-        inject_runtime_path(&mut cmd);
+        let mut cmd = gui_lifecycle_command("bash"); // 0.15.3: runtime PATH + seat identity scrub
         cmd.env_remove("CYS_SOCKET");
-        cmd.env_remove("CYS_ROLE");
         cmd.arg(&tool).arg("promote-if-pending");
         no_console(&mut cmd);
         cmd.output()
@@ -7210,10 +7261,8 @@ async fn promote_pending_ceo() -> Result<String, String> {
 async fn approve_ceo_promotion() -> Result<String, String> {
     let tool = dept_tool();
     let out = tokio::task::spawn_blocking(move || {
-        let mut cmd = std::process::Command::new("bash");
-        inject_runtime_path(&mut cmd);
+        let mut cmd = gui_lifecycle_command("bash"); // 0.15.3: runtime PATH + seat identity scrub
         cmd.env_remove("CYS_SOCKET");
-        cmd.env_remove("CYS_ROLE");
         cmd.arg(&tool).arg("promote-ceo");
         no_console(&mut cmd);
         cmd.output()
@@ -7317,8 +7366,7 @@ async fn purge_dept_daemon_by_socket(socket: String) -> Result<String, String> {
         .ok_or_else(|| format!("부서명 파생 실패(비표준 소켓): {socket}"))?;
     let script = cys::pack::pack_dir().join("bin").join("javis_org.py");
     let out = tokio::task::spawn_blocking(move || {
-        let mut cmd = std::process::Command::new("python3");
-        inject_runtime_path(&mut cmd); // RC-5: 동봉 runtime(python3.exe) PATH 주입
+        let mut cmd = gui_lifecycle_command("python3"); // 0.15.3: runtime PATH + seat identity scrub (before the explicit role)
         cmd.env_remove("CYS_SOCKET"); // base 레지스트리 대상(부서 소켓 오염 방지)
         cmd.env("CYS_ROLE", "cso"); // destroy 는 CSO 전용 게이트(require_cso)
         cmd.arg(&script)
@@ -7596,7 +7644,7 @@ async fn factory_reset_execute(
 ) -> Result<Value, String> {
     // ★가드 대칭(CLI 와 동일): pane 셸에서 앱을 띄웠다면 이 프로세스도 surface env 를 상속한다 —
     // 그 경우 리셋이 자기 세션을 끊으므로 거부한다(CLI run_factory_reset 과 같은 근거).
-    if std::env::var("CYS_SURFACE_ID").map(|v| !v.is_empty()).unwrap_or(false) {
+    if launched_inside_surface() {
         return Err(
             "cys surface 안에서 기동된 앱에서는 완전 초기화를 실행할 수 없다 — 앱을 독립 실행하라"
                 .into(),
@@ -8048,8 +8096,7 @@ async fn rotate_dept_daemon(app: AppHandle, name: String, force: bool, skip_drai
     let tool = dept_tool();
     let n = name.clone();
     let out = tokio::task::spawn_blocking(move || {
-        let mut cmd = std::process::Command::new("bash");
-        inject_runtime_path(&mut cmd); // RC-5: 동봉 runtime(bash.exe) PATH 주입
+        let mut cmd = gui_lifecycle_command("bash"); // 0.15.3: runtime PATH + seat identity scrub
         cmd.arg(&tool).arg("rotate").arg(&n);
         if let Some(pair) = pair {
             cmd.arg("--rotation-pair").arg(&pair.cysd).arg(&pair.cys);
@@ -9146,6 +9193,11 @@ fn main() {
     // 프로세스**라 여기서 심으면 cysd·pane·팩 python 까지 전부 상속으로 덮인다(lib.rs SOT).
     // `inject_runtime_path`(층1·2)는 그대로 둔다 — 그쪽은 명시 계약이라 회귀 핀이 걸린다.
     cys::seal_python_bytecode_in_process();
+    // ★0.15.3 ROTATE-STALE-ROLE: the app is not a seat. An app started from a seat shell (or re-executed by an older
+    // app at update) carries that seat's CYS_ROLE / CYS_SURFACE_ID / ...; strip them here, before any thread, and
+    // keep the one fact the factory-reset guard needs.
+    let inherited = cys::scrub_seat_identity_in_process();
+    note_launch_identity(inherited);
     // ★(0.14.53 WP12 · P1) installer probe: answer and exit before tauri::Builder, so no window, no
     //   single-instance forwarding, no daemon. Any other argv is unchanged.
     if let Some(target) = cys_probe_target(&std::env::args_os().collect::<Vec<_>>()) {
@@ -10634,10 +10686,10 @@ exit 0
             "되돌리기 노브를 읽지 않는다"
         );
         assert!(code.contains("progress_id.is_some() &&"), "진행 id 가 없을 때 종전 경로로 가는 조건 소실");
-        // 명령줄 조립은 종전 그대로 — 순서까지.
+        // 명령줄 조립은 종전 그대로 — 순서까지. (0.15.3 ROTATE-STALE-ROLE: 빌더 줄과 runtime PATH 주입은 조립 지점
+        //   gui_lifecycle_command 한 줄로 옮겼다 — PATH 주입은 그 안에서 그대로 일어난다(stale_role_tests 가 핀한다).)
         let order = [
-            "let mut cmd = std::process::Command::new(\"bash\");",
-            "inject_runtime_path(&mut cmd);",
+            "let mut cmd = gui_lifecycle_command(\"bash\");",
             "cmd.arg(&tool);",
             "cmd.arg(\"create\").arg(k);",
             "cmd.arg(\"allocate\");",
@@ -14402,7 +14454,9 @@ exit 0
             // Existing functions on the path: equal to base 4ed79fdd (measured with tools/capability_census.py).
             // C-LOUD moved the spawn half of ensure_daemon, unchanged, into spawn_bundled_cysd: the base census moved with it.
             ("async fn ensure_daemon(", &[("killwords", 0)]),
-            ("fn spawn_bundled_cysd(", &[("killwords", 0), ("Command::new", 1), (".spawn(", 1)]),
+            // 0.15.3 ROTATE-STALE-ROLE moved the builder line, unchanged plus the identity scrub, into bundled_cysd_command.
+            ("fn spawn_bundled_cysd(", &[("killwords", 0), (".spawn(", 1)]),
+            ("fn bundled_cysd_command(", &[("killwords", 0), ("Command::new", 1)]),
             ("async fn rpc_oneshot(", &[("killwords", 0), ("rpc_oneshot(", 1)]),
             ("async fn install_update(", &[("killwords", 0)]),
             (
@@ -19277,3 +19331,7 @@ mod repair_stub_tests {
         assert!(prod.contains("\"reject\" => \"repair.approval_reject\""));
     }
 }
+
+// ★0.15.3 ROTATE-STALE-ROLE — census + scrub pins (test-only module, after the production boundary).
+#[cfg(test)]
+mod stale_role_tests;

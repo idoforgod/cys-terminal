@@ -92,6 +92,10 @@ def sha256_text(s): return hashlib.sha256(s.encode("utf-8")).hexdigest()
 def sha256_file(path):
     with open(path, "rb") as f: return hashlib.sha256(f.read()).hexdigest()
 
+APP_RECOVERY_LINE = (" 앱 화면에서 누른 것이라면: 앱을 완전히 종료하고 Dock 이나 Finder 에서 다시 열어라"
+                     "(터미널·좌석에서 연 앱은 그 좌석의 신원을 물려받는다).")
+
+
 def require_cso():
     """부서 mutation 단일소유 게이트 — **단조 거부**(monotone deny) 합성(0.14.31 P6).
 
@@ -161,7 +165,10 @@ def require_cso():
     if granted:
         return
     if why or os.environ.get("CYS_ROLE") != "cso":
-        sys.stderr.write("[javis_org] ★CSO 전용: apply/destroy는 CYS_ROLE=cso에서만(부서 mutation 단일소유). %sCSO에 위임하라.\n" % why)
+        # 0.15.3 ROTATE-STALE-ROLE (e): 데몬이 답한 거부에만 앱 복구 한 줄을 더한다 — 앱은 좌석이 아니라서 좌석 복구를
+        #   칠 수 없고, 터미널·좌석에서 연 앱은 그 좌석의 신원을 물려받는다. 판정은 그대로다(새 허용 없음).
+        app = APP_RECOVERY_LINE if why else ""
+        sys.stderr.write("[javis_org] ★CSO 전용: apply/destroy는 CYS_ROLE=cso에서만(부서 mutation 단일소유). %sCSO에 위임하라.%s\n" % (why, app))
         sys.exit(3)
 
 def _dept_key_ok(key):

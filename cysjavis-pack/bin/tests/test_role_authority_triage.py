@@ -225,6 +225,42 @@ def _require_cso_rc(env_role, role, src):
             os.environ["CYS_ROLE"] = saved
 
 
+def _require_cso_stderr(env_role, role, src):
+    """(rc, stderr) of javis_org.require_cso with the role resolver stubbed."""
+    import io
+    import contextlib
+    import javis_org
+    saved = os.environ.get("CYS_ROLE")
+    buf = io.StringIO()
+    try:
+        os.environ["CYS_ROLE"] = env_role
+        with _Stub(role, src), contextlib.redirect_stderr(buf):
+            try:
+                javis_org.require_cso()
+                return 0, buf.getvalue()
+            except SystemExit as e:
+                return int(e.code or 0), buf.getvalue()
+    finally:
+        if saved is None:
+            os.environ.pop("CYS_ROLE", None)
+        else:
+            os.environ["CYS_ROLE"] = saved
+
+
+def t3_app_recovery():
+    """0.15.3 ROTATE-STALE-ROLE (e): the python twin names the app recovery when the daemon answered; no new allowance."""
+    app = ("앱", "Dock", "Finder")
+    rc, err = _require_cso_stderr("cso", "", JR.SOURCE_DAEMON_NONE)
+    equal("T3n require_cso: daemon-none + stale env=cso → 거부", rc, 3)
+    equal("T3n2 daemon-none 문면에 앱 복구 + CSO 위임 유지", all(w in err for w in app) and "CSO에 위임하라" in err, True)
+    rc, err = _require_cso_stderr("cso", "worker", JR.SOURCE_DAEMON)
+    equal("T3o require_cso: daemon worker + env=cso → 거부", rc, 3)
+    equal("T3o2 daemon 권위 문면에 앱 복구 + CSO 위임 유지", all(w in err for w in app) and "CSO에 위임하라" in err, True)
+    rc, err = _require_cso_stderr("worker", "worker", JR.SOURCE_ENV_ROLE)
+    equal("T3p 대조: 판정 불가 + env=worker → 거부", rc, 3)
+    equal("T3p2 대조: 데몬이 답하지 못한 거부에는 앱 줄 없음", "Dock" in err, False)
+
+
 def t3():
     # ★적색 예상: 데몬이 권위 있게 cso 라고 답했는데 env 가 낡아서 거부된다.
     equal("T3a require_cso: 데몬 권위 cso + stale env=worker → 통과",
@@ -236,6 +272,7 @@ def t3():
           _require_cso_rc("cso", "worker", JR.SOURCE_DAEMON), 3)
     equal("T3d 양성대조 require_cso: 판정 불가 + env=worker → 거부",
           _require_cso_rc("worker", "worker", JR.SOURCE_ENV_ROLE), 3)
+    t3_app_recovery()
 
     import javis_snapshot
     saved = os.environ.get("CYS_ROLE")
