@@ -1432,8 +1432,8 @@ fn collect_tick(
             continue;
         };
         match agent.as_str() {
-            "claude" => collect_for(daemon, s, "claude", &bin, tails, attempts),
-            "codex" => collect_for(daemon, s, "codex", &bin, tails, attempts),
+            "claude" => collect_for(daemon, s, "claude", &bin, tails, attempts, &surfaces),
+            "codex" => collect_for(daemon, s, "codex", &bin, tails, attempts, &surfaces),
             // gemini(agy)·grok: 로컬 평문 산출물에 토큰 미기록 — Phase 2 (로컬 RPC) 대상
             _ => {}
         }
@@ -1455,6 +1455,7 @@ fn collect_for(
     bin: &str,
     tails: &mut HashMap<u64, TailState>,
     attempts: &mut HashMap<u64, f64>,
+    peers: &[Arc<Surface>],
 ) {
     let registered = s.registered_transcript.lock().unwrap().clone();
     let now = now_epoch();
@@ -1469,8 +1470,9 @@ fn collect_for(
         });
 
     // ── 세션 파일 결정 (등록 > lsof > 휴리스틱) ──
-    let desired: Option<(PathBuf, bool)> = if let Some(reg) = registered {
-        Some((PathBuf::from(reg), false))
+    // (path, heuristic, pin_proof): pin_proof = the agent's own report (registration) or its open fd (lsof) — U3-MIN M3.
+    let desired: Option<(PathBuf, bool, bool)> = if let Some(reg) = registered {
+        Some((PathBuf::from(reg), false, true))
     } else {
         let need_discovery = match tails.get(&s.id) {
             None => true,
@@ -1480,7 +1482,7 @@ fn collect_for(
             tails
                 .get(&s.id)
                 .filter(|t| t.path.exists())
-                .map(|t| (t.path.clone(), t.heuristic))
+                .map(|t| (t.path.clone(), t.heuristic, false))
         };
         if need_discovery {
             // 발견 백오프: 실패가 반복돼도 전수 프로세스 refresh·lsof는 주기당 1회만
@@ -1496,22 +1498,29 @@ fn collect_for(
                 existing()
             } else {
                 attempts.insert(s.id, now);
-                discover_session_file(s, agent, bin)
-                    .map(|p| (p, true))
+                let (exclusive, held_paths, held_ids) = peer_view(s, agent, peers, tails);
+                let held = |p: &Path| held_by_peer(agent, p, &held_paths, &held_ids);
+                discover_session_file(s, agent, bin, exclusive, &held)
+                    .map(|(p, fd_proven)| (p, true, fd_proven))
                     .or_else(existing)
             }
         } else {
             existing()
         }
     };
-    let Some((path, heuristic)) = desired else {
+    let Some((path, heuristic, pin_proof)) = desired else {
         // 미발견 — 다음 재발견 시도까지 빈 상태 유지 (배지 없음이 정직한 표현)
+        // ★U3 bar 2: 증명된 파일이 없으면 컨텍스트 숫자도 없다(미측정 — 다른 좌석의 값도 0% 도 아니다).
+        clear_unbound(daemon, s);
         return;
     };
 
     // (4a) resume 핀: 발견한 transcript에서 session_id를 1회 stash (is_none 가드).
     // 한번 잡으면 고정 — mtime 흔들림·동일 cwd 동시세션의 오핀을 방어한다.
-    if s.agent_session_id.lock().unwrap().is_none() {
+    // ★U3-MIN M3: only a proven file writes the pin — the agent's own report (registration, claude) or its open fd
+    //   (lsof, codex POSIX). A heuristic binding (unregistered claude own-profile file, Windows codex sole seat) shows a
+    //   number and never pins: a restore of such a seat starts fresh. The pin is still written once and never cleared.
+    if pin_proof && s.agent_session_id.lock().unwrap().is_none() {
         if let Some(sid) = extract_session_id(agent, &path) {
             // F-01 (U4-4): None→Some starts a new display observation epoch (one-shot capture,
             //   not a continuous session stream).
@@ -1896,7 +1905,7 @@ fn external_eligible(now: f64, mtime: f64, comp: &str, guards: &[(String, f64)])
     if now - mtime > EXTERNAL_ACTIVE_SECS {
         return false; // 과거 세션 소급 적재 금지
     }
-    // discover_claude_transcript의 후보 조건(mtime + 5.0 >= created_at)과 동일 기준
+    // pane 발견의 옛 후보 조건(mtime + 5.0 >= created_at)과 동일 기준 — ★U3 뒤 pane 발견은 좌석 자기 프로필만 본다(discover_claude_owned)
     !guards.iter().any(|(c, created)| c == comp && mtime + 5.0 >= *created)
 }
 
@@ -2031,23 +2040,47 @@ fn source_label(base: &str, heuristic: bool) -> String {
 
 // ───────────────────────── 세션 파일 발견 ─────────────────────────
 
-/// 에이전트별 세션 파일 발견 (등록 부재 시) — claude: 프로필 스캔 / codex: lsof → 휴리스틱
-fn discover_session_file(s: &Arc<Surface>, agent: &str, bin: &str) -> Option<PathBuf> {
+/// 에이전트별 세션 파일 발견 (등록 부재 시) — ★U3: 소유 증명이 있는 파일만 돌려준다(없으면 None = 미결박).
+/// claude: 좌석 자기 프로필(`claude_config_dir`)만 · codex: 열린 fd(lsof) → 단독 좌석일 때만 cwd 일치 rollout.
+/// `exclusive`·`held` 는 수집기가 다른 좌석을 보고 만든다(`peer_view`).
+fn discover_session_file(
+    s: &Arc<Surface>,
+    agent: &str,
+    bin: &str,
+    exclusive: bool,
+    held: &dyn Fn(&Path) -> bool,
+) -> Option<(PathBuf, bool)> {
     let bin_base = bin.rsplit(['/', '\\']).next().unwrap_or(bin);
-    let (agent_pid, agent_cwd) = find_agent_descendant(s.pid, bin_base);
+    let (agent_pid, agent_cwd, agent_start) = find_agent_descendant(s.pid, bin_base);
     let cwd = agent_cwd.unwrap_or_else(|| s.cwd.clone());
+    // 증명 시계: 이 좌석 에이전트 프로세스의 시작 시각(sysinfo · 모든 OS). 못 읽으면 좌석 생성 시각.
+    let since = agent_start.unwrap_or(s.created_at);
     match agent {
-        "claude" => discover_claude_transcript(&cwd, s.created_at),
-        "codex" => agent_pid
-            .and_then(discover_codex_rollout_lsof)
-            .or_else(|| discover_codex_rollout(&cwd, s.created_at)),
+        "claude" => {
+            let profile = s.claude_config_dir.lock().unwrap().clone()?;
+            discover_claude_owned(Path::new(&profile), &cwd, since, exclusive, held).map(|p| (p, false))
+        }
+        "codex" => {
+            let hit = agent_pid.and_then(discover_codex_rollout_lsof);
+            let found = discover_codex_owned(
+                hit.clone(),
+                &dirs::home_dir()?.join(".codex").join("sessions"),
+                &cwd,
+                since,
+                exclusive,
+                !cfg!(windows),
+                held,
+            )?;
+            let fd_proven = hit.as_ref() == Some(&found);
+            Some((found, fd_proven))
+        }
         _ => None,
     }
 }
 
-/// surface 자식 트리에서 에이전트 프로세스의 (pid, cwd)를 찾는다 — 발견 시점에만 호출
+/// surface 자식 트리에서 에이전트 프로세스의 (pid, cwd, 시작 시각 epoch 초)를 찾는다 — 발견 시점에만 호출
 /// (전수 프로세스 refresh 비용이 있어 매 틱 호출 금지).
-fn find_agent_descendant(surface_pid: u32, bin_base: &str) -> (Option<u32>, Option<String>) {
+fn find_agent_descendant(surface_pid: u32, bin_base: &str) -> (Option<u32>, Option<String>, Option<f64>) {
     let mut sys = sysinfo::System::new();
     sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
     let pid = crate::governance::collect_descendants(&sys, surface_pid)
@@ -2059,45 +2092,8 @@ fn find_agent_descendant(surface_pid: u32, bin_base: &str) -> (Option<u32>, Opti
             .and_then(|pr| pr.cwd())
             .map(|c| c.display().to_string())
     });
-    (pid, cwd)
-}
-
-/// claude 휴리스틱: `~/.claude*` 전 프로필의 projects/<munged>/ 에서 pane 생성 이후
-/// mtime 최신 .jsonl (심링크 프로필은 canonicalize로 중복 제거)
-fn discover_claude_transcript(cwd: &str, created_at: f64) -> Option<PathBuf> {
-    let home = dirs::home_dir()?;
-    let comp = claude_project_component(cwd);
-    let mut best: Option<(f64, PathBuf)> = None;
-    let mut seen: HashSet<PathBuf> = HashSet::new();
-    for e in std::fs::read_dir(&home).ok()?.flatten() {
-        let name = e.file_name().to_string_lossy().into_owned();
-        if name != ".claude" && !name.starts_with(".claude-") {
-            continue;
-        }
-        let proj = e.path().join("projects").join(&comp);
-        let canon = std::fs::canonicalize(&proj).unwrap_or_else(|_| proj.clone());
-        if !seen.insert(canon) {
-            continue;
-        }
-        let Ok(files) = std::fs::read_dir(&proj) else {
-            continue;
-        };
-        for f in files.flatten() {
-            let p = f.path();
-            if p.extension().and_then(|x| x.to_str()) != Some("jsonl") {
-                continue;
-            }
-            let mt = mtime_epoch(&p);
-            // pane 생성 5초 전까지 허용 (시계 흔들림 여유) — 그 이전 세션은 남의 것
-            if mt + 5.0 < created_at {
-                continue;
-            }
-            if best.as_ref().map(|(b, _)| mt > *b).unwrap_or(true) {
-                best = Some((mt, p));
-            }
-        }
-    }
-    best.map(|(_, p)| p)
+    let start = pid.and_then(|p| sys.process(sysinfo::Pid::from_u32(p)).map(|pr| pr.start_time() as f64));
+    (pid, cwd, start)
 }
 
 /// codex 결정론: 에이전트 프로세스가 열어둔 rollout 파일 fd를 lsof로 직독 (unix 전용 —
@@ -2124,12 +2120,11 @@ fn discover_codex_rollout_lsof(pid: u32) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// codex 휴리스틱: 최근 3개 날짜 디렉터리에서 session_meta.cwd 일치 + pane 생성 이후
-/// mtime 최신 rollout
-fn discover_codex_rollout(cwd: &str, created_at: f64) -> Option<PathBuf> {
-    let base = dirs::home_dir()?.join(".codex").join("sessions");
+/// codex 휴리스틱: 최근 3개 날짜 디렉터리에서 session_meta.cwd 일치 + `since` 이후 쓰였고 + 다른 좌석이 쥐지 않은
+/// mtime 최신 rollout (★U3: 단독 좌석일 때만 불린다 — `discover_codex_owned`)
+fn discover_codex_rollout_in(base: &Path, cwd: &str, since: f64, held: &dyn Fn(&Path) -> bool) -> Option<PathBuf> {
     let mut day_dirs: Vec<PathBuf> = Vec::new();
-    'outer: for y in read_subdirs_desc(&base) {
+    'outer: for y in read_subdirs_desc(base) {
         for m in read_subdirs_desc(&y) {
             for d in read_subdirs_desc(&m) {
                 day_dirs.push(d);
@@ -2151,7 +2146,7 @@ fn discover_codex_rollout(cwd: &str, created_at: f64) -> Option<PathBuf> {
                 continue;
             }
             let mt = mtime_epoch(&p);
-            if mt + 5.0 < created_at {
+            if mt + BIND_SLACK_SECS < since || held(&p) {
                 continue;
             }
             if rollout_first_line_cwd(&p).as_deref() != Some(cwd) {
@@ -2163,6 +2158,195 @@ fn discover_codex_rollout(cwd: &str, created_at: f64) -> Option<PathBuf> {
         }
     }
     best.map(|(_, p)| p)
+}
+
+// ───────── ★U3(0.15.3 · defect ledger rows 8 + 11): a session file binds to a seat only with ownership proof ─────────
+//
+// LIMITS (U3-MIN — strictly narrower than v0.15.2, not proof of exclusive ownership; no attribution is invented):
+// · claude, an UNREGISTERED seat: own-profile discovery (the seat's own profile + cwd, written since its agent start, no
+//   other live claude seat of THIS daemon on that profile + cwd). Another daemon's seat, a hand-run claude or an in-seat
+//   `claude -p` helper on the same profile + cwd can still be picked — claude holds no transcript fd. Such a binding shows
+//   a number but never writes the resume pin (M3). A registered seat (the normal case) never uses this path.
+// · codex on Windows: no open-file evidence exists; the sole-seat newest-rollout rule stays, with the same blind spot. It
+//   too shows a number but never writes the pin (M3). On POSIX codex binds only on its agent's open rollout fd (M2).
+
+/// claude: the transcript this seat's agent owns (`profile` = the seat's own CLAUDE_CONFIG_DIR, `since` = when the seat's
+/// agent process started, `exclusive` = no other live claude seat shares this profile and cwd, `held` = a file another seat
+/// is already bound to or pinned). None = no proof = unbound.
+///
+/// Evidence used (claude keeps no transcript fd open, so an open file is NOT evidence here): ⓐ the seat's own profile
+/// directory only (v0.15.2 scanned every ~/.claude* profile and never the seat's own ~/.cys/claude*), ⓑ last written at or
+/// after the seat's agent process start, ⓒ no other live claude seat on the same profile and cwd (then the newest file may
+/// be any of them — no proof), ⓓ not a file another seat registered, tails or pinned. The agent's own SessionStart
+/// registration (`usage.register`) is the stronger proof and wins over this path in `collect_for`.
+pub(crate) fn discover_claude_owned(
+    profile: &Path,
+    cwd: &str,
+    since: f64,
+    exclusive: bool,
+    held: &dyn Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    if !exclusive {
+        return None;
+    }
+    let dir = profile.join("projects").join(claude_project_component(cwd));
+    let mut best: Option<(f64, PathBuf)> = None;
+    for f in std::fs::read_dir(&dir).ok()?.flatten() {
+        let p = f.path();
+        if p.extension().and_then(|x| x.to_str()) != Some("jsonl") || held(&p) {
+            continue;
+        }
+        let mt = mtime_epoch(&p);
+        if mt + BIND_SLACK_SECS < since {
+            continue;
+        }
+        if best.as_ref().map(|(b, _)| mt > *b).unwrap_or(true) {
+            best = Some((mt, p));
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+/// codex: the rollout this seat's agent owns. `lsof_hit` = a rollout the seat's agent process holds open (POSIX only).
+/// Other arguments as in [`discover_claude_owned`] (`base` = ~/.codex/sessions). None = no proof = unbound.
+///
+/// Evidence used: ⓐ a rollout the seat's agent process holds open (`lsof -p`, POSIX; Windows has none). On POSIX nothing
+/// else (U3-MIN M2). ⓑ Windows only (no open-file evidence exists there): when this is the sole live codex seat in the
+/// cwd, the newest rollout whose first line names the cwd, written at or after the agent start, that no other seat
+/// holds — a LIMIT (see the section doc). `posix` = `!cfg!(windows)` at the caller (an argument so both rules test on
+/// any host).
+pub(crate) fn discover_codex_owned(
+    lsof_hit: Option<PathBuf>,
+    base: &Path,
+    cwd: &str,
+    since: f64,
+    exclusive: bool,
+    posix: bool,
+    held: &dyn Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    if let Some(p) = lsof_hit {
+        return Some(p);
+    }
+    // ★U3-MIN M2 (U3-FIX1 R2 hunk): on POSIX the open fd is the ONLY codex proof — an lsof that names no rollout for
+    //   this agent (or no answer at all) leaves the seat unbound: no newest-file fallback (another daemon's seat or a
+    //   hand-run codex in the cwd is invisible to the seat census).
+    if posix {
+        return None;
+    }
+    if !exclusive {
+        return None;
+    }
+    discover_codex_rollout_in(base, cwd, since, held)
+}
+
+/// ★U3 bar 2: the snapshot a seat keeps when it has no proven session file — no context number from a file binding
+/// (unknown, never another seat's). Readers see `observed_usage` absent = unmeasured, not 0 percent.
+/// The agent's own statusline report (`usage.report` is caller-bound to its own seat) is not a file binding and stays.
+pub(crate) fn unbound_snapshot(prev: Option<ObservedUsage>) -> Option<ObservedUsage> {
+    prev.filter(|p| p.source == "statusline")
+}
+
+/// ★U3-MIN-FIX1 F1 test seam: runs inside [`clear_unbound`] (tests only) so a test can land a `usage.report` exactly
+/// while the collector clears. Unset = nothing runs.
+#[cfg(test)]
+pub(crate) mod clear_unbound_seam {
+    use std::cell::RefCell;
+    thread_local! {
+        static DURING: RefCell<Option<Box<dyn FnMut()>>> = RefCell::new(None);
+    }
+    pub(crate) fn set(f: Option<Box<dyn FnMut()>>) {
+        DURING.with(|d| *d.borrow_mut() = f);
+    }
+    pub(crate) fn fire() {
+        DURING.with(|d| {
+            if let Some(f) = d.borrow_mut().as_mut() {
+                f()
+            }
+        });
+    }
+}
+
+/// ★U3 bar 2: apply [`unbound_snapshot`] to a seat with no proven session file; publish once when a number disappears.
+fn clear_unbound(daemon: &Arc<Daemon>, s: &Arc<Surface>) {
+    #[cfg(test)]
+    clear_unbound_seam::fire(); // a report landing here is seen by the check below
+    // ★U3-MIN-FIX1 F1: decide and clear in ONE critical section, and clear only a file-derived reading. A `usage.report`
+    //   (source "statusline", handlers.rs) is never cleared by the collector. For a claude / codex seat the only writer of
+    //   a non-statusline snapshot is this collector (same thread), so a file-derived snapshot held under the lock is the
+    //   reading the collector itself wrote. Was: decided on a clone, lock released, cleared unconditionally.
+    let cleared = {
+        let mut cur = s.observed_usage.lock().unwrap();
+        let file_derived = cur.as_ref().is_some_and(|p| unbound_snapshot(Some(p.clone())).is_none());
+        if file_derived {
+            *cur = None;
+        }
+        file_derived
+    };
+    if !cleared {
+        return;
+    }
+    daemon.bus.publish(
+        "usage.updated",
+        "usage",
+        Some(s.id),
+        json!({
+            "surface_ref": cys::surface_ref(s.id),
+            "role": s.role.lock().unwrap().clone(),
+            "ctx_pct": null, "ctx_tokens": null, "ctx_window": null, "source": "unbound",
+        }),
+    );
+}
+
+/// Clock slack (seconds) for "written at or after the agent started" — the v0.15.2 candidate rule's value.
+const BIND_SLACK_SECS: f64 = 5.0;
+
+/// ★U3: is `p` a file another seat holds — registered, tailed or pinned by it (`paths` / `ids` from `peer_view`)?
+/// claude session id = file stem; codex rollout names end in `-<id>.jsonl`.
+pub(crate) fn held_by_peer(agent: &str, p: &Path, paths: &HashSet<PathBuf>, ids: &HashSet<String>) -> bool {
+    if paths.contains(p) {
+        return true;
+    }
+    match agent {
+        "claude" => p.file_stem().and_then(|s| s.to_str()).is_some_and(|s| ids.contains(s)),
+        "codex" => {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            ids.iter().any(|id| name.ends_with(&format!("-{id}.jsonl")))
+        }
+        _ => false,
+    }
+}
+
+/// ★U3: what the other seats hold, for the ownership proof of `s` — (exclusive, held paths, held session ids).
+/// `exclusive` = no other LIVE seat runs the same agent in the same cwd (claude: also on the same profile directory).
+/// Held = every other seat's registration, tail and pin — an exited seat's conversation is still that seat's
+/// (restore resumes it there), so exited seats count for `held` but not for `exclusive`.
+fn peer_view(
+    s: &Surface,
+    agent: &str,
+    peers: &[Arc<Surface>],
+    tails: &HashMap<u64, TailState>,
+) -> (bool, HashSet<PathBuf>, HashSet<String>) {
+    let canon = |p: String| std::fs::canonicalize(&p).unwrap_or_else(|_| PathBuf::from(p));
+    let my_profile = s.claude_config_dir.lock().unwrap().clone().map(canon);
+    let (mut exclusive, mut paths, mut ids) = (true, HashSet::new(), HashSet::new());
+    for o in peers.iter().filter(|o| o.id != s.id) {
+        if let Some(r) = o.registered_transcript.lock().unwrap().clone() {
+            paths.insert(PathBuf::from(r));
+        }
+        if let Some(t) = tails.get(&o.id) {
+            paths.insert(t.path.clone());
+        }
+        if let Some(id) = o.agent_session_id.lock().unwrap().clone() {
+            ids.insert(id);
+        }
+        let live_same = !o.exited.load(Ordering::Relaxed)
+            && o.cwd == s.cwd
+            && o.agent_meta.lock().unwrap().as_ref().is_some_and(|(a, _)| a == agent);
+        if live_same && (agent != "claude" || o.claude_config_dir.lock().unwrap().clone().map(canon) == my_profile) {
+            exclusive = false;
+        }
+    }
+    (exclusive, paths, ids)
 }
 
 fn read_subdirs_desc(p: &Path) -> Vec<PathBuf> {
@@ -2411,7 +2595,8 @@ pub(crate) fn clear_repin_enabled_from(v: Option<&str>) -> bool {
 /// 재발견 없이 id만 필요한 외부 호출(전용 RPC 등) 대비 진입점.
 #[allow(dead_code)]
 pub(crate) fn discover_session_id(s: &Arc<Surface>, agent: &str, bin: &str) -> Option<String> {
-    let path = discover_session_file(s, agent, bin)?;
+    // ★U3: no peer view here — claude never binds without exclusivity proof; codex binds only on its open fd.
+    let (path, _) = discover_session_file(s, agent, bin, false, &|_| false)?;
     extract_session_id(agent, &path)
 }
 
@@ -3070,7 +3255,7 @@ async fn collect_agy_for(
             }
         }
     }
-    let (agy_pid, _) = find_agent_descendant(s.pid, "agy");
+    let (agy_pid, _, _) = find_agent_descendant(s.pid, "agy");
     let Some(pid) = agy_pid else {
         return Err(best.unwrap_or_else(|| AGY_ERR_NO_PROCESS.into()));
     };
@@ -3463,13 +3648,15 @@ mod tests {
             .find("discover_codex_rollout_lsof")
             .expect("결정론(lsof) 해소기 배선 소실");
         let heur = tail
-            .find("or_else(|| discover_codex_rollout(")
+            .find("discover_codex_owned(")
             .expect("휴리스틱 폴백 배선 소실");
-        assert!(
-            lsof < heur,
-            "휴리스틱이 lsof 보다 먼저 불린다 — 재발견이 낡은 파일을 다시 집는다"
-        );
         assert!(heur < 300, "두 배선이 codex 분기 밖에서 잡혔다(위치 {heur}) — 핀이 헐겁다");
+        assert!(lsof < 300, "lsof 해소기가 codex 분기 밖에서 잡혔다(위치 {lsof})");
+        // ★U3: the fallback moved into discover_codex_owned — there the open fd must still win before any scan.
+        let owned = src.split("fn discover_codex_owned(").nth(1).expect("discover_codex_owned 소실");
+        let fd = owned.find("if let Some(p) = lsof_hit").expect("열린 fd 우선 분기 소실");
+        let scan = owned.find("discover_codex_rollout_in(").expect("휴리스틱 스캔 배선 소실");
+        assert!(fd < scan, "휴리스틱이 lsof 보다 먼저 불린다 — 재발견이 낡은 파일을 다시 집는다");
         // 결정론 해소기가 실제로 lsof 를 부르는지(이름만 그럴듯한 함수 아님).
         let resolver = src
             .split("fn discover_codex_rollout_lsof(")
@@ -6624,5 +6811,294 @@ mod ctx_guard_tests {
         let st = prop_stats();
         assert_eq!(st.v_i3, 0, "{st:?}");
         assert_eq!(st.seeds, 10_000);
+    }
+}
+
+/// ★U3(0.15.3 · rows 8 + 11) ownership-proof binding — every check here is one bar of TICKET-0153-U3 for a claude AND a codex
+/// seat. Fixtures are temp trees with dummy names; mtimes are set explicitly (the rule under test is about time order).
+#[cfg(test)]
+mod u3_binding_tests {
+    use super::*;
+    use std::time::{Duration as StdDuration, UNIX_EPOCH};
+
+    const T0: f64 = 1_900_000_000.0;
+
+    fn tmp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("cys-u3-{tag}-{}-{}", std::process::id(), now_epoch() as u64));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn write_at(p: &Path, body: &str, mtime: f64) {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, body).unwrap();
+        let t = UNIX_EPOCH + StdDuration::from_secs_f64(mtime);
+        std::fs::File::options().write(true).open(p).unwrap().set_modified(t).unwrap();
+    }
+
+    fn none(_: &Path) -> bool {
+        false
+    }
+
+    const CWD: &str = "/w/dev";
+
+    fn claude_file(profile: &Path, id: &str) -> PathBuf {
+        profile.join("projects").join(claude_project_component(CWD)).join(format!("{id}.jsonl"))
+    }
+
+    fn rollout(base: &Path, id: &str, cwd: &str, mtime: f64) -> PathBuf {
+        let p = base.join("2030").join("03").join("17").join(format!("rollout-2030-03-17T00-00-00-{id}.jsonl"));
+        write_at(&p, &format!("{{\"payload\":{{\"id\":\"{id}\",\"cwd\":\"{cwd}\"}}}}\n"), mtime);
+        p
+    }
+
+    // ── BAR 1: ownership proof. RED reproduction: two seats, one cwd, the other seat's file is newer. ──
+
+    #[test]
+    fn u3_bar1_claude_other_seats_newer_file_never_binds() {
+        let home = tmp("b1c");
+        let mine = home.join(".claude");
+        let other = home.join(".claude-2");
+        let a = claude_file(&mine, "aaaaaaaa-0000-0000-0000-000000000001");
+        let b = claude_file(&other, "bbbbbbbb-0000-0000-0000-000000000002");
+        write_at(&a, "{}\n", T0 + 10.0);
+        write_at(&b, "{}\n", T0 + 20.0); // the other seat's file, newer, same cwd, another profile
+        assert_eq!(discover_claude_owned(&mine, CWD, T0, true, &none), Some(a.clone()), "bound to another profile's newer file");
+        // the seat's own file not written yet: the other seat's file still does not bind (unbound, not wrong).
+        std::fs::remove_file(&a).unwrap();
+        assert_eq!(discover_claude_owned(&mine, CWD, T0, true, &none), None, "newest-in-cwd alone bound a foreign file");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn u3_bar1_claude_shared_profile_and_cwd_is_no_proof() {
+        // dept-5 shape: several claude seats on one profile in one cwd — the newest file there may be any of them.
+        let home = tmp("b1s");
+        let mine = home.join(".claude");
+        let a = claude_file(&mine, "aaaaaaaa-0000-0000-0000-000000000003");
+        write_at(&a, "{}\n", T0 + 10.0);
+        assert_eq!(discover_claude_owned(&mine, CWD, T0, false, &none), None, "an ambiguous profile+cwd bound a file");
+        // a file another seat holds never binds, even in the seat's own profile; an older own file written since start does.
+        let b = claude_file(&mine, "bbbbbbbb-0000-0000-0000-000000000004");
+        write_at(&b, "{}\n", T0 + 30.0);
+        let held = |p: &Path| p == b.as_path();
+        assert_eq!(discover_claude_owned(&mine, CWD, T0, true, &held), Some(a.clone()));
+        // a file last written before this seat's agent started is not proof either.
+        assert_eq!(discover_claude_owned(&mine, CWD, T0 + 100.0, true, &held), None);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn u3_bar1_codex_other_seats_newer_rollout_never_binds() {
+        let base = tmp("b1x");
+        let a = rollout(&base, "aaaa0001", CWD, T0 + 10.0);
+        let b = rollout(&base, "bbbb0002", CWD, T0 + 20.0); // another codex seat's rollout, newer, same cwd
+        // another live codex seat shares the cwd and the open-fd evidence is absent: no proof.
+        assert_eq!(discover_codex_owned(None, &base, CWD, T0, false, true, &none), None, "newest-in-cwd alone bound a foreign rollout");
+        // the open fd of this seat's agent is proof, even when another rollout is newer.
+        assert_eq!(discover_codex_owned(Some(a.clone()), &base, CWD, T0, false, true, &none), Some(a.clone()));
+        // sole codex seat in the cwd, Windows (no open-file evidence there): the newest rollout another seat does not hold.
+        let held = |p: &Path| p == b.as_path();
+        assert_eq!(discover_codex_owned(None, &base, CWD, T0, true, false, &held), Some(a.clone()));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn u3_bar1_held_by_peer_names_claude_stems_and_codex_ids() {
+        let paths: HashSet<PathBuf> = [PathBuf::from("/p/projects/-w/reg.jsonl")].into_iter().collect();
+        let ids: HashSet<String> = ["cccccccc-1".to_string(), "0193-abcd".to_string()].into_iter().collect();
+        assert!(held_by_peer("claude", Path::new("/p/projects/-w/reg.jsonl"), &paths, &ids));
+        assert!(held_by_peer("claude", Path::new("/q/projects/-w/cccccccc-1.jsonl"), &paths, &ids));
+        assert!(!held_by_peer("claude", Path::new("/q/projects/-w/dddddddd-2.jsonl"), &paths, &ids));
+        assert!(held_by_peer("codex", Path::new("/s/2030/03/17/rollout-2030-03-17T00-00-00-0193-abcd.jsonl"), &paths, &ids));
+        assert!(!held_by_peer("codex", Path::new("/s/2030/03/17/rollout-2030-03-17T00-00-00-0193-abce.jsonl"), &paths, &ids));
+    }
+
+    // ── BAR 2: no proof = unbound — no context number, and (cys.rs) no unproven resume. ──
+
+    fn snap(agent: &str, source: &str, pct: Option<u8>) -> ObservedUsage {
+        ObservedUsage {
+            agent: agent.into(),
+            ctx_tokens: pct.map(|p| p as u64 * 2_000),
+            ctx_window: Some(200_000),
+            ctx_pct: pct,
+            rate: Vec::new(),
+            source: source.into(),
+            session_file: "/x/other-seat.jsonl".into(),
+            updated_at: T0,
+            rate_observed_at: 0.0,
+            rate_account: None,
+        }
+    }
+
+    #[test]
+    fn u3_bar2_claude_unbound_seat_shows_no_context_number() {
+        for src in ["transcript", "transcript:heuristic", "transcript:heuristic:stale"] {
+            assert!(unbound_snapshot(Some(snap("claude", src, Some(42)))).is_none(), "unbound claude seat kept {src} 42%");
+        }
+        // the agent's own statusline report (usage.report is caller-bound to its own seat) is not a file binding — it stays.
+        assert_eq!(unbound_snapshot(Some(snap("claude", "statusline", Some(42)))).and_then(|u| u.ctx_pct), Some(42));
+        assert!(unbound_snapshot(None).is_none());
+    }
+
+    #[test]
+    fn u3_bar2_codex_unbound_seat_shows_no_context_number() {
+        for src in ["rollout", "rollout:heuristic"] {
+            assert!(unbound_snapshot(Some(snap("codex", src, Some(37)))).is_none(), "unbound codex seat kept {src} 37%");
+        }
+    }
+    /// ★U3-MIN M2 (= the R2 hunk of U3-FIX1 90296d17): on POSIX the agent's open rollout fd is the ONLY codex proof. A sole
+    /// codex seat whose lsof names no rollout stays unbound — no newest-same-cwd fallback (a hand-run codex or another
+    /// daemon's seat in that cwd is invisible to the seat census). Windows keeps the sole-seat rule (LIMIT: no fd evidence).
+    #[test]
+    fn u3min_m2_posix_codex_never_binds_the_newest_rollout_without_its_open_fd() {
+        let base = tmp("m2");
+        let newest = rollout(&base, "cccc0001", CWD, T0 + 30.0);
+        assert_eq!(
+            discover_codex_owned(None, &base, CWD, T0, true, true, &none),
+            None,
+            "POSIX sole codex seat bound the newest same-cwd rollout without its agent's open fd"
+        );
+        assert_eq!(discover_codex_owned(Some(newest.clone()), &base, CWD, T0, true, true, &none), Some(newest.clone()), "the open fd is proof");
+        assert_eq!(discover_codex_owned(None, &base, CWD, T0, true, false, &none), Some(newest.clone()), "Windows sole-seat rule (LIMIT) changed");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+    fn min_daemon(tag: &str) -> Arc<Daemon> {
+        let dir = tmp(&format!("{tag}-d"));
+        Daemon::new(dir.join("cysd.sock"))
+    }
+
+    /// An unregistered claude seat on its own profile whose own-profile file exists (written now, after the seat start).
+    fn min_claude_seat_with_file(d: &Arc<Daemon>, tag: &str, id: &str) -> (Arc<Surface>, PathBuf) {
+        let s = d.create_surface(None, Some("sleep 30".into()), None, Some("u3min".into()), 24, 80).expect("create surface");
+        *s.agent_meta.lock().unwrap() = Some(("claude".into(), "claude".into()));
+        let profile = tmp(tag).join(".claude-min");
+        *s.claude_config_dir.lock().unwrap() = Some(profile.display().to_string());
+        d.surfaces.lock().unwrap().insert(s.id, s.clone());
+        let f = profile.join("projects").join(claude_project_component(&s.cwd)).join(format!("{id}.jsonl"));
+        write_at(&f, "{}\n", now_epoch());
+        (s, f)
+    }
+
+    /// ★U3-MIN M3: a heuristic binding (claude own-profile discovery of an unregistered seat; codex sole seat on Windows)
+    /// shows a number but never writes the resume pin — only the agent's own report (registration) or its open fd does.
+    #[test]
+    fn u3min_m3_a_heuristic_binding_shows_a_number_but_never_writes_a_pin() {
+        let d = min_daemon("m3h");
+        let (s, f) = min_claude_seat_with_file(&d, "m3h", "aaaaaaaa-0000-0000-0000-0000000000a1");
+        let (mut tails, mut attempts) = (HashMap::new(), HashMap::new());
+        collect_for(&d, &s, "claude", "claude", &mut tails, &mut attempts, &[s.clone()]);
+        assert_eq!(tails.get(&s.id).map(|t| (t.path.clone(), t.heuristic)), Some((f.clone(), true)), "fixture: own-profile file not bound");
+        assert_eq!(s.agent_session_id.lock().unwrap().clone(), None, "a heuristic binding wrote the resume pin");
+    }
+
+    /// ★U3-MIN M3: the registered file (the agent's own report) writes the pin when it is empty — as at base.
+    #[test]
+    fn u3min_m3_a_registration_writes_the_empty_pin() {
+        let d = min_daemon("m3r");
+        let id = "aaaaaaaa-0000-0000-0000-0000000000a2";
+        let (s, f) = min_claude_seat_with_file(&d, "m3r", id);
+        *s.registered_transcript.lock().unwrap() = Some(f.display().to_string());
+        let (mut tails, mut attempts) = (HashMap::new(), HashMap::new());
+        collect_for(&d, &s, "claude", "claude", &mut tails, &mut attempts, &[s.clone()]);
+        assert_eq!(s.agent_session_id.lock().unwrap().as_deref(), Some(id), "the registration did not write the empty pin");
+        // a pin is never replaced: a second registered file leaves the first pin.
+        let f2 = f.with_file_name("aaaaaaaa-0000-0000-0000-0000000000a3.jsonl");
+        write_at(&f2, "{}\n", now_epoch());
+        *s.registered_transcript.lock().unwrap() = Some(f2.display().to_string());
+        collect_for(&d, &s, "claude", "claude", &mut tails, &mut attempts, &[s.clone()]);
+        assert_eq!(s.agent_session_id.lock().unwrap().as_deref(), Some(id), "the collector replaced a pin");
+    }
+
+    /// ★U3-MIN INVARIANT (as at base): the collector has exactly ONE pin write and ZERO pin clears, and that one write is
+    /// gated on proof (registration or open fd). Counted over the production part of usage.rs (before `mod tests`).
+    #[test]
+    fn u3min_invariant_one_pin_write_zero_pin_clears() {
+        let src = include_str!("usage.rs");
+        let prod = src.split("\n#[cfg(test)]\nmod tests {").next().expect("production part");
+        let writes = prod.matches("agent_session_id.lock().unwrap() = Some(").count();
+        assert_eq!(writes, 1, "the collector must write the pin in exactly one place (found {writes})");
+        for clear in ["agent_session_id.lock().unwrap() = None", "agent_session_id.lock().unwrap().take()", "*pin = None"] {
+            assert_eq!(prod.matches(clear).count(), 0, "a pin clear in the collector: {clear}");
+        }
+        let body = prod.split("fn collect_for(").nth(1).expect("collect_for");
+        let gate = body.find("if pin_proof && s.agent_session_id.lock().unwrap().is_none() {").expect("the pin write is not gated on proof");
+        let write = body.find("agent_session_id.lock().unwrap() = Some(").expect("pin write");
+        assert!(gate < write && write - gate < 400, "the pin write is not inside the proof gate");
+    }
+    /// ★U3-MIN G-FATAL F2/F3: five claude seats on ONE profile and ONE cwd (dept-5's live shape). Registered (the hook
+    /// fired): each seat binds its own file and pins its own id, so a restore of each resumes its own conversation.
+    /// Unregistered (no hook): no seat is exclusive on that profile + cwd, so none binds and none pins — each shows no
+    /// number and a restore starts it fresh (cys.rs: no id = fresh), never with another seat's id.
+    #[test]
+    fn u3min_f2_five_claude_seats_on_one_profile_and_cwd() {
+        for registered in [true, false] {
+            let d = min_daemon(if registered { "f2r" } else { "f2u" });
+            let profile = tmp(if registered { "f2rp" } else { "f2up" }).join(".claude-shared");
+            let mut seats = Vec::new();
+            for i in 0..5u64 {
+                let s = d.create_surface(None, Some("sleep 30".into()), None, Some("u3min".into()), 24, 80).expect("create surface");
+                *s.agent_meta.lock().unwrap() = Some(("claude".into(), "claude".into()));
+                *s.claude_config_dir.lock().unwrap() = Some(profile.display().to_string());
+                d.surfaces.lock().unwrap().insert(s.id, s.clone());
+                let id = format!("aaaaaaaa-0000-0000-0000-0000000000b{i}");
+                let f = profile.join("projects").join(claude_project_component(&s.cwd)).join(format!("{id}.jsonl"));
+                // later seats' files are newer: newest-in-cwd would hand seat 4's file to everyone.
+                write_at(&f, "{}\n", now_epoch() + i as f64);
+                if registered {
+                    *s.registered_transcript.lock().unwrap() = Some(f.display().to_string());
+                }
+                seats.push((s, id, f));
+            }
+            let peers: Vec<Arc<Surface>> = seats.iter().map(|(s, _, _)| s.clone()).collect();
+            let (mut tails, mut attempts) = (HashMap::new(), HashMap::new());
+            for _tick in 0..2 {
+                for (s, _, _) in &seats {
+                    collect_for(&d, s, "claude", "claude", &mut tails, &mut attempts, &peers);
+                }
+            }
+            for (s, id, f) in &seats {
+                let pin = s.agent_session_id.lock().unwrap().clone();
+                let bound = tails.get(&s.id).map(|t| t.path.clone());
+                if registered {
+                    assert_eq!(bound.as_ref(), Some(f), "registered seat {} not bound to its own file", s.id);
+                    assert_eq!(pin.as_deref(), Some(id.as_str()), "registered seat {} pinned another id", s.id);
+                } else {
+                    assert_eq!(bound, None, "unregistered seat {} bound a file on a shared profile + cwd", s.id);
+                    assert_eq!(pin, None, "unregistered seat {} wrote a pin", s.id);
+                }
+            }
+        }
+    }
+    /// ★U3-MIN-FIX1 F1: the collector clears only the file-derived reading it decided on. A `usage.report` (statusline
+    /// measurement) that lands while the collector clears an unbound seat is kept; with no report the file reading goes.
+    #[test]
+    fn u3minfix1_f1_a_report_landing_during_the_clear_is_kept() {
+        let d = min_daemon("f1");
+        let s = d.create_surface(None, Some("sleep 30".into()), None, Some("u3min".into()), 24, 80).expect("create surface");
+        *s.agent_meta.lock().unwrap() = Some(("claude".into(), "claude".into()));
+        // the collector's own file-derived reading; the seat then has no proven file -> clear_unbound.
+        *s.observed_usage.lock().unwrap() = Some(snap("claude", "transcript", Some(40)));
+        let s2 = s.clone();
+        super::clear_unbound_seam::set(Some(Box::new(move || {
+            *s2.observed_usage.lock().unwrap() = Some(snap("claude", "statusline", Some(55)));
+        })));
+        clear_unbound(&d, &s);
+        super::clear_unbound_seam::set(None);
+        let now = s.observed_usage.lock().unwrap().clone();
+        assert_eq!(
+            now.as_ref().map(|u| (u.source.clone(), u.ctx_pct)),
+            Some(("statusline".to_string(), Some(55))),
+            "the collector wiped a usage.report written during its clear"
+        );
+        // intent kept: with no report, the unbound seat's file-derived reading is cleared.
+        *s.observed_usage.lock().unwrap() = Some(snap("claude", "transcript", Some(40)));
+        clear_unbound(&d, &s);
+        assert!(s.observed_usage.lock().unwrap().is_none(), "an unbound seat kept its file-derived number");
+        // a statusline snapshot is never cleared by the collector.
+        *s.observed_usage.lock().unwrap() = Some(snap("claude", "statusline", Some(60)));
+        clear_unbound(&d, &s);
+        assert_eq!(s.observed_usage.lock().unwrap().as_ref().map(|u| u.ctx_pct), Some(Some(60)), "a statusline report was cleared");
     }
 }
