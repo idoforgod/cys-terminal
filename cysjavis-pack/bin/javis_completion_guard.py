@@ -500,6 +500,78 @@ def _alert_once(sid, kind, evt_type, fields):
     return True
 
 
+# ── U2 (0.15.3, owner defect ledger row 13): open owner orders at a passing completion ─────────────────────────────
+# A task whose completion passes is the moment a seat reports "done". The guard then names the open owner orders of the
+# seat's view (the head: the lane; any other role: the orders typed at its seat) - MARK mode, the guard's existing style for a
+# condition that must be seen but must not stop the seat (SKIPPED_RESOURCE / NO_BLOCK_PASS: a guard.json record + ONE coalesced
+# alert). It never adds a block: exit 2 stays VERIFY_FAIL only (pinned by --self-test) - an open order of OTHER work would
+# otherwise hold every task of the seat. Source = the pack's own ledger beside this file, read only (javis_open_orders
+# open_summary: a count + the newest heads, never the whole list); an unreadable ledger is recorded and alerted as unreadable,
+# never as none. Any failure here is recorded and swallowed - the verdict stays PASS.
+OPEN_ORDERS_MODULE = "javis_open_orders.py"
+OPEN_ORDERS_DEADLINE_S = 3.0   # the ledger read runs in a daemon thread; past this it is recorded 'not read', the hook goes on
+
+
+def _open_orders_pack():
+    return os.environ.get("CYS_PACK_DIR", "").strip() or os.path.dirname(_SELF_DIR)
+
+
+def _mark_open_orders(state, sid, task_id):
+    try:
+        path = os.path.join(_SELF_DIR, OPEN_ORDERS_MODULE)
+        if not os.path.isfile(path):
+            state["open_orders"] = {"state": "absent", "detail": "no %s in this pack" % OPEN_ORDERS_MODULE,
+                                    "checked_at": _now()}
+            return
+        role = _role()
+        box = {}
+
+        def read():
+            try:
+                import importlib.util
+                spec = importlib.util.spec_from_file_location("guard_open_orders", path)
+                m = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(m)
+                box["s"] = m.open_summary(_open_orders_pack(), role)
+                box["mod"] = m
+            except BaseException as e:  # noqa: BLE001 - handed back below as 'unreadable'
+                box["e"] = "%s: %s" % (type(e).__name__, str(e)[:200])
+
+        th = threading.Thread(target=read, daemon=True)   # a stalled read (an evicted file) never holds the Stop hook
+        th.start()
+        th.join(OPEN_ORDERS_DEADLINE_S)
+        if th.is_alive() or "s" not in box:
+            state["open_orders"] = {"state": "unreadable", "checked_at": _now(),
+                                    "detail": box.get("e") or "the ledger was not read within %.0f s" % OPEN_ORDERS_DEADLINE_S}
+            return
+        mod, s = box["mod"], box["s"]
+        rec = {k: s.get(k) for k in ("state", "lane", "view", "open", "claimed", "deferred", "damaged", "problems", "detail")}
+        rec["newest"] = [{k: r.get(k) for k in ("id", "at", "state", "head")} for r in s.get("newest") or []]
+        rec["checked_at"] = _now()
+        state["open_orders"] = rec
+        live = int(s.get("open") or 0) + int(s.get("claimed") or 0)
+        if s.get("state") != "unreadable" and not live and not s.get("damaged"):
+            return
+        sig = hashlib.sha256(json.dumps([s.get("state"), live, s.get("damaged") or 0,
+                                         [r["id"] for r in rec["newest"]]]).encode("utf-8")).hexdigest()[:12]
+        if s.get("state") == "unreadable":
+            head = ("[completion-guard] task=%s verify PASS - the owner-order ledger is NOT READABLE (%s): open owner orders "
+                    "unknown, not none" % (task_id, s.get("detail")))
+        else:
+            head = ("[completion-guard] task=%s verify PASS - %d open owner order(s) in this seat's view: a final report "
+                    "must name them or wait until they are closed" % (task_id, live))
+            if s.get("damaged"):
+                head += " (the ledger is damaged: %d problem(s) - the count may be low)" % s["damaged"]
+        _alert_once(sid, "open-orders-%s-%s" % (re.sub(r"[^\w.-]", "_", str(task_id))[:60], sig), "agent.error",
+                    {"agent": role, "task": task_id, "summary": " | ".join([head] + mod.summary_lines(s)[1:] if
+                                                                         s.get("state") == "ok" else [head])})
+    except _Deadline:
+        raise                      # the guard's own self-deadline goes to its handler (_on_deadline), never swallowed here
+    except Exception as e:  # noqa: BLE001 - a ledger read never changes the verdict
+        state["open_orders"] = {"state": "unreadable", "detail": "%s: %s" % (type(e).__name__, str(e)[:200]),
+                                "checked_at": _now()}
+
+
 # ── E2-1(a): claim 생존 판정 — pid 는 보조 신호, 태스크 레코드 상태가 1차 ──────
 def _claim_liveness(claim, claim_p, task_id):
     """(live: bool, why: str) — claim 이 아직 살아 있는가.
@@ -1641,6 +1713,7 @@ def _hook_main():
     if verdict == "PASS":
         state.update({"block_count": 0, "infra_count": 0, "last_verdict": "PASS",
                       "last_sig": None, "escalated_at": None, "deferred": False})
+        _mark_open_orders(state, sid, task_id)   # U2: the completion passes - name the open owner orders (mark, never block)
         _save_guard_state(state)
         return EXIT_PASS
     if verdict == "INFRA_ERROR":

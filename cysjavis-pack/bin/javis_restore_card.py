@@ -38,6 +38,12 @@ so the card on disk can be older than the work; code knows two facts no card wri
                                                {"id": str, "at": "<UTC stamp>" | epoch, "text" | "first_line": str, "from": str}.
                                                No source: "order ledger not installed - orders after <stamp> are not shown" (the
                                                ledger is unit 14's). The card is never cut to make room for this block.
+  OPEN OWNER ORDERS (lane L, view): N open ...  U2 (0.15.3, owner defect ledger row 13): with NO explicit source (no flag, no env -
+                                               nothing a user must set) the printer reads the pack's own ledger beside it
+                                               (bin/javis_open_orders.py open_summary, read only): the counts of the seat's view
+                                               and the SUMMARY_NEWEST newest open or done-claimed order heads, an order at/after
+                                               the card marked [after this card]; an unreadable ledger is said as NOT READABLE,
+                                               never as none. "not installed" stays only for a pack without that module.
 
 The machine check is WARN only (ruling 5.4): it never stops or slows a clear. What it can decide: the block exists at the top, the
 nine headers are present in order, no section is empty or still the template hint, the size cap, the stamp is newer than the
@@ -125,6 +131,7 @@ ORDERS_TIMEOUT_S = 3      # a ledger command slower than this is cut and said
 ORDERS_ENV_CMD = "CYS_RESTORE_ORDERS_CMD"
 ORDERS_ENV_FILE = "CYS_RESTORE_ORDERS_FILE"
 NO_LEDGER_FMT = "order ledger not installed - orders after %s are not shown"
+LEDGER_MODULE = "javis_open_orders.py"   # U2: the pack's own ledger, read when no explicit source is given
 HOOK_NOTE = ("This is the top block of your own card file, printed whole by the SessionStart hook. Section 3 is your open "
              "work list and section 4 your next action with its assignment source; your directive's start gate still "
              "decides what you may start.")
@@ -1125,6 +1132,43 @@ def _order_first_line(row):
     return ""
 
 
+_LEDGER = {}
+
+
+def _ledger_mod():
+    """U2: the ledger module beside this file, loaded by path once (python -I leaves the script folder off sys.path).
+    None when the pack has no such module - then the old 'not installed' line is printed."""
+    if "mod" not in _LEDGER:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), LEDGER_MODULE)
+        mod = None
+        if os.path.isfile(path):
+            import importlib.util
+            spec = importlib.util.spec_from_file_location("restore_card_open_orders", path)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+        _LEDGER["mod"] = mod
+    return _LEDGER["mod"]
+
+
+def ledger_lines(role, pack, deadline, card_epoch, now):
+    """U2: the seat's open owner orders from the pack's own ledger, or None when the pack has no ledger module. Bounded by the
+    hook deadline; a read that fails or stalls is said in one line, never as 'no open orders'."""
+    try:
+        def summary():
+            mod = _ledger_mod()
+            if mod is None:
+                return None, None
+            return mod, mod.open_summary(pack or pack_dir(), role)
+        mod, s = _bounded(deadline, summary)
+    except NotRead as e:
+        return ["OPEN OWNER ORDERS: NOT READ - the order ledger: %s - open orders are not shown." % e]
+    except Exception as e:  # noqa: BLE001 - the card prints whatever happens to the ledger
+        return ["OPEN OWNER ORDERS: ledger NOT READABLE (%s) - open orders are not shown." % _clean(str(e))[:160]]
+    if mod is None:
+        return None
+    return mod.summary_lines(s, now=now, mark_after=card_epoch)
+
+
 def orders_lines(res, stamp, card_epoch, room):
     """The 'received after this card' block as lines. Orders older than the card are not listed; the list shrinks to fit
     `room` characters (the card is never cut for it) and says how many it left out."""
@@ -1263,8 +1307,11 @@ def hook_text(role, source, pack=None, cwd=None, now=None, sessions=None, cur_pa
     # ORDERS_MIN_ROOM instead of being emptied by the uncut length.
     body_fit = HOOK_CAP - 200 - fixed - 1
     room = body_fit - len(body) if len(body) <= body_fit else ORDERS_MIN_ROOM
+    own = None
+    if res.get("state") == "absent":             # U2: no explicit source -> the pack's own ledger, nothing for a user to set
+        own = ledger_lines(role, pack, deadline, ep, t)
     try:
-        lines += orders_lines(res, stamp, ep, room)
+        lines += own if own is not None else orders_lines(res, stamp, ep, room)
     except Exception as e:  # noqa: BLE001 - R2: the card and the age line print whatever the ledger holds
         lines.append("RECEIVED AFTER THIS CARD: the order block could not be built (%s) - orders after %s are not shown."
                      % (_clean(str(e))[:120], stamp or "an unreadable stamp"))

@@ -1192,7 +1192,7 @@ jobs:
                    test_dept_create_progress \
                    test_capgate_surrogate_deny test_hud_bridge_0144_bootjs \
                    test_evalbox test_step_odds test_brief_lint_materials test_inject_budget test_smart_work_skill \
-                   test_javis_taskgraph test_mgrloop test_javis_review_send test_restore_card test_overseer test_context_invariants test_open_orders test_javis_home test_safeio_s1_restore test_safeio_s1_taskgraph \
+                   test_javis_taskgraph test_mgrloop test_javis_review_send test_restore_card test_overseer test_context_invariants test_open_orders test_u2_owner_orders test_javis_home test_safeio_s1_restore test_safeio_s1_taskgraph \
                    test_rules_13b_placed test_rules_13c_hooks test_rules_13c_pins test_rules_13c_release test_inject_context_size test_mission_harness_filter \
                    test_hud_bridge_0144_specimen test_hud_bridge_0144_unit test_intake_exit_contract test_mission_anomaly_emit test_resource_gate_bg_class test_computer_use_audit; do
             f="cysjavis-pack/bin/tests/$t.py"
@@ -2143,7 +2143,7 @@ jobs:
                    test_dept_create_progress \
                    test_capgate_surrogate_deny test_hud_bridge_0144_bootjs \
                    test_evalbox test_step_odds test_brief_lint_materials test_inject_budget test_smart_work_skill \
-                   test_javis_taskgraph test_mgrloop test_javis_review_send test_restore_card test_overseer test_context_invariants test_open_orders test_javis_home test_safeio_s1_restore test_safeio_s1_taskgraph \
+                   test_javis_taskgraph test_mgrloop test_javis_review_send test_restore_card test_overseer test_context_invariants test_open_orders test_u2_owner_orders test_javis_home test_safeio_s1_restore test_safeio_s1_taskgraph \
                    test_rules_13b_placed test_rules_13c_hooks test_rules_13c_pins test_rules_13c_release test_inject_context_size test_mission_harness_filter \
                    test_hud_bridge_0144_specimen test_hud_bridge_0144_unit test_intake_exit_contract test_mission_anomaly_emit test_resource_gate_bg_class test_computer_use_audit; do
             f="cysjavis-pack/bin/tests/$t.py"

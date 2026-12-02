@@ -714,17 +714,22 @@ def _read_json(path, default):
     return v if isinstance(v, type(default)) else default
 
 
-def _read_jsonl(path):
+def _read_jsonl(path, problems=None):
+    """JSON lines of a store file; a line that is not JSON is skipped. U2: with a `problems` list, each skipped COMPLETE line is
+    named there - a last line without its newline is a write in progress (the appender writes one line per call), not damage."""
     try:
         raw, _size = _read_bytes(path)
     except FileNotFoundError:
         return []
     out = []
-    for ln in raw.decode("utf-8", "replace").split("\n"):
+    parts = raw.decode("utf-8", "replace").split("\n")
+    for i, ln in enumerate(parts):
         if ln.strip():
             try:
                 out.append(json.loads(ln))
             except ValueError:
+                if problems is not None and i < len(parts) - 1:
+                    problems.append("%s line %d is not JSON" % (os.path.basename(path), i + 1))
                 continue
     return out
 
@@ -897,18 +902,31 @@ def verify_chain(pack):
 
 
 # ------------------------------------------------------------------------------------------------ state
-def _load_events(sd):
-    return _read_jsonl(_events_path(sd))
+def _load_events(sd, problems=None):
+    return _read_jsonl(_events_path(sd), problems)
 
 
-def orders(pack):
-    """-> {oid: {...}} every order with its current state (open | claimed | deferred | closed)."""
+def orders(pack, problems=None):
+    """-> {oid: {...}} every order with its current state (open | claimed | deferred | closed).
+    U2: `problems` = a list -> read STRICTLY for a summary: an orders folder that exists but cannot be listed RAISES (it is
+    unreadable, never 'no orders'), and damage that would make the counts low is named in the list (an event line that is not
+    JSON, an order file that is not an order, an order event without its order file). An order file whose event is not written
+    yet is NOT damage: ingest writes the file first, then the event. Without the list nothing changes for the other callers."""
     sd = store_dir(pack)
     od = os.path.join(sd, "orders")
+    # U2 (G-R1 case 1): the event log is read BEFORE the folder is listed. Ingest writes an order file, then its event; so every
+    # event read here has its file in the listing below, and a write landing between the two reads is never 'an event without
+    # its order file' (measured live as 208 false 'damaged' reads of 767 when the folder was listed first). Same result for a
+    # ledger at rest.
+    events = _load_events(sd, problems)
     base = {}
     try:
         names = sorted(os.listdir(od))
+    except FileNotFoundError:
+        names = []
     except OSError:
+        if problems is not None:
+            raise
         names = []
     for name in names:
         if not name.endswith(".json"):
@@ -916,10 +934,14 @@ def orders(pack):
         o = _read_json(os.path.join(od, name), {})
         if o.get("oid"):
             base[o["oid"]] = o
+        elif problems is not None:
+            problems.append("orders/%s is not a readable order" % name)
     out = {}
-    for ev in _load_events(sd):
+    for ev in events:
         oid = ev.get("oid")
         if oid not in base:
+            if problems is not None and ev.get("kind") == "order":
+                problems.append("order event %s has no order file" % oid)
             continue
         k = ev.get("kind")
         if k == "order":
@@ -1805,6 +1827,79 @@ def since_rows(pack, role, since):
                     "state": o["state"]})
     return out
 
+
+
+# ------------------------------------------------------------------------------------------------ U2: summary for the card and guard
+# 0.15.3 U2 (owner defect ledger row 13): a restored seat and the completion guard read the SAME short summary of one role's open
+# orders - a count and the few newest heads, never the whole list (a lane holds 1,100+ open items). READ ONLY: no ingest and no
+# lock (the owner-orders SessionStart hook ingests at the same start; two ingests would only wait on each other).
+SUMMARY_NEWEST = 5        # order heads named by a restore card or the completion guard; the rest is counted
+SUMMARY_HEAD_CAP = 120    # characters of one order head in those views
+_VIEW_BAD = dict.fromkeys([c for c in range(0x80, 0xa0)] + [0x2028, 0x2029, 0x85], " ")
+
+
+def _view_text(s, cap):
+    """One printable line: control characters (C0, DEL, C1, line/paragraph separators) become spaces, cut to `cap`."""
+    return _cut(re.sub(r"\s+", " ", _clean(str(s)).translate(_VIEW_BAD)).strip(), cap)
+
+
+def open_summary(pack, role, newest=SUMMARY_NEWEST):
+    """-> {"state": "ok" | "absent" | "unreadable", "lane", "role", "view", "open", "claimed", "deferred", "newest": [{"id", "t",
+    "at", "state", "head"}], "detail", "cmd"}. `newest` = the open and done-claimed orders, newest first (a deferred or closed
+    order is not named: it was closed with a recorded kind). The head (role master) sees the lane; any other role sees the orders
+    typed at its own seat (the session-start rule). Never raises: a failure is state "unreadable" with the reason."""
+    res = {"state": "ok", "lane": lane_name(pack), "role": role or "", "open": 0, "claimed": 0, "deferred": 0, "newest": [],
+           "detail": "", "cmd": tool_cmd(pack),
+           "view": "the whole lane" if role == HEAD_ROLE else "typed at %s's seat" % (role or "this")}
+    try:
+        sd = store_dir(pack)
+        why = store_problem(sd, ("orders",))
+        if why:
+            return dict(res, state="unreadable", detail=why)
+        if not os.path.isdir(sd):
+            return dict(res, state="absent", detail="%s absent" % sd)
+        probs = []
+        listed = _view(orders(pack, problems=probs), role)
+    except Exception as e:  # noqa: BLE001 - said as unreadable, never as 'no open orders'
+        return dict(res, state="unreadable", detail=_view_text("%s: %s" % (type(e).__name__, e), 200))
+    res["damaged"] = len(probs)
+    res["problems"] = [_view_text(x, 160) for x in probs[:3]]
+    for o in listed:
+        res[o["state"]] += 1
+    live = sorted((o for o in listed if o["state"] in ("open", "claimed")), key=lambda o: (o["at"], o["oid"]), reverse=True)
+    res["newest"] = [{"id": o["oid"], "t": o["at"], "at": iso_utc(o["at"]), "state": o["state"],
+                      "head": _view_text(_disp_first(o), SUMMARY_HEAD_CAP)} for o in live[:max(0, int(newest))]]
+    return res
+
+
+def summary_lines(s, now=None, mark_after=None):
+    """The summary as printed lines (restore card and completion guard). `mark_after` = an epoch: an order at/after it is marked
+    '[after this card]'. Unreadable is said as unreadable - never as none."""
+    now = time.time() if now is None else float(now)
+    cmd = s.get("cmd") or "python3 <pack>/bin/javis_open_orders.py"
+    if s.get("state") == "absent":
+        return ["OPEN OWNER ORDERS: no order ledger in this pack yet (%s) - nothing captured." % s.get("detail")]
+    if s.get("state") != "ok":
+        return ["OPEN OWNER ORDERS: ledger NOT READABLE (%s) - open orders are NOT shown; this is not 'none'. Read: %s open"
+                % (s.get("detail") or "unknown", cmd)]                     # (unchanged: one line, the path once)
+    head = ("OPEN OWNER ORDERS (lane %s, %s): %d open, %d done-claimed, %d deferred."
+            % (s.get("lane"), s.get("view"), s.get("open", 0), s.get("claimed", 0), s.get("deferred", 0)))
+    warn = []
+    if s.get("damaged"):
+        warn = ["WARNING: the order ledger is damaged (%d problem(s); first: %s) - the counts may be low; run the tool's verify."
+                % (s["damaged"], (s.get("problems") or ["?"])[0])]
+    rows = s.get("newest") or []
+    tool = "Tool: %s - open = the full list, show <id> = one order, verify = the event chain." % cmd   # the path once
+    if not rows:
+        return [head] + warn + ([tool] if warn else [])
+    lines = [head + " Newest %d:" % len(rows)] + warn
+    for r in rows:
+        after = " [after this card]" if mark_after is not None and r["t"] >= mark_after else ""
+        lines.append("- %s %s %s ago%s: %s" % (r["id"], _STATE_WORD.get(r["state"], r["state"]), _age(r["t"], now), after,
+                                               r["head"]))
+    more = s.get("open", 0) + s.get("claimed", 0) - len(rows)
+    lines.append(("+%d more. " % more if more > 0 else "") + tool)
+    return lines
 
 # ------------------------------------------------------------------------------------------------ CLI
 def _out(text):

@@ -449,8 +449,9 @@ check("F9 session record not writable: exit 0 and the card is printed", r.return
 os.remove(os.path.join(fp, "round", "_restore_card"))
 
 r = hook({"source": "startup"})
-check("F10 no ledger source: 'order ledger not installed - orders after <stamp> are not shown'",
-      ("order ledger not installed - orders after %s are not shown" % STAMP0) in r.stdout, r.stdout[:600])
+# U2 (0.15.3): with no explicit source the printer reads the pack's own ledger; this pack has none captured yet
+check("F10 no explicit source, no ledger store: 'no order ledger in this pack yet' (U2 - was 'not installed')",
+      "OPEN OWNER ORDERS: no order ledger in this pack yet" in r.stdout and "not installed" not in r.stdout, r.stdout[:600])
 KO = "가나 다라마 바사 아자 차카타 파하가나다라 마바사아자."
 of = os.path.join(ROOT, "f-orders.jsonl")
 rows = [
@@ -545,8 +546,10 @@ def boom(_stamp):
 txt = MOD.hook_text("worker-3", "startup", pack=fp, now=T0 + 60, sessions=[None], cur_path=None, orders=boom)
 check("F23 a crashing ledger reader or a broken session record never loses the card", "F-TAIL-SENTINEL" in txt
       and "order ledger not readable (ledger reader crashed)" in txt and "Earlier session record not found" in txt, txt[:500])
+MOD._LEDGER["mod"] = None                      # U2: a pack WITHOUT bin/javis_open_orders.py keeps the old line
 txt = MOD.hook_text("worker-3", "startup", pack=fp, now=T0 + 60)
-check("F23 hook_text without a ledger reader says 'not installed'", (MOD.NO_LEDGER_FMT % STAMP0) in txt, txt[:400])
+MOD._LEDGER.clear()
+check("F23 hook_text in a pack without the ledger module says 'not installed'", (MOD.NO_LEDGER_FMT % STAMP0) in txt, txt[:400])
 HINT = "only what your transcript shows; an expected event you have not seen is not an item"
 check("F21 template hint in sections 4 and 5 (ADDENDUM-2 c)", HINT in MOD.HINTS[3] and HINT in MOD.HINTS[4]
       and sum(1 for h in MOD.HINTS if HINT in h) == 2, [h[-90:] for h in MOD.HINTS[3:5]])

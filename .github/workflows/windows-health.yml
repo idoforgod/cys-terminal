@@ -1420,6 +1420,7 @@ jobs:
             "test_restore_card.py|runs hooks/restore-card.sh under sh, uses process groups (start_new_session, killpg SIGKILL) and fcntl"
             "test_overseer.py|uses process groups (start_new_session), the pwd module (the passwd home) and symlinks"
             "test_open_orders.py|runs hooks/owner-orders.sh under sh, uses process groups (start_new_session), exec-bit stubs and symlinks"
+            "test_u2_owner_orders.py|puts an exec-bit sh stub (cys) on PATH, makes the ledger unreadable with chmod 0 and links it with os.symlink, and arms the completion guard, which refuses to arm on Windows"
             "test_context_invariants.py|javis_context_fold imports fcntl at module load; the store refuses a non-POSIX platform (exit 9)"
             "ctxstore/run_inherited.py|the store refuses a non-POSIX platform (lane_key exit 9) and needs renameatx_np and clonefileat (macOS)"
             "test_javis_home.py|its action-lock case imports fcntl and its folder cases use symlinks and POSIX modes (the module has Windows paths: msvcrt lock, Known Folder - not measured)"
@@ -1432,7 +1433,7 @@ jobs:
             skipped=$((skipped + 1))
           done
           echo "0.15.2 Windows map: ran=$ran failed=$failed skipped=$skipped"
-          [ $((ran + failed)) -eq 17 ] && [ "$skipped" -eq 8 ] || { echo "::error::Windows map counts changed (run $((ran + failed)) of 17, skipped $skipped of 8)"; exit 1; }
+          [ $((ran + failed)) -eq 17 ] && [ "$skipped" -eq 9 ] || { echo "::error::Windows map counts changed (run $((ran + failed)) of 17, skipped $skipped of 9)"; exit 1; }
           [ "$failed" -eq 0 ]
 
       # WIN-GATE-PROBE (0.15.2): measurement only. The role gate hook under Git Bash with native python: forbidden Write inputs of
