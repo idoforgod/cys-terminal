@@ -427,18 +427,119 @@ def _pack_dir():
 #   치환**이 성립했고, unix 갈래 `"sh %s"` 는 인용이 없어 공백 경로에서 훅이 실행되지 않았다.
 #   규칙: 안전 문자(shlex 의 POSIX 안전 집합)만이면 **그대로**(= 종전·preflight `_cys_hook_cmd`·
 #   Rust `hook_command_for` 와 byte-identical — 세 writer 의 멱등·해제 판정이 그 동일성에 선다),
-#   그 밖은 unix 작은따옴표 리터럴 / windows 큰따옴표 안 이스케이프(`\`·`"`·`$`·백틱).
-#   ★정직: 특수문자 경로에서는 preflight·Rust 가 아직 종전 문자열을 내므로 셋이 갈린다 — 그 두
-#     writer 가 같은 규칙을 채택해야 닫힌다(open item). 그 경로에서 종전 문자열은 어차피
-#     실행되지 않거나(공백) 다른 것을 실행했다(`$(…)`).
-_SH_SAFE_RE = re.compile(r"^[A-Za-z0-9@%+=:,./_-]+$")
+#   그 밖은 unix 작은따옴표 리터럴(`'` 이 든 경로는 큰따옴표 + 이스케이프) / windows 큰따옴표 안
+#   이스케이프(`\`·`"`·`$`·백틱).
+#   0.15.3: preflight `_cys_hook_cmd`·Rust `hook_command_for`·dept_migrate 가 **같은 unix 규칙**을 낸다
+#   (비ASCII 는 sh 에 문자 그대로이므로 무인용 — 종전 배포 문자열 유지). 파리티는 검체가 잰다.
+_SH_SAFE_RE = re.compile(r"(?:[A-Za-z0-9@%+=:,./_-]|[^\x00-\x7f])+")
 
 
 def _sh_word(path):
-    """unix `sh <이것>` — 안전 문자만이면 그대로, 아니면 작은따옴표 리터럴(`'` 은 `'\''`)."""
-    if _SH_SAFE_RE.match(path or ""):
+    """unix `sh <이것>` — 안전 문자(+비ASCII)만이면 그대로, 아니면 한 단어 인용(`'` 없으면 작은따옴표)."""
+    if _SH_SAFE_RE.fullmatch(path or ""):
         return path
-    return "'" + (path or "").replace("'", "'\\''") + "'"
+    if "'" not in (path or ""):
+        return "'" + (path or "") + "'"
+    return '"' + re.sub(r'([\\"$`])', r"\\\1", path) + '"'
+
+
+def _sh_words(command):
+    """The words `sh` runs LITERALLY from a hook command; None where it could expand or run something else. The same
+    rule as preflight `_sh_words` and `src/pack.rs sh_literal_prefix` (the tests share the vectors)."""
+    text = command if isinstance(command, str) else ""
+    words, cur, i, n = [], None, 0, len(text)
+    while i < n:
+        c = text[i]
+        if c in " \t":
+            if cur is not None:
+                words.append(cur)
+                cur = None
+            i += 1
+            continue
+        if (c in "\n\r$`|&;()<>*?[{" or (c == "#" and cur is None)
+                or (c == "~" and (cur is None or cur.endswith(("=", ":"))))):
+            return None
+        cur = cur or ""
+        if c == "'":
+            j = text.find("'", i + 1)
+            if j < 0:
+                return None
+            cur += text[i + 1:j]
+            i = j + 1
+        elif c == '"':
+            i += 1
+            while i < n and text[i] != '"':
+                if text[i] in "$`":
+                    return None
+                if text[i] == "\\" and i + 1 < n and text[i + 1] in '\\"$`\n':
+                    if text[i + 1] == "\n":
+                        return None
+                    i += 1
+                cur += text[i]
+                i += 1
+            if i >= n:
+                return None
+            i += 1
+        elif c == "\\":
+            if i + 1 >= n or text[i + 1] == "\n":
+                return None
+            cur += text[i + 1]
+            i += 2
+        else:
+            cur += c
+            i += 1
+    if cur is not None:
+        words.append(cur)
+    return words
+
+
+def _sh_old_forms(path):
+    """The texts our `sh <path>` hook may be stored as: the 0.15.2 unquoted string, or the path wrapped in double or
+    single quotes. One the shell would not run as exactly that path is rewritten, never counted as registered."""
+    return ("sh " + path, 'sh "%s"' % path, "sh '%s'" % path)
+
+
+def _same_command(have, want):
+    """같은 등록인가 — 바이트 동등, 또는(unix) 셸이 **문자 그대로** `sh <같은 경로>` 로 실행하는 다른 인용(중복 append 방지).
+    확장·치환·글롭이 살아 있는 줄은 토큰이 같아 보여도 같지 않다(0.15.3: 셸은 다른 것을 실행한다)."""
+    have = str(have).strip()
+    if have == want:
+        return True
+    if os.name == "nt":
+        return False
+    words = _sh_words(want)
+    return words is not None and len(words) == 2 and words[0] == "sh" and _sh_words(have) == words
+
+
+def _migrate_old_forms(obj, spec, command, pack):
+    """unix: rewrite an old form of our `sh <pack>/<script>` that the shell would NOT run as that literal path to
+    `command` where it sits (matcher, timeout, order and the other hooks stay). Where this matcher already holds the
+    same command the old object is dropped instead - never a second run. Returns (obj or a rewritten copy, count)."""
+    if os.name == "nt":
+        return obj, 0
+    path = os.path.join(pack, spec["script"])
+    old = [form for form in _sh_old_forms(path) if not _same_command(form, command)]
+    new = copy.deepcopy(obj)
+    arr = _groups(new, spec["event"])
+    blocks = [g for g in arr if isinstance(g, dict) and isinstance(g.get("hooks"), list)]
+    have = {g.get("matcher") or "" for g in blocks for h in g["hooks"]
+            if isinstance(h, dict) and _same_command(h.get("command", ""), command)}
+    count = 0
+    for group in blocks:
+        key, dropped = group.get("matcher") or "", False
+        for h in list(group["hooks"]):
+            if not isinstance(h, dict) or h.get("command") not in old:
+                continue
+            count += 1
+            if key in have:
+                group["hooks"].remove(h)
+                dropped = True
+            else:
+                h["command"] = command
+                have.add(key)
+        if dropped and not group["hooks"]:
+            arr.remove(group)
+    return (new, count) if count else (obj, 0)
 
 
 def _bash_dq_literal(path):
@@ -522,7 +623,7 @@ def _count_registered(obj, event, command):
         if not isinstance(grp, dict):
             continue
         for h in grp.get("hooks") or []:
-            if isinstance(h, dict) and str(h.get("command", "")).strip() == command:
+            if isinstance(h, dict) and _same_command(h.get("command", ""), command):
                 n += 1
     return n
 
@@ -540,7 +641,7 @@ def _registered_timeouts(obj, event, command):
         if not isinstance(grp, dict):
             continue
         for h in grp.get("hooks") or []:
-            if isinstance(h, dict) and str(h.get("command", "")).strip() == command:
+            if isinstance(h, dict) and _same_command(h.get("command", ""), command):
                 out.append(h.get("timeout"))
     return out
 
@@ -553,7 +654,7 @@ def _with_timeout_repaired(obj, spec, command):
         if not isinstance(grp, dict):
             continue
         for h in grp.get("hooks") or []:
-            if isinstance(h, dict) and str(h.get("command", "")).strip() == command:
+            if isinstance(h, dict) and _same_command(h.get("command", ""), command):
                 h["timeout"] = want
     return new
 
@@ -762,12 +863,37 @@ def process(profiles, hook_key, apply_, force_master, pack, out=None,
                 rc = EXIT_TARGET
                 continue
 
+            # 0.15.3: 셸이 그 경로로 실행하지 않을 옛 우리 줄은 '이미 있음'이 아니다 — 제자리에서 바꾼다.
+            moved_obj, moved = _migrate_old_forms(obj, spec, command, pack)
+            if moved:
+                moved_text = _serialize(moved_obj, text)
+                if not apply_:
+                    row["action"] = "WOULD-MIGRATE(%d)" % moved
+                    row["note"] = (row["note"] + " · " if row["note"] else "") + \
+                        "sha256 %s → %s" % (_sha(text)[:12], _sha(moved_text)[:12])
+                    rows.append(row)
+                    continue
+                try:
+                    backup = "%s.bak-guard-%s" % (sp, _now_tag())
+                    shutil.copy2(sp, backup)
+                    _atomic_write(sp, moved_text)
+                except OSError as e:
+                    row["action"] = "ERROR"
+                    row["note"] = "옛 등록 교정을 쓰지 못함(기존 파일 유지): %s" % e
+                    rows.append(row)
+                    rc = EXIT_TARGET
+                    continue
+                obj, text = moved_obj, moved_text
+                row["note"] = (row["note"] + " · " if row["note"] else "") + "옛 등록 교정 · 백업 %s" % backup
+
             n = _count_registered(obj, spec["event"], command)
-            stale = [c for c in _script_registered_any(obj, spec["event"], script_base) if c != command]
+            stale = [c for c in _script_registered_any(obj, spec["event"], script_base)
+                     if not _same_command(c, command)]
             if stale:
-                row["note"] = "다른 경로로 등록된 동일 스크립트 %d건: %s" % (len(stale), "; ".join(stale))
+                row["note"] = (row["note"] + " · " if row["note"] else "") + \
+                    "다른 경로로 등록된 동일 스크립트 %d건: %s" % (len(stale), "; ".join(stale))
             if n >= 1:
-                row["action"] = "ALREADY(%d)" % n
+                row["action"] = "MIGRATED(%d)" % moved if moved else "ALREADY(%d)" % n
                 if n > 1:
                     row["note"] = (row["note"] + " · " if row["note"] else "") + \
                         "중복 등록 %d건 — Stop 체인 %d회 실행(수동 정리 필요·이 도구는 삭제하지 않는다)" % (n, n)

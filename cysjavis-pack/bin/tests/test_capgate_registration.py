@@ -23,9 +23,11 @@
 
 실행: CYS_PACK_DIR="$(mktemp -d)" JAVIS_ROOT="$(mktemp -d)" python3 cysjavis-pack/bin/tests/test_capgate_registration.py
 """
+import io
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import subprocess
@@ -1060,6 +1062,545 @@ class ReflectHookCommandQuoting(_CapgateEnv):
         # ⑦ 훅 명령 문자열(안전 경로 byte-identical · 인용 규칙은 G3 검체가 잰다)
         self.assertEqual(gr._command_str({"script": "hooks/" + pf.CAPGATE_HOOK[0]}, pf.pack_dir()),
                          pf._cys_hook_cmd(pf.CAPGATE_HOOK[0]))
+
+class HookPathQuoting(_CapgateEnv):
+    """0.15.3 HOOK-SPACE: a home / pack path with a space or a quote left every registered hook unable to start
+    (`sh <path>` unquoted, rc 127) while preflight reported PASS. Covers the three Python writers, the in-place
+    migration of the 0.15.2 strings, the start probe behind C08/C28 and the readers of the quoted form."""
+
+    # (pack folder name, must the registered string differ from the 0.15.2 one)
+    SHAPES = (("pack-plain", False), ("pack 홍길동x", True), ("pack홍길동", False), ("pack a b", True),
+              ("pack o'brien", True), ("pack ", True), ("pack$HOME", True), ("pack`touch HS_PROBE`", True),
+              ('pack"q', True), ("pack'$q", True))
+
+    def _use_pack(self, name):
+        self.pack = self.root / name / ".cys-x" / "pack" if name.startswith("far ") else self.root / name / "pack"
+        (self.pack / "directives").mkdir(parents=True, exist_ok=True)
+        (self.pack / "hooks").mkdir(parents=True, exist_ok=True)
+        os.environ["CYS_PACK_DIR"] = str(self.pack)
+        self.directive = self.pack / "directives" / "CSO_DIRECTIVE.md"
+        self.directive.write_text(self.new_directive, encoding="utf-8")
+        for script in sorted({r[1] for r in self._rows()} | {"role-bootstrap-legacy.sh"}):
+            (self.pack / "hooks" / script).write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        return str(self.pack)
+
+    @staticmethod
+    def _rows():
+        return pf.Preflight(fix=False, skips=[])._reconcile_hook_table()
+
+    def _script(self, script):
+        return os.path.join(str(self.pack), "hooks", script)
+
+    def _old(self, script):
+        return "sh " + self._script(script)      # the 0.15.2 string
+
+    def _argv(self, cmd):
+        rec = self.root / "argv.bin"
+        if rec.exists():
+            rec.unlink()
+        prog = "sh() { printf '%%s\\0' \"$@\" > %s; }\n%s\n" % (shlex.quote(str(rec)), cmd)
+        r = subprocess.run(["/bin/bash", "-c", prog], cwd=str(self.root), capture_output=True, text=True,
+                           timeout=30, env={"PATH": str(self.bin), "HOME": str(self.home)})
+        self.assertEqual(r.returncode, 0, "command did not run: %r / %r" % (cmd, r.stderr))
+        body = rec.read_bytes() if rec.exists() else b""
+        return [a.decode("utf-8", "replace") for a in body.split(b"\0")[:-1]]
+
+    def test_every_writer_hands_the_script_to_sh_as_one_word_and_all_agree(self):
+        import javis_dept_migrate as dm
+        for name, changed in self.SHAPES:
+            with self.subTest(pack=name):
+                pack = self._use_pack(name)
+                want = self._script("role-bootstrap.sh")
+                cmd = pf._cys_hook_cmd("role-bootstrap.sh")
+                self.assertEqual(self._argv(cmd), [want], cmd)
+                self.assertEqual(dm._hook_cmd(pack), cmd)
+                self.assertEqual(gr._command_str({"script": "hooks/role-bootstrap.sh"}, pack), cmd)
+                self.assertEqual(cmd != self._old("role-bootstrap.sh"), changed, cmd)
+                self.assertFalse((self.root / "HS_PROBE").exists(), "a substitution ran")
+
+    def test_quoting_vectors_and_product_rows_match_the_rust_writer(self):
+        import javis_dept_migrate as dm
+        # the same vectors are asserted in src/pack.rs `hs_unix_quoting_vectors_match_the_python_writers`
+        for pack, want in (("/p/pack", "sh /p/pack/hooks/role-bootstrap.sh"),
+                           ("/p/홍길동", "sh /p/홍길동/hooks/role-bootstrap.sh"),
+                           ("/p/a b", "sh '/p/a b/hooks/role-bootstrap.sh'"),
+                           ("/p/o'b", 'sh "/p/o\'b/hooks/role-bootstrap.sh"'),
+                           ("/p/o'$`\"b", 'sh "/p/o\'\\$\\`\\"b/hooks/role-bootstrap.sh"')):
+            os.environ["CYS_PACK_DIR"] = pack
+            self.assertEqual(pf._cys_hook_cmd("role-bootstrap.sh"), want)
+            self.assertEqual(dm._hook_cmd(pack), want)
+        source = PACK.parent / "src" / "pack.rs"
+        if not source.is_file():
+            self.skipTest("installed pack: the Rust source is not shipped")
+        body = source.read_text(encoding="utf-8").split("pub const PRODUCT_HOOK_ROWS", 1)
+        self.assertEqual(len(body), 2, "src/pack.rs has no PRODUCT_HOOK_ROWS")
+        rows = re.findall(r'\("([A-Za-z]+)", "([a-z0-9-]+\.sh)"\)', body[1].split("];", 1)[0])
+        self.assertEqual(sorted(rows), sorted((r[0], r[1]) for r in self._rows()))
+
+    def test_windows_form_is_the_0152_string(self):
+        import javis_dept_migrate as dm
+        pack = "C:\\Users\\x\\my o'b\\.cys\\pack"
+        os.environ["CYS_PACK_DIR"] = pack
+        want = 'bash "C:/Users/x/my o\'b/.cys/pack/hooks/role-bootstrap.sh"'
+        with mock.patch.object(os, "name", "nt"):
+            self.assertEqual(pf._cys_hook_cmd("role-bootstrap.sh"), want)
+            self.assertEqual(dm._hook_cmd(pack), want)
+            self.assertEqual(gr._command_str({"script": "hooks/role-bootstrap.sh"}, pack), want)
+
+    def _installed_0152(self, prof=".claude"):
+        """A settings file as 0.15.2 wrote it on this pack, plus the user's own entries."""
+        hooks, n = {}, 0
+        for event, script, _life, _kind, matcher, timeout in self._rows():
+            if event == "statusLine":
+                continue
+            h = {"type": "command", "command": self._old(script)}
+            if timeout is not None:
+                h["timeout"] = timeout
+            entry = {"hooks": [h]}
+            if matcher is not None:
+                entry["matcher"] = matcher
+            hooks.setdefault(event, []).append(entry)
+        hooks["SessionStart"][0]["hooks"].append({"type": "command", "command": "sh /somewhere/mine.sh"})
+        hooks["Stop"].insert(0, {"hooks": [{"type": "command", "command": "echo user-own-hook"}]})
+        hooks["Stop"].append({"hooks": [{"type": "command", "command": self._old("my-own-hook.sh")}]})
+        for entry in hooks["UserPromptSubmit"]:
+            for h in entry["hooks"]:
+                if h["command"] == self._old("role-bootstrap.sh"):     # fixed by hand with double quotes
+                    h["command"] = 'sh "%s"' % self._script("role-bootstrap.sh").replace('"', '\\"').replace(
+                        "$", "\\$").replace("`", "\\`")
+        doc = {"hooks": hooks, "model": "opus",
+               "statusLine": {"type": "command",
+                              "command": "CYS_PREV_STATUSLINE='echo a b' " + self._old("cys-statusline.sh")}}
+        d = self.home / prof
+        d.mkdir(parents=True, exist_ok=True)
+        sp = d / "settings.json"
+        sp.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")
+        return sp, doc
+
+    def _expected_after(self, before):
+        want = json.loads(json.dumps(before))
+        products = {(r[0], r[1]) for r in self._rows()}
+        for event, entries in want["hooks"].items():
+            for entry in entries:
+                for h in entry["hooks"]:
+                    for ev, script in products:
+                        if ev == event and (h["command"] == self._old(script)
+                                            or h["command"].startswith('sh "') and script in h["command"]):
+                            h["command"] = pf._cys_hook_cmd(script)
+        want["statusLine"]["command"] = ("CYS_PREV_STATUSLINE='echo a b' "
+                                         + pf._cys_hook_cmd("cys-statusline.sh"))
+        return want
+
+    def test_update_rewrites_the_old_strings_in_place_only(self):
+        for name in ("pack a b", "far o'brien", "pack$HOME"):
+            with self.subTest(pack=name):
+                self._use_pack(name)
+                sp, before = self._installed_0152()
+                _res, after = self._run_c28(sp, fix=True, status=self.good_status)
+                self.assertEqual(after, self._expected_after(before))
+                again = sp.read_bytes()
+                self._run_c28(sp, fix=True, status=self.good_status)
+                self.assertEqual(sp.read_bytes(), again, "a second run changed the file")
+                self.assertFalse((self.root / "HS_PROBE").exists(), "a substitution ran")
+
+    def test_an_unaffected_path_is_left_byte_for_byte(self):
+        for name in ("pack-plain", "pack홍길동"):
+            with self.subTest(pack=name):
+                self._use_pack(name)
+                sp, _before = self._installed_0152()
+                doc = json.loads(sp.read_text(encoding="utf-8"))
+                p = pf.Preflight(fix=True, skips=[])
+                raw = sp.read_bytes()
+                p._migrate_quoting_pass([str(sp)])
+                self.assertEqual(sp.read_bytes(), raw)
+                self.assertEqual(json.loads(raw.decode("utf-8")), doc)
+
+    def test_check_mode_fails_and_names_a_hook_that_cannot_start(self):
+        for name in ("pack a b", "pack`touch HS_PROBE`"):
+            with self.subTest(pack=name):
+                self._use_pack(name)
+                sp, _doc = self._installed_0152()
+                raw = sp.read_bytes()
+                res, _after = self._run_c28(sp, fix=False, status=self.good_status)
+                self.assertEqual(res["status"], pf.FAIL, res)
+                self.assertIn(self._script("restore-card.sh"), res["detail"])
+                self.assertEqual(sp.read_bytes(), raw, "check mode wrote the file")
+                self.assertFalse((self.root / "HS_PROBE").exists(), "a substitution ran")
+
+    def test_a_registered_hook_whose_script_is_gone_is_a_fail(self):
+        for name in ("pack a b", "pack-plain"):
+            with self.subTest(pack=name):
+                self._use_pack(name)
+                sp, _doc = self._installed_0152()
+                _res, after = self._run_c28(sp, fix=True, status=self.good_status)
+                self.assertNotIn(pf.HOOK_CANNOT_START, _res["detail"], _res)
+                os.remove(self._script("owner-orders.sh"))
+                res, _after = self._run_c28(sp, fix=False, status=self.good_status)
+                self.assertEqual(res["status"], pf.FAIL, res)
+                self.assertIn(pf.HOOK_CANNOT_START, res["detail"])
+                self.assertIn(self._script("owner-orders.sh"), res["detail"])
+
+    def test_a_script_the_ledger_records_as_deleted_is_not_a_start_failure(self):
+        self._use_pack("pack a b")
+        sp, _doc = self._installed_0152()
+        self._run_c28(sp, fix=True, status=self.good_status)
+        os.remove(self._script("owner-orders.sh"))
+        tombs = ({"hooks/owner-orders.sh": "R-1"}, {})
+        with mock.patch.object(pf, "lane_tombstones", return_value=tombs), \
+                mock.patch.object(pf, "lane_lifeline_scripts", return_value=set()):
+            res, _after = self._run_c28(sp, fix=False, status=self.good_status)
+        self.assertNotIn(pf.HOOK_CANNOT_START, res["detail"], res)
+
+    def test_a_failed_migration_write_is_reported_and_keeps_the_old_registration(self):
+        self._use_pack("pack a b")
+        sp, _doc = self._installed_0152()
+        raw = sp.read_bytes()
+        p = pf.Preflight(fix=True, skips=[])
+        with mock.patch.object(pf._lock, "atomic_write_text", side_effect=PermissionError("denied")), \
+                mock.patch.object(pf, "resolve_registration_targets", return_value=([str(sp)], None)):
+            done, errs = p._migrate_quoting_pass([str(sp)])
+            p.c08_hook_registered()                       # the registrar path writes through the same helper
+        self.assertEqual(done, [])
+        self.assertEqual(len(errs), 1, errs)
+        self.assertIn("denied", errs[0])
+        row = [r for r in p.results if r["id"] == "C08.hook-registered"][0]
+        self.assertEqual(row["status"], pf.FAIL, row)
+        self.assertIn("denied", row["detail"])
+        self.assertEqual(sp.read_bytes(), raw)
+
+    def test_c08_does_not_pass_a_session_start_hook_that_cannot_start(self):
+        self._use_pack("pack a b")
+        sp, _doc = self._installed_0152()
+        self._run_c28(sp, fix=True, status=self.good_status)
+        os.remove(self._script("session-start.sh"))
+        p = pf.Preflight(fix=False, skips=[])
+        with mock.patch.object(pf, "resolve_registration_targets", return_value=([str(sp)], None)):
+            p.c08_hook_registered()
+        res = [r for r in p.results if r["id"] == "C08.hook-registered"][0]
+        self.assertEqual(res["status"], pf.FAIL, res)
+        self.assertIn(self._script("session-start.sh"), res["detail"])
+
+    def test_owner_predicate_and_temp_scan_read_the_quoted_form(self):
+        self._use_pack("pack a b")        # no `.cys` in the path: only the pack prefix can claim it
+        prefix = os.path.join(str(self.pack), "hooks") + os.sep
+        cmd = pf._cys_hook_cmd("inject-context.sh")
+        self.assertTrue(pf._hook_entry_is_ours(cmd, "inject-context.sh", prefix), cmd)
+        self.assertFalse(pf._hook_entry_is_ours("sh '/home/u/my tools/hooks/inject-context.sh'",
+                                                "inject-context.sh", prefix))
+        temp = os.path.join(str(self.scratch), "a b", "hooks", "x.sh")
+        sp = self.root / "temp-settings.json"
+        sp.write_text(json.dumps({"hooks": {"Stop": [{"hooks": [
+            {"type": "command", "command": "sh '%s'" % temp}]}]}}), encoding="utf-8")
+        self.assertEqual(pf.Preflight(fix=False, skips=[])._temp_hooks_in(str(sp)), [("Stop", 0, 0)])
+
+    def test_department_backfill_replaces_the_old_string_and_keeps_the_sibling(self):
+        import javis_dept_migrate as dm
+        pack = self._use_pack("pack a b")
+        sp = self.root / "dept-settings.json"
+        sp.write_text(json.dumps({"hooks": {"UserPromptSubmit": [{"hooks": [
+            {"type": "command", "command": self._old("role-bootstrap.sh")},
+            {"type": "command", "command": "sh /somewhere/mine.sh"}]}]}}), encoding="utf-8")
+        action, detail = dm._register_hook(str(sp), dm._hook_cmd(pack), True)
+        self.assertEqual(action, "fixed", detail)
+        got = json.loads(sp.read_text(encoding="utf-8"))["hooks"]["UserPromptSubmit"]
+        self.assertEqual([[h["command"] for h in e["hooks"]] for e in got],
+                         [[dm._hook_cmd(pack), "sh /somewhere/mine.sh"]])
+
+    def test_guard_registrar_counts_another_quoting_of_the_same_command(self):
+        pack = self._use_pack("pack홍길동")
+        cmd = gr._command_str({"script": "hooks/completion-guard.sh"}, pack)
+        old = "sh '%s'" % self._script("completion-guard.sh")      # what 0.15.2 wrote for this path
+        obj = {"hooks": {"Stop": [{"hooks": [{"type": "command", "command": old}]}]}}
+        self.assertEqual(gr._count_registered(obj, "Stop", cmd), 1)
+        self.assertTrue(gr._same_command(old, cmd))
+        self.assertFalse(gr._same_command("sh /a b/x.sh", "sh '/a b/x.sh'"))
+
+
+class HookExpandingLegacy(_CapgateEnv):
+    """0.15.3 HOOK-SPACE FIX1: "already registered" only for a stored command the shell runs as exactly the intended
+    literal path. A line of ours that the shell would expand (or run as something else) is rewritten where it sits,
+    never counted as registered and never left beside the new one."""
+
+    _use_pack = HookPathQuoting._use_pack
+    _rows = staticmethod(HookPathQuoting._rows)
+    _script = HookPathQuoting._script
+    SIBLING = "sh /somewhere/mine.sh"
+    # (pack folder, a folder the shell would reach instead - created with its own scripts)
+    SHAPES = (("pack$HOME", None), ("pack$(touch${IFS}HS_PROBE)", None), ("pack`touch HS_PROBE`", None),
+              ("pack*", "pack!"))
+
+    def _arm(self, name, decoy=None):
+        """Every script (ours and the decoy's) appends its own path to ran.log when it runs."""
+        self._use_pack(name)
+        log = self.root / "ran.log"
+        body = "#!/bin/sh\nprintf '%%s\\n' \"$0\" >> %s\n" % shlex.quote(str(log))
+        roots = [self.pack] + ([self.root / decoy / "pack"] if decoy else [])
+        for root in roots:
+            (root / "hooks").mkdir(parents=True, exist_ok=True)
+            for script in {r[1] for r in self._rows()}:
+                (root / "hooks" / script).write_text(body, encoding="utf-8")
+        return str(self.pack)
+
+    def _forms(self, script):
+        return ("sh " + self._script(script), 'sh "%s"' % self._script(script))
+
+    def _really_run(self, cmd):
+        """(rc, scripts that ran, was the probe file created) for `cmd` in the real /bin/sh."""
+        log, probe = self.root / "ran.log", self.root / "HS_PROBE"
+        for f in (log, probe):
+            if f.exists():
+                f.unlink()
+        r = subprocess.run(["/bin/sh", "-c", cmd], cwd=str(self.root), capture_output=True, text=True, timeout=30,
+                           env={"PATH": "/bin:/usr/bin", "HOME": str(self.home)})
+        ran = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+        made = probe.exists()
+        if made:
+            probe.unlink()
+        return r.returncode, ran, made
+
+    def _is_literal(self, cmd, script):
+        return self._really_run(cmd) == (0, [self._script(script)], False)
+
+    def _ours(self, doc, script):
+        return [h["command"] for e in doc.get("hooks", {}).values() for g in e for h in g["hooks"]
+                if script in h["command"]]
+
+    # ── the guard registrar ──
+    def _registrar(self, old, apply=True, extra=None):
+        spec = gr.HOOKS["capgate"]
+        profile = self.home / ".claude-1"
+        profile.mkdir(exist_ok=True)
+        sp = profile / "settings.json"
+        group = {"hooks": [{"type": "command", "command": old, "timeout": spec["timeout"]},
+                           {"type": "command", "command": self.SIBLING}]}
+        doc = {"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "echo k"}]},
+                                        group] + (extra or [])}}
+        sp.write_text(json.dumps(doc), encoding="utf-8")
+        before = sp.read_bytes()
+        rc, rows, want, _spec = gr.process([str(profile)], "capgate", apply, False, str(self.pack), out=io.StringIO(),
+                                           table_source="hardcoded", eligibility=lambda _: (True, "fixture"))
+        return rc, rows, want, sp, doc, before
+
+    def test_registrar_replaces_a_line_the_shell_would_expand_where_it_sits(self):
+        script = os.path.basename(gr.HOOKS["capgate"]["script"])
+        for name, decoy in self.SHAPES:
+            for form in (0, 1):
+                with self.subTest(pack=name, form=form):
+                    self._arm(name, decoy)
+                    old = self._forms(script)[form]
+                    literal = self._is_literal(old, script)
+                    rc, rows, want, sp, doc, before = self._registrar(old)
+                    after = json.loads(sp.read_text(encoding="utf-8"))
+                    self.assertEqual(rc, 0, rows)
+                    if literal:      # a quoted glob: the shell runs exactly our script - already registered
+                        self.assertEqual(rows[0]["action"], "ALREADY(1)", rows)
+                        self.assertEqual(sp.read_bytes(), before)
+                        continue
+                    self.assertEqual(rows[0]["action"], "MIGRATED(1)", rows)
+                    expected = json.loads(json.dumps(doc))
+                    expected["hooks"]["PreToolUse"][1]["hooks"][0]["command"] = want
+                    self.assertEqual(after, expected)
+                    self.assertEqual(self._really_run(self._ours(after, script)[0]),
+                                     (0, [self._script(script)], False))
+                    again = sp.read_bytes()
+                    gr.process([str(self.home / ".claude-1")], "capgate", True, False, str(self.pack),
+                               out=io.StringIO(), table_source="hardcoded", eligibility=lambda _: (True, "fixture"))
+                    self.assertEqual(sp.read_bytes(), again, "a second run changed the file")
+
+    def test_registrar_dry_run_and_a_line_beside_the_current_one(self):
+        script = os.path.basename(gr.HOOKS["capgate"]["script"])
+        self._arm("pack$HOME")
+        old = self._forms(script)[0]
+        rc, rows, want, sp, _doc, before = self._registrar(old, apply=False)
+        self.assertEqual(rows[0]["action"], "WOULD-MIGRATE(1)", rows)
+        self.assertEqual(sp.read_bytes(), before)
+        current = {"hooks": [{"type": "command", "command": want, "timeout": gr.HOOKS["capgate"]["timeout"]}]}
+        rc, rows, want, sp, _doc, _before = self._registrar(old, extra=[current])
+        after = json.loads(sp.read_text(encoding="utf-8"))
+        self.assertEqual(self._ours(after, script), [want], after)
+        self.assertEqual(after["hooks"]["PreToolUse"][1]["hooks"], [{"type": "command", "command": self.SIBLING}])
+
+    def test_registrar_a_write_that_fails_keeps_the_file_and_says_error(self):
+        script = os.path.basename(gr.HOOKS["capgate"]["script"])
+        self._arm("pack$HOME")
+        with mock.patch.object(gr, "_atomic_write", side_effect=PermissionError("denied")):
+            rc, rows, _want, sp, _doc, before = self._registrar(self._forms(script)[0])
+        self.assertNotEqual(rc, 0, rows)
+        self.assertEqual(rows[0]["action"], "ERROR", rows)
+        self.assertIn("denied", rows[0]["note"])
+        self.assertEqual(sp.read_bytes(), before)
+
+    # ── preflight ──
+    def _settings_with(self, form, extra_current=False):
+        hooks = {}
+        for event, script, _life, _kind, matcher, timeout in self._rows():
+            if event == "statusLine":
+                continue
+            h = {"type": "command", "command": self._forms(script)[form]}
+            if timeout is not None:
+                h["timeout"] = timeout
+            entry = {"hooks": [h, {"type": "command", "command": self.SIBLING}]}
+            if matcher is not None:
+                entry["matcher"] = matcher
+            hooks.setdefault(event, []).append(entry)
+            if extra_current:
+                cur = dict(h, command=pf._cys_hook_cmd(script))
+                other = {"hooks": [cur]}
+                if matcher is not None:
+                    other["matcher"] = matcher
+                hooks[event].append(other)
+        line = "CYS_PREV_STATUSLINE='echo a b' " + self._forms("cys-statusline.sh")[form]
+        doc = {"hooks": hooks, "statusLine": {"type": "command", "command": line}}
+        d = self.home / ".claude"
+        d.mkdir(parents=True, exist_ok=True)
+        sp = d / "settings.json"
+        sp.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")
+        return sp, doc
+
+    def test_preflight_fails_then_rewrites_a_line_the_shell_would_expand(self):
+        for name, decoy in self.SHAPES:
+            for form in (0, 1):
+                for beside in (False, True):
+                    with self.subTest(pack=name, form=form, beside=beside):
+                        self._arm(name, decoy)
+                        if self._is_literal(self._forms("restore-card.sh")[form], "restore-card.sh"):
+                            continue
+                        sp, before = self._settings_with(form, beside)
+                        raw = sp.read_bytes()
+                        res, _ = self._run_c28(sp, fix=False, status=self.good_status)
+                        self.assertEqual(res["status"], pf.FAIL, res)
+                        self.assertIn(pf.HOOK_CANNOT_START, res["detail"])
+                        self.assertEqual(sp.read_bytes(), raw, "check mode wrote")
+                        self.assertFalse((self.root / "HS_PROBE").exists(), "a substitution ran")
+                        p = pf.Preflight(fix=False, skips=[])
+                        self.assertFalse(p._statusline_registered(str(sp)))
+                        self.assertEqual(p._reg_state(str(sp), "SessionStart", "restore-card.sh", "event",
+                                                      "registered"), "unregistered")
+                        self.assertEqual(p._reg_state(str(sp), "SessionStart", "restore-card.sh", "event",
+                                                      "unregistered"), "registered")
+                        _res, after = self._run_c28(sp, fix=True, status=self.good_status)
+                        for _ev, script, *_r in self._rows():
+                            if _ev == "statusLine":
+                                continue
+                            mine = [c for c in self._ours(after, script)]
+                            want = pf._cys_hook_cmd(script)
+                            self.assertEqual(set(mine), {want} if mine else set(), (script, mine))
+                        for event, entries in before["hooks"].items():
+                            siblings = [h for g in after["hooks"][event] for h in g["hooks"]
+                                        if h["command"] == self.SIBLING]
+                            self.assertEqual(len(siblings), len(entries) if not beside else len(entries) // 2, event)
+                        with mock.patch.object(pf, "resolve_registration_targets", return_value=([str(sp)], None)):
+                            p = pf.Preflight(fix=True, skips=[])
+                            p.c32_statusline()
+                        line = json.loads(sp.read_text(encoding="utf-8"))["statusLine"]["command"]
+                        self.assertEqual(line, "CYS_PREV_STATUSLINE='echo a b' " + pf._cys_hook_cmd("cys-statusline.sh"))
+
+    def test_reconcile_never_says_registered_for_an_expanding_line_it_could_not_rewrite(self):
+        self._arm("pack$HOME")
+        sp, _doc = self._settings_with(0)
+        raw = sp.read_bytes()
+        with mock.patch.object(pf, "resolve_registration_targets", return_value=([str(sp)], None)), \
+                mock.patch.object(pf, "_settings_rmw", return_value="denied"), \
+                mock.patch.object(pf.Preflight, "_capgate_gate", return_value=(pf.CAPGATE_ON, "fixture")):
+            dry = pf.Preflight(fix=True, skips=[]).reconcile_hooks(True)
+            live = pf.Preflight(fix=True, skips=[]).reconcile_hooks(False)
+        for report in (dry, live):
+            wanted = [r for r in report["hooks"] if r["desired"] == "registered"]
+            self.assertTrue(wanted)
+            self.assertEqual([(r["event"], r["script"]) for r in wanted
+                              if r["targets"][0]["state"] == "registered"], [])
+        self.assertTrue(live["errors"])
+        self.assertEqual(sp.read_bytes(), raw)
+
+    # ── the department backfill ──
+    def test_department_backfill_removes_an_expanding_line_even_beside_the_current_one(self):
+        import javis_dept_migrate as dm
+        for name, decoy in self.SHAPES:
+            for form in (0, 1):
+                with self.subTest(pack=name, form=form):
+                    pack = self._arm(name, decoy)
+                    old = self._forms("role-bootstrap.sh")[form]
+                    if self._is_literal(old, "role-bootstrap.sh"):
+                        continue
+                    new = dm._hook_cmd(pack)
+                    sp = self.root / "dept-settings.json"
+                    sibling = {"type": "command", "command": self.SIBLING}
+                    sp.write_text(json.dumps({"hooks": {"UserPromptSubmit": [
+                        {"hooks": [{"type": "command", "command": old}, sibling]},
+                        {"hooks": [{"type": "command", "command": new}]}]}}), encoding="utf-8")
+                    action, detail = dm._register_hook(str(sp), new, True)
+                    self.assertEqual(action, "fixed", detail)
+                    got = json.loads(sp.read_text(encoding="utf-8"))["hooks"]["UserPromptSubmit"]
+                    self.assertEqual([[h["command"] for h in e["hooks"]] for e in got], [[self.SIBLING], [new]])
+
+    def test_department_backfill_a_write_that_fails_is_an_error_and_keeps_the_file(self):
+        import javis_dept_migrate as dm
+        pack = self._arm("pack$HOME")
+        sp = self.root / "dept-settings.json"
+        sp.write_text(json.dumps({"hooks": {"UserPromptSubmit": [{"hooks": [
+            {"type": "command", "command": self._forms("role-bootstrap.sh")[0]}]}]}}), encoding="utf-8")
+        raw = sp.read_bytes()
+        with mock.patch.object(dm.os, "replace", side_effect=PermissionError("denied")):
+            action, detail = dm._register_hook(str(sp), dm._hook_cmd(pack), True)
+        self.assertEqual(action, "error", detail)
+        self.assertIn("denied", detail)
+        self.assertEqual(sp.read_bytes(), raw)
+
+    # ── three more shapes that could compare equal but run differently (G-R1) ──
+    def test_tilde_backslash_and_double_quoted_dollar_lines_are_rewritten(self):
+        script = os.path.basename(gr.HOOKS["capgate"]["script"])
+        cases = (("tilde", "~/pack", None, 0), ("backslash-space", "a\\ b", "a b", 0),
+                 ("trailing-backslash", "x\\", "x", 0), ("double-quoted-dollar", "q$HOME", None, 1))
+        for label, name, decoy, form in cases:
+            with self.subTest(case=label):
+                if label == "tilde":
+                    pack = "~/pack"                       # a folder literally named "~" under the working folder
+                    self._use_pack("~")
+                    os.environ["CYS_PACK_DIR"] = pack
+                    self.pack = Path(pack)
+                    log = self.root / "ran.log"
+                    body = "#!/bin/sh\nprintf '%%s\\n' \"$0\" >> %s\n" % shlex.quote(str(log))
+                    for d in (self.root / "~" / "pack" / "hooks", self.home / "pack" / "hooks"):
+                        d.mkdir(parents=True, exist_ok=True)
+                        (d / script).write_text(body, encoding="utf-8")
+                else:
+                    self._arm(name, decoy)
+                old = self._forms(script)[form]
+                before_run = self._really_run(old)
+                self.assertNotEqual(before_run, (0, [self._script(script)], False), "the shape runs the intended file")
+                rc, rows, want, sp, _doc, _b = self._registrar(old)
+                self.assertEqual(rows[0]["action"], "MIGRATED(1)", (rows, before_run))
+                after = json.loads(sp.read_text(encoding="utf-8"))
+                self.assertEqual(self._ours(after, script), [want])
+                self.assertEqual(self._really_run(want), (0, [self._script(script)], False), want)
+
+    # ── one reader of words, three copies ──
+    WORDS = (("sh /p/a.sh", ["sh", "/p/a.sh"]), ("sh '/p/a b.sh'", ["sh", "/p/a b.sh"]),
+             ('sh "/p/\\$x/a.sh"', ["sh", "/p/$x/a.sh"]), ('sh "/p/$x/a.sh"', None), ("sh /p/$x/a.sh", None),
+             ("sh /p/`x`/a.sh", None), ('sh "/p/`x`/a.sh"', None), ("sh /p/pack*/a.sh", None),
+             ("sh /p/pa?k/a.sh", None), ("sh /p/[ab]/a.sh", None), ('sh "/p/pack*/a.sh"', ["sh", "/p/pack*/a.sh"]),
+             ("sh ~/a.sh", None), ("sh /p/~/a.sh", ["sh", "/p/~/a.sh"]), ("X=~/y sh /p/a.sh", None),
+             ("sh /p/{a,b}/a.sh", None), ("sh /p/a.sh;x", None), ("sh /p/a.sh\nx", None), ("sh /p/a.sh\\", None),
+             ("sh /p/a\\ b.sh", ["sh", "/p/a b.sh"]), ("sh /p/a.sh #c", None), ("sh /p/a#c.sh", ["sh", "/p/a#c.sh"]),
+             ("CYS_PREV_STATUSLINE='echo a b' sh /p/a.sh", ["CYS_PREV_STATUSLINE=echo a b", "sh", "/p/a.sh"]))
+
+    def test_the_three_word_readers_agree_on_what_the_shell_runs_literally(self):
+        import javis_dept_migrate as dm
+        for command, want in self.WORDS:
+            with self.subTest(command=command):
+                for mod in (pf, gr, dm):
+                    self.assertEqual(mod._sh_words(command), want, mod.__name__)
+
+    def test_windows_comparison_and_migration_are_unchanged(self):
+        quoted = 'bash "C:/Users/x/my pack$HOME/hooks/role-capability-gate.sh"'
+        bare = "bash C:/Users/x/my pack$HOME/hooks/role-capability-gate.sh"
+        obj = {"hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": bare}]}]}}
+        with mock.patch.object(os, "name", "nt"):
+            self.assertTrue(gr._same_command(quoted, quoted))
+            self.assertFalse(gr._same_command(bare, quoted))
+            new, n = gr._migrate_old_forms(obj, gr.HOOKS["capgate"], quoted, "C:/Users/x/my pack$HOME")
+            self.assertEqual((new, n), (obj, 0))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

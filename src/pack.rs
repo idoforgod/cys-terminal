@@ -602,6 +602,239 @@ pub fn declared_timeout_for(h: &DesiredHook) -> Option<u64> {
     }
 }
 
+/// unix `sh <이것>` — 경로를 **셸의 한 단어(문자 그대로)** 로 적는다. 셸이 달리 읽는 문자가 없으면(안전 ASCII + 비ASCII)
+/// 그대로(= 0.15.2 문자열), 그 밖은 작은따옴표, `'` 이 든 경로만 큰따옴표 + `\ " $ \`` 이스케이프(경로 문자열이 명령 안에
+/// 그대로 읽혀 부분 문자열로 소유를 재는 판독기들이 계속 맞는다).
+/// ★0.15.3: 종전 무인용 문자열은 HOME·팩 경로에 공백이 있으면 등록 훅 전부가 rc 127(능력 게이트 무동작)이었다.
+/// 파이썬 미러 = `javis_preflight._sh_word` · `javis_guard_register._sh_word` · `javis_dept_migrate._sh_word`(검체가 대조).
+pub fn sh_word(path: &str) -> String {
+    let bare = |c: char| !c.is_ascii() || c.is_ascii_alphanumeric() || "@%+=:,./_-".contains(c);
+    if !path.is_empty() && path.chars().all(bare) {
+        return path.to_string();
+    }
+    if !path.contains('\'') {
+        return format!("'{path}'");
+    }
+    let mut out = String::from("\"");
+    for c in path.chars() {
+        if matches!(c, '\\' | '"' | '$' | '`') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('"');
+    out
+}
+
+/// unix: the words `sh` runs LITERALLY from the start of a hook command (quotes and backslashes honoured; nothing run),
+/// and whether that is the whole command. Reading stops before anything the shell could turn into something else: an
+/// expansion (`$`, backquote, glob `* ? [`, brace, tilde), an operator, a redirection, a comment, a newline or an
+/// unclosed quote. The same rule as the python `_sh_words` (preflight, guard registrar, department backfill; the tests
+/// share the vectors).
+pub fn sh_literal_prefix(cmd: &str) -> (Vec<String>, bool) {
+    let cs: Vec<char> = cmd.chars().collect();
+    let n = cs.len();
+    let mut words: Vec<String> = Vec::new();
+    let mut cur: Option<String> = None;
+    let mut i = 0;
+    while i < n {
+        let c = cs[i];
+        if c == ' ' || c == '\t' {
+            if let Some(w) = cur.take() {
+                words.push(w);
+            }
+            i += 1;
+            continue;
+        }
+        let tilde = c == '~' && cur.as_ref().map_or(true, |w| w.ends_with(['=', ':']));
+        if "\n\r$`|&;()<>*?[{".contains(c) || (c == '#' && cur.is_none()) || tilde {
+            return (words, false);
+        }
+        let w = cur.get_or_insert_with(String::new);
+        match c {
+            '\'' => {
+                let Some(len) = cs[i + 1..].iter().position(|&x| x == '\'') else {
+                    return (words, false);
+                };
+                w.extend(&cs[i + 1..i + 1 + len]);
+                i += len + 2;
+            }
+            '"' => {
+                i += 1;
+                loop {
+                    match cs.get(i) {
+                        None | Some('$') | Some('`') => return (words, false),
+                        Some('"') => break,
+                        Some('\\') if matches!(cs.get(i + 1), Some('\\' | '"' | '$' | '`' | '\n')) => {
+                            if cs[i + 1] == '\n' {
+                                return (words, false);
+                            }
+                            w.push(cs[i + 1]);
+                            i += 2;
+                        }
+                        Some(&x) => {
+                            w.push(x);
+                            i += 1;
+                        }
+                    }
+                }
+                i += 1;
+            }
+            '\\' => match cs.get(i + 1) {
+                None | Some('\n') => return (words, false),
+                Some(&x) => {
+                    w.push(x);
+                    i += 2;
+                }
+            },
+            x => {
+                w.push(x);
+                i += 1;
+            }
+        }
+    }
+    if let Some(w) = cur {
+        words.push(w);
+    }
+    (words, true)
+}
+
+/// unix: all words of a hook command the shell runs literally; `None` where it could expand or run something else.
+pub fn sh_literal_words(cmd: &str) -> Option<Vec<String>> {
+    let (words, whole) = sh_literal_prefix(cmd);
+    whole.then_some(words)
+}
+
+/// The texts our `sh <path>` hook may be stored as: the 0.15.2 unquoted string, or the path wrapped in double or single
+/// quotes. One the shell would not run as exactly that path is rewritten, never counted as registered.
+fn sh_old_forms(path: &str) -> [String; 3] {
+    [format!("sh {path}"), format!("sh \"{path}\""), format!("sh '{path}'")]
+}
+
+/// 제품이 등록하는 (이벤트, 스크립트) 전부 — preflight `_reconcile_hook_table` 의 미러(`statusLine` = 그 칸 하나).
+/// 제자리 교정([`requote_legacy_hook_commands`])은 **이 자리의 우리 등록만** 만진다. 파리티는
+/// `bin/tests/test_capgate_registration.py` 가 이 상수를 읽어 대조한다.
+pub const PRODUCT_HOOK_ROWS: [(&str, &str); 24] = [
+    ("SessionStart", "session-start.sh"),
+    ("statusLine", "cys-statusline.sh"),
+    ("PreToolUse", "cys-hook.sh"),
+    ("PostToolUse", "cys-hook.sh"),
+    ("PermissionRequest", "cys-hook.sh"),
+    ("SessionStart", "restore-card.sh"),
+    ("SessionStart", "owner-orders.sh"),
+    ("UserPromptSubmit", "owner-orders.sh"),
+    ("Stop", "owner-orders.sh"),
+    ("SessionStart", "inject-context.sh"),
+    ("SessionStart", "inject-work-map.sh"),
+    ("PreCompact", "save-state.sh"),
+    ("Stop", "save-state.sh"),
+    ("Stop", "reflect-scan.sh"),
+    ("SessionEnd", "reflect-scan.sh"),
+    ("PostToolUse", "commit-memory-nudge.sh"),
+    ("UserPromptSubmit", "role-bootstrap.sh"),
+    ("PostToolUse", "pack-guard.sh"),
+    ("PreToolUse", "role-capability-gate.sh"),
+    ("PreToolUse", "appbuild-gate.sh"),
+    ("PreToolUse", "grill-gate.sh"),
+    ("PostToolUse", "grill-count.sh"),
+    ("PreToolUse", "grill-arm.sh"),
+    ("Stop", "grill-stop.sh"),
+];
+
+/// ★0.15.3 제자리 교정(unix 전용 · 순수) — 팩 경로에 인용이 필요한 설치에서, 우리 등록 중 **`sh <팩>/hooks/<스크립트>`**
+/// ([`sh_old_forms`] 의 글자 그대로 — 셸이 확장할 꼴 포함 — 또는 같은 두 문자 단어를 다르게 인용한 것 · statusline 은
+/// `CYS_PREV_STATUSLINE=…` 뒤 포함)를
+/// 오늘의 문자열로 바꾼다. 위치·matcher·timeout·다른 훅은 그대로이고, 같은 matcher 에 이미 오늘의 문자열이 있으면 옛
+/// 객체만 뺀다(한 훅 2회 발화 금지). 인용이 필요 없는 경로·Windows·사용자 훅은 아무것도 바뀌지 않는다.
+/// 반환: 바뀐 항목 라벨(빈 벡터 = 무변경).
+pub fn requote_legacy_hook_commands(root: &mut serde_json::Value, pack_dir: &Path) -> Vec<String> {
+    let mut changed = Vec::new();
+    if cfg!(windows) {
+        return changed;
+    }
+    for (event, script) in PRODUCT_HOOK_ROWS {
+        let desired = hook_command_for(pack_dir, script);
+        let path = pack_dir.join("hooks").join(script).display().to_string();
+        let legacy = format!("sh {path}");
+        if desired == legacy {
+            continue;
+        }
+        let forms = sh_old_forms(&path);
+        let is_old = |c: &str| {
+            c != desired
+                && (forms.iter().any(|f| f == c)
+                    || sh_literal_words(c).is_some_and(|w| matches!(w.as_slice(), [i, p] if i == "sh" && *p == path)))
+        };
+        let label = format!("{event}←{script} (경로 인용 교정)");
+        if event == "statusLine" {
+            let Some(slot) = root.get_mut("statusLine").and_then(|s| s.get_mut("command")) else {
+                continue;
+            };
+            let new = slot.as_str().and_then(|c| {
+                if is_old(c) {
+                    Some(desired.clone())
+                } else if c.starts_with("CYS_PREV_STATUSLINE=") && !c.ends_with(&format!(" {desired}")) {
+                    forms
+                        .iter()
+                        .find(|f| c.ends_with(&format!(" {f}")))
+                        .map(|f| format!("{}{desired}", &c[..c.len() - f.len()]))
+                } else {
+                    None
+                }
+            });
+            if let Some(n) = new {
+                *slot = serde_json::Value::String(n);
+                changed.push(label);
+            }
+            continue;
+        }
+        let Some(arr) =
+            root.get_mut("hooks").and_then(|h| h.get_mut(event)).and_then(|v| v.as_array_mut())
+        else {
+            continue;
+        };
+        let matcher = |e: &serde_json::Value| {
+            e.get("matcher").and_then(|m| m.as_str()).unwrap_or("").to_string()
+        };
+        // 오늘의 문자열이 이미 실려 있는 matcher
+        let mut have: std::collections::HashSet<String> = arr
+            .iter()
+            .filter(|e| {
+                e.get("hooks").and_then(|h| h.as_array()).is_some_and(|hs| {
+                    hs.iter().any(|h| h.get("command").and_then(|c| c.as_str()) == Some(desired.as_str()))
+                })
+            })
+            .map(matcher)
+            .collect();
+        let mut emptied = Vec::new();
+        for (at, entry) in arr.iter_mut().enumerate() {
+            let key = matcher(entry);
+            let Some(hs) = entry.get_mut("hooks").and_then(|v| v.as_array_mut()) else {
+                continue;
+            };
+            let before = hs.len();
+            hs.retain_mut(|h| {
+                if !h.get("command").and_then(|c| c.as_str()).is_some_and(&is_old) {
+                    return true;
+                }
+                changed.push(label.clone());
+                if !have.insert(key.clone()) {
+                    return false;
+                }
+                h["command"] = serde_json::Value::String(desired.clone());
+                true
+            });
+            if before > 0 && hs.is_empty() {
+                emptied.push(at);
+            }
+        }
+        for at in emptied.into_iter().rev() {
+            arr.remove(at);
+        }
+    }
+    changed
+}
+
 /// hook 등록 명령 문자열(단일 OS 규약) — `session_start_hook_command`·
 /// `role_bootstrap_hook_command`의 일반화. `javis_preflight._cys_hook_cmd(script)`와
 /// **byte-identical**이어야 한다(두 writer가 같은 문자열을 내야 중복 append 0·matcher 일치).
@@ -610,7 +843,7 @@ pub fn hook_command_for(pack_dir: &Path, script: &str) -> String {
     if cfg!(windows) {
         format!("bash \"{}\"", path.display().to_string().replace('\\', "/"))
     } else {
-        format!("sh {}", path.display())
+        format!("sh {}", sh_word(&path.display().to_string()))
     }
 }
 
@@ -717,8 +950,9 @@ pub fn normalize_hook_command_for_compare(cmd: &str, windows_rules: bool) -> Str
     tokens.collect::<Vec<_>>().join(" ")
 }
 
-/// settings.json 의 특정 이벤트에 desired 명령이 **표기 정규화 후** 등록돼 있는가(관측 전용·순수).
-/// command 축 단독(timeout 미고려) — [`hook_registered_in`] 과 같은 축이고 비교만 정규화한다.
+/// settings.json 의 특정 이벤트에 desired 명령이 등록돼 있는가(관측 전용·순수). 윈도우 규칙은 **표기 정규화 후** 비교,
+/// 유닉스는 셸이 **문자 그대로** 실행하는 같은 단어들([`sh_literal_words`]) — 따옴표를 지우기만 하면 확장되는 줄이나
+/// 공백이 다른 폴더가 같아 보였다(0.15.3). command 축 단독(timeout 미고려) — [`hook_registered_in`] 과 같은 축이다.
 pub fn hook_registered_normalized_in(
     root: &serde_json::Value,
     event: &str,
@@ -726,6 +960,14 @@ pub fn hook_registered_normalized_in(
     windows_rules: bool,
 ) -> bool {
     let want = normalize_hook_command_for_compare(desired, windows_rules);
+    let words = sh_literal_words(desired);
+    let same = |c: &str| {
+        if windows_rules {
+            normalize_hook_command_for_compare(c, windows_rules) == want
+        } else {
+            c == desired || words.as_ref().is_some_and(|w| sh_literal_words(c).as_ref() == Some(w))
+        }
+    };
     root.get("hooks")
         .and_then(|h| h.get(event))
         .and_then(|v| v.as_array())
@@ -737,7 +979,7 @@ pub fn hook_registered_normalized_in(
                         hs.iter().any(|h| {
                             h.get("command")
                                 .and_then(|c| c.as_str())
-                                .map(|c| normalize_hook_command_for_compare(c, windows_rules) == want)
+                                .map(same)
                                 .unwrap_or(false)
                         })
                     })
@@ -865,6 +1107,8 @@ pub fn acquire_settings_lock(settings: &Path) -> Option<std::fs::File> {
 ///
 /// 계약(사용자 불가침 — ★W-B seed-once 교리 정합):
 ///  · **추가만 한다**. 사용자 항목·타 도구 훅·기존 배열 순서를 지우거나 재배치하지 않는다.
+///  · ★0.15.3: 예외 하나 — 팩 경로에 인용이 필요한데 우리 등록이 옛 무인용 문자열이면 먼저 제자리 교정한다
+///    ([`requote_legacy_hook_commands`] · `hooks` 인자와 무관하게 이 팩의 제품 등록 전부).
 ///  · 이미 같은 명령이 그 이벤트에 있으면 **무동작**(byte-identical 문자열이라 중복 0).
 ///  · ★U-21 **불일치 엔트리 교체 경로**: 명령은 같은데 **선언 timeout 만 미달**이면 append 가
 ///    아니라 그 hook 객체의 `timeout` 하나만 올린다(`raise_hook_timeout_in`). append 로 처리하면
@@ -926,7 +1170,8 @@ pub fn merge_desired_hooks(
     if !root.is_object() {
         return Err("settings root is not an object".into());
     }
-    let mut added: Vec<String> = Vec::new();
+    // ★0.15.3: 옛 무인용 등록을 먼저 교정한다 — 뒤의 '이미 있음' 판정이 그 결과를 본다(중복 append 0).
+    let mut added: Vec<String> = requote_legacy_hook_commands(&mut root, pack_dir);
     for h in hooks {
         let desired = hook_command_for(pack_dir, h.script);
         let declared = declared_timeout_for(h);
@@ -1050,7 +1295,9 @@ pub fn retune_registered_hook_timeouts(
     if !root.is_object() {
         return Err("settings root is not an object".into());
     }
-    let mut raised: Vec<String> = Vec::new();
+    // ★0.15.3: 인앱 업데이트(`--no-install-hook`)가 닿는 유일한 자리 — 옛 무인용 등록의 제자리 교정은 새 설치가 아니다
+    //   (항목·이벤트를 더하지 않는다). timeout 축 노브와 무관하다.
+    let mut raised: Vec<String> = requote_legacy_hook_commands(&mut root, pack_dir);
     for h in hooks {
         // 선언이 없는 훅(SessionStart)은 축 자체가 없다 — 만지지 않는다.
         let Some(want) = declared_timeout_for(h) else {
@@ -1296,15 +1543,15 @@ fn reconcile_agy_statusline_now() {
 /// Windows: 바닐라 셸(cmd/PowerShell)은 `.sh`를 인터프리터 없이 못 실행하고 "open with" 대화상자를
 ///   띄운다(anthropics/claude-code #21847·#24097). Claude Code가 Windows에서 찾는 인터프리터는
 ///   Git Bash의 `bash`이므로 `bash`로 명시 호출한다(맨 이름 `sh`는 Git Bash가 `bash.exe`만 보장 → 회피).
-/// Unix: 기존과 동일 `sh <path>`(제로 회귀).
+/// Unix: `sh <path>` — 인용이 필요 없는 경로는 종전 문자열 그대로, 그 밖은 [`sh_word`] 로 한 단어 인용(0.15.3).
 /// cys.rs::hook_command(init-pack 경로)와 setup_isolated_config_dir(격리 config dir 경로)가 **둘 다**
 /// 이 함수를 써서 두 경로의 인터프리터가 일치한다(구: 격리 경로만 `sh` 하드코딩 → Windows 불일치).
 /// ★W3(A9): 구현은 `hook_command_for` 단일 규약에 위임한다 — 종전엔 이 함수와
 /// `role_bootstrap_hook_command` 가 같은 OS 분기를 **두 벌** 갖고 있었다(RC1 사본).
 pub fn session_start_hook_command(pack_dir: &Path) -> String {
-    // RC-2 잔여(T2.1·codex CONFIRMED): 공백 포함 경로(C:\Users\x y\.cys\pack\...) 대응 — Windows만
-    // quote로 감싼다. unix는 **무변경**(기존 install에 등록된 미quote 문자열과 already-매칭 유지 —
-    // quote 추가 시 불일치→매 기동 중복 append 회귀). 역슬래시→정슬래시 정규화(RC-3)도 그 함수 소관.
+    // RC-2 잔여(T2.1·codex CONFIRMED): 공백 포함 경로(C:\Users\x y\.cys\pack\...) 대응 — Windows 는
+    // 큰따옴표, unix 는 0.15.3 부터 [`sh_word`](옛 무인용 등록은 병합기가 제자리 교정 — 중복 append 0).
+    // 역슬래시→정슬래시 정규화(RC-3)도 그 함수 소관.
     hook_command_for(pack_dir, "session-start.sh")
 }
 
@@ -1495,7 +1742,7 @@ fn setup_isolated_config_dir(install_hooks: bool) {
         let settings = cfg.join("settings.json");
         match retune_registered_hook_timeouts(&settings, &pack_dir(), &AWAKENING_HOOKS) {
             Ok(raised) if !raised.is_empty() => eprintln!(
-                "[pack] 등록된 각성 훅 timeout 재조정: {} ({})",
+                "[pack] 등록된 우리 훅 교정(timeout·경로 인용): {} ({})",
                 settings.display(),
                 raised.join(", ")
             ),
@@ -1507,7 +1754,7 @@ fn setup_isolated_config_dir(install_hooks: bool) {
         }
         println!(
             "[pack] 훅 미설치(--no-install-hook) — 격리 config·개인 프로필 훅 등록 생략\
-             (등록된 우리 훅의 timeout 재조정만 수행 · 신규 설치 0)"
+             (등록된 우리 훅의 timeout·경로 인용 교정만 수행 · 신규 설치 0)"
         );
         return;
     }
@@ -11471,6 +11718,261 @@ mod tests {
         let _ = std::fs::remove_dir_all(&td);
     }
 
+    // ── 0.15.3 HOOK-SPACE: a pack path with a space or a quote left every registered unix hook unable to start ──
+
+    /// The words `/bin/sh` hands the interpreter for a registered command (the interpreter replaced by a recorder).
+    #[cfg(unix)]
+    fn hs_argv(cmd: &str) -> Vec<String> {
+        let prog = format!("sh() {{ for a in \"$@\"; do printf '%s\\000' \"$a\"; done; }}\n{cmd}\n");
+        let out = std::process::Command::new("/bin/sh").arg("-c").arg(&prog).env_clear().output().unwrap();
+        assert!(out.status.success(), "command did not run: {cmd:?} — {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap().split_terminator('\0').map(str::to_string).collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hs_unix_hook_command_hands_sh_the_script_as_one_word() {
+        // (pack path, the command must differ from the 0.15.2 string)
+        for (pack, quoted) in [
+            ("/p/pack", false),
+            ("/p/홍길동/pack", false),
+            ("/p/a b/pack", true),
+            ("/p/홍 길동/pack", true),
+            ("/p/o'brien/pack", true),
+            ("/p/end /pack", true),
+            ("/p/a$HOME/pack", true),
+            ("/p/a`id`/pack", true),
+            ("/p/a\"q/pack", true),
+            ("/p/a'$q/pack", true),
+            ("/p/a\\b/pack", true),
+        ] {
+            let script = format!("{pack}/hooks/session-start.sh");
+            let cmd = hook_command_for(Path::new(pack), "session-start.sh");
+            assert_eq!(hs_argv(&cmd), vec![script.clone()], "{cmd:?}");
+            assert_eq!(cmd != format!("sh {script}"), quoted, "{cmd:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hs_unix_quoting_vectors_match_the_python_writers() {
+        // the same vectors are asserted in cysjavis-pack/bin/tests/test_capgate_registration.py
+        for (pack, want) in [
+            ("/p/pack", "sh /p/pack/hooks/role-bootstrap.sh"),
+            ("/p/홍길동", "sh /p/홍길동/hooks/role-bootstrap.sh"),
+            ("/p/a b", "sh '/p/a b/hooks/role-bootstrap.sh'"),
+            ("/p/o'b", "sh \"/p/o'b/hooks/role-bootstrap.sh\""),
+            ("/p/o'$`\"b", "sh \"/p/o'\\$\\`\\\"b/hooks/role-bootstrap.sh\""),
+        ] {
+            assert_eq!(role_bootstrap_hook_command(Path::new(pack)), want);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hs_merge_rewrites_the_old_registrations_in_place_without_duplicates() {
+        let td = std::env::temp_dir().join(format!("cys-hs-merge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&td);
+        for name in ["my home", "o'brien"] {
+            let pack = td.join(name).join("pack");
+            let settings = td.join(name).join(".claude").join("settings.json");
+            std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+            let old = |s: &str| format!("sh {}", pack.join("hooks").join(s).display());
+            let new = |s: &str| hook_command_for(&pack, s);
+            let hand = format!("sh \"{}\"", pack.join("hooks").join("role-bootstrap.sh").display());
+            let before = serde_json::json!({
+                "theme": "dark",
+                "statusLine": {"type": "command",
+                    "command": format!("CYS_PREV_STATUSLINE='echo a b' {}", old("cys-statusline.sh"))},
+                "hooks": {
+                    "SessionStart": [
+                        {"hooks": [{"type": "command", "command": old("session-start.sh")},
+                                   {"type": "command", "command": "sh /home/u/mine.sh"}]},
+                        {"hooks": [{"type": "command", "command": old("restore-card.sh")}]},
+                        {"hooks": [{"type": "command", "command": old("my-own.sh")}]}
+                    ],
+                    "UserPromptSubmit": [{"hooks": [{"type": "command", "command": hand, "timeout": 900}]}],
+                    "PreToolUse": [
+                        {"hooks": [{"type": "command", "command": old("role-capability-gate.sh"), "timeout": 15}]},
+                        {"matcher": "Bash", "hooks": [{"type": "command", "command": "echo keep"}]}
+                    ],
+                    "Stop": [
+                        {"hooks": [{"type": "command", "command": new("save-state.sh")}]},
+                        {"hooks": [{"type": "command", "command": old("save-state.sh")}]}
+                    ]
+                }
+            });
+            std::fs::write(&settings, serde_json::to_string_pretty(&before).unwrap()).unwrap();
+            let mut want = before.clone();
+            want["statusLine"]["command"] =
+                format!("CYS_PREV_STATUSLINE='echo a b' {}", new("cys-statusline.sh")).into();
+            want["hooks"]["SessionStart"][0]["hooks"][0]["command"] = new("session-start.sh").into();
+            want["hooks"]["SessionStart"][1]["hooks"][0]["command"] = new("restore-card.sh").into();
+            want["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"] = new("role-bootstrap.sh").into();
+            want["hooks"]["PreToolUse"][0]["hooks"][0]["command"] = new("role-capability-gate.sh").into();
+            want["hooks"]["Stop"] = serde_json::json!([before["hooks"]["Stop"][0]]);
+
+            let changed = merge_desired_hooks(&settings, &pack, &AWAKENING_HOOKS).unwrap();
+            assert!(!changed.is_empty(), "{name}: nothing reported");
+            let after: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+            assert_eq!(after, want, "{name}");
+            let bytes = std::fs::read(&settings).unwrap();
+            assert!(merge_desired_hooks(&settings, &pack, &AWAKENING_HOOKS).unwrap().is_empty(), "{name}: not idempotent");
+            assert_eq!(std::fs::read(&settings).unwrap(), bytes, "{name}: second run wrote");
+        }
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    /// Same vectors as test_capgate_registration `HookExpandingLegacy.WORDS`.
+    #[test]
+    fn hs_literal_words_match_the_python_reader() {
+        let w = |v: &[&str]| Some(v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        for (cmd, want) in [
+            ("sh /p/a.sh", w(&["sh", "/p/a.sh"])),
+            ("sh '/p/a b.sh'", w(&["sh", "/p/a b.sh"])),
+            ("sh \"/p/\\$x/a.sh\"", w(&["sh", "/p/$x/a.sh"])),
+            ("sh \"/p/$x/a.sh\"", None),
+            ("sh /p/$x/a.sh", None),
+            ("sh /p/`x`/a.sh", None),
+            ("sh \"/p/`x`/a.sh\"", None),
+            ("sh /p/pack*/a.sh", None),
+            ("sh /p/pa?k/a.sh", None),
+            ("sh /p/[ab]/a.sh", None),
+            ("sh \"/p/pack*/a.sh\"", w(&["sh", "/p/pack*/a.sh"])),
+            ("sh ~/a.sh", None),
+            ("sh /p/~/a.sh", w(&["sh", "/p/~/a.sh"])),
+            ("X=~/y sh /p/a.sh", None),
+            ("sh /p/{a,b}/a.sh", None),
+            ("sh /p/a.sh;x", None),
+            ("sh /p/a.sh\nx", None),
+            ("sh /p/a.sh\\", None),
+            ("sh /p/a\\ b.sh", w(&["sh", "/p/a b.sh"])),
+            ("sh /p/a.sh #c", None),
+            ("sh /p/a#c.sh", w(&["sh", "/p/a#c.sh"])),
+            ("CYS_PREV_STATUSLINE='echo a b' sh /p/a.sh", w(&["CYS_PREV_STATUSLINE=echo a b", "sh", "/p/a.sh"])),
+        ] {
+            assert_eq!(sh_literal_words(cmd), want, "{cmd:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hs_merge_replaces_a_line_the_shell_would_expand_where_it_sits() {
+        let td = std::env::temp_dir().join(format!("cys-hs-expand-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&td);
+        for (n, name) in ["pack$HOME", "pack$(touch${IFS}HS_PROBE)", "pack`touch HS_PROBE`", "pack*"].iter().enumerate() {
+            for quoted in [false, true] {
+                let pack = td.join(format!("{n}{quoted}")).join(name).join("pack");
+                let settings = td.join(format!("{n}{quoted}")).join("settings.json");
+                std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+                let old = |s: &str| {
+                    let p = pack.join("hooks").join(s).display().to_string();
+                    if quoted { format!("sh \"{p}\"") } else { format!("sh {p}") }
+                };
+                let new = |s: &str| hook_command_for(&pack, s);
+                let cmd = |c: String, t: u64| serde_json::json!({"type": "command", "command": c, "timeout": t});
+                let before = serde_json::json!({
+                    "statusLine": {"type": "command",
+                        "command": format!("CYS_PREV_STATUSLINE='echo a b' {}", old("cys-statusline.sh"))},
+                    "hooks": {
+                        "SessionStart": [{"hooks": [{"type": "command", "command": old("session-start.sh")},
+                                                    {"type": "command", "command": "sh /somewhere/mine.sh"}]}],
+                        "UserPromptSubmit": [{"hooks": [cmd(old("role-bootstrap.sh"), 900)]},
+                                             {"hooks": [cmd(new("role-bootstrap.sh"), 900)]}]
+                    }
+                });
+                std::fs::write(&settings, serde_json::to_string_pretty(&before).unwrap()).unwrap();
+                let mut want = before.clone();
+                want["statusLine"]["command"] =
+                    format!("CYS_PREV_STATUSLINE='echo a b' {}", new("cys-statusline.sh")).into();
+                want["hooks"]["SessionStart"][0]["hooks"][0]["command"] = new("session-start.sh").into();
+                want["hooks"]["UserPromptSubmit"] = serde_json::json!([before["hooks"]["UserPromptSubmit"][1]]);
+                merge_desired_hooks(&settings, &pack, &AWAKENING_HOOKS).unwrap();
+                let after: serde_json::Value =
+                    serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+                assert_eq!(after, want, "{name} quoted={quoted}");
+                std::fs::write(&settings, serde_json::to_string_pretty(&before).unwrap()).unwrap();
+                retune_registered_hook_timeouts(&settings, &pack, &AWAKENING_HOOKS).unwrap();
+                let after: serde_json::Value =
+                    serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+                assert_eq!(after, want, "retune {name} quoted={quoted}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hs_launch_warning_does_not_count_a_line_the_shell_would_not_run_literally() {
+        let both = vec!["session-start.sh", "role-bootstrap.sh"];
+        let two = |a: &str, b: &str| u10_settings(&[("SessionStart", a), ("UserPromptSubmit", b)]);
+        for name in ["pack$HOME", "pack$(touch${IFS}HS_PROBE)", "pack`touch HS_PROBE`", "pack*", "a b"] {
+            let pack = std::path::PathBuf::from("/h").join(name).join("pack");
+            let old = |s: &str| format!("sh {}", pack.join("hooks").join(s).display());
+            let s = two(&old("session-start.sh"), &old("role-bootstrap.sh"));
+            assert_eq!(awakening_hooks_missing_in(&s, &pack, false), both, "{name}");
+            let s = two(&hook_command_for(&pack, "session-start.sh"), &hook_command_for(&pack, "role-bootstrap.sh"));
+            assert!(awakening_hooks_missing_in(&s, &pack, false).is_empty(), "{name}");
+        }
+        let pack = std::path::Path::new("/h/pack");
+        let s = two("sh \"/h/pack/hooks/session-start.sh\"", "sh  '/h/pack/hooks/role-bootstrap.sh'");
+        assert!(awakening_hooks_missing_in(&s, pack, false).is_empty(), "another literal quoting is the same command");
+        let s = two("sh '/h/a  b/pack/hooks/session-start.sh'", "sh '/h/a  b/pack/hooks/role-bootstrap.sh'");
+        assert_eq!(awakening_hooks_missing_in(&s, std::path::Path::new("/h/a b/pack"), false), both, "another folder");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hs_retune_rewrites_the_old_registration_and_installs_nothing() {
+        let td = std::env::temp_dir().join(format!("cys-hs-retune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&td);
+        std::fs::create_dir_all(&td).unwrap();
+        let pack = td.join("a b").join("pack");
+        let settings = td.join("settings.json");
+        let old = |s: &str| format!("sh {}", pack.join("hooks").join(s).display());
+        let before = serde_json::json!({"hooks": {
+            "SessionStart": [{"hooks": [{"type": "command", "command": old("session-start.sh")}]}],
+            "UserPromptSubmit": [{"hooks": [{"type": "command", "command": old("role-bootstrap.sh"), "timeout": 30}]}]
+        }});
+        std::fs::write(&settings, serde_json::to_string_pretty(&before).unwrap()).unwrap();
+        assert!(!retune_registered_hook_timeouts(&settings, &pack, &AWAKENING_HOOKS).unwrap().is_empty());
+        let after: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+        let mut want = before.clone();
+        want["hooks"]["SessionStart"][0]["hooks"][0]["command"] = hook_command_for(&pack, "session-start.sh").into();
+        want["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"] =
+            hook_command_for(&pack, "role-bootstrap.sh").into();
+        want["hooks"]["UserPromptSubmit"][0]["hooks"][0]["timeout"] = HOOK_TIMEOUT_ROLE_BOOTSTRAP_S.into();
+        assert_eq!(after, want);
+        let absent = td.join("none.json");
+        assert!(retune_registered_hook_timeouts(&absent, &pack, &AWAKENING_HOOKS).unwrap().is_empty());
+        assert!(!absent.exists());
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hs_factory_reset_still_recognises_the_quoted_commands() {
+        let td = std::env::temp_dir().join(format!("cys-hs-reset-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&td);
+        for name in ["my home", "o'brien"] {
+            let base = td.join(name).join(".cys");
+            let settings = td.join(name).join("settings.json");
+            std::fs::create_dir_all(&base).unwrap();
+            let root = serde_json::json!({"hooks": {"SessionStart": [
+                {"hooks": [{"type": "command", "command": hook_command_for(&base.join("pack"), "session-start.sh")}]},
+                {"hooks": [{"type": "command", "command": "echo user-hook"}]}
+            ]}});
+            std::fs::write(&settings, serde_json::to_string_pretty(&root).unwrap()).unwrap();
+            crate::factory_reset::strip_cys_from_settings(&settings, &base).unwrap();
+            let after: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+            assert_eq!(after["hooks"]["SessionStart"], serde_json::json!([root["hooks"]["SessionStart"][1]]), "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
     #[test]
     fn session_start_hook_command_is_os_aware_shared() {
         // RC-2 회귀 핀: 격리 config dir·init-pack 두 경로가 공유하는 공용 함수.
@@ -11492,12 +11994,13 @@ mod tests {
 
     #[test]
     fn session_start_hook_command_quotes_windows_space_path() {
-        // RC-2 잔여(T2.1): 공백 포함 pack 경로 — Windows는 quote(공백 깨짐 방지), unix는 무변경
-        // (기존 등록 문자열과 already 매칭 유지 → 중복 등록 방지).
+        // RC-2 잔여(T2.1): 공백 포함 pack 경로 — Windows는 quote(공백 깨짐 방지).
+        // 0.15.3 HOOK-SPACE: unix 도 한 단어로 인용한다(무인용은 rc 127 = 전 훅 미실행). 종전 등록은
+        // 병합기가 제자리 교정한다(`requote_legacy_hook_commands`) — 중복 append 0.
         let cmd = session_start_hook_command(Path::new("/pack dir/x"));
         assert!(cmd.contains("session-start.sh"), "hook 스크립트 대상: {cmd:?}");
         #[cfg(not(windows))]
-        assert_eq!(cmd, "sh /pack dir/x/hooks/session-start.sh", "unix 무변경(quote 없음)");
+        assert_eq!(cmd, "sh '/pack dir/x/hooks/session-start.sh'", "unix 공백 경로 = 한 단어 인용");
         #[cfg(windows)]
         {
             assert!(cmd.starts_with("bash \""), "windows 공백경로 quote 시작: {cmd:?}");

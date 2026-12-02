@@ -23432,6 +23432,10 @@ fn registered_pack_session_start_hook(command: &str) -> Option<std::path::PathBu
     if script.contains('$') {
         return None;
     }
+    // 0.15.3(unix): 셸이 이 경로를 **한 문자 단어**로 받지 않는 줄(공백 분리·글롭·백틱·틸드)은 이 훅을 실행하지 않는다.
+    if cfg!(unix) && !cys::pack::sh_literal_prefix(command).0.iter().any(|word| word == script) {
+        return None;
+    }
     let path = std::path::PathBuf::from(script);
     if path.is_file() && path.parent()?.join("_lib.sh").is_file() {
         Some(path)
@@ -48695,6 +48699,32 @@ mod tests {
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
+    /// 0.15.3: a line the shell would expand or split does not run the pack hook, so it is not a registration.
+    #[cfg(unix)]
+    #[test]
+    fn hs_session_start_check_rejects_a_line_the_shell_would_not_run_literally() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let td = std::env::temp_dir().join(format!("cys-hs-start-{}-{nonce}", std::process::id()));
+        let mut failures: Vec<String> = Vec::new();
+        for name in ["a b", "pack`touch HS_PROBE`", "pack*", "pa?k", "pack[1]"] {
+            let hooks = td.join(name).join("hooks");
+            std::fs::create_dir_all(&hooks).unwrap();
+            let script = hooks.join("session-start.sh");
+            std::fs::write(&script, "#!/bin/sh\n").unwrap();
+            std::fs::write(hooks.join("_lib.sh"), "# pack hook library\n").unwrap();
+            let bare = format!("sh {}", script.display());
+            if registered_pack_session_start_hook(&bare).is_some() {
+                failures.push(format!("{bare:?}: accepted"));
+            }
+            let quoted = format!("sh {}", cys::pack::sh_word(&script.display().to_string()));
+            if registered_pack_session_start_hook(&quoted).as_deref() != Some(script.as_path()) {
+                failures.push(format!("{quoted:?}: refused"));
+            }
+        }
+        std::fs::remove_dir_all(&td).unwrap();
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
     /// 성찰2 major ③: 선언만 믿으면 좌석별 설정 누락에서 디렉티브가 0회 주입된다.
     #[test]
     fn r1_session_start_hook_registered_truth_table() {
@@ -48709,9 +48739,15 @@ mod tests {
         std::fs::write(&script, "#!/bin/sh\n").unwrap();
         std::fs::write(hooks.join("_lib.sh"), "# pack hook library\n").unwrap();
         let exact = cys::pack::session_start_hook_command(&cys::pack::pack_dir());
+        let unquoted = format!("sh {}", script.display());
+        if cfg!(unix) {
+            // 0.15.3: the folder name holds a space, so the shell would split this line - it does not run the hook.
+            let root = json!({"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": unquoted}]}]}});
+            assert_eq!(session_start_hook_registered(Some(&root)), Some(false), "{root}");
+        }
         for command in [
             exact,
-            format!("sh {}", script.display()),
+            if cfg!(unix) { format!("sh '{}'", script.display()) } else { unquoted },
             format!("bash \"{}\"", script.display()),
             format!("  sh '{}'  ", script.display()),
             format!("bash \"{}\"", script.to_string_lossy().replace('\\', "/")),

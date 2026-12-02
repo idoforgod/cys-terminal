@@ -10681,6 +10681,12 @@ def _fake_pack_with_hooks(pack):
         _bodies = [(os.path.join("hooks", "role-bootstrap-legacy.sh"), "role-bootstrap.sh")]
     for _rel, _owner in _bodies:
         _w(os.path.join(pack, _rel), "#!/bin/bash\nexit 0\n")
+    # 0.15.3: 등록돼 있는데 파일이 없는 훅은 이제 C28 FAIL(시작 불가)이다 — 위 의도("파일 요건은 충족된 팩")대로
+    #   등록 표의 스크립트를 전부 둔다(위 7개 목록은 그 뒤 늘어난 훅을 몰랐다). 목록은 preflight 정본에서 읽는다.
+    for _script, _events in getattr(_preflight_mod(), "SELFCORR_HOOKS", []):
+        _p = os.path.join(pack, "hooks", _script)
+        if not os.path.exists(_p):
+            _w(_p, "#!/bin/sh\nexit 0\n")
     return pack
 
 

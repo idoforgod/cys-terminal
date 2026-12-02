@@ -29,6 +29,7 @@ import glob
 import contextlib
 import json
 import os
+import re
 import shutil
 import sys
 sys.dont_write_bytecode = True  # SEAL-1 층4: 호출자 env 와 무관하게 형제 import 의 __pycache__ 기록 차단(D-pyc 2026-09-21)
@@ -61,11 +62,106 @@ CURRENT_DOCTRINE_MARK = "④-c"                      # 현행 교리 분기(D1 �
 
 def _hook_cmd(pack):
     """UserPromptSubmit 훅 명령 — preflight `_cys_hook_cmd("role-bootstrap.sh")` · Rust
-    role_bootstrap_hook_command 와 **byte-identical**(중복 등록 0). unix `sh <abs>` / win `bash "<정슬래시>"`."""
+    role_bootstrap_hook_command 와 **byte-identical**(중복 등록 0). unix `sh <abs>`(필요할 때만 한 단어 인용) /
+    win `bash "<정슬래시>"`."""
     script = os.path.join(pack, "hooks", "role-bootstrap.sh")
     if os.name == "nt":
         return 'bash "%s"' % script.replace("\\", "/")
-    return "sh " + script
+    return "sh " + _sh_word(script)
+
+
+def _sh_word(path):
+    """unix `sh <this>`: the path as ONE literal word. Same rule as preflight `_sh_word` (tests compare the writers)."""
+    if re.fullmatch(r"(?:[A-Za-z0-9@%+=:,./_-]|[^\x00-\x7f])+", path or ""):
+        return path
+    if "'" not in (path or ""):
+        return "'" + (path or "") + "'"
+    return '"' + re.sub(r'([\\"$`])', r"\\\1", path) + '"'
+
+
+def _sh_words(command):
+    """The words `sh` runs LITERALLY from a hook command; None where it could expand or run something else. The same
+    rule as preflight `_sh_words` and `src/pack.rs sh_literal_prefix` (the tests share the vectors)."""
+    text = command if isinstance(command, str) else ""
+    words, cur, i, n = [], None, 0, len(text)
+    while i < n:
+        c = text[i]
+        if c in " \t":
+            if cur is not None:
+                words.append(cur)
+                cur = None
+            i += 1
+            continue
+        if (c in "\n\r$`|&;()<>*?[{" or (c == "#" and cur is None)
+                or (c == "~" and (cur is None or cur.endswith(("=", ":"))))):
+            return None
+        cur = cur or ""
+        if c == "'":
+            j = text.find("'", i + 1)
+            if j < 0:
+                return None
+            cur += text[i + 1:j]
+            i = j + 1
+        elif c == '"':
+            i += 1
+            while i < n and text[i] != '"':
+                if text[i] in "$`":
+                    return None
+                if text[i] == "\\" and i + 1 < n and text[i + 1] in '\\"$`\n':
+                    if text[i + 1] == "\n":
+                        return None
+                    i += 1
+                cur += text[i]
+                i += 1
+            if i >= n:
+                return None
+            i += 1
+        elif c == "\\":
+            if i + 1 >= n or text[i + 1] == "\n":
+                return None
+            cur += text[i + 1]
+            i += 2
+        else:
+            cur += c
+            i += 1
+    if cur is not None:
+        words.append(cur)
+    return words
+
+
+def _sh_old_forms(path):
+    """The texts our `sh <path>` hook may be stored as: the 0.15.2 unquoted string, or the path wrapped in double or
+    single quotes. One the shell would not run as exactly that path is rewritten, never counted as registered."""
+    return ("sh " + path, 'sh "%s"' % path, "sh '%s'" % path)
+
+
+def _requote_in_place(arr, cmd):
+    """0.15.3: rewrite an old form of our line (`_sh_old_forms`, or the same two literal words quoted another way) to
+    `cmd` where it sits, so the prune below keeps the entry, its order and the other hooks in it."""
+    if os.name == "nt":
+        return
+    words = _sh_words(cmd)
+    if words is None or len(words) != 2 or words[0] != "sh" or cmd == "sh " + words[1]:
+        return          # a path that needs no quotes: nothing to rewrite
+    forms = _sh_old_forms(words[1])
+    have = any(isinstance(h, dict) and h.get("command") == cmd
+               for e in arr if isinstance(e, dict) for h in e.get("hooks", []))
+    for entry in list(arr):
+        if not isinstance(entry, dict) or not isinstance(entry.get("hooks"), list):
+            continue
+        for h in list(entry["hooks"]):
+            old = h.get("command") if isinstance(h, dict) else None
+            if not isinstance(old, str) or old == cmd:
+                continue
+            if not (old in forms or _sh_words(old) == words):
+                continue
+            if have:
+                entry["hooks"].remove(h)
+                if not entry["hooks"]:
+                    arr.remove(entry)
+            else:
+                h["command"] = cmd
+                have = True
 
 
 def _dept_name(acct_basename):
@@ -152,6 +248,20 @@ def _file_lock(path, what="settings"):
                 pass
 
 
+def _pending_requote(settings_path, cmd):
+    """Does an old form of our line still stand beside the current one (it must not be left there)?"""
+    try:
+        with open(settings_path, encoding="utf-8") as f:
+            arr = json.load(f).get("hooks", {}).get(EVENT)
+    except (OSError, ValueError, AttributeError):
+        return False
+    if not isinstance(arr, list):
+        return False
+    probe = json.loads(json.dumps(arr))
+    _requote_in_place(probe, cmd)
+    return probe != arr
+
+
 def _register_hook(settings_path, cmd, do_fix):
     """returns (action, detail). action ∈ ok|would|fixed|skip|error."""
     with _file_lock(settings_path):   # ★읽기→쓰기 전 구간 직렬화(lost update 차단)
@@ -159,7 +269,7 @@ def _register_hook(settings_path, cmd, do_fix):
             return "skip", "symlink 거부: %s" % settings_path
         if not os.path.isfile(settings_path):
             return "skip", "settings.json 부재 — 부트 시 preflight가 생성(백필 대상 아님)"
-        if _event_registered(settings_path, cmd):
+        if _event_registered(settings_path, cmd) and not _pending_requote(settings_path, cmd):
             return "ok", "이미 등록됨(멱등)"
         if not do_fix:
             return "would", "UserPromptSubmit←role-bootstrap.sh 등록 예정(--fix)"
@@ -172,8 +282,12 @@ def _register_hook(settings_path, cmd, do_fix):
             return "error", "settings.json 루트가 객체 아님 — 거부"
         backup = settings_path + ".bak-migrate"
         if not os.path.exists(backup):
-            shutil.copy2(settings_path, backup)
+            try:
+                shutil.copy2(settings_path, backup)
+            except OSError as e:
+                return "error", "백업 실패 — 쓰지 않음(기존 파일 유지): %s" % e
         arr = data.setdefault("hooks", {}).setdefault(EVENT, [])
+        _requote_in_place(arr, cmd)
         # 구/파손 우리-훅 엔트리 prune 후 재등록(preflight _prune_stale_hook_entries 동형)
         kept, have = [], False
         for entry in arr:
@@ -202,14 +316,17 @@ def _register_hook(settings_path, cmd, do_fix):
         #   이것이 H-CONC-3 이 preflight 에서 걷어낸 A8 지배 실패 모드(교차 파손)와 **같은 형상**이며,
         #   그 검체의 구조 핀은 preflight 만 훑어 이 파일의 잔존 인스턴스를 못 봤다.
         d = os.path.dirname(os.path.abspath(settings_path)) or "."
-        fd, tmp = tempfile.mkstemp(dir=d, prefix=".tmp-deptmig-")
+        tmp = None
         try:
+            fd, tmp = tempfile.mkstemp(dir=d, prefix=".tmp-deptmig-")
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write(json.dumps(data, ensure_ascii=False, indent=2))
             os.replace(tmp, settings_path)
-        except BaseException:
-            if os.path.exists(tmp):
+        except BaseException as e:
+            if tmp and os.path.exists(tmp):
                 os.unlink(tmp)
+            if isinstance(e, OSError):
+                return "error", "쓰기 실패(기존 파일 유지): %s" % e
             raise
         return "fixed", "UserPromptSubmit←role-bootstrap.sh 등록(백업 .bak-migrate)"
 

@@ -1223,11 +1223,179 @@ def _cys_hook_cmd(script_name):
     Windows: git-bash `bash`로 명시 호출 + **정슬래시 + 따옴표**. 미따옴표 역슬래시 경로는 bash가
     escape로 먹어 경로가 파괴되고(C:\\Users\\...\\hooks\\cys-hook.sh → C:Userscys.cys/packhookscys-hook.sh
     → No such file), 따옴표 없이는 공백·역슬래시가 깨진다(실측 회귀 — 전 hook No such file 폭주).
-    Unix: 기존 `sh <abs>` 무변경(회귀0 — 기존 install 문자열·matcher 그대로 유지)."""
+    Unix: `sh <abs>` — 셸이 달리 읽는 문자가 없는 경로는 종전 문자열 그대로이고, 공백·따옴표 등이 있으면 그 경로를
+    **한 단어로 인용**한다(`_sh_word` · 0.15.3: 종전 무인용 문자열은 공백 경로에서 전 훅이 rc 127 이었다)."""
     script = os.path.join(pack_dir(), "hooks", script_name)
     if os.name == "nt":
         return 'bash "%s"' % script.replace("\\", "/")
+    script = _sh_word(script)
     return "sh " + script
+
+
+# unix: a path made only of these needs no quotes (non-ASCII is literal to sh: left bare, as 0.15.2 wrote it).
+_SH_BARE_RE = re.compile(r"(?:[A-Za-z0-9@%+=:,./_-]|[^\x00-\x7f])+")
+_SH_ASSIGN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def _sh_word(path):
+    """unix `sh <this>`: the path as ONE literal shell word. Same rule in `src/pack.rs sh_word` and
+    `javis_guard_register._sh_word` (the tests compare the writers). A path with `'` is double quoted so that the path
+    text stays readable inside the command (the readers that look for it as a substring keep working)."""
+    if _SH_BARE_RE.fullmatch(path or ""):
+        return path
+    if "'" not in (path or ""):
+        return "'" + (path or "") + "'"
+    return '"' + re.sub(r'([\\"$`])', r"\\\1", path) + '"'
+
+
+def _sh_words(command):
+    """The words `sh` runs LITERALLY from a hook command (quotes and backslashes honoured; nothing run). None = the
+    shell could make something else of it: an expansion (`$`, backquote, glob `* ? [`, brace, tilde), an operator, a
+    redirection, a comment, a newline or unbalanced quotes. The same rule in the guard registrar, the department
+    backfill and `src/pack.rs sh_literal_prefix` (the tests share the vectors)."""
+    text = command if isinstance(command, str) else ""
+    words, cur, i, n = [], None, 0, len(text)
+    while i < n:
+        c = text[i]
+        if c in " \t":
+            if cur is not None:
+                words.append(cur)
+                cur = None
+            i += 1
+            continue
+        if (c in "\n\r$`|&;()<>*?[{" or (c == "#" and cur is None)
+                or (c == "~" and (cur is None or cur.endswith(("=", ":"))))):
+            return None
+        cur = cur or ""
+        if c == "'":
+            j = text.find("'", i + 1)
+            if j < 0:
+                return None
+            cur += text[i + 1:j]
+            i = j + 1
+        elif c == '"':
+            i += 1
+            while i < n and text[i] != '"':
+                if text[i] in "$`":
+                    return None
+                if text[i] == "\\" and i + 1 < n and text[i + 1] in '\\"$`\n':
+                    if text[i + 1] == "\n":
+                        return None
+                    i += 1
+                cur += text[i]
+                i += 1
+            if i >= n:
+                return None
+            i += 1
+        elif c == "\\":
+            if i + 1 >= n or text[i + 1] == "\n":
+                return None
+            cur += text[i + 1]
+            i += 2
+        else:
+            cur += c
+            i += 1
+    if cur is not None:
+        words.append(cur)
+    return words
+
+
+def _sh_old_forms(path):
+    """The texts our `sh <path>` hook may be stored as: the 0.15.2 unquoted string, or the path wrapped in double or
+    single quotes. One the shell would not run as exactly that path is rewritten, never counted as registered."""
+    return ("sh " + path, 'sh "%s"' % path, "sh '%s'" % path)
+
+
+def _requote_hook_command(command, script_name):
+    """None, or `command` rewritten to today's registered string. Only for a pack path that needs quoting, and only for
+    exactly our `sh <pack>/hooks/<script>`: one of `_sh_old_forms`, or the same two literal words quoted another way
+    (statusline: also behind `CYS_PREV_STATUSLINE=...`). Anything else, a user's own hook included, is None."""
+    if os.name == "nt" or not isinstance(command, str):
+        return None
+    path = os.path.join(pack_dir(), "hooks", script_name)
+    desired, legacy = _cys_hook_cmd(script_name), "sh " + path
+    if desired == legacy or command == desired:
+        return None
+    forms = _sh_old_forms(path)
+    if command in forms or _sh_words(command) == ["sh", path]:
+        return desired
+    if (script_name == "cys-statusline.sh" and command.startswith("CYS_PREV_STATUSLINE=")
+            and not command.endswith(" " + desired)):
+        for form in forms:
+            if command.endswith(" " + form):
+                return command[:-len(form)] + desired
+    return None
+
+
+HOOK_CANNOT_START = "hook cannot start(훅 시작 불가)"
+# The start probe runs the REGISTERED command in /bin/sh with `sh` replaced by this function: the shell splits the
+# words exactly as it does for the harness, and the function only checks that the file it is handed can be read.
+_HOOK_PROBE_PRELUDE = ('sh() {\n'
+                       '  [ -f "$1" ] || { printf "no such script: %s" "$1"; return 127; }\n'
+                       '  [ -r "$1" ] || { printf "script not readable: %s" "$1"; return 126; }\n'
+                       '}\n')
+
+
+def _hook_start_error(command):
+    """unix: None = the registered command hands `sh` a script it can read; else why not. The hook body never runs."""
+    if os.name == "nt":
+        return None
+    words = _sh_words(command)
+    if words is None:
+        return "unquoted shell characters (command not run)"
+    i = 0
+    while i < len(words) and _SH_ASSIGN_RE.match(words[i]):
+        i += 1
+    if len(words) < i + 2 or words[i] != "sh":
+        return "not a `sh <script>` command (command not run)"
+    try:
+        r = subprocess.run(["/bin/sh", "-c", _HOOK_PROBE_PRELUDE + command], stdin=subprocess.DEVNULL,
+                           capture_output=True, timeout=10)
+    except (OSError, subprocess.SubprocessError) as e:
+        return "start probe did not run: %s" % e
+    if r.returncode == 0:
+        return None
+    return "rc %d, %s" % (r.returncode, (r.stdout + r.stderr).decode("utf-8", "replace").strip()[:200])
+
+
+def _is_this_packs_hook(command, path):
+    """Is this our `sh <this script>` (any literal quoting, or one of `_sh_old_forms` even where it would expand)?"""
+    if not isinstance(command, str):
+        return False
+    if any(command == form or command.endswith(" " + form) for form in _sh_old_forms(path)):
+        return True
+    words = _sh_words(command)
+    if words is None:
+        return False
+    i = 0
+    while i < len(words) and _SH_ASSIGN_RE.match(words[i]):
+        i += 1
+    return words[i:i + 2] == ["sh", path]
+
+
+def _event_commands(data, event):
+    """Every command string registered for `event` in a settings document ("statusLine" = that one command)."""
+    if event == "statusLine":
+        sl = data.get("statusLine")
+        return [sl.get("command")] if isinstance(sl, dict) else []
+    hooks = data.get("hooks")
+    arr = hooks.get(event) if isinstance(hooks, dict) else None
+    out = []
+    for entry in arr if isinstance(arr, list) else []:
+        inner = entry.get("hooks") if isinstance(entry, dict) else None
+        out.extend(h.get("command") for h in (inner if isinstance(inner, list) else []) if isinstance(h, dict))
+    return out
+
+
+def _hook_script_arg(command):
+    """The script word after `sh` / `bash` in a hook command ("" = none)."""
+    words = None if os.name == "nt" else _sh_words(command)
+    if words is not None:
+        for i, word in enumerate(words[:-1]):
+            if os.path.basename(word) in ("sh", "bash"):
+                return words[i + 1]
+    m = re.search(r"(?:sh|bash)\s+(\S+)", command if isinstance(command, str) else "")
+    return m.group(1) if m else ""
 
 
 # ★G10(W3): '우리 훅인가' 판정의 소유 술어. 종전 술어는 `script_name in c and "hooks" in c` 라는
@@ -1250,12 +1418,22 @@ def _hook_cmd_paths(cmd):
     for tok in norm.replace('"', " ").replace("'", " ").split():
         if "/" in tok:
             out.append(tok)
+    # unix: a quoted path with a space is ONE word to the shell — add the shell's words beside the pieces above.
+    for word in (None if os.name == "nt" else _sh_words(cmd or "")) or []:
+        if "/" in word and word not in out:
+            out.append(word)
     return out
 
 
 def _hook_entry_is_ours(cmd, script_name, pack_hooks_prefix):
     """순수 판정: 이 hook command 가 **우리 팩의 script_name 훅**을 가리키나(G10 소유 술어)."""
     tail = "/hooks/" + script_name
+    # unix: our own old forms are ours even where the shell would split or expand them (a space beside a backquote left
+    # no path word to match, so such a line could neither be removed nor pruned).
+    if os.name != "nt":
+        norm = (cmd or "").replace("\\", "/")
+        if any(norm == f or norm.endswith(" " + f) for f in _sh_old_forms(pack_hooks_prefix + script_name)):
+            return True
     for path in _hook_cmd_paths(cmd):
         if not path.endswith(tail):
             continue                     # ⓐ 경로 꼬리 정확 매치(구성요소 경계)
@@ -1641,13 +1819,16 @@ def _settings_rmw(settings_path, mutate, indent=2):
         if err:
             return err
         body = json.dumps(data, ensure_ascii=False, indent=indent)
-        if _lock is not None:
-            _lock.atomic_write_text(settings_path, body)
-        else:                       # 팩 스큐(javis_lock 부재) — mkstemp 인라인 폴백
-            fd, tmp = tempfile.mkstemp(dir=d or ".", prefix=".tmp-settings-")
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write(body)
-            os.replace(tmp, settings_path)
+        try:
+            if _lock is not None:
+                _lock.atomic_write_text(settings_path, body)
+            else:                   # 팩 스큐(javis_lock 부재) — mkstemp 인라인 폴백
+                fd, tmp = tempfile.mkstemp(dir=d or ".", prefix=".tmp-settings-")
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write(body)
+                os.replace(tmp, settings_path)
+        except OSError as e:        # 원자 교체 실패 — 파일은 그대로다. 위 계약대로 사유를 돌려준다(검사를 죽이지 않는다).
+            return "쓰기 실패(기존 파일 유지): %s (%s)" % (settings_path, e)
         return None
     finally:
         if lock is not None:
@@ -2872,8 +3053,10 @@ class Preflight:
             rows.append((ev, name, False, "event", m, None))
         return rows
 
-    def _reg_state(self, t, event, script, kind):
-        """대상 settings 하나의 등록 상태 — registered | unregistered | refused:<사유>(등록기가 쓰기를 거부하는 대상)."""
+    def _reg_state(self, t, event, script, kind, desired=None):
+        """대상 settings 하나의 등록 상태 — registered | unregistered | refused:<사유>(등록기가 쓰기를 거부하는 대상).
+        `desired == "registered"` 이면 셸이 그 경로로 실행하지 않을 옛 줄이 남아 있는 대상은 등록이 아니다(0.15.3 —
+        해제 방향은 종전대로 '우리 훅이 어떤 표기로든 있으면' registered)."""
         if os.path.islink(t):
             return "refused:symlink"
         if os.path.exists(t):
@@ -2882,6 +3065,8 @@ class Preflight:
                 return "refused:unparsable"
         if kind == "c32":
             return "registered" if self._statusline_registered(t) else "unregistered"
+        if desired == "registered" and self._holds_unrunnable_form(t, event, script):
+            return "unregistered"
         return "registered" if self._event_hook_present_any(t, event, script) else "unregistered"
 
     def reconcile_hooks(self, dry_run):
@@ -2889,11 +3074,12 @@ class Preflight:
         targets, forbidden = resolve_registration_targets()
         if forbidden and not targets:
             targets = []
+        quoting_errors = [] if dry_run else self._migrate_quoting_pass(targets)[1]
         life = lane_lifeline_scripts()
         raw_hook_tombs = lane_tombstones()[1]
         cap_state = None
         cap_deny = set()
-        rows, missing, errors = [], set(), []
+        rows, missing, errors = [], set(), list(quoting_errors)
         for event, script, structural, kind, matcher, timeout in self._reconcile_hook_table():
             lifeline = bool(structural or (life is not None and script in life))
             script_ok = os.path.isfile(os.path.join(pack_dir(), "hooks", script))
@@ -2918,7 +3104,7 @@ class Preflight:
                 desired = "registered"
             tstates = []
             for t in targets:
-                state = self._reg_state(t, event, script, kind)
+                state = self._reg_state(t, event, script, kind, desired)
                 cap_ok = (kind != "capgate"
                           or (desired == "registered"
                               and os.path.basename(os.path.dirname(os.path.abspath(t))) not in cap_deny))
@@ -2949,12 +3135,118 @@ class Preflight:
                         err = self._unregister_event_hook(t, event, script, require_tombstone=True)
                     if err and err != _REG_TOMBSTONED:
                         errors.append("%s %s/%s: %s" % (t, event, script, err))
-                    state = self._reg_state(t, event, script, kind)
+                    state = self._reg_state(t, event, script, kind, desired)
                 tstates.append({"path": t, "state": state})
             rows.append({"event": event, "script": script, "lifeline": lifeline,
                          "desired": desired, "targets": tstates})
         return {"hooks": rows, "dry_run": bool(dry_run), "pack_dir": pack_dir(),
                 "forbidden": forbidden, "missing_scripts": sorted(missing), "errors": errors}
+
+    # ── 0.15.3: 공백·따옴표 경로 — 구 무인용 등록 교정과 시작 검사 ──
+    @staticmethod
+    def _migrate_hook_quoting(data):
+        """In place: rewrite our 0.15.2 unquoted registrations to the quoted string. Order, matcher, timeout and every
+        other hook stay; where the current string already runs for the same matcher the old object is dropped instead
+        (never two runs of one hook). Returns the number of objects changed."""
+        changed = 0
+        hooks = data.get("hooks")
+        for event, script, *_rest in Preflight._reconcile_hook_table(Preflight):
+            if event == "statusLine":
+                sl = data.get("statusLine")
+                new = _requote_hook_command(sl.get("command"), script) if isinstance(sl, dict) else None
+                if new:
+                    sl["command"] = new
+                    changed += 1
+                continue
+            arr = hooks.get(event) if isinstance(hooks, dict) else None
+            if not isinstance(arr, list):
+                continue
+            blocks = [e for e in arr if isinstance(e, dict) and isinstance(e.get("hooks"), list)]
+            desired = _cys_hook_cmd(script)
+            have = {e.get("matcher") or "" for e in blocks
+                    for h in e["hooks"] if isinstance(h, dict) and h.get("command") == desired}
+            for entry in blocks:
+                key, dropped = entry.get("matcher") or "", False
+                for h in list(entry["hooks"]):
+                    new = _requote_hook_command(h.get("command"), script) if isinstance(h, dict) else None
+                    if not new:
+                        continue
+                    changed += 1
+                    if key in have:
+                        entry["hooks"].remove(h)
+                        dropped = True
+                    else:
+                        h["command"] = new
+                        have.add(key)
+                if dropped and not entry["hooks"]:
+                    arr.remove(entry)
+        return changed
+
+    def _migrate_quoting_pass(self, targets):
+        """Apply the rewrite to each target that needs it (a file that needs none is not written). One locked atomic
+        write per file: a failure leaves that file as it was. Returns (changed notes, errors)."""
+        done, errs = [], []
+        if os.name == "nt":
+            return done, errs
+        for t in targets:
+            if os.path.islink(t):
+                continue
+            preview = _read_json_tolerant(t)
+            if not isinstance(preview, dict) or not self._migrate_hook_quoting(preview):
+                continue
+            count = []
+            err = _settings_rmw(t, lambda data: count.append(self._migrate_hook_quoting(data)))
+            if err:
+                errs.append("%s: %s" % (t, err))
+            else:
+                done.append("%s %d건" % (os.path.basename(os.path.dirname(t)), sum(count)))
+        return done, errs
+
+    @staticmethod
+    def _holds_unrunnable_form(settings_path, event, script_name):
+        """unix: an old form of this pack's hook that the shell would not run as its literal path is stored there."""
+        if os.name == "nt":
+            return False
+        data = _read_json_tolerant(settings_path)
+        if not isinstance(data, dict):
+            return False
+        path = os.path.join(pack_dir(), "hooks", script_name)
+        forms = _sh_old_forms(path)
+        return any(c in forms and _sh_words(c) != ["sh", path] for c in _event_commands(data, event))
+
+    def _hook_start_failures(self, targets, only_script=None):
+        """[(settings, event, script path, why)] — every registered product hook of THIS pack that cannot start."""
+        out, cache = [], {}
+        if os.name == "nt":
+            return out
+        rows = self._reconcile_hook_table()
+        for t in targets:
+            data = _read_json_tolerant(t)
+            if not isinstance(data, dict):
+                continue
+            for event, script, *_rest in rows:
+                if only_script and script != only_script:
+                    continue
+                path = os.path.join(pack_dir(), "hooks", script)
+                for command in _event_commands(data, event):
+                    if not _is_this_packs_hook(command, path):
+                        continue
+                    if not os.path.exists(path) and tombstoned_file("hooks/" + script):
+                        continue    # 장부에 기록된 삭제 — 종전처럼 C28 의 WARN 이 말한다
+                    if command not in cache:
+                        cache[command] = _hook_start_error(command)
+                    if cache[command]:
+                        out.append((t, event, path, cache[command]))
+        return out
+
+    @staticmethod
+    def _start_failure_text(failures):
+        seen = {}
+        for t, event, path, why in failures:
+            seen.setdefault((path, why), []).append(
+                "%s/%s" % (os.path.basename(os.path.dirname(t)), event))
+        return "%s %d건: %s" % (HOOK_CANNOT_START, len(failures), " ; ".join(
+            "%s (%s · %s)" % (path, ",".join(where[:3]), why) for (path, why), where in sorted(seen.items())))
 
     # ── C08 SessionStart hook 등록 (Claude 설정) ──
     def _hook_registered(self, settings_path):
@@ -2980,6 +3272,7 @@ class Preflight:
         cmd = _cys_hook_cmd("session-start.sh")
 
         def _mutate(data):
+            Preflight._migrate_hook_quoting(data)
             arr = data.setdefault("hooks", {}).setdefault("SessionStart", [])
             # reconcile: 구·파손 엔트리 제거 후 desired 하나만 보장(중복·잔존 파손 차단).
             kept, have = _prune_stale_hook_entries(arr, "session-start.sh", cmd)
@@ -2999,9 +3292,17 @@ class Preflight:
         if forbidden and not targets:
             self.add(cid, SKIP, "등록 대상 없음 — %s" % forbidden)
             return
+        moved, move_errs = self._migrate_quoting_pass(targets) if self.fix else ([], [])
         unregistered = [t for t in targets if not self._hook_registered(t)]
         if not unregistered:
-            self.add(cid, PASS, "%d개 프로필 전부 hook 등록됨" % len(targets))
+            stuck = self._hook_start_failures(targets, "session-start.sh")
+            if stuck or move_errs:
+                self.add(cid, FAIL, " | ".join(
+                    ([self._start_failure_text(stuck)] if stuck else []) + move_errs))
+            elif moved:
+                self.add(cid, FIXED, "공백·따옴표 경로의 훅 명령 인용 교정: %s" % ", ".join(moved))
+            else:
+                self.add(cid, PASS, "%d개 프로필 전부 hook 등록됨" % len(targets))
             return
         if self.fix:
             done, errs = [], []
@@ -3011,13 +3312,18 @@ class Preflight:
                     errs.append(err)
                 else:
                     done.append(t)
-            if errs:
-                self.add(cid, FAIL, "; ".join(errs)
+            stuck = self._hook_start_failures(targets, "session-start.sh")
+            if stuck:
+                errs.append(self._start_failure_text(stuck))
+            if errs or move_errs:
+                self.add(cid, FAIL, "; ".join(errs + move_errs)
                          + (" | 등록 성공: %s" % ", ".join(done) if done else ""))
             else:
                 self.add(cid, FIXED, "hook 등록: %s" % ", ".join(done))
         else:
-            self.add(cid, FAIL, "hook 미등록 프로필: %s" % ", ".join(unregistered))
+            stuck = self._hook_start_failures(targets, "session-start.sh")
+            self.add(cid, FAIL, "hook 미등록 프로필: %s" % ", ".join(unregistered)
+                     + (" | " + self._start_failure_text(stuck) if stuck else ""))
 
     # ── C32 statusline 래퍼 등록 (Claude 설정 — T5 Phase 2-A claude rate limit 채널) ──
     # claude의 5h/주간 rate limit 잔량은 로컬 파일에 없다 — 유일한 무간섭 채널이 statusline
@@ -3031,6 +3337,8 @@ class Preflight:
         sl = data.get("statusLine")
         if not (isinstance(sl, dict) and "cys-statusline.sh" in sl.get("command", "")):
             return False
+        if _requote_hook_command(sl.get("command"), "cys-statusline.sh"):
+            return False        # 0.15.2 무인용 형태(공백 경로) — 시작하지 못하므로 재등록 대상
         # Windows 구 파손 형태(역슬래시 경로)는 미등록으로 보아 재등록(statusLine은 단일 overwrite라 중복 없음).
         return not (os.name == "nt" and "\\" in sl.get("command", ""))
 
@@ -3041,6 +3349,10 @@ class Preflight:
         base = _cys_hook_cmd("cys-statusline.sh")   # 정슬래시+따옴표(Windows) / sh <abs>(unix)
 
         def _mutate(data):
+            was = _event_commands(data, "statusLine")
+            Preflight._migrate_hook_quoting(data)
+            if _event_commands(data, "statusLine") != was:
+                return None     # 구 무인용 형태를 제자리 교정했다 — CYS_PREV_STATUSLINE 체인을 그대로 둔다
             # 기존 statusLine(우리 것이 아니면) → CYS_PREV_STATUSLINE로 보존 체인(사람용 줄 위임).
             prev = data.get("statusLine")
             prev_cmd = prev.get("command", "") if isinstance(prev, dict) else ""
@@ -3318,9 +3630,8 @@ class Preflight:
             for bi, blk in enumerate(blocks):
                 hooks = blk.get("hooks", []) if isinstance(blk, dict) else []
                 for hi, h in enumerate(hooks):
-                    cmd = h.get("command", "") if isinstance(h, dict) else ""
-                    m = re.search(r"(?:sh|bash)\s+(\S+)", cmd)
-                    if m and _path_under_tempdir(os.path.expanduser(m.group(1))):
+                    arg = _hook_script_arg(h.get("command", "") if isinstance(h, dict) else "")
+                    if arg and _path_under_tempdir(os.path.expanduser(arg)):
                         out.append((ev, bi, hi))
         return out
 
@@ -3336,9 +3647,8 @@ class Preflight:
             return (0, "hooks 루트가 객체 아님")
 
         def _is_temp(h):
-            cmd = h.get("command", "") if isinstance(h, dict) else ""
-            m = re.search(r"(?:sh|bash)\s+(\S+)", cmd)
-            return bool(m and _path_under_tempdir(os.path.expanduser(m.group(1))))
+            arg = _hook_script_arg(h.get("command", "") if isinstance(h, dict) else "")
+            return bool(arg and _path_under_tempdir(os.path.expanduser(arg)))
 
         removed = 0
         for ev in list(H.keys()):
@@ -5095,6 +5405,7 @@ class Preflight:
                 _strip_our_hook(data, "PreToolUse", APPBUILD_HOOK)
                 refused.append(True)
                 return None
+            Preflight._migrate_hook_quoting(data)
             arr = data.setdefault("hooks", {}).setdefault("PreToolUse", [])
             kept, have = _prune_stale_hook_entries(arr, APPBUILD_HOOK, cmd)
             if not have:
@@ -5203,6 +5514,7 @@ class Preflight:
                 _strip_our_hook(data, event, script_name)
                 refused.append(True)
                 return None
+            Preflight._migrate_hook_quoting(data)
             arr = data.setdefault("hooks", {}).setdefault(event, [])
             kept, have = _prune_stale_hook_entries(arr, script_name, cmd)
             if have and timeout is not None:
@@ -5530,6 +5842,11 @@ class Preflight:
             else:
                 self.add(cid, SKIP, _note)
             return
+        if self.fix:
+            _moved, _move_errs = self._migrate_quoting_pass(targets)
+            if _moved:
+                fixed.append("공백·따옴표 경로의 훅 명령 인용 교정: %s" % ", ".join(_moved))
+            fails.extend("훅 명령 인용 교정 실패(구 등록 유지) — %s" % e for e in _move_errs)
         # ★A21(W3) 훅별 중요도 티어: **각성 훅**(role-bootstrap→UserPromptSubmit) 미등록은
         #   C08(session-start)과 **대칭으로 FAIL** 이다. 종전엔 C28 전체가 WARN 이라, 부트 발화의
         #   유일한 트리거가 빠져 있어도 preflight 가 초록에 가까웠다(C08=FAIL vs C28=WARN 비대칭 —
@@ -5746,6 +6063,10 @@ class Preflight:
                         (fails if tier_fatal else warns).append(
                             "%s %s(%s) 미등록%s" % (os.path.basename(t), script_name, event,
                                                    "(--fix로 등록)" if tier_fatal else "(--fix)"))
+        # 0.15.3: 등록 문자열이 있어도 시작하지 못하는 훅은 FAIL(경로 명시) — 문자열 대조만으로 PASS 하지 않는다.
+        _stuck = self._hook_start_failures(targets)
+        if _stuck:
+            fails.insert(0, self._start_failure_text(_stuck))
         _cap_word = {
             CAPGATE_ON: "등록(조건 충족)",
             CAPGATE_OFF: ("조건 거짓 — 해제 %d건" % len(_cap_removed)) if _cap_removed
