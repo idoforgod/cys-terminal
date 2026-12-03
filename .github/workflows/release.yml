@@ -1390,9 +1390,18 @@ jobs:
           releaseBody: |
             cys 터미널 ${{ github.ref_name }}. macOS는 .dmg, Windows는 -setup.exe를 내려받아 설치하세요. 기존 사용자는 앱 내 Update 버튼으로 자동 갱신됩니다.
 
+            **알려진 한계 1:** 이 판은 유료 공급사 스킬 6개(voice-clone-elevenlabs, voice-clone-elevenlabs-chunk, voice-clone-elevenlabs-synth-qc, heygen-avatar-render, heygen-avatar-render-api, heygen-avatar-render-gate)를 뺍니다. 업데이트 순간 그 파일을 지울 수 없으면(예: 다른 프로그램이 열어 두고 있을 때, 주로 Windows) 업데이트는 성공으로 끝나지만 그 스킬이 남아 쓸 수 있는 상태로 보일 수 있습니다. 업데이트 뒤 `~/.cys/pack/skills/`(Windows: `C:\Users\<사용자 이름>\.cys\pack\skills\`)와 부서 팩 `~/.cys/pack-dept-<부서 이름>/skills/` 에 위 이름의 폴더가 있으면, 그 파일을 연 프로그램을 닫고 폴더를 지우십시오.
+            **알려진 한계 2:** 업데이트가 그 스킬 파일을 지우는 바로 그 순간에 저장한 내용은 사라질 수 있습니다(0.15.2 와 같습니다).
+
+            **바뀐 것:** 유료 공급사(ElevenLabs·HeyGen) 스킬과 FAL 이 아닌 종량제 공급사 안내를 뺐습니다(구독제 또는 무료 오픈소스만). FAL 은 그대로이며, FAL 설정과 코드 경로는 그대로임을 확인했고 시험에서 실제 FAL 호출은 하지 않았습니다. 이 팩에는 모션 그래픽 경로가 없습니다(HyperFrames 안내 삭제). 동의를 받은 뒤 Claude·Codex·Antigravity CLI 를 설치하는 창, 설치 뒤 Claude 자동 시작(Windows 는 안내만), PATH 안내, 경로에 빈칸이 있을 때 훅이 시작되지 않던 문제 수정, 보류된 전송을 알리고 보관하는 수정 등이 들어 있습니다. 자세한 내용은 저장소의 docs/RELEASE_NOTES_0.15.3.md 에 있습니다.
+
+            **Windows:** <to be filled by the head after the real-machine check>
+
             <!-- cys-win-sac: unsigned -->
             **Windows 스마트 앱 컨트롤(SAC):** 이 판의 cys 설치 파일과 cys 실행파일은 코드 서명이 없습니다. 스마트 앱 컨트롤이 켜진 PC에서는 실행이 막힐 수 있으며, 이 판은 스마트 앱 컨트롤 적용 PC에서 검증하지 않았습니다.
             **Windows Smart App Control:** this release's cys installer and cys executables are not code-signed. They may be blocked on PCs with Smart App Control on, and this release was not verified on a Smart App Control PC.
+
+            **0.15.4 로 넘긴 것:** 업데이트가 옛 스킬 파일을 지우는 방식의 재설계(알려진 한계 1·2)를 가장 먼저 다룹니다.
           releaseDraft: true      # ★v0.14.0(2026-07-28): draft 생성까지만 — 공개 발행·latest 마킹은 오너 승인 후
                                   #   별도 집행(발행=외부 공개 denylist). 구 'false 자동발행'은 승인 게이트와 충돌.
           prerelease: false
