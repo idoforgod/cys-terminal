@@ -74,20 +74,58 @@ fn fence(s: &crate::state::Surface, tag: &str) {
     wait_until(Duration::from_secs(10), || screen(s).contains(tag)).expect("the fence never reached the screen");
 }
 
+/// A pane writer held inside one idle-shell job (see [`hold_writer`]). Dropping it releases the writer on every path,
+/// a failing assert included (B12f FIX1 M-b), so a regression shows up as a FAILED test, never as a test that hangs
+/// with the writer parked.
+struct Held {
+    release: std::sync::mpsc::Sender<()>,
+    caller: Option<std::thread::JoinHandle<Value>>,
+}
+impl Held {
+    /// Release the writer, then join the held job's caller (its settle is bounded, so it returns).
+    fn release(mut self) -> Value {
+        let _ = self.release.send(());
+        self.caller.take().expect("released once").join().expect("the held job's caller panicked")
+    }
+}
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = self.release.send(());
+    }
+}
+
 /// Hold the pane writer inside one idle-shell job (it has claimed the job and runs the seam before its proof) until
-/// the returned sender sends. Returns once the writer is inside: an event, not a sleep, so nothing drains the channel
-/// behind it. The caller of the held job runs on its own thread; join it after the release.
-fn hold_writer(d: &Arc<Daemon>, s: &crate::state::Surface, tag: &'static str) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<Value>) {
+/// the guard is released or dropped. Returns once the writer is inside: an event, not a sleep, so nothing drains the
+/// channel behind it. The seam's own wait is bounded too (60 s) - a second line of defence for a hung test.
+fn hold_writer(d: &Arc<Daemon>, s: &crate::state::Surface, tag: &'static str) -> Held {
     let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     crate::state::set_idle_shell_test_hook(s.pid, Box::new(move |_w: &mut dyn Write| {
         let _ = entered_tx.send(());
-        let _ = release_rx.recv();
+        let _ = release_rx.recv_timeout(Duration::from_secs(60));
     }));
     let (d1, sid) = (d.clone(), s.id);
     let caller = std::thread::spawn(move || call(&d1, METHOD, sid, &format!(": {tag}\r")));
+    let held = Held { release: release_tx, caller: Some(caller) };
     entered_rx.recv_timeout(Duration::from_secs(60)).expect("the writer never entered the held job");
-    (release_tx, caller)
+    held
+}
+
+/// One idle-shell RPC on its own thread, its answer awaited under a hang watchdog (B12f FIX1 M-b, m-2). The product
+/// answers by `try_send` (a full channel refuses at once) or by settle's two bounded waits, so a call that does not
+/// answer within 30 s is a FAILED test on this line, not a hung one. On the passing path the thread is joined, so it
+/// no longer holds the daemon Arc at teardown.
+fn call_within(d: &Arc<Daemon>, sid: u64, text: &str, what: &str) -> Value {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (d1, text) = (d.clone(), text.to_string());
+    let t = std::thread::spawn(move || {
+        let _ = tx.send(call(&d1, METHOD, sid, &text));
+    });
+    let resp = rx
+        .recv_timeout(Duration::from_secs(30))
+        .unwrap_or_else(|_| panic!("{what}: the RPC did not answer within 30 s (the hand-off or a wait blocked)"));
+    t.join().expect("the RPC thread panicked");
+    resp
 }
 
 /// Positive control: the shell is in the foreground at the write -> the line is written, the answer says so, and the
@@ -157,8 +195,8 @@ fn a_pane_that_becomes_a_seat_before_the_write_is_refused() {
     crate::state::p1_e0_stop_daemon(&d);
 }
 
-/// F2 / F4: the pane closes between accept and write (its shell is killed) -> no 'written', zero bytes, and the caller
-/// returns within the two bounds (no hang on the reply channel).
+/// F2 / F4: the pane closes between accept and write (its shell is killed) -> no 'written', zero bytes, and the call
+/// returns (B12f FIX1 m-2: the whole call is supervised by `call_within`; a hung dispatch fails the test there).
 #[test]
 fn a_pane_closed_between_accept_and_write_types_nothing_and_does_not_hang() {
     let d = daemon();
@@ -169,13 +207,9 @@ fn a_pane_closed_between_accept_and_write_types_nothing_and_does_not_hang() {
         wait_until(Duration::from_secs(5), || crate::governance::idle_shell_write_proof(&s2).is_err())
             .expect("the killed shell still passes the proof");
     }));
-    let t = Instant::now();
-    let resp = call(&d, METHOD, s.id, "echo IDLEW_GONE_4\r");
-    let took = t.elapsed();
+    let resp = call_within(&d, s.id, "echo IDLEW_GONE_4\r", "pane closed");
     assert_eq!(resp["ok"], json!(false), "a closed pane was reported as written: {resp}");
     assert_eq!(resp["error"]["code"], json!("not_idle_shell"), "{resp}");
-    let bound = Duration::from_millis(crate::state::IDLE_SHELL_REACH_MS + crate::state::IDLE_SHELL_WRITE_MS + 5_000);
-    assert!(took < bound, "the caller waited {took:?} (bound {bound:?} incl. the seam's own wait)"); // wallclock: guard the return is guaranteed - settle answers within its two recv_timeout bounds (IDLE_SHELL_REACH_MS + IDLE_SHELL_WRITE_MS); the extra 5 s only separates a hang from scheduling delay
     assert!(!screen(&s).contains("IDLEW_GONE_4"));
     crate::state::p1_e0_stop_daemon(&d);
 }
@@ -209,7 +243,7 @@ fn a_backlog_before_ours_refuses_or_withdraws_with_zero_bytes() {
     let s = shell_pane(&d);
     // The writer is held inside one job (an event, not a sleep: B12f), so nothing drains the channel while we fill it
     // (before: a 2.5 s write stall plus a 400 ms sleep "so the writer takes the stall first").
-    let (release, held) = hold_writer(&d, &s, "IDLEW_HOLD_6A");
+    let held = hold_writer(&d, &s, "IDLEW_HOLD_6A");
     let mut queued = 0usize;
     for _ in 0..1_000 {
         if s.write_tx.try_send(WriteReq::Program(Vec::new())).is_ok() {
@@ -218,24 +252,21 @@ fn a_backlog_before_ours_refuses_or_withdraws_with_zero_bytes() {
     }
     eprintln!("G-R1 backlog: {queued} of 1000 program sends were queued");
     assert!(queued < 1_000, "the writer channel is bounded");
-    let resp = call(&d, METHOD, s.id, "echo IDLEW_FULL_6\r");
+    let resp = call_within(&d, s.id, "echo IDLEW_FULL_6\r", "full channel");
     assert_eq!(resp["error"]["code"], json!("write_stalled"), "{resp}");
-    release.send(()).unwrap();
-    let _ = held.join();
+    let _ = held.release();
 
     // (b) The writer is held until AFTER our call has answered (before: a stall of the first bound + 800 ms, a margin).
     let s2 = shell_pane(&d);
-    let (release2, held2) = hold_writer(&d, &s2, "IDLEW_HOLD_6B");
+    let held2 = hold_writer(&d, &s2, "IDLEW_HOLD_6B");
     for _ in 0..50 {
         s2.write_tx.try_send(WriteReq::Program(Vec::new())).ok().unwrap();
     }
-    let t = Instant::now();
-    let resp = call(&d, METHOD, s2.id, "echo IDLEW_SLOW_6\r");
-    eprintln!("G-R1 backlog (slow writer): answer after {:?}: {resp}", t.elapsed());
+    let resp = call_within(&d, s2.id, "echo IDLEW_SLOW_6\r", "withdrawal");
+    eprintln!("G-R1 backlog (slow writer): {resp}");
     assert_eq!(resp["error"]["code"], json!("not_idle_shell"), "{resp}");
     assert!(resp["error"]["message"].as_str().unwrap_or("").contains("did not reach"), "{resp}");
-    release2.send(()).unwrap();
-    let _ = held2.join();
+    let _ = held2.release();
     fence(&s, "IDLEW_FENCE_6A");
     fence(&s2, "IDLEW_FENCE_6B");
     assert!(!screen(&s).contains("IDLEW_FULL_6") && !screen(&s2).contains("IDLEW_SLOW_6"), "zero bytes on both panes");
