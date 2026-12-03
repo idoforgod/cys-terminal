@@ -292,10 +292,18 @@ fn a_writer_that_ends_with_our_line_queued_answers_pane_gone_at_once() {
     tx.try_send(WriteReq::Data(b"x".to_vec())).ok().unwrap();
     tx.try_send(WriteReq::IdleShell(Box::new(job))).ok().unwrap();
     let h = spawn_writer(rec.clone(), rx);
-    // "At once" from the answer, not from a clock (B12f): the first wait is 10 s and a timeout there answers WriterBusy;
-    // PaneGone comes ONLY from the disconnect branch of `IdleShellTicket::settle`. So PaneGone proves the caller learned
-    // of the ended writer without waiting out either bound.
-    assert_eq!(ticket.settle(10_000, 10_000), IdleShellResult::PaneGone);
+    // "At once" without a clock verdict (B12f): the caller's two bounds are 600 s, so an answer that comes at all within
+    // the 30 s receive guard was NOT a waited-out bound. The guard only separates "learned that the writer ended" from
+    // "waited out a bound" (a settle that sleeps its bound and only then reads the disconnect fails here).
+    let (answer_tx, answer_rx) = std::sync::mpsc::channel();
+    let caller = std::thread::spawn(move || {
+        let _ = answer_tx.send(ticket.settle(600_000, 600_000));
+    });
+    let answer = answer_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the caller waited out the bound instead of learning that the writer ended");
+    assert_eq!(answer, IdleShellResult::PaneGone);
+    caller.join().unwrap();
     h.join().unwrap();
     assert!(rec.bytes.lock().unwrap().is_empty());
 }
