@@ -11,12 +11,12 @@
 // check is the ci-branch.yml job `prev-vendor-freshness` (fetch-depth: 0, `--check`).
 //
 // WINDOW         : 57 resolvable release tags (v*/pack-v* >= 0.14.0, not HEAD's own), v0.14.0 .. v0.15.2
-// PACK_ALL paths : 504   (build.rs:48-65 predicate)
-// with a row     : 138
-// unchanged      : 366   (identical in every tag they appeared in -> no row needed:
+// PACK_ALL paths : 498   (build.rs:48-65 predicate)
+// with a row     : 155
+// unchanged      : 343   (identical in every tag they appeared in -> no row needed:
 //                  an unedited copy already equals the embed and Arm 1 matches before the table)
 // absent         : 0   (new in this release - no previous vendor content exists)
-// generated from : dde62c65bc7c2138b31b37e9dce1905ca7ee6a99
+// generated from : 754b1c195f8885137992325edac053e6aff0f88c
 
 /// `(rel, &[sha256 of that path's content in each prior release where it differed])`.
 /// Sorted by `rel`; [`prev_vendor_hashes`] relies on that for a binary search.
@@ -136,25 +136,42 @@ pub static PREV_VENDOR_HASHES: &[(&str, &[&str])] = &[
     ("round/RECOVERY.md", &["fa8b3a7479d8df33aaf73f7d30f05a48614b2c3812104aec5af8aabed30efd7f"]),
     ("round/SESSION_STATE.md", &["171c8614540e78da5b9ee14bafbceb696827b7fa11918204824a3439b1f03aa3"]),
     ("round/TOOL_RESULT_VOCAB.md", &["646ae3222e83544ec37f4658266a19660af072d5632a158abe599a92e021093f"]),
-    ("round/capability_catalog.json", &["3ca53b789c71271621ded3cae8b0f459f289058e37507e9510c9135849a25344"]),
+    ("round/capability_catalog.json", &["3ca53b789c71271621ded3cae8b0f459f289058e37507e9510c9135849a25344", "16944a1b82ad6fe9337f656b2cf0f65cc922298078dbd259254846b766364b98"]),
+    ("round/video-archetypes/avatar-spokesperson/workflow.json", &["8d31b01d9754efdb4852d82b93b2092b7175d0bc954a19a841208c70d41b716c"]),
+    ("round/video-archetypes/character-animation/workflow.json", &["25111b3250cf715f3d406000968c1d22a5d58c1b108bdcab009cbdb474de01a1"]),
+    ("round/video-archetypes/localization-dub/workflow.json", &["27aa4bc75a30fdb41b396692b56cc9641e84b78a26545e9e0910c8eda717f640"]),
+    ("round/video_provider_catalog.json", &["7acc88ca2fc892718b1d500dbc52b2a308df96ae992500e9250367ac79040bd1"]),
     ("schedule.json", &["30f2a4438596f963d320a0e28a6b00e49f546a7b4c25ef495eae2e2665adc1b9", "2651bc990ee683869728ab680abebca92d53ab8da1c35688d6f3ac64b3f7a8d7"]),
     ("schemas/verdict_schema.json", &["616f6013c1986299b8f14076a0b714eef2af5be21db6f678bc4feb06b1aeef94"]),
     ("skills/APPBUILD.md", &["1cbbaf98be18ee67d6612374453d5937b657dc67fbed5b0e2d6ed61a69bf6e90"]),
     ("skills/THIRD_PARTY.md", &["174e6841302273ad4dba7a96b8c2137d13a4a0270119341e5f1fa7915e29033e"]),
+    ("skills/VIDEO_CREATOR.md", &["fc6b17350a22cfb14ff94196afb79dc236fca77d0468c83464aabf31fa748acf"]),
+    ("skills/audio-post-music/SKILL.md", &["d59163c48d95837fb36cdf0ec9a72cbf42d639e0742c30c230ea3025733c4ec2"]),
+    ("skills/audio-post/SKILL.md", &["5ddaa924dd6069795a49a43280359f754dc6ed414223b7284493ee65c2ba1800"]),
     ("skills/brainstorming/visual-companion.md", &["dc5a0ec29da4dbef606c0258c0898245ae1525210a7ffa34cfc4bdf1774dc51f"]),
     ("skills/caption-correct/SKILL.md", &["9e7920355aa3715020dbb651840f6def83f78e54a440fc469b291eb99d9c75b7"]),
+    ("skills/cost-preview-confirm/SKILL.md", &["509e16ec411a3d0f94c8fcbbf91a28d0101d605ad3c5827625c054c99842a5eb"]),
     ("skills/eval-driven-self-improvement/SKILL.md", &["32088e21afa99ee992cbb360910cc2745e50a225853a2f320fa709889765c2d1"]),
     ("skills/grill-me/SKILL.md", &["b88efc3d02341627dfebb5181e99dbb7b54669ab554cd6d8e091e9fe4cf8f32f"]),
     ("skills/harness-creator/SKILL.md", &["89c3dd5e673cd36780782831592060ab69cbbc71fa10f20158d892f05021f6d2"]),
     ("skills/harness-creator/references/IMPLEMENTATION-STATUS.md", &["2ab70feb77d1bac51af86bd9ed3d4d859e47ab35447fde7d9ebef110a89883df"]),
     ("skills/harness-creator/references/architecture-patterns.md", &["0016d45b5bae244a1df36cc1a24dc0f05d6caf0b69627661272a49fe24410c2e"]),
+    ("skills/media-gen-video/SKILL.md", &["6ea916f729e2ed8399a9122b0dc1c930fa55b7c2e0518fa753538a79de3b25bd"]),
     ("skills/rsi-learning-loop/SKILL.md", &["9bba80266eba446994eb78ac78b562155c87d30971eb24a619d894d0054c6513"]),
+    ("skills/script-writer-structure/SKILL.md", &["a271f090d2245aa54b1644b0791c5fa3a6b25431e982bc1e80a223b98a950360"]),
+    ("skills/script-writer-voice-prep/SKILL.md", &["f9a22507b94ce5a8a5e9d7d2787adfda428636045b96c998c751c03da0e9fec7"]),
+    ("skills/script-writer/SKILL.md", &["5653fe95373232d522bd89d692751f6cf0f468e0f785bb47242cca98d2e25ca9"]),
     ("skills/skillscan-semantic/SKILL.md", &["344adbc76d348b332c580d35d318d820c97e70375074d7394665d6eaf27dbe05", "2ddb18e5d0865936f3bf69286954b456da6cf2383792ebae4bdcb2e435173e5f"]),
+    ("skills/suite-runtime-keys/SKILL.md", &["3e632b06fd97f369cddb372dc72c2a51597738cf59246c66d6f372c625d6abe4"]),
     ("skills/timesfm-forecasting/SKILL.md", &["9f47d9d283b741686e88fa3b8af64b97c62b108cbca7cea53d93a94ebd92d3a2"]),
     ("skills/vibecoding-eval/SKILL.md", &["0ba5b3014ef058ab24fdbfb7d210b3c7e45a94509382b7e9b052a78e73319062"]),
     ("skills/vibecoding-knowledge/SKILL.md", &["b736fc8533fd20099750255a90b50c3e6da55d76bccd7c6c1827548be9b6cfdb"]),
     ("skills/vibecoding/SKILL.md", &["b4e71de3fcc0ab02875cc7e7d0c49e3451b142730fde76842bb22a0d9a381840", "ee3628c59d862bc251980db854458fd2f6fc33dd2541874a7f8ebffbd5c03f3b", "58da4588c68eebe68ab736ecc876798fb603a0550afc0ff36fa5dafbabb06bb3"]),
-    ("skills/voice-local/SKILL.md", &["357960050f7672934b09f222cd253fa07e12f3ff9428cb27f6f6c90b24d10ccd"]),
+    ("skills/video-stitch-captions/SKILL.md", &["cdeea816f1fe8477a8c5cd2f062de20f67600fa8221577fa0d772f65c5476a1c"]),
+    ("skills/video-stitch/SKILL.md", &["6282512329689167b1130c2714f4f04d80ca474ffc086175e3d90c5287cba59a"]),
+    ("skills/video-verify-audio-sync/SKILL.md", &["5722093a6d70fed43025c013f2fad9eb2dd6db544c2c7ec09c371bb32814e4fb"]),
+    ("skills/voice-local/SKILL.md", &["357960050f7672934b09f222cd253fa07e12f3ff9428cb27f6f6c90b24d10ccd", "24b7794dd0ee556e539a7afc0fe46067999b966b4b99290cc1c58e2256c792c2"]),
+    ("skills/youtube-video-pipeline/SKILL.md", &["451d53570281480a661fd2cb4f82f8e4c9bfa87f5593ce1f5bcf8102dcdedeaf"]),
     ("soul.md", &["d415b1caa6cec8f32592b56400c564cba5885d92ca624358bc521894dee6b1bd", "4734e96d3dd0bbb9cea041e13c19e8a038861aa79894d84da4c6b1c5abb72c95", "c6e67b6b1e1e77da2b6d12765954d48ad67e4211896756c814c7eb3d298ba729"]),
     ("state/hook-targets.json.example", &["a93e58142c2dac942150b519afec2a3da8bb28c58c3d9fd3a3baf60645092566", "00b74a46b06d75f13279e969c1b68943c3f1a735bb0b4b474fbe24476e881b5b"]),
     ("web/office-boot.js", &["78bcf310635b6ee58959d0830c1c3680bf3981ba587d8b16750554a9f6a28ac2"]),
