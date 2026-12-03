@@ -673,7 +673,7 @@
       "path": "skills/vibecoding-verify/SKILL.md"
     },
     {
-      "description": "아바타 클립·HyperFrames 모션그래픽·생성형 B-roll·자막·배경음악을 하나의 완성 영상으로 합성하는 대표 편집 스킬 — 컴포지팅(아바타 항상 노출)·B-roll 배치·자막 번인을 하위 스킬로 오케스트레이션하고 FFmpeg로 마스터 렌더한다. \"영상 합성 / 편집 / 클립 결합 / 컴포지팅 / 자막\" 트리거, 또는 youtube-video-pipeline 합성 단계로 발동.",
+      "description": "아바타 클립·모션그래픽 클립·생성형 B-roll·자막·배경음악을 하나의 완성 영상으로 합성하는 대표 편집 스킬 — 컴포지팅(아바타 항상 노출)·B-roll 배치·자막 번인을 하위 스킬로 오케스트레이션하고 FFmpeg로 마스터 렌더한다. \"영상 합성 / 편집 / 클립 결합 / 컴포지팅 / 자막\" 트리거, 또는 youtube-video-pipeline 합성 단계로 발동.",
       "id": "skill:video-stitch",
       "kind": "skill",
       "name": "video-stitch",
@@ -771,7 +771,7 @@
       "path": "skills/writing-shape/SKILL.md"
     },
     {
-      "description": "주제 한 문장 → 완성된 유튜브 영상(모션그래픽 + 생성형 B-roll + 음악 + 썸네일)을 end-to-end로 자동 제작하는 대표 오케스트레이터 스킬. 대본→음성→생성형 비주얼→모션그래픽→음악→합성→검증의 기둥을 순서대로 굴린다. \"유튜브 영상 만들어 / AI 영상 자동 제작 / make a youtube video\" 트리거, 또는 /goal 이 영상 제작 목표를 받을 때 발동.",
+      "description": "주제 한 문장 → 완성된 유튜브 영상(생성형 B-roll + 음악 + 썸네일 · 모션그래픽은 직접 렌더한 클립이 있을 때만)을 end-to-end로 자동 제작하는 대표 오케스트레이터 스킬. 대본→음성→생성형 비주얼→음악→합성→검증의 기둥을 순서대로 굴린다. \"유튜브 영상 만들어 / AI 영상 자동 제작 / make a youtube video\" 트리거, 또는 /goal 이 영상 제작 목표를 받을 때 발동.",
       "id": "skill:youtube-video-pipeline",
       "kind": "skill",
       "name": "youtube-video-pipeline",
