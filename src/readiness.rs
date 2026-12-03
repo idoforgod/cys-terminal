@@ -2363,7 +2363,8 @@ mod tests {
             }
         }
         // A pane short enough to lose the welcome and question lines (rows from `> 1.` down) is still held:
-        // the second needle `2. Sign in with Device Code` carries it. Fewer rows (the `> 1.` row gone too) are not
+        // the codex-signin-method gate's second needle (the Device Code row; its text lives only in
+        // first_run_gates.rs - H-READY-13 refuses a copy here) carries it. Fewer rows (the `> 1.` row gone too) are not
         // identified - accepted residual, carried in the report (the menu is 9 rows).
         let clipped = clip_tail(fixtures::CODEX_SIGNIN_METHOD, 7);
         assert!(clipped.starts_with("> 1."), "premise: the clip starts at the cursor row:\n{clipped}");

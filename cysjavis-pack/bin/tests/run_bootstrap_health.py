@@ -13459,8 +13459,23 @@ def h_ready_13():
     notes.append("판정 단일 소유 · 숨은 입력 0")
 
     # ⓑ 관문 축이 문면 SOT 를 소비한다(사본 신설 0)
-    need("first_run_gates::identify(o.gates, o.screen)" in judge,
-         "관문 AND 항이 코퍼스를 소비하지 않는다 — ready 가 관문 화면에서 참이 된다(실사고 경로)")
+    #   UNIT-C FIX2 (0.15.3) moved the corpus call one level down: judge -> gate_on_screen ->
+    #   gate_in_foreground -> first_run_gates::identify. The pin proves each link of that chain, and that a
+    #   non-codex seat's first statement in gate_in_foreground is the plain corpus answer (no other path).
+    _jfn = _slice_between(judge, "pub fn judge(", "\n}\n", "H-READY-13 judge 본문")
+    need("match gate_on_screen(o)" in _jfn,
+         "관문 AND 항이 코퍼스를 소비하지 않는다 — judge 가 gate_on_screen 을 부르지 않는다(실사고 경로)")
+    _gos = _slice_between(judge, "fn gate_on_screen<", "\n}\n", "H-READY-13 gate_on_screen 본문")
+    need("gate_in_foreground(o.gates, o.screen," in _gos,
+         "관문 AND 항이 코퍼스를 소비하지 않는다 — gate_on_screen 이 gate_in_foreground 를 거치지 않는다")
+    _gif = _slice_between(judge, "pub fn gate_in_foreground<", "\n}\n", "H-READY-13 gate_in_foreground 본문")
+    _gi = _gif.find(") -> Option<&'a first_run_gates::Gate> {")
+    need(_gi > 0, "H-READY-13: gate_in_foreground 시그니처 앵커 부재 — 코드가 바뀌었으면 핀을 함께 옮겨라")
+    _gif_body = _gif[_gi:]
+    _gif_stmts = [ln.strip() for ln in _gif_body.splitlines()[1:]
+                  if ln.strip() and not ln.strip().startswith("//")]
+    need(_gif_stmts[:3] == ["if !codex_seat {", "return first_run_gates::identify(gates, screen);", "}"],
+         "관문 AND 항이 코퍼스를 소비하지 않는다 — codex 가 아닌 좌석의 첫 판정이 first_run_gates::identify 가 아니다")
     sot_rel = os.path.join("src", "first_run_gates.rs")
     sot = _repo_file(os.path.join("src", "first_run_gates.rs"))
     _d0 = sot.index("const DEFS:")

@@ -17592,7 +17592,8 @@ mod unit_c_fix1_reused_seat_tests {
     #[test]
     fn launch_agent_routes_its_boot_through_the_guard() {
         let src = include_str!("cys.rs");
-        let p = src.find("\nfn run_launch_agent_opts(").expect("launch-agent definition");
+        // split literal: run_bootstrap_health pins take the FIRST occurrence of the definition text (H-SEAT-4AXIS ③).
+        let p = src.find(concat!("\nfn run_launch_agent", "_opts(")).expect("launch-agent definition");
         let end = p + src[p..].find("\n}\n").expect("fn end");
         let body = &src[p..end];
         let g = body.find("launch_on_surface_guarded(").expect("launch-agent does not call the reused-seat guard");
@@ -17660,7 +17661,9 @@ mod unit_c_fix1_reused_seat_tests {
     // ── FIX2 new-seat path: the boot poll and the re-sample right before the first launch write ──
     fn boot_body() -> &'static str {
         let src = include_str!("cys.rs");
-        let p = src.find("\nfn boot_agent_on_surface(").expect("boot definition");
+        // split literal: run_bootstrap_health pins take the FIRST occurrence of the definition text in this
+        // file (H-SEAT-4AXIS and five others); the unsplit text here would sit before the real definition.
+        let p = src.find(concat!("\nfn boot_agent_on", "_surface(")).expect("boot definition");
         let end = p + src[p..].find("\n}\n").expect("fn end");
         &src[p..end]
     }
