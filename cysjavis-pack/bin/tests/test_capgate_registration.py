@@ -1285,7 +1285,7 @@ class HookPathQuoting(_CapgateEnv):
         prefix = os.path.join(str(self.pack), "hooks") + os.sep
         cmd = pf._cys_hook_cmd("inject-context.sh")
         self.assertTrue(pf._hook_entry_is_ours(cmd, "inject-context.sh", prefix), cmd)
-        self.assertFalse(pf._hook_entry_is_ours("sh '/home/u/my tools/hooks/inject-context.sh'",
+        self.assertFalse(pf._hook_entry_is_ours("sh '/home/x/my tools/hooks/inject-context.sh'",
                                                 "inject-context.sh", prefix))
         temp = os.path.join(str(self.scratch), "a b", "hooks", "x.sh")
         sp = self.root / "temp-settings.json"
