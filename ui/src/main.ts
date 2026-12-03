@@ -11819,8 +11819,15 @@ start()
 // (src/autostart_run.rs); this only retries a few times while the first plain terminal is still printing or not idle yet.
 // Errors are logged, never shown as a dialog and never block the app.
 let claudeAutostartBusy = false;
+// B12d: a request (e.g. 'agent-install-done') that arrives while a check is in flight is kept, not dropped: the
+// in-flight check may already have read the install as still running. Any number of such requests collapse into ONE
+// fresh check after the current one ends (also after an error). Rust still decides; its typed marker stops a second start.
+let claudeAutostartRetained = false;
 async function claudeAutostartSoon(): Promise<void> {
-  if (claudeAutostartBusy) return;
+  if (claudeAutostartBusy) {
+    claudeAutostartRetained = true;
+    return;
+  }
   claudeAutostartBusy = true;
   try {
     for (let attempt = 0; attempt < 6; attempt++) {
@@ -11847,5 +11854,9 @@ async function claudeAutostartSoon(): Promise<void> {
     console.warn("[claude-autostart]", e);
   } finally {
     claudeAutostartBusy = false;
+    if (claudeAutostartRetained) {
+      claudeAutostartRetained = false;
+      void claudeAutostartSoon();
+    }
   }
 }
