@@ -1645,14 +1645,21 @@ mod engine_tests {
         p.installer_timeout = Duration::from_secs(2);
         let t0 = std::time::Instant::now();
         let s = run(&p);
-        assert!(t0.elapsed() < Duration::from_secs(20), "시간 상한이 걸리지 않았다: {:?}", t0.elapsed());
+        assert!(t0.elapsed() < Duration::from_secs(20), "시간 상한이 걸리지 않았다: {:?}", t0.elapsed()); // wallclock: guard the return is guaranteed - run() stops the installer at installer_timeout (2 s here) and kills its group; 20 s only separates a hang from scheduling delay
         let o = outcome(&s, Cli::Agy);
         assert_eq!(o.verdict, Verdict::TimedOut);
         assert!(o.detail.as_deref().unwrap_or("").contains("2 s"), "시간 초과 문구: {o:?}");
         let pid: i32 = std::fs::read_to_string(&pidfile).expect("손자 pid").trim().parse().unwrap();
-        std::thread::sleep(Duration::from_millis(300));
+        // B12f: wait for the event, not a fixed 300 ms sleep. The group kill is SIGKILL (cannot be caught), so once run()
+        // answered TimedOut the grandchild dies and launchd reaps it. The 10 s bound only stops a hang; when the group
+        // was NOT killed the grandchild sleeps 300 s and the assert below fails.
         // SAFETY: signal 0 은 존재 확인뿐이다.
-        let alive = unsafe { libc::kill(pid, 0) } == 0;
+        let alive_now = || unsafe { libc::kill(pid, 0) } == 0;
+        let gone = Instant::now() + Duration::from_secs(10);
+        while alive_now() && Instant::now() < gone {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let alive = alive_now();
         assert!(!alive, "설치기의 손자 프로세스(sleep {pid})가 살아 있다 — 그룹 kill 이 안 됐다");
     }
 
