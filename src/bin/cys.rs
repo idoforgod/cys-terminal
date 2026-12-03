@@ -34978,6 +34978,9 @@ mod tests {
         assert_eq!(version_gates(("2.0.0", 0), ("1.0.0", 0), "1.0.0", "1.0.0"), VersionGate::Apply);
         // min_binary 파싱 실패 → BinaryTooOld(fail-CLOSED)
         assert_eq!(version_gates(("2.0.0", 0), ("1.0.0", 0), "junk", "1.0.0"), VersionGate::BinaryTooOld);
+        // 0.15.3 floor (RG1-FIX2): the 0.15.2 binary is refused the 0.15.3 pack, the 0.15.3 binary takes it
+        assert_eq!(version_gates(("0.15.3", 0), ("0.15.2", 0), "0.15.3", "0.15.2"), VersionGate::BinaryTooOld);
+        assert_eq!(version_gates(("0.15.3", 0), ("0.15.2", 0), "0.15.3", "0.15.3"), VersionGate::Apply);
     }
 
     /// v6 튜플 전이 케이스(설계 §3 의무): free→pro / pro.N→pro.N+1 / pro 역행 / base rebase.

@@ -57,7 +57,7 @@ pack_version은 빌드 시점 `CARGO_PKG_VERSION`에 용접돼 있어(`cys.rs bu
 1. 버전 범프(§0) → `cargo build --release --bin cys` (Tauri 빌드 불요 — cys 단독).
 2. pack 3종 생성 — release.yml `pack-artifacts` 잡과 동일 파라미터(스캔 게이트 2종 선행 포함):
    `cys pack-manifest --key-id … --signed-at … --expires-at … --min-binary-version $PACK_MIN_BINARY > pack-manifest.json`
-   (`$PACK_MIN_BINARY` = release.yml `PACK_MIN_BINARY` env 와 **동일값** — 현행 0.15.2 — 2026-11-30 0.15.2(팩의 CSO 지침이 0.15.1 본체에 없는 `cys lines` · `cys send --class` 를 지시한다 · 아래 기능 의존 하한 · AE3 그대로) 상향. 수기 리터럴 금지:
+   (`$PACK_MIN_BINARY` = release.yml `PACK_MIN_BINARY` env 와 **동일값** — 현행 0.15.3 — 2026-12-04 0.15.3(본체 병합과 팩 파이썬을 함께 바꾼 판 · 0.15.2 본체 + 0.15.3 팩의 미시험 조합 차단 · 헤드 판정 RG1-FIX2) 상향, 그 전 2026-11-30 0.15.2(팩의 CSO 지침이 0.15.1 본체에 없는 `cys lines` · `cys send --class` 를 지시한다 · 아래 기능 의존 하한 · AE3 그대로) 상향. 수기 리터럴 금지:
    두 레인 값보다 낮게 서명하면 아래 불변 규칙이 막은 스큐가 이 수동 문으로 재개방된다.)
    → 결정론 tar(`--mtime` 고정) → minisign 서명.
 3. **직전 릴리스의 latest.json + 바이너리 업데이트 자산을 그대로 동봉**해 새 릴리스를 만들고

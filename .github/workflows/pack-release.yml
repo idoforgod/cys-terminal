@@ -115,7 +115,8 @@ jobs:
       #   이 판의 팩(CSO 지침)이 0.15.1 본체에 없는 `cys lines` · `cys send --class` 를 지시한다. ⚠ 아래 하한 검증기(해법②)는
       #   태그 `v$MIN_BINARY` 소스를 빌드하므로 이 레인의 다음 팩-only 발행은 v0.15.2 본체 태그 뒤에만 가능하다. 두 값 동일
       #   계약이므로 release.yml PACK_MIN_BINARY 와 같은 커밋에서 함께 올린다.
-      PACK_MIN_BINARY_OVERRIDE: '0.15.2'
+      # ★0.15.3 상향(2026-12-04 · 헤드 판정 RG1-FIX2 · AE3 그대로): 이 판은 본체 병합과 팩 파이썬을 함께 바꿨다(hook-space) — 0.15.2 본체가 0.15.3 팩을 팩 경로로 받는 미시험 조합을 막는다. 이 레인의 다음 팩-only 발행은 v0.15.3 본체 태그 뒤에만 가능하다.
+      PACK_MIN_BINARY_OVERRIDE: '0.15.3'
     steps:
       - uses: actions/checkout@v4
 

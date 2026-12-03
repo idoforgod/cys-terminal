@@ -1544,7 +1544,8 @@ jobs:
       #   반영하지 못하게 한다(docs/RELEASE.md §0-A 기능 의존 하한). 위의 앞선 근거 블록들은 이력으로 둔다. pack-release.yml
       #   PACK_MIN_BINARY_OVERRIDE · docs/RELEASE.md §0-A 2단계 리터럴과 같은 커밋에서 동시 상향(두 값 동일 계약).
       #   security-floor.txt(보안 하한 0.12.48)는 건드리지 않는다.
-      PACK_MIN_BINARY: '0.15.2'
+      # ★0.15.3 상향(2026-12-04 · 헤드 판정 RG1-FIX2 · AE3 그대로): 이 판은 본체 병합과 팩 파이썬을 함께 바꿨다(hook-space) — 0.15.2 본체가 0.15.3 팩을 팩 경로로 받는 미시험 조합을 막는다. 이 레인의 다음 팩-only 발행은 v0.15.3 본체 태그 뒤에만 가능하다.
+      PACK_MIN_BINARY: '0.15.3'
     steps:
       - uses: actions/checkout@v4
 
