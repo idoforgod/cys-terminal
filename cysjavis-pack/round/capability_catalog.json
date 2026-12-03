@@ -227,6 +227,13 @@
       "path": "skills/dispatching-parallel-agents/SKILL.md"
     },
     {
+      "description": "Use when iteratively improving any artifact (site, codebase, doc, model output) over multiple rounds and you must keep ONLY genuine verified gains — especially recursive self-improvement (RSI) where the same agent both makes the changes and judges them, where self-scoring risks fooling yourself, metric gaming, reward-hacking, content-deletion-for-score, or never knowing when to stop.",
+      "id": "skill:eval-driven-self-improvement",
+      "kind": "skill",
+      "name": "eval-driven-self-improvement",
+      "path": "skills/eval-driven-self-improvement/SKILL.md"
+    },
+    {
       "description": "GeekNews public RSS/Atom feed로 긱뉴스 게시물을 조회, 검색, 상세 확인하는 읽기 전용 스킬.",
       "id": "skill:geeknews-search",
       "kind": "skill",
@@ -316,6 +323,13 @@
       "kind": "skill",
       "name": "improve-codebase-architecture",
       "path": "skills/improve-codebase-architecture/SKILL.md"
+    },
+    {
+      "description": ">",
+      "id": "skill:insane-search",
+      "kind": "skill",
+      "name": "insane-search",
+      "path": "skills/insane-search/SKILL.md"
     },
     {
       "description": "Search Joseon Dynasty Annals records from the official sillok.history.go.kr site with keyword search plus optional king/year narrowing.",
@@ -430,6 +444,13 @@
       "path": "skills/naver-blog-research/SKILL.md"
     },
     {
+      "description": "grill-me 부서 합의 문서(산문 md)를 실제 부서 생성·첫 프로젝트 착수까지 가동. 사용자가 \"이 문서대로 부서 만들어/편성해\", \"합의대로 부서 가동\", \"부서 자동 생성\", \"org 매니페스트 적용\", \"부서 전체 삭제/재편성\"을 명령할 때 발동. 종료상태=부서 가동+착수확인+오너 보고(문서에서 멈추지 않음).",
+      "id": "skill:org-provision",
+      "kind": "skill",
+      "name": "org-provision",
+      "path": "skills/org-provision/SKILL.md"
+    },
+    {
       "description": "Build a throwaway prototype to flesh out a design before committing to it. Routes between two branches — a runnable terminal app for state/business-logic questions, or several radically different UI variations toggleable from one route. Use when the user wants to prototype, sanity-check a data model or state machine, mock up a UI, explore design options, or says \"prototype this\", \"let me play with it\", \"try a few designs\".",
       "id": "skill:prototype",
       "kind": "skill",
@@ -449,6 +470,13 @@
       "kind": "skill",
       "name": "rhwp-edit",
       "path": "skills/rhwp-edit/SKILL.md"
+    },
+    {
+      "description": "RSI(재귀적 자기개선) 5단계 학습 루프의 운영 플레이북 — \"학습하라/공부하라/RSI하라\" 명령을 받거나 master가 능력 갭을 감지해 오너 승인이 나면, ①검색·탐색 ②패턴·철학 추출 ③LOCKED ref eval 평가 ④저장 ⑤skill/harness 제작·발전을 순서대로 돌려 배운 것을 도구화하고 채택물을 다음 사이클 베이스라인으로 재기록(루프 폐쇄)한다. 결정론 엔진=javis_learn.py, 전체 계약=RSI_LEARNING_DIRECTIVE.md, 봉쇄 강제자=rsi-gate.sh를 배선한다. 무결성 8장치(LOCKED eval·retention gate·측정실패 hard fail·학습물=데이터·staging·실패 검역·트리거 2채널·기계한계 판별) 불가침. 트리거: RSI 학습 착수, 학습 티켓(learn-) 실행, skill/harness 진화, \"재귀적 자기개선/rsi-learning-loop\".",
+      "id": "skill:rsi-learning-loop",
+      "kind": "skill",
+      "name": "rsi-learning-loop",
+      "path": "skills/rsi-learning-loop/SKILL.md"
     },
     {
       "best_for": "콘텐츠 인지 shot-detect·침묵 트림·자동 편집점 — 점프컷·클립 경계·몽타주 컷의 공통 편집 토대",
@@ -522,6 +550,20 @@
       "path": "skills/skill-writing/SKILL.md"
     },
     {
+      "description": "스킬 보안·품질의 시맨틱(LLM) 분석을 cys 워커로 수행하는 스킬 — javis_skillscan.py(정적·결정론)가 못 잡는 의미 잔여(패러프레이즈 jailbreak·정중한 주입·서사적 기만·선언vs행위 괴리)를 구독형 워커/서브에이전트로 판정한다(종량제 API 0). SkillSpector의 semantic_developer_intent(SDI)·security_discovery(SSD)·quality_policy(SQP)·tool_poisoning TP4 프롬프트 이식. 한국어 콘텐츠 주 커버처(LLM 언어무관 — 영어 regex가 한국어 prose에 미도달하는 갭을 메운다). 트리거: 스킬/외부repo 채택·등재 전 정밀 시맨틱 검사, javis_skillscan REVISE/HIGH 결과의 2차 판정, \"스킬 시맨틱 스캔/의미 위협 검사/skillscan-semantic\".",
+      "id": "skill:skillscan-semantic",
+      "kind": "skill",
+      "name": "skillscan-semantic",
+      "path": "skills/skillscan-semantic/SKILL.md"
+    },
+    {
+      "description": "똑똑하게 일하는 네 도구 — AI가 실패한 내 업무를 평가 폴더에 모아 새 모델마다 다시 돌리고(javis_evalbox.py), 단계를 잇기 전에 연쇄 성공률을 계산하고(javis_step_odds.py), 긴 위임 브리프에 원재료를 넘기고(javis_brief_lint.py 규칙 ⑤), 세션 시작 규칙 파일의 크기를 잰다(javis_inject_budget.py). 각 교훈은 1차 출처의 말로만 싣는다. \"평가 폴더 / eval 폴더 / 새 모델 재평가 / 단계 성공률 / 워크플로우냐 에이전트냐 / 브리프 재료 / 규칙 파일 크기 / smart work\" 트리거.",
+      "id": "skill:smart-work",
+      "kind": "skill",
+      "name": "smart-work",
+      "path": "skills/smart-work/SKILL.md"
+    },
+    {
       "description": "Use when executing implementation plans with independent tasks in the current session",
       "id": "skill:subagent-driven-development",
       "kind": "skill",
@@ -543,11 +585,25 @@
       "path": "skills/systematic-debugging/SKILL.md"
     },
     {
+      "description": "Test-driven development with red-green-refactor loop. Use when user wants to build features or fix bugs using TDD, mentions \"red-green-refactor\", wants integration tests, or asks for test-first development.",
+      "id": "skill:tdd",
+      "kind": "skill",
+      "name": "tdd",
+      "path": "skills/tdd/SKILL.md"
+    },
+    {
       "description": "Use when implementing any feature or bugfix, before writing implementation code",
       "id": "skill:test-driven-development",
       "kind": "skill",
       "name": "test-driven-development",
       "path": "skills/test-driven-development/SKILL.md"
+    },
+    {
+      "description": ">",
+      "id": "skill:timesfm-forecasting",
+      "kind": "skill",
+      "name": "timesfm-forecasting",
+      "path": "skills/timesfm-forecasting/SKILL.md"
     },
     {
       "best_for": "음성·영상 전사와 단어 단위 타임스탬프 — 자막·번역·클립 추출·점프컷의 공통 전처리",
@@ -573,6 +629,69 @@
       "kind": "skill",
       "name": "verification-before-completion",
       "path": "skills/verification-before-completion/SKILL.md"
+    },
+    {
+      "description": "자연어 코딩(NLC)을 헌법·복잡도 라우팅·결정론 게이트로 굴리는 대표 오케스트레이터 스킬. 요청을 Level 판정(javis_viberoute)→Level별 문서 세트(vibecoding-docs 위임)→계획 리뷰 게이트(ACE-FCA)→구현 위임(구현자≠검증자)→vibecheck 증거로 완료 판정(javis_task 단일 게이트)→에러·리뷰 증류(javis_distill)까지 순서대로 굴린다. \"바이브코딩 / 자연어 코딩 / vibecoding / 스펙 기반으로 만들어 / 이 요청 Level 판정해줘 / 코드부터 짜지 말고 헌법부터\", 또는 워커가 신규 웹/앱·기능 구현을 시작할 때 발동(신규 웹/앱 구축의 단일 진입점 — appbuild는 이 안에서 호출).",
+      "id": "skill:vibecoding",
+      "kind": "skill",
+      "name": "vibecoding",
+      "path": "skills/vibecoding/SKILL.md"
+    },
+    {
+      "description": "경계의 정의(Boundary Definition) 전담 스킬 — requirement 직후·PRD 전 필수 타이밍(4가지 이유)·SDK/API/Webhook 분류·인증/보안 선설계·/docs/external/서비스.md 산출·공식문서 우선+최근 3개월 블로그 교차검증. 핵심 명제 \"requirement는 내가 할 일, external-integration은 내가 하지 않을 일(외부 의존)을 정의한다\". \"경계 정의 / 외부 연동 / external integration / SDK 연동 / API 경계 / 웹훅 / 인증 설계\" 트리거, 또는 바이브코딩 파이프라인 requirement→PRD 사이 단계로 발동.",
+      "id": "skill:vibecoding-boundary",
+      "kind": "skill",
+      "name": "vibecoding-boundary",
+      "path": "skills/vibecoding-boundary/SKILL.md"
+    },
+    {
+      "description": "NLC \"Spec/Doc driven 10단계\" 28문서를 프로젝트에 인스턴스화하는 문서 파이프라인 스킬. assets/templates의 헌법(rules)~실행(implement) 28템플릿을 Level별 필수 세트로 깔고, 각 문서 생성 후 doc-critic(20년차 시니어 기준 확대해석·스코프크립 감사)을 거쳐, CLAUDE.md 브릿지 부트스트랩 설치와 세션 sanity check까지 수행한다. \"문서 세트 만들어 / 헌법 문서 깔아줘 / spec 문서 생성 / 28문서 템플릿 / rules·root-sot 인스턴스화\", 또는 [[vibecoding]] 2단계로 발동.",
+      "id": "skill:vibecoding-docs",
+      "kind": "skill",
+      "name": "vibecoding-docs",
+      "path": "skills/vibecoding-docs/SKILL.md"
+    },
+    {
+      "description": "바이브코딩 체계의 실력을 자기채점 없이 측정하는 eval 하네스 절차. \"public benchmarks are a filter, internal evals are the verdict\" 원칙 위에서 threat model 6종·격리 실행·사전등록 A/B protocol(PR-ABEVAL-001)·integrity gate strict flow·auditor trajectory 감사·mutation 검산(PR-MUTOPS-001)을 굴린다. \"체계 효과 측정, A/B eval, 벤치 말고 내부 eval, reward hacking 방지, mutation 검산, 개선이 진짜냐 검증\" 트리거, 또는 신·구 체계 비교나 개선 라운드의 이득을 증명해야 할 때 발동.",
+      "id": "skill:vibecoding-eval",
+      "kind": "skill",
+      "name": "vibecoding-eval",
+      "path": "skills/vibecoding-eval/SKILL.md"
+    },
+    {
+      "description": "NLC 교본 + 세계 최전선 리서치를 담은 바이브코딩 살아있는 지식 베이스. 코딩 중 \"이 개념의 정본이 뭐냐\"를 온디맨드로 조회하는 참조형 스킬. Level 체계·상태관리 이론·TDD 위치론·Git 철학·경계의 정의·컨텍스트 엔지니어링·헌법 계층론·SDD 생태계·보안 실패 포스트모템·compounding·ACE-FCA를 원전 절 단위로 색인한다. \"바이브코딩 원칙/정본 확인, NLC 교본 근거, 이 규칙 왜, Level 몇이냐, 상태관리/경계/헌법 계층 이론\" 트리거, 또는 vibecoding 설계·라우팅·리뷰 중 근거가 필요할 때 발동.",
+      "id": "skill:vibecoding-knowledge",
+      "kind": "skill",
+      "name": "vibecoding-knowledge",
+      "path": "skills/vibecoding-knowledge/SKILL.md"
+    },
+    {
+      "description": "NLC 시행령(ruler/*.md) 10종을 상황에 맞춰 라우팅하는 런북 스킬. 코드 변경 유형(coding·refactor·hotfix·migration·test-only·doc-sync·state·security·integration·release)별로 Applicability→Mandatory Context→Output Contract→규칙→Verification→Checklist→Stop Conditions 골격의 실행 런북을 assets/runbooks/에서 고른다. \"이 변경 어떻게 진행 / 리팩터 런북 / 핫픽스 절차 / 마이그레이션 규칙 / 이건 rules인가 ruler인가\", 또는 [[vibecoding]] 구현 단계에서 작업 유형별 시행령이 필요할 때 발동.",
+      "id": "skill:vibecoding-runbook",
+      "kind": "skill",
+      "name": "vibecoding-runbook",
+      "path": "skills/vibecoding-runbook/SKILL.md"
+    },
+    {
+      "description": "상태관리(State Management)를 설계 전담하는 스킬 — State=기억(변수 아님) 판별·State=f(action) 원칙·Flux 단방향 규율·Context는 항상 마지막·페이지 상태 매핑. 핵심 명제 \"AI는 상태의 경계를 정의하지 못한다\"에 따라 상태 경계·전이 규칙 확정은 인간(doctor) DECISION block으로만 받고 에이전트는 전사만 한다. \"상태관리 설계 / state management / 상태 경계 / Flux 설계 / 페이지 상태 매핑 / state-management.md 작성\" 트리거, 또는 바이브코딩 파이프라인 layer 7(spec 직후) 단계로 발동.",
+      "id": "skill:vibecoding-state",
+      "kind": "skill",
+      "name": "vibecoding-state",
+      "path": "skills/vibecoding-state/SKILL.md"
+    },
+    {
+      "description": "바이브코딩 TDD 전담 스킬 — 위치론(spec 후·plan 전 3대 논리)·문서 체인 5종(test-e2e→test-report→test-setup-orchestrator→tdd.md 법전→test.md→test-plan.md)·Red-Green-Refactor·FIRST·AAA·Test Pyramid 70/20/10·Smoke Test·integrity gate 연동. \"TDD 설계 / 테스트 우선 / test.md 작성 / test-plan / 테스트 문서 체인 / 테스트 피라미드\" 트리거, 또는 바이브코딩 파이프라인 layer 8~9(spec 직후) 단계로 발동.",
+      "id": "skill:vibecoding-tdd",
+      "kind": "skill",
+      "name": "vibecoding-tdd",
+      "path": "skills/vibecoding-tdd/SKILL.md"
+    },
+    {
+      "description": "구현 검증 전담 스킬 — 6단계 검증 체크리스트(UX·Test·App·Stress·Code·Implementation)·fresh verifier 서브에이전트(구현자≠검증자·blackbox)·시각 self-loop 6단계(수정→실행→스크린샷→디자인문서 대조→불일치·콘솔에러→재검증)·design-reviewer 에이전트·mutation 검산(operator 5종 N=5, vacuous pass 시 검증기 수리). \"검증 / verify / 시각 검증 / 디자인 리뷰 / mutation 테스트 / 검증기 무결성 / 회귀 검증\" 트리거, 또는 구현 done 전 검증 게이트로 발동.",
+      "id": "skill:vibecoding-verify",
+      "kind": "skill",
+      "name": "vibecoding-verify",
+      "path": "skills/vibecoding-verify/SKILL.md"
     },
     {
       "description": "아바타 클립·HyperFrames 모션그래픽·생성형 B-roll·자막·배경음악을 하나의 완성 영상으로 합성하는 대표 편집 스킬 — 컴포지팅(아바타 항상 노출)·B-roll 배치·자막 번인을 하위 스킬로 오케스트레이션하고 FFmpeg로 마스터 렌더한다. \"영상 합성 / 편집 / 클립 결합 / 컴포지팅 / 자막\" 트리거, 또는 youtube-video-pipeline 합성 단계로 발동.",
@@ -711,7 +830,7 @@
   "counts": {
     "orphan_memory": 0,
     "orphan_skill": 0,
-    "skills": 98
+    "skills": 115
   },
   "orphans": {
     "memory": [],
