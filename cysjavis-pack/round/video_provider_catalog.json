@@ -26,24 +26,6 @@
         }
       },
       {
-        "id": "grok_video",
-        "best_for": [
-          "cinematic clips with native audio",
-          "reference-conditioned consistency",
-          "lip-synced dialogue and foley single pass"
-        ],
-        "quality_tier": "good",
-        "cost_tier": "low",
-        "key_env": "XAI_API_KEY",
-        "runtime": "api",
-        "supports": {
-          "native_audio": true,
-          "lip_sync": true,
-          "reference_to_video": true,
-          "cinematic_quality": true
-        }
-      },
-      {
         "id": "veo_video",
         "best_for": [
           "synchronized dialogue and audio",
@@ -88,35 +70,6 @@
         "supports": {
           "camera_direction": true,
           "image_to_video": true
-        }
-      },
-      {
-        "id": "runway_video",
-        "best_for": [
-          "professional motion control",
-          "gen-3 quality"
-        ],
-        "quality_tier": "good",
-        "cost_tier": "high",
-        "key_env": "RUNWAY_API_KEY",
-        "runtime": "api",
-        "supports": {
-          "image_to_video": true,
-          "reference_image": true
-        }
-      },
-      {
-        "id": "heygen_video",
-        "best_for": [
-          "cloud multi-model gateway",
-          "avatar presenter cloud"
-        ],
-        "quality_tier": "fair",
-        "cost_tier": "high",
-        "key_env": "HEYGEN_API_KEY",
-        "runtime": "api",
-        "supports": {
-          "lip_sync": true
         }
       },
       {
@@ -228,45 +181,6 @@
         }
       },
       {
-        "id": "google_imagen",
-        "best_for": [
-          "photorealistic stills",
-          "text rendering"
-        ],
-        "quality_tier": "good",
-        "cost_tier": "low",
-        "key_env": "GOOGLE_API_KEY",
-        "runtime": "api",
-        "supports": {}
-      },
-      {
-        "id": "grok_image",
-        "best_for": [
-          "image edit and composite"
-        ],
-        "quality_tier": "good",
-        "cost_tier": "low",
-        "key_env": "XAI_API_KEY",
-        "runtime": "api",
-        "supports": {
-          "reference_image": true
-        }
-      },
-      {
-        "id": "openai_image",
-        "best_for": [
-          "text-in-image",
-          "instruction following"
-        ],
-        "quality_tier": "good",
-        "cost_tier": "low",
-        "key_env": "OPENAI_API_KEY",
-        "runtime": "api",
-        "supports": {
-          "reference_image": true
-        }
-      },
-      {
         "id": "recraft_image",
         "best_for": [
           "logos and SVG vector",
@@ -309,56 +223,6 @@
     ],
     "tts": [
       {
-        "id": "elevenlabs_tts",
-        "best_for": [
-          "premium natural narration",
-          "voice cloning",
-          "emotional delivery"
-        ],
-        "quality_tier": "fair",
-        "cost_tier": "high",
-        "key_env": "ELEVENLABS_API_KEY",
-        "runtime": "api",
-        "supports": {
-          "voice_clone": true
-        }
-      },
-      {
-        "id": "openai_tts",
-        "best_for": [
-          "natural narration",
-          "multilingual"
-        ],
-        "quality_tier": "fair",
-        "cost_tier": "high",
-        "key_env": "OPENAI_API_KEY",
-        "runtime": "api",
-        "supports": {}
-      },
-      {
-        "id": "google_tts",
-        "best_for": [
-          "localization 700 voices 50 langs",
-          "affordable neural2 wavenet"
-        ],
-        "quality_tier": "good",
-        "cost_tier": "low",
-        "key_env": "GOOGLE_API_KEY",
-        "runtime": "api",
-        "supports": {}
-      },
-      {
-        "id": "doubao_tts",
-        "best_for": [
-          "mandarin chinese narration"
-        ],
-        "quality_tier": "fair",
-        "cost_tier": "low",
-        "key_env": "DOUBAO_SPEECH_API_KEY",
-        "runtime": "api",
-        "supports": {}
-      },
-      {
         "id": "piper_tts",
         "best_for": [
           "offline narration fallback",
@@ -372,33 +236,7 @@
         "supports": {}
       }
     ],
-    "music-gen": [
-      {
-        "id": "suno_music",
-        "best_for": [
-          "full songs with vocals",
-          "original composition"
-        ],
-        "quality_tier": "good",
-        "cost_tier": "high",
-        "key_env": "SUNO_API_KEY",
-        "runtime": "api",
-        "supports": {
-          "vocals": true
-        }
-      },
-      {
-        "id": "elevenlabs_music",
-        "best_for": [
-          "instrumental score generation"
-        ],
-        "quality_tier": "fair",
-        "cost_tier": "high",
-        "key_env": "ELEVENLABS_API_KEY",
-        "runtime": "api",
-        "supports": {}
-      }
-    ],
+    "music-gen": [],
     "music-search": [
       {
         "id": "freesound_music",
@@ -452,20 +290,6 @@
         "key_env": "SADTALKER_PATH",
         "runtime": "local_gpu",
         "supports": {}
-      },
-      {
-        "id": "heygen_avatar",
-        "best_for": [
-          "cloud photorealistic presenter",
-          "studio avatar"
-        ],
-        "quality_tier": "fair",
-        "cost_tier": "high",
-        "key_env": "HEYGEN_API_KEY",
-        "runtime": "api",
-        "supports": {
-          "lip_sync": true
-        }
       }
     ],
     "transcription": [
