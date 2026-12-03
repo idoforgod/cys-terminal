@@ -375,12 +375,9 @@ VIDEO_SKILLS = [
     "video-verify", "video-verify-visual", "video-verify-timing",
     "video-verify-audio-sync", "video-verify-final-gate",
 ]
-# 영상 파이프라인이 채택하는 공식 벤더 스킬 — `npx skills add`는 cwd의 .agents/skills/에
-# 프로젝트-로컬 설치한다(글로벌 아님). 그래서 preflight가 자동 실행하지 않고(엉뚱한 cwd
-# 오염 방지) 영상 작업 폴더에서 사람이 1회 실행하는 단계로 안내한다(드리프트 방지·정직성).
-VIDEO_VENDOR_COMMANDS = [
-    "npx skills add heygen-com/hyperframes   # HyperFrames 모션그래픽 15종",
-]
+# HyperFrames 상류 스킬 설치 안내는 두지 않는다 — 상류 핵심 스킬 묶음에 HyperFrames 크레딧으로
+# 과금되는 media-use 가 들어 있다(PVR FIX1 · 오너 규칙: 유료 API 금지). 무료 로컬 렌더 CLI 만 쓰며,
+# 그 사용법은 skills/VIDEO_CREATOR.md 「HyperFrames」 절이 정본이다.
 VIDEO_RUNTIME_KEYS = ["FAL_KEY"]
 
 # appbuild 웹/앱 빌드 스킬(1st-party 20종·워커 필수) — 스펙 기반 기획→감독관 검증→자율빌드.
@@ -5335,9 +5332,7 @@ class Preflight:
                          % (node_major or "미설치"))
         if not shutil.which("ffmpeg"):
             warns.append("FFmpeg 미설치(HyperFrames·합성 필요)")
-        # (d) 공식 벤더 스킬 — `npx skills add`는 cwd의 .agents/skills/에 프로젝트-로컬 설치라
-        # 자동 실행하지 않는다(엉뚱한 cwd 오염 방지). 영상 작업 폴더에서 1회 실행 안내.
-        warns.append("벤더 스킬은 영상 작업 폴더에서 1회: " + " · ".join(VIDEO_VENDOR_COMMANDS))
+        # (d) 외부 벤더 스킬 설치 안내는 없다(PVR FIX1 — 위 VIDEO_RUNTIME_KEYS 머리 주석).
         # (e) 런타임 키 — 사람 단계(WARN 비차단)
         miss_keys = [k for k in VIDEO_RUNTIME_KEYS if not os.environ.get(k)]
         if miss_keys:
