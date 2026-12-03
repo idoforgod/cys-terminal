@@ -292,17 +292,21 @@ fn a_writer_that_ends_with_our_line_queued_answers_pane_gone_at_once() {
     tx.try_send(WriteReq::Data(b"x".to_vec())).ok().unwrap();
     tx.try_send(WriteReq::IdleShell(Box::new(job))).ok().unwrap();
     let h = spawn_writer(rec.clone(), rx);
-    // "At once" without a clock verdict (B12f): the caller's two bounds are 600 s, so an answer that comes at all within
-    // the 30 s receive guard was NOT a waited-out bound. The guard only separates "learned that the writer ended" from
-    // "waited out a bound" (a settle that sleeps its bound and only then reads the disconnect fails here).
+    // "At once" by control flow, not by a clock (B12f FIX1 M-a): settle waits only through `IdleShellTicket::wait`,
+    // which records each wait on the calling thread (a thread_local, cleared first on this thread, which only this
+    // settle uses). The writer's end must be answered by the FIRST wait with no wait after it.
+    // Limit: a delay made by a raw sleep, not through the outcome channel, is not seen by this test.
     let (answer_tx, answer_rx) = std::sync::mpsc::channel();
     let caller = std::thread::spawn(move || {
-        let _ = answer_tx.send(ticket.settle(600_000, 600_000));
+        crate::state::IDLE_SETTLE_WAITS.with(|w| w.borrow_mut().clear());
+        let answer = ticket.settle(600_000, 600_000);
+        let waits = crate::state::IDLE_SETTLE_WAITS.with(|w| w.borrow().clone());
+        let _ = answer_tx.send((answer, waits));
     });
-    let answer = answer_rx
-        .recv_timeout(Duration::from_secs(30))
-        .expect("the caller waited out the bound instead of learning that the writer ended");
+    // Watchdog for a hung test only: the product answers on the disconnect (the ended writer dropped the job).
+    let (answer, waits) = answer_rx.recv_timeout(Duration::from_secs(30)).expect("settle hung after the writer ended");
     assert_eq!(answer, IdleShellResult::PaneGone);
+    assert_eq!(waits, vec![600_000], "after the disconnect settle must not wait again (waits asked: {waits:?})");
     caller.join().unwrap();
     h.join().unwrap();
     assert!(rec.bytes.lock().unwrap().is_empty());
