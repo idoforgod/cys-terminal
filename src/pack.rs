@@ -12112,15 +12112,12 @@ mod tests {
             let want = format!("skills/{skill}/SKILL.md");
             assert!(names.iter().any(|p| *p == want), "임베드 누락: {skill}");
         }
-        // cys-video-creator 영상 자동제작 스킬 32종(오너 제작 · preflight C26 VIDEO_SKILLS와
+        // cys-video-creator 영상 자동제작 스킬 26종(오너 제작 · preflight C26 VIDEO_SKILLS와
         // 동기) — pack 임베드로 기본 배포됨을 박제. 새 스킬 추가 시 양쪽을 함께 갱신한다.
         for skill in [
             "youtube-video-pipeline", "suite-runtime-keys", "cost-preview-confirm",
             "script-writer", "script-writer-research", "script-writer-structure",
             "script-writer-factcheck", "script-writer-voice-prep",
-            "voice-clone-elevenlabs", "voice-clone-elevenlabs-chunk",
-            "voice-clone-elevenlabs-synth-qc",
-            "heygen-avatar-render", "heygen-avatar-render-api", "heygen-avatar-render-gate",
             "media-gen", "media-gen-image", "media-gen-edit", "media-gen-video",
             "media-gen-upscale", "media-gen-thumbnail",
             "video-stitch", "video-stitch-compositing", "video-stitch-broll",
@@ -12131,6 +12128,11 @@ mod tests {
         ] {
             let want = format!("skills/{skill}/SKILL.md");
             assert!(names.iter().any(|p| *p == want), "영상 스킬 임베드 누락: {skill}");
+        }
+        // 0.15.3 PAID-VENDOR-REMOVAL (owner order via CEO A1600): the paid ElevenLabs / HeyGen skills are not shipped.
+        for gone in ["voice-clone-elevenlabs", "voice-clone-elevenlabs-chunk", "voice-clone-elevenlabs-synth-qc",
+                     "heygen-avatar-render", "heygen-avatar-render-api", "heygen-avatar-render-gate"] {
+            assert!(!names.iter().any(|p| p.starts_with(&format!("skills/{gone}/"))), "removed paid-vendor skill is embedded again: {gone}");
         }
         // appbuild 웹/앱 빌드 스킬 20종(오너 제작 · 워커 필수 · preflight C27 APPBUILD_SKILLS와
         // 동기) — 스펙 기반 기획→감독관 검증→자율빌드. pack 임베드 기본 배포 박제.
