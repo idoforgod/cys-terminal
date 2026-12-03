@@ -56,7 +56,7 @@
     },
     {
       "id": "assets",
-      "skill": "voice-clone-elevenlabs",
+      "skill": "voice-local",
       "produces": ["asset_manifest.json"],
       "success_criteria": {
         "statement": "립싱크 아바타 렌더·복제 음성(tts·javis_select로 provider 선택)·자막 자산을 준비한다. 아바타/음성 미가용 시 정직하게 강등.",

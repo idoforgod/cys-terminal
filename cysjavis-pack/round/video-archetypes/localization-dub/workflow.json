@@ -53,7 +53,7 @@
     },
     {
       "id": "assets",
-      "skill": "voice-clone-elevenlabs",
+      "skill": "voice-local",
       "produces": ["asset_manifest.json"],
       "success_criteria": {
         "statement": "더빙 오디오(tts·javis_select로 provider 선택, 무키 piper 바닥)·자막·선택적 립싱크·오디오 강화를 준비한다. 립싱크 미가용 시 정직하게 자막+더빙으로 강등.",

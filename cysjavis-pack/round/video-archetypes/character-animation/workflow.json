@@ -106,7 +106,7 @@
     },
     {
       "id": "assets",
-      "skill": "voice-clone-elevenlabs",
+      "skill": "voice-local",
       "produces": ["asset_manifest.json"],
       "success_criteria": {
         "statement": "보이스(tts)·배경음악(music)·캐릭터 스프라이트/SVG·오디오 정규화를 준비한다(assets 배열 포함). tts·music·이미지는 javis_select로 provider 선택(무키 로컬 바닥).",
