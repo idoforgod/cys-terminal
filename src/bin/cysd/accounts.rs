@@ -4305,7 +4305,7 @@ mod tests {
                 crate::governance::check_alerts_with_stale(&d, &mut fired, &cfg, t0 + dt, 1800.0);
             }
             let out = (account_alerts(&d, seq0, KEY_7D), b3_resolved(&d, seq0));
-            crate::state::test_stop_daemon(&d);
+            crate::state::p1_e0_stop_daemon(&d);
             let _ = std::fs::remove_dir_all(&dir);
             let _ = std::fs::remove_dir_all(&home);
             assert_eq!(out.0, 1, "a 14 h old reading with unknown in-use was re-published every remind period");
