@@ -2068,7 +2068,20 @@ impl IdleShellWrite {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// B12f FIX1 test seam: every wait `IdleShellTicket::settle` asks of the outcome channel, in order (ms).
+    pub(crate) static IDLE_SETTLE_WAITS: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 impl IdleShellTicket {
+    /// The one place `settle` waits for the writer's answer (B12f FIX1: tests record each wait).
+    fn wait(&self, ms: u64) -> Result<IdleShellOutcome, std::sync::mpsc::RecvTimeoutError> {
+        #[cfg(test)]
+        IDLE_SETTLE_WAITS.with(|w| w.borrow_mut().push(ms));
+        self.rx.recv_timeout(std::time::Duration::from_millis(ms))
+    }
+
     /// Wait for the writer's answer, never longer than `reach_ms` + `write_ms` in total. A dropped job (the writer
     /// ended: pane closed) answers at once, so a dead pane cannot hang the caller.
     pub fn settle(self, reach_ms: u64, write_ms: u64) -> IdleShellResult {
@@ -2079,7 +2092,7 @@ impl IdleShellTicket {
             IdleShellOutcome::WriteFailed(e) => IdleShellResult::Unknown(format!("the write failed ({e})")),
         };
         // wallclock: bounded wait for the pane writer's answer; a timeout never counts as written.
-        match self.rx.recv_timeout(std::time::Duration::from_millis(reach_ms)) {
+        match self.wait(reach_ms) {
             Ok(o) => return answer(o),
             Err(RecvTimeoutError::Disconnected) => {
                 return if self.claim.load(Ordering::Acquire) == IDLE_CLAIM_OPEN {
@@ -2098,7 +2111,7 @@ impl IdleShellTicket {
             return IdleShellResult::WriterBusy;
         }
         // wallclock: the writer holds the job (proof + one short write); bounded second wait.
-        match self.rx.recv_timeout(std::time::Duration::from_millis(write_ms)) {
+        match self.wait(write_ms) {
             Ok(o) => answer(o),
             Err(RecvTimeoutError::Disconnected) => IdleShellResult::Unknown("the writer ended while it held the line".into()),
             Err(RecvTimeoutError::Timeout) => IdleShellResult::Unknown(format!("no answer from the writer within {write_ms} ms")),
