@@ -156,7 +156,7 @@
       "path": "skills/audio-post-mix/SKILL.md"
     },
     {
-      "description": "영상 톤에 맞는 배경음악 베드를 저작권 안전하게 마련하는 하위 스킬 — 생성 음악(ElevenLabs Music 등)·로열티프리·보유 라이선스 중에서 확보하고 출처·라이선스를 기록한다. audio-post 음악 관문. \"배경음악 선택 / 음악 생성 / 로열티프리 / bgm 소스\" 맥락에서 발동.",
+      "description": "영상 톤에 맞는 배경음악 베드를 저작권 안전하게 마련하는 하위 스킬 — 생성 음악(fal 음악 모델)·로열티프리·보유 라이선스 중에서 확보하고 출처·라이선스를 기록한다. audio-post 음악 관문. \"배경음악 선택 / 음악 생성 / 로열티프리 / bgm 소스\" 맥락에서 발동.",
       "id": "skill:audio-post-music",
       "kind": "skill",
       "name": "audio-post-music",
@@ -192,7 +192,7 @@
       "stability": "beta"
     },
     {
-      "description": "종량제 외부 API(HeyGen 분당·ElevenLabs·fal.ai 초당/장당)를 실행하기 전에 예상 비용을 산출·표시하고 사용자 확인을 받는 공통 규약 스킬. 평판 리스크 옆의 비용 리스크를 막는다. \"비용 미리보기 / 사전 비용 확인 / 종량제 가드 / cost preview\" 맥락에서 참조.",
+      "description": "종량제 외부 API(fal.ai 초당/장당)를 실행하기 전에 예상 비용을 산출·표시하고 사용자 확인을 받는 공통 규약 스킬. 평판 리스크 옆의 비용 리스크를 막는다. \"비용 미리보기 / 사전 비용 확인 / 종량제 가드 / cost preview\" 맥락에서 참조.",
       "id": "skill:cost-preview-confirm",
       "kind": "skill",
       "name": "cost-preview-confirm",
@@ -288,27 +288,6 @@
       "kind": "skill",
       "name": "harness-engineering",
       "path": "skills/harness-engineering/SKILL.md"
-    },
-    {
-      "description": "ElevenLabs 나레이션 오디오를 HeyGen Avatar V로 말하는 아바타 영상으로 렌더하는 대표 스킬 — 오디오 자산 업로드, v3 API의 avatar_v 엔진·audio_asset_id 구동, 적격성 확인, 폴링·다운로드·립싱크 QC. \"아바타 영상 / heygen 렌더 / avatar 5 / talking avatar\" 트리거, 또는 youtube-video-pipeline 3단계로 발동.",
-      "id": "skill:heygen-avatar-render",
-      "kind": "skill",
-      "name": "heygen-avatar-render",
-      "path": "skills/heygen-avatar-render/SKILL.md"
-    },
-    {
-      "description": "HeyGen v3 API로 오디오 구동 아바타 영상을 생성하는 하위 스킬 — 오디오 자산 업로드, POST /v3/videos(engine avatar_v + audio_asset_id), 상태 폴링, 결과 다운로드의 canonical 호출 절차. heygen-avatar-render 실행 코어. \"heygen v3 호출 / 아바타 영상 생성 / audio_asset_id\" 맥락에서 발동.",
-      "id": "skill:heygen-avatar-render-api",
-      "kind": "skill",
-      "name": "heygen-avatar-render-api",
-      "path": "skills/heygen-avatar-render-api/SKILL.md"
-    },
-    {
-      "description": "HeyGen 아바타 렌더의 적격성·완결성 게이트 하위 스킬 — 아바타 look의 supported_api_engines로 avatar_v 적격 확인, 렌더 폴링 재시도 정책, 립싱크·길이·완결 QC를 담당한다. heygen-avatar-render 품질 관문. \"아바타 적격성 / 렌더 QC / 립싱크 검수\" 맥락에서 발동.",
-      "id": "skill:heygen-avatar-render-gate",
-      "kind": "skill",
-      "name": "heygen-avatar-render-gate",
-      "path": "skills/heygen-avatar-render-gate/SKILL.md"
     },
     {
       "description": "Use kordoc for agent-native HWP/HWPX document parsing, JSON extraction, diffing, form-field extraction, and Markdown→HWPX reverse conversion (read/convert only — for binary editing use rhwp-edit).",
@@ -518,7 +497,7 @@
       "path": "skills/script-writer-structure/SKILL.md"
     },
     {
-      "description": "검증된 대본을 음성 합성용 청크로 분절하는 하위 스킬 — 자연스러운 문장·절 경계에서 쪼개고 연속성 메타(prev/next 텍스트)와 시각 큐를 보존한다. script-writer 6단계, voice-clone-elevenlabs의 입력 생성. \"대본 청크 분절 / 음성 준비 / 나레이션 분할\" 맥락에서 발동.",
+      "description": "검증된 대본을 음성 합성용 청크로 분절하는 하위 스킬 — 자연스러운 문장·절 경계에서 쪼개고 연속성 메타(prev/next 텍스트)와 시각 큐를 보존한다. script-writer 6단계, voice-local의 입력 생성. \"대본 청크 분절 / 음성 준비 / 나레이션 분할\" 맥락에서 발동.",
       "id": "skill:script-writer-voice-prep",
       "kind": "skill",
       "name": "script-writer-voice-prep",
@@ -571,7 +550,7 @@
       "path": "skills/subagent-driven-development/SKILL.md"
     },
     {
-      "description": "영상 파이프라인 공통 규약 — 외부 서비스 API 키(ElevenLabs·HeyGen 등)를 하드코딩하지 않고 런타임에 받고, 없으면 deny-by-default로 멈춰 정확히 안내하는 패턴. 보급용 배포 전제. \"API 키 처리 / BYOK / 런타임 키 / 키 누락 안내\" 맥락에서 참조.",
+      "description": "영상 파이프라인 공통 규약 — 외부 서비스 API 키(fal.ai `FAL_KEY`)를 하드코딩하지 않고 런타임에 받고, 없으면 deny-by-default로 멈춰 정확히 안내하는 패턴. 보급용 배포 전제. \"API 키 처리 / BYOK / 런타임 키 / 키 누락 안내\" 맥락에서 참조.",
       "id": "skill:suite-runtime-keys",
       "kind": "skill",
       "name": "suite-runtime-keys",
@@ -708,7 +687,7 @@
       "path": "skills/video-stitch-broll/SKILL.md"
     },
     {
-      "description": "나레이션 타임스탬프 기반으로 동기 자막을 영상에 번인하는 하위 스킬 — ElevenLabs 문자 정렬(timestamps.json)로 단어 단위 동기, 가독성·세이프영역·아바타 비가림을 보장한다. video-stitch 자막 관문. \"자막 번인 / 동기 캡션 / 서브타이틀 / synced captions\" 맥락에서 발동.",
+      "description": "나레이션 타임스탬프 기반으로 동기 자막을 영상에 번인하는 하위 스킬 — 로컬 단어 정렬(caption-align)로 단어 단위 동기, 가독성·세이프영역·아바타 비가림을 보장한다. video-stitch 자막 관문. \"자막 번인 / 동기 캡션 / 서브타이틀 / synced captions\" 맥락에서 발동.",
       "id": "skill:video-stitch-captions",
       "kind": "skill",
       "name": "video-stitch-captions",
@@ -757,28 +736,7 @@
       "path": "skills/video-verify-visual/SKILL.md"
     },
     {
-      "description": "검증된 대본 청크를 ElevenLabs로 일관된 나레이션 오디오로 합성하는 대표 스킬 — 음성 클론(voice_id) 확보, 글자수 한도 청킹, request stitching 연속성, 잠금된 settings·seed, 문자 타임스탬프까지. \"음성 합성 / 보이스 클론 / 나레이션 / elevenlabs tts\" 트리거, 또는 youtube-video-pipeline 2단계로 발동.",
-      "id": "skill:voice-clone-elevenlabs",
-      "kind": "skill",
-      "name": "voice-clone-elevenlabs",
-      "path": "skills/voice-clone-elevenlabs/SKILL.md"
-    },
-    {
-      "description": "대본 세그먼트를 ElevenLabs 모델 글자수 한도에 맞춰 확정하고 request stitching 체인(순서·이웃 관계)을 구성하는 하위 스킬. 시간이 아니라 글자수로 자르고 문장 경계를 지킨다. voice-clone-elevenlabs 1단계. \"음성 청킹 / stitching 체인 / 글자수 분할\" 맥락에서 발동.",
-      "id": "skill:voice-clone-elevenlabs-chunk",
-      "kind": "skill",
-      "name": "voice-clone-elevenlabs-chunk",
-      "path": "skills/voice-clone-elevenlabs-chunk/SKILL.md"
-    },
-    {
-      "description": "청크 계획을 ElevenLabs로 실제 합성하는 하위 스킬 — request stitching(previous_request_ids·prev/next_text), 잠금된 voice_settings·seed로 일관성을 강제하고, with-timestamps로 문자 정렬을 수집하며 청크 경계 음질을 QC한다. voice-clone-elevenlabs 2단계. \"음성 합성 실행 / stitching 합성 / 경계 QC\" 맥락에서 발동.",
-      "id": "skill:voice-clone-elevenlabs-synth-qc",
-      "kind": "skill",
-      "name": "voice-clone-elevenlabs-synth-qc",
-      "path": "skills/voice-clone-elevenlabs-synth-qc/SKILL.md"
-    },
-    {
-      "description": "텍스트를 100% 온디바이스 로컬 TTS로 합성하는 대표 스킬 — 종량제 API 0(기본 제약 \"구독제만·종량제 금지\" 부합). 엔진을 필요(한국어·클로닝·CPU·표현)별로 선택, 무제한 길이 문장경계 청킹+크로스페이드, TTS 아티팩트 trim, 경계 음질 QC, 후처리는 audio-post로 위임. voice-clone-elevenlabs(종량제 API)의 로컬 대체. \"로컬 음성 합성 / 온디바이스 tts / 종량제 없이 나레이션 / 한국어 음성 / 로컬 보이스 클론 / voice-local\" 트리거. ★기본 음성 라우팅 절체는 오너 결정(ESCALATE).",
+      "description": "텍스트를 100% 온디바이스 로컬 TTS로 합성하는 대표 스킬 — 종량제 API 0(기본 제약 \"구독제만·종량제 금지\" 부합). 엔진을 필요(한국어·클로닝·CPU·표현)별로 선택, 무제한 길이 문장경계 청킹+크로스페이드, TTS 아티팩트 trim, 경계 음질 QC, 후처리는 audio-post로 위임. 영상 파이프라인의 유일한 음성 경로(종량제 음성 API는 2026-12 주인 지시로 제거). \"로컬 음성 합성 / 온디바이스 tts / 종량제 없이 나레이션 / 한국어 음성 / 로컬 보이스 클론 / voice-local\" 트리거.",
       "id": "skill:voice-local",
       "kind": "skill",
       "name": "voice-local",
@@ -813,7 +771,7 @@
       "path": "skills/writing-shape/SKILL.md"
     },
     {
-      "description": "주제 한 문장 → 완성된 유튜브 영상(아바타 + 모션그래픽 + 생성형 B-roll + 음악 + 썸네일)을 end-to-end로 자동 제작하는 대표 오케스트레이터 스킬. 대본→음성→아바타→생성형 비주얼→모션그래픽→음악→합성→검증의 기둥을 순서대로 굴린다. \"유튜브 영상 만들어 / AI 영상 자동 제작 / 아바타 영상 파이프라인 / make a youtube video / hyperframes avatar video\" 트리거, 또는 /goal 이 영상 제작 목표를 받을 때 발동.",
+      "description": "주제 한 문장 → 완성된 유튜브 영상(모션그래픽 + 생성형 B-roll + 음악 + 썸네일)을 end-to-end로 자동 제작하는 대표 오케스트레이터 스킬. 대본→음성→생성형 비주얼→모션그래픽→음악→합성→검증의 기둥을 순서대로 굴린다. \"유튜브 영상 만들어 / AI 영상 자동 제작 / make a youtube video\" 트리거, 또는 /goal 이 영상 제작 목표를 받을 때 발동.",
       "id": "skill:youtube-video-pipeline",
       "kind": "skill",
       "name": "youtube-video-pipeline",
@@ -830,7 +788,7 @@
   "counts": {
     "orphan_memory": 0,
     "orphan_skill": 0,
-    "skills": 115
+    "skills": 109
   },
   "orphans": {
     "memory": [],
