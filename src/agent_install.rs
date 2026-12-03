@@ -1643,9 +1643,14 @@ mod engine_tests {
         let body = format!("sleep 300 & echo $! > \"{}\"; wait", pidfile.display());
         let mut p = plan(&h, &[Cli::Agy], vec![(Cli::Agy, sh(&h, &body))]);
         p.installer_timeout = Duration::from_secs(2);
-        let t0 = std::time::Instant::now();
-        let s = run(&p);
-        assert!(t0.elapsed() < Duration::from_secs(20), "시간 상한이 걸리지 않았다: {:?}", t0.elapsed()); // wallclock: guard the return is guaranteed - run() stops the installer at installer_timeout (2 s here) and kills its group; 20 s only separates a hang from scheduling delay
+        // B12f FIX1 m-1: "does not hang" is pinned by supervising run() from outside. The product's installer_timeout
+        // (2 s here) guarantees the return; the 60 s bound only turns a hung run into a FAILED test on this line.
+        let (s_tx, s_rx) = std::sync::mpsc::channel();
+        let runner = std::thread::spawn(move || {
+            let _ = s_tx.send(run(&p));
+        });
+        let s = s_rx.recv_timeout(Duration::from_secs(60)).expect("run() did not return: a timed-out installer hung the engine");
+        runner.join().expect("the run thread panicked");
         let o = outcome(&s, Cli::Agy);
         assert_eq!(o.verdict, Verdict::TimedOut);
         assert!(o.detail.as_deref().unwrap_or("").contains("2 s"), "시간 초과 문구: {o:?}");
