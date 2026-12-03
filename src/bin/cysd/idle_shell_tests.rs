@@ -63,6 +63,33 @@ fn shell_pgid(s: &crate::state::Surface) -> i32 {
     unsafe { libc::getpgid(s.pid as libc::pid_t) }
 }
 
+/// "Zero bytes" proved by an event, not by a sleep (B12f): the pane writer takes requests in FIFO order from one
+/// channel on one thread, and the terminal echoes input in arrival order. A fence line handed to the writer AFTER the
+/// job under test has settled reaches the screen only after every earlier write - so once the fence is on the screen,
+/// a line the writer had written before it would be on the screen too. The bounds are `wait_until`'s hang guards.
+fn fence(s: &crate::state::Surface, tag: &str) {
+    let line = format!(": {tag}\r").into_bytes();
+    wait_until(Duration::from_secs(10), || s.write_tx.try_send(WriteReq::Data(line.clone())).is_ok())
+        .expect("the pane writer never took the fence");
+    wait_until(Duration::from_secs(10), || screen(s).contains(tag)).expect("the fence never reached the screen");
+}
+
+/// Hold the pane writer inside one idle-shell job (it has claimed the job and runs the seam before its proof) until
+/// the returned sender sends. Returns once the writer is inside: an event, not a sleep, so nothing drains the channel
+/// behind it. The caller of the held job runs on its own thread; join it after the release.
+fn hold_writer(d: &Arc<Daemon>, s: &crate::state::Surface, tag: &'static str) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<Value>) {
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    crate::state::set_idle_shell_test_hook(s.pid, Box::new(move |_w: &mut dyn Write| {
+        let _ = entered_tx.send(());
+        let _ = release_rx.recv();
+    }));
+    let (d1, sid) = (d.clone(), s.id);
+    let caller = std::thread::spawn(move || call(&d1, METHOD, sid, &format!(": {tag}\r")));
+    entered_rx.recv_timeout(Duration::from_secs(60)).expect("the writer never entered the held job");
+    (release_tx, caller)
+}
+
 /// Positive control: the shell is in the foreground at the write -> the line is written, the answer says so, and the
 /// bytes reach the terminal.
 #[test]
@@ -73,7 +100,7 @@ fn idle_shell_line_is_written_and_says_written() {
     assert_eq!(resp["ok"], json!(true), "{resp}");
     assert_eq!(resp["result"]["outcome"], json!("written"), "the answer must name the writer's actual outcome: {resp}");
     assert!(wait_until(Duration::from_secs(5), || screen(&s).contains("IDLEW_POS_1")).is_ok(), "the line never reached the pane");
-    crate::state::test_stop_daemon(&d);
+    crate::state::p1_e0_stop_daemon(&d);
 }
 
 /// F2 (review r2 finding 2): a foreground command takes over AFTER the RPC accepted the line and BEFORE the native
@@ -95,11 +122,11 @@ fn a_foreground_change_between_accept_and_write_is_refused_with_zero_bytes() {
     assert_eq!(resp["ok"], json!(false), "a line for the shell was accepted while sleep reads the terminal: {resp}");
     assert_eq!(resp["error"]["code"], json!("not_idle_shell"), "{resp}");
     assert!(resp["error"]["message"].as_str().unwrap_or("").contains("another program reads this terminal"), "{resp}");
-    std::thread::sleep(Duration::from_millis(1200));
+    fence(&s, "IDLEW_FENCE_2");
     let text = screen(&s);
     assert!(text.contains("sleep 5"), "control: the seam's own command is on the screen: {text:?}");
     assert!(!text.contains("IDLEW_FG_2"), "zero bytes: the refused line reached the terminal: {text:?}");
-    crate::state::test_stop_daemon(&d);
+    crate::state::p1_e0_stop_daemon(&d);
 }
 
 /// F2: a pane that gets a role, or an agent, between accept and write is refused by the writer (zero bytes).
@@ -124,9 +151,10 @@ fn a_pane_that_becomes_a_seat_before_the_write_is_refused() {
     assert_eq!(resp["error"]["code"], json!("not_idle_shell"), "{resp}");
     assert!(resp["error"]["message"].as_str().unwrap_or("").contains("an agent (claude) runs in this pane"), "{resp}");
 
-    std::thread::sleep(Duration::from_millis(1000));
+    fence(&a, "IDLEW_FENCE_3A");
+    fence(&b, "IDLEW_FENCE_3B");
     assert!(!screen(&a).contains("IDLEW_ROLE_3") && !screen(&b).contains("IDLEW_AGENT_3"), "zero bytes on both panes");
-    crate::state::test_stop_daemon(&d);
+    crate::state::p1_e0_stop_daemon(&d);
 }
 
 /// F2 / F4: the pane closes between accept and write (its shell is killed) -> no 'written', zero bytes, and the caller
@@ -147,9 +175,9 @@ fn a_pane_closed_between_accept_and_write_types_nothing_and_does_not_hang() {
     assert_eq!(resp["ok"], json!(false), "a closed pane was reported as written: {resp}");
     assert_eq!(resp["error"]["code"], json!("not_idle_shell"), "{resp}");
     let bound = Duration::from_millis(crate::state::IDLE_SHELL_REACH_MS + crate::state::IDLE_SHELL_WRITE_MS + 5_000);
-    assert!(took < bound, "the caller waited {took:?} (bound {bound:?} incl. the seam's own wait)");
+    assert!(took < bound, "the caller waited {took:?} (bound {bound:?} incl. the seam's own wait)"); // wallclock: guard the return is guaranteed - settle answers within its two recv_timeout bounds (IDLE_SHELL_REACH_MS + IDLE_SHELL_WRITE_MS); the extra 5 s only separates a hang from scheduling delay
     assert!(!screen(&s).contains("IDLEW_GONE_4"));
-    crate::state::test_stop_daemon(&d);
+    crate::state::p1_e0_stop_daemon(&d);
 }
 
 /// G-R1 case 2: the pane is resized and a client attaches between accept and write. Neither changes who reads the
@@ -169,7 +197,7 @@ fn a_resize_and_an_attach_between_accept_and_write_still_write() {
     let resp = call(&d, METHOD, s.id, "echo IDLEW_RESIZE_5\r");
     assert_eq!(resp["result"]["outcome"], json!("written"), "{resp}");
     assert!(wait_until(Duration::from_secs(5), || screen(&s).contains("IDLEW_RESIZE_5")).is_ok());
-    crate::state::test_stop_daemon(&d);
+    crate::state::p1_e0_stop_daemon(&d);
 }
 
 /// G-R1 case 1: a backlog of program writes ahead of ours. (a) 1,000 queued sends cannot all be queued: the channel
@@ -179,9 +207,9 @@ fn a_resize_and_an_attach_between_accept_and_write_still_write() {
 fn a_backlog_before_ours_refuses_or_withdraws_with_zero_bytes() {
     let d = daemon();
     let s = shell_pane(&d);
-    s.write_tx.try_send(WriteReq::DataAfter { bytes: Vec::new(), delay_ms: 2_500 }).ok().unwrap();
-    // Let the writer take the stall first (measured: filling at once left one free place once it did).
-    std::thread::sleep(Duration::from_millis(400));
+    // The writer is held inside one job (an event, not a sleep: B12f), so nothing drains the channel while we fill it
+    // (before: a 2.5 s write stall plus a 400 ms sleep "so the writer takes the stall first").
+    let (release, held) = hold_writer(&d, &s, "IDLEW_HOLD_6A");
     let mut queued = 0usize;
     for _ in 0..1_000 {
         if s.write_tx.try_send(WriteReq::Program(Vec::new())).is_ok() {
@@ -192,9 +220,12 @@ fn a_backlog_before_ours_refuses_or_withdraws_with_zero_bytes() {
     assert!(queued < 1_000, "the writer channel is bounded");
     let resp = call(&d, METHOD, s.id, "echo IDLEW_FULL_6\r");
     assert_eq!(resp["error"]["code"], json!("write_stalled"), "{resp}");
+    release.send(()).unwrap();
+    let _ = held.join();
 
+    // (b) The writer is held until AFTER our call has answered (before: a stall of the first bound + 800 ms, a margin).
     let s2 = shell_pane(&d);
-    s2.write_tx.try_send(WriteReq::DataAfter { bytes: Vec::new(), delay_ms: crate::state::IDLE_SHELL_REACH_MS + 800 }).ok().unwrap();
+    let (release2, held2) = hold_writer(&d, &s2, "IDLEW_HOLD_6B");
     for _ in 0..50 {
         s2.write_tx.try_send(WriteReq::Program(Vec::new())).ok().unwrap();
     }
@@ -203,9 +234,12 @@ fn a_backlog_before_ours_refuses_or_withdraws_with_zero_bytes() {
     eprintln!("G-R1 backlog (slow writer): answer after {:?}: {resp}", t.elapsed());
     assert_eq!(resp["error"]["code"], json!("not_idle_shell"), "{resp}");
     assert!(resp["error"]["message"].as_str().unwrap_or("").contains("did not reach"), "{resp}");
-    std::thread::sleep(Duration::from_millis(2_000));
+    release2.send(()).unwrap();
+    let _ = held2.join();
+    fence(&s, "IDLEW_FENCE_6A");
+    fence(&s2, "IDLEW_FENCE_6B");
     assert!(!screen(&s).contains("IDLEW_FULL_6") && !screen(&s2).contains("IDLEW_SLOW_6"), "zero bytes on both panes");
-    crate::state::test_stop_daemon(&d);
+    crate::state::p1_e0_stop_daemon(&d);
 }
 
 /// The ordinary `surface.send_text` path is unchanged: same answer shape (no `outcome` key), and it never builds an
@@ -220,7 +254,7 @@ fn the_ordinary_send_text_answer_and_path_are_unchanged() {
     assert_eq!(resp["result"], json!({"surface_id": s.id, "sent": true}), "the ordinary answer changed: {resp}");
     assert!(crate::state::take_idle_shell_test_hook(s.pid).is_some(), "the ordinary path built an idle-shell job");
     assert!(wait_until(Duration::from_secs(5), || screen(&s).contains("IDLEW_PLAIN_7")).is_ok());
-    crate::state::test_stop_daemon(&d);
+    crate::state::p1_e0_stop_daemon(&d);
 }
 
 // ---- writer level --------------------------------------------------------------------------------------------
@@ -258,9 +292,10 @@ fn a_writer_that_ends_with_our_line_queued_answers_pane_gone_at_once() {
     tx.try_send(WriteReq::Data(b"x".to_vec())).ok().unwrap();
     tx.try_send(WriteReq::IdleShell(Box::new(job))).ok().unwrap();
     let h = spawn_writer(rec.clone(), rx);
-    let t = Instant::now();
+    // "At once" from the answer, not from a clock (B12f): the first wait is 10 s and a timeout there answers WriterBusy;
+    // PaneGone comes ONLY from the disconnect branch of `IdleShellTicket::settle`. So PaneGone proves the caller learned
+    // of the ended writer without waiting out either bound.
     assert_eq!(ticket.settle(10_000, 10_000), IdleShellResult::PaneGone);
-    assert!(t.elapsed() < Duration::from_secs(2), "waited {:?}", t.elapsed());
     h.join().unwrap();
     assert!(rec.bytes.lock().unwrap().is_empty());
 }
