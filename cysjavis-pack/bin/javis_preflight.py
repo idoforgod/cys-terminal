@@ -375,9 +375,9 @@ VIDEO_SKILLS = [
     "video-verify", "video-verify-visual", "video-verify-timing",
     "video-verify-audio-sync", "video-verify-final-gate",
 ]
-# HyperFrames 상류 스킬 설치 안내는 두지 않는다 — 상류 핵심 스킬 묶음에 HyperFrames 크레딧으로
-# 과금되는 media-use 가 들어 있다(PVR FIX1 · 오너 규칙: 유료 API 금지). 무료 로컬 렌더 CLI 만 쓰며,
-# 그 사용법은 skills/VIDEO_CREATOR.md 「HyperFrames」 절이 정본이다.
+# HyperFrames 는 쓰지 않는다 — CLI 와 프로젝트 생성(init)이 크레딧 과금 스킬(media-use)로 안내한다
+# (PVR FIX1·FIX2 · 오너 규칙: 유료 API 금지). 설치 안내도 Node 점검도 두지 않는다 —
+# skills/VIDEO_CREATOR.md 「모션그래픽」 절이 정본이다.
 VIDEO_RUNTIME_KEYS = ["FAL_KEY"]
 
 # appbuild 웹/앱 빌드 스킬(1st-party 20종·워커 필수) — 스펙 기반 기획→감독관 검증→자율빌드.
@@ -5325,13 +5325,9 @@ class Preflight:
                     warns.append("%s 심링크 실패: %s" % (os.path.basename(prof), e))
             else:
                 warns.append("%s/skills 영상 스킬 미배선(--fix로 심링크)" % os.path.basename(prof))
-        # (c) 도구 — Node 22+·FFmpeg (WARN만, 영상 제작 시 필요)
-        node_major = self._node_major()
-        if node_major is None or node_major < 22:
-            warns.append("Node 22+ 필요(HyperFrames 렌더) — 현재 %s"
-                         % (node_major or "미설치"))
+        # (c) 도구 — FFmpeg (WARN만, 합성 시 필요). Node 22 점검은 HyperFrames 전용이었고 PVR FIX2 로 뺐다.
         if not shutil.which("ffmpeg"):
-            warns.append("FFmpeg 미설치(HyperFrames·합성 필요)")
+            warns.append("FFmpeg 미설치(합성 필요)")
         # (d) 외부 벤더 스킬 설치 안내는 없다(PVR FIX1 — 위 VIDEO_RUNTIME_KEYS 머리 주석).
         # (e) 런타임 키 — 사람 단계(WARN 비차단)
         miss_keys = [k for k in VIDEO_RUNTIME_KEYS if not os.environ.get(k)]
@@ -5351,19 +5347,6 @@ class Preflight:
     @staticmethod
     def _symlink_ok(link, target):
         return os.path.islink(link) and os.path.realpath(link) == os.path.realpath(target)
-
-    @staticmethod
-    def _node_major():
-        node = shutil.which("node")
-        if not node:
-            return None
-        try:
-            out = subprocess.run([node, "-v"], capture_output=True,
-                                 timeout=15).stdout.decode("utf-8", "replace")
-            m = re.search(r"v(\d+)\.", out)
-            return int(m.group(1)) if m else None
-        except Exception:
-            return None
 
     # ── C27 appbuild 웹/앱 빌드 스킬 + 코드선행 금지 hook (워커 필수) ──
     # 비차단(빌드는 옵트인)이되, 핵심은 결정론으로: 우리 20종을 프로필 심링크 + 게이트 hook을

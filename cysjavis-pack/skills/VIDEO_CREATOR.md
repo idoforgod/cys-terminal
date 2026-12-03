@@ -20,7 +20,7 @@ cysjavis pack에 임베드돼 모든 머신에 기본 배포되고(바이너리 
 | 5 | `video-stitch` (편집·합성) | compositing·broll·captions | 제작(rep+3) |
 | 6 | `audio-post` (음악·믹스) | music·mix | 제작(rep+2) |
 | 7 | `video-verify` | visual·timing·audio-sync·final-gate | 제작(rep+4) |
-| — | **HyperFrames 모션그래픽** | (무료 로컬 CLI 렌더만) | **채택** 로컬 CLI — 상류 스킬은 설치하지 않는다(아래 「HyperFrames」 절) |
+| — | 모션그래픽(HTML→MP4) | — | **이번 판에는 도구 없음**(아래 「모션그래픽」 절) |
 
 공통 규약: `suite-runtime-keys`(키 런타임 입력·deny-by-default) · `cost-preview-confirm`(유료
 호출 사전 비용 확인) · 오케스트레이터 `youtube-video-pipeline`. **우리 제작 26종.**
@@ -33,13 +33,13 @@ cysjavis pack에 임베드돼 모든 머신에 기본 배포되고(바이너리 
 - **배포**: `cysjavis-pack/skills/`에 임베드(단일 진실원천) → build.rs 자동 임베드 → 데몬이
   `~/.cys/pack/skills`에 설치 → cys 노드는 디렉티브 색인 주입으로 발견.
 - **C26 preflight**(비차단·옵트인 능력): 기계(`--fix`)가 우리 26종을 프로필로 심링크 +
-  Node22/FFmpeg 점검(HyperFrames 로컬 렌더용). 외부 벤더 스킬 설치 안내는 없다. API 키는 사람 단계 WARN.
+  FFmpeg 점검(합성용). 외부 벤더 스킬 설치 안내는 없다. API 키는 사람 단계 WARN.
 
 ## 선결 조건 (영상 제작 시)
 
 - **런타임 키**(보급용 — 하드코딩 안 함): `FAL_KEY`.
   없으면 해당 단계가 deny-by-default로 멈추고 정확히 안내(C26 WARN).
-- **도구**: Node.js 22+, FFmpeg(HyperFrames 요구), Python 3.
+- **도구**: FFmpeg(합성), Python 3.
 - **플랜**: fal.ai 프리페이드 크레딧.
 
 ## 사용
@@ -53,22 +53,20 @@ cysjavis pack에 임베드돼 모든 머신에 기본 배포되고(바이너리 
 
 # 채택한 공식 벤더 스킬 · 출처 · 실측 근거
 
-raw API 기계·모션그래픽은 **벤더 공식 자산**을 채택하고(재제작 금지·드리프트 방지), 우리
+raw API 기계는 **벤더 공식 자산**을 채택하고(재제작 금지·드리프트 방지), 우리
 스킬은 그 위에 *파이프라인 정책*(올바른 청킹·stitching·비용 가드·검증 게이트·합성 규칙)을 얹는다.
 
-## HyperFrames (모션그래픽 — 무료 로컬 렌더만)
-- HeyGen 오픈소스(Apache 2.0) "HTML→영상" 프레임워크. HTML/CSS/JS → 헤드리스 브라우저
-  프레임 캡처 → FFmpeg MP4. 계정 없이 로컬에서 만들고 렌더한다.
-- 쓰는 명령(영상 작업 폴더에서, 두 환경 변수를 켠 채로):
-  `export HYPERFRAMES_SKIP_SKILLS=1 HYPERFRAMES_NO_TELEMETRY=1`
-  (Windows PowerShell: `$env:HYPERFRAMES_SKIP_SKILLS='1'; $env:HYPERFRAMES_NO_TELEMETRY='1'`) →
-  `npx hyperframes init <폴더> --skip-skills` → `npx hyperframes preview` → `npx hyperframes render -o out.mp4`.
-  `--skip-skills`·`HYPERFRAMES_SKIP_SKILLS=1` 없이 `init` 하면 상류 핵심 스킬 묶음(유료 `media-use` 포함)이 설치된다.
-- 쓰지 않는 것 — owner rule: no paid API. HyperFrames의 호스팅 미디어 기능(HeyGen 음성·영상·아바타,
-  호스팅 ElevenLabs·Gemini 대체)은 유료라 쓰지 않는다: 과금·호스팅 명령 `cloud`·`lambda`·`cloudrun` render,
-  `media-use generate`, `auth`, `share`·`publish`, 그리고 상류 스킬 설치(`npx skills add heygen-com/hyperframes`·
-  `npx hyperframes skills`)와 `/hyperframes`·`/hyperframes-cli`·`/media-use` 스킬. 음성은 `voice-local`.
-- 근거: 상류 커밋 0910e94c 실측(PVR FIX1 UPSTREAM-SCOPE). 출처: github.com/heygen-com/hyperframes · hyperframes.heygen.com
+## 모션그래픽 (이번 판에는 제공하는 도구가 없다)
+- 이번 판의 팩은 모션그래픽(차트·키네틱 텍스트·카드를 HTML로 써서 MP4로 렌더하는 단계)을 만드는
+  도구를 싣지도 권하지도 않는다.
+- 쓰지 않는 것 — HyperFrames(HeyGen의 도구): CLI와 프로젝트 생성(`init`)이 크레딧 과금 스킬로
+  안내한다(owner rule: no paid API). `init`은 상류 AGENTS.md·CLAUDE.md를 새 작업 폴더에 써서 상류
+  스킬과 `/media-use`로 보내고, `preview`·`render`도 상류 스킬 설치 안내를 출력한다.
+- 잃는 것: 팩이 안내하던 모션그래픽 경로(HTML→MP4). 그대로 되는 것: 컷 편집·합성(`video-stitch`),
+  자막, B-roll·이미지 생성(`media-gen`, fal), 로컬 음성(`voice-local`), 음악·믹스(`audio-post`),
+  검증(`video-verify`). 직접 렌더해 둔 그래픽 클립은 `edit_decisions.json`의 graphic 트랙으로 넣을 수
+  있다(타임라인 계약은 그대로다). 팩은 그 클립을 만드는 방법을 안내하지 않는다.
+- 근거: 상류 커밋 0910e94c 실측(PVR FIX1 UPSTREAM-SCOPE · FIX2 NO-INIT-SCOPE).
 
 ## fal.ai (생성형 비주얼 — 4번 기둥)
 - 이미지·영상 모델 애그리게이터. 키 `FAL_KEY`(헤더 `Authorization: Key`). 큐 `queue.fal.run`,
@@ -79,5 +77,5 @@ raw API 기계·모션그래픽은 **벤더 공식 자산**을 채택하고(재�
   스키마는 모델별 상이 → 런타임 조회(하드코딩 금지). 출처: fal.ai/docs · fal.ai/models
 
 ## 라이선스
-HyperFrames=Apache 2.0(HeyGen) · fal 커뮤니티
-스킬=MIT. 벤더 자산은 vendoring하지 않는다(HyperFrames는 로컬 CLI를 `npx`로 실행 · fal은 API 호출). 조사 2026-06-13 · HyperFrames 재조사 2026-12-03.
+fal 커뮤니티 스킬=MIT. 벤더 자산은 vendoring하지 않는다(fal은 API 호출). 조사 2026-06-13 ·
+HyperFrames 재조사 2026-12-03(사용하지 않음 — 위 「모션그래픽」 절).

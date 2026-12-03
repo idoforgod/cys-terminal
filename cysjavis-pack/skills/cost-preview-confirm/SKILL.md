@@ -26,7 +26,7 @@ description: 종량제 외부 API(fal.ai 초당/장당)를 실행하기 전에 �
 ## 적용 대상
 
 `[[media-gen]]` 계열(장/초당) · `[[audio-post]]`(생성 음악) · 업스케일 등 모든 유료 단계.
-무료·로컬 단계(`[[video-stitch]]`·`[[video-verify]]`·`[[voice-local]]`·HyperFrames 렌더)는 비대상.
+무료·로컬 단계(`[[video-stitch]]`·`[[video-verify]]`·`[[voice-local]]`)는 비대상.
 
 ## 출력 계약
 
