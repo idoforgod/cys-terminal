@@ -1,6 +1,6 @@
 ---
 name: suite-runtime-keys
-description: 영상 파이프라인 공통 규약 — 외부 서비스 API 키(ElevenLabs·HeyGen 등)를 하드코딩하지 않고 런타임에 받고, 없으면 deny-by-default로 멈춰 정확히 안내하는 패턴. 보급용 배포 전제. "API 키 처리 / BYOK / 런타임 키 / 키 누락 안내" 맥락에서 참조.
+description: 영상 파이프라인 공통 규약 — 외부 서비스 API 키(fal.ai `FAL_KEY`)를 하드코딩하지 않고 런타임에 받고, 없으면 deny-by-default로 멈춰 정확히 안내하는 패턴. 보급용 배포 전제. "API 키 처리 / BYOK / 런타임 키 / 키 누락 안내" 맥락에서 참조.
 ---
 
 # suite-runtime-keys
@@ -12,8 +12,6 @@ description: 영상 파이프라인 공통 규약 — 외부 서비스 API 키(E
 ## 규약 (모든 외부 서비스 호출 스킬이 따른다)
 
 1. **읽기 위치**: 환경변수만 신뢰한다.
-   - ElevenLabs → `ELEVENLABS_API_KEY` (헤더 `xi-api-key`)
-   - HeyGen → `HEYGEN_API_KEY` (헤더 `x-api-key`)
    - fal.ai → **`FAL_KEY`** (헤더 `Authorization: Key $FAL_KEY` — Bearer 아님. 단 fal MCP는 Bearer)
    - (확장 시: 서비스 공식 env 변수명을 그대로 따른다 — `<SERVICE>_API_KEY` 가정 금지)
 2. **부재 시 동작**: 키가 비어 있으면 **그 단계를 실행하지 말고 즉시 멈춘다.** 더미 키·
@@ -31,11 +29,9 @@ description: 영상 파이프라인 공통 규약 — 외부 서비스 API 키(E
 
 ## 적용 대상
 
-- `[[voice-clone-elevenlabs]]` (및 하위) — `ELEVENLABS_API_KEY`
-- `[[heygen-avatar-render]]` (및 하위) — `HEYGEN_API_KEY`
 - `[[media-gen]]` (및 하위) — `FAL_KEY`
-- `[[audio-post-music]]` — 생성 음악 사용 시 `ELEVENLABS_API_KEY` 또는 `FAL_KEY`
-- `[[video-stitch]]`·`[[video-verify]]`·HyperFrames 렌더 — 키 불필요(로컬 처리).
+- `[[audio-post-music]]` — 생성 음악 사용 시 `FAL_KEY`
+- `[[video-stitch]]`·`[[video-verify]]`·`[[voice-local]]`(나레이션)·HyperFrames 렌더 — 키 불필요(로컬 처리).
 
 이 규약은 cysjavis가 NotebookLM 인증·법제처 OC 키를 다룬 방식(설치·등록은 기계,
 키 발급·입력은 사람 단계로 분리)과 동형이다.

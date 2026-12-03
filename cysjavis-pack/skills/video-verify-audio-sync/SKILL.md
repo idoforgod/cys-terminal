@@ -25,5 +25,4 @@ description: 영상의 오디오 정합을 검증하는 하위 스킬 — 아바
 ## 출력 계약
 
 `{gate: "audio_sync", verdict: GO|NO_GO, issues: [{timecode, type, evidence}]}`. 상위
-`[[video-verify]]`로 반환. NO_GO면 원인 단계(`[[video-stitch]]`·`[[heygen-avatar-render]]`·
-`[[voice-clone-elevenlabs]]`)로 회송.
+`[[video-verify]]`로 반환. NO_GO면 원인 단계(`[[video-stitch]]`·`[[voice-local]]`)로 회송.

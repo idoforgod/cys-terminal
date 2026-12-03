@@ -46,7 +46,7 @@ description: 영상 주제 한 문장 → 사실 기반의 2~4분 유튜브 나�
 - `facts.md` — 사실·출처 대장
 - `script.chunks.json` — 음성 청크 배열 `[{id, text, est_seconds, visual_cue}]`
 - (서사 모드 한정) `entity_registry.json` — 인물·공간 영속 레지스트리(하류 media-gen·video-verify가 소비)
-- 사실 검증 결과 요약(통과/삭제/출처보강 건수). 다음 기둥(`[[voice-clone-elevenlabs]]`)으로
+- 사실 검증 결과 요약(통과/삭제/출처보강 건수). 다음 기둥(`[[voice-local]]`)으로
   `script.chunks.json`을 넘긴다.
 
 말하기 속도 기준: 영어 ~150 wpm, 한국어 ~330 음절/분. 2~4분 = 영어 약 300~600단어.

@@ -1,12 +1,12 @@
 ---
 name: cost-preview-confirm
-description: 종량제 외부 API(HeyGen 분당·ElevenLabs·fal.ai 초당/장당)를 실행하기 전에 예상 비용을 산출·표시하고 사용자 확인을 받는 공통 규약 스킬. 평판 리스크 옆의 비용 리스크를 막는다. "비용 미리보기 / 사전 비용 확인 / 종량제 가드 / cost preview" 맥락에서 참조.
+description: 종량제 외부 API(fal.ai 초당/장당)를 실행하기 전에 예상 비용을 산출·표시하고 사용자 확인을 받는 공통 규약 스킬. 평판 리스크 옆의 비용 리스크를 막는다. "비용 미리보기 / 사전 비용 확인 / 종량제 가드 / cost preview" 맥락에서 참조.
 ---
 
 # cost-preview-confirm
 
-영상 파이프라인의 유료 단계(아바타 렌더·음성 합성·이미지/영상 생성·업스케일)는 전부
-**종량제**다 — HeyGen 분당 과금, fal 초당/장당, ElevenLabs 문자당. 무심코 큰 작업을 돌리면
+영상 파이프라인의 유료 단계(이미지/영상 생성·업스케일)는 전부
+**종량제**다 — fal 초당/장당. 무심코 큰 작업을 돌리면
 비용이 샌다. 그래서 **돈 나가는 호출 전에 항상 예상 비용을 보여주고 확인을 받는다.**
 
 이 규약은 cysjavis가 강력 command를 승인 게이트로 다루는 방식과 같은 결 — 다만 여기선
@@ -15,8 +15,6 @@ description: 종량제 외부 API(HeyGen 분당·ElevenLabs·fal.ai 초당/장�
 ## 규약 (모든 유료 외부 호출 스킬이 따른다)
 
 1. **실행 전 추산** → 검증: 호출 직전 예상 비용을 산출한다.
-   - HeyGen: 분량(초) × 해상도 단가(예: 1080p ~$4/분 — 지표값, 실단가는 플랜/응답 기준).
-   - ElevenLabs: 문자 수 × 모델 단가(또는 쿼터 차감량).
    - fal: 모델별 장당/초당 단가 × 수량·길이(가능하면 응답의 가격 필드, 없으면 모델 문서값).
 2. **표시** → 검증: `[작업 · 수량/길이 · 모델 · 예상 $X · 누적 세션 $Y]`를 한 줄로 보여준다.
    추산 근거(단가 출처)도 명시 — 추측 단가면 "지표값"이라 표시.
@@ -27,9 +25,8 @@ description: 종량제 외부 API(HeyGen 분당·ElevenLabs·fal.ai 초당/장�
 
 ## 적용 대상
 
-`[[heygen-avatar-render]]`(분당) · `[[voice-clone-elevenlabs]]`(문자당) ·
 `[[media-gen]]` 계열(장/초당) · `[[audio-post]]`(생성 음악) · 업스케일 등 모든 유료 단계.
-무료·로컬 단계(`[[video-stitch]]`·`[[video-verify]]`·HyperFrames 렌더)는 비대상.
+무료·로컬 단계(`[[video-stitch]]`·`[[video-verify]]`·`[[voice-local]]`·HyperFrames 렌더)는 비대상.
 
 ## 출력 계약
 

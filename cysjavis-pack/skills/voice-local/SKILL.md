@@ -1,6 +1,6 @@
 ---
 name: voice-local
-description: 텍스트를 100% 온디바이스 로컬 TTS로 합성하는 대표 스킬 — 종량제 API 0(기본 제약 "구독제만·종량제 금지" 부합). 엔진을 필요(한국어·클로닝·CPU·표현)별로 선택, 무제한 길이 문장경계 청킹+크로스페이드, TTS 아티팩트 trim, 경계 음질 QC, 후처리는 audio-post로 위임. voice-clone-elevenlabs(종량제 API)의 로컬 대체. "로컬 음성 합성 / 온디바이스 tts / 종량제 없이 나레이션 / 한국어 음성 / 로컬 보이스 클론 / voice-local" 트리거. ★기본 음성 라우팅 절체는 오너 결정(ESCALATE).
+description: 텍스트를 100% 온디바이스 로컬 TTS로 합성하는 대표 스킬 — 종량제 API 0(기본 제약 "구독제만·종량제 금지" 부합). 엔진을 필요(한국어·클로닝·CPU·표현)별로 선택, 무제한 길이 문장경계 청킹+크로스페이드, TTS 아티팩트 trim, 경계 음질 QC, 후처리는 audio-post로 위임. 영상 파이프라인의 유일한 음성 경로(종량제 음성 API는 2026-12 주인 지시로 제거). "로컬 음성 합성 / 온디바이스 tts / 종량제 없이 나레이션 / 한국어 음성 / 로컬 보이스 클론 / voice-local" 트리거.
 ---
 
 # voice-local
@@ -17,7 +17,7 @@ Voicebox(MIT, github.com/jamiepine/voicebox)의 검증된 로컬 음성 스택�
 
 ## 키·도구
 
-- **API 키 없음 — 이게 핵심이다.** ElevenLabs/HeyGen 같은 `*_API_KEY`·토큰 과금이 **0**.
+- **API 키 없음 — 이게 핵심이다.** 외부 `*_API_KEY`·토큰 과금이 **0**.
   그래서 `[[suite-runtime-keys]]` deny-게이트 대상이 아니다(로컬 = 키 불필요 = 제약 자동 충족).
 - 엔진은 로컬 가중치로 구동: Apple Silicon=MLX/Metal, NVIDIA=CUDA, 그 외=PyTorch CPU(디바이스 폭포).
   모델은 HuggingFace에서 **1회 다운로드 후 오프라인**(이후 egress 0).
@@ -68,10 +68,7 @@ Voicebox(MIT, github.com/jamiepine/voicebox)의 검증된 로컬 음성 스택�
 
 ## 경계 (ESCALATE — 자율 실행 금지)
 
-- **기본 음성 라우팅 절체**(오너 상시 콘텐츠의 기본 음성을 ElevenLabs→voice-local로 전환)는
-  **오너 결정**이다(사유: 승인 패턴이 **구독제(정액) 전용·종량제 과금 금지**라, 종량 과금되는
-  외부 음성 API를 기본 경로로 두는가가 정책 사안이다 — 상태 `pending owner decision`).
-  이 스킬은 *역량*만 제공한다 — 기본 전환은 오너 승인 후.
+- **기본 음성 경로**: 2026-12 주인 지시(유료 API 금지 · fal만 유지)로 ElevenLabs가 제거돼 voice-local이
+  기본·유일 음성 경로다.
 - **한국어 품질 정량 측정**(오너 실제 음성으로 Sohee/Chatterbox 클론 품질)은 후속 PoC(연구보고서
   이니셔티브1). 측정 전 '검증됨' 보고 금지.
-- voice-clone-elevenlabs는 폐기하지 않고 **공존**한다(부활조건=로컬 품질 미달 시 폴백, retention gate).

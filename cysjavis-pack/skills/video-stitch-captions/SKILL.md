@@ -1,6 +1,6 @@
 ---
 name: video-stitch-captions
-description: 나레이션 타임스탬프 기반으로 동기 자막을 영상에 번인하는 하위 스킬 — ElevenLabs 문자 정렬(timestamps.json)로 단어 단위 동기, 가독성·세이프영역·아바타 비가림을 보장한다. video-stitch 자막 관문. "자막 번인 / 동기 캡션 / 서브타이틀 / synced captions" 맥락에서 발동.
+description: 나레이션 타임스탬프 기반으로 동기 자막을 영상에 번인하는 하위 스킬 — 로컬 단어 정렬(caption-align)로 단어 단위 동기, 가독성·세이프영역·아바타 비가림을 보장한다. video-stitch 자막 관문. "자막 번인 / 동기 캡션 / 서브타이틀 / synced captions" 맥락에서 발동.
 ---
 
 # video-stitch-captions
@@ -9,8 +9,8 @@ description: 나레이션 타임스탬프 기반으로 동기 자막을 영상�
 
 ## 절차
 
-1. **타임스탬프 로드** → 검증: `audio/timestamps.json`(ElevenLabs 문자 단위 alignment)에서
-   단어 그룹 경계를 만든다(문자→단어 묶음).
+1. **타임스탬프 로드** → 검증: 나레이션을 `[[transcription]]`→`[[caption-align]]`(로컬·무키)으로
+   정렬한 `captions.json`의 단어 타이밍에서 단어 그룹 경계를 만든다.
 2. **자막 청크** → 검증: 한 화면에 1~2줄, 너무 길지 않게 분절. 각 자막의 표시 시각을 해당
    발화 구간에 동기(±작은 오차).
 3. **스타일·배치** → 검증: 가독성 높은 폰트·외곽선/배경, 세이프영역 안, **아바타·핵심
