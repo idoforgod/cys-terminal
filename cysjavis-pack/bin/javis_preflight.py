@@ -361,15 +361,13 @@ SERENA_STDIO_ARGS = [
     "--open-web-dashboard", "false",      # S4: 브라우저 spawn 방지
 ]
 
-# cys-video-creator 영상 자동제작 스킬(1st-party 32종) — pack 임베드로 배포되고, C26이
+# cys-video-creator 영상 자동제작 스킬(1st-party 26종) — pack 임베드로 배포되고, C26이
 # 네이티브 Claude Code(/goal) 발견을 위해 프로필 skills/ 로 심링크한다. 대표 7기둥 +
 # 하위 + 공통 규약. 새 스킬 추가 시 이 목록과 pack.rs 임베드 불변식을 함께 갱신한다.
 VIDEO_SKILLS = [
     "youtube-video-pipeline", "suite-runtime-keys", "cost-preview-confirm",
     "script-writer", "script-writer-research", "script-writer-structure",
     "script-writer-factcheck", "script-writer-voice-prep",
-    "voice-clone-elevenlabs", "voice-clone-elevenlabs-chunk", "voice-clone-elevenlabs-synth-qc",
-    "heygen-avatar-render", "heygen-avatar-render-api", "heygen-avatar-render-gate",
     "media-gen", "media-gen-image", "media-gen-edit", "media-gen-video",
     "media-gen-upscale", "media-gen-thumbnail",
     "video-stitch", "video-stitch-compositing", "video-stitch-broll", "video-stitch-captions",
@@ -382,10 +380,8 @@ VIDEO_SKILLS = [
 # 오염 방지) 영상 작업 폴더에서 사람이 1회 실행하는 단계로 안내한다(드리프트 방지·정직성).
 VIDEO_VENDOR_COMMANDS = [
     "npx skills add heygen-com/hyperframes   # HyperFrames 모션그래픽 15종",
-    "npx skills add elevenlabs/skills        # ElevenLabs 음성",
-    "gh skill install heygen-com/skills heygen-video   # HeyGen(선택)",
 ]
-VIDEO_RUNTIME_KEYS = ["ELEVENLABS_API_KEY", "HEYGEN_API_KEY", "FAL_KEY"]
+VIDEO_RUNTIME_KEYS = ["FAL_KEY"]
 
 # appbuild 웹/앱 빌드 스킬(1st-party 20종·워커 필수) — 스펙 기반 기획→감독관 검증→자율빌드.
 # pack 임베드 배포 + C27이 프로필 심링크 + 코드선행 금지 hook(PreToolUse) 등록.
