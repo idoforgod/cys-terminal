@@ -60,7 +60,8 @@ raw API 기계·모션그래픽은 **벤더 공식 자산**을 채택하고(재�
 - HeyGen 오픈소스(Apache 2.0) "HTML→영상" 프레임워크. HTML/CSS/JS → 헤드리스 브라우저
   프레임 캡처 → FFmpeg MP4. 계정 없이 로컬에서 만들고 렌더한다.
 - 쓰는 명령(영상 작업 폴더에서, 두 환경 변수를 켠 채로):
-  `export HYPERFRAMES_SKIP_SKILLS=1 HYPERFRAMES_NO_TELEMETRY=1` →
+  `export HYPERFRAMES_SKIP_SKILLS=1 HYPERFRAMES_NO_TELEMETRY=1`
+  (Windows PowerShell: `$env:HYPERFRAMES_SKIP_SKILLS='1'; $env:HYPERFRAMES_NO_TELEMETRY='1'`) →
   `npx hyperframes init <폴더> --skip-skills` → `npx hyperframes preview` → `npx hyperframes render -o out.mp4`.
   `--skip-skills`·`HYPERFRAMES_SKIP_SKILLS=1` 없이 `init` 하면 상류 핵심 스킬 묶음(유료 `media-use` 포함)이 설치된다.
 - 쓰지 않는 것 — owner rule: no paid API. HyperFrames의 호스팅 미디어 기능(HeyGen 음성·영상·아바타,
