@@ -6,7 +6,7 @@ description: 아바타 클립·HyperFrames 모션그래픽·생성형 B-roll·�
 # video-stitch
 
 여러 트랙(아바타·모션그래픽·B-roll·자막·음악)을 사람 편집자처럼 하나로 합친다. 모션그래픽
-*제작*은 **HyperFrames 공식 `/hyperframes` 스킬**(HTML), B-roll *생성*은 `[[media-gen]]`,
+*제작*은 **HyperFrames HTML + 로컬 CLI 렌더**(`npx hyperframes render` — VIDEO_CREATOR.md 「HyperFrames」 절, 상류 스킬은 쓰지 않는다), B-roll *생성*은 `[[media-gen]]`,
 음악은 `[[audio-post]]`가 한다 — 이 스킬은 그 결과들을 **편집·합성**한다.
 
 > 편집은 결정론적 타임라인 작업이지만, B-roll·자막·"아바타 항상 노출" 컴포지팅이 더해지며
@@ -29,7 +29,7 @@ description: 아바타 클립·HyperFrames 모션그래픽·생성형 B-roll·�
    순회한다(출력 로그가 아니라 **에이전트가 저작하는 입력**).
 1. **아바타 트랙 결합** → 검증: `avatar/clip-NN.mp4`를 순서대로 concat. 경계가 오디오
    연속과 맞는지(끊김·중복 없음).
-2. **그래픽 타임라인** → 검증: 시각 큐별 HyperFrames 블록(`/hyperframes` HTML 렌더)의
+2. **그래픽 타임라인** → 검증: 시각 큐별 HyperFrames 블록(로컬 `npx hyperframes render` 결과)의
    in/out을 타임스탬프에 매핑.
 3. **B-roll 배치** → 검증: `[[video-stitch-broll]]` — 생성형 클립을 해당 구간에 삽입(아바타
    노출 규칙과 충돌 없게).

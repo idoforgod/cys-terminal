@@ -7,7 +7,7 @@ description: 주제 한 문장 → 완성된 유튜브 영상(모션그래픽 + 
 
 주제 한 문장에서 업로드 가능한 유튜브 영상까지 — 사람 편집자가 만든 것처럼 보이는 결과물을
 결정론적 파이프라인으로 만든다. 이 스킬은 **오케스트레이터**다: 직접 일하지 않고 기둥 스킬과
-채택한 공식 벤더 스킬(HyperFrames·fal)을 정해진 순서로 호출하고, 단계
+채택한 외부 도구(HyperFrames 로컬 CLI·fal)를 정해진 순서로 호출하고, 단계
 사이의 게이트를 강제한다.
 
 원본 레퍼런스 워크플로우(HeyGen + HyperFrames + ElevenLabs + fal.ai + Claude Code)를 cys
@@ -21,7 +21,7 @@ description: 주제 한 문장 → 완성된 유튜브 영상(모션그래픽 + 
    deny-by-default로 멈추고 정확히 안내(하드코딩 금지·보급용 전제 — `[[suite-runtime-keys]]`).
    유료 호출은 전부 `[[cost-preview-confirm]]`로 사전 비용 확인.
 2. **도구** — Node.js 22+, FFmpeg(HyperFrames 요구), Python 3.
-3. **공식 벤더 스킬** — HyperFrames 15종(`npx skills add heygen-com/hyperframes`)·fal MCP. preflight C26이 검증·설치한다(VIDEO_CREATOR.md).
+3. **외부 도구** — HyperFrames는 무료 로컬 CLI만 쓴다(상류 스킬은 설치하지 않는다 · owner rule: no paid API — 명령과 쓰지 않는 기능은 VIDEO_CREATOR.md 「HyperFrames」 절)·fal MCP. preflight C26은 Node22/FFmpeg를 점검한다.
 
 ## 파이프라인 (기둥 순서 · 각 단계 → 게이트)
 
@@ -31,7 +31,7 @@ description: 주제 한 문장 → 완성된 유튜브 영상(모션그래픽 + 
 3. (아바타 — 제거됨: HeyGen 유료 API)
 4. media-gen (B-roll)     → 게이트: 생성형 비주얼 품질·비용 확인
    audio-post (음악)       → 게이트: 라이선스 안전·덕킹 믹스 (병행 가능)
-   /hyperframes            ← 모션그래픽·카드는 HyperFrames 공식 스킬로 작성
+   hyperframes CLI         ← 모션그래픽·카드는 HyperFrames HTML + 로컬 `npx hyperframes render`
 5. video-stitch           → 게이트: 그래픽·B-roll·자막·음악 정합 합성
 6. video-verify           → 게이트: 시각·타이밍·오디오싱크·사실성 4관문 전부 GO
    media-gen-thumbnail     ← 썸네일(부가 산출물)
@@ -45,7 +45,7 @@ description: 주제 한 문장 → 완성된 유튜브 영상(모션그래픽 + 
 4. **생성형 비주얼·음악·모션그래픽**(서로 병행 가능):
    - `[[media-gen]]` — 시각 큐의 생성형 비주얼(시네마틱 B-roll·이미지)을 fal.ai로. 산출 `media/`.
    - `[[audio-post]]` — 저작권 안전 음악 베드 + 덕킹 믹스 사양. 산출 `audio/music-bed.mp3`.
-   - **HyperFrames 공식 `/hyperframes`** — 차트·키네틱 텍스트·카드를 HTML로 렌더.
+   - **HyperFrames 로컬 CLI** — 차트·키네틱 텍스트·카드를 HTML로 쓰고 `npx hyperframes render`로 로컬 렌더(VIDEO_CREATOR.md 「HyperFrames」 절 · 상류 `/hyperframes` 스킬은 쓰지 않는다).
 5. **합성** — `[[video-stitch]]`. 모션그래픽 + B-roll + 자막 + 음악을 하나로 편집.
    산출 `final/video.mp4`.
 6. **검증** — `[[video-verify]]`. 프레임 추출 + 비전 검수. 한 관문이라도 NO_GO면 원인 단계로
