@@ -369,30 +369,32 @@ describe("U15 배선 핀 — main.ts", () => {
     return SRC.slice(a, SRC.indexOf("\n}\n", a));
   };
   it("승인 목록은 지금 창 하나에만 묻지 않는다 — 목록의 모든 행에, 본부 행이 실패해도, 2초 상한으로", () => {
-    const b = fnBody("async function refreshFeed()");
+    const b = fnBody("async function refreshFeed(");
     expect(b.includes('invoke("repair_approval_list"')).toBe(false);
     expect(b.includes("const sections = listed && listed[0].ok ? listed : null;")).toBe(true);
-    expect(b.includes("await collectRepairCards(repairStore, repairSources(listed, current()?.socket), repair);")).toBe(true);
+    expect(b.includes("await collectRepairCards(repairStore, repairSources(listed, current()?.socket), repair, followUp);")).toBe(true);
+    expect(SRC.includes("again: () => void refreshFeed(true),")).toBe(true); // 따라 그리기를 말하는 곳은 여기 하나
+    expect(SRC.split("refreshFeed(true)").length - 1).toBe(1);
     expect(SRC.includes('ask: (socket) => invoke("repair_approval_list", { socket }) as Promise<unknown>,')).toBe(true);
     expect(SRC.includes("limitMs: T_REPAIR_LIST,")).toBe(true);
     expect(SRC.includes("const T_REPAIR_LIST = 2_000;")).toBe(true);
   });
   it("단추는 카드가 온 소켓에 묶인다 — 누를 때의 창이 아니다", () => {
-    expect(fnBody("async function refreshFeed()").includes("void decideRepair(rid, d, shownCard.socket)")).toBe(true);
+    expect(fnBody("async function refreshFeed(").includes("void decideRepair(rid, d, shownCard.socket)")).toBe(true);
     const d = fnBody("async function decideRepair(");
     expect(d.includes('invoke("repair_approval_decide", { requestId, decision, socket: socket ?? null })')).toBe(true);
     expect(d.includes("current(")).toBe(false);
   });
   it("누를 때의 시각을 본다 — 지난 카드는 다시 그린다", () => {
-    expect(fnBody("async function refreshFeed()").includes("dept: shownCard.dept, clock: Date.now, onExpired: () => void refreshFeed()")).toBe(true);
+    expect(fnBody("async function refreshFeed(").includes("dept: shownCard.dept, clock: Date.now, onExpired: () => void refreshFeed()")).toBe(true);
   });
   it("읽지 못한 부서는 한 줄로 그리고, 그 줄이 있으면 '비어 있음'으로 지우지 않는다", () => {
-    const b = fnBody("async function refreshFeed()");
+    const b = fnBody("async function refreshFeed(");
     expect(b.includes("box.appendChild(repairUnreadableLine(document, f))")).toBe(true);
     expect(b.includes("repair.cards.length === 0 && repair.failed.length === 0")).toBe(true);
   });
   it("한 부서가 답하지 않는 동안 갱신이 잇따라도 그린다 — 이미 그린 것보다 낡은 응답만 버린다", () => {
-    const b = fnBody("async function refreshFeed()");
+    const b = fnBody("async function refreshFeed(");
     const guard = b.indexOf("if (myGen < feedDrawnGen) return;");
     expect(guard > b.indexOf("await collectRepairCards(")).toBe(true);
     expect(b.indexOf("feedDrawnGen = myGen;") > guard).toBe(true);

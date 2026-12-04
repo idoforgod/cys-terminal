@@ -7330,7 +7330,8 @@ function renderBulkConfirm(box: HTMLElement, items: FeedItem[], socket?: string)
 
 interface FeedSection {
   socket?: string;
-  label: string; dept: string | null;
+  label: string;
+  dept: string | null; // 등록부 키(본부 null) — 승인 카드의 부서 이름 확인에 쓴다
   ok: boolean;
   replyable: boolean;
   items: FeedItem[]; // 최신순
@@ -7346,7 +7347,7 @@ const repairStore = createRepairStore({
   ask: (socket) => invoke("repair_approval_list", { socket }) as Promise<unknown>,
   wait: (p, ms) => rpcT(p, ms),
   limitMs: T_REPAIR_LIST,
-  again: () => void refreshFeed(),
+  again: () => void refreshFeed(true),
 });
 /** 「스스로 해결」(T5b): 카드의 결정 — `approve` 는 데몬이 도우미(운영체제 본인 확인)를 **시작만** 하고 곧바로 돌아온다(결과는 사건으로 온다 · 기다리지 않는다).
  *  `socket` 은 그 카드가 **온 곳**이다(누를 때의 창이 아니다) — 없으면 본부. */
@@ -7360,7 +7361,7 @@ async function decideRepair(requestId: string, decision: "approve" | "reject", s
   refreshFeed();
 }
 
-async function refreshFeed() {
+async function refreshFeed(followUp = false) { // followUp = 밀린 승인 목록 호출이 끝나 따라 그리는 것(repairStore.again 만)
   const myGen = ++feedRefreshGen;
   // 패널이 닫혀 있으면 조회하지 않는다 — 배지·알림 숫자는 refreshSidebarStatus(전체 소켓 집계)가 단독 소유라 이 조회 결과는 닫힌 동안 쓰이지 않는다.
   //   (feed_list_all 은 본부 + 전 부서 데몬을 부르므로 닫힌 채 이벤트마다 도는 것은 순수 비용이다 — 성찰 2회차 m-2. 위 세대 번호는 올려 두어 진행 중이던 낡은 응답은 계속 버려진다.)
@@ -7392,7 +7393,7 @@ async function refreshFeed() {
   // 「스스로 해결」(T5b · C5): 수리 최종 승인 요청. 새 주기 타이머를 더하지 않는다(핀 deptprogresswiring 307 — 이 갱신은 feed·repair 사건과 기존 주기가 부른다).
   // 승인 요청은 그 부서의 데몬에만 있다 — 지금 창 하나가 아니라 회신할 수 있는 행의 소켓마다 묻는다(행을 못 읽는 옛 길은 지금 창 하나).
   const repair: RepairBoard = { cards: [], failed: [] };
-  await collectRepairCards(repairStore, repairSources(listed, current()?.socket), repair);
+  await collectRepairCards(repairStore, repairSources(listed, current()?.socket), repair, followUp);
   // 여기서는 '가장 새 갱신만'이 아니라 '이미 그린 것보다 낡지 않으면' 그린다 — 한 부서가 답하지 않는 동안 갱신이 상한(2초)보다 잦게 와도 목록이 비지 않는다.
   if (myGen < feedDrawnGen) return;
   feedDrawnGen = myGen;

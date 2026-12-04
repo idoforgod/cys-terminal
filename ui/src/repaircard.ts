@@ -133,7 +133,7 @@ export interface RepairStore {
   /** 상한 대기(넘기면 거절) — 호출은 취소되지 않는다. */
   wait: (p: Promise<void>, ms: number) => Promise<void>;
   limitMs: number;
-  /** 밀린 호출에 다른 갱신이 얹혔다가 끝났다 — 그 사이의 사건을 놓치지 않게 한 번 더 그린다. */
+  /** 밀린 호출에 바깥 갱신이 얹혔다가 끝났다 — 그 사이의 사건을 놓치지 않게 한 번 더(따라 그리기) 그린다. */
   again: () => void;
   slots: Map<string | undefined, RepairSlot>;
 }
@@ -142,11 +142,12 @@ export function createRepairStore(o: Omit<RepairStore, "slots">): RepairStore {
 }
 
 /** 이 갱신의 읽기: 밀린 호출이 없으면 시작하고 있으면 얹힌다. 그 호출이 **시작한 때부터** 상한까지만 기다린다. */
-async function readRepairs(store: RepairStore, socket: string | undefined): Promise<RepairSlot> {
+async function readRepairs(store: RepairStore, socket: string | undefined, followUp: boolean): Promise<RepairSlot> {
   let found = store.slots.get(socket);
   if (!found) store.slots.set(socket, (found = {}));
   const slot = found;
-  if (slot.call) slot.call.joined = true;
+  // 따라 그리기는 얹혀도 또 청하지 않는다 — 청하면 번갈아 끝나는 두 소켓이 서로를 끝없이 다시 그리게 한다.
+  if (slot.call) slot.call.joined ||= !followUp;
   else {
     const call = { done: Promise.resolve(), startedAt: Date.now(), late: false, joined: false };
     slot.call = call;
@@ -179,8 +180,9 @@ export async function collectRepairCards(
   store: RepairStore,
   sources: readonly RepairSource[],
   into: RepairBoard = { cards: [], failed: [] },
+  followUp = false,
 ): Promise<RepairBoard> {
-  const slots = await Promise.all(sources.map((s) => readRepairs(store, s.socket)));
+  const slots = await Promise.all(sources.map((s) => readRepairs(store, s.socket, followUp)));
   const names = new Map<string, string>();
   for (const s of sources) for (const r of s.rows ?? []) if (r.dept !== null) names.set(r.dept, r.label);
   sources.forEach(({ socket, rows }, i) => {
