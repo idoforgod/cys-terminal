@@ -1,0 +1,24 @@
+{
+ "schema": 1,
+ "window_floor": "0.14.0",
+ "files": {
+  "skills/heygen-avatar-render-api/SKILL.md": [
+   "fa5e32b6e7561ad529b8be95ae97c1303d4161982cf7f06c538d3374a56dc8b9"
+  ],
+  "skills/heygen-avatar-render-gate/SKILL.md": [
+   "90cfba3fd6ce6a2b02e09da9505e4ede75c9b50996d819eca6d6b1ebcc887693"
+  ],
+  "skills/heygen-avatar-render/SKILL.md": [
+   "e5cdcfd1042cc1c186326a6777fc6eff0fc0a6bc3fc0c490aa4e9305822430d8"
+  ],
+  "skills/voice-clone-elevenlabs-chunk/SKILL.md": [
+   "e48302f72abb9521f9509239f84ae9ce383cd14d31c36a3429cbdedf76dd7d64"
+  ],
+  "skills/voice-clone-elevenlabs-synth-qc/SKILL.md": [
+   "bcfff9304685607bca6f06805d33b97b2b6fdcb5c482e909fe1586f0562351fd"
+  ],
+  "skills/voice-clone-elevenlabs/SKILL.md": [
+   "f6bc4dc1c25454592073df8d4af388168e680bd265c55a7e910a7365f2ef5475"
+  ]
+ }
+}

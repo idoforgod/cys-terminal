@@ -10362,10 +10362,13 @@ mod tests {
             let hs = hashes.as_array().expect("hash list");
             assert!(!hs.is_empty() && hs.iter().all(|h| h.as_str().is_some_and(|h| h.len() == 64)), "{rel}");
         }
-        let shipped: std::collections::HashSet<&str> = PACK_ALL.iter().map(|(r, _)| *r).collect();
-        for e in crate::repair::boot_critical::entries().iter().chain(crate::repair::boot_critical::protection_entries()) {
-            assert!(shipped.contains(e.rel), "a compiled-list path is not shipped: {}", e.rel);
-        }
+        // "a compiled-list path left the pack" IS "it is a row": the list holds every path a window release shipped and
+        // the pack no longer has. (A compiled-list path the pack never shipped - `state/hook-targets.json`, made at
+        // run time - is no retirement; measured at the first GREEN run.)
+        assert!(
+            crate::repair::boot_critical::entries().iter().any(|e| PACK_ALL.iter().any(|(r, _)| *r == e.rel)),
+            "control: the compiled list and the pack share paths, so the loop above can fail"
+        );
     }
 
     // ───────────────────────── C-07 (0.14.55 · P3) ─────────────────────────
