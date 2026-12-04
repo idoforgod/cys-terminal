@@ -5432,23 +5432,6 @@ fn learn_scan(dir: &std::path::Path, dirs_mode: bool, week_ago: f64) -> (u64, u6
     (total, added, recent)
 }
 
-#[cfg(test)]
-mod u1_learn_assets_tests {
-    /// 0.15.4 U1 (B15): the folder a retired skill leaves behind is not a skill.
-    #[test]
-    fn the_skills_count_ignores_a_folder_without_skill_md() {
-        let dir = std::env::temp_dir().join(format!("cys-u1-count-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("kept")).unwrap();
-        std::fs::write(dir.join("kept/SKILL.md"), "x").unwrap();
-        std::fs::create_dir_all(dir.join("left-empty")).unwrap();
-        let (total, _, recent) = super::learn_scan(&dir, true, 0.0);
-        assert_eq!(total, 1, "{recent:?}");
-        assert_eq!(recent[0]["name"], "kept");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
-
 /// CC v2 WS-C: 학습 4축 자산 스캔(기억·스킬·directives) — 읽기 전용 fs 스캔·60s 캐시.
 /// 값 부재·스캔 실패 = 0/빈 목록(fail-open). recent는 mtime 내림차순 최대 5개.
 fn learn_assets(daemon: &Arc<Daemon>) -> Value {
@@ -13898,6 +13881,20 @@ mod tests {
     include!("wp13_rename_gate_tests.rs");
     include!("checked_submit_sender_dormancy_tests.rs");
     include!("c8_dormancy_proof_tests.rs");
+
+    /// 0.15.4 U1 (B15): the folder a retired skill leaves behind is not a skill.
+    #[test]
+    fn the_skills_count_ignores_a_folder_without_skill_md() {
+        let dir = std::env::temp_dir().join(format!("cys-u1-count-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("kept")).unwrap();
+        std::fs::write(dir.join("kept/SKILL.md"), "x").unwrap();
+        std::fs::create_dir_all(dir.join("left-empty")).unwrap();
+        let (total, _, recent) = learn_scan(&dir, true, 0.0);
+        assert_eq!(total, 1, "{recent:?}");
+        assert_eq!(recent[0]["name"], "kept");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// ★(0.14.42 · perf R3-6) live_cwd **단일 관측 · 단일 손잡이 핀**.
     /// ① surface.list · org.status · 좌석 회수 호출자 축은 `live_cwds` 를 경유한다 — 운영 구간(테스트
