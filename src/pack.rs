@@ -24418,13 +24418,16 @@ mod m11_tests {
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::write(outside.join("SKILL.md"), U1_STOCK).unwrap();
         let junction = |link: &Path, target: &Path| {
+            // cmd reads a `/` inside an unquoted path as the start of a switch (`skills/j` = `skills` + `/J`): pass
+            // backslash paths only.
+            let win = |p: &Path| p.to_string_lossy().replace('/', "\\");
             let st = std::process::Command::new("cmd")
                 .args(["/C", "mklink", "/J"])
-                .arg(link)
-                .arg(target)
+                .arg(win(link))
+                .arg(win(target))
                 .output()
                 .expect("cmd mklink");
-            assert!(st.status.success(), "mklink /J failed: {}", String::from_utf8_lossy(&st.stderr));
+            assert!(st.status.success(), "mklink /J {} failed: {}", win(link), String::from_utf8_lossy(&st.stderr));
         };
         // a junction as the source's parent folder
         std::fs::create_dir_all(rig.pack.join("skills")).unwrap();
