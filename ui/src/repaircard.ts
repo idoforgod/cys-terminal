@@ -56,6 +56,69 @@ function line(doc: Document, cls: string, text: string): HTMLElement {
   return d;
 }
 
+// ── 승인 요청은 데몬(부서)마다 따로 있다 — 목록은 가진 묶음마다 묻고, 부서 이름과 소켓은 묶음에서 온다(카드 글이 아니다) ──
+
+/** 승인 목록을 물어볼 곳 하나. socket 없음 = 본부. label 없음 = 묶음을 못 읽는 옛 길(부서 줄·실패 줄 없음). */
+export interface RepairSource {
+  socket?: string;
+  label?: string;
+}
+/** 그릴 카드와 그 카드가 온 곳 — 단추는 이 소켓에 묶인다. */
+export interface RepairShown extends RepairSource {
+  card: RepairCard;
+}
+export interface RepairUnreadable {
+  label: string;
+  error: string;
+}
+
+/** 묻는 곳: 묶음이 있으면 방금 응답했고 회신할 수 있는 묶음(같은 소켓은 한 번), 없으면 지금 창 하나. */
+export function repairSources(
+  sections: readonly { socket?: string; label: string; ok: boolean; replyable: boolean }[] | null,
+  activeSocket: string | undefined,
+): RepairSource[] {
+  if (!sections) return [{ socket: activeSocket }];
+  const seen = new Set<string | undefined>();
+  const out: RepairSource[] = [];
+  for (const s of sections) {
+    if (!s.ok || !s.replyable || seen.has(s.socket)) continue;
+    seen.add(s.socket);
+    out.push({ socket: s.socket, label: s.label });
+  }
+  return out;
+}
+
+/** 한꺼번에 묻고 묶음 순서로 모은다. 못 읽은 곳은 failed 에 — 다른 곳의 카드는 남는다. 같은 request_id 는 처음 것만. */
+export async function collectRepairCards(
+  sources: readonly RepairSource[],
+  ask: (socket: string | null) => Promise<unknown>,
+): Promise<{ cards: RepairShown[]; failed: RepairUnreadable[] }> {
+  const answers = await Promise.allSettled(sources.map(async (s) => ask(s.socket ?? null)));
+  const cards: RepairShown[] = [];
+  const failed: RepairUnreadable[] = [];
+  const seen = new Set<string>();
+  answers.forEach((a, i) => {
+    const { socket, label } = sources[i];
+    const requests = a.status === "fulfilled" ? (a.value as { requests?: unknown } | null)?.requests : undefined;
+    const list = Array.isArray(requests) ? (requests as (RepairCard | null)[]) : null;
+    let bad = list === null;
+    for (const card of list ?? []) {
+      if (!card || typeof card.request_id !== "string") bad = true;
+      else if (!seen.has(card.request_id)) {
+        seen.add(card.request_id);
+        cards.push({ card, socket, label });
+      }
+    }
+    if (bad && label !== undefined) failed.push({ label, error: a.status === "rejected" ? String(a.reason) : "응답 형식이 다릅니다" });
+  });
+  return { cards, failed };
+}
+
+/** 읽지 못한 부서 한 줄 — 조용히 비우지 않는다. */
+export function repairUnreadableLine(doc: Document, f: RepairUnreadable): HTMLElement {
+  return line(doc, "cc-empty repair-unreadable", `${f.label} 의 수리 승인 요청을 읽지 못했습니다: ${f.error}`);
+}
+
 /**
  * 카드 하나. `decide(request_id, "approve"|"reject")` 는 확인을 마친 뒤에만 불린다.
  * 대기(pending) 카드만 단추를 갖고, 본인 확인 중(verifying)이면 단추 없이 그 상태만 적는다.
@@ -65,12 +128,14 @@ export function buildRepairCard(
   card: RepairCard,
   nowMs: number,
   decide: (requestId: string, decision: "approve" | "reject") => void,
+  deptLabel?: string,
 ): HTMLElement {
   const box = doc.createElement("div");
   box.className = "cc-feed-item repair-card";
   box.dataset.requestId = card.request_id;
   const f = card.facts ?? {};
   box.appendChild(line(doc, "repair-card-title", `${REPAIR_CARD_TITLE} — ${card.repair} (${card.state_label ?? card.state})`));
+  if (deptLabel !== undefined) box.appendChild(line(doc, "repair-card-dept", `부서: ${deptLabel}`));
   const facts = doc.createElement("div");
   facts.className = "repair-card-facts";
   facts.appendChild(line(doc, "repair-card-heading", REPAIR_FACTS_HEADING));

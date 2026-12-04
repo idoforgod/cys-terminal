@@ -235,7 +235,7 @@ import {
   winGateInputs,
 } from "./wheelgate";
 import { ceoPaletteEntries } from "./selfdiag";
-import { buildRepairCard, REPAIR_TOAST_TITLE, REPAIR_TOAST_BODY, type RepairCard } from "./repaircard"; // 「스스로 해결」 T5b 수리 최종 승인 카드(순수 그리기)
+import { buildRepairCard, collectRepairCards, repairSources, repairUnreadableLine, REPAIR_TOAST_TITLE, REPAIR_TOAST_BODY } from "./repaircard"; // 「스스로 해결」 T5b 수리 최종 승인 카드(순수 그리기)
 import {
   isMacUserAgent,
   installResultToast,
@@ -7339,10 +7339,12 @@ interface FeedSection {
 // 세대 가드(리뷰 1 의 4번) — 늦게 끝난 낡은 응답이 마지막 그림이 되지 않게 한다. 부서 묶음의 '더 보기' 펼침 상태(소켓 키)도 여기 둔다.
 let feedRefreshGen = 0;
 const feedDeptExpanded = new Set<string>();
-/** 「스스로 해결」(T5b): 카드의 결정 — `approve` 는 데몬이 도우미(운영체제 본인 확인)를 **시작만** 하고 곧바로 돌아온다(결과는 사건으로 온다 · 기다리지 않는다). */
-async function decideRepair(requestId: string, decision: "approve" | "reject"): Promise<void> {
+const T_REPAIR_LIST = 2_000; // 넘기면: 그 부서의 승인 목록은 이번 그림에서 '읽지 못함' 한 줄 — 다른 부서의 카드는 그대로 그린다
+/** 「스스로 해결」(T5b): 카드의 결정 — `approve` 는 데몬이 도우미(운영체제 본인 확인)를 **시작만** 하고 곧바로 돌아온다(결과는 사건으로 온다 · 기다리지 않는다).
+ *  `socket` 은 그 카드가 **온 곳**이다(누를 때의 창이 아니다) — 없으면 본부. */
+async function decideRepair(requestId: string, decision: "approve" | "reject", socket: string | undefined): Promise<void> {
   try {
-    await invoke("repair_approval_decide", { requestId, decision, socket: current()?.socket ?? null });
+    await invoke("repair_approval_decide", { requestId, decision, socket: socket ?? null });
     if (decision === "approve") daemonToast("feed", "본인 확인 창을 띄웠습니다", "운영체제 창에서 Touch ID 또는 로그인 암호로 확인하세요.");
   } catch (e) {
     daemonToast("feed", "수리 승인 요청을 처리하지 못했습니다", String(e));
@@ -7376,13 +7378,12 @@ async function refreshFeed() {
     : ((await invoke("feed_list", { status: null }).catch(() => null)) as { items: FeedItem[] } | null);
   if (!r) return;
   if (myGen !== feedRefreshGen) return; // 기다리는 사이 더 새 갱신이 시작됐다 — 이 응답은 버린다
-  // 「스스로 해결」(T5b · C5): 지금 연 작업 공간(부서)의 수리 최종 승인 요청 — 그 부서의 카드는 그 부서를 열었을 때 보인다(부서 모아 보기 없음).
-  //   새 주기 타이머를 더하지 않는다(핀 deptprogresswiring 307 — 이 갱신은 feed·repair 사건과 기존 주기가 부른다).
-  const repairList = (await invoke("repair_approval_list", { socket: current()?.socket ?? null }).catch(() => null)) as
-    | { requests?: RepairCard[] }
-    | null;
+  // 「스스로 해결」(T5b · C5): 수리 최종 승인 요청. 새 주기 타이머를 더하지 않는다(핀 deptprogresswiring 307 — 이 갱신은 feed·repair 사건과 기존 주기가 부른다).
+  // 승인 요청은 그 부서의 데몬에만 있다 — 지금 창 하나가 아니라 가진 묶음마다 한꺼번에 묻는다(묶음을 못 읽는 옛 길은 지금 창 하나).
+  const repair = await collectRepairCards(repairSources(sections, current()?.socket), (socket) =>
+    rpcT(invoke("repair_approval_list", { socket }) as Promise<unknown>, T_REPAIR_LIST),
+  );
   if (myGen !== feedRefreshGen) return;
-  const repairCards: RepairCard[] = Array.isArray(repairList?.requests) ? repairList!.requests! : [];
   const items = r.items.slice().reverse();
   const deptSections = sections ? sections.slice(1) : [];
 
@@ -7391,8 +7392,16 @@ async function refreshFeed() {
   if (!(ccOpen && ccTab === "feed")) return;
   const box = document.getElementById("cc-feed-items")!;
   box.innerHTML = "";
-  for (const c of repairCards) box.appendChild(buildRepairCard(document, c, Date.now(), (rid, d) => void decideRepair(rid, d)));
-  if (items.length === 0 && repairCards.length === 0 && !(deptSections.some((d) => d.items.length > 0 || !d.ok))) {
+  for (const shownCard of repair.cards) {
+    // 카드 하나씩 가둔다 — 한 부서의 이상한 카드가 이 목록 전체를 비우지 않는다.
+    try {
+      box.appendChild(buildRepairCard(document, shownCard.card, Date.now(), (rid, d) => void decideRepair(rid, d, shownCard.socket), shownCard.label));
+    } catch (e) {
+      repair.failed.push({ label: shownCard.label ?? "이 창", error: `카드를 그리지 못했습니다: ${String(e)}` });
+    }
+  }
+  for (const f of repair.failed) box.appendChild(repairUnreadableLine(document, f));
+  if (items.length === 0 && repair.cards.length === 0 && repair.failed.length === 0 && !(deptSections.some((d) => d.items.length > 0 || !d.ok))) {
     // ★'비어 있음'만 적으면 거짓말이 될 수 있다 — 이 목록은 기본 데몬 1개만 보므로 부서 데몬에
     //  대기가 남아 있어도 비기 때문이다. 그 경우 사유를 함께 적는다.
     //  ※ 수치는 **타 소켓 직접 합**(pendingBySocket 소켓별 값)이다 — 전 소켓 합산(pendingApprovals)을
@@ -7763,7 +7772,7 @@ async function refreshFeed() {
     if (!sec.ok) {
       const down = document.createElement("div");
       down.className = "cc-empty";
-      down.textContent = "이 부서는 지금 응답이 없습니다 — 자동으로 다시 확인합니다";
+      down.textContent = "이 부서는 지금 응답이 없습니다 — 자동으로 다시 확인합니다" + (sec.replyable ? " (수리 승인 요청도 이때는 읽지 못합니다)" : "");
       box.appendChild(down);
       continue;
     }

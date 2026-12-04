@@ -685,6 +685,10 @@ body.pane-dragging .pane .pane-title { cursor: grabbing; }
 .feed-item button.allow { border-color: var(--ok); color: var(--ok); }
 .feed-item button.deny { border-color: var(--error); color: var(--error); }
 .feed-item .fi-decision { color: var(--ok); font-weight: 700; }
+/* 수리 최종 승인 카드 — 여러 부서의 카드가 한 목록에 서므로 카드 경계와 부서 줄이 보여야 한다 */
+.repair-card { border: 1px solid var(--warn); border-radius: 8px; padding: 8px 10px; font-size: 12px; word-break: break-word; }
+.repair-card-title, .repair-card-dept { font-weight: 700; }
+.repair-card button { margin-right: 6px; padding: 3px 12px; border-radius: 6px; cursor: pointer; border: 1px solid var(--border); background: #21262d; color: var(--text); }
 /* 대기 렌더 상한 초과분을 펼치는 '더 보기' — .feed-item 바깥의 직계 자식이라 위
    `.feed-item button` 규칙이 닿지 않는다(브라우저 기본 버튼이 어두운 패널에 흰 덩어리로
    뜨던 것을 막는다). 목록 항목이 아니므로 flex:1 은 주지 않는다. */

@@ -201,7 +201,7 @@ describe("U15 배선 핀 — main.ts", () => {
     expect(SRC.includes("const T_REPAIR_LIST = 2_000;")).toBe(true);
   });
   it("단추는 카드가 온 소켓에 묶인다 — 누를 때의 창이 아니다", () => {
-    expect(fnBody("async function refreshFeed()").includes("void decideRepair(rid, d, r.socket)")).toBe(true);
+    expect(fnBody("async function refreshFeed()").includes("void decideRepair(rid, d, shownCard.socket)")).toBe(true);
     const d = fnBody("async function decideRepair(");
     expect(d.includes('invoke("repair_approval_decide", { requestId, decision, socket: socket ?? null })')).toBe(true);
     expect(d.includes("current(")).toBe(false);
