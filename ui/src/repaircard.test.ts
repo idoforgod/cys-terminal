@@ -331,6 +331,36 @@ describe("U15 F1 — 한 소켓에 밀린 목록 읽기는 많아야 하나", ()
   });
 });
 
+describe("U15 F1 — 따라 읽기는 되먹이지 않는다", () => {
+  it("두 소켓의 호출이 엇갈려 끝나도: 바깥 갱신 하나가 부른 따라 읽기는 유한하다", async () => {
+    const waiting: { sock: string | null; release: (v: unknown) => void }[] = [];
+    let calls = 0;
+    let follows = 0;
+    const store: ReturnType<typeof mkStore> = mkStore(
+      (sock) => {
+        calls++;
+        const h = held<unknown>();
+        waiting.push({ sock, release: h.release });
+        return h.promise;
+      },
+      // main.ts 와 같은 길: 따라 읽기는 자기가 따라 읽기라고 말한다. 20 은 시험이 끝나기 위한 상한일 뿐이다.
+      { again: () => void (++follows < 20 && U15.collectRepairCards(store, SOURCES(), undefined, true)) },
+    );
+    void U15.collectRepairCards(store, SOURCES());
+    await tick();
+    void U15.collectRepairCards(store, SOURCES()); // 바깥 갱신 하나가 두 호출에 얹힌다
+    await tick();
+    for (let i = 0; i < 60 && waiting.length; i++) {
+      const next = waiting.shift()!; // 오래된 호출부터 하나씩 끝낸다 → 두 소켓이 번갈아 끝난다
+      next.release(reply(next.sock));
+      await tick();
+    }
+    expect(waiting.length).toBe(0);
+    expect(follows).toBe(2);
+    expect(calls).toBe(4);
+  });
+});
+
 describe("U15 배선 핀 — main.ts", () => {
   const SRC = readFileSync(new URL("./main.ts", import.meta.url), "utf-8");
   const fnBody = (head: string) => {
