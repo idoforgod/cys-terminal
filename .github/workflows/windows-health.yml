@@ -1126,6 +1126,10 @@ jobs:
           CYS_PACK_DIR="$(mktemp -d)" cargo test --lib pack::tests::f10_ -- --test-threads=1
           cargo_filter_count --bin cys tests::f10_
           CYS_PACK_DIR="$(mktemp -d)" cargo test --bin cys tests::f10_ -- --test-threads=1
+          # 0.15.4 U1: the handle-held no-replace move of the retire pass (Windows only - both tests are #[cfg(windows)]).
+          #   The pass refuses the move on Windows until this line is green on the runner.
+          cargo_filter_count --lib pack::m11_tests::windows_handle_held_
+          CYS_PACK_DIR="$(mktemp -d)" cargo test --lib pack::m11_tests::windows_handle_held_ -- --test-threads=1
 
       # ── 0.14.52 U (B-229 account mismatch · F-01 activity observer): first native Windows run of their daemon tests. BLOCKING
       #   (no continue-on-error, no `if:`) — this code ships in the release, so a red here must stop the tag lane before a tag is spent.

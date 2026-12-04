@@ -5621,6 +5621,91 @@ fn retire_rename(root: &Path, from_rel: &str, to_rel: &str, mk_to: bool) -> std:
     }
 }
 
+/// A Windows handle closed on drop.
+#[cfg(windows)]
+#[allow(dead_code)] // called by the pass only after a Windows runner has shown the move (U1-B push word)
+struct WinHandle(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl Drop for WinHandle {
+    fn drop(&mut self) {
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+    }
+}
+
+/// 0.15.4 U1 (DESIGN 9.2 (e), Windows): open `root` and every folder of `comps` below it as a HANDLE - with the
+/// reparse flag (a junction or a link is opened itself, never followed), with read access and WITHOUT delete sharing
+/// (so while the handle lives the folder cannot be renamed, deleted or swapped for a link), and checked BY HANDLE to
+/// be a real folder. Returns the held handles and the path of the last folder. `mkdirs`: a missing folder below the
+/// root is made. While the returned handles live, the path string of the last folder cannot be re-pointed.
+#[cfg(windows)]
+#[allow(dead_code)]
+fn windows_hold_chain(root: &Path, comps: &[&str], mkdirs: bool) -> std::io::Result<(Vec<WinHandle>, PathBuf)> {
+    use windows_sys::Win32::Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    let open = |at: &Path| -> std::io::Result<WinHandle> {
+        let w = windows_verbatim(at);
+        let h = unsafe {
+            CreateFileW(
+                w.as_ptr(),
+                GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            )
+        };
+        if h == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error());
+        }
+        let h = WinHandle(h);
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { GetFileInformationByHandle(h.0, &mut info) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 || info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+            return Err(std::io::Error::other(format!("{} is a link, a junction or no folder", at.display())));
+        }
+        Ok(h)
+    };
+    let mut at = root.to_path_buf();
+    let mut held = vec![open(&at)?];
+    for comp in comps {
+        at.push(comp);
+        let h = match open(&at) {
+            Err(e) if mkdirs && e.kind() == std::io::ErrorKind::NotFound => {
+                match std::fs::create_dir(&at) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(e),
+                }
+                open(&at)?
+            }
+            other => other?,
+        };
+        held.push(h);
+    }
+    Ok((held, at))
+}
+
+/// 0.15.4 U1 (Windows): the handle-held no-replace move - both parent chains are held by [`windows_hold_chain`]
+/// until `MoveFileExW` (no replace) returns. NOT called by the retire pass until a Windows runner has shown it.
+#[cfg(windows)]
+#[allow(dead_code)]
+fn windows_held_move_no_replace(root: &Path, from_rel: &str, to_rel: &str, mk_to: bool) -> std::io::Result<()> {
+    let (fp, tp) = (rel_parts(from_rel)?, rel_parts(to_rel)?);
+    let (_from_held, from_dir) = windows_hold_chain(root, &fp[..fp.len() - 1], false)?;
+    let (_to_held, to_dir) = windows_hold_chain(root, &tp[..tp.len() - 1], mk_to)?;
+    #[cfg(test)]
+    retire_hook(RetireStep::Held, from_rel);
+    windows_move_no_replace(&from_dir.join(fp[fp.len() - 1]), &to_dir.join(tp[tp.len() - 1]))
+}
+
 /// One line of the retire pass on stderr (kept for the tests that count them).
 fn retire_say(line: String) {
     #[cfg(test)]
@@ -5719,6 +5804,9 @@ fn retire_pass(dir: &Path, items: &[(&str, &str)], scope: PackScope) {
 pub(crate) enum RetireStep {
     AfterClassify,
     AfterMove,
+    /// Windows: both parent chains are held, the move has not been made yet.
+    #[cfg(windows)]
+    Held,
 }
 
 #[cfg(test)]
@@ -23856,15 +23944,9 @@ mod m11_tests {
         RETIRE_LOG.with(|l| std::mem::take(&mut *l.borrow_mut()))
     }
 
+    #[cfg(unix)]
     fn u1_is_root() -> bool {
-        #[cfg(unix)]
-        {
-            unsafe { libc::geteuid() == 0 }
-        }
-        #[cfg(not(unix))]
-        {
-            false
-        }
+        unsafe { libc::geteuid() == 0 }
     }
 
     /// H2: only an exact "not found" is absence; a link is never followed; every other failure is "unreadable".
@@ -23976,6 +24058,34 @@ mod m11_tests {
             assert_eq!(fired.get(), 1, "{tag}: the seam fired once");
             assert_eq!(rig.read(U1_REL).as_deref(), Some("USER SAVE"), "{tag}: the save is at its name");
         }
+    }
+
+    /// Pin (verdict check 2): bytes written at the held name right after the move are not stock; when a newer save has
+    /// taken the live name meanwhile, the put-back is refused (no replace) - both stay, the held one is named with its path.
+    #[cfg(unix)]
+    #[test]
+    fn a_put_back_onto_a_taken_name_keeps_both() {
+        let rig = Rig::new("u1-putback");
+        let list = u1_list(&[(U1_REL, &[U1_STOCK])]);
+        u1_install(&rig, &list);
+        rig.write(U1_REL, U1_STOCK.as_bytes());
+        let (live, held) = (rig.pack.join(U1_REL), u1_held(&rig, U1_REL));
+        let hook = U1Hook::set({
+            let (live, held) = (live.clone(), held.clone());
+            move |step, rel| {
+                if step == RetireStep::AfterMove && rel == U1_REL {
+                    std::fs::write(&held, "LATE WRITE THROUGH AN OLD NAME").unwrap();
+                    std::fs::write(&live, "NEWER SAVE").unwrap();
+                }
+            }
+        });
+        u1_log_take();
+        u1_install(&rig, &list);
+        drop(hook);
+        assert_eq!(rig.read(U1_REL).as_deref(), Some("NEWER SAVE"), "the newer save keeps the name");
+        assert_eq!(u1_bytes(&held).as_deref(), Some("LATE WRITE THROUGH AN OLD NAME".as_bytes()), "the older bytes stay held");
+        let held_rel = format!("{RETIRED_DIR}/{U1_REL}");
+        assert!(u1_log_take().iter().any(|l| l.contains(&held_rel)), "and the held path is named");
     }
 
     /// F2 (authority), first half: a row of the incoming list moves a stock file - no local record is needed.
@@ -24226,12 +24336,114 @@ mod m11_tests {
     fn a_folded_incoming_key_or_a_compiled_list_path_is_no_candidate() {
         let rig = Rig::new("u1-guards");
         let bc = crate::repair::boot_critical::entries()[0].rel.to_string();
-        let list = u1_list(&[("BIN/U1-KEEP.SH", &[U1_KEEP.1]), (bc.as_str(), &[U1_STOCK])]);
+        // rows no list should carry: out of the pack, a dot folder, a user-owned path - each with stock bytes on disk
+        let (escape, dot, user) = ("../u1-escape.md", ".u1dot/x.md", "agents.json");
+        assert!(ownership_scoped(user, PackScope::Base) == Ownership::User, "fixture: a user-owned path");
+        let list = u1_list(&[
+            ("BIN/U1-KEEP.SH", &[U1_KEEP.1]),
+            (bc.as_str(), &[U1_STOCK]),
+            (escape, &[U1_STOCK]),
+            (dot, &[U1_STOCK]),
+            (user, &[U1_STOCK]),
+        ]);
         u1_install(&rig, &list);
         rig.write(&bc, U1_STOCK.as_bytes());
+        u1_add_key(&rig, &bc, U1_STOCK);
+        std::fs::write(rig.base.join("u1-escape.md"), U1_STOCK).unwrap();
+        rig.write(dot, U1_STOCK.as_bytes());
+        rig.write(user, U1_STOCK.as_bytes());
         u1_install(&rig, &list);
         assert_eq!(rig.read(U1_KEEP.0).as_deref(), Some(U1_KEEP.1), "the shipped file keeps its name");
         assert_eq!(rig.read(&bc).as_deref(), Some(U1_STOCK), "a compiled-list path is never moved");
+        assert!(u1_manifest(&rig).contains_key(&bc), "and its key stays in the manifest (R8)");
+        assert_eq!(std::fs::read_to_string(rig.base.join("u1-escape.md")).unwrap(), U1_STOCK, "a `..` row reaches nothing");
+        assert_eq!(rig.read(dot).as_deref(), Some(U1_STOCK), "a dot-folder row is no candidate");
+        assert_eq!(rig.read(user).as_deref(), Some(U1_STOCK), "a user-owned row is no candidate");
+        assert!(std::fs::symlink_metadata(rig.pack.join(RETIRED_DIR)).is_err(), "nothing was held");
+    }
+
+    /// 0.15.4 U1 (DESIGN 9.2 (e), Windows runner): while the move holds both parent chains, no folder of either chain
+    /// can be renamed away (so none can be swapped for a link); the move itself is a no-replace move. Control: the
+    /// same rename succeeds once the handles are gone.
+    #[cfg(windows)]
+    #[test]
+    fn windows_handle_held_move_holds_both_parent_chains() {
+        let rig = Rig::new("u1-win-held");
+        let (from, to) = ("skills/w/SKILL.md", ".retired/skills/w/SKILL.md");
+        rig.write(from, U1_STOCK.as_bytes());
+        std::fs::create_dir_all(rig.pack.join(".retired/skills/w")).unwrap();
+        let swaps = std::rc::Rc::new(std::cell::RefCell::new(Vec::<(String, bool)>::new()));
+        let hook = U1Hook::set({
+            let (pack, swaps) = (rig.pack.clone(), swaps.clone());
+            move |step, _rel| {
+                if step != RetireStep::Held {
+                    return;
+                }
+                for folder in ["skills/w", "skills", ".retired/skills/w", ".retired"] {
+                    let away = pack.join(format!("{}.away", folder.replace('/', "-")));
+                    let moved = std::fs::rename(pack.join(folder), &away).is_ok();
+                    if moved {
+                        let _ = std::fs::rename(&away, pack.join(folder));
+                    }
+                    swaps.borrow_mut().push((folder.to_string(), moved));
+                }
+            }
+        });
+        let r = windows_held_move_no_replace(&rig.pack, from, to, true);
+        drop(hook);
+        assert!(r.is_ok(), "the held move: {r:?}");
+        let swaps = swaps.borrow().clone();
+        assert_eq!(swaps.len(), 4, "the seam ran with the chains held");
+        assert!(swaps.iter().all(|(_, moved)| !moved), "a held folder was renamed away during the move: {swaps:?}");
+        assert_eq!(u1_bytes(&rig.pack.join(to)).as_deref(), Some(U1_STOCK.as_bytes()), "the file is at the held name");
+        assert!(std::fs::symlink_metadata(rig.pack.join(from)).is_err(), "and left its name");
+        // no replace: a second file of the same name does not take the held name
+        rig.write(from, b"SECOND");
+        let again = windows_held_move_no_replace(&rig.pack, from, to, true);
+        assert_eq!(again.as_ref().err().map(std::io::Error::kind), Some(std::io::ErrorKind::AlreadyExists), "{again:?}");
+        assert_eq!(rig.read(from).as_deref(), Some("SECOND"), "the refused file stays");
+        assert_eq!(u1_bytes(&rig.pack.join(to)).as_deref(), Some(U1_STOCK.as_bytes()), "the held bytes are not replaced");
+        // control: with no handle held the same folder rename works, so the refusals above are the hold's doing
+        let away = rig.pack.join("skills-w.away");
+        assert!(std::fs::rename(rig.pack.join("skills/w"), &away).is_ok(), "control: the folder can be renamed when not held");
+    }
+
+    /// 0.15.4 U1 (Windows runner): a junction in the source chain or at the held folder refuses the move - nothing
+    /// leaves the pack and nothing is brought into the junction's target.
+    #[cfg(windows)]
+    #[test]
+    fn windows_handle_held_move_refuses_a_junction() {
+        let rig = Rig::new("u1-win-junction");
+        let outside = rig.base.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("SKILL.md"), U1_STOCK).unwrap();
+        let junction = |link: &Path, target: &Path| {
+            let st = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .output()
+                .expect("cmd mklink");
+            assert!(st.status.success(), "mklink /J failed: {}", String::from_utf8_lossy(&st.stderr));
+        };
+        // a junction as the source's parent folder
+        std::fs::create_dir_all(rig.pack.join("skills")).unwrap();
+        junction(&rig.pack.join("skills/j"), &outside);
+        assert_eq!(u1_bytes(&rig.pack.join("skills/j/SKILL.md")).as_deref(), Some(U1_STOCK.as_bytes()), "control: the junction resolves");
+        let r = windows_held_move_no_replace(&rig.pack, "skills/j/SKILL.md", ".retired/skills/j/SKILL.md", true);
+        assert!(r.is_err(), "a junction in the source chain must refuse the move");
+        assert_eq!(u1_bytes(&outside.join("SKILL.md")).as_deref(), Some(U1_STOCK.as_bytes()), "the outside file is untouched");
+        // a junction as the held folder
+        let rig2 = (rig.pack.join("skills/real/SKILL.md"), rig.base.join("outside2"));
+        std::fs::create_dir_all(rig2.0.parent().unwrap()).unwrap();
+        std::fs::write(&rig2.0, U1_STOCK).unwrap();
+        std::fs::create_dir_all(&rig2.1).unwrap();
+        let _ = std::fs::remove_dir_all(rig.pack.join(".retired"));
+        junction(&rig.pack.join(".retired"), &rig2.1);
+        let r = windows_held_move_no_replace(&rig.pack, "skills/real/SKILL.md", ".retired/skills/real/SKILL.md", true);
+        assert!(r.is_err(), "a junction at the held folder must refuse the move");
+        assert_eq!(u1_bytes(&rig2.0).as_deref(), Some(U1_STOCK.as_bytes()), "the file stays at its name");
+        assert_eq!(std::fs::read_dir(&rig2.1).unwrap().count(), 0, "nothing was brought into the junction's target");
     }
 }
 
