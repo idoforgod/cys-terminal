@@ -24777,7 +24777,7 @@ mod m11_tests {
         let bin = Path::new(env!("CARGO_MANIFEST_DIR")).join("cysjavis-pack").join("bin");
         for (i, (name, live, after, hidden)) in u1_cases().into_iter().enumerate() {
             let rig = u1_e_pack(&format!("u1-e-py-{i}"), live, after);
-            let out = std::process::Command::new("python3")
+            let out = crate::python_command("python3")
                 .args(["-I", "-B", "-c", CODE])
                 .arg(&bin)
                 .arg(&rig.pack)
