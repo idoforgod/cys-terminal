@@ -5873,6 +5873,8 @@ thread_local! {
     static RETIRE_HOOK: std::cell::RefCell<Option<RetireHook>> = const { std::cell::RefCell::new(None) };
     /// Every line the retire pass says on stderr, for the tests that count them.
     static RETIRE_LOG: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The home whose profiles are read for links into the pack; none unless a test sets one.
+    static RETIRE_HOME: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -24797,6 +24799,93 @@ mod m11_tests {
         assert!(pack_current_in(&rig.pack, "9.9.9"), "the boot gate stays closed: no install, so no pass");
         assert_eq!(rig.read(U1_REL).as_deref(), Some(U1_STOCK));
         assert!(std::fs::symlink_metadata(rig.pack.join(RETIRED_DIR)).is_err(), "nothing was held");
+    }
+
+    // ───────────────────────── 0.15.4 U1 unit F: a profile's link into the pack (DESIGN 9.6 F) ─────────────────────────
+    /// A native profile link under three states of its retired skill. Edited copy: the link stays under `--fix`.
+    /// Stock and moved: the link goes. Stock and not moved: the link stays and is said, at the install and by
+    /// preflight. Nothing else is touched: another name, a folder outside the pack, a folder that cannot be looked into.
+    #[cfg(unix)]
+    #[test]
+    fn a_profile_link_goes_only_when_its_skill_file_is_gone() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let rig = Rig::new("u1-f-links");
+        let (edit, gone, stuck) = ("skills/u1-edit/SKILL.md", "skills/u1-gone/SKILL.md", "skills/u1-stuck/SKILL.md");
+        rig.write(edit, U1_MINE.as_bytes());
+        rig.write(gone, U1_STOCK.as_bytes());
+        rig.write(stuck, U1_STOCK.as_bytes());
+        // every held name of `stuck` is taken, so the pass cannot move it
+        for n in 0..10 {
+            let held = if n == 0 { format!("{RETIRED_DIR}/{stuck}") } else { format!("{RETIRED_DIR}/{stuck}.{n}") };
+            rig.write(&held, b"earlier");
+        }
+        let home = rig.base.join("home");
+        let skills = home.join(".claude").join("skills");
+        std::fs::create_dir_all(&skills).unwrap();
+        for name in ["u1-edit", "u1-gone", "u1-stuck"] {
+            symlink(rig.pack.join("skills").join(name), skills.join(name)).unwrap();
+        }
+        symlink(rig.pack.join("skills").join("u1-gone"), skills.join("u1-alias")).unwrap();
+        let outside = rig.base.join("elsewhere").join("u1-outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        symlink(&outside, skills.join("u1-outside")).unwrap();
+        let shut = rig.pack.join("skills").join("u1-shut");
+        std::fs::create_dir_all(&shut).unwrap();
+        symlink(&shut, skills.join("u1-shut")).unwrap();
+
+        RETIRE_HOME.with(|h| *h.borrow_mut() = Some(home.clone()));
+        let _ = u1_log_take();
+        u1_install(&rig, &u1_list(&[(edit, &[U1_STOCK]), (gone, &[U1_STOCK]), (stuck, &[U1_STOCK])]));
+        RETIRE_HOME.with(|h| *h.borrow_mut() = None);
+        let said = u1_log_take();
+        let reach = format!("still reachable through {}", skills.join("u1-stuck").display());
+        let reaching: Vec<&String> = said.iter().filter(|l| l.contains("still reachable through")).collect();
+        assert_eq!(reaching.len(), 1, "only the file that could not be moved: {said:?}");
+        assert!(reaching[0].contains(stuck) && reaching[0].contains(&reach), "{reaching:?}");
+
+        // an unreadable folder is not a folder without SKILL.md (root reads it anyway, so the arm is skipped there)
+        if !u1_is_root() {
+            std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o000)).unwrap();
+        } else {
+            std::fs::write(shut.join("SKILL.md"), U1_MINE).unwrap();
+        }
+        let bin = Path::new(env!("CARGO_MANIFEST_DIR")).join("cysjavis-pack").join("bin");
+        const CODE: &str = "import json,sys; sys.path.insert(0, sys.argv[1]); import javis_preflight as p; \
+                            c = p.Preflight(fix=sys.argv[2] == 'fix', skips=[]); c.c85_retired_skill_links(); \
+                            print(json.dumps(c.results))";
+        let check = |mode: &str| {
+            let out = crate::python_command("python3")
+                .args(["-I", "-B", "-c", CODE])
+                .arg(&bin)
+                .arg(mode)
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .env("HOME", &home)
+                .env("CYS_PACK_DIR", &rig.pack)
+                .output()
+                .expect("python3");
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            let rows: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).expect("rows");
+            assert_eq!(rows.len(), 1, "one row");
+            (rows[0]["status"].as_str().unwrap().to_string(), rows[0]["detail"].as_str().unwrap().to_string())
+        };
+        let linked = |name: &str| std::fs::symlink_metadata(skills.join(name)).is_ok();
+        let all = ["u1-edit", "u1-gone", "u1-stuck", "u1-alias", "u1-outside", "u1-shut"];
+
+        let (status, detail) = check("report");
+        assert!(all.iter().all(|n| linked(n)), "report mode changes nothing");
+        assert_eq!(status, "WARN", "{detail}");
+        assert!(detail.contains(&skills.join("u1-gone").display().to_string()), "{detail}");
+
+        let (status, detail) = check("fix");
+        assert!(!linked("u1-gone"), "stock and moved: the link is removed - {detail}");
+        for name in all.iter().filter(|n| **n != "u1-gone") {
+            assert!(linked(name), "{name} stays: {detail}");
+        }
+        assert!(rig.pack.join("skills").join("u1-gone").is_dir(), "only the link goes");
+        assert_eq!(status, "WARN", "{detail}");
+        assert!(detail.contains(&reach), "{detail}");
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 }
 

@@ -45936,6 +45936,24 @@ mod tests {
         assert!(item.detail.contains("nothing is hidden"), "{}", item.detail);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn doctor_names_the_profile_link_that_still_reaches_a_waiting_file() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (td, _env) = u1_bin_pack("u1reach", Some(U1_STOCK));
+        let home = td.parent().unwrap().join("home");
+        let skills = home.join(".claude-x").join("skills");
+        std::fs::create_dir_all(&skills).unwrap();
+        std::os::unix::fs::symlink(td.join("skills").join("u1-gone"), skills.join("u1-gone")).unwrap();
+        let mut ctx = doctor_ctx_at(td.parent().unwrap());
+        let item = diag_retired(&ctx);
+        assert!(!item.detail.contains("still reachable"), "no home is read unless given: {}", item.detail);
+        ctx.machine_home = Some(home);
+        let item = diag_retired(&ctx);
+        let reach = format!("still reachable through {}", skills.join("u1-gone").display());
+        assert!(item.detail.contains("waiting") && item.detail.contains(&reach), "{}", item.detail);
+    }
+
     /// ★T2f(RULINGS BD4 · BH6): 팩 쓰기 동사는 기동 필수·보호 목록에 있는 파일에 출시본이 아닌 바이트를 넣지 않는다 — 동사마다
     /// 한 번(되살리기 단건 · `--from` · `--all`, 3-way 합치기, `--ai`, 병합 되돌리기, 되돌리기 두 원천)을 기동 필수 행으로
     /// 잰다(이음새 `with_listed` — T5a 병합 전 컴파일 목록은 비어 있다). 출시본 바이트는 쓴다(대조군).

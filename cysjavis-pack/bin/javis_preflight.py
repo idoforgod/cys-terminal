@@ -8377,6 +8377,9 @@ class Preflight:
         else:
             self.add(cid, PASS, "훑기 요청 %s — 새로 알릴 미승인 변경 없음" % state)
 
+    def c85_retired_skill_links(self):
+        """0.15.4 U1 R6 (stub)."""
+
     def c83_lane_guard_tripped(self):
         """레인 훅 조기 종료 표식과 좌석의 SessionStart 설정을 읽기 전용으로 대조한다."""
         cid = "C83.lane-guard-tripped"
