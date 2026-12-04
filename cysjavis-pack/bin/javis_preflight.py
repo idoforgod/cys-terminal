@@ -8378,7 +8378,71 @@ class Preflight:
             self.add(cid, PASS, "훑기 요청 %s — 새로 알릴 미승인 변경 없음" % state)
 
     def c85_retired_skill_links(self):
-        """0.15.4 U1 R6 (stub)."""
+        """0.15.4 U1(R6): 프로필 `skills/<이름>` 이 **이 팩의 같은 이름 폴더**를 가리키는 링크인데 그 폴더에 SKILL.md 가
+        아예 없으면(폐기 패스가 옮긴 뒤) `--fix` 에서 **링크만** 지운다 — 목록은 판정에 쓰지 않는다. SKILL.md 부재는
+        '찾지 못함' 하나만 인정한다(못 들여다보면 둔다). 옮기지 못해 숨기기만 한 폐기 스킬은 그 링크를 알린다."""
+        cid = "C85.retired-skill-links"
+        if self.skipped(cid):
+            return
+        pack = pack_dir()
+        skills = os.path.realpath(os.path.join(pack, "skills"))
+        try:
+            from javis_registry import retired_hidden
+        except Exception:  # noqa: BLE001 — 팩 스큐: 알림만 빠지고 링크 판정은 그대로
+            retired_hidden = None
+        home = os.path.expanduser("~")
+        try:
+            profiles = sorted(n for n in os.listdir(home) if n == ".claude" or n.startswith(".claude-"))
+        except OSError as e:
+            self.add(cid, SKIP, "홈 판독 불가(%s) — 판정 불가" % e, unmeasured=True)
+            return
+        stale, removed, reached, failed = [], [], [], []
+        for prof in profiles:
+            sdir = os.path.join(home, prof, "skills")
+            if os.path.realpath(sdir) == skills:
+                continue  # 폴더 전체가 팩 그 자체 — 프로필의 항목이 아니다
+            try:
+                names = sorted(os.listdir(sdir))
+            except OSError:
+                continue
+            for name in names:
+                link = os.path.join(sdir, name)
+                if not os.path.islink(link):
+                    continue
+                folder = os.path.realpath(link)
+                if folder != os.path.join(skills, name) or not os.path.isdir(folder):
+                    continue
+                try:
+                    os.lstat(os.path.join(folder, "SKILL.md"))
+                    has_skill = True
+                except FileNotFoundError:
+                    has_skill = False
+                except OSError:
+                    continue
+                if has_skill:
+                    if retired_hidden is not None and retired_hidden(pack, "skills/%s/SKILL.md" % name):
+                        reached.append(link)
+                elif not self.fix:
+                    stale.append(link)
+                else:
+                    try:
+                        os.unlink(link)  # 링크만 — 디렉터리·파일 본체는 건드리지 않는다
+                        removed.append(link)
+                    except OSError as e:
+                        failed.append("%s(%s)" % (link, e))
+        parts = []
+        if removed:
+            parts.append("SKILL.md 없는 팩 스킬 폴더를 가리키던 프로필 링크 %d개 제거: %s" % (len(removed), ", ".join(removed)))
+        if stale:
+            parts.append("SKILL.md 없는 팩 스킬 폴더를 가리키는 프로필 링크 %d개(--fix 가 링크만 제거): %s"
+                         % (len(stale), ", ".join(stale)))
+        if reached:
+            parts.append("폐기됐지만 아직 옮기지 못한 스킬 — still reachable through %s (다음 설치 때 다시 시도)"
+                         % ", ".join(reached))
+        if failed:
+            parts.append("링크 제거 실패: %s" % ", ".join(failed))
+        status = WARN if (stale or reached or failed) else FIXED if removed else PASS
+        self.add(cid, status, " · ".join(parts) or "팩 스킬을 가리키는 낡은 프로필 링크 없음")
 
     def c83_lane_guard_tripped(self):
         """레인 훅 조기 종료 표식과 좌석의 SessionStart 설정을 읽기 전용으로 대조한다."""
@@ -8517,6 +8581,8 @@ class Preflight:
             self.c83_lane_guard_tripped,
             # C84(0.15.0 「스스로 해결」 M10 · T6) — 데몬에게 미승인 변경 훑기를 청하고 새 알림만 보고(C62 앞).
             self.c84_repair_sweep,
+            # C85(0.15.4 U1 R6) — 폐기로 SKILL.md 가 없어진 팩 스킬을 가리키는 프로필 링크(--fix 는 링크만 · C62 앞).
+            self.c85_retired_skill_links,
             # C62는 마지막 고정 — 같은 런의 --fix가 남긴 치유 원장까지 이 런에서 보이게.
             # C68은 C62 직후(원장 소비 강제 게이트 — 같은 런의 최신 원장 기준으로 기한 판정).
             self.c62_pack_heal_ledger,

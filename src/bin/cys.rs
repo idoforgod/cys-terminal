@@ -11468,7 +11468,9 @@ fn diag_retired(ctx: &DoctorCtx) -> DiagItem {
                     RetiredState::Absent => {}
                     RetiredState::Stock => {
                         warn = true;
-                        lines.push(format!("waiting: {rel} could not be moved - hidden, tried again at the next install"));
+                        // R6: hidden from the product's readers, but a profile's own link still reaches it
+                        let reach = ctx.machine_home.as_ref().map(|h| cys::pack::reach_note(h, root, rel)).unwrap_or_default();
+                        lines.push(format!("waiting: {rel} could not be moved - hidden, tried again at the next install{reach}"));
                     }
                     RetiredState::Edited => lines.push(format!("kept: {rel} is retired but you edited it - it stays in use")),
                     RetiredState::NotOurs => lines.push(format!("left: {rel} is retired - a link or folder of yours is there")),

@@ -5708,6 +5708,48 @@ fn windows_held_move_no_replace(root: &Path, from_rel: &str, to_rel: &str, mk_to
     windows_move_no_replace(&from_dir.join(fp[fp.len() - 1]), &to_dir.join(tp[tp.len() - 1]))
 }
 
+/// 0.15.4 U1 R6: the entries `skills/<name>` of a profile (`<home>/.claude`, `<home>/.claude-*`) that are a link to
+/// this pack's folder of that name, for a `rel` under `skills/<name>/`. Read only: the pass never touches a profile.
+fn profile_skill_links(home: &Path, root: &Path, rel: &str) -> Vec<PathBuf> {
+    let Some((name, _)) = rel.strip_prefix("skills/").and_then(|rest| rest.split_once('/')) else { return Vec::new() };
+    let Ok(folder) = std::fs::canonicalize(root.join("skills").join(name)) else { return Vec::new() };
+    let Ok(entries) = std::fs::read_dir(home) else { return Vec::new() };
+    let mut links: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|e| {
+            let profile = e.file_name().to_string_lossy().into_owned();
+            profile == ".claude" || profile.starts_with(".claude-")
+        })
+        .map(|e| e.path().join("skills").join(name))
+        .filter(|link| {
+            std::fs::symlink_metadata(link).is_ok_and(|m| m.file_type().is_symlink())
+                && std::fs::canonicalize(link).is_ok_and(|target| target == folder)
+        })
+        .collect();
+    links.sort();
+    links
+}
+
+/// " - still reachable through <link>" for a retired file left at its name; empty when no profile links to it.
+pub fn reach_note(home: &Path, root: &Path, rel: &str) -> String {
+    let links: Vec<String> = profile_skill_links(home, root, rel).iter().map(|l| l.display().to_string()).collect();
+    if links.is_empty() {
+        String::new()
+    } else {
+        format!(" - still reachable through {}", links.join(", "))
+    }
+}
+
+/// The home the retire pass reads profile links from (a unit test reads none unless it sets one).
+#[cfg(not(test))]
+fn retire_home() -> Option<PathBuf> {
+    dirs::home_dir()
+}
+#[cfg(test)]
+fn retire_home() -> Option<PathBuf> {
+    RETIRE_HOME.with(|h| h.borrow().clone())
+}
+
 /// One line of the retire pass on stderr (kept for the tests that count them).
 fn retire_say(line: String) {
     #[cfg(test)]
@@ -5774,13 +5816,15 @@ fn retire_one(dir: &Path, live_rel: &str, stock: &[String], twin: bool) {
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => {
+                let reach = retire_home().map(|h| reach_note(&h, dir, live_rel)).unwrap_or_default();
                 return retire_say(format!(
-                    "{live_rel}: retired, but it could not be moved to {held} ({e}) - left at its name, tried again at the next install"
-                ))
+                    "{live_rel}: retired, but it could not be moved to {held} ({e}) - left at its name, tried again at the next install{reach}"
+                ));
             }
         }
     }
-    retire_say(format!("{live_rel}: retired, but ten held names under {RETIRED_DIR}/ are taken - left at its name"));
+    let reach = retire_home().map(|h| reach_note(&h, dir, live_rel)).unwrap_or_default();
+    retire_say(format!("{live_rel}: retired, but ten held names under {RETIRED_DIR}/ are taken - left at its name{reach}"));
 }
 
 /// The retire pass (DESIGN 9.1 R1-R4): the LAST step of an install. Stateless - everything is derived from the
