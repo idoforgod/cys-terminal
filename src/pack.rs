@@ -10612,6 +10612,10 @@ where
     if !step(TxStep::PostCommitted) {
         return Err(stopped_at(TxStep::PostCommitted));
     }
+    // 0.15.4 U1: the retire pass runs after the commit. It announces nothing, adds nothing to the journal and returns
+    // nothing, so it cannot fail or undo this apply; a file it could not move waits for the next install. This apply's
+    // journal is still the lane's one journal here, so no other signed apply is admitted while it moves.
+    retire_pass(&dir, items, pack_scope_of(&dir));
     // ⑥ ★HE5: SETTLE its own journal (rename to `d.<id>` first, then the removal). A failing rename leaves the folder as
     //   it is (the next recovery finds a gone writer and a marker carrying the id → settles).
     match settle_journal(&own, &id, &mut || step(TxStep::Settled)) {
