@@ -211,4 +211,11 @@ describe("U15 배선 핀 — main.ts", () => {
     expect(b.includes("box.appendChild(repairUnreadableLine(document, f))")).toBe(true);
     expect(b.includes("repair.cards.length === 0 && repair.failed.length === 0")).toBe(true);
   });
+  it("한 부서가 답하지 않는 동안 갱신이 잇따라도 그린다 — 이미 그린 것보다 낡은 응답만 버린다", () => {
+    const b = fnBody("async function refreshFeed()");
+    const guard = b.indexOf("if (myGen < feedDrawnGen) return;");
+    expect(guard > b.indexOf("await collectRepairCards(")).toBe(true);
+    expect(b.indexOf("feedDrawnGen = myGen;") > guard).toBe(true);
+    expect(b.slice(b.indexOf("await collectRepairCards(")).includes("myGen !== feedRefreshGen")).toBe(false);
+  });
 });
