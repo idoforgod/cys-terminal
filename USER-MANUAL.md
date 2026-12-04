@@ -1827,6 +1827,14 @@ cys doctor --custom-report                 # 내 커스터마이즈 실태 리�
 디렉티브·soul.md 같은 **헌법 파일**의 병합은 `--yes` 여도 반드시 대화형 확인을 거치며,
 병합 결과에서 안전핵 조항이 사라지면 적용이 자동 거부됩니다(결정론 검증).
 
+**팩에서 뺀 파일과 `.retired/`(0.15.4 부터)** — 업데이트는 팩에서 뺀 파일을 지우지 않습니다. 설치된 그대로인(직접 고치지 않은)
+파일만 팩 안의 `.retired/<원래 경로>` 로 옮기고, 직접 고친 파일은 제자리에 두어 계속 씁니다. `.retired/` 의 파일은 제품이 지우지 않습니다.
+`cys doctor` 의 `retired-files` 줄이 `held: … safe to remove by hand` 로 세는 사본은 직접 지워도 되고, `your copy at <경로>` 로 나오는 것은
+확인한 뒤 다루십시오. 옮기지 못한 파일은 cys 의 스킬 목록에서 숨기고 다음 설치 때 다시 시도합니다(프로필 링크로 아직 읽히면
+`still reachable through <링크>` 로 알립니다). `SKILL.md` 가 없는 스킬 폴더는 남은 스킬이 아닙니다. 점검의 자동 수리
+(`javis_preflight.py --fix`)는 그런 폴더를 가리키는 프로필 링크만 지웁니다. 은퇴한 경로의 `cys pack-adopt` 와 파일 하나짜리
+`cys pack-rollback --file` 은 거절합니다.
+
 자작 스킬은 `cys skill new <이름>` 이 기본으로 `~/.cys/local/skills/` (업데이트 불가침)에
 생성합니다. 헌법 병합·치유 원장이 오래 방치되면 부트 점검(C68)이 기한 초과를 경고하고
 검토를 촉구합니다(기한: `CYS_MERGE_PENDING_MAX_DAYS`, 기본 14일).
