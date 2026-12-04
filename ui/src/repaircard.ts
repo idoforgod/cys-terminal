@@ -71,6 +71,10 @@ export interface RepairUnreadable {
   label: string;
   error: string;
 }
+export interface RepairBoard {
+  cards: RepairShown[];
+  failed: RepairUnreadable[];
+}
 
 /** 묻는 곳: 묶음이 있으면 방금 응답했고 회신할 수 있는 묶음(같은 소켓은 한 번), 없으면 지금 창 하나. */
 export function repairSources(
@@ -88,14 +92,15 @@ export function repairSources(
   return out;
 }
 
-/** 한꺼번에 묻고 묶음 순서로 모은다. 못 읽은 곳은 failed 에 — 다른 곳의 카드는 남는다. 같은 request_id 는 처음 것만. */
+/** 한꺼번에 묻고 묶음 순서로 `into` 에 모은다(부르는 쪽이 빈 판을 갖고 시작한다). 못 읽은 곳은 failed 에 — 다른 곳의 카드는 남는다.
+ *  같은 request_id 는 처음 것만. */
 export async function collectRepairCards(
   sources: readonly RepairSource[],
   ask: (socket: string | null) => Promise<unknown>,
-): Promise<{ cards: RepairShown[]; failed: RepairUnreadable[] }> {
+  into: RepairBoard = { cards: [], failed: [] },
+): Promise<RepairBoard> {
   const answers = await Promise.allSettled(sources.map(async (s) => ask(s.socket ?? null)));
-  const cards: RepairShown[] = [];
-  const failed: RepairUnreadable[] = [];
+  const { cards, failed } = into;
   const seen = new Set<string>();
   answers.forEach((a, i) => {
     const { socket, label } = sources[i];
@@ -111,7 +116,7 @@ export async function collectRepairCards(
     }
     if (bad && label !== undefined) failed.push({ label, error: a.status === "rejected" ? String(a.reason) : "응답 형식이 다릅니다" });
   });
-  return { cards, failed };
+  return into;
 }
 
 /** 읽지 못한 부서 한 줄 — 조용히 비우지 않는다. */

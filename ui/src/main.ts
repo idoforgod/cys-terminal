@@ -235,7 +235,7 @@ import {
   winGateInputs,
 } from "./wheelgate";
 import { ceoPaletteEntries } from "./selfdiag";
-import { buildRepairCard, collectRepairCards, repairSources, repairUnreadableLine, REPAIR_TOAST_TITLE, REPAIR_TOAST_BODY } from "./repaircard"; // 「스스로 해결」 T5b 수리 최종 승인 카드(순수 그리기)
+import { buildRepairCard, collectRepairCards, repairSources, repairUnreadableLine, REPAIR_TOAST_TITLE, REPAIR_TOAST_BODY, type RepairBoard } from "./repaircard"; // 「스스로 해결」 T5b 수리 최종 승인 카드(순수 그리기)
 import {
   isMacUserAgent,
   installResultToast,
@@ -7380,8 +7380,11 @@ async function refreshFeed() {
   if (myGen !== feedRefreshGen) return; // 기다리는 사이 더 새 갱신이 시작됐다 — 이 응답은 버린다
   // 「스스로 해결」(T5b · C5): 수리 최종 승인 요청. 새 주기 타이머를 더하지 않는다(핀 deptprogresswiring 307 — 이 갱신은 feed·repair 사건과 기존 주기가 부른다).
   // 승인 요청은 그 부서의 데몬에만 있다 — 지금 창 하나가 아니라 가진 묶음마다 한꺼번에 묻는다(묶음을 못 읽는 옛 길은 지금 창 하나).
-  const repair = await collectRepairCards(repairSources(sections, current()?.socket), (socket) =>
-    rpcT(invoke("repair_approval_list", { socket }) as Promise<unknown>, T_REPAIR_LIST),
+  const repair: RepairBoard = { cards: [], failed: [] };
+  await collectRepairCards(
+    repairSources(sections, current()?.socket),
+    (socket) => rpcT(invoke("repair_approval_list", { socket }) as Promise<unknown>, T_REPAIR_LIST),
+    repair,
   );
   if (myGen !== feedRefreshGen) return;
   const items = r.items.slice().reverse();
