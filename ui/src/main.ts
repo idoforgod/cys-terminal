@@ -7338,6 +7338,7 @@ interface FeedSection {
 
 // 세대 가드(리뷰 1 의 4번) — 늦게 끝난 낡은 응답이 마지막 그림이 되지 않게 한다. 부서 묶음의 '더 보기' 펼침 상태(소켓 키)도 여기 둔다.
 let feedRefreshGen = 0;
+let feedDrawnGen = 0; // 마지막으로 그린 갱신의 세대
 const feedDeptExpanded = new Set<string>();
 const T_REPAIR_LIST = 2_000; // 넘기면: 그 부서의 승인 목록은 이번 그림에서 '읽지 못함' 한 줄 — 다른 부서의 카드는 그대로 그린다
 /** 「스스로 해결」(T5b): 카드의 결정 — `approve` 는 데몬이 도우미(운영체제 본인 확인)를 **시작만** 하고 곧바로 돌아온다(결과는 사건으로 온다 · 기다리지 않는다).
@@ -7386,7 +7387,9 @@ async function refreshFeed() {
     (socket) => rpcT(invoke("repair_approval_list", { socket }) as Promise<unknown>, T_REPAIR_LIST),
     repair,
   );
-  if (myGen !== feedRefreshGen) return;
+  // 여기서는 '가장 새 갱신만'이 아니라 '이미 그린 것보다 낡지 않으면' 그린다 — 한 부서가 답하지 않는 동안 갱신이 상한(2초)보다 잦게 와도 목록이 비지 않는다.
+  if (myGen < feedDrawnGen) return;
+  feedDrawnGen = myGen;
   const items = r.items.slice().reverse();
   const deptSections = sections ? sections.slice(1) : [];
 
