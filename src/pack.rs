@@ -4814,21 +4814,15 @@ fn plan_install_core(
             FileAction::KeepAbsent { .. } => plan.keep_absent.push(rel.to_string()),
         }
     }
-    // prune 프리뷰(install_into prune 블록과 동일 판정).
-    let embedded: std::collections::HashSet<&str> = items.iter().map(|(rel, _)| *rel).collect();
-    if !embedded.is_empty() {
-        for (rel, mh) in manifest.iter() {
-            if embedded.contains(rel.as_str())
-                || ownership_scoped(rel, scope) != Ownership::System
-            {
-                continue;
-            }
-            match read_start_live(&dir.join(rel)).text().ok_or(()) {
-                Ok(existing) if mh.as_str() == content_hash(&existing).as_str() => {
-                    plan.prune_delete.push(rel.clone());
-                }
-                Ok(_) => plan.prune_keep_modified.push(rel.clone()),
-                Err(_) => {} // 파일 이미 없음 — 매니페스트 정리만(사용자 표시 불요)
+    // 0.15.4 U1: the retire preview - the pass's own candidates and classifier (plan = actual). `prune_delete` = the
+    // stock files the pass will move to `.retired/` (still the pre-update snapshot's input), `prune_keep_modified` =
+    // the edited copies it leaves. The manifest is no source.
+    if let Some(Ok(rows)) = incoming_retired_rows(items) {
+        for (rel, stock) in retire_candidates(&rows, items, scope) {
+            match retired_state(dir, rel, stock) {
+                RetiredState::Stock => plan.prune_delete.push(rel.clone()),
+                RetiredState::Edited => plan.prune_keep_modified.push(rel.clone()),
+                RetiredState::Absent | RetiredState::NotOurs | RetiredState::Unreadable(_) => {}
             }
         }
     }
@@ -5028,6 +5022,17 @@ fn anchor_dir(root: &Path, comps: &[&str], mkdirs: bool, rel_path: &str) -> std:
 /// 않으면(`EINVAL` · `ENOTSUP` · `ENOSYS`) `Unsupported` — 호출부는 놓지 않는다(보관 불가 갈래).
 #[cfg(unix)]
 fn no_replace_renameat(fd: libc::c_int, from: &std::ffi::CStr, to: &std::ffi::CStr) -> std::io::Result<()> {
+    no_replace_renameat_between(fd, from, fd, to)
+}
+
+/// 0.15.4 U1 (DESIGN 9.1 R4): the same no-replace rename between TWO anchored folder descriptors.
+#[cfg(unix)]
+fn no_replace_renameat_between(
+    fd: libc::c_int,
+    from: &std::ffi::CStr,
+    to_fd: libc::c_int,
+    to: &std::ffi::CStr,
+) -> std::io::Result<()> {
     #[cfg(test)]
     {
         if FAIL_NO_REPLACE_RENAME.with(|f| f.get()) {
@@ -5035,12 +5040,12 @@ fn no_replace_renameat(fd: libc::c_int, from: &std::ffi::CStr, to: &std::ffi::CS
         }
     }
     #[cfg(target_os = "macos")]
-    let r = unsafe { libc::renameatx_np(fd, from.as_ptr(), fd, to.as_ptr(), libc::RENAME_EXCL) };
+    let r = unsafe { libc::renameatx_np(fd, from.as_ptr(), to_fd, to.as_ptr(), libc::RENAME_EXCL) };
     #[cfg(any(all(target_os = "linux", target_env = "gnu"), target_os = "android"))]
-    let r = unsafe { libc::renameat2(fd, from.as_ptr(), fd, to.as_ptr(), libc::RENAME_NOREPLACE) };
+    let r = unsafe { libc::renameat2(fd, from.as_ptr(), to_fd, to.as_ptr(), libc::RENAME_NOREPLACE) };
     #[cfg(not(any(target_os = "macos", all(target_os = "linux", target_env = "gnu"), target_os = "android")))]
     let r: libc::c_int = {
-        let _ = (fd, from, to);
+        let _ = (fd, from, to_fd, to);
         return Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "이 운영체제에서는 덮지 않는 이름 바꾸기를 쓸 수 없습니다",
@@ -5441,12 +5446,270 @@ pub enum RetiredState {
     Unreadable(String),
 }
 
-/// RED STUB (unit B): the judgement of the old prune block - follows links, reads any failure as absence.
+/// Rows of a retired list: path -> the sha256 of its content in every release that shipped it.
+pub type RetiredRows = std::collections::BTreeMap<String, Vec<String>>;
+
+/// Parse a retired list (schema 1, `files`: path -> [sha256]). Any other shape is an error - nothing is retired on it.
+pub fn parse_retired_list(text: &str) -> Result<RetiredRows, String> {
+    let doc: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("not JSON ({e})"))?;
+    if doc.get("schema").and_then(serde_json::Value::as_u64) != Some(1) {
+        return Err("schema is not 1".into());
+    }
+    let files = doc.get("files").and_then(serde_json::Value::as_object).ok_or("no `files` object")?;
+    let mut rows = RetiredRows::new();
+    for (rel, hashes) in files {
+        let hs: Option<Vec<String>> = hashes
+            .as_array()
+            .and_then(|a| a.iter().map(|h| h.as_str().map(str::to_string)).collect());
+        rows.insert(rel.clone(), hs.ok_or_else(|| format!("{rel}: the hashes are not a list of strings"))?);
+    }
+    Ok(rows)
+}
+
+/// unix: `root` opened without following a link at its last component, then every component by
+/// `openat(O_DIRECTORY | O_NOFOLLOW)` (`mkdirs`: a missing folder is made). The OS error is returned as it is:
+/// `ENOENT` = a component is missing, anything else = a component is a link or no folder.
+#[cfg(unix)]
+fn retire_anchor(root: &Path, comps: &[&str], mkdirs: bool) -> std::io::Result<DirFd> {
+    use std::os::unix::ffi::OsStrExt;
+    let root_c = std::ffi::CString::new(root.as_os_str().as_bytes()).map_err(|e| std::io::Error::other(e.to_string()))?;
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let fd = unsafe { libc::open(root_c.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut d = DirFd(fd);
+    for comp in comps {
+        let c = c_name(comp)?;
+        let mut nfd = unsafe { libc::openat(d.0, c.as_ptr(), flags) };
+        let mut err = std::io::Error::last_os_error();
+        if nfd < 0 && mkdirs && err.raw_os_error() == Some(libc::ENOENT) {
+            if unsafe { libc::mkdirat(d.0, c.as_ptr(), 0o755 as libc::mode_t) } != 0 {
+                let e = std::io::Error::last_os_error();
+                if e.raw_os_error() != Some(libc::EEXIST) {
+                    return Err(e);
+                }
+            }
+            nfd = unsafe { libc::openat(d.0, c.as_ptr(), flags) };
+            err = std::io::Error::last_os_error();
+        }
+        if nfd < 0 {
+            return Err(err);
+        }
+        d = DirFd(nfd);
+    }
+    Ok(d)
+}
+
+/// The one classifier of a retired path (DESIGN 0.1, H2). Only an exact "not found" is `Absent`; a link, a folder
+/// or a special file is `NotOurs` and is never followed; every other failure is `Unreadable`. The hash is the sha256
+/// of the raw bytes, read without blocking and under the live-file cap. unix reads through anchored descriptors, so
+/// a link in a parent is `Unreadable`, never followed.
 pub fn retired_state(root: &Path, rel: &str, stock: &[String]) -> RetiredState {
-    match read_start_live(&root.join(rel)).bytes() {
-        Some(b) if stock.contains(&sha256_hex(&b)) => RetiredState::Stock,
-        Some(_) => RetiredState::Edited,
-        None => RetiredState::Absent,
+    let parts = match rel_parts(rel) {
+        Ok(p) => p,
+        Err(e) => return RetiredState::Unreadable(e.to_string()),
+    };
+    let (leaf, parents) = parts.split_last().expect("rel_parts is never empty");
+    let judge = |bytes: &[u8]| {
+        if stock.contains(&sha256_hex(bytes)) {
+            RetiredState::Stock
+        } else {
+            RetiredState::Edited
+        }
+    };
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        use std::os::unix::io::FromRawFd;
+        let d = match retire_anchor(root, parents, false) {
+            Ok(d) => d,
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return RetiredState::Absent,
+            Err(e) => return RetiredState::Unreadable(format!("a parent folder is a link or no folder ({e})")),
+        };
+        let c = match c_name(leaf) {
+            Ok(c) => c,
+            Err(e) => return RetiredState::Unreadable(e.to_string()),
+        };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstatat(d.0, c.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+            let e = std::io::Error::last_os_error();
+            return if e.raw_os_error() == Some(libc::ENOENT) {
+                RetiredState::Absent
+            } else {
+                RetiredState::Unreadable(format!("stat: {e}"))
+            };
+        }
+        if st.st_mode & libc::S_IFMT != libc::S_IFREG {
+            return RetiredState::NotOurs;
+        }
+        let fd = unsafe {
+            libc::openat(d.0, c.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        };
+        if fd < 0 {
+            return RetiredState::Unreadable(format!("open: {}", std::io::Error::last_os_error()));
+        }
+        let f = unsafe { std::fs::File::from_raw_fd(fd) };
+        match f.metadata() {
+            Ok(m) if !m.is_file() => return RetiredState::NotOurs,
+            Ok(m) if m.len() > START_LIVE_CAP => return RetiredState::Unreadable("over the size cap".into()),
+            Ok(_) => {}
+            Err(e) => return RetiredState::Unreadable(format!("stat: {e}")),
+        }
+        let mut bytes = Vec::new();
+        if let Err(e) = f.take(START_LIVE_CAP + 1).read_to_end(&mut bytes) {
+            return RetiredState::Unreadable(format!("read: {e}"));
+        }
+        if bytes.len() as u64 > START_LIVE_CAP {
+            return RetiredState::Unreadable("over the size cap (grew while read)".into());
+        }
+        judge(&bytes)
+    }
+    #[cfg(not(unix))]
+    {
+        let mut at = root.to_path_buf();
+        for comp in parents {
+            at.push(comp);
+            match std::fs::symlink_metadata(&at) {
+                Ok(m) if meta_is_link_like(&m) || !m.is_dir() => {
+                    return RetiredState::Unreadable("a parent folder is a link or no folder".into())
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return RetiredState::Absent,
+                Err(e) => return RetiredState::Unreadable(format!("stat: {e}")),
+            }
+        }
+        at.push(leaf);
+        match std::fs::symlink_metadata(&at) {
+            Ok(m) if meta_is_link_like(&m) || !m.is_file() => return RetiredState::NotOurs,
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return RetiredState::Absent,
+            Err(e) => return RetiredState::Unreadable(format!("stat: {e}")),
+        }
+        match start_read(&at, START_LIVE_CAP, false) {
+            StartRead::Bytes(b) => judge(&b),
+            StartRead::Missing => RetiredState::Absent,
+            StartRead::Unreadable(e) => RetiredState::Unreadable(e),
+        }
+    }
+}
+
+/// The pass's ONE mutation (DESIGN 9.1 R4): a no-replace rename of `from_rel` to `to_rel`, both under `root`, between
+/// two anchored parent descriptors (`mk_to`: the destination's parent folders are made). Destination taken =
+/// `AlreadyExists`, nothing changed. No copy, no delete, no fallback. Not unix = `Unsupported`: the move is refused.
+fn retire_rename(root: &Path, from_rel: &str, to_rel: &str, mk_to: bool) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let (fp, tp) = (rel_parts(from_rel)?, rel_parts(to_rel)?);
+        let from_d = retire_anchor(root, &fp[..fp.len() - 1], false)?;
+        let to_d = retire_anchor(root, &tp[..tp.len() - 1], mk_to)?;
+        no_replace_renameat_between(from_d.0, &c_name(fp[fp.len() - 1])?, to_d.0, &c_name(tp[tp.len() - 1])?)?;
+        // Best effort: both folders reach the disk (a failure here does not undo the rename).
+        unsafe {
+            libc::fsync(from_d.0);
+            libc::fsync(to_d.0);
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (root, from_rel, to_rel, mk_to);
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "the anchored move is not available on this system - the file stays where it is",
+        ))
+    }
+}
+
+/// One line of the retire pass on stderr (kept for the tests that count them).
+fn retire_say(line: String) {
+    #[cfg(test)]
+    RETIRE_LOG.with(|l| l.borrow_mut().push(line.clone()));
+    eprintln!("[init-pack] {line}");
+}
+
+/// The retired rows of this install's incoming items. `None` = the items carry no list; `Some(Err)` = unparsable.
+fn incoming_retired_rows(items: &[(&str, &str)]) -> Option<Result<RetiredRows, String>> {
+    items.iter().find(|(rel, _)| *rel == RETIRED_LIST_FILE).map(|(_, text)| parse_retired_list(text))
+}
+
+/// The candidates of one pass (DESIGN 9.1 R2, guards G1 and R8): rows of the incoming list that are System-owned,
+/// outside the compiled lists, outside every dot folder, and whose folded key is no incoming item.
+fn retire_candidates<'r>(
+    rows: &'r RetiredRows,
+    items: &[(&str, &str)],
+    scope: PackScope,
+) -> Vec<(&'r String, &'r Vec<String>)> {
+    let incoming: std::collections::HashSet<String> = items.iter().map(|(rel, _)| list_key(rel)).collect();
+    rows.iter()
+        .filter(|(rel, _)| {
+            rel_parts(rel).is_ok_and(|p| !p.iter().any(|c| c.starts_with('.')))
+                && !incoming.contains(&list_key(rel))
+                && ownership_scoped(rel, scope) == Ownership::System
+                && !listed_in_compiled_lists(rel)
+        })
+        .collect()
+}
+
+/// Classify `live_rel`; when it is stock, move it to the first free held name `.retired/<live_rel>[.1 .. .9]`, read it
+/// there, and give it back when the moved bytes are not stock (a save slipped in). Nothing is deleted.
+fn retire_one(dir: &Path, live_rel: &str, stock: &[String], twin: bool) {
+    match retired_state(dir, live_rel, stock) {
+        RetiredState::Stock => {}
+        RetiredState::Absent => return,
+        RetiredState::Edited if twin => return,
+        RetiredState::Edited => {
+            return retire_say(format!("{live_rel}: retired in this version - your edited copy is kept and stays active"))
+        }
+        RetiredState::NotOurs => {
+            return retire_say(format!("{live_rel}: retired, but a link, a folder or a special file is at its name - not touched"))
+        }
+        RetiredState::Unreadable(e) => {
+            return retire_say(format!("{live_rel}: retired, but it cannot be read ({e}) - left, tried again at the next install"))
+        }
+    }
+    #[cfg(test)]
+    retire_hook(RetireStep::AfterClassify, live_rel);
+    for n in 0..10 {
+        let held = if n == 0 { format!("{RETIRED_DIR}/{live_rel}") } else { format!("{RETIRED_DIR}/{live_rel}.{n}") };
+        match retire_rename(dir, live_rel, &held, true) {
+            Ok(()) => {
+                #[cfg(test)]
+                retire_hook(RetireStep::AfterMove, live_rel);
+                if retired_state(dir, &held, stock) != RetiredState::Stock {
+                    if let Err(e) = retire_rename(dir, &held, live_rel, false) {
+                        retire_say(format!(
+                            "{live_rel}: it changed while it was being retired and could not be put back ({e}) - your copy is at {held}"
+                        ));
+                    }
+                }
+                return;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return retire_say(format!(
+                    "{live_rel}: retired, but it could not be moved to {held} ({e}) - left at its name, tried again at the next install"
+                ))
+            }
+        }
+    }
+    retire_say(format!("{live_rel}: retired, but ten held names under {RETIRED_DIR}/ are taken - left at its name"));
+}
+
+/// The retire pass (DESIGN 9.1 R1-R4): the LAST step of an install. Stateless - everything is derived from the
+/// incoming items' retired list and the disk. It never deletes and never fails the install.
+fn retire_pass(dir: &Path, items: &[(&str, &str)], scope: PackScope) {
+    if items.is_empty() {
+        return;
+    }
+    let rows = match incoming_retired_rows(items) {
+        Some(Ok(rows)) => rows,
+        Some(Err(e)) => return retire_say(format!("{RETIRED_LIST_FILE} of this pack cannot be used ({e}) - no retired file was moved")),
+        None => return retire_say(format!("this pack carries no {RETIRED_LIST_FILE} - no retired file was moved")),
+    };
+    for (rel, stock) in retire_candidates(&rows, items, scope) {
+        retire_one(dir, rel, stock, false);
+        retire_one(dir, &format!("{PRISTINE_DIR}/{rel}"), stock, true);
     }
 }
 
@@ -8307,46 +8570,31 @@ pub fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
             );
         }
     }
-    // prune: 임베드에서 사라진 옛 파일(폐기 스킬·디렉티브)을 제거해 '기능 제거 배포'를 가능케 한다.
-    // 비수정(설치-당시 해시 == 현재 디스크 해시)만 삭제하고, 사용자 수정본·*_DIRECTIVE.md는 보존(안전측).
-    // embed 목록이 비정상적으로 비면(빌드 이상) 전량 삭제 재앙을 막기 위해 prune을 건너뛴다.
+    // 0.15.4 U1 (DESIGN D2 + 9.1 R2): the manifest holds SHIPPED files only. Every System key that is not in the
+    // incoming items leaves the manifest, whatever is at its name - NO file is touched here (the retire pass, the last
+    // step of the install, moves what the incoming retired list names). Kept: user-owned / seed-once keys (★B2) and
+    // keys of the compiled lists (R8). A dropped key that is in no list has no later reader: its file, when one is
+    // there, is named once, now. An empty item list (a broken build) drops nothing.
     {
         let embedded: std::collections::HashSet<&str> =
             items.iter().map(|(rel, _)| *rel).collect();
         if !embedded.is_empty() {
+            let rows = incoming_retired_rows(&items).and_then(Result::ok).unwrap_or_default();
             let stale: Vec<String> = manifest
                 .keys()
                 .filter(|rel| !embedded.contains(rel.as_str()))
                 .cloned()
                 .collect();
-            let mut pruned = 0;
             for rel in stale {
-                if ownership_scoped(&rel, scope) != Ownership::System {
-                    continue; // ★B2: user 소유·seed-once 상태는 영구 보존 — prune 대상 제외(스코프 인지)
+                if ownership_scoped(&rel, scope) != Ownership::System || listed_in_compiled_lists(&rel) {
+                    continue;
                 }
-                let path = dir.join(&rel);
-                match read_start_live(&path).text().ok_or(()) {
-                    // 비수정(설치-당시 해시 == 디스크 해시) → 제거 + 매니페스트에서 삭제.
-                    Ok(existing)
-                        if manifest.get(&rel).map(String::as_str)
-                            == Some(content_hash(&existing).as_str()) =>
-                    {
-                        #[cfg(test)]
-                        retire_hook(RetireStep::AfterClassify, &rel);
-                        // ★WJ1 (RULINGS KB2): announced first.
-                        if announce_placement(&path, None).is_ok() && std::fs::remove_file(&path).is_ok() {
-                            manifest.remove(&rel);
-                            pruned += 1;
-                        }
-                    }
-                    Ok(_) => {} // 사용자 수정본 → 보존(매니페스트 유지)
-                    Err(_) => {
-                        manifest.remove(&rel); // 파일 이미 없음 → 매니페스트만 정리
-                    }
+                manifest.remove(&rel);
+                if !rows.contains_key(&rel) && std::fs::symlink_metadata(dir.join(&rel)).is_ok() {
+                    retire_say(format!(
+                        "{rel}: no longer shipped and in no retired list - left where it is, no longer tracked"
+                    ));
                 }
-            }
-            if pruned > 0 {
-                eprintln!("[init-pack] pruned {pruned} stale (removed) file(s)");
             }
         }
     }
@@ -8426,6 +8674,11 @@ pub fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
                 let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755));
             }
         }
+    }
+    // 0.15.4 U1 (DESIGN 9.1 R3): the retire pass is the LAST step of the install, after the manifest, version and
+    // state writes. The signed transaction calls it itself, after its commit marker - never inside the journal.
+    if !transactional {
+        retire_pass(&dir, &items, scope);
     }
     Ok((written, kept))
 }
@@ -13440,17 +13693,20 @@ mod tests {
         assert_eq!(entry["state"].as_str(), Some("at-rest"), "ⓐstate=at-rest");
         assert!(!pd.join(format!("{rel}.user")).exists(), "ⓐ.user 미생성");
 
-        // ⓑ 해당 rel 제외 차기 릴리스(폐기) — prune: manifest(hash E1)≠hash(disk=E1⊕δ) → 보존.
-        let plan = plan_install(&pd, &[("other.txt", "OTHER")], false, "1.3.0");
+        // ⓑ 해당 rel 제외 차기 릴리스(폐기) — 0.15.4 U1: 들어오는 retired 목록의 행(출시 해시 E1)≠hash(disk=E1⊕δ) → 보존.
+        let list = serde_json::json!({"schema": 1, "files": {rel: [sha256_hex(e1.as_bytes())]}}).to_string();
+        let next: [(&str, &str); 2] = [("other.txt", "OTHER"), (RETIRED_LIST_FILE, list.as_str())];
+        let plan = plan_install(&pd, &next, false, "1.3.0");
         assert!(plan.prune_keep_modified.iter().any(|r| r == rel),
                 "ⓑplan: 폐기지만 수정본 보존 분류");
-        install_from_iter([("other.txt", "OTHER")], false, "1.3.0", false, None).unwrap();
+        install_from_iter(next, false, "1.3.0", false, None).unwrap();
         assert_eq!(std::fs::read_to_string(pd.join(rel)).unwrap(), merged,
                    "ⓑprune 생존(§3 자연 보존)");
         let mani: std::collections::BTreeMap<String, String> =
             serde_json::from_str(&std::fs::read_to_string(pd.join(INSTALL_MANIFEST)).unwrap())
                 .unwrap();
-        assert!(mani.contains_key(rel), "ⓑ매니페스트 유지(수정본 보존 arm)");
+        assert!(!mani.contains_key(rel), "ⓑ0.15.4 U1: 매니페스트는 출하 파일만 — 수정본은 남고 키는 빠진다");
+        assert!(!pd.join(RETIRED_DIR).join(rel).exists(), "ⓑ수정본은 .retired 로 옮기지 않는다");
 
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -15452,7 +15708,8 @@ mod tests {
             "1.0.0",
         );
 
-        // README.md 갱신 + new.txt 추가, stale.txt는 items 부재 → prune.
+        // README.md 갱신 + new.txt 추가. stale.txt 는 items 부재 — 0.15.4 U1: 어느 retired 목록에도 없으므로 제자리에
+        // 남고 키만 매니페스트에서 빠진다(트랜잭션 안에서는 어떤 폐기 파일도 건드리지 않는다).
         let items: Vec<(&str, &str)> = vec![("README.md", "NEW-SOUL"), ("new.txt", "NEW")];
         let committed = std::cell::Cell::new(false);
         let res = apply_pack_transactional(&items, "2.0.0", &test_free_state("2.0.0"), None, || {
@@ -15463,7 +15720,8 @@ mod tests {
         let pv = std::fs::read_to_string(pd.join(PACK_VERSION_FILE)).unwrap();
         let soul = std::fs::read_to_string(pd.join("README.md")).unwrap();
         let newf = std::fs::read_to_string(pd.join("new.txt")).unwrap();
-        let stale_exists = pd.join("stale.txt").exists();
+        let stale = std::fs::read_to_string(pd.join("stale.txt")).ok();
+        let manifest_after = std::fs::read_to_string(pd.join(INSTALL_MANIFEST)).unwrap_or_default();
         let journal_exists = pack_journal_dir().join(JOURNAL_SLOT).exists();
         let _ = std::fs::remove_dir_all(&base);
 
@@ -15473,7 +15731,8 @@ mod tests {
         assert_eq!(pv.trim(), "2.0.0", ".pack-version commit marker 미기록");
         assert_eq!(soul, "NEW-SOUL", "README.md 갱신 안됨");
         assert_eq!(newf, "NEW", "new.txt 추가 안됨");
-        assert!(!stale_exists, "stale.txt prune 안됨");
+        assert_eq!(stale.as_deref(), Some("STALE"), "a manifest-only stale file is left in place");
+        assert!(!manifest_after.contains("\"stale.txt\""), "its key left the manifest: {manifest_after}");
         assert!(!journal_exists, "commit 성공 후 저널 미삭제");
         assert!(w >= 2, "written={w}");
     }
@@ -15603,7 +15862,8 @@ mod tests {
 
         let pv = std::fs::read_to_string(pd.join(PACK_VERSION_FILE)).unwrap();
         let soul = std::fs::read_to_string(pd.join("README.md")).unwrap();
-        let stale_exists = pd.join("stale.txt").exists();
+        let stale = std::fs::read_to_string(pd.join("stale.txt")).ok();
+        let manifest_after = std::fs::read_to_string(pd.join(INSTALL_MANIFEST)).unwrap_or_default();
         let journal_exists = pack_journal_dir().join(JOURNAL_SLOT).exists();
         let _ = std::fs::remove_dir_all(&base);
 
@@ -15611,7 +15871,9 @@ mod tests {
         assert!(!post_ok, "post_commit 실패인데 true 보고(침묵 포장)");
         assert_eq!(pv.trim(), "2.0.0", "커밋 마커는 유효해야 함(rollback 금지)");
         assert_eq!(soul, "NEW-SOUL", "파일 반영은 유지돼야 함");
-        assert!(!stale_exists, "prune 결과도 유지돼야 함");
+        // 0.15.4 U1: the stale file is left in place (in no retired list); its dropped key stays dropped.
+        assert_eq!(stale.as_deref(), Some("STALE"), "a manifest-only stale file is left in place");
+        assert!(!manifest_after.contains("\"stale.txt\""), "the key drop is kept: {manifest_after}");
         assert!(!journal_exists, "커밋 성공 경로 — 저널 정리돼야 함");
     }
 
@@ -17855,12 +18117,15 @@ mod tests {
         eprintln!("[wj1 census] the rich lane's apply announces {n} changes:\n{log}");
         assert!(r.is_err(), "the reference stops after ④: {r:?}");
         for want in [
-            "\"bin/selfheal.sh\"", "\"bin/new.sh\"", "\"bin/old.sh\"", "\"docs/general.md\"", "\"docs/general.md.new\"",
+            "\"bin/selfheal.sh\"", "\"bin/new.sh\"", "\"docs/general.md\"", "\"docs/general.md.new\"",
             "\"bin/crlf.sh\"", "\"bin/crlf.sh.new\"", "\"trusted-keys.json.user\"", "\"trusted-keys.json\"",
             "\"agents.json.new\"", "\".install-manifest.json\"", "\".merge-pending.json\"", "\".pack-state.json\"", "\".pack-version\"",
         ] {
             assert!(log.contains(want), "the reference did not announce {want} — the lane no longer drives that change:\n{log}\npending={pending}");
         }
+        // 0.15.4 U1 (DESIGN H4): a file that is no longer shipped is never touched inside the transaction, so the
+        // journal holds no change of it (at 6f383e2f its unlink was announced here).
+        assert!(!log.contains("\"bin/old.sh\""), "a retired path was announced inside the transaction:\n{log}");
         assert!(!crlf_live.contains('\r'), "the user shell file must have been rewritten without CR: {crlf_live:?}");
         let mut failures: Vec<String> = Vec::new();
         for k in 0..n {
@@ -18895,7 +19160,7 @@ mod tests {
         /// `.pack-version`; six unedited system files spread over the item order whose recorded vendor base (manifest +
         /// `.pristine`) is an older vendor text that is still on disk (→ rewritten); the boot-critical listed file with an
         /// older vendor base and the user's edit (→ vendor-first); the user-owned `agents.json` edited (→ kept); one
-        /// embedded file missing (→ re-created); a retired tool the manifest still lists, unedited (→ pruned); a file of
+        /// embedded file missing (→ re-created); a tool only the manifest still lists, unedited (→ left, 0.15.4 U1); a file of
         /// the user's own that no manifest lists (→ untouched). Returns the six rewritten files and the missing one.
         fn older_pack(pd: &Path) -> (Vec<&'static str>, &'static str) {
             crate::pack::install_staged(false, None, false).unwrap();
@@ -18961,7 +19226,7 @@ mod tests {
             );
             assert_eq!(std::fs::read_to_string(pd.join(USER_OWNED)).unwrap(), USER_AGENTS, "user-owned edit kept");
             assert_eq!(std::fs::read_to_string(pd.join(missing)).unwrap(), embed_of(missing), "missing file re-created");
-            assert!(!pd.join(RETIRED).exists(), "retired unedited tool pruned");
+            assert!(pd.join(RETIRED).exists(), "0.15.4 U1: a manifest-only stale tool is left in place (no list names it)");
             assert_eq!(std::fs::read_to_string(pd.join(MINE)).unwrap(), "my own notes\n", "the user's own file untouched");
             assert_eq!(
                 std::fs::read_to_string(pd.join(PACK_VERSION_FILE)).unwrap().trim(),
