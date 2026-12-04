@@ -5594,9 +5594,10 @@ pub fn retired_state(root: &Path, rel: &str, stock: &[String]) -> RetiredState {
     }
 }
 
-/// The pass's ONE mutation (DESIGN 9.1 R4): a no-replace rename of `from_rel` to `to_rel`, both under `root`, between
-/// two anchored parent descriptors (`mk_to`: the destination's parent folders are made). Destination taken =
-/// `AlreadyExists`, nothing changed. No copy, no delete, no fallback. Not unix = `Unsupported`: the move is refused.
+/// The pass's ONE mutation (DESIGN 9.1 R4): a no-replace rename of `from_rel` to `to_rel`, both under `root`
+/// (`mk_to`: the destination's parent folders are made). Destination taken = `AlreadyExists`, nothing changed. No copy,
+/// no delete, no fallback. unix renames between two anchored parent descriptors; Windows holds both parent chains by
+/// handle ([`windows_held_move_no_replace`]); any other system = `Unsupported`: the move is refused.
 fn retire_rename(root: &Path, from_rel: &str, to_rel: &str, mk_to: bool) -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -5611,7 +5612,11 @@ fn retire_rename(root: &Path, from_rel: &str, to_rel: &str, mk_to: bool) -> std:
         }
         Ok(())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        windows_held_move_no_replace(root, from_rel, to_rel, mk_to)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (root, from_rel, to_rel, mk_to);
         Err(std::io::Error::new(
@@ -5623,7 +5628,6 @@ fn retire_rename(root: &Path, from_rel: &str, to_rel: &str, mk_to: bool) -> std:
 
 /// A Windows handle closed on drop.
 #[cfg(windows)]
-#[allow(dead_code)] // called by the pass only after a Windows runner has shown the move (U1-B push word)
 struct WinHandle(windows_sys::Win32::Foundation::HANDLE);
 
 #[cfg(windows)]
@@ -5639,7 +5643,6 @@ impl Drop for WinHandle {
 /// be a real folder. Returns the held handles and the path of the last folder. `mkdirs`: a missing folder below the
 /// root is made. While the returned handles live, the path string of the last folder cannot be re-pointed.
 #[cfg(windows)]
-#[allow(dead_code)]
 fn windows_hold_chain(root: &Path, comps: &[&str], mkdirs: bool) -> std::io::Result<(Vec<WinHandle>, PathBuf)> {
     use windows_sys::Win32::Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
@@ -5694,9 +5697,8 @@ fn windows_hold_chain(root: &Path, comps: &[&str], mkdirs: bool) -> std::io::Res
 }
 
 /// 0.15.4 U1 (Windows): the handle-held no-replace move - both parent chains are held by [`windows_hold_chain`]
-/// until `MoveFileExW` (no replace) returns. NOT called by the retire pass until a Windows runner has shown it.
+/// until `MoveFileExW` (no replace) returns. It is the Windows arm of [`retire_rename`].
 #[cfg(windows)]
-#[allow(dead_code)]
 fn windows_held_move_no_replace(root: &Path, from_rel: &str, to_rel: &str, mk_to: bool) -> std::io::Result<()> {
     let (fp, tp) = (rel_parts(from_rel)?, rel_parts(to_rel)?);
     let (_from_held, from_dir) = windows_hold_chain(root, &fp[..fp.len() - 1], false)?;
@@ -24451,6 +24453,25 @@ mod m11_tests {
         assert!(r.is_err(), "a junction at the held folder must refuse the move");
         assert_eq!(u1_bytes(&rig2.0).as_deref(), Some(U1_STOCK.as_bytes()), "the file stays at its name");
         assert_eq!(std::fs::read_dir(&rig2.1).unwrap().count(), 0, "nothing was brought into the junction's target");
+    }
+
+    /// 0.15.4 U1 (Windows runner): the retire pass itself moves a listed stock file - red if the pass refuses the move
+    /// on Windows. A second stock copy takes the next held name, so the taken-name answer is read as such.
+    #[cfg(windows)]
+    #[test]
+    fn windows_handle_held_pass_moves_a_listed_stock_file() {
+        let rig = Rig::new("u1-win-pass");
+        let list = u1_list(&[(U1_REL, &[U1_STOCK])]);
+        let items = [U1_KEEP, (RETIRED_LIST_FILE, list.as_str())];
+        for held in [U1_REL.to_string(), format!("{U1_REL}.1")] {
+            rig.write(U1_REL, U1_STOCK.as_bytes());
+            u1_log_take();
+            retire_pass(&rig.pack, &items, PackScope::Base);
+            let said = u1_log_take();
+            assert!(std::fs::symlink_metadata(rig.pack.join(U1_REL)).is_err(), "the name is free: {said:?}");
+            assert_eq!(u1_bytes(&u1_held(&rig, &held)).as_deref(), Some(U1_STOCK.as_bytes()), "held as {held}: {said:?}");
+        }
+        assert_eq!(u1_bytes(&u1_held(&rig, U1_REL)).as_deref(), Some(U1_STOCK.as_bytes()), "the first held file is not replaced");
     }
 
     // ───────────────────────── 0.15.4 U1 unit C: the signed update (DESIGN 9.6 C) ─────────────────────────

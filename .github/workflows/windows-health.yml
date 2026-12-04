@@ -1126,8 +1126,8 @@ jobs:
           CYS_PACK_DIR="$(mktemp -d)" cargo test --lib pack::tests::f10_ -- --test-threads=1
           cargo_filter_count --bin cys tests::f10_
           CYS_PACK_DIR="$(mktemp -d)" cargo test --bin cys tests::f10_ -- --test-threads=1
-          # 0.15.4 U1: the handle-held no-replace move of the retire pass (Windows only - both tests are #[cfg(windows)]).
-          #   The pass refuses the move on Windows until this line is green on the runner.
+          # 0.15.4 U1: the handle-held no-replace move of the retire pass (Windows only - these tests are #[cfg(windows)]):
+          #   both parent chains are held, a junction refuses the move, and the pass itself moves a listed stock file.
           cargo_filter_count --lib pack::m11_tests::windows_handle_held_
           CYS_PACK_DIR="$(mktemp -d)" cargo test --lib pack::m11_tests::windows_handle_held_ -- --test-threads=1
 
