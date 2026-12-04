@@ -235,7 +235,7 @@ import {
   winGateInputs,
 } from "./wheelgate";
 import { ceoPaletteEntries } from "./selfdiag";
-import { buildRepairCard, collectRepairCards, repairSources, repairUnreadableLine, REPAIR_TOAST_TITLE, REPAIR_TOAST_BODY, type RepairBoard } from "./repaircard"; // 「스스로 해결」 T5b 수리 최종 승인 카드(순수 그리기)
+import { buildRepairCard, collectRepairCards, createRepairStore, repairSources, repairUnreadableLine, REPAIR_TOAST_TITLE, REPAIR_TOAST_BODY, type RepairBoard } from "./repaircard"; // 「스스로 해결」 T5b 수리 최종 승인 카드(순수 그리기)
 import {
   isMacUserAgent,
   installResultToast,
@@ -7330,7 +7330,7 @@ function renderBulkConfirm(box: HTMLElement, items: FeedItem[], socket?: string)
 
 interface FeedSection {
   socket?: string;
-  label: string;
+  label: string; dept: string | null;
   ok: boolean;
   replyable: boolean;
   items: FeedItem[]; // 최신순
@@ -7341,6 +7341,13 @@ let feedRefreshGen = 0;
 let feedDrawnGen = 0; // 마지막으로 그린 갱신의 세대
 const feedDeptExpanded = new Set<string>();
 const T_REPAIR_LIST = 2_000; // 넘기면: 그 부서의 승인 목록은 이번 그림에서 '읽지 못함' 한 줄 — 다른 부서의 카드는 그대로 그린다
+// 승인 목록 읽기의 보관함(repaircard.ts) — 소켓마다 밀린 호출 하나, 그리는 것은 마지막 답. 상한이 지나도 호출은 남으므로 새로 쌓지 않는다.
+const repairStore = createRepairStore({
+  ask: (socket) => invoke("repair_approval_list", { socket }) as Promise<unknown>,
+  wait: (p, ms) => rpcT(p, ms),
+  limitMs: T_REPAIR_LIST,
+  again: () => void refreshFeed(),
+});
 /** 「스스로 해결」(T5b): 카드의 결정 — `approve` 는 데몬이 도우미(운영체제 본인 확인)를 **시작만** 하고 곧바로 돌아온다(결과는 사건으로 온다 · 기다리지 않는다).
  *  `socket` 은 그 카드가 **온 곳**이다(누를 때의 창이 아니다) — 없으면 본부. */
 async function decideRepair(requestId: string, decision: "approve" | "reject", socket: string | undefined): Promise<void> {
@@ -7363,16 +7370,19 @@ async function refreshFeed() {
   const all = (await invoke("feed_list_all", { status: null }).catch(() => null)) as
     | { sockets?: { socket: string; dept: string | null; display_name?: string | null; ok: boolean; items?: FeedItem[]; replyable?: boolean }[] }
     | null;
-  let sections: FeedSection[] | null = null;
-  if (all && Array.isArray(all.sockets) && all.sockets.length > 0 && all.sockets[0].dept === null && all.sockets[0].ok) {
-    sections = all.sockets.map((x) => ({
+  // `listed` = 목록의 모든 행(승인 목록은 이것으로 묻는다) · `sections` = 보통 승인 목록의 묶음 그리기(본부 행이 실패면 종전 길).
+  let listed: FeedSection[] | null = null;
+  if (all && Array.isArray(all.sockets) && all.sockets.length > 0 && all.sockets[0].dept === null) {
+    listed = all.sockets.map((x) => ({
       socket: x.dept === null ? undefined : x.socket,
+      dept: x.dept,
       label: x.dept === null ? "본부" : ownerNamedDept(x.socket, x.display_name || x.dept),
       ok: x.ok,
       replyable: x.dept === null ? true : x.replyable === true,
       items: Array.isArray(x.items) ? x.items : [], // 데몬 순서(오래된 것 먼저) — 그릴 때 뒤집는다
     }));
   }
+  const sections = listed && listed[0].ok ? listed : null;
   const legacyMode = sections === null;
   const r = sections
     ? { items: sections[0].items }
@@ -7380,13 +7390,9 @@ async function refreshFeed() {
   if (!r) return;
   if (myGen !== feedRefreshGen) return; // 기다리는 사이 더 새 갱신이 시작됐다 — 이 응답은 버린다
   // 「스스로 해결」(T5b · C5): 수리 최종 승인 요청. 새 주기 타이머를 더하지 않는다(핀 deptprogresswiring 307 — 이 갱신은 feed·repair 사건과 기존 주기가 부른다).
-  // 승인 요청은 그 부서의 데몬에만 있다 — 지금 창 하나가 아니라 가진 묶음마다 한꺼번에 묻는다(묶음을 못 읽는 옛 길은 지금 창 하나).
+  // 승인 요청은 그 부서의 데몬에만 있다 — 지금 창 하나가 아니라 회신할 수 있는 행의 소켓마다 묻는다(행을 못 읽는 옛 길은 지금 창 하나).
   const repair: RepairBoard = { cards: [], failed: [] };
-  await collectRepairCards(
-    repairSources(sections, current()?.socket),
-    (socket) => rpcT(invoke("repair_approval_list", { socket }) as Promise<unknown>, T_REPAIR_LIST),
-    repair,
-  );
+  await collectRepairCards(repairStore, repairSources(listed, current()?.socket), repair);
   // 여기서는 '가장 새 갱신만'이 아니라 '이미 그린 것보다 낡지 않으면' 그린다 — 한 부서가 답하지 않는 동안 갱신이 상한(2초)보다 잦게 와도 목록이 비지 않는다.
   if (myGen < feedDrawnGen) return;
   feedDrawnGen = myGen;
@@ -7401,9 +7407,13 @@ async function refreshFeed() {
   for (const shownCard of repair.cards) {
     // 카드 하나씩 가둔다 — 한 부서의 이상한 카드가 이 목록 전체를 비우지 않는다.
     try {
-      box.appendChild(buildRepairCard(document, shownCard.card, Date.now(), (rid, d) => void decideRepair(rid, d, shownCard.socket), shownCard.label));
+      box.appendChild(
+        buildRepairCard(document, shownCard.card, Date.now(), (rid, d) => void decideRepair(rid, d, shownCard.socket), {
+          dept: shownCard.dept, clock: Date.now, onExpired: () => void refreshFeed(),
+        }),
+      );
     } catch (e) {
-      repair.failed.push({ label: shownCard.label ?? "이 창", error: `카드를 그리지 못했습니다: ${String(e)}` });
+      repair.failed.push({ label: shownCard.name ?? "이 창", error: `카드를 그리지 못했습니다: ${String(e)}` });
     }
   }
   for (const f of repair.failed) box.appendChild(repairUnreadableLine(document, f));
@@ -7778,7 +7788,7 @@ async function refreshFeed() {
     if (!sec.ok) {
       const down = document.createElement("div");
       down.className = "cc-empty";
-      down.textContent = "이 부서는 지금 응답이 없습니다 — 자동으로 다시 확인합니다" + (sec.replyable ? " (수리 승인 요청도 이때는 읽지 못합니다)" : "");
+      down.textContent = "이 부서는 지금 응답이 없습니다 — 자동으로 다시 확인합니다";
       box.appendChild(down);
       continue;
     }

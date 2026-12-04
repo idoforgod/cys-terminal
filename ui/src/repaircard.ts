@@ -15,6 +15,7 @@ export const REPAIR_CONFIRM_YES = "본인 확인 시작";
 export const REPAIR_CONFIRM_NO = "취소";
 export const REPAIR_WORKER_TEXT_HEADING = "워커가 쓴 설명(데몬이 확인한 사실이 아닙니다)";
 export const REPAIR_FACTS_HEADING = "데몬이 확인한 사실";
+export const REPAIR_EXPIRED_TEXT = "승인 시간이 지났습니다";
 export const REPAIR_TOAST_TITLE = "수리 최종 승인 요청 1건";
 export const REPAIR_TOAST_BODY = "Control Center 의 '승인 Feed' 탭에서 카드를 여세요 — 창은 저절로 뜨지 않습니다.";
 
@@ -56,16 +57,30 @@ function line(doc: Document, cls: string, text: string): HTMLElement {
   return d;
 }
 
-// ── 승인 요청은 데몬(부서)마다 따로 있다 — 목록은 가진 묶음마다 묻고, 부서 이름과 소켓은 묶음에서 온다(카드 글이 아니다) ──
+// ── 승인 요청은 데몬(부서)마다 따로 있다 — 회신할 수 있는 소켓마다 묻고, 그리는 것은 그 소켓의 가장 새 답이다 ──
 
-/** 승인 목록을 물어볼 곳 하나. socket 없음 = 본부. label 없음 = 묶음을 못 읽는 옛 길(부서 줄·실패 줄 없음). */
+/** `feed_list_all` 의 한 행(이름은 앱이 이미 푼 것) — `dept` 는 등록부 키, 본부는 null. */
+export interface RepairRow {
+  socket?: string;
+  label: string;
+  dept: string | null;
+  replyable: boolean;
+}
+/** 승인 목록을 물어볼 소켓 하나와 그 소켓을 갖는다는 행들. socket 없음 = 본부. rows 없음 = 행을 못 읽는 옛 길(부서 줄·실패 줄 없음). */
 export interface RepairSource {
   socket?: string;
-  label?: string;
+  rows?: { label: string; dept: string | null }[];
+}
+export interface RepairDept {
+  text: string;
+  verified: boolean;
 }
 /** 그릴 카드와 그 카드가 온 곳 — 단추는 이 소켓에 묶인다. */
-export interface RepairShown extends RepairSource {
+export interface RepairShown {
   card: RepairCard;
+  socket?: string;
+  name?: string;
+  dept?: RepairDept;
 }
 export interface RepairUnreadable {
   label: string;
@@ -76,45 +91,118 @@ export interface RepairBoard {
   failed: RepairUnreadable[];
 }
 
-/** 묻는 곳: 묶음이 있으면 방금 응답했고 회신할 수 있는 묶음(같은 소켓은 한 번), 없으면 지금 창 하나. */
-export function repairSources(
-  sections: readonly { socket?: string; label: string; ok: boolean; replyable: boolean }[] | null,
-  activeSocket: string | undefined,
-): RepairSource[] {
-  if (!sections) return [{ socket: activeSocket }];
-  const seen = new Set<string | undefined>();
-  const out: RepairSource[] = [];
-  for (const s of sections) {
-    if (!s.ok || !s.replyable || seen.has(s.socket)) continue;
-    seen.add(s.socket);
-    out.push({ socket: s.socket, label: s.label });
+/** 묻는 곳: 행이 있으면 앱이 회신할 수 있는 소켓마다 한 번(보통 목록을 읽었는지와 상관없다), 없으면 지금 창 하나. */
+export function repairSources(rows: readonly RepairRow[] | null, activeSocket: string | undefined): RepairSource[] {
+  if (!rows) return [{ socket: activeSocket }];
+  const bySocket = new Map<string | undefined, RepairSource>();
+  for (const r of rows) {
+    if (!r.replyable) continue;
+    const src = bySocket.get(r.socket) ?? { socket: r.socket, rows: [] };
+    src.rows!.push({ label: r.label, dept: r.dept });
+    bySocket.set(r.socket, src);
   }
-  return out;
+  return [...bySocket.values()];
 }
 
-/** 한꺼번에 묻고 묶음 순서로 `into` 에 모은다(부르는 쪽이 빈 판을 갖고 시작한다). 못 읽은 곳은 failed 에 — 다른 곳의 카드는 남는다.
- *  같은 request_id 는 처음 것만. */
+/**
+ * 부서 이름 줄. 레인 = 데몬이 답한 값(그 데몬의 소켓 경로를 한 줄로 편 것 · 본부는 "base"), 부서 규칙은 앱의
+ * `dept_name_from_socket` 과 같은 `cys-dept-<이름>`. 한 행만 그 소켓을 갖고 레인이 그 행의 부서를 말할 때만 확인된 것이다 —
+ * 아니면 목록의 이름과 답한 데몬을 **둘 다** 적는다(어느 한쪽을 확인된 것처럼 내놓지 않는다).
+ */
+export function repairDeptLine(
+  rows: readonly { label: string; dept: string | null }[],
+  lane: unknown,
+  names: ReadonlyMap<string, string>,
+): RepairDept {
+  const said = typeof lane === "string" ? lane : "";
+  const dept = said === "base" ? null : /(?:^|_)cys-dept-(.+?)(?:_cys\.sock)?$/.exec(said)?.[1];
+  if (rows.length === 1 && dept !== undefined && dept === rows[0].dept) return { text: `부서: ${rows[0].label}`, verified: true };
+  const answered = dept === null ? "본부" : dept !== undefined ? (names.get(dept) ?? dept) : said || "알 수 없음";
+  return { text: `부서 확인 안 됨 — 목록의 이름: ${rows.map((r) => r.label).join(", ")} · 답한 데몬: ${answered}`, verified: false };
+}
+
+type RepairOutcome = { lane: unknown; requests: unknown[] } | { error: string };
+/** 한 소켓의 읽기: 밀린 호출은 많아야 하나, `last` 는 마지막으로 끝난 호출의 답. */
+interface RepairSlot {
+  call?: { done: Promise<void>; startedAt: number; late: boolean; joined: boolean };
+  last?: RepairOutcome;
+}
+export interface RepairStore {
+  /** 목록 호출 하나. */
+  ask: (socket: string | null) => Promise<unknown>;
+  /** 상한 대기(넘기면 거절) — 호출은 취소되지 않는다. */
+  wait: (p: Promise<void>, ms: number) => Promise<void>;
+  limitMs: number;
+  /** 밀린 호출에 다른 갱신이 얹혔다가 끝났다 — 그 사이의 사건을 놓치지 않게 한 번 더 그린다. */
+  again: () => void;
+  slots: Map<string | undefined, RepairSlot>;
+}
+export function createRepairStore(o: Omit<RepairStore, "slots">): RepairStore {
+  return { ...o, slots: new Map() };
+}
+
+/** 이 갱신의 읽기: 밀린 호출이 없으면 시작하고 있으면 얹힌다. 그 호출이 **시작한 때부터** 상한까지만 기다린다. */
+async function readRepairs(store: RepairStore, socket: string | undefined): Promise<RepairSlot> {
+  let found = store.slots.get(socket);
+  if (!found) store.slots.set(socket, (found = {}));
+  const slot = found;
+  if (slot.call) slot.call.joined = true;
+  else {
+    const call = { done: Promise.resolve(), startedAt: Date.now(), late: false, joined: false };
+    slot.call = call;
+    const settle = (last: RepairOutcome) => {
+      slot.last = last;
+      slot.call = undefined;
+      if (call.joined) store.again();
+    };
+    call.done = new Promise<unknown>((resolve) => resolve(store.ask(socket ?? null))).then(
+      (v) => {
+        const r = v as { lane?: unknown; requests?: unknown } | null;
+        settle(Array.isArray(r?.requests) ? { lane: r.lane, requests: r.requests } : { error: "응답 형식이 다릅니다" });
+      },
+      (e) => settle({ error: String(e) }),
+    );
+  }
+  const call = slot.call!;
+  const left = call.startedAt + store.limitMs - Date.now();
+  if (left <= 0) call.late = true;
+  else
+    await store.wait(call.done, left).catch(() => {
+      call.late = true; // 실패는 아래에서 '읽지 못함' 한 줄로 보인다
+    });
+  return slot;
+}
+
+/** 소켓마다 한꺼번에 읽고 묶음 순서로 `into` 에 모은다(부르는 쪽이 빈 판을 갖고 시작한다). 못 읽은 곳은 failed 에 — 다른 곳의 카드는 남는다.
+ *  카드의 같음은 (소켓, request_id) 다. */
 export async function collectRepairCards(
+  store: RepairStore,
   sources: readonly RepairSource[],
-  ask: (socket: string | null) => Promise<unknown>,
   into: RepairBoard = { cards: [], failed: [] },
 ): Promise<RepairBoard> {
-  const answers = await Promise.allSettled(sources.map(async (s) => ask(s.socket ?? null)));
-  const { cards, failed } = into;
-  const seen = new Set<string>();
-  answers.forEach((a, i) => {
-    const { socket, label } = sources[i];
-    const requests = a.status === "fulfilled" ? (a.value as { requests?: unknown } | null)?.requests : undefined;
-    const list = Array.isArray(requests) ? (requests as (RepairCard | null)[]) : null;
-    let bad = list === null;
-    for (const card of list ?? []) {
+  const slots = await Promise.all(sources.map((s) => readRepairs(store, s.socket)));
+  const names = new Map<string, string>();
+  for (const s of sources) for (const r of s.rows ?? []) if (r.dept !== null) names.set(r.dept, r.label);
+  sources.forEach(({ socket, rows }, i) => {
+    const slot = slots[i];
+    // 상한을 넘긴 밀린 호출이 있으면 앞선 답은 낡았다 — 카드를 남기지 않는다.
+    const last = slot.call?.late ? undefined : slot.last;
+    const name = rows?.map((r) => r.label).join(", ");
+    const fail = (error: string) => {
+      if (name !== undefined) into.failed.push({ label: name, error });
+    };
+    if (!last) return fail("Error: rpc timeout");
+    if ("error" in last) return fail(last.error);
+    const seen = new Set<string>();
+    let bad = false;
+    for (const card of last.requests as (RepairCard | null)[]) {
       if (!card || typeof card.request_id !== "string") bad = true;
       else if (!seen.has(card.request_id)) {
         seen.add(card.request_id);
-        cards.push({ card, socket, label });
+        into.cards.push({ card, socket, name, dept: rows && repairDeptLine(rows, last.lane, names) });
       }
     }
-    if (bad && label !== undefined) failed.push({ label, error: a.status === "rejected" ? String(a.reason) : "응답 형식이 다릅니다" });
+    if (bad) fail("응답 형식이 다릅니다");
   });
   return into;
 }
@@ -133,14 +221,14 @@ export function buildRepairCard(
   card: RepairCard,
   nowMs: number,
   decide: (requestId: string, decision: "approve" | "reject") => void,
-  deptLabel?: string,
+  opts: { dept?: RepairDept; clock?: () => number; onExpired?: () => void } = {},
 ): HTMLElement {
   const box = doc.createElement("div");
   box.className = "cc-feed-item repair-card";
   box.dataset.requestId = card.request_id;
   const f = card.facts ?? {};
   box.appendChild(line(doc, "repair-card-title", `${REPAIR_CARD_TITLE} — ${card.repair} (${card.state_label ?? card.state})`));
-  if (deptLabel !== undefined) box.appendChild(line(doc, "repair-card-dept", `부서: ${deptLabel}`));
+  if (opts.dept) box.appendChild(line(doc, opts.dept.verified ? "repair-card-dept" : "repair-card-dept repair-card-warn", opts.dept.text));
   const facts = doc.createElement("div");
   facts.className = "repair-card-facts";
   facts.appendChild(line(doc, "repair-card-heading", REPAIR_FACTS_HEADING));
@@ -161,30 +249,41 @@ export function buildRepairCard(
   worker.appendChild(line(doc, "repair-card-worker-text", card.worker_text ?? ""));
   box.appendChild(worker);
   if (card.state !== "pending") return box;
+  // 시간이 지난 요청은 데몬이 받지 않는다 — 결정을 내놓지 않는다. 화면에 있는 동안 지날 수 있으니 누를 때마다 다시 본다.
+  const endMs = typeof card.expires_at === "number" ? card.expires_at * 1000 : undefined;
+  if (endMs !== undefined && nowMs >= endMs) {
+    box.appendChild(line(doc, "repair-card-expired", REPAIR_EXPIRED_TEXT));
+    return box;
+  }
+  const clock = opts.clock ?? (() => nowMs);
+  const live = (act: () => void) => () => {
+    if (endMs !== undefined && clock() >= endMs) opts.onExpired?.();
+    else act();
+  };
   const actions = doc.createElement("div");
   actions.className = "cc-feed-actions";
   const approve = doc.createElement("button");
   approve.textContent = REPAIR_APPROVE_LABEL;
   const reject = doc.createElement("button");
   reject.textContent = REPAIR_REJECT_LABEL;
-  reject.onclick = () => decide(card.request_id, "reject");
-  approve.onclick = () => {
+  reject.onclick = live(() => decide(card.request_id, "reject"));
+  approve.onclick = live(() => {
     // 한 번 더 확인 — 이 확인은 화면 안의 줄일 뿐 창을 띄우지 않는다
     actions.replaceChildren();
     actions.appendChild(line(doc, "repair-card-confirm", REPAIR_CONFIRM_TEXT));
     const yes = doc.createElement("button");
     yes.textContent = REPAIR_CONFIRM_YES;
-    yes.onclick = () => {
+    yes.onclick = live(() => {
       yes.disabled = true;
       decide(card.request_id, "approve");
-    };
+    });
     const no = doc.createElement("button");
     no.textContent = REPAIR_CONFIRM_NO;
     no.onclick = () => {
       actions.replaceChildren(approve, reject);
     };
     actions.append(yes, no);
-  };
+  });
   actions.append(approve, reject);
   box.appendChild(actions);
   return box;
