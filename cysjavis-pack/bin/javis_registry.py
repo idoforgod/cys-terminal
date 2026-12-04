@@ -26,10 +26,12 @@ APPBUILD_SKILLS 등 하드코딩 목록 + MEMORY.md 손편집)은 인덱스 부�
 
 import argparse
 import contextlib
+import hashlib
 import io
 import json
 import os
 import re
+import stat
 import sys
 import tempfile
 import time
@@ -232,10 +234,74 @@ def skill_dirs(skills_root):
     return out
 
 
+RETIRED_LIST = "retired-files.json"
+INSTALL_MANIFEST = ".install-manifest.json"
+RETIRED_READ_CAP = 64 * 1024 * 1024
+
+
+def _read_plain(path):
+    """Bytes of a regular file, read without following a link or blocking; None for anything else."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        if os.path.islink(path):
+            return None
+        fd = os.open(path, flags)
+        with os.fdopen(fd, "rb") as fh:
+            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                return None
+            data = fh.read(RETIRED_READ_CAP + 1)
+    except (OSError, TypeError):
+        return None
+    return data if data is not None and len(data) <= RETIRED_READ_CAP else None
+
+
+def _list_key(rel):
+    r = rel.replace("\\", "/")
+    while r.startswith("./"):
+        r = r[2:]
+    return r.lstrip("/").upper().lower()
+
+
+def retired_hidden(pack_dir, rel):
+    """0.15.4 U1: the python copy of cys::pack::RetiredView::hides - one case table holds both (src/pack.rs).
+    True only when the list on disk is the one the install wrote (its sha256 is in the install manifest), `rel` is a
+    row of it and no longer a shipped path, and the file there is byte for byte a released one. Anything unreadable
+    hides nothing. (Ownership and the compiled lists are fenced when the list is generated.)"""
+    raw = _read_plain(os.path.join(pack_dir, RETIRED_LIST))
+    meta = _read_plain(os.path.join(pack_dir, INSTALL_MANIFEST))
+    if raw is None or meta is None:
+        return False
+    try:
+        manifest = json.loads(meta.decode("utf-8"))
+        doc = json.loads(raw.decode("utf-8"))
+        if manifest.get(RETIRED_LIST) != hashlib.sha256(raw).hexdigest() or doc.get("schema") != 1:
+            return False
+        stock = doc["files"].get(rel)
+        if stock is None or _list_key(rel) in {_list_key(k) for k in manifest}:
+            return False
+    except (ValueError, KeyError, AttributeError, TypeError):
+        return False
+    path = pack_dir
+    for part in rel.split("/"):
+        if part in ("", ".", ".."):
+            return False
+        path = os.path.join(path, part)
+        if os.path.islink(path):
+            return False
+    live = _read_plain(path)
+    return live is not None and hashlib.sha256(live).hexdigest() in stock
+
+
+def visible_skill_dirs(pack_dir):
+    """skill_dirs of the pack, without the skills the installed version retired."""
+    return [n for n in skill_dirs(os.path.join(pack_dir, "skills"))
+            if not retired_hidden(pack_dir, "skills/%s/SKILL.md" % n)]
+
+
 def build_catalog(pack_dir):
     """skills 트리 → 카탈로그 dict(결정론·정렬). 점수 위반 frontmatter는 problems로 보고."""
     skills_root = os.path.join(pack_dir, "skills")
-    names = skill_dirs(skills_root)
+    names = visible_skill_dirs(pack_dir)
     name_set = set(names)
     mem_slugs = memory_slugs(pack_dir)
 

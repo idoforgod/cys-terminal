@@ -5401,6 +5401,10 @@ fn learn_scan(dir: &std::path::Path, dirs_mode: bool, week_ago: f64) -> (u64, u6
         if dirs_mode != is_dir {
             continue;
         }
+        // 0.15.4 U1 (B15): a folder without SKILL.md is no skill (what a retired one leaves behind)
+        if dirs_mode && !p.join("SKILL.md").is_file() {
+            continue;
+        }
         if !dirs_mode && p.extension().map(|x| x != "md").unwrap_or(true) {
             continue;
         }

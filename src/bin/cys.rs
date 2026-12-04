@@ -8323,9 +8323,16 @@ fn run_skill(action: SkillAction) -> i32 {
             }
             // ① 오버레이 shadowing: 팩 스킬 위에 ~/.cys/local/skills 동명 스킬이 이긴다(업데이트 불가침).
             let mut merged: std::collections::BTreeMap<String, (String, bool)> = Default::default();
+            // 0.15.4 U1: a stock skill this version retired is not listed (the pack's own folder only)
+            let pack_dir = cys::pack::pack_dir();
+            let retired = cys::pack::RetiredView::load(&pack_dir).ok();
             for (root, local) in [(skills_dir.clone(), false), (cys::pack::local_dir().join("skills"), true)] {
                 let Ok(entries) = std::fs::read_dir(&root) else { continue };
                 for entry in entries.flatten() {
+                    let rel = format!("skills/{}/SKILL.md", entry.file_name().to_string_lossy());
+                    if !local && retired.as_ref().is_some_and(|v| v.hides(&pack_dir, &rel)) {
+                        continue;
+                    }
                     let Ok(content) = std::fs::read_to_string(entry.path().join("SKILL.md")) else {
                         continue;
                     };
@@ -8356,7 +8363,12 @@ fn run_skill(action: SkillAction) -> i32 {
             }
             // ① 오버레이 우선(local shadowing) → 팩 폴백.
             let local = cys::pack::local_dir().join("skills").join(&name).join("SKILL.md");
-            let path = if local.exists() { local } else { skills_dir.join(&name).join("SKILL.md") };
+            let from_pack = !local.exists();
+            let path = if from_pack { skills_dir.join(&name).join("SKILL.md") } else { local };
+            // 0.15.4 U1: a stock skill this version retired does not resolve
+            if from_pack && cys::pack::retired_hidden(&cys::pack::pack_dir(), &format!("skills/{name}/SKILL.md")) {
+                return Err(format!("no skill '{name}' (retired by this version)"));
+            }
             let content = std::fs::read_to_string(&path)
                 .map_err(|_| format!("no skill '{name}' ({})", path.display()))?;
             println!("{content}");
@@ -11400,9 +11412,88 @@ fn diag_pack_drift(ctx: &DoctorCtx) -> DiagItem {
     diag_pack_drift_with(ctx, &cys::pack::UpdateSources::for_live_pack(&ctx.pack_dir))
 }
 
-/// 0.15.4 U1 (DESIGN 9.5): what the retire pass holds, kept, or could not move. Read only.
-fn diag_retired(_ctx: &DoctorCtx) -> DiagItem {
-    DiagItem { name: "retired-files", status: DiagStatus::Ok, detail: String::new(), action: String::new() }
+/// 0.15.4 U1 (DESIGN 9.5): what the retire pass holds, kept, or could not move. Read only. The held folder is walked
+/// itself, so a user's copy is found whatever the list says; only a proven released copy is called safe to remove.
+fn diag_retired(ctx: &DoctorCtx) -> DiagItem {
+    use cys::pack::{retired_state, RetiredState, RetiredView, RETIRED_DIR};
+    let root = &ctx.pack_dir;
+    let held_root = root.join(RETIRED_DIR);
+    let view = RetiredView::load(root);
+    let mut lines: Vec<String> = Vec::new();
+    let mut warn = false;
+
+    let mut under: Vec<(std::path::PathBuf, u64)> = Vec::new();
+    let mut stack = vec![held_root.clone()];
+    while let Some(d) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&d) else { continue };
+        for e in entries.flatten() {
+            // `file_type` of a directory entry does not follow a link
+            let Ok(kind) = e.file_type() else { continue };
+            if kind.is_dir() {
+                stack.push(e.path());
+            } else {
+                under.push((e.path(), e.metadata().map_or(0, |m| m.len())));
+            }
+        }
+    }
+    under.sort();
+    let (mut held, mut held_bytes) = (0usize, 0u64);
+    let mut yours: Vec<String> = Vec::new();
+    for (path, len) in &under {
+        let Ok(rest) = path.strip_prefix(&held_root) else { continue };
+        let rel = rest.to_string_lossy().replace('\\', "/");
+        let named = rel.strip_prefix(".pristine/").unwrap_or(&rel);
+        // `<rel>.1` .. `<rel>.9` are the later held names of `<rel>`
+        let unnumbered = named.rsplit_once('.').filter(|(_, n)| n.len() == 1 && *n >= "1" && *n <= "9").map(|(a, _)| a);
+        let stock = view.as_ref().ok().and_then(|v| v.rows().get(named).or_else(|| unnumbered.and_then(|a| v.rows().get(a))));
+        if stock.is_some_and(|hashes| retired_state(&held_root, &rel, hashes) == RetiredState::Stock) {
+            held += 1;
+            held_bytes += len;
+        } else {
+            yours.push(format!("your copy at {}", path.display()));
+        }
+    }
+    if held > 0 {
+        lines.push(format!("held: {held} files, {held_bytes} bytes, safe to remove by hand"));
+    }
+    warn |= !yours.is_empty();
+    lines.extend(yours);
+
+    match &view {
+        Ok(v) => {
+            for (rel, hashes) in v.rows().iter().filter(|(rel, _)| v.is_retired(rel)) {
+                match retired_state(root, rel, hashes) {
+                    RetiredState::Absent => {}
+                    RetiredState::Stock => {
+                        warn = true;
+                        lines.push(format!("waiting: {rel} could not be moved - hidden, tried again at the next install"));
+                    }
+                    RetiredState::Edited => lines.push(format!("kept: {rel} is retired but you edited it - it stays in use")),
+                    RetiredState::NotOurs => lines.push(format!("left: {rel} is retired - a link or folder of yours is there")),
+                    RetiredState::Unreadable(why) => {
+                        warn = true;
+                        lines.push(format!("not read: {rel} ({why}) - left as it is, nothing hidden for it"));
+                    }
+                }
+            }
+        }
+        // a pack that carries no list at all has nothing retired; anything else is said
+        Err(why) => {
+            if root.join(cys::pack::RETIRED_LIST_FILE).exists() {
+                warn = true;
+                lines.push(format!("nothing is hidden: {why}"));
+            }
+        }
+    }
+    if lines.is_empty() {
+        lines.push("no retired file here".into());
+    }
+    DiagItem {
+        name: "retired-files",
+        status: if warn { DiagStatus::Warn } else { DiagStatus::Ok },
+        detail: lines.join("; "),
+        action: String::new(),
+    }
 }
 
 /// [`diag_pack_drift`] 의 입력원 주입판 — 그 레인의 묘비(수리가 기록한 파일 삭제 · 생명줄 제외)를 본다.
@@ -11591,6 +11682,8 @@ fn run_doctor_diagnostics(ctx: &DoctorCtx, fix: bool) -> Vec<DiagItem> {
         diag_install_manifest(ctx),
         // ★T4: 팩 드리프트 관측(읽기 전용 · --fix 무관 — pack 본체 불가침).
         diag_pack_drift(ctx),
+        // 0.15.4 U1: retired files - held, kept, waiting (read only)
+        diag_retired(ctx),
         diag_hook(ctx, fix),
         diag_dept_hook_residue(ctx, fix),
         diag_dept_awakening_seed(ctx),
@@ -16145,10 +16238,15 @@ fn compose_directive(role: &str) -> Result<String, String> {
     }
     // 스킬 색인(표지) 동봉 — 본문은 필요 시 `cys skill show <name>`으로 점진 로드.
     // ① 오버레이: ~/.cys/local/skills 가 동명 팩 스킬을 shadowing(업데이트 불가침 사용자 커스텀).
-    let scan_skills = |root: &std::path::Path| -> Vec<(String, String)> {
+    // 0.15.4 U1: `retired` = the pack's view, given for the pack's own folder only
+    let scan_skills = |root: &std::path::Path, retired: Option<&cys::pack::RetiredView>| -> Vec<(String, String)> {
         let mut out = Vec::new();
         if let Ok(entries) = std::fs::read_dir(root) {
             for entry in entries.flatten() {
+                let rel = format!("skills/{}/SKILL.md", entry.file_name().to_string_lossy());
+                if root.parent().zip(retired).is_some_and(|(pack, v)| v.hides(pack, &rel)) {
+                    continue;
+                }
                 if let Ok(content) = std::fs::read_to_string(entry.path().join("SKILL.md")) {
                     let (mut name, mut desc) = (String::new(), String::new());
                     for line in content.lines().take(10) {
@@ -16167,10 +16265,10 @@ fn compose_directive(role: &str) -> Result<String, String> {
         out
     };
     let mut skill_index: std::collections::BTreeMap<String, (String, bool)> = Default::default();
-    for (name, desc) in scan_skills(&dir.join("skills")) {
+    for (name, desc) in scan_skills(&dir.join("skills"), cys::pack::RetiredView::load(&dir).ok().as_ref()) {
         skill_index.insert(name, (desc, false));
     }
-    for (name, desc) in scan_skills(&cys::pack::local_dir().join("skills")) {
+    for (name, desc) in scan_skills(&cys::pack::local_dir().join("skills"), None) {
         skill_index.insert(name, (desc, true)); // 동명 → local 이 이긴다(shadowing)
     }
     if !skill_index.is_empty() {
@@ -27865,8 +27963,8 @@ fn pack_plan_sections(plan: &cys::pack::InstallPlan) -> Vec<(&'static str, &[Str
             "고친 지침에서 출시본과 바이트까지 같은 줄만 새 줄로(백업 <파일>.pre-line-swap-<UTC> 먼저) — 고친 줄·없는 줄은 그대로, 본부 좌석에 한 번 알림",
         ),
         ("🔒 보존", &plan.keep_user, "user-owned 수정본 — 건드리지 않음"),
-        ("🗑 정리(폐기 파일)", &plan.prune_delete, "임베드에서 제거된 비수정 파일"),
-        ("🗑→🔒 폐기지만 보존", &plan.prune_keep_modified, "수정본이라 삭제하지 않음"),
+        ("📦 은퇴 파일 보관(.retired/ 로 옮김)", &plan.prune_delete, "출시본 그대로인 은퇴 파일 — 지우지 않고 .retired/ 에 둠"),
+        ("📦→🔒 은퇴했지만 남김", &plan.prune_keep_modified, "수정본 — 그대로 두고 계속 씀"),
     ]
 }
 
@@ -29346,8 +29444,14 @@ fn skills_overlay_shadowing_notice(rel: &str) -> Option<String> {
 }
 
 /// 0.15.4 U1 (DESIGN 9.1 R7): why `verb` refuses `rel` - the installed version retired it.
-fn retired_verb_refusal(_dir: &std::path::Path, _rel: &str, _verb: &str) -> Option<String> {
-    None
+fn retired_verb_refusal(dir: &std::path::Path, rel: &str, verb: &str) -> Option<String> {
+    cys::pack::RetiredView::load(dir).ok().filter(|view| view.is_retired(rel)).map(|_| {
+        format!(
+            "⛔ 거부: {rel} 은 설치된 판에서 은퇴한 파일입니다 — {verb} 로 되살리지 않습니다(되살려도 다음 설치가 다시 옮깁니다). \
+             옮겨 둔 사본은 {}/{rel} 에 있습니다(없으면 옮긴 적이 없는 것입니다). 아무것도 바꾸지 않았습니다.",
+            cys::pack::RETIRED_DIR
+        )
+    })
 }
 
 /// ★0.15.0 M11 차: 되살리기 모의 판정의 결과 — `pack-adopt` 목록(주인에게 한 번 보이는 예전 `.user` 목록)과
@@ -29432,6 +29536,10 @@ fn adopt_list_line(
     rel: &str,
     sources: &cys::pack::UpdateSources,
 ) -> (String, Option<&'static str>) {
+    // 0.15.4 U1: a retired path is skipped by the list and by `--all`
+    if retired_verb_refusal(dir, rel, "cys pack-adopt").is_some() {
+        return ("제외 — 설치된 판에서 은퇴한 파일(되살리지 않음)".into(), Some("retired"));
+    }
     // ★T2f(RULINGS BO2): 목록 · `--all` 건너뛰기의 술어 호출 — 내장 여부·소유권보다 먼저.
     if sources.is_listed(rel) {
         return (
@@ -29477,6 +29585,10 @@ fn adopt_one(
     // ★T2f(RULINGS BO2 · BV3): 정규형이 아닌 철자·링크를 거친 경로는 무엇보다 먼저 거부(같은 파일을 여는 다른 철자나
     // 링크가 목록 대조를 돌아가지 않게).
     pack_rel_gate(dir, rel)?;
+    // 0.15.4 U1: a path this version retired is not brought back (the source is not read, nothing is written)
+    if let Some(refusal) = retired_verb_refusal(dir, rel, "cys pack-adopt") {
+        return Err(refusal);
+    }
     // ① 소스 결정 — read_to_string 실패(비UTF-8·부재) = 거부(수동 복구 안내).
     let (src_label, src_path) = match from {
         Some(p) => (p.to_string(), std::path::PathBuf::from(p)),
@@ -30771,6 +30883,11 @@ fn run_pack_rollback_with(
         eprintln!("{e}");
         return 1;
     }
+    // 0.15.4 U1: a single-file restore of a retired path would be hidden at once and moved again - refused
+    if let Some(refusal) = retired_verb_refusal(&dir, &rel, "cys pack-rollback") {
+        eprintln!("{refusal}");
+        return 1;
+    }
     // ★A12 승격 가드 — 롤백 '도구' 자체가 승격 파괴 벡터(R2 치명 분류): 승격 중 MASTER 후진 거부.
     if let Some(msg) = ceo_vendor_overwrite_rejection(&dir, &rel, force_vendor, CeoGuardVerb::Rollback) {
         eprintln!("{msg}");
@@ -31139,6 +31256,8 @@ fn run_doctor_custom_report() -> i32 {
     // ④ 팩 안 비임베드 자작 파일(생존 보증 대상) — 임베드·관리 파일 제외.
     let embedded: std::collections::HashSet<&str> =
         cys::pack::PACK_ALL.iter().map(|(r, _)| *r).collect();
+    // 0.15.4 U1: a retired stock file still at its name is not the user's own file
+    let retired = cys::pack::RetiredView::load(&dir).ok();
     let mut customs: Vec<String> = Vec::new();
     let mut stack2 = vec![dir.clone()];
     while let Some(d) = stack2.pop() {
@@ -31159,6 +31278,7 @@ fn run_doctor_custom_report() -> i32 {
                 || rel.contains(".user.prev-") // ★T5: heal 세대 보존 사이드카 — 자작 아님(관리 파일)
                 || rel.starts_with("memory/") || rel.starts_with("round/")
                 || embedded.contains(rel.as_str())
+                || retired.as_ref().is_some_and(|v| v.hides(&dir, &rel))
             {
                 continue;
             }
@@ -45792,7 +45912,8 @@ mod tests {
     fn doctor_lists_a_user_copy_in_retired_with_its_path() {
         let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (td, _env) = u1_bin_pack("u1doc", None);
-        let held = td.join(cys::pack::RETIRED_DIR).join(U1_REL);
+        // one component at a time: the printed path must read the same on Windows
+        let held = td.join(cys::pack::RETIRED_DIR).join("skills").join("u1-gone").join("SKILL.md");
         std::fs::create_dir_all(held.parent().unwrap()).unwrap();
         std::fs::write(&held, U1_STOCK).unwrap();
         let mine = held.with_file_name("SKILL.md.1");

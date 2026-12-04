@@ -5728,14 +5728,14 @@ fn retire_candidates<'r>(
     scope: PackScope,
 ) -> Vec<(&'r String, &'r Vec<String>)> {
     let incoming: std::collections::HashSet<String> = items.iter().map(|(rel, _)| list_key(rel)).collect();
-    rows.iter()
-        .filter(|(rel, _)| {
-            rel_parts(rel).is_ok_and(|p| !p.iter().any(|c| c.starts_with('.')))
-                && !incoming.contains(&list_key(rel))
-                && ownership_scoped(rel, scope) == Ownership::System
-                && !listed_in_compiled_lists(rel)
-        })
-        .collect()
+    rows.iter().filter(|(rel, _)| !incoming.contains(&list_key(rel)) && retirable_path(rel, scope)).collect()
+}
+
+/// A path the pass and the readers may treat as retired: System-owned, outside the compiled lists and every dot folder.
+fn retirable_path(rel: &str, scope: PackScope) -> bool {
+    rel_parts(rel).is_ok_and(|p| !p.iter().any(|c| c.starts_with('.')))
+        && ownership_scoped(rel, scope) == Ownership::System
+        && !listed_in_compiled_lists(rel)
 }
 
 /// Classify `live_rel`; when it is stock, move it to the first free held name `.retired/<live_rel>[.1 .. .9]`, read it
@@ -5803,22 +5803,45 @@ fn retire_pass(dir: &Path, items: &[(&str, &str)], scope: PackScope) {
 /// 0.15.4 U1 unit E (DESIGN 9.1 R5): what the pack's readers hide and refuse, read once from the pack itself. For
 /// hiding, reporting and refusing only - the pass takes its authority from the incoming items, never from here.
 #[derive(Debug)]
-pub struct RetiredView {}
+pub struct RetiredView {
+    rows: RetiredRows,
+    /// folded keys of the install manifest: a veto only, never positive evidence
+    shipped: std::collections::HashSet<String>,
+    scope: PackScope,
+}
 
 impl RetiredView {
-    /// `Err` = why nothing is hidden for this pack.
-    pub fn load(_root: &Path) -> Result<RetiredView, String> {
-        Err("not built yet".into())
+    /// `Err` = why nothing is hidden for this pack. The list on disk is bound to the install by content: its sha256
+    /// is the one the install manifest records for it (a deviation from DESIGN 9.1 R5's `generation` field).
+    pub fn load(root: &Path) -> Result<RetiredView, String> {
+        let list = read_start_meta(&root.join(RETIRED_LIST_FILE)).text().ok_or("the retired list is missing or unreadable")?;
+        let (manifest, corrupt) = load_manifest_state(root);
+        if corrupt {
+            return Err("the install manifest is unreadable".into());
+        }
+        if manifest.get(RETIRED_LIST_FILE) != Some(&content_hash(&list)) {
+            return Err("the retired list is not the one the install wrote".into());
+        }
+        Ok(RetiredView {
+            rows: parse_retired_list(&list)?,
+            shipped: manifest.keys().map(|k| list_key(k)).collect(),
+            scope: pack_scope_of(root),
+        })
     }
 
-    /// `rel` was retired by the installed version.
-    pub fn is_retired(&self, _rel: &str) -> bool {
-        false
+    /// `rel` was retired by the installed version (whatever is on disk there now).
+    pub fn is_retired(&self, rel: &str) -> bool {
+        self.rows.contains_key(rel) && retirable_path(rel, self.scope) && !self.shipped.contains(&list_key(rel))
     }
 
-    /// The one hiding predicate.
-    pub fn hides(&self, _root: &Path, _rel: &str) -> bool {
-        false
+    /// The one hiding predicate: retired, and the file there is byte for byte a released one.
+    pub fn hides(&self, root: &Path, rel: &str) -> bool {
+        self.is_retired(rel) && matches!(retired_state(root, rel, &self.rows[rel]), RetiredState::Stock)
+    }
+
+    /// The rows the installed list carries, with their released hashes (the doctor's report).
+    pub fn rows(&self) -> &RetiredRows {
+        &self.rows
     }
 }
 
