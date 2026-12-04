@@ -244,5 +244,101 @@ class Generator(unittest.TestCase):
         self.assertIn("REFUSED", r.stdout + r.stderr)
 
 
+RETIRED_REL = os.path.join("cysjavis-pack", "retired-files.json")
+
+
+class RetiredList(unittest.TestCase):
+    """0.15.4 U1 unit A (DESIGN section 9, R2): the generator also writes cysjavis-pack/retired-files.json - for every
+    path that a release of the window shipped and the pack no longer has, the sha256 of its content in each release
+    where it existed. It is the only authority the retire pass moves a file on, so a stale list must turn `--check` red."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="gen-retired-")
+        self.repo = Repo(os.path.join(self.tmp, "repo"))
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def retired(self):
+        import json
+        with open(os.path.join(self.repo.root, RETIRED_REL), encoding="utf-8") as f:
+            return json.load(f)
+
+    def remove(self, rel):
+        self.repo.git("rm", "-q", "cysjavis-pack/" + rel)
+        self.repo.git("commit", "-q", "-m", "retire " + rel)
+
+    def history(self):
+        """t1 ships F (F1) · t2 ships F changed (F2) · HEAD: F removed. `keep.py` stays; `old.py` left before the window."""
+        r = self.repo
+        r.commit({"skills/f/SKILL.md": "F0", "bin/old.py": "O", "bin/keep.py": "K"}, tag="v0.13.9")
+        self.remove("bin/old.py")
+        r.commit({"skills/f/SKILL.md": "F1", "tests/t.py": "T", ".hidden": "H"}, tag="v0.14.0")
+        r.commit({"skills/f/SKILL.md": "F2"}, tag="v0.15.0")
+        self.remove("skills/f/SKILL.md")
+        self.remove("tests/t.py")
+        self.remove(".hidden")
+
+    def test_a_retired_path_has_every_release_hash_and_nothing_else_is_listed(self):
+        self.history()
+        rc, out = self.repo.gen()
+        self.assertEqual(rc, 0, out)
+        doc = self.retired()
+        self.assertEqual(doc.get("schema"), 1, doc)
+        self.assertEqual(doc.get("window_floor"), "0.14.0", doc)
+        self.assertEqual(doc.get("files"), {"skills/f/SKILL.md": [sha("F1"), sha("F2")]},
+                         "only the path retired inside the window, with both release hashes, in tag order; "
+                         "a shipped path, a path gone before the window and build.rs-excluded paths have no row")
+
+    def test_check_is_stale_until_the_list_is_regenerated(self):
+        r = self.repo
+        r.commit({"bin/a.py": "A1", "bin/b.py": "B1"}, tag="v0.14.0")
+        r.commit({"bin/a.py": "A2"})
+        self.assertEqual(r.gen()[0], 0)
+        rc, out = r.gen("--check")
+        self.assertEqual(rc, 0, out)                      # control: fresh, nothing retired
+        self.assertEqual(self.retired().get("files"), {})
+        self.remove("bin/b.py")                           # the planted change: one path leaves the pack
+        rc, out = r.gen("--check")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("retired-files.json", out)
+        self.assertIn("bin/b.py", out, "the hint names the missing row")
+        self.assertEqual(r.gen()[0], 0)
+        rc, out = r.gen("--check")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.retired().get("files"), {"bin/b.py": [sha("B1")]})
+
+    def test_check_with_no_committed_list_is_stale(self):
+        r = self.repo
+        r.commit({"bin/a.py": "A1"}, tag="v0.14.0")
+        r.commit({"bin/a.py": "A2"})
+        self.assertEqual(r.gen()[0], 0)
+        os.unlink(os.path.join(r.root, RETIRED_REL))
+        rc, out = r.gen("--check")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("retired-files.json", out)
+
+    def test_a_path_that_came_back_is_not_retired(self):
+        r = self.repo
+        r.commit({"bin/a.py": "A1", "bin/k.py": "K"}, tag="v0.14.0")
+        self.remove("bin/a.py")
+        r.commit({"bin/k.py": "K2"}, tag="v0.15.0")
+        r.commit({"bin/a.py": "A3"})                      # shipped again at HEAD
+        self.assertEqual(r.gen()[0], 0)
+        self.assertEqual(self.retired().get("files"), {})
+
+    def test_the_real_tree_lists_the_six_paths_retired_in_0_15_3(self):
+        import json
+        real = os.path.normpath(os.path.join(HERE, "..", "..", RETIRED_REL))
+        self.assertTrue(os.path.isfile(real), "cysjavis-pack/retired-files.json is not in the tree")
+        with open(real, encoding="utf-8") as f:
+            files = json.load(f)["files"]
+        for name in ("heygen-avatar-render-api", "heygen-avatar-render-gate", "heygen-avatar-render",
+                     "voice-clone-elevenlabs-chunk", "voice-clone-elevenlabs-synth-qc", "voice-clone-elevenlabs"):
+            rel = "skills/%s/SKILL.md" % name
+            self.assertIn(rel, files)
+            self.assertTrue(files[rel] and all(re.fullmatch(r"[0-9a-f]{64}", h) for h in files[rel]), files[rel])
+
+
 if __name__ == "__main__":
     unittest.main()

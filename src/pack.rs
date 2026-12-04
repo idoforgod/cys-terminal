@@ -10341,6 +10341,33 @@ pub(crate) static PACK_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(()
 mod tests {
     use super::*;
 
+    // ───────────────────────── 0.15.4 U1 (retired files) ─────────────────────────
+    /// Unit A (DESIGN section 9, R8): the retired list is an embedded pack item, and no path of the compiled lists
+    /// (boot-critical, protection) may be retired - such a path has to be shipped. The probation fallback reads the
+    /// manifest for a boot-critical path, so a retired one would lose its installed-bytes evidence.
+    #[test]
+    fn no_compiled_list_path_can_be_retired() {
+        let (_, text) = PACK_ALL
+            .iter()
+            .find(|(rel, _)| *rel == "retired-files.json")
+            .expect("retired-files.json is an embedded pack item");
+        let doc: serde_json::Value = serde_json::from_str(text).expect("the retired list parses");
+        assert_eq!(doc["schema"], 1);
+        let files = doc["files"].as_object().expect("files is an object");
+        // positive control: the six skills retired in 0.15.3 are rows, so an empty list cannot pass this test
+        assert!(files.contains_key("skills/heygen-avatar-render/SKILL.md"), "the 0.15.3 retirements are listed");
+        for (rel, hashes) in files {
+            assert!(!listed_in_compiled_lists(rel), "a compiled-list path is in the retired list: {rel}");
+            assert!(PACK_ALL.iter().all(|(r, _)| r != rel), "a shipped path is in the retired list: {rel}");
+            let hs = hashes.as_array().expect("hash list");
+            assert!(!hs.is_empty() && hs.iter().all(|h| h.as_str().is_some_and(|h| h.len() == 64)), "{rel}");
+        }
+        let shipped: std::collections::HashSet<&str> = PACK_ALL.iter().map(|(r, _)| *r).collect();
+        for e in crate::repair::boot_critical::entries().iter().chain(crate::repair::boot_critical::protection_entries()) {
+            assert!(shipped.contains(e.rel), "a compiled-list path is not shipped: {}", e.rel);
+        }
+    }
+
     // ───────────────────────── C-07 (0.14.55 · P3) ─────────────────────────
     /// C-07 낡은 항목 판정의 **여섯 분기 전부**. 표를 주입하므로 `Repaired` 도 밟는다.
     #[test]
