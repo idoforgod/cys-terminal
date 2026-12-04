@@ -24448,6 +24448,182 @@ mod m11_tests {
         assert_eq!(u1_bytes(&rig2.0).as_deref(), Some(U1_STOCK.as_bytes()), "the file stays at its name");
         assert_eq!(std::fs::read_dir(&rig2.1).unwrap().count(), 0, "nothing was brought into the junction's target");
     }
+
+    // ───────────────────────── 0.15.4 U1 unit C: the signed update (DESIGN 9.6 C) ─────────────────────────
+    /// The pre-state of a signed update on this rig: the env names the rig's pack, version 1.0.0, `files` on disk and
+    /// in the manifest (the older release's record). Keep the guards alive as long as the rig.
+    fn u1_signed_prestate(rig: &Rig, files: &[(&str, &str)]) -> (EnvGuard, EnvGuard) {
+        let env = (EnvGuard::set(ENV_PACK_DIR, &rig.pack), EnvGuard::set(ENV_CONFIG_DIR, rig.base.join("cfg")));
+        std::fs::write(rig.pack.join(PACK_VERSION_FILE), "1.0.0").unwrap();
+        for (rel, content) in files {
+            rig.write(rel, content.as_bytes());
+        }
+        rig.manifest(files);
+        env
+    }
+
+    fn u1_signed(version: &str, list: &str, step: &mut dyn FnMut(TxStep) -> bool) -> Result<(usize, usize, bool), String> {
+        let state = PackState { channel: "free".into(), base_version: version.into(), pro_revision: 0 };
+        let items: [(&str, &str); 2] = [U1_KEEP, (RETIRED_LIST_FILE, list)];
+        apply_pack_transactional_steps(&items, version, &state, None, || Ok(()), step)
+    }
+
+    /// The signed update retires a listed stock file, and only after its commit (nothing moves at any earlier step).
+    #[test]
+    fn a_signed_update_moves_a_listed_stock_file_after_the_commit() {
+        let rig = Rig::new("u1-c-signed");
+        let _env = u1_signed_prestate(&rig, &[(U1_REL, U1_STOCK)]);
+        let list = u1_list(&[(U1_REL, &[U1_STOCK])]);
+        let live = rig.pack.join(U1_REL);
+        let mut seen: Vec<(TxStep, bool)> = Vec::new();
+        u1_signed("2.0.0", &list, &mut |s| {
+            if matches!(s, TxStep::Installed | TxStep::Committed | TxStep::PostCommitted) {
+                seen.push((s, u1_bytes(&live).is_some()));
+            }
+            true
+        })
+        .expect("the signed update");
+        assert_eq!(
+            seen,
+            [(TxStep::Installed, true), (TxStep::Committed, true), (TxStep::PostCommitted, true)],
+            "the file is at its name through the commit"
+        );
+        assert!(std::fs::symlink_metadata(&live).is_err(), "the stock file left its name");
+        assert_eq!(u1_bytes(&u1_held(&rig, U1_REL)).as_deref(), Some(U1_STOCK.as_bytes()), "and is held");
+    }
+
+    /// H4: a save on a retired file survives a signed update that stops at any step before its commit and is rolled
+    /// back. Control: the same update, uninterrupted, retires the stock file.
+    #[test]
+    fn rollback_after_a_save_on_a_retired_file_keeps_the_save() {
+        let list = u1_list(&[(U1_REL, &[U1_STOCK])]);
+        for stop in [
+            TxStep::Recovered,
+            TxStep::Prepared,
+            TxStep::Admitted,
+            TxStep::BackedUp,
+            TxStep::Journaled,
+            TxStep::Installed,
+            TxStep::StateWritten,
+            TxStep::VersionWritten,
+        ] {
+            let rig = Rig::new(&format!("u1-c-rb-{stop:?}"));
+            let _env = u1_signed_prestate(&rig, &[(U1_REL, U1_STOCK)]);
+            let live = rig.pack.join(U1_REL);
+            let r = u1_signed("2.0.0", &list, &mut |s| {
+                if s == stop {
+                    std::fs::write(&live, "USER SAVE").unwrap();
+                    return false;
+                }
+                true
+            });
+            assert!(r.is_err(), "{stop:?}: stopped before the commit: {r:?}");
+            super::tests::t9_writers_gone();
+            recover_pack_journal().expect("recovery");
+            assert_eq!(rig.read(U1_REL).as_deref(), Some("USER SAVE"), "{stop:?}: the save is at its name");
+            assert!(std::fs::symlink_metadata(rig.pack.join(RETIRED_DIR)).is_err(), "{stop:?}: nothing was held");
+        }
+        let rig = Rig::new("u1-c-rb-control");
+        let _env = u1_signed_prestate(&rig, &[(U1_REL, U1_STOCK)]);
+        u1_signed("2.0.0", &list, &mut |_| true).expect("control: uninterrupted");
+        assert_eq!(u1_bytes(&u1_held(&rig, U1_REL)).as_deref(), Some(U1_STOCK.as_bytes()), "control: it retires");
+    }
+
+    /// A move the pass cannot make fails nothing: the commit stands, the journal is settled, the file is named.
+    #[cfg(unix)]
+    #[test]
+    fn post_commit_pass_failure_keeps_the_commit() {
+        use std::os::unix::fs::PermissionsExt;
+        let rig = Rig::new("u1-c-blocked");
+        let blocked = "skills/u1-blocked/SKILL.md";
+        let _env = u1_signed_prestate(&rig, &[(U1_REL, U1_STOCK), (blocked, U1_STOCK)]);
+        let list = u1_list(&[(U1_REL, &[U1_STOCK]), (blocked, &[U1_STOCK])]);
+        let folder = rig.pack.join("skills/u1-blocked");
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o555)).unwrap();
+        u1_log_take();
+        let r = u1_signed("2.0.0", &list, &mut |_| true);
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let said = u1_log_take();
+        let (_, _, post_ok) = r.expect("a blocked retired file does not fail the update");
+        assert!(post_ok);
+        assert_eq!(rig.read(PACK_VERSION_FILE).as_deref().map(str::trim), Some("2.0.0"), "the commit stands");
+        assert!(rig.pack.join(PACK_APPLIED_FILE).exists(), "the commit marker is there");
+        assert!(std::fs::symlink_metadata(pack_journal_dir().join(JOURNAL_SLOT)).is_err(), "the journal is settled");
+        assert_eq!(u1_bytes(&u1_held(&rig, U1_REL)).as_deref(), Some(U1_STOCK.as_bytes()), "the movable one is held");
+        if !u1_is_root() {
+            assert_eq!(rig.read(blocked).as_deref(), Some(U1_STOCK), "the blocked one stays at its name");
+            assert!(said.iter().any(|l| l.contains(blocked)), "and is named: {said:?}");
+        }
+    }
+
+    /// H7 (pin): the retired list adds nothing to the signed update's backup set.
+    #[test]
+    fn backup_set_is_identical_with_and_without_retired_files() {
+        let (listed, empty) = (u1_list(&[(U1_REL, &[U1_STOCK])]), u1_list(&[]));
+        let manifest = serde_json::json!({ U1_KEEP.0: content_hash(U1_KEEP.1) }).to_string();
+        let with = journal_backup_set(&[U1_KEEP, (RETIRED_LIST_FILE, &listed)], Some(&manifest));
+        let without = journal_backup_set(&[U1_KEEP, (RETIRED_LIST_FILE, &empty)], Some(&manifest));
+        assert_eq!(with, without, "a row of the list changes nothing");
+        assert!(with.contains(U1_KEEP.0), "control: shipped files are in the set");
+        assert!(!with.iter().any(|r| r.contains(U1_REL) || r.starts_with(RETIRED_DIR)), "{with:?}");
+    }
+
+    /// I2 (pin): once its key is gone, an unreadable leftover is in no later backup set. Control: with the key still in
+    /// the manifest the same unreadable file does stop the update (the base behaviour, DESIGN row F8).
+    #[cfg(unix)]
+    #[test]
+    fn a_blocked_retired_file_does_not_abort_the_next_signed_update() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path, m: u32| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        let list = u1_list(&[(U1_REL, &[U1_STOCK])]);
+        {
+            let rig = Rig::new("u1-c-next");
+            let _env = u1_signed_prestate(&rig, &[(U1_REL, U1_STOCK)]);
+            let (folder, live) = (rig.pack.join("skills/u1-gone"), rig.pack.join(U1_REL));
+            mode(&folder, 0o555);
+            u1_signed("2.0.0", &list, &mut |_| true).expect("the retiring update");
+            mode(&live, 0o000);
+            let r = u1_signed("3.0.0", &list, &mut |_| true);
+            mode(&live, 0o644);
+            mode(&folder, 0o755);
+            r.expect("the next signed update is not aborted by the leftover");
+            if !u1_is_root() {
+                assert_eq!(rig.read(U1_REL).as_deref(), Some(U1_STOCK), "the leftover is where it was");
+            }
+        }
+        if !u1_is_root() {
+            let rig = Rig::new("u1-c-next-control");
+            let _env = u1_signed_prestate(&rig, &[(U1_REL, U1_STOCK)]);
+            let live = rig.pack.join(U1_REL);
+            mode(&live, 0o000);
+            let r = u1_signed("2.0.0", &list, &mut |_| true);
+            mode(&live, 0o644);
+            assert!(r.is_err(), "control: a key whose file cannot be read stops the update: {r:?}");
+        }
+    }
+
+    /// F13 (pin): the non-transactional manifest write is best effort - refused, the key stays and the pass still moves
+    /// (it needs no key).
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_manifest_write_leaves_the_key_and_the_pass_still_moves() {
+        use std::os::unix::fs::PermissionsExt;
+        if u1_is_root() {
+            return;
+        }
+        let rig = Rig::new("u1-c-f13");
+        let list = u1_list(&[(U1_REL, &[U1_STOCK])]);
+        u1_install(&rig, &list);
+        rig.write(U1_REL, U1_STOCK.as_bytes());
+        u1_add_key(&rig, U1_REL, U1_STOCK);
+        std::fs::create_dir_all(u1_held(&rig, U1_REL).parent().unwrap()).unwrap();
+        // the pack root takes no new entry: the manifest write is refused, a move between two folders below it is not
+        std::fs::set_permissions(&rig.pack, std::fs::Permissions::from_mode(0o555)).unwrap();
+        u1_install(&rig, &list);
+        std::fs::set_permissions(&rig.pack, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(u1_manifest(&rig).contains_key(U1_REL), "the refused write left the key");
+        assert_eq!(u1_bytes(&u1_held(&rig, U1_REL)).as_deref(), Some(U1_STOCK.as_bytes()), "and the pass moved it");
+    }
 }
 
 /// ★S1-BUG1 M47 (RULING-S1-BUG1-11 · -12) — the install side of the line-exact swap: T5-T10 here (T1-T4 · T11 in
