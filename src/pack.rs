@@ -5425,6 +5425,58 @@ pub fn beneath_move_no_replace(root: &Path, from_rel: &str, to_rel: &str) -> std
     }
 }
 
+// ───────────────────────── 0.15.4 U1 unit B: retired files (DESIGN section 9) ─────────────────────────
+/// The retired list's item key inside the incoming items of an install (embedded or signed).
+pub const RETIRED_LIST_FILE: &str = "retired-files.json";
+/// Where a retired stock file is held for good (never deleted by the product).
+pub const RETIRED_DIR: &str = ".retired";
+
+/// What is at a retired path right now (DESIGN 0.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RetiredState {
+    Absent,
+    NotOurs,
+    Stock,
+    Edited,
+    Unreadable(String),
+}
+
+/// RED STUB (unit B): the judgement of the old prune block - follows links, reads any failure as absence.
+pub fn retired_state(root: &Path, rel: &str, stock: &[String]) -> RetiredState {
+    match read_start_live(&root.join(rel)).bytes() {
+        Some(b) if stock.contains(&sha256_hex(&b)) => RetiredState::Stock,
+        Some(_) => RetiredState::Edited,
+        None => RetiredState::Absent,
+    }
+}
+
+/// Test seam of the retire pass: the two points where another writer can slip in.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RetireStep {
+    AfterClassify,
+    AfterMove,
+}
+
+#[cfg(test)]
+type RetireHook = Box<dyn FnMut(RetireStep, &str)>;
+
+#[cfg(test)]
+thread_local! {
+    static RETIRE_HOOK: std::cell::RefCell<Option<RetireHook>> = const { std::cell::RefCell::new(None) };
+    /// Every line the retire pass says on stderr, for the tests that count them.
+    static RETIRE_LOG: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn retire_hook(step: RetireStep, rel: &str) {
+    let taken = RETIRE_HOOK.with(|h| h.borrow_mut().take());
+    if let Some(mut f) = taken {
+        f(step, rel);
+        RETIRE_HOOK.with(|h| *h.borrow_mut() = Some(f));
+    }
+}
+
 /// ★T2i(RULINGS FP5 m7): 보관본(`<rel>.user` · `<rel>.new`)의 정체 — 링크를 따르지 않는 메타데이터의 (장치 · 아이노드 · 크기 ·
 /// 수정 시각 · 바뀐 시각). 윈도우는 (크기 · 마지막 쓰기 · 만든 시각 · 속성). 지울 때 읽거나 확인한 그 사본인지 대조한다.
 pub fn side_identity(path: &Path) -> Option<(u64, u64, u64, i64, i64)> {
@@ -8279,6 +8331,8 @@ pub fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
                         if manifest.get(&rel).map(String::as_str)
                             == Some(content_hash(&existing).as_str()) =>
                     {
+                        #[cfg(test)]
+                        retire_hook(RetireStep::AfterClassify, &rel);
                         // ★WJ1 (RULINGS KB2): announced first.
                         if announce_placement(&path, None).is_ok() && std::fs::remove_file(&path).is_ok() {
                             manifest.remove(&rel);
@@ -19824,10 +19878,16 @@ mod tests {
                 "★생존 계약: 비임베드 자작 파일은 force 스윕·prune·원자 교체에서 불가침 — {rel}"
             );
         }
-        assert!(
-            !pd.join(stale_rel).exists(),
-            "대조군: 매니페스트 등재 stale vendor 파일은 prune 됨(판정이 살아있음의 증명)"
+        // 0.15.4 U1 (DESIGN 9.1 R2): a local record alone retires nothing - the stale file is left where it is and
+        // only its key leaves the manifest (that the judgement ran is shown by the key).
+        assert_eq!(
+            std::fs::read_to_string(pd.join(stale_rel)).unwrap(),
+            "OLD-VENDOR",
+            "a manifest-only stale file is left in place (the incoming retired list is the only authority)"
         );
+        let after: std::collections::BTreeMap<String, String> =
+            serde_json::from_str(&std::fs::read_to_string(&mpath).unwrap()).unwrap();
+        assert!(!after.contains_key(stale_rel), "control: the stale key left the manifest (the judgement ran)");
 
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -23469,6 +23529,444 @@ mod m11_tests {
             assert!(std::fs::symlink_metadata(dst.join(l)).unwrap().file_type().is_symlink(), "{l} 은 링크로 남는다");
         }
         assert_eq!(std::fs::read_link(dst.join("skills/dangling")).unwrap(), PathBuf::from("/nonexistent/x"));
+    }
+
+    // ───────────────────────── 0.15.4 U1 unit B: the retire pass (DESIGN 9.6 B) ─────────────────────────
+    const U1_REL: &str = "skills/u1-gone/SKILL.md";
+    const U1_STOCK: &str = "---\nname: u1-gone\n---\nSTOCK\n";
+    const U1_KEEP: (&str, &str) = ("bin/u1-keep.sh", "#!/bin/sh\n:\n");
+
+    /// A retired list in the generator's shape: rel -> sha256 of every released content.
+    fn u1_list(rows: &[(&str, &[&str])]) -> String {
+        let files: serde_json::Map<String, serde_json::Value> = rows
+            .iter()
+            .map(|(rel, contents)| {
+                let hs: Vec<String> = contents.iter().map(|c| sha256_hex(c.as_bytes())).collect();
+                ((*rel).to_string(), serde_json::json!(hs))
+            })
+            .collect();
+        serde_json::json!({"schema": 1, "window_floor": "0.14.0", "files": files}).to_string()
+    }
+
+    fn u1_install(rig: &Rig, list: &str) {
+        rig.install(&[U1_KEEP, (RETIRED_LIST_FILE, list)], false, &UpdateSources::none());
+    }
+
+    fn u1_manifest(rig: &Rig) -> std::collections::BTreeMap<String, String> {
+        serde_json::from_str(&std::fs::read_to_string(rig.pack.join(INSTALL_MANIFEST)).unwrap()).unwrap()
+    }
+
+    /// The local record of an older install: a manifest key with the hash of `content`.
+    fn u1_add_key(rig: &Rig, rel: &str, content: &str) {
+        let mut m = u1_manifest(rig);
+        m.insert(rel.to_string(), content_hash(content));
+        std::fs::write(rig.pack.join(INSTALL_MANIFEST), serde_json::to_string(&m).unwrap()).unwrap();
+    }
+
+    fn u1_held(rig: &Rig, rel: &str) -> PathBuf {
+        rig.pack.join(RETIRED_DIR).join(rel)
+    }
+
+    fn u1_bytes(p: &Path) -> Option<Vec<u8>> {
+        match std::fs::symlink_metadata(p) {
+            Ok(m) if m.is_file() => std::fs::read(p).ok(),
+            _ => None,
+        }
+    }
+
+    struct U1Hook;
+    impl U1Hook {
+        fn set(f: impl FnMut(RetireStep, &str) + 'static) -> U1Hook {
+            RETIRE_HOOK.with(|h| *h.borrow_mut() = Some(Box::new(f)));
+            U1Hook
+        }
+    }
+    impl Drop for U1Hook {
+        fn drop(&mut self) {
+            RETIRE_HOOK.with(|h| *h.borrow_mut() = None);
+        }
+    }
+
+    fn u1_log_take() -> Vec<String> {
+        RETIRE_LOG.with(|l| std::mem::take(&mut *l.borrow_mut()))
+    }
+
+    fn u1_is_root() -> bool {
+        #[cfg(unix)]
+        {
+            unsafe { libc::geteuid() == 0 }
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
+    /// H2: only an exact "not found" is absence; a link is never followed; every other failure is "unreadable".
+    #[cfg(unix)]
+    #[test]
+    fn classifier_table() {
+        use std::os::unix::fs::PermissionsExt;
+        let rig = Rig::new("u1-table");
+        let bin_stock: &[u8] = &[0xff, 0xfe, 0x00];
+        let stock = vec![sha256_hex(U1_STOCK.as_bytes()), sha256_hex(bin_stock)];
+        rig.write("t/stock.md", U1_STOCK.as_bytes());
+        rig.write("t/stock-bin.md", bin_stock);
+        rig.write("t/edited.md", b"MINE");
+        rig.write("t/nonutf8.md", &[0xff, 0x00, 0x01]);
+        rig.write("t/locked.md", U1_STOCK.as_bytes());
+        rig.write("t/file-as-parent", b"x");
+        std::fs::create_dir_all(rig.pack.join("t/folder.md")).unwrap();
+        std::os::unix::fs::symlink("/nonexistent/u1", rig.pack.join("t/dangling.md")).unwrap();
+        std::os::unix::fs::symlink(rig.pack.join("t/stock.md"), rig.pack.join("t/link-to-stock.md")).unwrap();
+        std::os::unix::fs::symlink(rig.pack.join("t"), rig.pack.join("linkdir")).unwrap();
+        let fifo = std::ffi::CString::new(rig.pack.join("t/fifo.md").to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
+        std::fs::set_permissions(rig.pack.join("t/locked.md"), std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let st = |rel: &str| retired_state(&rig.pack, rel, &stock);
+        let unreadable = |rel: &str| matches!(st(rel), RetiredState::Unreadable(_));
+        let mut wrong: Vec<String> = Vec::new();
+        for (rel, want) in [
+            ("t/none.md", RetiredState::Absent),
+            ("nodir/none.md", RetiredState::Absent),
+            ("t/dangling.md", RetiredState::NotOurs),
+            ("t/link-to-stock.md", RetiredState::NotOurs),
+            ("t/folder.md", RetiredState::NotOurs),
+            ("t/fifo.md", RetiredState::NotOurs),
+            ("t/stock.md", RetiredState::Stock),
+            ("t/stock-bin.md", RetiredState::Stock),
+            ("t/edited.md", RetiredState::Edited),
+            ("t/nonutf8.md", RetiredState::Edited),
+        ] {
+            let got = st(rel);
+            if got != want {
+                wrong.push(format!("{rel}: want {want:?}, got {got:?}"));
+            }
+        }
+        if !u1_is_root() && !unreadable("t/locked.md") {
+            wrong.push(format!("t/locked.md (mode 000): want Unreadable, got {:?}", st("t/locked.md")));
+        }
+        if !unreadable("t/file-as-parent/x.md") {
+            wrong.push(format!("t/file-as-parent/x.md: want Unreadable, got {:?}", st("t/file-as-parent/x.md")));
+        }
+        if !unreadable("linkdir/stock.md") {
+            wrong.push(format!("linkdir/stock.md (linked parent): want Unreadable, got {:?}", st("linkdir/stock.md")));
+        }
+        std::fs::set_permissions(rig.pack.join("t/locked.md"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(wrong.is_empty(), "classifier rows wrong:\n{}", wrong.join("\n"));
+    }
+
+    /// I1: a user's link at a retired name is not ours on every pass - target present, then absent.
+    #[cfg(unix)]
+    #[test]
+    fn a_user_symlink_at_a_retired_name_survives_every_pass() {
+        let rig = Rig::new("u1-link");
+        let list = u1_list(&[(U1_REL, &[U1_STOCK])]);
+        u1_install(&rig, &list);
+        let target = rig.base.join("target.md");
+        std::fs::write(&target, U1_STOCK).unwrap();
+        let live = rig.pack.join(U1_REL);
+        std::fs::create_dir_all(live.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&target, &live).unwrap();
+        u1_add_key(&rig, U1_REL, U1_STOCK);
+        u1_install(&rig, &list);
+        assert!(std::fs::symlink_metadata(&live).is_ok_and(|m| m.file_type().is_symlink()), "the link stays (target present)");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), U1_STOCK, "the target is untouched");
+        std::fs::remove_file(&target).unwrap();
+        u1_add_key(&rig, U1_REL, U1_STOCK);
+        u1_install(&rig, &list);
+        assert!(std::fs::symlink_metadata(&live).is_ok_and(|m| m.file_type().is_symlink()), "the dangling link stays");
+        assert!(std::fs::symlink_metadata(u1_held(&rig, U1_REL)).is_err(), "nothing was held");
+    }
+
+    /// F2: a save that lands between the classification and the move is at its name afterwards.
+    #[test]
+    fn a_save_between_classify_and_move_is_never_lost() {
+        for (tag, atomic) in [("inplace", false), ("atomic", true)] {
+            let rig = Rig::new(&format!("u1-save-{tag}"));
+            let list = u1_list(&[(U1_REL, &[U1_STOCK])]);
+            u1_install(&rig, &list);
+            rig.write(U1_REL, U1_STOCK.as_bytes());
+            u1_add_key(&rig, U1_REL, U1_STOCK);
+            let live = rig.pack.join(U1_REL);
+            let fired = std::rc::Rc::new(std::cell::Cell::new(0u32));
+            let hook = U1Hook::set({
+                let (live, fired) = (live.clone(), fired.clone());
+                move |step, rel| {
+                    if step == RetireStep::AfterClassify && rel == U1_REL {
+                        fired.set(fired.get() + 1);
+                        if atomic {
+                            let tmp = live.with_file_name(".SKILL.md.u1tmp");
+                            std::fs::write(&tmp, "USER SAVE").unwrap();
+                            std::fs::rename(&tmp, &live).unwrap();
+                        } else {
+                            std::fs::write(&live, "USER SAVE").unwrap();
+                        }
+                    }
+                }
+            });
+            u1_install(&rig, &list);
+            drop(hook);
+            assert_eq!(fired.get(), 1, "{tag}: the seam fired once");
+            assert_eq!(rig.read(U1_REL).as_deref(), Some("USER SAVE"), "{tag}: the save is at its name");
+        }
+    }
+
+    /// F2 (authority), first half: a row of the incoming list moves a stock file - no local record is needed.
+    #[test]
+    fn a_listed_row_moves() {
+        let rig = Rig::new("u1-listed");
+        let list = u1_list(&[(U1_REL, &[U1_STOCK])]);
+        u1_install(&rig, &list);
+        assert!(ownership_scoped(U1_REL, PackScope::Base) == Ownership::System, "fixture: a System path");
+        rig.write(U1_REL, U1_STOCK.as_bytes());
+        assert!(!u1_manifest(&rig).contains_key(U1_REL), "fixture: no local record of the file");
+        u1_install(&rig, &list);
+        assert!(std::fs::symlink_metadata(rig.pack.join(U1_REL)).is_err(), "the stock file left its name");
+        assert_eq!(u1_bytes(&u1_held(&rig, U1_REL)).as_deref(), Some(U1_STOCK.as_bytes()), "and is held");
+    }
+
+    /// F2 (authority), second half: a local record alone moves nothing; the key leaves and the file is named once.
+    #[test]
+    fn a_manifest_only_row_is_left_and_named_once() {
+        let rig = Rig::new("u1-manifest-only");
+        let list = u1_list(&[]);
+        u1_install(&rig, &list);
+        rig.write(U1_REL, U1_STOCK.as_bytes());
+        u1_add_key(&rig, U1_REL, U1_STOCK);
+        u1_log_take();
+        u1_install(&rig, &list);
+        let named = u1_log_take().iter().filter(|l| l.contains(U1_REL)).count();
+        assert_eq!(rig.read(U1_REL).as_deref(), Some(U1_STOCK), "the file is left where it is");
+        assert!(std::fs::symlink_metadata(u1_held(&rig, U1_REL)).is_err(), "nothing was held");
+        assert!(!u1_manifest(&rig).contains_key(U1_REL), "the key left the manifest");
+        assert_eq!(named, 1, "named once at the install that dropped the key");
+        u1_install(&rig, &list);
+        assert_eq!(u1_log_take().iter().filter(|l| l.contains(U1_REL)).count(), 0, "and never again");
+        assert_eq!(rig.read(U1_REL).as_deref(), Some(U1_STOCK));
+    }
+
+    /// F1, first half: a held stock file and its `.pristine` twin stay held over later installs.
+    #[test]
+    fn a_stock_file_is_held_for_good() {
+        let rig = Rig::new("u1-held");
+        let list = u1_list(&[(U1_REL, &[U1_STOCK])]);
+        u1_install(&rig, &list);
+        rig.write(U1_REL, U1_STOCK.as_bytes());
+        rig.pristine(U1_REL, U1_STOCK);
+        for round in 0..3 {
+            u1_install(&rig, &list);
+            assert_eq!(u1_bytes(&u1_held(&rig, U1_REL)).as_deref(), Some(U1_STOCK.as_bytes()), "round {round}: held");
+            let twin = rig.pack.join(RETIRED_DIR).join(PRISTINE_DIR).join(U1_REL);
+            assert_eq!(u1_bytes(&twin).as_deref(), Some(U1_STOCK.as_bytes()), "round {round}: the twin is held");
+            assert!(std::fs::symlink_metadata(rig.pack.join(U1_REL)).is_err(), "round {round}");
+            assert!(std::fs::symlink_metadata(rig.pack.join(PRISTINE_DIR).join(U1_REL)).is_err(), "round {round}");
+        }
+    }
+
+    /// F1, second half: bytes swapped in at a held name after its check are never unlinked - the next retirement
+    /// of the same path takes the next free held name, for the file and for its `.pristine` twin.
+    #[test]
+    fn a_held_name_swapped_after_the_check_keeps_both_bytes_at_the_next_install() {
+        let rig = Rig::new("u1-swap");
+        let list = u1_list(&[(U1_REL, &[U1_STOCK])]);
+        u1_install(&rig, &list);
+        rig.write(U1_REL, U1_STOCK.as_bytes());
+        rig.pristine(U1_REL, U1_STOCK);
+        u1_install(&rig, &list);
+        let held = u1_held(&rig, U1_REL);
+        let twin = rig.pack.join(RETIRED_DIR).join(PRISTINE_DIR).join(U1_REL);
+        for (p, bytes) in [(&held, "SWAPPED IN"), (&twin, "SWAPPED TWIN")] {
+            let tmp = p.with_file_name("u1swap.tmp");
+            std::fs::write(&tmp, bytes).unwrap();
+            std::fs::rename(&tmp, p).unwrap();
+        }
+        rig.write(U1_REL, U1_STOCK.as_bytes());
+        rig.pristine(U1_REL, U1_STOCK);
+        u1_install(&rig, &list);
+        assert_eq!(u1_bytes(&held).as_deref(), Some("SWAPPED IN".as_bytes()), "the swapped-in bytes stay");
+        assert_eq!(u1_bytes(&twin).as_deref(), Some("SWAPPED TWIN".as_bytes()));
+        let next = |p: &Path| p.with_file_name("SKILL.md.1");
+        assert_eq!(u1_bytes(&next(&held)).as_deref(), Some(U1_STOCK.as_bytes()), "the second stock copy is beside it");
+        assert_eq!(u1_bytes(&next(&twin)).as_deref(), Some(U1_STOCK.as_bytes()));
+        assert!(std::fs::symlink_metadata(rig.pack.join(U1_REL)).is_err());
+    }
+
+    /// R4: held names `<rel>`, `<rel>.1` .. `<rel>.9`; when all are taken the file stays at its name and is named.
+    #[test]
+    fn a_second_retirement_takes_the_next_free_held_name() {
+        let rig = Rig::new("u1-next");
+        let list = u1_list(&[(U1_REL, &[U1_STOCK])]);
+        u1_install(&rig, &list);
+        let held = u1_held(&rig, U1_REL);
+        for round in 0..10 {
+            rig.write(U1_REL, U1_STOCK.as_bytes());
+            u1_install(&rig, &list);
+            let name = if round == 0 { held.clone() } else { held.with_file_name(format!("SKILL.md.{round}")) };
+            assert_eq!(u1_bytes(&name).as_deref(), Some(U1_STOCK.as_bytes()), "round {round}: {}", name.display());
+            assert!(std::fs::symlink_metadata(rig.pack.join(U1_REL)).is_err(), "round {round}: left its name");
+        }
+        rig.write(U1_REL, U1_STOCK.as_bytes());
+        u1_log_take();
+        u1_install(&rig, &list);
+        assert_eq!(rig.read(U1_REL).as_deref(), Some(U1_STOCK), "ten held names taken: the file stays");
+        assert!(u1_log_take().iter().any(|l| l.contains(U1_REL)), "and is named");
+    }
+
+    /// Security: a parent folder, the held folder or the pack root swapped for a link AFTER the classification
+    /// takes no file out of the pack and brings none in.
+    #[cfg(unix)]
+    #[test]
+    fn the_move_refuses_a_root_parent_or_retired_folder_linked_after_classify() {
+        for case in ["parent", "retired", "root"] {
+            let rig = Rig::new(&format!("u1-linked-{case}"));
+            let list = u1_list(&[(U1_REL, &[U1_STOCK])]);
+            u1_install(&rig, &list);
+            rig.write(U1_REL, U1_STOCK.as_bytes());
+            u1_add_key(&rig, U1_REL, U1_STOCK);
+            let outside = rig.base.join("outside");
+            std::fs::create_dir_all(outside.join("u1-gone")).unwrap();
+            std::fs::write(outside.join("u1-gone/SKILL.md"), U1_STOCK).unwrap();
+            let fired = std::rc::Rc::new(std::cell::Cell::new(0u32));
+            let hook = U1Hook::set({
+                let (pack, base, outside, fired) = (rig.pack.clone(), rig.base.clone(), outside.clone(), fired.clone());
+                move |step, rel| {
+                    if step != RetireStep::AfterClassify || rel != U1_REL {
+                        return;
+                    }
+                    fired.set(fired.get() + 1);
+                    match case {
+                        "parent" => {
+                            std::fs::rename(pack.join("skills/u1-gone"), base.join("moved-away")).unwrap();
+                            std::os::unix::fs::symlink(outside.join("u1-gone"), pack.join("skills/u1-gone")).unwrap();
+                        }
+                        "retired" => {
+                            if std::fs::symlink_metadata(pack.join(RETIRED_DIR)).is_ok() {
+                                std::fs::rename(pack.join(RETIRED_DIR), base.join("retired-away")).unwrap();
+                            }
+                            std::os::unix::fs::symlink(&outside, pack.join(RETIRED_DIR)).unwrap();
+                        }
+                        _ => {
+                            std::fs::rename(&pack, base.join("pack-real")).unwrap();
+                            std::os::unix::fs::symlink(base.join("pack-real"), &pack).unwrap();
+                        }
+                    }
+                }
+            });
+            u1_install(&rig, &list);
+            drop(hook);
+            assert_eq!(fired.get(), 1, "{case}: the seam fired once");
+            let stock = Some(U1_STOCK.as_bytes().to_vec());
+            assert_eq!(u1_bytes(&outside.join("u1-gone/SKILL.md")), stock, "{case}: the outside file is untouched");
+            let mut names: Vec<String> =
+                std::fs::read_dir(&outside).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+            names.sort();
+            assert_eq!(names, ["u1-gone"], "{case}: nothing was brought into the outside folder");
+            let stays = match case {
+                "parent" => rig.base.join("moved-away/SKILL.md"),
+                "retired" => rig.pack.join(U1_REL),
+                _ => rig.base.join("pack-real").join(U1_REL),
+            };
+            assert_eq!(u1_bytes(&stays), stock, "{case}: the retired file is where it was");
+        }
+    }
+
+    /// Row 3: the pre-update snapshot's input holds the plan-time stock candidates of the list, nothing else.
+    #[test]
+    fn snapshot_holds_every_stock_candidate() {
+        let rig = Rig::new("u1-snapshot");
+        let edited = "skills/u1-edited/SKILL.md";
+        let list = u1_list(&[(U1_REL, &[U1_STOCK]), (edited, &[U1_STOCK])]);
+        u1_install(&rig, &list);
+        rig.write(U1_REL, U1_STOCK.as_bytes());
+        rig.write(edited, b"MINE NOW");
+        rig.write("bin/u1-manifest-only.sh", b"OLD");
+        u1_add_key(&rig, "bin/u1-manifest-only.sh", "OLD");
+        let plan = rig.plan(&[U1_KEEP, (RETIRED_LIST_FILE, &list)], false, &UpdateSources::none());
+        assert_eq!(plan.prune_delete, [U1_REL.to_string()], "the listed stock file, and only it");
+        assert_eq!(plan.prune_keep_modified, [edited.to_string()], "the edited listed file is shown as kept");
+    }
+
+    /// I3: after an install the manifest holds shipped files only - also for an edited or a blocked retired file.
+    #[cfg(unix)]
+    #[test]
+    fn free_pack_with_a_blocked_or_edited_retired_file_heals_its_state() {
+        use std::os::unix::fs::PermissionsExt;
+        let rig = Rig::new("u1-heal");
+        let blocked = "skills/u1-blocked/SKILL.md";
+        let list = u1_list(&[(U1_REL, &[U1_STOCK]), (blocked, &[U1_STOCK])]);
+        u1_install(&rig, &list);
+        rig.write(U1_REL, b"EDITED BY THE USER");
+        u1_add_key(&rig, U1_REL, U1_STOCK);
+        rig.write(blocked, U1_STOCK.as_bytes());
+        u1_add_key(&rig, blocked, U1_STOCK);
+        std::fs::set_permissions(rig.pack.join(blocked), std::fs::Permissions::from_mode(0o000)).unwrap();
+        u1_install(&rig, &list);
+        std::fs::set_permissions(rig.pack.join(blocked), std::fs::Permissions::from_mode(0o644)).unwrap();
+        let keys: Vec<String> = u1_manifest(&rig).into_keys().collect();
+        let off: Vec<&String> = keys.iter().filter(|k| k.as_str() != U1_KEEP.0 && k.as_str() != RETIRED_LIST_FILE).collect();
+        assert!(off.is_empty(), "the manifest holds shipped files only, found {off:?}");
+        assert_eq!(rig.read(U1_REL).as_deref(), Some("EDITED BY THE USER"), "the edited file is the user's");
+        if !u1_is_root() {
+            assert_eq!(rig.read(blocked).as_deref(), Some(U1_STOCK), "the unreadable file stays at its name");
+        }
+    }
+
+    /// H5: the pass keeps no marker, counter or record - after a move, an edit and a refused move the only new
+    /// entry of the pack root is `.retired/`, and it holds the moved file only.
+    #[cfg(unix)]
+    #[test]
+    fn no_prune_state_file_exists_after_any_outcome() {
+        use std::os::unix::fs::PermissionsExt;
+        let rig = Rig::new("u1-nostate");
+        let (edited, blocked) = ("skills/u1-edited/SKILL.md", "skills/u1-blocked/SKILL.md");
+        let list = u1_list(&[(U1_REL, &[U1_STOCK]), (edited, &[U1_STOCK]), (blocked, &[U1_STOCK])]);
+        u1_install(&rig, &list);
+        rig.write(U1_REL, U1_STOCK.as_bytes());
+        rig.write(edited, b"MINE");
+        rig.write(blocked, U1_STOCK.as_bytes());
+        let top = |rig: &Rig| -> std::collections::BTreeSet<String> {
+            std::fs::read_dir(&rig.pack).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect()
+        };
+        let before = top(&rig);
+        let folder = rig.pack.join("skills/u1-blocked");
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o555)).unwrap();
+        u1_install(&rig, &list);
+        u1_install(&rig, &list);
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let new: Vec<String> = top(&rig).difference(&before).cloned().collect();
+        assert_eq!(new, [RETIRED_DIR.to_string()], "the only new entry of the pack root");
+        let mut files: Vec<String> = Vec::new();
+        let mut stack = vec![rig.pack.join(RETIRED_DIR)];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d).unwrap().flatten() {
+                if e.path().is_dir() {
+                    stack.push(e.path());
+                } else {
+                    files.push(e.path().strip_prefix(rig.pack.join(RETIRED_DIR)).unwrap().to_string_lossy().to_string());
+                }
+            }
+        }
+        assert_eq!(files, [U1_REL.to_string()], "`.retired/` holds the moved file only");
+        assert_eq!(rig.read(edited).as_deref(), Some("MINE"));
+        if !u1_is_root() {
+            assert_eq!(rig.read(blocked).as_deref(), Some(U1_STOCK), "a refused move leaves the file");
+        }
+    }
+
+    /// Guards G1 and R8 (pins): a row whose folded key is an incoming item, and a row of the compiled lists, are no
+    /// candidates.
+    #[test]
+    fn a_folded_incoming_key_or_a_compiled_list_path_is_no_candidate() {
+        let rig = Rig::new("u1-guards");
+        let bc = crate::repair::boot_critical::entries()[0].rel.to_string();
+        let list = u1_list(&[("BIN/U1-KEEP.SH", &[U1_KEEP.1]), (bc.as_str(), &[U1_STOCK])]);
+        u1_install(&rig, &list);
+        rig.write(&bc, U1_STOCK.as_bytes());
+        u1_install(&rig, &list);
+        assert_eq!(rig.read(U1_KEEP.0).as_deref(), Some(U1_KEEP.1), "the shipped file keeps its name");
+        assert_eq!(rig.read(&bc).as_deref(), Some(U1_STOCK), "a compiled-list path is never moved");
     }
 }
 
