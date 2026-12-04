@@ -5391,6 +5391,60 @@ fn learn_checkpoint_apply(
     Ok(())
 }
 
+/// (총수, 7d 신규, recent[{name, path, mtime}]) — dir 1층 스캔(메모리·directives=*.md, 스킬=하위 dir).
+/// path 동봉: UI가 open_path로 바로 열 수 있게(경로 조립 지식을 UI에 두지 않는다).
+fn learn_scan(dir: &std::path::Path, dirs_mode: bool, week_ago: f64) -> (u64, u64, Vec<Value>) {
+    let mut items: Vec<(String, String, f64)> = Vec::new();
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        let is_dir = p.is_dir();
+        if dirs_mode != is_dir {
+            continue;
+        }
+        if !dirs_mode && p.extension().map(|x| x != "md").unwrap_or(true) {
+            continue;
+        }
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') || name.starts_with('_') {
+            continue;
+        }
+        let mtime = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        items.push((name, p.to_string_lossy().into_owned(), mtime));
+    }
+    let total = items.len() as u64;
+    let added = items.iter().filter(|(_, _, m)| *m >= week_ago).count() as u64;
+    items.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+    let recent: Vec<Value> = items
+        .into_iter()
+        .take(5)
+        .map(|(n, p, m)| json!({"name": n, "path": p, "mtime": m}))
+        .collect();
+    (total, added, recent)
+}
+
+#[cfg(test)]
+mod u1_learn_assets_tests {
+    /// 0.15.4 U1 (B15): the folder a retired skill leaves behind is not a skill.
+    #[test]
+    fn the_skills_count_ignores_a_folder_without_skill_md() {
+        let dir = std::env::temp_dir().join(format!("cys-u1-count-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("kept")).unwrap();
+        std::fs::write(dir.join("kept/SKILL.md"), "x").unwrap();
+        std::fs::create_dir_all(dir.join("left-empty")).unwrap();
+        let (total, _, recent) = super::learn_scan(&dir, true, 0.0);
+        assert_eq!(total, 1, "{recent:?}");
+        assert_eq!(recent[0]["name"], "kept");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// CC v2 WS-C: 학습 4축 자산 스캔(기억·스킬·directives) — 읽기 전용 fs 스캔·60s 캐시.
 /// 값 부재·스캔 실패 = 0/빈 목록(fail-open). recent는 mtime 내림차순 최대 5개.
 fn learn_assets(daemon: &Arc<Daemon>) -> Value {
@@ -5404,42 +5458,7 @@ fn learn_assets(daemon: &Arc<Daemon>) -> Value {
         }
     }
     let week_ago = now - 7.0 * 86400.0;
-    // (총수, 7d 신규, recent[{name, path, mtime}]) — dir 1층 스캔(메모리·directives=*.md, 스킬=하위 dir).
-    // path 동봉: UI가 open_path로 바로 열 수 있게(경로 조립 지식을 UI에 두지 않는다).
-    let scan = |dir: std::path::PathBuf, dirs_mode: bool| -> (u64, u64, Vec<Value>) {
-        let mut items: Vec<(String, String, f64)> = Vec::new();
-        for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-            let p = e.path();
-            let is_dir = p.is_dir();
-            if dirs_mode != is_dir {
-                continue;
-            }
-            if !dirs_mode && p.extension().map(|x| x != "md").unwrap_or(true) {
-                continue;
-            }
-            let name = e.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') || name.starts_with('_') {
-                continue;
-            }
-            let mtime = e
-                .metadata()
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs_f64())
-                .unwrap_or(0.0);
-            items.push((name, p.to_string_lossy().into_owned(), mtime));
-        }
-        let total = items.len() as u64;
-        let added = items.iter().filter(|(_, _, m)| *m >= week_ago).count() as u64;
-        items.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
-        let recent: Vec<Value> = items
-            .into_iter()
-            .take(5)
-            .map(|(n, p, m)| json!({"name": n, "path": p, "mtime": m}))
-            .collect();
-        (total, added, recent)
-    };
+    let scan = |dir: std::path::PathBuf, dirs_mode: bool| learn_scan(&dir, dirs_mode, week_ago);
     let pack = cys::pack::pack_dir();
     let (m_total, m_added, m_recent) = scan(pack.join("memory"), false);
     let (s_total, s_added, s_recent) = scan(pack.join("skills"), true);

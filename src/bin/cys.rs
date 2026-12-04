@@ -11400,6 +11400,11 @@ fn diag_pack_drift(ctx: &DoctorCtx) -> DiagItem {
     diag_pack_drift_with(ctx, &cys::pack::UpdateSources::for_live_pack(&ctx.pack_dir))
 }
 
+/// 0.15.4 U1 (DESIGN 9.5): what the retire pass holds, kept, or could not move. Read only.
+fn diag_retired(_ctx: &DoctorCtx) -> DiagItem {
+    DiagItem { name: "retired-files", status: DiagStatus::Ok, detail: String::new(), action: String::new() }
+}
+
 /// [`diag_pack_drift`] 의 입력원 주입판 — 그 레인의 묘비(수리가 기록한 파일 삭제 · 생명줄 제외)를 본다.
 /// ★0.15.0 M11 마(RULINGS AB2): 묘비가 부재를 유지하는 파일은 '누락'이 아니다(부재 유지로 따로 센다).
 fn diag_pack_drift_with(ctx: &DoctorCtx, sources: &cys::pack::UpdateSources) -> DiagItem {
@@ -29340,6 +29345,11 @@ fn skills_overlay_shadowing_notice(rel: &str) -> Option<String> {
     }
 }
 
+/// 0.15.4 U1 (DESIGN 9.1 R7): why `verb` refuses `rel` - the installed version retired it.
+fn retired_verb_refusal(_dir: &std::path::Path, _rel: &str, _verb: &str) -> Option<String> {
+    None
+}
+
 /// ★0.15.0 M11 차: 되살리기 모의 판정의 결과 — `pack-adopt` 목록(주인에게 한 번 보이는 예전 `.user` 목록)과
 /// 단건 복권이 **같은 판정**을 쓴다(재구현 금지 — H-11cha-N1-01).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45709,6 +45719,98 @@ mod tests {
         assert_eq!(run_pack_rollback_with(Some(rel.clone()), true, true, false, &cys::pack::UpdateSources::none()), 1);
         assert_eq!(std::fs::read_to_string(td.join(&rel)).unwrap(), "x".repeat(64), "무변경");
         let _ = std::fs::remove_dir_all(td.parent().unwrap());
+    }
+
+    // ───────────────────────── 0.15.4 U1 unit E: retired files at the command line (DESIGN 9.6 E) ─────────────────
+    const U1_REL: &str = "skills/u1-gone/SKILL.md";
+    const U1_STOCK: &str = "---\nname: u1-gone\ndescription: a retired skill\n---\nSTOCK\n";
+    const U1_MINE: &str = "---\nname: u1-gone\ndescription: my copy\n---\nMINE\n";
+
+    /// A pack whose installed version retired `U1_REL`: the installed list, a manifest bound to it, and `live` (when
+    /// given) at the retired name.
+    fn u1_bin_pack(tag: &str, live: Option<&str>) -> (std::path::PathBuf, [cys::pack::EnvGuard; 3]) {
+        let (td, _, _, env) = t4_system_fixture(tag);
+        let list = format!(r#"{{"schema":1,"files":{{"{U1_REL}":["{}"]}}}}"#, cys::pack::content_hash_pub(U1_STOCK));
+        std::fs::write(td.join(cys::pack::RETIRED_LIST_FILE), &list).unwrap();
+        let manifest = std::collections::BTreeMap::from([(cys::pack::RETIRED_LIST_FILE, cys::pack::content_hash_pub(&list))]);
+        std::fs::write(td.join(cys::pack::INSTALL_MANIFEST), serde_json::to_string(&manifest).unwrap()).unwrap();
+        if let Some(text) = live {
+            std::fs::create_dir_all(td.join(U1_REL).parent().unwrap()).unwrap();
+            std::fs::write(td.join(U1_REL), text).unwrap();
+        }
+        (td, env)
+    }
+
+    #[test]
+    fn the_cli_skill_reader_hides_a_stock_retired_skill() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (td, _env) = u1_bin_pack("u1show", Some(U1_STOCK));
+        let _l = cys::pack::EnvGuard::set("CYS_LOCAL_DIR", &td.parent().unwrap().join("local"));
+        assert_eq!(run_skill(SkillAction::Show { name: "u1-gone".into() }), 1, "stock and retired: hidden");
+        std::fs::write(td.join(U1_REL), U1_MINE).unwrap();
+        assert_eq!(run_skill(SkillAction::Show { name: "u1-gone".into() }), 0, "the user's edit still resolves");
+    }
+
+    #[test]
+    fn pack_adopt_refuses_a_retired_path() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (td, _env) = u1_bin_pack("u1adopt", None);
+        let _l = cys::pack::EnvGuard::set("CYS_LOCAL_DIR", &td.parent().unwrap().join("local"));
+        let ext = td.parent().unwrap().join("ext-copy.md");
+        std::fs::write(&ext, U1_MINE).unwrap();
+        let plain = cys::pack::UpdateSources::none().with_listed(|_| false);
+        let rc = run_pack_adopt_with(Some(U1_REL.into()), false, Some(ext.display().to_string()), false, true, &plain);
+        assert_eq!(rc, 1, "adopt of a retired path");
+        assert!(!td.join(U1_REL).exists(), "nothing is written");
+        assert_eq!(std::fs::read_to_string(&ext).unwrap(), U1_MINE, "the user's source is not touched");
+        let msg = retired_verb_refusal(&td, U1_REL, "cys pack-adopt").expect("a retired path");
+        assert!(msg.contains(&format!(".retired/{U1_REL}")), "{msg}");
+    }
+
+    #[test]
+    fn single_file_rollback_of_a_retired_path_is_refused() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (td, _env) = u1_bin_pack("u1roll", Some(U1_STOCK));
+        let local = td.parent().unwrap().join("local");
+        let _l = cys::pack::EnvGuard::set("CYS_LOCAL_DIR", &local);
+        let manifest = std::collections::BTreeMap::from([(U1_REL.to_string(), cys::pack::content_hash_pub(U1_STOCK))]);
+        let none = |_: &str| Vec::<String>::new();
+        cys::pack::create_update_snapshot(
+            &td, &local.join("update-snapshots"), "base", "0.15.3", &manifest, &[U1_REL.to_string()],
+            cys::pack::PackScope::Base, &none, (cys::pack::UPDATE_SNAPSHOT_FILE_CAP, cys::pack::UPDATE_SNAPSHOT_TOTAL_CAP),
+        )
+        .unwrap();
+        std::fs::remove_file(td.join(U1_REL)).unwrap(); // as after the pass moved it
+        let plain = cys::pack::UpdateSources::none().with_listed(|_| false);
+        assert_eq!(run_pack_rollback_with(Some(U1_REL.into()), true, true, false, &plain), 1);
+        assert!(!td.join(U1_REL).exists(), "nothing is written");
+        let msg = retired_verb_refusal(&td, U1_REL, "cys pack-rollback").expect("a retired path");
+        assert!(msg.contains(&format!(".retired/{U1_REL}")), "{msg}");
+    }
+
+    #[test]
+    fn doctor_lists_a_user_copy_in_retired_with_its_path() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (td, _env) = u1_bin_pack("u1doc", None);
+        let held = td.join(cys::pack::RETIRED_DIR).join(U1_REL);
+        std::fs::create_dir_all(held.parent().unwrap()).unwrap();
+        std::fs::write(&held, U1_STOCK).unwrap();
+        let mine = held.with_file_name("SKILL.md.1");
+        std::fs::write(&mine, U1_MINE).unwrap();
+        let ctx = doctor_ctx_at(td.parent().unwrap());
+        let item = diag_retired(&ctx);
+        assert!(item.detail.contains("held: 1 files"), "{}", item.detail);
+        assert!(item.detail.contains("safe to remove by hand"), "{}", item.detail);
+        assert!(item.detail.contains(&format!("your copy at {}", mine.display())), "{}", item.detail);
+        // a retired file the install could not move is named as waiting
+        std::fs::create_dir_all(td.join(U1_REL).parent().unwrap()).unwrap();
+        std::fs::write(td.join(U1_REL), U1_STOCK).unwrap();
+        let item = diag_retired(&ctx);
+        assert!(item.detail.contains("waiting") && item.detail.contains(U1_REL), "{}", item.detail);
+        // a list that is not the installed one hides nothing, and one row says so
+        std::fs::write(td.join(cys::pack::RETIRED_LIST_FILE), "{}").unwrap();
+        let item = diag_retired(&ctx);
+        assert!(item.detail.contains("nothing is hidden"), "{}", item.detail);
     }
 
     /// ★T2f(RULINGS BD4 · BH6): 팩 쓰기 동사는 기동 필수·보호 목록에 있는 파일에 출시본이 아닌 바이트를 넣지 않는다 — 동사마다

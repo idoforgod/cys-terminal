@@ -5800,6 +5800,33 @@ fn retire_pass(dir: &Path, items: &[(&str, &str)], scope: PackScope) {
     }
 }
 
+/// 0.15.4 U1 unit E (DESIGN 9.1 R5): what the pack's readers hide and refuse, read once from the pack itself. For
+/// hiding, reporting and refusing only - the pass takes its authority from the incoming items, never from here.
+#[derive(Debug)]
+pub struct RetiredView {}
+
+impl RetiredView {
+    /// `Err` = why nothing is hidden for this pack.
+    pub fn load(_root: &Path) -> Result<RetiredView, String> {
+        Err("not built yet".into())
+    }
+
+    /// `rel` was retired by the installed version.
+    pub fn is_retired(&self, _rel: &str) -> bool {
+        false
+    }
+
+    /// The one hiding predicate.
+    pub fn hides(&self, _root: &Path, _rel: &str) -> bool {
+        false
+    }
+}
+
+/// [`RetiredView::hides`] for a reader that asks about one path.
+pub fn retired_hidden(root: &Path, rel: &str) -> bool {
+    RetiredView::load(root).is_ok_and(|v| v.hides(root, rel))
+}
+
 /// Test seam of the retire pass: the two points where another writer can slip in.
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24648,6 +24675,100 @@ mod m11_tests {
         std::fs::set_permissions(&rig.pack, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(u1_manifest(&rig).contains_key(U1_REL), "the refused write left the key");
         assert_eq!(u1_bytes(&u1_held(&rig, U1_REL)).as_deref(), Some(U1_STOCK.as_bytes()), "and the pass moved it");
+    }
+
+    // ───────────────────────── 0.15.4 U1 unit E: what the readers hide (DESIGN 9.6 E) ─────────────────────────
+    /// One row of the case table both readers (Rust and the skill registry's python) are held to: the live content at
+    /// the retired name, what happens to the installed pair afterwards, and whether the skill is then hidden.
+    type U1Case = (&'static str, &'static str, fn(&Rig), bool);
+
+    const U1_MINE: &str = "---\nname: u1-gone\n---\nMINE\n";
+
+    fn u1_cases() -> [U1Case; 6] {
+        [
+            ("installed pair, stock file", U1_STOCK, |_| {}, true),
+            ("installed pair, edited file", U1_MINE, |_| {}, false),
+            ("list edited after the install", U1_STOCK, |rig| {
+                let other = u1_list(&[(U1_REL, &[U1_STOCK]), ("skills/u1-other/SKILL.md", &[U1_STOCK])]);
+                std::fs::write(rig.pack.join(RETIRED_LIST_FILE), other).unwrap();
+            }, false),
+            ("manifest without the list's entry", U1_STOCK, |rig| {
+                let mut m = u1_manifest(rig);
+                m.remove(RETIRED_LIST_FILE);
+                std::fs::write(rig.pack.join(INSTALL_MANIFEST), serde_json::to_string(&m).unwrap()).unwrap();
+            }, false),
+            ("unreadable manifest", U1_STOCK, |rig| {
+                std::fs::write(rig.pack.join(INSTALL_MANIFEST), "{").unwrap();
+            }, false),
+            ("the path is shipped again", U1_STOCK, |rig| u1_add_key(rig, U1_REL, U1_STOCK), false),
+        ]
+    }
+
+    /// An installed pack whose list names `U1_REL`, with `live` at that name (as after a refused move), then `after`.
+    fn u1_e_pack(tag: &str, live: &str, after: fn(&Rig)) -> Rig {
+        let rig = Rig::new(tag);
+        u1_install(&rig, &u1_list(&[(U1_REL, &[U1_STOCK])]));
+        rig.write(U1_REL, live.as_bytes());
+        after(&rig);
+        rig
+    }
+
+    #[test]
+    fn a_fresh_list_hides_a_stock_retired_skill() {
+        let rig = u1_e_pack("u1-e-fresh", U1_STOCK, |_| {});
+        assert!(retired_hidden(&rig.pack, U1_REL));
+        let view = RetiredView::load(&rig.pack).expect("the installed pair");
+        assert!(view.is_retired(U1_REL));
+        assert!(!view.is_retired(U1_KEEP.0), "a shipped file");
+    }
+
+    /// Nothing is hidden unless the list on disk is the one the install wrote and the path left the manifest.
+    #[test]
+    fn a_stale_list_cannot_hide_a_shipped_skill() {
+        for (i, (name, live, after, hidden)) in u1_cases().into_iter().enumerate() {
+            let rig = u1_e_pack(&format!("u1-e-case-{i}"), live, after);
+            assert_eq!(retired_hidden(&rig.pack, U1_REL), hidden, "{name}");
+            assert!(!retired_hidden(&rig.pack, U1_KEEP.0), "{name}: a shipped file is never hidden");
+        }
+    }
+
+    /// An edited copy stays the user's skill - and its path is still a retired one (adopt and rollback refuse it).
+    #[test]
+    fn an_edited_retired_skill_is_not_hidden() {
+        let rig = u1_e_pack("u1-e-edited", U1_MINE, |_| {});
+        assert!(!retired_hidden(&rig.pack, U1_REL));
+        assert!(RetiredView::load(&rig.pack).expect("the installed pair").is_retired(U1_REL));
+    }
+
+    /// The skill registry's python reader answers the same case table as the Rust predicate.
+    #[cfg(unix)]
+    #[test]
+    fn the_python_skill_registry_answers_the_same_case_table() {
+        const CODE: &str = "import sys; sys.path.insert(0, sys.argv[1]); import javis_registry as r; \
+                            print(' '.join(r.visible_skill_dirs(sys.argv[2])))";
+        let bin = Path::new(env!("CARGO_MANIFEST_DIR")).join("cysjavis-pack").join("bin");
+        for (i, (name, live, after, hidden)) in u1_cases().into_iter().enumerate() {
+            let rig = u1_e_pack(&format!("u1-e-py-{i}"), live, after);
+            let out = std::process::Command::new("python3")
+                .args(["-I", "-B", "-c", CODE])
+                .arg(&bin)
+                .arg(&rig.pack)
+                .output()
+                .expect("python3");
+            assert!(out.status.success(), "{name}: {}", String::from_utf8_lossy(&out.stderr));
+            let listed = String::from_utf8_lossy(&out.stdout).split_whitespace().any(|d| d == "u1-gone");
+            assert_eq!(listed, !hidden, "{name}: python and Rust must answer alike");
+        }
+    }
+
+    /// F3 / F4's startup arm: a daemon start installs only when the pack is behind the binary, so a retired file the
+    /// user put back stays where it is.
+    #[test]
+    fn a_daemon_restart_moves_nothing() {
+        let rig = u1_e_pack("u1-e-restart", U1_STOCK, |_| {});
+        assert!(pack_current_in(&rig.pack, "9.9.9"), "the boot gate stays closed: no install, so no pass");
+        assert_eq!(rig.read(U1_REL).as_deref(), Some(U1_STOCK));
+        assert!(std::fs::symlink_metadata(rig.pack.join(RETIRED_DIR)).is_err(), "nothing was held");
     }
 }
 
