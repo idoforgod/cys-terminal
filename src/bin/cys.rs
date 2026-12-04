@@ -11423,7 +11423,9 @@ fn diag_retired(ctx: &DoctorCtx) -> DiagItem {
     let mut warn = false;
 
     let mut under: Vec<(std::path::PathBuf, u64)> = Vec::new();
-    let mut stack = vec![held_root.clone()];
+    // a link of the user's at `.retired` is not walked (nothing outside the pack is read)
+    let held_is_folder = std::fs::symlink_metadata(&held_root).is_ok_and(|m| m.is_dir());
+    let mut stack = if held_is_folder { vec![held_root.clone()] } else { Vec::new() };
     while let Some(d) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&d) else { continue };
         for e in entries.flatten() {

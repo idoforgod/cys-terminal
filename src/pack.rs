@@ -5829,14 +5829,18 @@ impl RetiredView {
         })
     }
 
-    /// `rel` was retired by the installed version (whatever is on disk there now).
+    /// `rel` was retired by the installed version (whatever is on disk there now). Folded as the manifest keys are:
+    /// another spelling of the same file is the same retired path, so a verb cannot be walked around it.
     pub fn is_retired(&self, rel: &str) -> bool {
-        self.rows.contains_key(rel) && retirable_path(rel, self.scope) && !self.shipped.contains(&list_key(rel))
+        let key = list_key(rel);
+        !self.shipped.contains(&key) && self.rows.keys().any(|row| list_key(row) == key && retirable_path(row, self.scope))
     }
 
-    /// The one hiding predicate: retired, and the file there is byte for byte a released one.
+    /// The one hiding predicate: retired under exactly this row, and the file there is byte for byte a released one.
     pub fn hides(&self, root: &Path, rel: &str) -> bool {
-        self.is_retired(rel) && matches!(retired_state(root, rel, &self.rows[rel]), RetiredState::Stock)
+        self.rows.get(rel).is_some_and(|stock| {
+            self.is_retired(rel) && matches!(retired_state(root, rel, stock), RetiredState::Stock)
+        })
     }
 
     /// The rows the installed list carries, with their released hashes (the doctor's report).
@@ -24742,6 +24746,7 @@ mod m11_tests {
         assert!(retired_hidden(&rig.pack, U1_REL));
         let view = RetiredView::load(&rig.pack).expect("the installed pair");
         assert!(view.is_retired(U1_REL));
+        assert!(view.is_retired(&U1_REL.to_uppercase()), "another spelling of the same file is still retired");
         assert!(!view.is_retired(U1_KEEP.0), "a shipped file");
     }
 

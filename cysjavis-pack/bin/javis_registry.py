@@ -246,13 +246,18 @@ def _read_plain(path):
         if os.path.islink(path):
             return None
         fd = os.open(path, flags)
-        with os.fdopen(fd, "rb") as fh:
-            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
-                return None
-            data = fh.read(RETIRED_READ_CAP + 1)
-    except (OSError, TypeError):
+    except OSError:
         return None
-    return data if data is not None and len(data) <= RETIRED_READ_CAP else None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            data = fh.read(RETIRED_READ_CAP + 1)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    return data if len(data) <= RETIRED_READ_CAP else None
 
 
 def _list_key(rel):
