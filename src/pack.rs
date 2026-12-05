@@ -5603,6 +5603,8 @@ fn retire_rename(root: &Path, from_rel: &str, to_rel: &str, mk_to: bool) -> std:
     {
         let (fp, tp) = (rel_parts(from_rel)?, rel_parts(to_rel)?);
         let from_d = retire_anchor(root, &fp[..fp.len() - 1], false)?;
+        #[cfg(test)]
+        retire_hook(RetireStep::SourceAnchored, from_rel);
         let to_d = retire_anchor(root, &tp[..tp.len() - 1], mk_to)?;
         no_replace_renameat_between(from_d.0, &c_name(fp[fp.len() - 1])?, to_d.0, &c_name(tp[tp.len() - 1])?)?;
         // Best effort: both folders reach the disk (a failure here does not undo the rename).
@@ -5904,6 +5906,9 @@ pub fn retired_hidden(root: &Path, rel: &str) -> bool {
 pub(crate) enum RetireStep {
     AfterClassify,
     AfterMove,
+    /// unix: the source's parent folder is anchored, the destination's is not yet.
+    #[cfg(unix)]
+    SourceAnchored,
     /// Windows: both parent chains are held, the move has not been made yet.
     #[cfg(windows)]
     Held,
@@ -24572,6 +24577,43 @@ mod m11_tests {
             assert_eq!(u1_bytes(&u1_held(&rig, &held)).as_deref(), Some(U1_STOCK.as_bytes()), "held as {held}: {said:?}");
         }
         assert_eq!(u1_bytes(&u1_held(&rig, U1_REL)).as_deref(), Some(U1_STOCK.as_bytes()), "the first held file is not replaced");
+    }
+
+    // ───────────────────────── 0.15.4 U1 review round 1, F2: one pack folder per pass ─────────────────────────
+    /// The pack folder is replaced between the two anchors of a move (an update and a local restore overlapping).
+    /// Nothing may go from one folder into the other: both keep the file at its name, nothing is held, and it is said.
+    #[cfg(unix)]
+    #[test]
+    fn a_pack_folder_replaced_mid_move_moves_nothing() {
+        let rig = Rig::new("u1-f2-two-roots");
+        rig.write(U1_REL, U1_STOCK.as_bytes());
+        let list = u1_list(&[(U1_REL, &[U1_STOCK])]);
+        let items = [U1_KEEP, (RETIRED_LIST_FILE, list.as_str())];
+        let first = rig.base.join("pack.first");
+        let swapped = std::rc::Rc::new(std::cell::Cell::new(false));
+        let hook = U1Hook::set({
+            let (pack, first, swapped) = (rig.pack.clone(), first.clone(), swapped.clone());
+            move |step, rel| {
+                if step == RetireStep::SourceAnchored && rel == U1_REL && !swapped.replace(true) {
+                    std::fs::rename(&pack, &first).unwrap();
+                    std::fs::create_dir_all(pack.join(U1_REL).parent().unwrap()).unwrap();
+                    std::fs::write(pack.join(U1_REL), U1_STOCK).unwrap();
+                }
+            }
+        });
+        let _ = u1_log_take();
+        retire_pass(&rig.pack, &items, PackScope::Base);
+        drop(hook);
+        assert!(swapped.get(), "the seam ran");
+        let stock = Some(U1_STOCK.as_bytes());
+        assert_eq!(u1_bytes(&first.join(U1_REL)).as_deref(), stock, "the first folder keeps its file at its name");
+        assert_eq!(u1_bytes(&rig.pack.join(U1_REL)).as_deref(), stock, "so does the folder now at the pack's path");
+        for root in [&first, &rig.pack] {
+            let held = root.join(RETIRED_DIR).join(U1_REL);
+            assert!(std::fs::symlink_metadata(&held).is_err(), "nothing is held at {}", held.display());
+        }
+        let log = u1_log_take().join("\n");
+        assert!(log.contains(U1_REL) && log.contains("the pack folder was replaced"), "named: {log}");
     }
 
     // ───────────────────────── 0.15.4 U1 unit C: the signed update (DESIGN 9.6 C) ─────────────────────────
