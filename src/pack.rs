@@ -5466,15 +5466,25 @@ pub fn parse_retired_list(text: &str) -> Result<RetiredRows, String> {
     Ok(rows)
 }
 
-/// unix: `root` opened without following a link at its last component, then every component by
-/// `openat(O_DIRECTORY | O_NOFOLLOW)` (`mkdirs`: a missing folder is made). The OS error is returned as it is:
-/// `ENOENT` = a component is missing, anything else = a component is a link or no folder.
+/// unix: `root` opened without following a link at its last component.
 #[cfg(unix)]
-fn retire_anchor(root: &Path, comps: &[&str], mkdirs: bool) -> std::io::Result<DirFd> {
+fn retire_open_root(root: &Path) -> std::io::Result<DirFd> {
     use std::os::unix::ffi::OsStrExt;
     let root_c = std::ffi::CString::new(root.as_os_str().as_bytes()).map_err(|e| std::io::Error::other(e.to_string()))?;
+    let fd = unsafe { libc::open(root_c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(DirFd(fd))
+}
+
+/// unix: every component below the opened `root` by `openat(O_DIRECTORY | O_NOFOLLOW)` (`mkdirs`: a missing folder is
+/// made). The root's path is not read again, so the folder reached is in the folder that was opened. The OS error is
+/// returned as it is: `ENOENT` = a component is missing, anything else = a component is a link or no folder.
+#[cfg(unix)]
+fn retire_anchor_at(root: &DirFd, comps: &[&str], mkdirs: bool) -> std::io::Result<DirFd> {
     let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-    let fd = unsafe { libc::open(root_c.as_ptr(), flags) };
+    let fd = unsafe { libc::openat(root.0, c_name(".")?.as_ptr(), flags) };
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
     }
@@ -5501,11 +5511,9 @@ fn retire_anchor(root: &Path, comps: &[&str], mkdirs: bool) -> std::io::Result<D
     Ok(d)
 }
 
-/// The one classifier of a retired path (DESIGN 0.1, H2). Only an exact "not found" is `Absent`; a link, a folder
-/// or a special file is `NotOurs` and is never followed; every other failure is `Unreadable`. The hash is the sha256
-/// of the raw bytes, read without blocking and under the live-file cap. unix reads through anchored descriptors, so
-/// a link in a parent is `Unreadable`, never followed.
-pub fn retired_state(root: &Path, rel: &str, stock: &[String]) -> RetiredState {
+/// unix: [`retired_state`] under an already opened root.
+#[cfg(unix)]
+fn retired_state_at(root: &DirFd, rel: &str, stock: &[String]) -> RetiredState {
     let parts = match rel_parts(rel) {
         Ok(p) => p,
         Err(e) => return RetiredState::Unreadable(e.to_string()),
@@ -5518,55 +5526,79 @@ pub fn retired_state(root: &Path, rel: &str, stock: &[String]) -> RetiredState {
             RetiredState::Edited
         }
     };
+    use std::io::Read;
+    use std::os::unix::io::FromRawFd;
+    let d = match retire_anchor_at(root, parents, false) {
+        Ok(d) => d,
+        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return RetiredState::Absent,
+        Err(e) => return RetiredState::Unreadable(format!("a parent folder is a link or no folder ({e})")),
+    };
+    let c = match c_name(leaf) {
+        Ok(c) => c,
+        Err(e) => return RetiredState::Unreadable(e.to_string()),
+    };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatat(d.0, c.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+        let e = std::io::Error::last_os_error();
+        return if e.raw_os_error() == Some(libc::ENOENT) {
+            RetiredState::Absent
+        } else {
+            RetiredState::Unreadable(format!("stat: {e}"))
+        };
+    }
+    if st.st_mode & libc::S_IFMT != libc::S_IFREG {
+        return RetiredState::NotOurs;
+    }
+    let fd = unsafe {
+        libc::openat(d.0, c.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+    };
+    if fd < 0 {
+        return RetiredState::Unreadable(format!("open: {}", std::io::Error::last_os_error()));
+    }
+    let f = unsafe { std::fs::File::from_raw_fd(fd) };
+    match f.metadata() {
+        Ok(m) if !m.is_file() => return RetiredState::NotOurs,
+        Ok(m) if m.len() > START_LIVE_CAP => return RetiredState::Unreadable("over the size cap".into()),
+        Ok(_) => {}
+        Err(e) => return RetiredState::Unreadable(format!("stat: {e}")),
+    }
+    let mut bytes = Vec::new();
+    if let Err(e) = f.take(START_LIVE_CAP + 1).read_to_end(&mut bytes) {
+        return RetiredState::Unreadable(format!("read: {e}"));
+    }
+    if bytes.len() as u64 > START_LIVE_CAP {
+        return RetiredState::Unreadable("over the size cap (grew while read)".into());
+    }
+    judge(&bytes)
+}
+
+/// The one classifier of a retired path (DESIGN 0.1, H2). Only an exact "not found" is `Absent`; a link, a folder
+/// or a special file is `NotOurs` and is never followed; every other failure is `Unreadable`. The hash is the sha256
+/// of the raw bytes, read without blocking and under the live-file cap. unix reads through anchored descriptors, so
+/// a link in a parent is `Unreadable`, never followed.
+pub fn retired_state(root: &Path, rel: &str, stock: &[String]) -> RetiredState {
     #[cfg(unix)]
     {
-        use std::io::Read;
-        use std::os::unix::io::FromRawFd;
-        let d = match retire_anchor(root, parents, false) {
-            Ok(d) => d,
-            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return RetiredState::Absent,
-            Err(e) => return RetiredState::Unreadable(format!("a parent folder is a link or no folder ({e})")),
-        };
-        let c = match c_name(leaf) {
-            Ok(c) => c,
-            Err(e) => return RetiredState::Unreadable(e.to_string()),
-        };
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe { libc::fstatat(d.0, c.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
-            let e = std::io::Error::last_os_error();
-            return if e.raw_os_error() == Some(libc::ENOENT) {
-                RetiredState::Absent
-            } else {
-                RetiredState::Unreadable(format!("stat: {e}"))
-            };
+        match retire_open_root(root) {
+            Ok(r) => retired_state_at(&r, rel, stock),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => RetiredState::Absent,
+            Err(e) => RetiredState::Unreadable(format!("a parent folder is a link or no folder ({e})")),
         }
-        if st.st_mode & libc::S_IFMT != libc::S_IFREG {
-            return RetiredState::NotOurs;
-        }
-        let fd = unsafe {
-            libc::openat(d.0, c.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-        };
-        if fd < 0 {
-            return RetiredState::Unreadable(format!("open: {}", std::io::Error::last_os_error()));
-        }
-        let f = unsafe { std::fs::File::from_raw_fd(fd) };
-        match f.metadata() {
-            Ok(m) if !m.is_file() => return RetiredState::NotOurs,
-            Ok(m) if m.len() > START_LIVE_CAP => return RetiredState::Unreadable("over the size cap".into()),
-            Ok(_) => {}
-            Err(e) => return RetiredState::Unreadable(format!("stat: {e}")),
-        }
-        let mut bytes = Vec::new();
-        if let Err(e) = f.take(START_LIVE_CAP + 1).read_to_end(&mut bytes) {
-            return RetiredState::Unreadable(format!("read: {e}"));
-        }
-        if bytes.len() as u64 > START_LIVE_CAP {
-            return RetiredState::Unreadable("over the size cap (grew while read)".into());
-        }
-        judge(&bytes)
     }
     #[cfg(not(unix))]
     {
+        let parts = match rel_parts(rel) {
+            Ok(p) => p,
+            Err(e) => return RetiredState::Unreadable(e.to_string()),
+        };
+        let (leaf, parents) = parts.split_last().expect("rel_parts is never empty");
+        let judge = |bytes: &[u8]| {
+            if stock.contains(&sha256_hex(bytes)) {
+                RetiredState::Stock
+            } else {
+                RetiredState::Edited
+            }
+        };
         let mut at = root.to_path_buf();
         for comp in parents {
             at.push(comp);
@@ -5594,18 +5626,73 @@ pub fn retired_state(root: &Path, rel: &str, stock: &[String]) -> RetiredState {
     }
 }
 
+/// The one pack folder a retire pass works in (review round 1, F2: an update and a local restore can overlap). unix: the
+/// root is opened ONCE - every look and both parent chains of every move go through that descriptor, so a source and a
+/// destination are always in the same folder - and the root's path must still lead to it. Windows: the root is held by
+/// handle without delete sharing, so it cannot be renamed or replaced while this lives. Elsewhere the move is refused.
+struct RetireRoot {
+    path: PathBuf,
+    #[cfg(unix)]
+    fd: DirFd,
+    #[cfg(windows)]
+    _held: Vec<WinHandle>,
+}
+
+impl RetireRoot {
+    fn open(root: &Path) -> std::io::Result<RetireRoot> {
+        Ok(RetireRoot {
+            path: root.to_path_buf(),
+            #[cfg(unix)]
+            fd: retire_open_root(root)?,
+            #[cfg(windows)]
+            _held: windows_hold_chain(root, &[], false)?.0,
+        })
+    }
+
+    /// The root's path still leads to the folder that was opened (unix: the same device and inode, and no link).
+    fn still_at_its_path(&self) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            use std::os::unix::io::FromRawFd;
+            // a view of the held descriptor that does not close it
+            let held = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(self.fd.0) });
+            match (held.metadata(), std::fs::symlink_metadata(&self.path)) {
+                (Ok(a), Ok(b)) => b.is_dir() && a.dev() == b.dev() && a.ino() == b.ino(),
+                _ => false,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    }
+
+    /// [`retired_state`] in this folder.
+    fn state(&self, rel: &str, stock: &[String]) -> RetiredState {
+        #[cfg(unix)]
+        {
+            retired_state_at(&self.fd, rel, stock)
+        }
+        #[cfg(not(unix))]
+        {
+            retired_state(&self.path, rel, stock)
+        }
+    }
+}
+
 /// The pass's ONE mutation (DESIGN 9.1 R4): a no-replace rename of `from_rel` to `to_rel`, both under `root`
 /// (`mk_to`: the destination's parent folders are made). Destination taken = `AlreadyExists`, nothing changed. No copy,
 /// no delete, no fallback. unix renames between two anchored parent descriptors; Windows holds both parent chains by
 /// handle ([`windows_held_move_no_replace`]); any other system = `Unsupported`: the move is refused.
-fn retire_rename(root: &Path, from_rel: &str, to_rel: &str, mk_to: bool) -> std::io::Result<()> {
+fn retire_rename(root: &RetireRoot, from_rel: &str, to_rel: &str, mk_to: bool) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         let (fp, tp) = (rel_parts(from_rel)?, rel_parts(to_rel)?);
-        let from_d = retire_anchor(root, &fp[..fp.len() - 1], false)?;
+        let from_d = retire_anchor_at(&root.fd, &fp[..fp.len() - 1], false)?;
         #[cfg(test)]
         retire_hook(RetireStep::SourceAnchored, from_rel);
-        let to_d = retire_anchor(root, &tp[..tp.len() - 1], mk_to)?;
+        let to_d = retire_anchor_at(&root.fd, &tp[..tp.len() - 1], mk_to)?;
         no_replace_renameat_between(from_d.0, &c_name(fp[fp.len() - 1])?, to_d.0, &c_name(tp[tp.len() - 1])?)?;
         // Best effort: both folders reach the disk (a failure here does not undo the rename).
         unsafe {
@@ -5616,7 +5703,7 @@ fn retire_rename(root: &Path, from_rel: &str, to_rel: &str, mk_to: bool) -> std:
     }
     #[cfg(windows)]
     {
-        windows_held_move_no_replace(root, from_rel, to_rel, mk_to)
+        windows_held_move_no_replace(&root.path, from_rel, to_rel, mk_to)
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -5784,49 +5871,73 @@ fn retirable_path(rel: &str, scope: PackScope) -> bool {
 
 /// Classify `live_rel`; when it is stock, move it to the first free held name `.retired/<live_rel>[.1 .. .9]`, read it
 /// there, and give it back when the moved bytes are not stock (a save slipped in). Nothing is deleted.
-fn retire_one(dir: &Path, live_rel: &str, stock: &[String], twin: bool) {
-    match retired_state(dir, live_rel, stock) {
+/// `false` = the pack folder is no longer the one the pass opened: the pass stops.
+fn retire_one(root: &RetireRoot, live_rel: &str, stock: &[String], twin: bool) -> bool {
+    let said = |line: String| {
+        retire_say(line);
+        true
+    };
+    match root.state(live_rel, stock) {
         RetiredState::Stock => {}
-        RetiredState::Absent => return,
-        RetiredState::Edited if twin => return,
+        RetiredState::Absent => return true,
+        RetiredState::Edited if twin => return true,
         RetiredState::Edited => {
-            return retire_say(format!("{live_rel}: retired in this version - your edited copy is kept and stays active"))
+            return said(format!("{live_rel}: retired in this version - your edited copy is kept and stays active"))
         }
         RetiredState::NotOurs => {
-            return retire_say(format!("{live_rel}: retired, but a link, a folder or a special file is at its name - not touched"))
+            return said(format!("{live_rel}: retired, but a link, a folder or a special file is at its name - not touched"))
         }
         RetiredState::Unreadable(e) => {
-            return retire_say(format!("{live_rel}: retired, but it cannot be read ({e}) - left, tried again at the next install"))
+            return said(format!("{live_rel}: retired, but it cannot be read ({e}) - left, tried again at the next install"))
         }
     }
     #[cfg(test)]
     retire_hook(RetireStep::AfterClassify, live_rel);
     for n in 0..10 {
-        let held = if n == 0 { format!("{RETIRED_DIR}/{live_rel}") } else { format!("{RETIRED_DIR}/{live_rel}.{n}") };
-        match retire_rename(dir, live_rel, &held, true) {
+        let held = held_name(live_rel, n);
+        if !root.still_at_its_path() {
+            retire_say(format!("{live_rel}: the pack folder was replaced while retiring - not moved, and nothing more is moved"));
+            return false;
+        }
+        match retire_rename(root, live_rel, &held, true) {
             Ok(()) => {
                 #[cfg(test)]
                 retire_hook(RetireStep::AfterMove, live_rel);
-                if retired_state(dir, &held, stock) != RetiredState::Stock {
-                    if let Err(e) = retire_rename(dir, &held, live_rel, false) {
-                        retire_say(format!(
-                            "{live_rel}: it changed while it was being retired and could not be put back ({e}) - your copy is at {held}"
-                        ));
+                let replaced = !root.still_at_its_path();
+                if replaced || root.state(&held, stock) != RetiredState::Stock {
+                    let why = if replaced { "the pack folder was replaced" } else { "it changed" };
+                    match retire_rename(root, &held, live_rel, false) {
+                        Ok(()) if replaced => retire_say(format!(
+                            "{live_rel}: the pack folder was replaced while retiring - left at its name there, and nothing more is moved"
+                        )),
+                        Ok(()) => {}
+                        Err(e) => retire_say(format!(
+                            "{live_rel}: {why} while it was being retired and it could not be put back ({e}) - your copy is at {held}"
+                        )),
                     }
                 }
-                return;
+                return !replaced;
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => {
-                let reach = retire_home().map(|h| reach_note(&h, dir, live_rel)).unwrap_or_default();
-                return retire_say(format!(
+                let reach = retire_home().map(|h| reach_note(&h, &root.path, live_rel)).unwrap_or_default();
+                return said(format!(
                     "{live_rel}: retired, but it could not be moved to {held} ({e}) - left at its name, tried again at the next install{reach}"
                 ));
             }
         }
     }
-    let reach = retire_home().map(|h| reach_note(&h, dir, live_rel)).unwrap_or_default();
-    retire_say(format!("{live_rel}: retired, but ten held names under {RETIRED_DIR}/ are taken - left at its name{reach}"));
+    let reach = retire_home().map(|h| reach_note(&h, &root.path, live_rel)).unwrap_or_default();
+    said(format!("{live_rel}: retired, but ten held names under {RETIRED_DIR}/ are taken - left at its name{reach}"))
+}
+
+/// The ten held names of `live_rel`: `.retired/<live_rel>`, then `.1` .. `.9`.
+fn held_name(live_rel: &str, n: usize) -> String {
+    if n == 0 {
+        format!("{RETIRED_DIR}/{live_rel}")
+    } else {
+        format!("{RETIRED_DIR}/{live_rel}.{n}")
+    }
 }
 
 /// The retire pass (DESIGN 9.1 R1-R4): the LAST step of an install. Stateless - everything is derived from the
@@ -5840,9 +5951,14 @@ fn retire_pass(dir: &Path, items: &[(&str, &str)], scope: PackScope) {
         Some(Err(e)) => return retire_say(format!("{RETIRED_LIST_FILE} of this pack cannot be used ({e}) - no retired file was moved")),
         None => return retire_say(format!("this pack carries no {RETIRED_LIST_FILE} - no retired file was moved")),
     };
+    let root = match RetireRoot::open(dir) {
+        Ok(root) => root,
+        Err(e) => return retire_say(format!("the pack folder cannot be opened as a plain folder ({e}) - no retired file was moved")),
+    };
     for (rel, stock) in retire_candidates(&rows, items, scope) {
-        retire_one(dir, rel, stock, false);
-        retire_one(dir, &format!("{PRISTINE_DIR}/{rel}"), stock, true);
+        if !retire_one(&root, rel, stock, false) || !retire_one(&root, &format!("{PRISTINE_DIR}/{rel}"), stock, true) {
+            break;
+        }
     }
 }
 
@@ -24517,6 +24633,37 @@ mod m11_tests {
         // control: with no handle held the same folder rename works, so the refusals above are the hold's doing
         let away = rig.pack.join("skills-w.away");
         assert!(std::fs::rename(rig.pack.join("skills/w"), &away).is_ok(), "control: the folder can be renamed when not held");
+    }
+
+    /// 0.15.4 U1 (Windows runner, review round 1 F2): while a pass moves a file it holds the pack root itself, so the
+    /// root cannot be renamed away or replaced under it. Control: with the pass over, the same rename works.
+    #[cfg(windows)]
+    #[test]
+    fn windows_handle_held_root_cannot_be_swapped_during_the_pass() {
+        let rig = Rig::new("u1-win-root");
+        rig.write(U1_REL, U1_STOCK.as_bytes());
+        let list = u1_list(&[(U1_REL, &[U1_STOCK])]);
+        let items = [U1_KEEP, (RETIRED_LIST_FILE, list.as_str())];
+        let away = rig.base.join("pack.away");
+        let tries = std::rc::Rc::new(std::cell::RefCell::new(Vec::<bool>::new()));
+        let hook = U1Hook::set({
+            let (pack, away, tries) = (rig.pack.clone(), away.clone(), tries.clone());
+            move |step, rel| {
+                if step == RetireStep::Held && rel == U1_REL {
+                    let moved = std::fs::rename(&pack, &away).is_ok();
+                    if moved {
+                        let _ = std::fs::rename(&away, &pack);
+                    }
+                    tries.borrow_mut().push(moved);
+                }
+            }
+        });
+        retire_pass(&rig.pack, &items, PackScope::Base);
+        drop(hook);
+        assert_eq!(*tries.borrow(), [false], "the root was held while the file was moved");
+        assert_eq!(u1_bytes(&u1_held(&rig, U1_REL)).as_deref(), Some(U1_STOCK.as_bytes()), "and the pass moved it");
+        assert!(std::fs::rename(&rig.pack, &away).is_ok(), "control: the root can be renamed once the pass is over");
+        std::fs::rename(&away, &rig.pack).unwrap();
     }
 
     /// 0.15.4 U1 (Windows runner): a junction in the source chain or at the held folder refuses the move - nothing
