@@ -1288,7 +1288,7 @@ class ProgramBodyLimitStated(unittest.TestCase):
         rule7 = next(l for l in common.splitlines() if l.startswith("7. "))
         self.assertIn(self.RULE7, rule7)
         self.assertTrue(rule7.startswith("7. " + TIER1_EX[1] + ". " + self.RULE7), "EX-2 stays first and verbatim")
-        self.assertIn("1. 심각한 결함(S1 안 켜짐·S2 배정·전달 막힘·S3 주인 파일·작업 유실·S4 업데이트 실패·S5 안전장치 고장)은 이 자비스가 스스로 고친다. " + TIER1_EX[0] + " 고칠 수 없는 이유를 먼저 늘어놓지 않는다.", common)
+        self.assertIn("1. 심각한 결함(S1 안 켜짐·S2 배정·전달 막힘·S3 주인 파일·작업 유실·S4 업데이트 실패·S5 안전장치 고장)은 이 자비스가 스스로 고친다. " + TIER1_EX[0] + ". 고칠 수 없는 이유를 먼저 늘어놓지 않는다.", common)
 
     def test_master_and_ceo_name_it_in_the_repair_flow(self):
         for f in ("MASTER_DIRECTIVE.md", "CEO_TEMPLATE.md"):
