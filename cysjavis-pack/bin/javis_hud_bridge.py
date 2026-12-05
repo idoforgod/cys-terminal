@@ -36,6 +36,11 @@ sys.dont_write_bytecode = True  # (0.14.56) SEAL-1 layer 4: before the spool lea
 _SELF_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SELF_DIR not in sys.path:
     sys.path.append(_SELF_DIR)
+try:
+    from javis_registry import retired_in_pack  # noqa: E402  (0.15.4 U1: a retired stock skill is not offered)
+except ImportError:  # an older javis_registry.py beside this file: nothing is hidden
+    def retired_in_pack(pack_dir, skill_dir):
+        return False
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WEB_DIR = os.path.join(ROOT, "web")
@@ -1721,7 +1726,7 @@ def scan_skills(now=None, sources=None):
             if dirname.startswith("_") or dirname.startswith("."):
                 continue
             sk = os.path.join(base, dirname, "SKILL.md")
-            if not os.path.isfile(sk):
+            if not os.path.isfile(sk) or retired_in_pack(ROOT, os.path.join(base, dirname)):
                 continue
             nm, desc = parse_skill_md(sk, dirname)
             ent = merged.get(nm)

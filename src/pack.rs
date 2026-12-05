@@ -6087,11 +6087,14 @@ impl RetiredView {
         !self.shipped.contains(&key) && self.rows.keys().any(|row| list_key(row) == key && retirable_path(row, self.scope))
     }
 
-    /// The one hiding predicate: retired under exactly this row, and the file there is byte for byte a released one.
+    /// The one hiding predicate: a retired path in any spelling (as [`RetiredView::is_retired`] folds it), and the file
+    /// opened under the asked spelling is byte for byte a released one.
     pub fn hides(&self, root: &Path, rel: &str) -> bool {
-        self.rows.get(rel).is_some_and(|stock| {
-            self.is_retired(rel) && matches!(retired_state(root, rel, stock), RetiredState::Stock)
-        })
+        let key = list_key(rel);
+        self.is_retired(rel)
+            && self.rows.iter().find(|(row, _)| list_key(row) == key).is_some_and(|(_, stock)| {
+                matches!(retired_state(root, rel, stock), RetiredState::Stock)
+            })
     }
 
     /// The rows the installed list carries, with their released hashes (the doctor's report).

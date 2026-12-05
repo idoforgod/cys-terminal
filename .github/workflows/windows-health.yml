@@ -1130,6 +1130,9 @@ jobs:
           #   both parent chains are held, a junction refuses the move, and the pass itself moves a listed stock file.
           cargo_filter_count --lib pack::m11_tests::windows_handle_held_
           CYS_PACK_DIR="$(mktemp -d)" cargo test --lib pack::m11_tests::windows_handle_held_ -- --test-threads=1
+          # 0.15.4 U1: a retired skill asked under another spelling is hidden alike (NTFS opens the same file)
+          cargo_filter_count --lib pack::m11_tests::a_case_twin_of_a_retired_skill_is_hidden
+          CYS_PACK_DIR="$(mktemp -d)" cargo test --lib pack::m11_tests::a_case_twin_of_a_retired_skill_is_hidden -- --test-threads=1
 
       # ── 0.14.52 U (B-229 account mismatch · F-01 activity observer): first native Windows run of their daemon tests. BLOCKING
       #   (no continue-on-error, no `if:`) — this code ships in the release, so a red here must stop the tag lane before a tag is spent.

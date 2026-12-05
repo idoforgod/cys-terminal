@@ -84,6 +84,16 @@ import time
 from datetime import date, timedelta
 from urllib.parse import urlparse
 
+sys.dont_write_bytecode = True  # SEAL-1 layer 4: before the sibling import below
+_SELF_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SELF_DIR not in sys.path:
+    sys.path.append(_SELF_DIR)
+try:
+    from javis_registry import retired_in_pack  # noqa: E402  (0.15.4 U1: a retired stock skill is not offered)
+except ImportError:  # an older javis_registry.py beside this file: nothing is hidden
+    def retired_in_pack(pack_dir, skill_dir):
+        return False
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 RSI = os.path.join(HERE, "javis_rsi.py")
 MEM = os.path.join(HERE, "javis_memory.py")
@@ -587,7 +597,8 @@ def _conflict_corpus():
     round_dir = os.path.dirname(learn_dir())
     files = sorted(glob.glob(os.path.join(pack, "directives", "*.md")))
     files += sorted(glob.glob(os.path.join(round_dir, "*.md")))
-    files += sorted(glob.glob(os.path.join(pack, "skills", "*", "SKILL.md")))
+    files += [p for p in sorted(glob.glob(os.path.join(pack, "skills", "*", "SKILL.md")))
+              if not retired_in_pack(pack, os.path.dirname(p))]
     mem_files = sorted(glob.glob(os.path.join(pack, "memory", "*.md")))
     for p in mem_files:
         if os.path.basename(p) == "MEMORY.md":

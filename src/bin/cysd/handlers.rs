@@ -5395,6 +5395,8 @@ fn learn_checkpoint_apply(
 /// path 동봉: UI가 open_path로 바로 열 수 있게(경로 조립 지식을 UI에 두지 않는다).
 fn learn_scan(dir: &std::path::Path, dirs_mode: bool, week_ago: f64) -> (u64, u64, Vec<Value>) {
     let mut items: Vec<(String, String, f64)> = Vec::new();
+    // 0.15.4 U1: `dirs_mode` is the skills folder - a retired skill that could not be moved is not counted
+    let retired = dir.parent().filter(|_| dirs_mode).and_then(|pack| Some((pack, cys::pack::RetiredView::load(pack).ok()?)));
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let p = e.path();
         let is_dir = p.is_dir();
@@ -5410,6 +5412,9 @@ fn learn_scan(dir: &std::path::Path, dirs_mode: bool, week_ago: f64) -> (u64, u6
         }
         let name = e.file_name().to_string_lossy().into_owned();
         if name.starts_with('.') || name.starts_with('_') {
+            continue;
+        }
+        if retired.as_ref().is_some_and(|(pack, view)| view.hides(pack, &format!("skills/{name}/SKILL.md"))) {
             continue;
         }
         let mtime = e

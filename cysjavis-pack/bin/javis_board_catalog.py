@@ -21,6 +21,16 @@ import json
 import os
 import sys
 
+sys.dont_write_bytecode = True  # SEAL-1 layer 4: before the sibling import below
+_SELF_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SELF_DIR not in sys.path:
+    sys.path.append(_SELF_DIR)
+try:
+    from javis_registry import retired_in_pack  # noqa: E402  (0.15.4 U1: a retired stock skill is not offered)
+except ImportError:  # an older javis_registry.py beside this file: nothing is hidden
+    def retired_in_pack(pack_dir, skill_dir):
+        return False
+
 
 def pack_dir():
     """pack 위치 — CYS_PACK_DIR env 폴백 ~/.cys/pack (다른 pack bin 도구와 동일 관례)."""
@@ -75,7 +85,8 @@ def _installed_skills(skills_root):
     except OSError:
         return out
     for name in entries:
-        if os.path.isfile(os.path.join(skills_root, name, "SKILL.md")):
+        skill = os.path.join(skills_root, name)
+        if os.path.isfile(os.path.join(skill, "SKILL.md")) and not retired_in_pack(pack_dir(), skill):
             out.append(name)
     return out
 

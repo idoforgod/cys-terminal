@@ -273,16 +273,21 @@ def retired_hidden(pack_dir, rel):
     row of it and no longer a shipped path, and the file there is byte for byte a released one. Anything unreadable
     hides nothing. (Ownership and the compiled lists are fenced when the list is generated.)"""
     raw = _read_plain(os.path.join(pack_dir, RETIRED_LIST))
-    meta = _read_plain(os.path.join(pack_dir, INSTALL_MANIFEST))
-    if raw is None or meta is None:
+    if raw is None:
         return False
     try:
-        manifest = json.loads(meta.decode("utf-8"))
         doc = json.loads(raw.decode("utf-8"))
-        if manifest.get(RETIRED_LIST) != hashlib.sha256(raw).hexdigest() or doc.get("schema") != 1:
+        # any spelling of a row is that row; most paths are none, and the manifest is then not read
+        stock = {_list_key(k): v for k, v in doc["files"].items()}.get(_list_key(rel))
+        if stock is None or doc.get("schema") != 1:
             return False
-        stock = doc["files"].get(rel)
-        if stock is None or _list_key(rel) in {_list_key(k) for k in manifest}:
+        meta = _read_plain(os.path.join(pack_dir, INSTALL_MANIFEST))
+        if meta is None:
+            return False
+        manifest = json.loads(meta.decode("utf-8"))
+        if manifest.get(RETIRED_LIST) != hashlib.sha256(raw).hexdigest():
+            return False
+        if _list_key(rel) in {_list_key(k) for k in manifest}:
             return False
     except (ValueError, KeyError, AttributeError, TypeError):
         return False
@@ -295,6 +300,18 @@ def retired_hidden(pack_dir, rel):
             return False
     live = _read_plain(path)
     return live is not None and hashlib.sha256(live).hexdigest() in stock
+
+
+def retired_in_pack(pack_dir, skill_dir):
+    """0.15.4 U1: True when `skill_dir` - a skill folder of the pack, or a profile link into one - is retired and its
+    SKILL.md is still a released one. The readers that list skills do not offer it. Anything unreadable hides nothing."""
+    try:
+        real = os.path.realpath(skill_dir)
+        if not os.path.samefile(os.path.dirname(real), os.path.join(pack_dir, "skills")):
+            return False
+    except (OSError, ValueError):
+        return False
+    return retired_hidden(pack_dir, "skills/%s/SKILL.md" % os.path.basename(real))
 
 
 def visible_skill_dirs(pack_dir):
