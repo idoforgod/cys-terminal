@@ -78,7 +78,7 @@ describe("U7-B the rotation toast", () => {
     await r.api.manualRotateSkewed("0.15.4", true, [{ name: "first", socket: "s1" }]);
     expect(r.calls.some((c) => c.cmd === "rotate_dept_daemon")).toBe(true);
     const last = r.notices.at(-1) as [string, string, string];
-    expect(last).toBeDefined();
+    expect(last === undefined).toBe(false);
     const [, title, body] = last;
     expect(title).not.toContain("✅");
     expect(title).not.toContain("완료");
