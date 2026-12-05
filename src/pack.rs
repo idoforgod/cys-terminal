@@ -6311,19 +6311,15 @@ fn park_user_copy(dir: &Path, rel: &str, bytes: &[u8]) -> Result<ParkOutcome, St
     park_copy(dir, rel, bytes, true)
 }
 
-/// 0.15.4: `<rel>.new` may hold text the user typed into it. Before it is removed or overwritten: bytes that are neither
-/// this release's nor an earlier release's are kept as `<rel>.new.user` ([`park_copy`]). false = leave the file as it is.
-fn side_copy_free(dir: &Path, rel: &str, vendor: &str, sources: &UpdateSources) -> bool {
+/// 0.15.4 (CEO A2289 = B): `<rel>.new` may hold text the user typed into it, and equality with a release's text is content,
+/// not origin. Before it is removed or overwritten its bytes are ALWAYS kept as `<rel>.new.user` ([`park_copy`]).
+/// false = leave the file as it is. (`_vendor` and `_sources` are no longer read; the callers still pass them.)
+fn side_copy_free(dir: &Path, rel: &str, _vendor: &str, _sources: &UpdateSources) -> bool {
     let side = format!("{rel}.new");
     match read_start_meta(&dir.join(&side)) {
         StartRead::Missing => true,
         StartRead::Unreadable(_) => false,
-        StartRead::Bytes(b) => {
-            let text = std::str::from_utf8(&b).ok();
-            text == Some(vendor)
-                || text.is_some_and(|t| sources.prev_vendor_for(rel).contains(&content_hash(t)))
-                || park_copy(dir, &side, &b, true).is_ok()
-        }
+        StartRead::Bytes(b) => park_copy(dir, &side, &b, true).is_ok(),
     }
 }
 
