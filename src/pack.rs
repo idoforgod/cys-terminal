@@ -25299,6 +25299,93 @@ mod m11_tests {
         }
     }
 
+    // ───────────────────────── 0.15.4 U1 review round 1, F4: a retired skill that could not move is offered by none ──
+    /// An installed pack with the retired skill still at its name (as after a refused move) under the folder spelling
+    /// `dir`, a kept skill beside it, and a profile skills folder that links to both.
+    #[cfg(unix)]
+    fn u1_f4_pack(tag: &str, live: &str, dir: &str) -> Rig {
+        let rig = Rig::new(tag);
+        u1_install(&rig, &u1_list(&[(U1_REL, &[U1_STOCK])]));
+        rig.write(&format!("skills/{dir}/SKILL.md"), live.as_bytes());
+        rig.write("skills/u1-kept/SKILL.md", b"---\nname: u1-kept\n---\nKEPT\n");
+        let profile = rig.base.join("home/.claude/skills");
+        std::fs::create_dir_all(&profile).unwrap();
+        for name in [dir, "u1-kept"] {
+            std::os::unix::fs::symlink(rig.pack.join("skills").join(name), profile.join(name)).unwrap();
+        }
+        rig
+    }
+
+    /// One reader (`code` gets the pack's bin folder, the pack and the profile skills folder, and prints what it
+    /// offers) over: the released file, the user's edit, and the released file under another spelling of the folder.
+    #[cfg(unix)]
+    fn u1_f4_reader(tag: &str, code: &str) {
+        let bin = Path::new(env!("CARGO_MANIFEST_DIR")).join("cysjavis-pack").join("bin");
+        let cases = [(U1_STOCK, "u1-gone", true), (U1_MINE, "u1-gone", false), (U1_STOCK, "U1-Gone", true)];
+        for (i, (live, dir, hidden)) in cases.into_iter().enumerate() {
+            let rig = u1_f4_pack(&format!("{tag}-{i}"), live, dir);
+            let out = crate::python_command("python3")
+                .args(["-I", "-B", "-c", code])
+                .arg(&bin)
+                .arg(&rig.pack)
+                .arg(rig.base.join("home/.claude/skills"))
+                .env("HOME", rig.base.join("home"))
+                .env("CYS_PACK_DIR", &rig.pack)
+                .output()
+                .expect("python3");
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            let seen = String::from_utf8_lossy(&out.stdout).to_lowercase();
+            assert!(seen.contains("u1-kept"), "{dir}: the control skill is offered: {seen}");
+            assert_eq!(seen.contains("u1-gone"), !hidden, "{dir}, hidden={hidden}: {seen}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_board_proposal_does_not_offer_a_retired_skill() {
+        u1_f4_reader(
+            "u1-f4-board",
+            "import sys, io, json, contextlib; sys.path.insert(0, sys.argv[1]); import javis_board_catalog as b\n\
+             buf = io.StringIO()\n\
+             with contextlib.redirect_stdout(buf): b.cmd_propose(None)\n\
+             print(' '.join(c['name'] + ':' + c['scope'] for c in json.loads(buf.getvalue())['candidates']))",
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_hud_skill_list_does_not_offer_a_retired_skill() {
+        u1_f4_reader(
+            "u1-f4-hud",
+            "import sys; sys.path.insert(0, sys.argv[1]); import javis_hud_bridge as h\n\
+             h.ROOT = sys.argv[2]\n\
+             out = h.scan_skills(sources=[(sys.argv[2] + '/skills', 'pack'), (sys.argv[3], 'claude')])\n\
+             print(' '.join(s['name'] + '@' + a for s in out['skills'] for a in s['accounts']))",
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_learning_corpus_does_not_read_a_retired_skill() {
+        u1_f4_reader(
+            "u1-f4-learn",
+            "import sys, os; sys.path.insert(0, sys.argv[1]); import javis_learn as l\n\
+             print(' '.join(os.path.basename(os.path.dirname(p)) for p in l._conflict_corpus() if p.endswith('SKILL.md')))",
+        );
+    }
+
+    /// The hiding predicate answers for another spelling of the same file too (this volume opens it).
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn a_case_twin_of_a_retired_skill_is_hidden() {
+        let twin = "skills/U1-Gone/SKILL.md";
+        let rig = u1_e_pack("u1-f4-twin", U1_STOCK, |_| {});
+        assert!(rig.read(twin).is_some(), "fixture: this volume opens the twin spelling");
+        assert!(retired_hidden(&rig.pack, twin), "the released file under another spelling is hidden");
+        rig.write(U1_REL, U1_MINE.as_bytes());
+        assert!(!retired_hidden(&rig.pack, twin), "the user's edit is not");
+    }
+
     /// F3 / F4's startup arm: a daemon start installs only when the pack is behind the binary, so a retired file the
     /// user put back stays where it is. (The start's recovery can give a held file back - never retire one.)
     #[test]

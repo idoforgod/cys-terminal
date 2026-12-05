@@ -45875,6 +45875,18 @@ mod tests {
         assert_eq!(run_skill(SkillAction::Show { name: "u1-gone".into() }), 0, "the user's edit still resolves");
     }
 
+    /// Another spelling of the name opens the same file on this volume: the command hides it alike.
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn the_cli_skill_reader_hides_a_retired_skill_asked_in_another_case() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (td, _env) = u1_bin_pack("u1case", Some(U1_STOCK));
+        let _l = cys::pack::EnvGuard::set("CYS_LOCAL_DIR", &td.parent().unwrap().join("local"));
+        assert_eq!(run_skill(SkillAction::Show { name: "U1-Gone".into() }), 1, "stock and retired: hidden");
+        std::fs::write(td.join(U1_REL), U1_MINE).unwrap();
+        assert_eq!(run_skill(SkillAction::Show { name: "U1-Gone".into() }), 0, "the user's edit still resolves");
+    }
+
     #[test]
     fn pack_adopt_refuses_a_retired_path() {
         let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());

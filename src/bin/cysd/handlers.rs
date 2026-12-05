@@ -13896,6 +13896,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 0.15.4 U1: a retired skill that could not be moved is not counted while its file is the released one.
+    #[test]
+    fn the_skills_count_leaves_out_a_retired_skill() {
+        let pack = std::env::temp_dir().join(format!("cys-u1-retired-count-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&pack);
+        let stock = "---\nname: u1-gone\n---\nSTOCK\n";
+        for (name, text) in [("u1-gone", stock), ("u1-kept", "kept")] {
+            std::fs::create_dir_all(pack.join("skills").join(name)).unwrap();
+            std::fs::write(pack.join("skills").join(name).join("SKILL.md"), text).unwrap();
+        }
+        let list = format!(
+            r#"{{"schema":1,"files":{{"skills/u1-gone/SKILL.md":["{}"]}}}}"#,
+            cys::pack::content_hash_pub(stock)
+        );
+        std::fs::write(pack.join(cys::pack::RETIRED_LIST_FILE), &list).unwrap();
+        let mut manifest = serde_json::Map::new();
+        manifest.insert(cys::pack::RETIRED_LIST_FILE.to_string(), json!(cys::pack::content_hash_pub(&list)));
+        std::fs::write(pack.join(cys::pack::INSTALL_MANIFEST), Value::Object(manifest).to_string()).unwrap();
+        let (total, _, recent) = learn_scan(&pack.join("skills"), true, 0.0);
+        assert_eq!((total, recent[0]["name"].as_str()), (1, Some("u1-kept")), "{recent:?}");
+        std::fs::write(pack.join("skills/u1-gone/SKILL.md"), "edited").unwrap();
+        assert_eq!(learn_scan(&pack.join("skills"), true, 0.0).0, 2, "the user's edit counts");
+        let _ = std::fs::remove_dir_all(&pack);
+    }
+
     /// ★(0.14.42 · perf R3-6) live_cwd **단일 관측 · 단일 손잡이 핀**.
     /// ① surface.list · org.status · 좌석 회수 호출자 축은 `live_cwds` 를 경유한다 — 운영 구간(테스트
     ///   모듈 앞)의 sysinfo cwd 조회(`.with_cwd(`)는 `live_cwds_legacy` 한 곳뿐이어야 한다. 둘 이상이면
