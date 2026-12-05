@@ -9659,7 +9659,8 @@ pub(crate) fn queue_remedy(blocked_by: &str, d: &QueueBlockDiag) -> (&'static st
                 "alt_screen",
                 format!(
                     "전체화면(대체 화면)이라 프롬프트를 확인하지 못한다 — 전경이 에이전트라 {}. 그래도 막혀 있으면 Claude Code 면 `/tui default`; \
-                     Windows 는 `~/.cys/win-no-alt-screen` 파일을 만들고 새 pane 으로 띄운다",
+                     Windows 는 `~/.cys/win-no-alt-screen` 파일을 만들고 새 pane 으로 띄운다; \
+                     Codex 이고 창이 27칸보다 좁다면 안내 문구가 잘려 그려져 확인하지 못했을 수 있다 — 창을 27칸 이상으로 넓힌다",
                     promise(d)
                 ),
             )
