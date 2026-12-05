@@ -8369,7 +8369,7 @@ async function manualRotateSkewed(appVer: string, heldMain: boolean, heldDepts: 
     clearSkewBadge();
     if (deptRestoreFailed)
       toast("health", "⚠ 교대 후 부서 복원 실패", `데몬은 v${appVer}로 교대됐으나 일부 부서 노드 복원이 실패했습니다 — 상태를 점검하세요.`);
-    else toast("watchdog", "✅ 데몬 교대 완료", `데몬이 v${appVer}로 교대됐습니다. 노드 복원이 진행됩니다.`);
+    else toast("watchdog", "데몬 교대됨", `데몬이 v${appVer}로 교대됐습니다. 직원 복원 결과는 확인하지 못했습니다 — 직원 목록에서 확인하세요.`);
   } catch (e) {
     dismissToast("rotate-daemon");
     if (rotationRefused(e)) {
@@ -10515,7 +10515,7 @@ async function start() {
       // 결함1: 부서가 있어도 본부(HQ) 복원 실패가 묻히지 않게 hq_ok===false를 health로 승격.
       if (p.hq_ok === false) toast("health", "⚠ 본부 복원 실패 포함", `본부 노드 복원 실패 · 부서 성공 ${ok} · 실패 ${fail} — 상태를 점검하세요.`);
       else if (fail > 0) toast("health", "⚠ 직원 복귀 일부 실패", `부서 복원 성공 ${ok} · 실패 ${fail} — 상태를 점검하세요.`);
-      else toast("watchdog", "✅ 직원 복귀 완료", `노드 세션 복원 완료 (부서 ${ok}).`);
+      else toast("watchdog", "직원 복원 절차 종료", "복원이 보고된 실패 없이 끝났습니다. 직원 좌석이 실제로 떴는지는 확인하지 못했습니다 — 직원 목록에서 확인하세요.");
     } else if (p.phase === "error") {
       dismissToast("restore");
       toast("health", "복원 실패", p.detail ?? "노드 복원 실행에 실패했습니다.");
