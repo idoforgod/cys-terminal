@@ -24667,7 +24667,12 @@ mod u1_floor_tests {
         for (i, (site, rel, vendor, installed, live, pristine, kind, boot)) in cases.iter().enumerate() {
             // what stands in the side copy: the user's text | this release's text | an earlier release's text; and whether
             // a copy can be made at all (a folder in the way of `<name>.new.user`)
-            for (side_text, blocked) in [("typed\n", false), ("typed\n", true), (*vendor, false), ("EARLIER RELEASE\n", false)] {
+            let mut variants = vec![("typed\n", false, false), ("typed\n", true, false), (*vendor, false, false), ("EARLIER RELEASE\n", false, false)];
+            if cfg!(unix) {
+                // a `.new` that is not a plain file (a link the user made) cannot be copied: it is left as it is
+                variants.push(("typed\n", false, true));
+            }
+            for (side_text, blocked, link) in variants {
                 let w = world(&format!("side-{i}"));
                 let write = |name: &str, text: &str| {
                     let p = w.pack.join(name);
@@ -24677,7 +24682,15 @@ mod u1_floor_tests {
                 let side = format!("{rel}.new");
                 let copy = w.pack.join(format!("{side}.user"));
                 write(rel, live);
-                write(&side, side_text);
+                if link {
+                    #[cfg(unix)]
+                    {
+                        write("my-side.txt", side_text);
+                        std::os::unix::fs::symlink(w.pack.join("my-side.txt"), w.pack.join(&side)).unwrap();
+                    }
+                } else {
+                    write(&side, side_text);
+                }
                 write(INSTALL_MANIFEST, &serde_json::json!({ *rel: content_hash(installed) }).to_string());
                 if *pristine {
                     write(&format!("{PRISTINE_DIR}/{rel}"), installed);
@@ -24701,7 +24714,10 @@ mod u1_floor_tests {
                 let kept = std::fs::read_to_string(&copy).ok();
                 let what = format!("{site} · side copy {side_text:?}{} -> .new={now:?} .new.user={kept:?}", if blocked { " · no copy possible" } else { "" });
                 let typed = side_text == "typed\n";
+                let still_link = std::fs::symlink_metadata(w.pack.join(&side)).is_ok_and(|m| m.file_type().is_symlink())
+                    && std::fs::read_to_string(w.pack.join("my-side.txt")).ok().as_deref() == Some(side_text);
                 let ok = match (typed, blocked) {
+                    _ if link => still_link,
                     // typed text: moved aside first, then the site did its work
                     (true, false) => kept.as_deref() == Some("typed\n") && now.as_deref() != Some("typed\n"),
                     // no copy = leave it
@@ -24710,7 +24726,7 @@ mod u1_floor_tests {
                     (false, _) => kept.is_none(),
                 };
                 if !ok {
-                    failures.push(what);
+                    failures.push(if link { format!("{what} (.new is a link: still a link={still_link})") } else { what });
                 }
             }
         }

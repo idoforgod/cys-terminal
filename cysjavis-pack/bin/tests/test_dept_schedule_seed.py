@@ -62,9 +62,13 @@ def seed_checks():
     dst = os.path.join(pack, "agents.json")
     env = {"HOME": root, "CYS_PACK_DIR": base, "PATH": os.path.dirname(sys.executable) + ":/usr/bin:/bin"}
 
+    errs = []
+
     def seed():
-        return subprocess.run(["bash", "-c", fn + '\nseed_agents_account "$1" "$2"\n', "seed", pack, "/acct/x"],
-                              env=env, capture_output=True).returncode
+        p = subprocess.run(["bash", "-c", fn + '\nseed_agents_account "$1" "$2"\n', "seed", pack, "/acct/x"],
+                           env=env, capture_output=True)
+        errs.append(p.stderr)
+        return p.returncode
 
     def write(data):
         with open(dst, "wb") as f:
@@ -89,16 +93,27 @@ def seed_checks():
     rc = seed()
     ck("★agents.json: 두 번째 교체도 앞 사본을 덮지 않는다", rc == 0 and copies() == sorted([mine, broken]),
        "rc=%d copies=%d" % (rc, len(copies())))
+    # the old file can be read but the copy itself fails (planted: copy2 raises, as on a full disk)
+    inject = os.path.join(root, "inject")
+    os.makedirs(inject)
+    with open(os.path.join(inject, "sitecustomize.py"), "w", encoding="utf-8") as f:
+        f.write("import shutil\ndef _full(*a, **k):\n    raise OSError(28, 'planted-copy-failure')\nshutil.copy2 = _full\n")
+    write(mine)
+    env["PYTHONPATH"] = inject
+    rc = seed()
+    del env["PYTHONPATH"]
+    ck("★agents.json: 복사가 실패하면 교체하지 않는다", rc != 0 and read(dst) == mine
+       and b"planted-copy-failure" in errs[-1], "rc=%d" % rc)
     if hasattr(os, "geteuid") and os.geteuid() == 0:
-        return 3
+        return 4
     write(mine)
     os.chmod(dst, 0)  # the old file cannot be read, so it cannot be copied
     try:
         rc = seed()
     finally:
         os.chmod(dst, 0o644)
-    ck("★agents.json: 사본을 못 만들면 교체하지 않는다", rc != 0 and read(dst) == mine, "rc=%d" % rc)
-    return 4
+    ck("★agents.json: 읽을 수 없으면 교체하지 않는다", rc != 0 and read(dst) == mine, "rc=%d" % rc)
+    return 5
 
 
 if os.name != "nt":  # the function runs the system python3 through bash
