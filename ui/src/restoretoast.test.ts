@@ -1,0 +1,97 @@
+// U7-B (row 40a): the "restore done" and "daemon rotated" toasts say only what the app measured.
+// The app knows that a restore COMMAND ended without an error and that the daemon was rotated. It does not
+// know that the seats came up (a seat command that was typed into a shell with no agent CLI also counts as
+// done), so a success toast that says "복귀 완료" / "✅" after a restore whose seats never started is a wrong
+// result shown. Failures the app can see keep their own warning toasts (control below).
+import { describe, it, expect } from "bun:test";
+import { readFileSync } from "node:fs";
+
+declare const Bun: { Transpiler: new (o: { loader: "ts" }) => { transformSync(s: string): string } };
+const main = readFileSync(new URL("./main.ts", import.meta.url), "utf-8");
+
+function region(from: string, to: string): string {
+  const a = main.indexOf(from);
+  if (a < 0) throw new Error(`region start missing: ${from}`);
+  const b = main.indexOf(to, a);
+  if (b < a) throw new Error(`region end missing: ${to}`);
+  return main.slice(a, b);
+}
+
+// the real restore-progress listener body
+const restoreListener = region('await listen("restore-progress"', "// (T4) init-pack");
+
+describe("U7-B the restore-progress toasts", () => {
+  it("the done toast does not claim the seats are back", () => {
+    expect(restoreListener).not.toContain("✅ 직원 복귀 완료");
+    expect(restoreListener).not.toContain("노드 세션 복원 완료");
+    expect(restoreListener).toContain("복원 명령이 오류 없이 끝났습니다");
+    expect(restoreListener).toContain("확인하지 못했습니다");
+  });
+
+  it("the failures the app can see keep their warning toasts", () => {
+    for (const keep of ["⚠ 본부 복원 실패 포함", "⚠ 직원 복귀 일부 실패", '"복원 실패"', "직원 복귀 일부 보류"]) {
+      expect(restoreListener).toContain(keep);
+    }
+  });
+});
+
+// the real rotation function, run with the same rig style as rotationprobe.test.ts
+const begin = main.indexOf("let verSkewBadge:");
+const end = main.indexOf("async function promptPackInstall", begin);
+if (begin < 0 || end < begin) throw new Error("rotation function region missing");
+const js = new Bun.Transpiler({ loader: "ts" }).transformSync(main.slice(begin, end));
+
+type Call = { cmd: string; args?: Record<string, unknown> };
+function rig(restoreOk: boolean) {
+  const calls: Call[] = [];
+  const notices: unknown[][] = [];
+  const scope = {
+    rotatingDaemon: false, purgingDept: false, factoryResetting: false, resetCompleted: false,
+    document: {
+      getElementById: () => ({ appendChild: () => {} }),
+      createElement: () => ({ textContent: "", title: "", isConnected: true, remove() { this.isConnected = false; } }),
+    },
+    invoke: async (cmd: string, args?: Record<string, unknown>) => {
+      calls.push({ cmd, args });
+      if (cmd === "app_version") return "0.15.4";
+      if (cmd === "drain_verify") return { all_saved: true, nodes: [], pending_loss_warning: [] };
+      return { restore_ok: restoreOk };
+    },
+    toast: (...args: unknown[]) => notices.push(args),
+    stickyToast: () => {}, dismissToast: () => {},
+    confirmModal: async () => true,
+    daemonActionBlocked: () => false,
+    daemonActionBlockedMsg: () => "busy",
+    classifyDrainVerifyFallback: () => null,
+    drainVerifyFallbackToast: () => ({ title: "fallback", body: "fallback" }),
+    drainVerifyUnresponsiveLines: () => [],
+  };
+  const api = new Function("scope", `with (scope) { ${js}\nreturn { manualRotateSkewed }; }`)(scope) as {
+    manualRotateSkewed(v: string, main: boolean, depts: { name: string; socket: string }[]): Promise<void>;
+  };
+  return { api, calls, notices };
+}
+
+describe("U7-B the rotation toast", () => {
+  it("a rotation whose restore command ended well says the daemon rotated and that seats were not checked", async () => {
+    const r = rig(true);
+    await r.api.manualRotateSkewed("0.15.4", true, [{ name: "first", socket: "s1" }]);
+    expect(r.calls.some((c) => c.cmd === "rotate_dept_daemon")).toBe(true);
+    const last = r.notices.at(-1) as [string, string, string];
+    expect(last).toBeDefined();
+    const [, title, body] = last;
+    expect(title).not.toContain("✅");
+    expect(title).not.toContain("완료");
+    expect(body).toContain("v0.15.4로 교대됐습니다");
+    expect(body).toContain("확인하지 못했습니다");
+    expect(body).not.toContain("복원이 진행됩니다");
+  });
+
+  it("a rotation whose department restore failed keeps its warning toast", async () => {
+    const r = rig(false);
+    await r.api.manualRotateSkewed("0.15.4", true, [{ name: "first", socket: "s1" }]);
+    const last = r.notices.at(-1) as [string, string, string];
+    expect(last[0]).toBe("health");
+    expect(last[1]).toContain("교대 후 부서 복원 실패");
+  });
+});
