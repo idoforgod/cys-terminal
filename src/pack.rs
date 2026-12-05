@@ -24649,7 +24649,8 @@ mod u1_floor_tests {
         assert!(failures.is_empty(), "an update path lost something of the user's:\n  {}", failures.join("\n  "));
     }
 
-    /// The `<name>.new` side copy: every place that removes or overwrites it keeps a typed-in text first.
+    /// The `<name>.new` side copy: every place that removes or overwrites it keeps its text first - the user's typed text and,
+    /// since CEO A2289 = B, also a text that equals this release's or an earlier release's (equality is content, not origin).
     #[test]
     fn u1_floor_a_typed_in_new_copy_is_kept_before_it_is_removed_or_overwritten() {
         // (site, rel, user-owned vendor, installed text, live text, pristine, pending kind, boot-critical)
@@ -24722,8 +24723,9 @@ mod u1_floor_tests {
                     (true, false) => kept.as_deref() == Some("typed\n") && now.as_deref() != Some("typed\n"),
                     // no copy = leave it
                     (true, true) => now.as_deref() == Some("typed\n"),
-                    // a release's own text is not the user's: no copy is made
-                    (false, _) => kept.is_none(),
+                    // 0.15.4 (CEO A2289 = B): equality with a release is content, not origin - a release's own text is copied
+                    // first too, and with no copy possible the file is left; its bytes are never gone without a copy
+                    (false, _) => kept.as_deref() == Some(side_text) || now.as_deref() == Some(side_text),
                 };
                 if !ok {
                     failures.push(if link { format!("{what} (.new is a link: still a link={still_link})") } else { what });
