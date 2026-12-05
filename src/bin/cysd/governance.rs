@@ -9659,7 +9659,8 @@ pub(crate) fn queue_remedy(blocked_by: &str, d: &QueueBlockDiag) -> (&'static st
                 "alt_screen",
                 format!(
                     "전체화면(대체 화면)이라 프롬프트를 확인하지 못한다 — 전경이 에이전트라 {}. 그래도 막혀 있으면 Claude Code 면 `/tui default`; \
-                     Windows 는 `~/.cys/win-no-alt-screen` 파일을 만들고 새 pane 으로 띄운다",
+                     Windows 는 `~/.cys/win-no-alt-screen` 파일을 만들고 새 pane 으로 띄운다; \
+                     Codex 이고 창이 27칸보다 좁다면 안내 문구가 잘려 그려져 확인하지 못했을 수 있다 — 창을 27칸 이상으로 넓힌다",
                     promise(d)
                 ),
             )
@@ -23678,6 +23679,74 @@ mod tests {
         // THE DEFECT: the narrow pane, placeholder clipped at the right edge, idle and quiet
         let (d, why) = run(23, &frame("› Ask Codex to do anyt", &[]), 5, "[u1] narrow");
         assert!(d, "narrow codex pane (live 615 frame) must deliver; blocked_reason={why}");
+    }
+
+    // ★(0.15.4 · U4 · M2b) The codex hint is cut at the pane's right edge. The head ruled (codex read of u4/codex-hint = CUT, option 1
+    //   leaves 0.15.4): the three widths where the cut lands right after a space (13, 16, 19) stay HELD, and the remedy tells the
+    //   truth about them. These pins hold that ruling.
+    const U4_HINT: &str = "Ask Codex to do anything";
+
+    /// One run of the queue gate on a codex seat: `cols` wide pane, the composer row `composer` painted with the cursor at 2 (Home),
+    /// nothing counted, output quiet for 5 s. Rows are short enough never to wrap at 12. Returns (delivered, blocked_reason).
+    fn u4_run(daemon: &Arc<Daemon>, s: &Arc<crate::state::Surface>, cols: u16, composer: &str) -> (bool, String) {
+        let lines = ["• ack", "  ok", " ", " ", composer, " ", "  gpt-6", "  ~/dev"];
+        *s.last_queue_delivery_at.lock().unwrap() = None;
+        s.set_pending_input(0);
+        *s.queue_blocked.lock().unwrap() = None;
+        s.parser.lock().unwrap().set_size(24, cols);
+        let e = daemon.next_queue_entry("[u4] probe".into(), None, "test");
+        s.pending_queue.lock().unwrap().push_back(e);
+        paint_screen(s, &lines, 4, 2, true);
+        quiet_since(s, 5);
+        tick(daemon);
+        let delivered = s.pending_queue.lock().unwrap().is_empty();
+        let why = blocked_reason(s);
+        s.pending_queue.lock().unwrap().clear();
+        (delivered, why)
+    }
+
+    /// The composer row codex draws at `cols` columns for the empty box (its hint, cut one column short of the edge).
+    fn u4_clip_row(cols: u16) -> String {
+        let n = usize::from(cols);
+        let shown = if n >= U4_HINT.len() + 3 { U4_HINT } else { &U4_HINT[..n - 3] };
+        format!("› {shown}")
+    }
+
+    /// The `alt_screen` remedy of a seat whose foreground is an agent says that a Codex pane narrower than 27 columns may be the
+    /// cause and to widen it; a foreground that is not an agent keeps the previous text; the sentences already pinned stay.
+    #[test]
+    fn u4_remedy_alt_screen_names_a_narrow_codex_pane() {
+        let fg = QueueBlockDiag { alt_fg_agent: true, input_model: "v3", ..QueueBlockDiag::default() };
+        let (code, t) = queue_remedy(BLOCKED_ALT_SCREEN, &fg);
+        assert_eq!(code, "alt_screen", "{t}");
+        assert!(t.contains("Codex 이고 창이 27칸보다 좁다면") && t.contains("창을 27칸 이상으로 넓힌다"), "{t}");
+        assert!(t.contains("전경이 에이전트라") && t.contains("`/tui default`") && t.contains("~/.cys/win-no-alt-screen"), "{t}");
+        let (_, other) = queue_remedy(BLOCKED_ALT_SCREEN, &QueueBlockDiag { alt_fg_agent: false, ..fg.clone() });
+        assert!(!other.contains("27칸"), "a foreground that is not an agent keeps the previous text: {other}");
+    }
+
+    /// The empty codex box at every width 12..27: 13, 16 and 19 are HELD (`alt_screen`) and the remedy shown for that hold names the
+    /// width; every other width delivers. Same on every OS. (0.15.3 behaviour; option 1 would have opened the three widths.)
+    #[test]
+    fn u4_remedy_13_16_19_stay_held_and_the_remedy_is_shown() {
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_pack, _env) = wp5_env("u4-remedy-held");
+        let (daemon, s) = wp5_seat("u4-remedy-held", "codex");
+        let mut wrong: Vec<String> = Vec::new();
+        for cols in 12u16..=27 {
+            let (delivered, why) = u4_run(&daemon, &s, cols, &u4_clip_row(cols));
+            let held_width = matches!(cols, 13 | 16 | 19);
+            if held_width {
+                let d = QueueBlockDiag { alt_fg_agent: true, ..super::queue_block_diag(&daemon, &s) };
+                let (_, t) = queue_remedy(&why, &d);
+                if delivered || !why.starts_with("alt_screen") || !t.contains("27칸 이상으로 넓힌다") {
+                    wrong.push(format!("{cols}: delivered={delivered} why={why} remedy={t}"));
+                }
+            } else if !delivered {
+                wrong.push(format!("{cols}: held ({why}) but this width delivers on 0.15.3"));
+            }
+        }
+        assert!(wrong.is_empty(), "widths that do not match the ruling:\n  {}", wrong.join("\n  "));
     }
 
     /// ★(0.14.31 · 리뷰 R1 · claude minor 7) **codex 작업 중 프레임은 배달 자격이 아니다** —
