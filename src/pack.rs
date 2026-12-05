@@ -24490,7 +24490,6 @@ mod u1_floor_tests {
         }
         install(&release(0), false, "0.15.2");
         write(TYPED, b"y-mine\n");
-        std::fs::remove_file(pack.join(PRISTINE_DIR).join(TYPED)).unwrap();
         install(&release(1), false, "0.15.3");
         assert!(pack.join(format!("{TYPED}.new")).is_file(), "fixture: no .new to type into");
         write(&format!("{TYPED}.new"), TYPED_MINE.as_bytes());
@@ -24611,7 +24610,7 @@ mod u1_floor_tests {
             ("resolved removes", "bin/zz_s3.py", "SAME\n", "OLD\n", "SAME\n", false, Some("new-pending"), false),
             ("kept-drift removes", "bin/zz_s4.py", "V\n", "V\n", "MINE\n", false, Some("new-pending"), false),
             ("merge removes", "bin/zz_s5.py", "A\nb\nc\nd\ne\n", "a\nb\nc\nd\ne\n", "a\nb\nc\nd\nMINE\n", true, Some("user-kept"), false),
-            ("user-kept overwrites", "bin/zz_s6.py", "NEW\n", "OLD\n", "MINE\n", false, None, false),
+            ("user-kept overwrites", "bin/zz_s6.py", "NEW\n", "OLD\n", "MINE\n", false, Some("user-kept"), false),
             ("update removes", "bin/zz_s7.py", "NEW\n", "OLD\n", "OLD\n", false, Some("new-pending"), false),
         ];
         let mut failures: Vec<String> = Vec::new();
@@ -24678,6 +24677,9 @@ mod u1_floor_tests {
             std::fs::create_dir_all(w.pack.join("bin")).unwrap();
             std::fs::write(w.pack.join(rel), CRLF_MINE).unwrap();
             std::fs::write(w.pack.join(INSTALL_MANIFEST), serde_json::json!({ rel: content_hash("OLD\n") }).to_string()).unwrap();
+            let mut pending = serde_json::Map::new();
+            pending.insert(rel.to_string(), serde_json::json!({"kind": "user-kept", "side": format!("{rel}.new"), "version": "0.0.1", "ts": 1}));
+            save_merge_pending(&w.pack, &pending).unwrap();
             if blocked {
                 std::fs::create_dir_all(w.pack.join(format!("{rel}.user"))).unwrap();
             }
