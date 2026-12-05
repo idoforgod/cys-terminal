@@ -361,6 +361,100 @@ describe("U15 F1 — 따라 읽기는 되먹이지 않는다", () => {
   });
 });
 
+describe("U15 G1 — 누르는 순간 그 소켓의 마지막 답에 없는 요청은 보내지 않는다", () => {
+  // main.ts 와 같은 배선: 카드가 온 소켓의 보관함을 누를 때마다 본다
+  const draw = (store: ReturnType<typeof mkStore>, shown: Awaited<ReturnType<typeof U15.collectRepairCards>>["cards"][number], sent: string[], redraws: { n: number }) =>
+    buildRepairCard(doc, shown.card, 1_000_000, (_id, d) => void sent.push(d), {
+      onExpired: () => void redraws.n++,
+      stillPending: () => U15.repairStillPending(store, shown.socket, shown.card.request_id, 1_000_000),
+    });
+  const buttons = (e: unknown, label: string) => (e as El).all().filter((x) => x.textContent === label);
+  const press = (e: unknown, label: string) => buttons(e, label)[0].onclick!();
+  it("resolvedBeforeRedraw: 확인이 열린 채 새 읽기가 요청을 뺐으면, 다른 소켓을 기다리는 동안의 확인·거절도 보내지 않는다", async () => {
+    const baseAnswers = [reply(null, named("rq-hq")), reply(null)];
+    const slow = held<unknown>();
+    let deptAsked = 0;
+    const store = mkStore(async (s) => (s === null ? baseAnswers.shift() : deptAsked++ === 0 ? reply(DEPT) : slow.promise));
+    const [shown] = (await U15.collectRepairCards(store, SOURCES())).cards;
+    const sent: string[] = [];
+    const redraws = { n: 0 };
+    const confirming = draw(store, shown, sent, redraws);
+    const other = draw(store, shown, sent, redraws);
+    press(confirming, REPAIR_APPROVE_LABEL);
+    const newer = U15.collectRepairCards(store, SOURCES()); // 본부는 곧 빈 목록, 부서는 아직
+    await tick();
+    press(confirming, REPAIR_CONFIRM_YES);
+    press(other, REPAIR_REJECT_LABEL);
+    expect(sent).toEqual([]);
+    expect(redraws.n).toBe(2);
+    slow.release(reply(DEPT));
+    expect(shownAs(await newer)).toEqual([]);
+  });
+  it("대조: 마지막 답이 아직 '대기' 로 싣고 있으면 보낸다", async () => {
+    const store = mkStore(async (s) => (s === null ? reply(s, named("rq-hq")) : reply(s)));
+    const [shown] = (await U15.collectRepairCards(store, SOURCES())).cards;
+    const sent: string[] = [];
+    const a = draw(store, shown, sent, { n: 0 });
+    const b = draw(store, shown, sent, { n: 0 });
+    press(a, REPAIR_APPROVE_LABEL);
+    press(a, REPAIR_CONFIRM_YES);
+    press(b, REPAIR_REJECT_LABEL);
+    expect(sent).toEqual(["approve", "reject"]);
+  });
+  it("마지막 답이 본인 확인 중·시간 지남·실패이거나 다른 소켓에만 그 id 가 있으면 보내지 않는다", async () => {
+    for (const next of [
+      async () => reply(null, { ...named("rq-hq"), state: "verifying" }),
+      async () => reply(null, { ...named("rq-hq"), expires_at: 999 }),
+      async () => {
+        throw new Error("gone");
+      },
+      async () => reply(null, named("rq-other")),
+    ] as (() => Promise<unknown>)[]) {
+      let n = 0;
+      const store = mkStore(async (s) => (s !== null ? reply(s, named("rq-hq")) : n++ === 0 ? reply(s, named("rq-hq")) : next()));
+      const [shown] = (await U15.collectRepairCards(store, SOURCES())).cards;
+      const sent: string[] = [];
+      const el = draw(store, shown, sent, { n: 0 });
+      await U15.collectRepairCards(store, SOURCES());
+      press(el, REPAIR_REJECT_LABEL);
+      expect(sent).toEqual([]);
+    }
+  });
+});
+
+describe("U15 G2 — 본부의 명시 경로와 '지정 없음'은 한 곳이다", () => {
+  const HQ = "/rig/state/cys/cys.sock";
+  const ALIAS = [
+    { label: "본부", dept: null, replyable: true },
+    { socket: HQ, label: "Department Two", dept: "two", replyable: true },
+    { socket: DEPT, label: "설교부", dept: "dept-1", replyable: true },
+  ];
+  it("baseEndpointAlias: 낡은 부서 행이 본부 소켓을 가리켜도 호출 하나, 카드 하나(이름 확인 안 됨)", async () => {
+    const asked: (string | null)[] = [];
+    const store = mkStore(async (s) => {
+      asked.push(s);
+      return s === DEPT ? reply(s) : { lane: "base", requests: [card()] };
+    });
+    const got = await U15.collectRepairCards(store, U15.repairSources(ALIAS, undefined, HQ));
+    expect(asked).toEqual([null, DEPT]);
+    expect(shownAs(got)).toEqual([["rq-0123456789abcdef", undefined, NV("본부, Department Two", "본부")]]);
+  });
+  it("옛 길(지금 창 하나)이 본부 경로를 지니고 와도 같은 밀린 호출에 얹힌다", async () => {
+    const asked: (string | null)[] = [];
+    const slow = held<unknown>();
+    const store = mkStore(async (s) => {
+      asked.push(s);
+      return slow.promise;
+    });
+    const a = U15.collectRepairCards(store, U15.repairSources(ALIAS.slice(0, 1), undefined, HQ));
+    const b = U15.collectRepairCards(store, U15.repairSources(null, HQ, HQ));
+    await tick();
+    expect(asked).toEqual([null]);
+    slow.release({ lane: "base", requests: [] });
+    await Promise.all([a, b]);
+  });
+});
+
 describe("U15 배선 핀 — main.ts", () => {
   const SRC = readFileSync(new URL("./main.ts", import.meta.url), "utf-8");
   const fnBody = (head: string) => {
@@ -372,7 +466,8 @@ describe("U15 배선 핀 — main.ts", () => {
     const b = fnBody("async function refreshFeed(");
     expect(b.includes('invoke("repair_approval_list"')).toBe(false);
     expect(b.includes("const sections = listed && listed[0].ok ? listed : null;")).toBe(true);
-    expect(b.includes("await collectRepairCards(repairStore, repairSources(listed, current()?.socket), repair, followUp);")).toBe(true);
+    expect(b.includes("await collectRepairCards(repairStore, repairSources(listed, current()?.socket, repairBaseSocket), repair, followUp);")).toBe(true);
+    expect(b.includes("repairBaseSocket = all.sockets[0].socket;")).toBe(true); // G2: 본부 행의 경로
     expect(SRC.includes("again: () => void refreshFeed(true),")).toBe(true); // 따라 그리기를 말하는 곳은 여기 하나
     expect(SRC.split("refreshFeed(true)").length - 1).toBe(1);
     expect(SRC.includes('ask: (socket) => invoke("repair_approval_list", { socket }) as Promise<unknown>,')).toBe(true);
@@ -386,7 +481,9 @@ describe("U15 배선 핀 — main.ts", () => {
     expect(d.includes("current(")).toBe(false);
   });
   it("누를 때의 시각을 본다 — 지난 카드는 다시 그린다", () => {
-    expect(fnBody("async function refreshFeed(").includes("dept: shownCard.dept, clock: Date.now, onExpired: () => void refreshFeed()")).toBe(true);
+    const b = fnBody("async function refreshFeed(");
+    expect(b.includes("dept: shownCard.dept, clock: Date.now, onExpired: () => void refreshFeed()")).toBe(true);
+    expect(b.includes("stillPending: () => repairStillPending(repairStore, shownCard.socket, shownCard.card.request_id, Date.now()),")).toBe(true); // G1
   });
   it("읽지 못한 부서는 한 줄로 그리고, 그 줄이 있으면 '비어 있음'으로 지우지 않는다", () => {
     const b = fnBody("async function refreshFeed(");
