@@ -17699,6 +17699,16 @@ mod tests {
             .collect()
     }
 
+    /// 0.15.4: a pre-existing `.new` that is no release text is copied to `.new.user` before it is removed or overwritten;
+    /// the roll-back puts the `.new` back and LEAVES the copy. Drops from `after` only a new copy equal to the `.new` in `pre`.
+    fn wj1_without_new_copies(pre: &M15daState, mut after: M15daState) -> M15daState {
+        after.retain(|rel, (text, _)| {
+            let side = rel.strip_suffix(".user").filter(|s| s.ends_with(".new"));
+            pre.contains_key(rel) || !side.and_then(|s| pre.get(s)).is_some_and(|(t, _)| t == text)
+        });
+        after
+    }
+
     #[cfg(unix)]
     fn wj1_set_mode(p: &Path, m: u32) {
         use std::os::unix::fs::PermissionsExt;
@@ -17710,7 +17720,7 @@ mod tests {
     const WJ1_GENERAL_V2: &str = "line one\nline two\nline three\nline four\nline five (vendor v2)\n";
 
     /// A lane that drives every kind of change the installer makes (RULINGS KB2's census): a vendor update, a created file, a
-    /// prune, a clean 3-way merge (+ the removal of a pre-existing `.new`), a CRLF user shell script kept for the user (its
+    /// file that left the release (0.15.4: it stays), a clean 3-way merge (+ the removal of a pre-existing `.new`), a CRLF user shell script kept for the user (its
     /// `.new` + the rewrite of the LIVE file without CR), the locked asset healed over a pre-existing `.user` (moved to
     /// `.user.prev-*`), a boot-critical file vendor-first (its `.user` + the removal of a pre-existing `.new`), a user-owned
     /// file with a new vendor version (`.new`), a `#!` file whose mode only the update changes, the pending ledger, the
@@ -17794,18 +17804,23 @@ mod tests {
         let n = log.lines().count();
         let pending = std::fs::read_to_string(pd.join(MERGE_PENDING_FILE)).unwrap_or_default();
         let crlf_live = std::fs::read_to_string(pd.join("bin/crlf.sh")).unwrap_or_default();
+        let old_live = std::fs::read_to_string(pd.join("bin/old.sh")).unwrap_or_default();
         drop(env);
         let _ = std::fs::remove_dir_all(&root);
         eprintln!("[wj1 census] the rich lane's apply announces {n} changes:\n{log}");
         assert!(r.is_err(), "the reference stops after ④: {r:?}");
         for want in [
-            "\"bin/selfheal.sh\"", "\"bin/new.sh\"", "\"bin/old.sh\"", "\"docs/general.md\"", "\"docs/general.md.new\"",
+            "\"bin/selfheal.sh\"", "\"bin/new.sh\"", "\"docs/general.md\"", "\"docs/general.md.new\"",
+            "\"docs/general.md.new.user\"", "\"hooks/guard.sh.new.user\"",
             "\"bin/crlf.sh\"", "\"bin/crlf.sh.new\"", "\"trusted-keys.json.user\"", "\"trusted-keys.json\"",
             "\"agents.json.new\"", "\".install-manifest.json\"", "\".merge-pending.json\"", "\".pack-state.json\"", "\".pack-version\"",
         ] {
             assert!(log.contains(want), "the reference did not announce {want} — the lane no longer drives that change:\n{log}\npending={pending}");
         }
         assert!(!crlf_live.contains('\r'), "the user shell file must have been rewritten without CR: {crlf_live:?}");
+        // 0.15.4 floor: nothing is removed - the file that left the release is neither announced nor touched
+        assert!(!log.contains("\"bin/old.sh\""), "a file that left the release was changed:\n{log}");
+        assert_eq!(old_live, "#!/bin/sh\necho old\n", "a file that left the release must stay");
         let mut failures: Vec<String> = Vec::new();
         for k in 0..n {
             let (root, pd, pre, env, items) = wj1_rich_lane(&format!("wj1-e-{k}"));
@@ -17818,7 +17833,7 @@ mod tests {
             let slot_left = pack_journal_dir().join(JOURNAL_SLOT).exists();
             drop(env);
             let _ = std::fs::remove_dir_all(&root);
-            let diff = m15da_diff(&pre, &after);
+            let diff = m15da_diff(&pre, &wj1_without_new_copies(&pre, after));
             if !stopped || rec != Ok(true) || !diff.is_empty() || !kept.is_empty() || slot_left {
                 failures.push(format!("stop after {k}: apply={r:?} recovery={rec:?} slot_left={slot_left} pack vs pre={diff:?} kept={kept:?}"));
             }
@@ -17868,15 +17883,17 @@ mod tests {
             let kept = wj1_kept_lines();
             drop(env);
             let _ = std::fs::remove_dir_all(&root);
-            let diff = m15da_diff(&pre, &after);
+            let copies = after.keys().filter(|k| k.ends_with(".new.user")).count();
+            let diff = m15da_diff(&pre, &wj1_without_new_copies(&pre, after));
             let mid_ok = mid.0 == "0.15.1" && mid.1 == "#!/bin/sh\necho selfheal-v2\n" && mid.2;
             let ok = r.is_err()
                 && mid_ok
                 && diff.is_empty()
+                && copies == 2
                 && kept.is_empty()
                 && if stop == 0 { first == Ok(true) && second == Ok(false) } else { second == Ok(true) };
             if !ok {
-                failures.push(format!("stop={stop}: apply={r:?} mid={mid:?} first={first:?} second={second:?} pack vs pre={diff:?} kept={kept:?}"));
+                failures.push(format!("stop={stop}: apply={r:?} mid={mid:?} first={first:?} second={second:?} new copies={copies} pack vs pre={diff:?} kept={kept:?}"));
             }
         }
         assert!(failures.is_empty(), "controls:\n  {}", failures.join("\n  "));
