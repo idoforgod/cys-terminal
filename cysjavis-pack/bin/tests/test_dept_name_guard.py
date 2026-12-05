@@ -1842,7 +1842,9 @@ class RotateBinaryProbe(unittest.TestCase):
         self.assertIn('    MINGW*|MSYS*|CYGWIN*) ;;\n', self.fn, "Windows selector changed")
         self.assertIn('    *) return 0 ;;\n', self.fn, "non-Windows no-op changed")
         self.assertEqual(self.src.count('probe_rotation_bins "$name"'), 1)
-        rot = self.src.index("\n  rotate)\n")
+        # 0.15.4 U5: the lifecycle gate case now has a refusal-text arm named `rotate)` ABOVE the command arm;
+        # the probe lives in the command arm, which is the LAST `rotate)` in the file.
+        rot = self.src.rindex("\n  rotate)\n")
         call = self.src.index('probe_rotation_bins "$name"', rot)
         kill = self.src.index('graceful_kill "$pid"', rot)
         ident = self.src.index('"$CYS" identify', rot)

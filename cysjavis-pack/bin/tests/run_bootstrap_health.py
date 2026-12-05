@@ -11341,7 +11341,7 @@ def h_seed_4():
     #   — rotate 만 고정 길이라 취약했다. 동형화하면 창이 **넓어지므로 계약은 강화된다**(약화 아님):
     #   종전에는 팔 안에 있어도 4000자 밖이면 못 봤고, 이제는 팔 안이면 전부 본다.
     #   fallback: 다음 팔 이름이 바뀌어도 `esac` 까지는 반드시 팔 안이다(창이 사라져 공허해지지 않게).
-    ri = src.find("\n  rotate)")
+    ri = src.rfind("\n  rotate)")  # 0.15.4 U5: the LAST rotate arm is the command arm (an earlier one is the gate-case refusal text)
     need(ri > 0, "rotate 분기를 못 찾았다")
     rend = src.find("\n  reap)", ri)
     if rend < 0:
