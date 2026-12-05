@@ -5326,6 +5326,15 @@ fn repair_rpc_result(resp: Value) -> Result<Value, String> {
     }
 }
 
+/// 승인 **목록 읽기** 하나 — `feed_list_all` 의 읽기와 같은 길(풀 비경유 일회성 연결 + 2초 상한). 답 없는 목록이 그 소켓의
+/// 풀 연결을 붙잡지 않으므로 같은 소켓의 회신·결정이 늦어지지 않는다. 메서드는 여기 못박혀 있다 — 결정·승인 단계는 이 길을 타지 않는다.
+async fn repair_approval_list_read(sock: &std::path::Path, params: Value) -> Result<Value, String> {
+    use std::time::Duration;
+    tokio::time::timeout(Duration::from_secs(2), rpc_oneshot(sock, "repair.approval_list", params))
+        .await
+        .unwrap_or_else(|_| Err("timeout".to_string()))
+}
+
 /// 수리 최종 승인 요청 RPC 하나 — 소켓 관문 → 그 소켓의 조작자 토큰(매번 새로) → 호출.
 async fn repair_approval_rpc(socket: &Option<String>, method: &str, mut params: Value) -> Result<Value, String> {
     let sock = resolve_socket(socket);
@@ -5334,6 +5343,9 @@ async fn repair_approval_rpc(socket: &Option<String>, method: &str, mut params: 
     }
     if let Some(tok) = read_operator_token_for(&sock) {
         params["operator_token"] = json!(tok);
+    }
+    if method == "repair.approval_list" {
+        return repair_approval_list_read(&sock, params).await;
     }
     repair_rpc_result(rpc_full(&sock, method, params).await?)
 }
@@ -19569,6 +19581,124 @@ mod repair_stub_tests {
         assert!(!prod.contains("static REPAIR_TOKEN") && !prod.contains("OnceLock<String>"), "a cached token");
         assert!(prod.contains("\"approve\" => \"repair.approval_start\""));
         assert!(prod.contains("\"reject\" => \"repair.approval_reject\""));
+    }
+
+    /// U15 fix1 F1(CEO A2172): 답이 오지 않는 승인 목록 읽기가 같은 소켓의 회신·결정을 늦추지 않는다.
+    #[cfg(unix)]
+    #[test]
+    fn repair_approval_list_read_never_delays_a_reply_or_a_decision() {
+        use std::time::{Duration, Instant};
+        use tokio::net::UnixListener;
+        let dir = std::env::temp_dir().join(format!("cys-u15-list-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("d.sock");
+        let _ = std::fs::remove_file(&sock);
+        tauri::async_runtime::block_on(async {
+            // 목록 요청만 붙잡고 나머지는 곧바로 답하는 데몬
+            let listener = UnixListener::bind(&sock).unwrap();
+            tauri::async_runtime::spawn(async move {
+                while let Ok((s, _)) = listener.accept().await {
+                    tauri::async_runtime::spawn(async move {
+                        let (r, mut w) = s.into_split();
+                        let mut lines = BufReader::new(r).lines();
+                        while let Ok(Some(l)) = lines.next_line().await {
+                            if l.contains("\"repair.approval_list\"") {
+                                tokio::time::sleep(Duration::from_secs(30)).await;
+                            }
+                            let _ = w.write_all(b"{\"id\":1,\"ok\":true,\"result\":{}}\n").await;
+                        }
+                    });
+                }
+            });
+            let list_sock = sock.clone();
+            let t0 = Instant::now();
+            let list = tauri::async_runtime::spawn(async move { repair_approval_list_read(&list_sock, json!({})).await });
+            tokio::time::sleep(Duration::from_millis(200)).await; // 목록 요청이 먼저 나간다
+            for method in ["feed.reply", "repair.approval_start"] {
+                let t = Instant::now();
+                let got = tokio::time::timeout(Duration::from_secs(1), rpc_full(&sock, method, json!({}))).await;
+                assert!(matches!(got, Ok(Ok(_))), "{method} waited behind the held list read: {got:?} after {:?}", t.elapsed());
+                println!("{method} answered in {:?} while the list was held", t.elapsed());
+            }
+            let got = tokio::time::timeout(Duration::from_secs(5), list).await.expect("the list read has no limit").unwrap();
+            println!("list read ended after {:?}: {got:?}", t0.elapsed());
+            assert!(got.is_err(), "an unanswered list ends in an error: {got:?}");
+            assert!(t0.elapsed() >= Duration::from_millis(1900) && t0.elapsed() < Duration::from_secs(4), "about 2 s: {:?}", t0.elapsed());
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// U15 fix1(head): 답이 온 목록은 예전 길과 같은 값으로 화면에 닿고, 데몬의 오류는 오류로 닿는다.
+    #[cfg(unix)]
+    #[test]
+    fn repair_approval_list_read_answers_like_the_old_path() {
+        use std::sync::{Arc, Mutex};
+        use tokio::net::UnixListener;
+        let dir = std::env::temp_dir().join(format!("cys-u15-answer-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("d.sock");
+        let _ = std::fs::remove_file(&sock);
+        let listed = json!({"lane": "base", "requests": [{"request_id": "q1", "repair_id": "R-1", "expires_at": 1.5}]});
+        tauri::async_runtime::block_on(async {
+            let listener = UnixListener::bind(&sock).unwrap();
+            let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+            let (log, answer) = (seen.clone(), listed.clone());
+            tauri::async_runtime::spawn(async move {
+                while let Ok((s, _)) = listener.accept().await {
+                    let (log, answer) = (log.clone(), answer.clone());
+                    tauri::async_runtime::spawn(async move {
+                        let (r, mut w) = s.into_split();
+                        let mut lines = BufReader::new(r).lines();
+                        while let Ok(Some(l)) = lines.next_line().await {
+                            let req: Value = serde_json::from_str(&l).unwrap();
+                            let resp = if req["params"]["deny"] == json!(true) {
+                                json!({"id": 1, "ok": false, "error": {"code": "forbidden", "message": "refused by the daemon"}})
+                            } else {
+                                json!({"id": 1, "ok": true, "result": answer})
+                            };
+                            log.lock().unwrap().push(req);
+                            let _ = w.write_all(format!("{resp}\n").as_bytes()).await;
+                        }
+                    });
+                }
+            });
+            let params = json!({"operator_token": "stub"});
+            let new = repair_approval_list_read(&sock, params.clone()).await;
+            let sent = seen.lock().unwrap().clone();
+            assert_eq!(sent.len(), 1, "one request for one read: {sent:?}");
+            assert_eq!(sent[0]["method"], json!("repair.approval_list"));
+            assert_eq!(sent[0]["params"], params, "the params reach the daemon as given");
+            let old = repair_rpc_result(rpc_full(&sock, "repair.approval_list", params).await.unwrap());
+            println!("answered list -> new: {new:?}");
+            assert_eq!(new, Ok(listed.clone()), "the UI consumes the result object");
+            assert_eq!(new, old, "the same value as through the old path");
+            let denied = json!({"deny": true});
+            let new = repair_approval_list_read(&sock, denied.clone()).await;
+            let old = repair_rpc_result(rpc_full(&sock, "repair.approval_list", denied).await.unwrap());
+            println!("daemon error -> new: {new:?} / old: {old:?}");
+            assert_eq!(new, Err("refused by the daemon".to_string()), "a daemon error stays an error");
+            assert_eq!(old, Err("forbidden: refused by the daemon".to_string()), "the old path also put the code first");
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// U15 fix1 F1: 상한 있는 일회성 길은 **승인 목록 읽기 하나만** 나른다 — 결정·승인 단계·다른 RPC 는 이 길에 닿지 않는다.
+    #[test]
+    fn repair_approval_list_read_carries_the_list_only() {
+        let src = include_str!("main.rs");
+        let prod = &src[..src.find("#[cfg(test)]\nmod tests {").expect("테스트 모듈 경계 소실")];
+        assert_eq!(prod.matches("repair_approval_list_read(").count(), 2, "one definition, one call");
+        assert!(prod.contains("    if method == \"repair.approval_list\" {\n        return repair_approval_list_read(&sock, params).await;\n    }\n"));
+        let body = &prod[prod.find("async fn repair_approval_list_read(").expect("the read")..];
+        let body = &body[..body.find("\n}\n").expect("end")];
+        // 메서드를 받지 않는다 — 목록 이름이 못박혀 있다
+        assert!(body.starts_with("async fn repair_approval_list_read(sock: &std::path::Path, params: Value) -> Result<Value, String> {"));
+        assert_eq!(body.matches("repair.").count(), 1, "one method name in the read: {body}");
+        assert!(body.contains("tokio::time::timeout(Duration::from_secs(2), rpc_oneshot(sock, \"repair.approval_list\", params))"));
+        assert!(!body.contains("rpc_full("), "the pooled connection: {body}");
+        let rpc = &prod[prod.find("async fn repair_approval_rpc(").expect("rpc")..];
+        let rpc = &rpc[..rpc.find("\n}\n").expect("end")];
+        assert!(!rpc.contains("rpc_oneshot("), "the approval steps stay on rpc_full: {rpc}");
     }
 }
 
