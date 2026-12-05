@@ -6025,6 +6025,8 @@ pub(crate) enum RetireStep {
     /// unix: the source's parent folder is anchored, the destination's is not yet.
     #[cfg(unix)]
     SourceAnchored,
+    /// A held copy has just been given back to its name.
+    AfterGiveBack,
     /// Windows: both parent chains are held, the move has not been made yet.
     #[cfg(windows)]
     Held,
@@ -24763,6 +24765,169 @@ mod m11_tests {
         assert!(log.contains(U1_REL) && log.contains("the pack folder was replaced"), "named: {log}");
     }
 
+    // ───────────────────────── 0.15.4 U1 review round 1, F1: a stranded save goes back ─────────────────────────
+    const U1_SAVE: &str = "---\nname: u1-gone\n---\nSAVED JUST NOW\n";
+
+    /// A held copy with nothing at its name: what a stop between a move and its check leaves.
+    fn u1_strand(rig: &Rig, rel: &str, content: &str) {
+        rig.write(&format!("{RETIRED_DIR}/{rel}"), content.as_bytes());
+    }
+
+    /// A pass over a stock file in which a save lands after the classification and the process stops right after the
+    /// move, before the held file is looked at. The save is then only under `.retired/`.
+    fn u1_stop_after_move(rig: &Rig, items: &[(&str, &str)], held_rel: &str) {
+        rig.write(U1_REL, U1_STOCK.as_bytes());
+        let live = rig.pack.join(U1_REL);
+        let hook = U1Hook::set(move |step, rel| {
+            if rel != U1_REL {
+                return;
+            }
+            match step {
+                RetireStep::AfterClassify => std::fs::write(&live, U1_SAVE).unwrap(),
+                RetireStep::AfterMove => panic!("stopped between the move and the check"),
+                _ => {}
+            }
+        });
+        let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| retire_pass(&rig.pack, items, PackScope::Base)));
+        drop(hook);
+        assert!(stopped.is_err(), "the stop was injected");
+        assert_eq!(u1_bytes(&rig.pack.join(held_rel)).as_deref(), Some(U1_SAVE.as_bytes()), "the save is under .retired");
+        assert!(std::fs::symlink_metadata(rig.pack.join(U1_REL)).is_err(), "and its name is empty");
+    }
+
+    #[test]
+    fn a_save_stranded_by_a_stop_goes_back_at_the_next_pass() {
+        let rig = Rig::new("u1-f1-next");
+        let list = u1_list(&[(U1_REL, &[U1_STOCK])]);
+        let items = [U1_KEEP, (RETIRED_LIST_FILE, list.as_str())];
+        let held = format!("{RETIRED_DIR}/{U1_REL}");
+        u1_stop_after_move(&rig, &items, &held);
+        let _ = u1_log_take();
+        retire_pass(&rig.pack, &items, PackScope::Base);
+        assert_eq!(rig.read(U1_REL).as_deref(), Some(U1_SAVE), "the save is back at its name");
+        assert!(std::fs::symlink_metadata(rig.pack.join(&held)).is_err(), "and the held name is empty");
+        let log = u1_log_take().join("\n");
+        assert!(log.contains(&held) && log.contains("back at its name"), "named: {log}");
+    }
+
+    #[test]
+    fn a_stranded_save_whose_name_is_taken_keeps_both() {
+        let rig = Rig::new("u1-f1-taken");
+        let list = u1_list(&[(U1_REL, &[U1_STOCK])]);
+        let items = [U1_KEEP, (RETIRED_LIST_FILE, list.as_str())];
+        let held = format!("{RETIRED_DIR}/{U1_REL}");
+        u1_stop_after_move(&rig, &items, &held);
+        rig.write(U1_REL, U1_MINE.as_bytes());
+        let _ = u1_log_take();
+        retire_pass(&rig.pack, &items, PackScope::Base);
+        assert_eq!(rig.read(U1_REL).as_deref(), Some(U1_MINE), "the newer file is not replaced");
+        assert_eq!(rig.read(&held).as_deref(), Some(U1_SAVE), "and the stranded save stays");
+        let log = u1_log_take().join("\n");
+        assert!(log.contains(&held), "the held copy is named: {log}");
+    }
+
+    #[test]
+    fn with_nine_held_names_taken_the_stranded_save_still_goes_back() {
+        let rig = Rig::new("u1-f1-nine");
+        let list = u1_list(&[(U1_REL, &[U1_STOCK])]);
+        let items = [U1_KEEP, (RETIRED_LIST_FILE, list.as_str())];
+        for n in 0..9 {
+            rig.write(&held_name(U1_REL, n), U1_STOCK.as_bytes());
+        }
+        u1_stop_after_move(&rig, &items, &held_name(U1_REL, 9));
+        retire_pass(&rig.pack, &items, PackScope::Base);
+        assert_eq!(rig.read(U1_REL).as_deref(), Some(U1_SAVE), "the save is back at its name");
+        assert!(std::fs::symlink_metadata(rig.pack.join(held_name(U1_REL, 9))).is_err());
+        for n in 0..9 {
+            assert_eq!(rig.read(&held_name(U1_REL, n)).as_deref(), Some(U1_STOCK), "released copy {n} stays held");
+        }
+    }
+
+    #[test]
+    fn an_interrupted_give_back_finishes_at_the_next_pass() {
+        let rig = Rig::new("u1-f1-twice");
+        let other = "skills/u1-other/SKILL.md";
+        let list = u1_list(&[(U1_REL, &[U1_STOCK]), (other, &[U1_STOCK])]);
+        let items = [U1_KEEP, (RETIRED_LIST_FILE, list.as_str())];
+        u1_strand(&rig, U1_REL, U1_SAVE);
+        u1_strand(&rig, other, U1_MINE);
+        let hook = U1Hook::set(|step, _rel| {
+            if step == RetireStep::AfterGiveBack {
+                panic!("stopped after the first give-back");
+            }
+        });
+        let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| retire_pass(&rig.pack, &items, PackScope::Base)));
+        drop(hook);
+        assert!(stopped.is_err(), "the stop was injected");
+        let back = [rig.read(U1_REL), rig.read(other)].iter().filter(|c| c.is_some()).count();
+        assert_eq!(back, 1, "one was given back before the stop");
+        for _ in 0..2 {
+            retire_pass(&rig.pack, &items, PackScope::Base);
+            assert_eq!(rig.read(U1_REL).as_deref(), Some(U1_SAVE));
+            assert_eq!(rig.read(other).as_deref(), Some(U1_MINE));
+            assert!(std::fs::symlink_metadata(rig.pack.join(RETIRED_DIR).join(U1_REL)).is_err());
+            assert!(std::fs::symlink_metadata(rig.pack.join(RETIRED_DIR).join(other)).is_err());
+        }
+    }
+
+    /// A daemon start runs the journal recovery even when the pack needs no install. With no journal it gives back ONLY
+    /// a held file that is not a released one, and only to a name that is empty. A second start changes nothing.
+    #[test]
+    fn a_daemon_start_gives_back_only_a_changed_held_file_to_a_free_name() {
+        let rig = Rig::new("u1-f1-boot");
+        let (stock, taken) = ("skills/u1-stock/SKILL.md", "skills/u1-taken/SKILL.md");
+        let list = u1_list(&[(U1_REL, &[U1_STOCK]), (stock, &[U1_STOCK]), (taken, &[U1_STOCK])]);
+        u1_install(&rig, &list);
+        let _env = (EnvGuard::set(ENV_PACK_DIR, &rig.pack), EnvGuard::set(ENV_CONFIG_DIR, rig.base.join("cfg")));
+        u1_strand(&rig, U1_REL, U1_SAVE);
+        u1_strand(&rig, stock, U1_STOCK);
+        u1_strand(&rig, taken, U1_SAVE);
+        rig.write(taken, U1_MINE.as_bytes());
+        assert!(pack_current_in(&rig.pack, "9.9.9"), "the boot gate is closed: no install, so no pass");
+        for start in 0..2 {
+            assert_eq!(recover_pack_journal(), Ok(false), "start {start}: no journal");
+            assert_eq!(rig.read(U1_REL).as_deref(), Some(U1_SAVE), "start {start}: the changed copy is back");
+            assert!(std::fs::symlink_metadata(rig.pack.join(RETIRED_DIR).join(U1_REL)).is_err());
+            assert!(std::fs::symlink_metadata(rig.pack.join(stock)).is_err(), "start {start}: a released copy stays held");
+            assert_eq!(rig.read(&format!("{RETIRED_DIR}/{stock}")).as_deref(), Some(U1_STOCK));
+            assert_eq!(rig.read(taken).as_deref(), Some(U1_MINE), "start {start}: a taken name is not replaced");
+            assert_eq!(rig.read(&format!("{RETIRED_DIR}/{taken}")).as_deref(), Some(U1_SAVE));
+        }
+    }
+
+    /// A signed update that committed and died while retiring: the recovery of its journal gives the save back.
+    #[test]
+    fn the_recovery_of_a_dead_signed_update_gives_the_save_back() {
+        let rig = Rig::new("u1-f1-signed");
+        let _env = u1_signed_prestate(&rig, &[(U1_REL, U1_STOCK)]);
+        let list = u1_list(&[(U1_REL, &[U1_STOCK])]);
+        let items = [U1_KEEP, (RETIRED_LIST_FILE, list.as_str())];
+        let state = PackState { channel: "free".into(), base_version: "2.0.0".into(), pro_revision: 0 };
+        apply_pack_transactional_paused(&items, "2.0.0", &state, "Committed", &mut || {}, true).expect("stopped after the commit");
+        // what the dead writer's pass left: it had moved a save of the user's and not looked at it yet
+        u1_strand(&rig, U1_REL, U1_SAVE);
+        std::fs::remove_file(rig.pack.join(U1_REL)).unwrap();
+        assert_eq!(recover_pack_journal(), Ok(true), "the committed journal is settled");
+        assert_eq!(rig.read(U1_REL).as_deref(), Some(U1_SAVE), "and the save is back at its name");
+        assert!(std::fs::symlink_metadata(rig.pack.join(RETIRED_DIR).join(U1_REL)).is_err());
+    }
+
+    /// A later release that ships the path again meets the user's save at its name: kept, not overwritten, and the new
+    /// release's file waits beside it.
+    #[test]
+    fn a_reshipped_name_keeps_the_stranded_save() {
+        let rig = Rig::new("u1-f1-reship");
+        u1_install(&rig, &u1_list(&[(U1_REL, &[U1_STOCK])]));
+        u1_strand(&rig, U1_REL, U1_SAVE);
+        let again = "---\nname: u1-gone\n---\nSHIPPED AGAIN\n";
+        let none = u1_list(&[]);
+        rig.install(&[U1_KEEP, (U1_REL, again), (RETIRED_LIST_FILE, none.as_str())], false, &UpdateSources::none());
+        assert_eq!(rig.read(U1_REL).as_deref(), Some(U1_SAVE), "the save is at its name, not overwritten");
+        assert_eq!(rig.read(&format!("{U1_REL}.new")).as_deref(), Some(again), "the new release's file waits beside it");
+        assert_eq!(rig.kind(U1_REL).as_deref(), Some("user-kept"), "and the merge ledger says so");
+        assert!(std::fs::symlink_metadata(rig.pack.join(RETIRED_DIR).join(U1_REL)).is_err());
+    }
+
     // ───────────────────────── 0.15.4 U1 unit C: the signed update (DESIGN 9.6 C) ─────────────────────────
     /// The pre-state of a signed update on this rig: the env names the rig's pack, version 1.0.0, `files` on disk and
     /// in the manifest (the older release's record). Keep the guards alive as long as the rig.
@@ -25025,11 +25190,13 @@ mod m11_tests {
     }
 
     /// F3 / F4's startup arm: a daemon start installs only when the pack is behind the binary, so a retired file the
-    /// user put back stays where it is.
+    /// user put back stays where it is. (The start's recovery can give a held file back - never retire one.)
     #[test]
-    fn a_daemon_restart_moves_nothing() {
+    fn a_daemon_restart_retires_nothing() {
         let rig = u1_e_pack("u1-e-restart", U1_STOCK, |_| {});
+        let _env = (EnvGuard::set(ENV_PACK_DIR, &rig.pack), EnvGuard::set(ENV_CONFIG_DIR, rig.base.join("cfg")));
         assert!(pack_current_in(&rig.pack, "9.9.9"), "the boot gate stays closed: no install, so no pass");
+        assert_eq!(recover_pack_journal(), Ok(false), "no journal");
         assert_eq!(rig.read(U1_REL).as_deref(), Some(U1_STOCK));
         assert!(std::fs::symlink_metadata(rig.pack.join(RETIRED_DIR)).is_err(), "nothing was held");
     }
