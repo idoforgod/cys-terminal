@@ -235,7 +235,7 @@ import {
   winGateInputs,
 } from "./wheelgate";
 import { ceoPaletteEntries } from "./selfdiag";
-import { buildRepairCard, collectRepairCards, createRepairStore, repairSources, repairUnreadableLine, REPAIR_TOAST_TITLE, REPAIR_TOAST_BODY, type RepairBoard } from "./repaircard"; // 「스스로 해결」 T5b 수리 최종 승인 카드(순수 그리기)
+import { buildRepairCard, collectRepairCards, repairStillPending, createRepairStore, repairSources, repairUnreadableLine, REPAIR_TOAST_TITLE, REPAIR_TOAST_BODY, type RepairBoard } from "./repaircard"; // 「스스로 해결」 T5b 수리 최종 승인 카드(순수 그리기)
 import {
   isMacUserAgent,
   installResultToast,
@@ -7349,6 +7349,8 @@ const repairStore = createRepairStore({
   limitMs: T_REPAIR_LIST,
   again: () => void refreshFeed(true),
 });
+// 본부 데몬의 소켓 경로(마지막으로 읽은 목록의 본부 행). 그 경로를 적은 행·창과 '지정 없음'은 같은 곳이다(repairSources).
+let repairBaseSocket: string | undefined;
 /** 「스스로 해결」(T5b): 카드의 결정 — `approve` 는 데몬이 도우미(운영체제 본인 확인)를 **시작만** 하고 곧바로 돌아온다(결과는 사건으로 온다 · 기다리지 않는다).
  *  `socket` 은 그 카드가 **온 곳**이다(누를 때의 창이 아니다) — 없으면 본부. */
 async function decideRepair(requestId: string, decision: "approve" | "reject", socket: string | undefined): Promise<void> {
@@ -7383,6 +7385,9 @@ async function refreshFeed(followUp = false) { // followUp = 밀린 승인 목�
       items: Array.isArray(x.items) ? x.items : [], // 데몬 순서(오래된 것 먼저) — 그릴 때 뒤집는다
     }));
   }
+  if (listed && all?.sockets) {
+    repairBaseSocket = all.sockets[0].socket;
+  }
   const sections = listed && listed[0].ok ? listed : null;
   const legacyMode = sections === null;
   const r = sections
@@ -7393,7 +7398,7 @@ async function refreshFeed(followUp = false) { // followUp = 밀린 승인 목�
   // 「스스로 해결」(T5b · C5): 수리 최종 승인 요청. 새 주기 타이머를 더하지 않는다(핀 deptprogresswiring 307 — 이 갱신은 feed·repair 사건과 기존 주기가 부른다).
   // 승인 요청은 그 부서의 데몬에만 있다 — 지금 창 하나가 아니라 회신할 수 있는 행의 소켓마다 묻는다(행을 못 읽는 옛 길은 지금 창 하나).
   const repair: RepairBoard = { cards: [], failed: [] };
-  await collectRepairCards(repairStore, repairSources(listed, current()?.socket), repair, followUp);
+  await collectRepairCards(repairStore, repairSources(listed, current()?.socket, repairBaseSocket), repair, followUp);
   // 여기서는 '가장 새 갱신만'이 아니라 '이미 그린 것보다 낡지 않으면' 그린다 — 한 부서가 답하지 않는 동안 갱신이 상한(2초)보다 잦게 와도 목록이 비지 않는다.
   if (myGen < feedDrawnGen) return;
   feedDrawnGen = myGen;
@@ -7411,6 +7416,7 @@ async function refreshFeed(followUp = false) { // followUp = 밀린 승인 목�
       box.appendChild(
         buildRepairCard(document, shownCard.card, Date.now(), (rid, d) => void decideRepair(rid, d, shownCard.socket), {
           dept: shownCard.dept, clock: Date.now, onExpired: () => void refreshFeed(),
+          stillPending: () => repairStillPending(repairStore, shownCard.socket, shownCard.card.request_id, Date.now()),
         }),
       );
     } catch (e) {

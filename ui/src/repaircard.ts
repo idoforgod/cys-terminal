@@ -91,15 +91,18 @@ export interface RepairBoard {
   failed: RepairUnreadable[];
 }
 
-/** 묻는 곳: 행이 있으면 앱이 회신할 수 있는 소켓마다 한 번(보통 목록을 읽었는지와 상관없다), 없으면 지금 창 하나. */
-export function repairSources(rows: readonly RepairRow[] | null, activeSocket: string | undefined): RepairSource[] {
-  if (!rows) return [{ socket: activeSocket }];
+/** 묻는 곳: 행이 있으면 앱이 회신할 수 있는 소켓마다 한 번(보통 목록을 읽었는지와 상관없다), 없으면 지금 창 하나.
+ *  `baseSocket` = 본부 데몬의 경로: 그 경로를 적은 곳과 '지정 없음'은 **한 곳**이다(키 undefined) — 묻기·밀린 호출·이름 확인·같은 카드가 모두 이 키를 쓴다. */
+export function repairSources(rows: readonly RepairRow[] | null, activeSocket: string | undefined, baseSocket?: string): RepairSource[] {
+  const key = (socket: string | undefined) => (socket === baseSocket ? undefined : socket);
+  if (!rows) return [{ socket: key(activeSocket) }];
   const bySocket = new Map<string | undefined, RepairSource>();
   for (const r of rows) {
     if (!r.replyable) continue;
-    const src = bySocket.get(r.socket) ?? { socket: r.socket, rows: [] };
+    const socket = key(r.socket);
+    const src = bySocket.get(socket) ?? { socket, rows: [] };
     src.rows!.push({ label: r.label, dept: r.dept });
-    bySocket.set(r.socket, src);
+    bySocket.set(socket, src);
   }
   return [...bySocket.values()];
 }
@@ -209,6 +212,17 @@ export async function collectRepairCards(
   return into;
 }
 
+/** 누르는 순간의 확인: 그 소켓의 **마지막 답**이 이 요청을 아직 '대기'(시간 안)로 싣고 있는가. 화면의 카드는 그 답보다 낡을 수 있다.
+ *  마지막 답이 실패이거나 밀린 호출이 상한을 넘겼으면 '싣고 있지 않다'(그때 그리는 카드도 없다). */
+export function repairStillPending(store: RepairStore, socket: string | undefined, requestId: string, nowMs: number): boolean {
+  const slot = store.slots.get(socket);
+  const last = slot?.call?.late ? undefined : slot?.last;
+  if (!last || "error" in last) return false;
+  return (last.requests as (RepairCard | null)[]).some(
+    (c) => c?.request_id === requestId && c.state === "pending" && !(typeof c.expires_at === "number" && nowMs >= c.expires_at * 1000),
+  );
+}
+
 /** 읽지 못한 부서 한 줄 — 조용히 비우지 않는다. */
 export function repairUnreadableLine(doc: Document, f: RepairUnreadable): HTMLElement {
   return line(doc, "cc-empty repair-unreadable", `${f.label} 의 수리 승인 요청을 읽지 못했습니다: ${f.error}`);
@@ -223,7 +237,8 @@ export function buildRepairCard(
   card: RepairCard,
   nowMs: number,
   decide: (requestId: string, decision: "approve" | "reject") => void,
-  opts: { dept?: RepairDept; clock?: () => number; onExpired?: () => void } = {},
+  // `stillPending` 이 거짓이면(그 사이 온 답에 이 요청이 없다) 시간이 지난 것과 같이: 보내지 않고 `onExpired` 로 다시 그린다.
+  opts: { dept?: RepairDept; clock?: () => number; onExpired?: () => void; stillPending?: () => boolean } = {},
 ): HTMLElement {
   const box = doc.createElement("div");
   box.className = "cc-feed-item repair-card";
@@ -259,7 +274,7 @@ export function buildRepairCard(
   }
   const clock = opts.clock ?? (() => nowMs);
   const live = (act: () => void) => () => {
-    if (endMs !== undefined && clock() >= endMs) opts.onExpired?.();
+    if ((endMs !== undefined && clock() >= endMs) || opts.stillPending?.() === false) opts.onExpired?.();
     else act();
   };
   const actions = doc.createElement("div");
