@@ -24782,6 +24782,25 @@ mod m11_tests {
         std::fs::rename(&away, &rig.pack).unwrap();
     }
 
+    /// 0.15.4 U1 (Windows runner, review round 1 F1): a stop between a move and its check leaves the save held; the next
+    /// pass brings it back with the handle-held no-replace move, and a name taken meanwhile is not replaced.
+    #[cfg(windows)]
+    #[test]
+    fn windows_handle_held_give_back_returns_a_stranded_save() {
+        let rig = Rig::new("u1-win-give-back");
+        let list = u1_list(&[(U1_REL, &[U1_STOCK])]);
+        let items = [U1_KEEP, (RETIRED_LIST_FILE, list.as_str())];
+        let held = format!("{RETIRED_DIR}/{U1_REL}");
+        u1_stop_after_move(&rig, &items, &held);
+        retire_pass(&rig.pack, &items, PackScope::Base);
+        assert_eq!(rig.read(U1_REL).as_deref(), Some(U1_SAVE), "the save is back at its name");
+        assert!(std::fs::symlink_metadata(rig.pack.join(&held)).is_err(), "and the held name is empty");
+        u1_strand(&rig, U1_REL, U1_MINE);
+        retire_pass(&rig.pack, &items, PackScope::Base);
+        assert_eq!(rig.read(U1_REL).as_deref(), Some(U1_SAVE), "a taken name is not replaced");
+        assert_eq!(rig.read(&held).as_deref(), Some(U1_MINE), "and the held copy stays");
+    }
+
     /// 0.15.4 U1 (Windows runner): a junction in the source chain or at the held folder refuses the move - nothing
     /// leaves the pack and nothing is brought into the junction's target.
     #[cfg(windows)]
