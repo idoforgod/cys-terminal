@@ -2887,7 +2887,11 @@ class Preflight:
             return False  # symlink 거부 — 링크 너머 실파일 훼손 차단(TOCTOU 방어)
         try:
             if os.path.isfile(path):
-                shutil.move(path, path + ".broken-preflight")
+                kept, n = path + ".broken-preflight", 1
+                while os.path.lexists(kept):  # 0.15.4: 뒤의 파손본이 앞 보관본의 이름을 덮지 않는다
+                    n += 1
+                    kept = "%s.broken-preflight.%d" % (path, n)
+                shutil.move(path, kept)
         except OSError:
             return False
         self._init_pack_ran = None  # 파일을 치웠으니 재시도 허용
