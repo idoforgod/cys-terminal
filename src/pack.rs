@@ -24317,3 +24317,383 @@ mod m47_line_swap_tests {
         assert_eq!(whole, 8, "4 lanes x 2 files whole-file by rule 바");
     }
 }
+
+/// 0.15.4 floor (U1): no update path removes a file of the user's or loses its bytes. The proof compares a listing of the
+/// whole pack before and after, not chosen files.
+#[cfg(test)]
+mod u1_floor_tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    /// Stock files an earlier release shipped and this one does not (a <=0.15.2 pack still records them).
+    const RETIRED: [&str; 6] = [
+        "skills/heygen-avatar-render-api/SKILL.md",
+        "skills/heygen-avatar-render-gate/SKILL.md",
+        "skills/heygen-avatar-render/SKILL.md",
+        "skills/voice-clone-elevenlabs-chunk/SKILL.md",
+        "skills/voice-clone-elevenlabs-synth-qc/SKILL.md",
+        "skills/voice-clone-elevenlabs/SKILL.md",
+    ];
+    const BOOT: &str = "hooks/cys-hook.sh";
+    const LOCKED: &str = "trusted-keys.json";
+    const MERGE: &str = "bin/zz_floor_merge.py";
+    const TEXT: &str = "bin/zz_floor_cp949.py";
+    const CRLF: &str = "bin/zz_floor_tool.sh";
+    const TYPED: &str = "bin/zz_floor_typed.py";
+    const TEXT_MINE: [u8; 4] = [0xB0, 0xA1, 0x42, 0x0A];
+    const CRLF_MINE: &str = "#!/bin/sh\r\necho mine\r\n";
+    const TYPED_MINE: &str = "my merge, typed into the .new copy\n";
+    const LOCKED_MINE: &str = "{\"mine\": true}\n";
+
+    type Items = Vec<(String, String)>;
+
+    fn embedded(rel: &str) -> &'static str {
+        PACK_ALL.iter().find(|(r, _)| *r == rel).map(|(_, c)| *c).unwrap_or_else(|| panic!("{rel} is not embedded"))
+    }
+
+    /// 0 = the old release (ships the six), 1 = the old release's last step (TYPED moved on), 2 = the release under test.
+    fn release(stage: u8) -> Items {
+        let mut m: BTreeMap<String, String> = PACK_ALL.iter().map(|(r, c)| (r.to_string(), c.to_string())).collect();
+        let pick = |old: &str, mid: &str, new: &str| match stage {
+            0 => old.to_string(),
+            1 => mid.to_string(),
+            _ => new.to_string(),
+        };
+        m.insert(BOOT.into(), if stage < 2 { format!("{}\n# old release\n", embedded(BOOT)) } else { embedded(BOOT).into() });
+        m.insert(MERGE.into(), pick("a\nb\nc\nd\ne\n", "a\nb\nc\nd\ne\n", "A-NEW\nb\nc\nd\ne\n"));
+        m.insert(TEXT.into(), pick("t0\n", "t0\n", "t1\n"));
+        m.insert(CRLF.into(), pick("#!/bin/sh\necho old\n", "#!/bin/sh\necho old\n", "#!/bin/sh\necho new\n"));
+        m.insert(TYPED.into(), pick("y0\n", "y1\n", "y2\n"));
+        if stage < 2 {
+            for rel in RETIRED {
+                m.insert(rel.into(), format!("stock {rel}\n"));
+            }
+        }
+        m.into_iter().collect()
+    }
+
+    fn refs(items: &Items) -> Vec<(&str, &str)> {
+        items.iter().map(|(r, c)| (r.as_str(), c.as_str())).collect()
+    }
+
+    fn install(items: &Items, force: bool, version: &str) {
+        install_from_iter(refs(items), force, version, false, None).expect("install");
+    }
+
+    fn free(version: &str) -> PackState {
+        PackState { channel: "free".to_string(), base_version: version.to_string(), pro_revision: 0 }
+    }
+
+    /// Every entry under `root`, links not followed: "dir", "link -> target" or "file <sha256>".
+    fn tree(root: &Path) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d).unwrap() {
+                let p = e.unwrap().path();
+                let rel = p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+                let m = std::fs::symlink_metadata(&p).unwrap();
+                let v = if m.file_type().is_symlink() {
+                    format!("link -> {}", std::fs::read_link(&p).unwrap().display())
+                } else if m.is_dir() {
+                    stack.push(p.clone());
+                    "dir".to_string()
+                } else {
+                    format!("file {:x}", Sha256::digest(std::fs::read(&p).unwrap()))
+                };
+                out.insert(rel, v);
+            }
+        }
+        out
+    }
+
+    /// The installer's own records: they change by design.
+    fn record(rel: &str, shipped: &BTreeSet<String>) -> bool {
+        [INSTALL_MANIFEST, PACK_VERSION_FILE, PACK_STATE_FILE, MERGE_PENDING_FILE, MERGE_AUDIT_FILE, PACK_APPLIED_FILE]
+            .contains(&rel)
+            || rel.strip_prefix(".pristine/").is_some_and(|r| shipped.contains(r))
+    }
+
+    /// Entries of `before` that are gone, and entries the update does not ship whose bytes or kind changed.
+    fn lost(before: &BTreeMap<String, String>, after: &BTreeMap<String, String>, shipped: &BTreeSet<String>) -> Vec<String> {
+        let typed_side = format!("{TYPED}.new");
+        before
+            .iter()
+            .filter_map(|(rel, was)| match after.get(rel) {
+                None => Some(format!("GONE {rel}")),
+                // the typed-in side copy of a shipped file is judged by its bytes in `pins`
+                Some(now) if now != was && !shipped.contains(rel) && !record(rel, shipped) && !(*rel == typed_side && shipped.contains(TYPED)) => {
+                    Some(format!("CHANGED {rel}"))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The user's exact bytes of every edited file the release re-ships still exist somewhere named.
+    fn pins(pack: &Path, shipped: &BTreeSet<String>, boot_mine: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let holds = |rel: String, want: &[u8]| std::fs::read(pack.join(&rel)).is_ok_and(|b| b == want);
+        let mut need = |rel: &str, ok: bool, what: &str| {
+            if shipped.contains(rel) && !ok {
+                out.push(format!("LOST {rel}: {what}"));
+            }
+        };
+        need(BOOT, holds(format!("{BOOT}.user"), boot_mine.as_bytes()) || holds(BOOT.into(), boot_mine.as_bytes()), "edited boot file: no copy in .user");
+        need(LOCKED, holds(format!("{LOCKED}.user"), LOCKED_MINE.as_bytes()) || holds(LOCKED.into(), LOCKED_MINE.as_bytes()), "edited locked file: no copy in .user");
+        need(TEXT, holds(format!("{TEXT}.user"), &TEXT_MINE) || holds(TEXT.into(), &TEXT_MINE), "unreadable file: no byte copy in .user");
+        let merged = std::fs::read_to_string(pack.join(MERGE)).unwrap_or_default();
+        need(MERGE, merged.contains("MINE\n"), "merge: the user's line is gone");
+        need(CRLF, holds(format!("{CRLF}.user"), CRLF_MINE.as_bytes()) || holds(CRLF.into(), CRLF_MINE.as_bytes()), "CRLF script: the user's bytes are nowhere");
+        need(TYPED, holds(format!("{TYPED}.new.user"), TYPED_MINE.as_bytes()) || holds(format!("{TYPED}.new"), TYPED_MINE.as_bytes()), "typed-in .new: the typed text is nowhere");
+        out
+    }
+
+    struct World {
+        base: PathBuf,
+        pack: PathBuf,
+        _env: [EnvGuard; 3],
+        _g: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Drop for World {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.base);
+        }
+    }
+
+    fn world(tag: &str) -> World {
+        let g = PACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let base = std::env::temp_dir().join(format!("cys-u1-floor-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let pack = base.join("pack");
+        std::fs::create_dir_all(&pack).unwrap();
+        let env = [
+            EnvGuard::set(ENV_PACK_DIR, &pack),
+            EnvGuard::set(ENV_CONFIG_DIR, base.join("cfg")),
+            EnvGuard::set("CYS_PACK_CAPTURES_DIR", base.join("captures")),
+        ];
+        World { base, pack, _env: env, _g: g }
+    }
+
+    /// An old release installed, then everything a user may do to a pack. Returns the user's boot-file text.
+    fn used_pack(pack: &Path) -> String {
+        let write = |rel: &str, bytes: &[u8]| {
+            let p = pack.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, bytes).unwrap();
+        };
+        let embedded_now: BTreeSet<&str> = PACK_ALL.iter().map(|(r, _)| *r).collect();
+        for rel in RETIRED {
+            assert!(!embedded_now.contains(rel), "{rel} is shipped again - the fixture is stale");
+        }
+        install(&release(0), false, "0.15.2");
+        write(TYPED, b"y-mine\n");
+        std::fs::remove_file(pack.join(PRISTINE_DIR).join(TYPED)).unwrap();
+        install(&release(1), false, "0.15.3");
+        assert!(pack.join(format!("{TYPED}.new")).is_file(), "fixture: no .new to type into");
+        write(&format!("{TYPED}.new"), TYPED_MINE.as_bytes());
+        let boot_mine = format!("{}\n# old release\n# MINE\n", embedded(BOOT));
+        write(BOOT, boot_mine.as_bytes());
+        write(LOCKED, LOCKED_MINE.as_bytes());
+        write(MERGE, b"a\nb\nc\nd\nMINE\n");
+        write(TEXT, &TEXT_MINE);
+        write(CRLF, CRLF_MINE.as_bytes());
+        std::fs::remove_file(pack.join(PRISTINE_DIR).join(CRLF)).unwrap();
+        // a stock file the release no longer ships, edited, and its pristine twin edited
+        write(RETIRED[0], b"my edit of a stock skill\n");
+        write(&format!("{PRISTINE_DIR}/{}", RETIRED[0]), b"my edit of the pristine twin\n");
+        // one renamed by letter case only
+        let r5 = pack.join(RETIRED[5]);
+        std::fs::rename(&r5, r5.with_file_name("skill.md")).unwrap();
+        // one replaced by a link to the user's own copy of the same text
+        #[cfg(unix)]
+        {
+            write("my-notes/gate.md", &std::fs::read(pack.join(RETIRED[1])).unwrap());
+            std::fs::remove_file(pack.join(RETIRED[1])).unwrap();
+            std::os::unix::fs::symlink("../../my-notes/gate.md", pack.join(RETIRED[1])).unwrap();
+        }
+        // RETIRED[2] and RETIRED[4] stay as the old release left them
+        write("skills/voice-clone-elevenlabs-chunk/mine.py", b"print('mine')\n");
+        std::fs::create_dir_all(pack.join("skills/my-empty-folder")).unwrap();
+        write("skills/my-skill/SKILL.md", b"my own skill\n");
+        write("my-notes.txt", b"my notes\n");
+        boot_mine
+    }
+
+    fn shipped(items: &Items) -> BTreeSet<String> {
+        items.iter().map(|(r, _)| r.clone()).collect()
+    }
+
+    fn judge(path: &str, w: &World, before: &BTreeMap<String, String>, shipped: &BTreeSet<String>, boot_mine: &str, failures: &mut Vec<String>) {
+        let mut bad = lost(before, &tree(&w.pack), shipped);
+        bad.extend(pins(&w.pack, shipped, boot_mine));
+        if !bad.is_empty() {
+            failures.push(format!("[{path}]\n    {}", bad.join("\n    ")));
+        }
+    }
+
+    #[test]
+    fn u1_floor_no_update_path_loses_a_user_file() {
+        let mut failures: Vec<String> = Vec::new();
+        let new = release(2);
+        for path in ["built-in", "force", "twice", "signed", "init-pack", "old-journal"] {
+            let w = world(path);
+            let boot_mine = used_pack(&w.pack);
+            let before = tree(&w.pack);
+            let mut ships = shipped(&new);
+            match path {
+                "built-in" => install(&new, false, "9.9.9"),
+                "force" => install(&new, true, "9.9.9"),
+                "twice" => {
+                    install(&new, false, "9.9.9");
+                    install(&new, false, "9.9.9");
+                }
+                "signed" => {
+                    apply_pack_transactional(&refs(&new), "9.9.9", &free("9.9.9"), None, || Ok(())).expect("apply");
+                }
+                "init-pack" => {
+                    ships = PACK_ALL.iter().map(|(r, _)| r.to_string()).collect();
+                    install_staged(false, None, false).expect("init-pack");
+                }
+                _ => {
+                    // an older version's update removed one stock file and died: its journal is still there
+                    let r = apply_pack_transactional_core(&refs(&new), "9.9.8", &free("9.9.8"), None, || Ok(()), &mut |s| s != TxStep::Journaled, None);
+                    assert!(r.is_err(), "fixture: the old update was not cut off");
+                    let slot = pack_journal_dir().join(JOURNAL_SLOT);
+                    let own = std::fs::read_dir(&slot).unwrap().next().unwrap().unwrap().path();
+                    let scope = PlacementScope::enter(PlacementLog::new(&w.pack, &own, None));
+                    remove_announced(&w.pack.join(RETIRED[4])).expect("old removal");
+                    drop(scope);
+                    super::tests::t9_writers_gone();
+                    assert_eq!(recover_pack_journal(), Ok(true), "the old journal is recovered");
+                    install(&new, false, "9.9.9");
+                }
+            }
+            judge(path, &w, &before, &ships, &boot_mine, &mut failures);
+        }
+        // the signed update cut off after every one of its changes, recovered, then run again
+        let mut stops = 0;
+        for k in 0.. {
+            let w = world("cut");
+            let boot_mine = used_pack(&w.pack);
+            let before = tree(&w.pack);
+            let r = apply_pack_transactional_core(&refs(&new), "9.9.9", &free("9.9.9"), None, || Ok(()), &mut |_| true, Some(k));
+            if r.is_ok() {
+                break;
+            }
+            stops = k + 1;
+            super::tests::t9_writers_gone();
+            assert_eq!(recover_pack_journal(), Ok(true), "stop after {k}: recovery");
+            let rolled = lost(&before, &tree(&w.pack), &BTreeSet::new());
+            if !rolled.is_empty() {
+                failures.push(format!("[cut after {k}, recovered]\n    {}", rolled.join("\n    ")));
+            }
+            apply_pack_transactional(&refs(&new), "9.9.9", &free("9.9.9"), None, || Ok(())).expect("re-run");
+            judge(&format!("cut after {k}, re-run"), &w, &before, &shipped(&new), &boot_mine, &mut failures);
+            if !failures.is_empty() {
+                break; // one cut point is enough to fail; do not print hundreds
+            }
+        }
+        println!("u1 floor: signed update cut at {stops} points");
+        assert!(failures.is_empty(), "an update path lost something of the user's:\n  {}", failures.join("\n  "));
+    }
+
+    /// The `<name>.new` side copy: every place that removes or overwrites it keeps a typed-in text first.
+    #[test]
+    fn u1_floor_a_typed_in_new_copy_is_kept_before_it_is_removed_or_overwritten() {
+        // (site, rel, user-owned vendor, installed text, live text, pristine, pending kind, boot-critical)
+        type Case<'a> = (&'a str, &'a str, &'a str, &'a str, &'a str, bool, Option<&'a str>, bool);
+        let cases: [Case; 7] = [
+            ("vendor-first removes", "hooks/zz_x.sh", "NEW\n", "OLD\n", "MINE\n", true, Some("user-kept"), true),
+            ("new-pending overwrites", "agents.json", "{\"v\":2}\n", "{\"v\":1}\n", "{\"mine\":1}\n", false, Some("new-pending"), false),
+            ("resolved removes", "bin/zz_s3.py", "SAME\n", "OLD\n", "SAME\n", false, Some("new-pending"), false),
+            ("kept-drift removes", "bin/zz_s4.py", "V\n", "V\n", "MINE\n", false, Some("new-pending"), false),
+            ("merge removes", "bin/zz_s5.py", "A\nb\nc\nd\ne\n", "a\nb\nc\nd\ne\n", "a\nb\nc\nd\nMINE\n", true, Some("user-kept"), false),
+            ("user-kept overwrites", "bin/zz_s6.py", "NEW\n", "OLD\n", "MINE\n", false, None, false),
+            ("update removes", "bin/zz_s7.py", "NEW\n", "OLD\n", "OLD\n", false, Some("new-pending"), false),
+        ];
+        let mut failures: Vec<String> = Vec::new();
+        for (i, (site, rel, vendor, installed, live, pristine, kind, boot)) in cases.iter().enumerate() {
+            // what stands in the side copy: the user's text | this release's text | an earlier release's text; and whether
+            // a copy can be made at all (a folder in the way of `<name>.new.user`)
+            for (side_text, blocked) in [("typed\n", false), ("typed\n", true), (*vendor, false), ("EARLIER RELEASE\n", false)] {
+                let w = world(&format!("side-{i}"));
+                let write = |name: &str, text: &str| {
+                    let p = w.pack.join(name);
+                    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                    std::fs::write(p, text).unwrap();
+                };
+                let side = format!("{rel}.new");
+                let copy = w.pack.join(format!("{side}.user"));
+                write(rel, live);
+                write(&side, side_text);
+                write(INSTALL_MANIFEST, &serde_json::json!({ *rel: content_hash(installed) }).to_string());
+                if *pristine {
+                    write(&format!("{PRISTINE_DIR}/{rel}"), installed);
+                }
+                if let Some(k) = kind {
+                    let mut pending = serde_json::Map::new();
+                    pending.insert(rel.to_string(), serde_json::json!({"kind": k, "side": side, "version": "0.0.1", "ts": 1}));
+                    save_merge_pending(&w.pack, &pending).unwrap();
+                }
+                if blocked {
+                    std::fs::create_dir_all(&copy).unwrap();
+                }
+                let rel_owned = rel.to_string();
+                let boot = *boot;
+                let src = UpdateSources::none()
+                    .with_boot_critical(move |r: &str| boot && r == rel_owned)
+                    .with_prev_vendor(|_: &str| vec![content_hash("EARLIER RELEASE\n")]);
+                install_into_with(w.pack.clone(), [(*rel, *vendor)], false, "9.9.9", false, false, PackScope::Base, None, None, &src)
+                    .expect("install");
+                let now = std::fs::read_to_string(w.pack.join(&side)).ok();
+                let kept = std::fs::read_to_string(&copy).ok();
+                let what = format!("{site} · side copy {side_text:?}{} -> .new={now:?} .new.user={kept:?}", if blocked { " · no copy possible" } else { "" });
+                let typed = side_text == "typed\n";
+                let ok = match (typed, blocked) {
+                    // typed text: moved aside first, then the site did its work
+                    (true, false) => kept.as_deref() == Some("typed\n") && now.as_deref() != Some("typed\n"),
+                    // no copy = leave it
+                    (true, true) => now.as_deref() == Some("typed\n"),
+                    // a release's own text is not the user's: no copy is made
+                    (false, _) => kept.is_none(),
+                };
+                if !ok {
+                    failures.push(what);
+                }
+            }
+        }
+        assert!(failures.is_empty(), "side copy:\n  {}", failures.join("\n  "));
+    }
+
+    /// A kept shell script loses its carriage returns only after the user's bytes are saved.
+    #[test]
+    fn u1_floor_cr_strip_keeps_the_users_bytes_first() {
+        let mut failures: Vec<String> = Vec::new();
+        for blocked in [false, true] {
+            let w = world(if blocked { "cr-blocked" } else { "cr" });
+            let rel = "bin/zz_floor_tool.sh";
+            std::fs::create_dir_all(w.pack.join("bin")).unwrap();
+            std::fs::write(w.pack.join(rel), CRLF_MINE).unwrap();
+            std::fs::write(w.pack.join(INSTALL_MANIFEST), serde_json::json!({ rel: content_hash("OLD\n") }).to_string()).unwrap();
+            if blocked {
+                std::fs::create_dir_all(w.pack.join(format!("{rel}.user"))).unwrap();
+            }
+            install_into_with(w.pack.clone(), [(rel, "#!/bin/sh\necho new\n")], false, "9.9.9", false, false, PackScope::Base, None, None, &UpdateSources::none())
+                .expect("install");
+            let live = std::fs::read(w.pack.join(rel)).unwrap();
+            let copy = std::fs::read(w.pack.join(format!("{rel}.user"))).ok();
+            let ok = if blocked {
+                live == CRLF_MINE.as_bytes()
+            } else {
+                copy.as_deref() == Some(CRLF_MINE.as_bytes()) && !live.contains(&b'\r')
+            };
+            if !ok {
+                failures.push(format!("blocked={blocked}: live={:?} copy={:?}", String::from_utf8_lossy(&live), copy.map(|c| String::from_utf8_lossy(&c).into_owned())));
+            }
+        }
+        assert!(failures.is_empty(), "CR strip:\n  {}", failures.join("\n  "));
+    }
+}
