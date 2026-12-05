@@ -15396,7 +15396,7 @@ mod tests {
             "1.0.0",
         );
 
-        // README.md 갱신 + new.txt 추가, stale.txt는 items 부재 → prune.
+        // README.md 갱신 + new.txt 추가, stale.txt는 items 부재 → 0.15.4: 디스크에 남는다.
         let items: Vec<(&str, &str)> = vec![("README.md", "NEW-SOUL"), ("new.txt", "NEW")];
         let committed = std::cell::Cell::new(false);
         let res = apply_pack_transactional(&items, "2.0.0", &test_free_state("2.0.0"), None, || {
@@ -15417,7 +15417,7 @@ mod tests {
         assert_eq!(pv.trim(), "2.0.0", ".pack-version commit marker 미기록");
         assert_eq!(soul, "NEW-SOUL", "README.md 갱신 안됨");
         assert_eq!(newf, "NEW", "new.txt 추가 안됨");
-        assert!(!stale_exists, "stale.txt prune 안됨");
+        assert!(stale_exists, "0.15.4: 업데이트는 새 판에 없는 파일도 지우지 않는다");
         assert!(!journal_exists, "commit 성공 후 저널 미삭제");
         assert!(w >= 2, "written={w}");
     }
@@ -15539,7 +15539,7 @@ mod tests {
             "1.0.0",
         );
 
-        // 파일 반영·prune·커밋은 성공, post-commit record_accepted만 실패.
+        // 파일 반영·커밋은 성공, post-commit record_accepted만 실패.
         let items: Vec<(&str, &str)> = vec![("README.md", "NEW-SOUL"), ("new.txt", "NEW")];
         let res = apply_pack_transactional(&items, "2.0.0", &test_free_state("2.0.0"), None, || {
             Err("record_accepted boom".into())
@@ -15555,7 +15555,7 @@ mod tests {
         assert!(!post_ok, "post_commit 실패인데 true 보고(침묵 포장)");
         assert_eq!(pv.trim(), "2.0.0", "커밋 마커는 유효해야 함(rollback 금지)");
         assert_eq!(soul, "NEW-SOUL", "파일 반영은 유지돼야 함");
-        assert!(!stale_exists, "prune 결과도 유지돼야 함");
+        assert!(stale_exists, "0.15.4: 새 판에 없는 파일은 남는다");
         assert!(!journal_exists, "커밋 성공 경로 — 저널 정리돼야 함");
     }
 
@@ -18839,7 +18839,7 @@ mod tests {
         /// `.pack-version`; six unedited system files spread over the item order whose recorded vendor base (manifest +
         /// `.pristine`) is an older vendor text that is still on disk (→ rewritten); the boot-critical listed file with an
         /// older vendor base and the user's edit (→ vendor-first); the user-owned `agents.json` edited (→ kept); one
-        /// embedded file missing (→ re-created); a retired tool the manifest still lists, unedited (→ pruned); a file of
+        /// embedded file missing (→ re-created); a retired tool the manifest still lists, unedited (→ left on disk since 0.15.4); a file of
         /// the user's own that no manifest lists (→ untouched). Returns the six rewritten files and the missing one.
         fn older_pack(pd: &Path) -> (Vec<&'static str>, &'static str) {
             crate::pack::install_staged(false, None, false).unwrap();
@@ -18905,7 +18905,11 @@ mod tests {
             );
             assert_eq!(std::fs::read_to_string(pd.join(USER_OWNED)).unwrap(), USER_AGENTS, "user-owned edit kept");
             assert_eq!(std::fs::read_to_string(pd.join(missing)).unwrap(), embed_of(missing), "missing file re-created");
-            assert!(!pd.join(RETIRED).exists(), "retired unedited tool pruned");
+            assert_eq!(
+                std::fs::read_to_string(pd.join(RETIRED)).unwrap(),
+                "# a tool an older release shipped\n",
+                "0.15.4: a tool that left the release stays on disk"
+            );
             assert_eq!(std::fs::read_to_string(pd.join(MINE)).unwrap(), "my own notes\n", "the user's own file untouched");
             assert_eq!(
                 std::fs::read_to_string(pd.join(PACK_VERSION_FILE)).unwrap().trim(),
@@ -19822,10 +19826,11 @@ mod tests {
                 "★생존 계약: 비임베드 자작 파일은 force 스윕·prune·원자 교체에서 불가침 — {rel}"
             );
         }
-        assert!(
-            !pd.join(stale_rel).exists(),
-            "대조군: 매니페스트 등재 stale vendor 파일은 prune 됨(판정이 살아있음의 증명)"
-        );
+        // 0.15.4: 임베드에서 빠진 vendor 파일도 디스크에 남고, 설치 기록만 그것을 잊는다(대조군: 판정이 살아 있음의 증명).
+        assert_eq!(std::fs::read_to_string(pd.join(stale_rel)).unwrap(), "OLD-VENDOR");
+        let after: std::collections::BTreeMap<String, String> =
+            serde_json::from_str(&std::fs::read_to_string(&mpath).unwrap()).unwrap();
+        assert!(!after.contains_key(stale_rel), "설치 기록은 임베드에서 빠진 파일을 잊는다");
 
         let _ = std::fs::remove_dir_all(&base);
     }
