@@ -25402,12 +25402,13 @@ mod m11_tests {
     }
 
     // ───────────────────────── 0.15.4 U1 unit F: a profile's link into the pack (DESIGN 9.6 F) ─────────────────────────
-    /// A native profile link under three states of its retired skill. Edited copy: the link stays under `--fix`.
-    /// Stock and moved: the link goes. Stock and not moved: the link stays and is said, at the install and by
-    /// preflight. Nothing else is touched: another name, a folder outside the pack, a folder that cannot be looked into.
+    /// A native profile link under three states of its retired skill. Preflight removes nothing, with or without
+    /// `--fix`: a link left dangling by a moved skill is named with a command that removes only a link, and a stock
+    /// skill that could not be moved is said, at the install and by preflight. Another name, a folder outside the pack
+    /// and a folder that cannot be looked into are not named.
     #[cfg(unix)]
     #[test]
-    fn a_profile_link_goes_only_when_its_skill_file_is_gone() {
+    fn a_profile_link_is_reported_and_never_removed() {
         use std::os::unix::fs::{symlink, PermissionsExt};
         let rig = Rig::new("u1-f-links");
         let (edit, gone, stuck) = ("skills/u1-edit/SKILL.md", "skills/u1-gone/SKILL.md", "skills/u1-stuck/SKILL.md");
@@ -25478,14 +25479,60 @@ mod m11_tests {
         assert!(detail.contains(&skills.join("u1-gone").display().to_string()), "{detail}");
 
         let (status, detail) = check("fix");
-        assert!(!linked("u1-gone"), "stock and moved: the link is removed - {detail}");
-        for name in all.iter().filter(|n| **n != "u1-gone") {
-            assert!(linked(name), "{name} stays: {detail}");
-        }
-        assert!(rig.pack.join("skills").join("u1-gone").is_dir(), "only the link goes");
+        assert!(all.iter().all(|n| linked(n)), "--fix removes nothing: {detail}");
         assert_eq!(status, "WARN", "{detail}");
         assert!(detail.contains(&reach), "{detail}");
+        let gone_link = skills.join("u1-gone");
+        let command = format!("[ -L {p} ] && rm {p}", p = gone_link.display());
+        assert!(detail.contains(&command), "the command is named: {detail}");
+        for name in ["u1-edit", "u1-stuck", "u1-alias", "u1-outside", "u1-shut"] {
+            assert!(!detail.contains(&format!("rm {}", skills.join(name).display())), "{name} is not to be removed: {detail}");
+        }
         std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // the named command removes the link, and only a link: what replaced the link stays
+        let run = || std::process::Command::new("/bin/sh").arg("-c").arg(&command).status().expect("sh");
+        assert!(run().success() && !linked("u1-gone"), "the link goes by the user's hand");
+        assert!(rig.pack.join("skills").join("u1-gone").is_dir(), "only the link");
+        std::fs::write(&gone_link, U1_MINE).unwrap();
+        assert!(!run().success(), "not a link: the command does nothing");
+        assert_eq!(std::fs::read_to_string(&gone_link).unwrap(), U1_MINE);
+    }
+
+    /// The review's state: a profile rewrite puts a regular file at the entry after preflight saw the dangling link.
+    #[cfg(unix)]
+    #[test]
+    fn preflight_leaves_what_replaced_a_profile_link() {
+        let rig = Rig::new("u1-f-swap");
+        std::fs::create_dir_all(rig.pack.join("skills").join("u1-gone")).unwrap();
+        let home = rig.base.join("home");
+        let entry = home.join(".claude").join("skills").join("u1-gone");
+        std::fs::create_dir_all(entry.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(rig.pack.join("skills").join("u1-gone"), &entry).unwrap();
+        let bin = Path::new(env!("CARGO_MANIFEST_DIR")).join("cysjavis-pack").join("bin");
+        // the swap happens as preflight looks for the folder's SKILL.md
+        const CODE: &str = "import json,os,sys; sys.path.insert(0, sys.argv[1]); import javis_preflight as p\n\
+             entry = sys.argv[2]; real = os.lstat\n\
+             def swapping(path, *a, **k):\n\
+             \x20   if str(path).endswith(os.path.join('u1-gone', 'SKILL.md')) and os.path.islink(entry):\n\
+             \x20       os.remove(entry); open(entry, 'x').write('MINE')\n\
+             \x20   return real(path, *a, **k)\n\
+             os.lstat = swapping\n\
+             c = p.Preflight(fix=True, skips=[]); c.c85_retired_skill_links(); print(json.dumps(c.results))";
+        let out = crate::python_command("python3")
+            .args(["-I", "-B", "-c", CODE])
+            .arg(&bin)
+            .arg(&entry)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", &home)
+            .env("CYS_PACK_DIR", &rig.pack)
+            .output()
+            .expect("python3");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(std::fs::symlink_metadata(&entry).expect("the entry is still there").is_file(), "the swap was made");
+        assert_eq!(std::fs::read_to_string(&entry).unwrap(), "MINE", "and its file stays");
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(said.contains(&entry.display().to_string()), "the entry is named: {said}");
     }
 }
 
