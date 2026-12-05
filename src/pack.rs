@@ -25389,6 +25389,15 @@ mod m11_tests {
         assert!(!retired_hidden(&rig.pack, twin), "the user's edit is not");
     }
 
+    /// A row must be written the one canonical way; another way of writing a path is no row of the pass or the readers.
+    #[test]
+    fn a_row_in_another_form_is_not_retirable() {
+        assert!(retirable_path(U1_REL, PackScope::Base), "control");
+        for rel in ["/skills/u1-gone/SKILL.md", "./skills/u1-gone/SKILL.md", "skills\\u1-gone\\SKILL.md", "skills//u1-gone/SKILL.md"] {
+            assert!(!retirable_path(rel, PackScope::Base), "{rel}");
+        }
+    }
+
     /// F3 / F4's startup arm: a daemon start installs only when the pack is behind the binary, so a retired file the
     /// user put back stays where it is. (The start's recovery can give a held file back - never retire one.)
     #[test]
