@@ -3374,7 +3374,8 @@ class V014Tables(unittest.TestCase):
     0.14.0 부터의 모든 배포판이라(생성기 창 · 0.15.0 에서 넓힘) 0.14.x 틀 표 + 그 뒤 배포된 틀(LATER_TEMPLATES)이다.
     ★뒤 판의 틀을 cys-dept 표에 넣지 않는다 — 그 표는 '0.14.x 승격'의 양성 증거다."""
     # CEO_TEMPLATE texts released after 0.14.x: sha256 -> the tags that shipped it (re-derived from the tags below).
-    LATER_TEMPLATES = {"7cb5542ff2a6be72219bca2219aa9e5ff0667b05ecca77fa63d04bc6c5ccd537": "v0.15.0, v0.15.1"}
+    LATER_TEMPLATES = {"7cb5542ff2a6be72219bca2219aa9e5ff0667b05ecca77fa63d04bc6c5ccd537": "v0.15.0, v0.15.1",
+                        "be0d666006f3e50ff0856343d59314e675fddf3167e8d3202ec4350b5c7f002a": "v0.15.2, v0.15.3"}
 
     @staticmethod
     def dept_table(name):
