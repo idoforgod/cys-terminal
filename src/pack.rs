@@ -5889,9 +5889,10 @@ fn retire_candidates<'r>(
     rows.iter().filter(|(rel, _)| !incoming.contains(&list_key(rel)) && retirable_path(rel, scope)).collect()
 }
 
-/// A path the pass and the readers may treat as retired: System-owned, outside the compiled lists and every dot folder.
+/// A path the pass and the readers may treat as retired: written canonically (its parts joined by `/`), System-owned,
+/// outside the compiled lists and every dot folder.
 fn retirable_path(rel: &str, scope: PackScope) -> bool {
-    rel_parts(rel).is_ok_and(|p| !p.iter().any(|c| c.starts_with('.')))
+    rel_parts(rel).is_ok_and(|p| p.join("/") == rel && !p.iter().any(|c| c.starts_with('.')))
         && ownership_scoped(rel, scope) == Ownership::System
         && !listed_in_compiled_lists(rel)
 }
