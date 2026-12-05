@@ -4678,8 +4678,8 @@ pub struct InstallPlan {
     pub keep_absent: Vec<String>,         // ★마: 수리 장부의 묘비 — 부재 유지(만들지 않음)
     pub line_swap: Vec<String>,           // ★S1-BUG1 M47: edited user-class directive — byte-equal shipped lines swapped (line_swap_summary)
     pub unchanged: usize,                 // 최신(변화 없음)
-    pub prune_delete: Vec<String>,        // 폐기 파일 제거(비수정)
-    pub prune_keep_modified: Vec<String>, // 폐기됐지만 수정본이라 보존
+    pub prune_delete: Vec<String>,        // 폐기 파일(비수정) — 0.15.4: 지우지 않는다(설치 기록만 잊음)
+    pub prune_keep_modified: Vec<String>, // 폐기 파일 수정본 — 그대로
     pub blocked: Option<String>,          // 다운그레이드 등 설치 차단 사유(파일 판정 무의미)
 }
 
@@ -6311,6 +6311,22 @@ fn park_user_copy(dir: &Path, rel: &str, bytes: &[u8]) -> Result<ParkOutcome, St
     park_copy(dir, rel, bytes, true)
 }
 
+/// 0.15.4: `<rel>.new` may hold text the user typed into it. Before it is removed or overwritten: bytes that are neither
+/// this release's nor an earlier release's are kept as `<rel>.new.user` ([`park_copy`]). false = leave the file as it is.
+fn side_copy_free(dir: &Path, rel: &str, vendor: &str, sources: &UpdateSources) -> bool {
+    let side = format!("{rel}.new");
+    match read_start_meta(&dir.join(&side)) {
+        StartRead::Missing => true,
+        StartRead::Unreadable(_) => false,
+        StartRead::Bytes(b) => {
+            let text = std::str::from_utf8(&b).ok();
+            text == Some(vendor)
+                || text.is_some_and(|t| sources.prev_vendor_for(rel).contains(&content_hash(t)))
+                || park_copy(dir, &side, &b, true).is_ok()
+        }
+    }
+}
+
 /// ★M11 가: 사용자 파일 유지 + vendor 신버전 `<rel>.new` 보관 + 원장 `user-kept`. 셸 스크립트는 살아 있는
 /// 사용자본에서 CR 을 뺀다(라 — 보존 결과든 셸 스크립트는 LF). 같은 vendor 본으로 이미 보관 중(`parked`)
 /// 이면 원장 항목을 다시 쓰지 않는다(첫 판정 사유 보존 · 매 스윕 rewrite 0).
@@ -6327,9 +6343,10 @@ fn park_user_kept(
     dirty: &mut bool,
     version: &str,
     ts: u64,
+    sources: &UpdateSources,
 ) {
     let new_path = dir.join(format!("{rel}.new"));
-    if read_start_meta(&new_path).text().as_deref() != Some(vendor) {
+    if read_start_meta(&new_path).text().as_deref() != Some(vendor) && side_copy_free(dir, rel, vendor, sources) {
         // ★WJ1 (RULINGS KB2): announced first.
         if let Err(e) = announce_placement(&new_path, Some(vendor.as_bytes())).and_then(|_| write_atomic(&new_path, vendor.as_bytes())) {
             eprintln!("[init-pack] ⚠ {rel}: vendor 신버전 보관({rel}.new) 기록 실패({e}) — 사용자 파일은 그대로");
@@ -6341,9 +6358,12 @@ fn park_user_kept(
             let p = dir.join(rel);
             let fixed = l.replace('\r', "");
             // ★WJ1 (RULINGS KB2): the LIVE file is rewritten (without CR) — announced first.
-            match announce_placement(&p, Some(fixed.as_bytes()))
-                .and_then(|_| write_pack_file(&p, fixed.as_bytes(), current_mode(&p), true))
-            {
+            // 0.15.4: the user's bytes are saved as `<rel>.user` first; no copy = no strip.
+            match park_user_copy(dir, rel, l.as_bytes()).and_then(|_| {
+                announce_placement(&p, Some(fixed.as_bytes()))
+                    .and_then(|_| write_pack_file(&p, fixed.as_bytes(), current_mode(&p), true))
+                    .map_err(|e| e.to_string())
+            }) {
                 Ok(()) => eol_fixed = true,
                 Err(e) => eprintln!("[init-pack] ⚠ {rel}: 셸 스크립트 CR 제거 실패({e})"),
             }
@@ -7646,7 +7666,7 @@ pub fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
                 // 스윕은 `parked` 로 곧장 여기 온다: 합치기 전 사본이 다시 생기지 않는다).
                 park_user_kept(
                     &dir, rel, content, disk.as_deref(), reason, None, None,
-                    &mut pending, &mut pending_dirty, target_version, now_ts,
+                    &mut pending, &mut pending_dirty, target_version, now_ts, sources,
                 );
                 kept += 1;
                 continue;
@@ -7662,7 +7682,9 @@ pub fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
                             pending.get(rel).and_then(|e| e.get("kind")).and_then(|k| k.as_str()),
                             Some("new-pending") | Some("user-kept")
                         ) {
-                            let _ = remove_announced(&dir.join(format!("{rel}.new"))); // ★WJ1: announced first
+                            if side_copy_free(&dir, rel, content, sources) {
+                                let _ = remove_announced(&dir.join(format!("{rel}.new"))); // ★WJ1: announced first
+                            }
                         }
                         if let serde_json::Value::Object(mut entry) = serde_json::json!({
                             "kind": "vendor-first", "side": format!("{rel}.user"),
@@ -7758,7 +7780,9 @@ pub fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
                     }
                     // user-owned 보존 + 임베드 신버전 병치(idempotent) — '영구 동결'을 '보이는 병합 대기'로.
                     let new_path = dir.join(format!("{rel}.new"));
-                    if read_start_meta(&new_path).text().as_deref() != Some(content) {
+                    if read_start_meta(&new_path).text().as_deref() != Some(content)
+                        && side_copy_free(&dir, rel, content, sources)
+                    {
                         // ★WJ1 (RULINGS KB2): announced first.
                         let _ = announce_placement(&new_path, Some(content.as_bytes()))
                             .and_then(|_| write_atomic(&new_path, content.as_bytes()));
@@ -7776,7 +7800,9 @@ pub fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
                     // 그대로 둬야 한다(읽지 못했다는 이유로 vendor 신버전 사본을 지우면 정보 손실).
                     pending.remove(rel);
                     pending_dirty = true;
-                    let _ = remove_announced(&dir.join(format!("{rel}.new"))); // ★WJ1: announced first
+                    if side_copy_free(&dir, rel, content, sources) {
+                        let _ = remove_announced(&dir.join(format!("{rel}.new"))); // ★WJ1: announced first
+                    }
                 }
                 if unreadable {
                     unreadable_kept.push(rel.to_string());
@@ -7793,7 +7819,9 @@ pub fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
                 {
                     pending.remove(rel);
                     pending_dirty = true;
-                    let _ = remove_announced(&dir.join(format!("{rel}.new"))); // ★WJ1: announced first
+                    if side_copy_free(&dir, rel, content, sources) {
+                        let _ = remove_announced(&dir.join(format!("{rel}.new"))); // ★WJ1: announced first
+                    }
                 }
                 // 원장 계상(kind:"kept-drift", side:rel) — 기존 kind∈LINEAGE(merged·conflicted)면
                 // kind 불변·state:"at-rest" 만(upsert_pending_v2 계보 규칙 · no-op 시 rewrite 0).
@@ -7920,7 +7948,9 @@ pub fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
                                 ) {
                                     pending.remove(rel);
                                     pending_dirty = true;
-                                    let _ = remove_announced(&dir.join(format!("{rel}.new"))); // ★WJ1: announced first
+                                    if side_copy_free(&dir, rel, content, sources) {
+                                        let _ = remove_announced(&dir.join(format!("{rel}.new"))); // ★WJ1: announced first
+                                    }
                                 }
                                 let capture_rel =
                                     format!("{}/{rel}", capture_seg.as_ref().unwrap().1);
@@ -7968,7 +7998,7 @@ pub fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
                     let live_now: Option<String> = fallback_user_src.clone().or_else(|| disk.clone());
                     park_user_kept(
                         &dir, rel, content, live_now.as_deref(), &fallback_reason, caution,
-                        capture_ptr, &mut pending, &mut pending_dirty, target_version, now_ts,
+                        capture_ptr, &mut pending, &mut pending_dirty, target_version, now_ts, sources,
                     );
                     kept += 1;
                     continue;
@@ -8160,7 +8190,9 @@ pub fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
         ) {
             pending.remove(rel);
             pending_dirty = true;
-            let _ = remove_announced(&dir.join(format!("{rel}.new"))); // ★WJ1: announced first
+            if side_copy_free(&dir, rel, content, sources) {
+                let _ = remove_announced(&dir.join(format!("{rel}.new"))); // ★WJ1: announced first
+            }
         }
         written += 1;
     }
@@ -8255,9 +8287,8 @@ pub fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
             );
         }
     }
-    // prune: 임베드에서 사라진 옛 파일(폐기 스킬·디렉티브)을 제거해 '기능 제거 배포'를 가능케 한다.
-    // 비수정(설치-당시 해시 == 현재 디스크 해시)만 삭제하고, 사용자 수정본·*_DIRECTIVE.md는 보존(안전측).
-    // embed 목록이 비정상적으로 비면(빌드 이상) 전량 삭제 재앙을 막기 위해 prune을 건너뛴다.
+    // 0.15.4: 임베드에서 사라진 옛 파일은 **디스크에 남긴다** — 업데이트는 팩에서 아무것도 지우지 않는다. 설치 기록만
+    // 잊는다(비수정 · 이미 없는 파일). 수정본의 기록은 그대로. embed 목록이 비정상적으로 비면(빌드 이상) 기록도 두고 건너뛴다.
     {
         let embedded: std::collections::HashSet<&str> =
             items.iter().map(|(rel, _)| *rel).collect();
@@ -8267,23 +8298,20 @@ pub fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
                 .filter(|rel| !embedded.contains(rel.as_str()))
                 .cloned()
                 .collect();
-            let mut pruned = 0;
+            let mut left = 0;
             for rel in stale {
                 if ownership_scoped(&rel, scope) != Ownership::System {
                     continue; // ★B2: user 소유·seed-once 상태는 영구 보존 — prune 대상 제외(스코프 인지)
                 }
                 let path = dir.join(&rel);
                 match read_start_live(&path).text().ok_or(()) {
-                    // 비수정(설치-당시 해시 == 디스크 해시) → 제거 + 매니페스트에서 삭제.
+                    // 비수정(설치-당시 해시 == 디스크 해시) → 파일은 그대로, 매니페스트에서만 삭제.
                     Ok(existing)
                         if manifest.get(&rel).map(String::as_str)
                             == Some(content_hash(&existing).as_str()) =>
                     {
-                        // ★WJ1 (RULINGS KB2): announced first.
-                        if announce_placement(&path, None).is_ok() && std::fs::remove_file(&path).is_ok() {
-                            manifest.remove(&rel);
-                            pruned += 1;
-                        }
+                        manifest.remove(&rel);
+                        left += 1;
                     }
                     Ok(_) => {} // 사용자 수정본 → 보존(매니페스트 유지)
                     Err(_) => {
@@ -8291,8 +8319,8 @@ pub fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
                     }
                 }
             }
-            if pruned > 0 {
-                eprintln!("[init-pack] pruned {pruned} stale (removed) file(s)");
+            if left > 0 {
+                eprintln!("[init-pack] {left} file(s) no longer shipped are left on disk");
             }
         }
     }

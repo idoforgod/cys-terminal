@@ -27860,8 +27860,8 @@ fn pack_plan_sections(plan: &cys::pack::InstallPlan) -> Vec<(&'static str, &[Str
             "고친 지침에서 출시본과 바이트까지 같은 줄만 새 줄로(백업 <파일>.pre-line-swap-<UTC> 먼저) — 고친 줄·없는 줄은 그대로, 본부 좌석에 한 번 알림",
         ),
         ("🔒 보존", &plan.keep_user, "user-owned 수정본 — 건드리지 않음"),
-        ("🗑 정리(폐기 파일)", &plan.prune_delete, "임베드에서 제거된 비수정 파일"),
-        ("🗑→🔒 폐기지만 보존", &plan.prune_keep_modified, "수정본이라 삭제하지 않음"),
+        ("🔒 폐기 파일(남겨 둠)", &plan.prune_delete, "새 판에 없는 비수정 파일 — 지우지 않음"),
+        ("🔒 폐기 파일 수정본", &plan.prune_keep_modified, "수정본 — 지우지 않음"),
     ]
 }
 
