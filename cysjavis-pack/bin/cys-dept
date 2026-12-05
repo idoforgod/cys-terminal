@@ -4315,9 +4315,14 @@ case "$cmd" in
     cysd_role_gate "부서 생성은 CSO/GUI 전용" \
       "cys team-propose(본부 대표) · 오너 GUI 전문가용 › 팀 직접 만들기 · 또는 오너 승인 발화로 발급된 토큰의 cys-dept create --team-token 을 이용하라."
     fi ;;
-  down|down-sock|rotate|reap|promote-ceo)
-    # 종료·정리·회전·승격은 CSO 안내를 그대로 유지한다(생성과 달리 CSO 가 실제로 집행할 수 있다).
+  down|down-sock|reap|promote-ceo)
+    # 종료·정리·승격은 CSO 안내를 그대로 유지한다(0.15.4 U5: 이 동사들은 실측하지 않았다 — 건드리지 않는다).
     cysd_role_gate "부서 lifecycle mutation은 CSO/GUI 전용" ;;
+  rotate)
+    # ★0.15.4 U5: 회전은 CSO 좌석에서도 실행되지 않는다(CSO 능력 게이트가 cys-dept 를 막는다) — 종전 'CSO에 요청하라' 와 CSO 의
+    #   'master 에 상신하라' 가 서로를 가리키는 원이었다. 실제로 도는 길은 오너의 앱이다(앱이 만드는 env 로 pane 밖에서 rotate rc 0 — 실측).
+    cysd_role_gate "부서 lifecycle mutation은 CSO/GUI 전용" \
+      "회전(rotate)은 좌석이 실행하는 명령이 아니다 — 오너가 앱 위쪽 [↻ 재시작] 버튼(업데이트 뒤에는 상태바의 데몬 배지)을 누르면 메인 데몬과 부서 데몬들이 함께(부서 하나만 고르는 길은 없다) 저장 후 새로 켜지고 좌석이 복원된다." ;;
   promote-if-pending)
     # --request-only는 무변조(조건 확인+알림 재발행뿐)라 가드 면제 — 부트 스크립트 ⑦(master 세션)이
     # 호출한다. 대기형(실제 승격)은 여타 mutation과 동일하게 CSO/GUI 전용.
