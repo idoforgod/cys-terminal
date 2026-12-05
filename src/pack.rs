@@ -5668,6 +5668,33 @@ impl RetireRoot {
         }
     }
 
+    /// `Ok(false)`: there is no such folder below the root. `Err`: a link or something else is on the way.
+    fn has_folder(&self, rel_dir: &str) -> Result<bool, String> {
+        let parts = rel_parts(rel_dir).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            match retire_anchor_at(&self.fd, &parts, false) {
+                Ok(_) => Ok(true),
+                Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(false),
+                Err(e) => Err(e.to_string()),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let mut at = self.path.clone();
+            for comp in parts {
+                at.push(comp);
+                match std::fs::symlink_metadata(&at) {
+                    Ok(m) if meta_is_link_like(&m) || !m.is_dir() => return Err("a link or no folder".into()),
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                    Err(e) => return Err(e.to_string()),
+                }
+            }
+            Ok(true)
+        }
+    }
+
     /// [`retired_state`] in this folder.
     fn state(&self, rel: &str, stock: &[String]) -> RetiredState {
         #[cfg(unix)]
@@ -5940,6 +5967,66 @@ fn held_name(live_rel: &str, n: usize) -> String {
     }
 }
 
+/// Review round 1, F1: a stop between a move and the check after it leaves the moved file only under `.retired/`. For
+/// each row, the live file and its `.pristine` twin, the ten held names are looked at, the highest first: whatever is
+/// not proven released - the pass's own check after a move, replayed - goes back to its name when that name is exactly
+/// absent, by the same no-replace move. Otherwise both stay and the held paths are said. Nothing is deleted or
+/// replaced, and a second run changes nothing. (A copy the user edited under `.retired/` is given back too.)
+fn retire_give_back(root: &RetireRoot, rows: &RetiredRows, scope: PackScope) {
+    for (rel, stock) in rows.iter().filter(|(rel, _)| retirable_path(rel, scope)) {
+        give_back_one(root, rel, stock);
+        give_back_one(root, &format!("{PRISTINE_DIR}/{rel}"), stock);
+    }
+}
+
+fn give_back_one(root: &RetireRoot, live: &str, stock: &[String]) {
+    let first = held_name(live, 0);
+    let Some((folder, _)) = first.rsplit_once('/') else { return };
+    match root.has_folder(folder) {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(e) => return retire_say(format!("{live}: {folder} cannot be looked into ({e}) - nothing is brought back from it")),
+    }
+    let mut stays: Vec<String> = Vec::new();
+    for n in (0..10).rev() {
+        let held = held_name(live, n);
+        if matches!(root.state(&held, stock), RetiredState::Absent | RetiredState::Stock) {
+            continue;
+        }
+        if root.state(live, stock) != RetiredState::Absent {
+            stays.push(held);
+            continue;
+        }
+        match retire_rename(root, &held, live, true) {
+            Ok(()) => {
+                #[cfg(test)]
+                retire_hook(RetireStep::AfterGiveBack, live);
+                retire_say(format!("{live}: the copy held at {held} is not a released one - it is back at its name"));
+            }
+            Err(e) => {
+                retire_say(format!("{live}: the copy at {held} could not be moved back ({e})"));
+                stays.push(held);
+            }
+        }
+    }
+    if !stays.is_empty() {
+        retire_say(format!("{live}: copies that are not released ones stay held, nothing is replaced: {}", stays.join(", ")));
+    }
+}
+
+/// [`retire_give_back`] by the INSTALLED list (bound to the install by content), for a start, a recovery and an install
+/// before its first write, which have no pass of their own yet. It only brings a held file back to an absent name.
+fn retire_give_back_installed(dir: &Path) {
+    // nothing was ever held: one look, nothing read
+    if std::fs::symlink_metadata(dir.join(RETIRED_DIR)).is_err() {
+        return;
+    }
+    // without a bound list, or a root that opens as a plain folder, nothing here can be judged
+    let Ok(view) = RetiredView::load(dir) else { return };
+    let Ok(root) = RetireRoot::open(dir) else { return };
+    retire_give_back(&root, view.rows(), view.scope);
+}
+
 /// The retire pass (DESIGN 9.1 R1-R4): the LAST step of an install. Stateless - everything is derived from the
 /// incoming items' retired list and the disk. It never deletes and never fails the install.
 fn retire_pass(dir: &Path, items: &[(&str, &str)], scope: PackScope) {
@@ -5955,6 +6042,8 @@ fn retire_pass(dir: &Path, items: &[(&str, &str)], scope: PackScope) {
         Ok(root) => root,
         Err(e) => return retire_say(format!("the pack folder cannot be opened as a plain folder ({e}) - no retired file was moved")),
     };
+    // what an earlier, stopped pass left held goes back first
+    retire_give_back(&root, &rows, scope);
     for (rel, stock) in retire_candidates(&rows, items, scope) {
         if !retire_one(&root, rel, stock, false) || !retire_one(&root, &format!("{PRISTINE_DIR}/{rel}"), stock, true) {
             break;
@@ -8110,6 +8199,12 @@ pub fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
                 return Ok((0, 0));
             }
         }
+    }
+    // 0.15.4 U1: before this install's first write, a copy an earlier, stopped install left held goes back to its name -
+    // so a release that ships the path again meets the user's file there. (The signed transaction does it in its journal
+    // recovery, before its backup.)
+    if !transactional {
+        retire_give_back_installed(&dir);
     }
     // ★0.15.0 M11 아 + RULINGS AC3·AC4: 업데이트 전 스냅샷 — 이번 설치가 덮거나 지울 파일만(같은 판정 함수로 고른다),
     // 상한 안에서, 전환마다 한 번. 첫 쓰기보다 **먼저** 확정한다(제자리 쓰기인 기동 설치가 중간에 멈춰도 보존본은
@@ -10431,12 +10526,17 @@ fn recover_lane(seam: &mut RecoverSeam) -> Result<bool, String> {
                 }
             }
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        // 0.15.4 U1: no journal - a daemon start comes here even when it installs nothing
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            retire_give_back_installed(&pack);
+            return Ok(false);
+        }
         Err(e) => return Err(format!("journal 자리 {} 목록 판독 실패: {e}", slot.display())),
     }
     if names.is_empty() {
         // HE4: nothing found → a non-recursive removal (a no-op unless the slot is really empty; failure ignored).
         let _ = std::fs::remove_dir(&slot);
+        retire_give_back_installed(&pack);
         return Ok(false);
     }
     let shown = || names.iter().map(|n| n.to_string_lossy().into_owned()).collect::<Vec<_>>().join(", ");
@@ -10459,6 +10559,7 @@ fn recover_lane(seam: &mut RecoverSeam) -> Result<bool, String> {
             std::fs::remove_dir_all(&done)
                 .map_err(|e| format!("정리된 journal {} 삭제 실패({e}) — 다음 기동이 이어서 지웁니다", done.display()))?;
             let _ = std::fs::remove_dir(&slot);
+            retire_give_back_installed(&pack);
             return Ok(true);
         }
         SlotEntry::Writer { pid, birth, id } | SlotEntry::Taker { pid, birth, id } => {
@@ -10497,7 +10598,10 @@ fn recover_lane(seam: &mut RecoverSeam) -> Result<bool, String> {
     let index_path = held.join("index.json");
     match std::fs::symlink_metadata(&index_path) {
         // no index → the backups were never completed, no pack file was written → SETTLE.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return settled_result(settle_journal(&held, &id, &mut *seam.settled)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            retire_give_back_installed(&pack);
+            return settled_result(settle_journal(&held, &id, &mut *seam.settled));
+        }
         Err(e) => return Err(give_back_journal(&held, &id, &format!("journal 인덱스 확인 불가: {e}"))),
         Ok(_) => {}
     }
@@ -10532,11 +10636,17 @@ fn recover_lane(seam: &mut RecoverSeam) -> Result<bool, String> {
     };
     if committed {
         // 커밋 성공(표지 = 이 적용) → SETTLE(롤백 금지).
+        // 0.15.4 U1: this apply may have died while retiring - what it left held goes back before the journal is settled
+        retire_give_back_installed(&pack);
         return settled_result(settle_journal(&held, &id, &mut *seam.settled));
     }
     // 미커밋 → 맡은 폴더에서 롤백: 끝까지 되면 SETTLE, 도중 실패면 돌려놓는다(백업은 하나도 지우지 않았다).
     match rollback_journal(&held, &mut *seam.restored) {
-        Ok(true) => settled_result(settle_journal(&held, &id, &mut *seam.settled)),
+        // 0.15.4 U1: only after the whole roll-back - a file given back earlier could be taken by it
+        Ok(true) => {
+            retire_give_back_installed(&pack);
+            settled_result(settle_journal(&held, &id, &mut *seam.settled))
+        }
         Ok(false) => Err(RECOVERY_STOPPED.to_string()),
         Err(e) => Err(give_back_journal(&held, &id, &e)),
     }
