@@ -24,8 +24,18 @@ describe("U7-B the restore-progress toasts", () => {
   it("the done toast does not claim the seats are back", () => {
     expect(restoreListener).not.toContain("✅ 직원 복귀 완료");
     expect(restoreListener).not.toContain("노드 세션 복원 완료");
-    expect(restoreListener).toContain("복원 명령이 오류 없이 끝났습니다");
+    expect(restoreListener).toContain("복원이 보고된 실패 없이 끝났습니다");
     expect(restoreListener).toContain("확인하지 못했습니다");
+  });
+
+  // The count was a wrong claim too (codex read of u7/toast, section 4): a department whose daemon was only
+  // launched counts as ok without a finished restore command, and a skipped department is no failure, so
+  // "(부서 N)" says more than the app knows. The toast says only that the procedure ended with no reported failure.
+  it("the done toast carries no department count", () => {
+    const done = restoreListener.split("\n").find((l) => l.includes('toast("watchdog", "직원 복원')) ?? "";
+    expect(done === "").toBe(false);
+    expect(done).not.toContain("${ok}");
+    expect(done).not.toContain("(부서");
   });
 
   it("the failures the app can see keep their warning toasts", () => {
