@@ -25493,10 +25493,11 @@ mod m11_tests {
         assert_eq!(status, "WARN", "{detail}");
         assert!(detail.contains(&reach), "{detail}");
         let gone_link = skills.join("u1-gone");
-        let command = format!("[ -L {p} ] && rm {p}", p = gone_link.display());
+        // the rig path has characters a shell reads, so the printed command quotes it
+        let command = format!("[ -L '{p}' ] && rm '{p}'", p = gone_link.display());
         assert!(detail.contains(&command), "the command is named: {detail}");
         for name in ["u1-edit", "u1-stuck", "u1-alias", "u1-outside", "u1-shut"] {
-            assert!(!detail.contains(&format!("rm {}", skills.join(name).display())), "{name} is not to be removed: {detail}");
+            assert!(!detail.contains(&format!("rm '{}'", skills.join(name).display())), "{name} is not to be removed: {detail}");
         }
         std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o755)).unwrap();
         // the named command removes the link, and only a link: what replaced the link stays
