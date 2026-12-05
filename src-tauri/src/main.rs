@@ -5326,9 +5326,13 @@ fn repair_rpc_result(resp: Value) -> Result<Value, String> {
     }
 }
 
-/// 승인 **목록 읽기** 하나. 메서드는 여기 못박혀 있다 — 결정·승인 단계는 이 길을 타지 않는다.
+/// 승인 **목록 읽기** 하나 — `feed_list_all` 의 읽기와 같은 길(풀 비경유 일회성 연결 + 2초 상한). 답 없는 목록이 그 소켓의
+/// 풀 연결을 붙잡지 않으므로 같은 소켓의 회신·결정이 늦어지지 않는다. 메서드는 여기 못박혀 있다 — 결정·승인 단계는 이 길을 타지 않는다.
 async fn repair_approval_list_read(sock: &std::path::Path, params: Value) -> Result<Value, String> {
-    repair_rpc_result(rpc_full(sock, "repair.approval_list", params).await?)
+    use std::time::Duration;
+    tokio::time::timeout(Duration::from_secs(2), rpc_oneshot(sock, "repair.approval_list", params))
+        .await
+        .unwrap_or_else(|_| Err("timeout".to_string()))
 }
 
 /// 수리 최종 승인 요청 RPC 하나 — 소켓 관문 → 그 소켓의 조작자 토큰(매번 새로) → 호출.
