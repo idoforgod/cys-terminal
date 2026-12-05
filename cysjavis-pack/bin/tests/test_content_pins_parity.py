@@ -1265,8 +1265,10 @@ class ProgramBodyLimitStated(unittest.TestCase):
     FLOW = ("이번 판이 못 고치는 프로그램 본체(cysd·앱)의 결함은 우회할 수 있는 데까지 우회하고 접수(`cys repair repo"
             "rt --core`)한 뒤, 오너에게 먼저 알리지 않고 그 오류를 물을 때만 무엇이 막고 있는지 사실대로 답한다.")
     MANUAL_KEEP = (
-        "팩 파일(지침·도구·훅·스킬)에서 생긴 버그·오류는 이 자비스가 스스로 고치며(「스스로 해결」), 고친 것은 `cys repair` 수리 "
-        "장부에 남습니다. 프로그램 본체(앱·`cys`·`cysd`)의 결함은 1차 릴리스가 고치지 않습니다.",
+        "팩 파일(지침·도구·훅·스킬)에서 생긴 **심각한** 결함(자비스가 켜지지 않음 · 작업 배정이나 메시지 전달이 막힘 · 사용자 파일이나 작업 내용이 사라짐 · "
+        "업데이트 실패 · 안전장치 고장)은 이 자비스가 스스로 고치며(「스스로 해결」), 고친 것은 `cys repair` 수리 장부에 남습니다. 심각하지 않은 결함은 "
+        "여러분께 알리지도 스스로 고치지도 않고 장부에만 적어 두는 것이 자비스의 규칙입니다 — 여러분이 고치라고 하시면 그때 고칩니다. 같은 결함은 두 번까지 "
+        "시도하고 멈춥니다. 이 세 가지는 자비스의 규칙 문구이며 이 판의 프로그램이 강제하지는 않습니다. 프로그램 본체(앱·`cys`·`cysd`)의 결함은 1차 릴리스가 고치지 않습니다.",
         "이 동작은 프로그램 본체(`cysd`) 안에 있어 1차 릴리스의 자비스는 고치지 않으며",
         "그 밖에는 자동으로 계속 다시 확인하며 그동안 공통 안내(준비 중 → 3분 뒤 다시 시도 중)를 보입니다.",
         "프로그램 본체의 결함이면 이번 판에서는 고치지 못한다는 것과 남은 일을 사실대로 말합니다.",
@@ -1286,7 +1288,7 @@ class ProgramBodyLimitStated(unittest.TestCase):
         rule7 = next(l for l in common.splitlines() if l.startswith("7. "))
         self.assertIn(self.RULE7, rule7)
         self.assertTrue(rule7.startswith("7. " + TIER1_EX[1] + ". " + self.RULE7), "EX-2 stays first and verbatim")
-        self.assertIn("1. 이 자비스에서 생긴 버그·기능 오류·에러·사용 불편은 이 자비스가 스스로 고친다. " + TIER1_EX[0] + ".", common)
+        self.assertIn("1. 심각한 결함(S1 안 켜짐·S2 배정·전달 막힘·S3 주인 파일·작업 유실·S4 업데이트 실패·S5 안전장치 고장)은 이 자비스가 스스로 고친다. " + TIER1_EX[0] + " 고칠 수 없는 이유를 먼저 늘어놓지 않는다.", common)
 
     def test_master_and_ceo_name_it_in_the_repair_flow(self):
         for f in ("MASTER_DIRECTIVE.md", "CEO_TEMPLATE.md"):
@@ -1382,6 +1384,126 @@ class PrintRcForm(unittest.TestCase):
         for rel, want in self.MESSAGES:
             with open(os.path.join(self.REPO, rel), encoding="utf-8") as fh:
                 self.assertEqual(fh.read().count(want), 1, "%s: %s" % (rel, want))
+
+
+class U16TextOnlyB(unittest.TestCase):
+    """0.15.4 U16, way B = RULE TEXT ONLY (head ruling RULING-U16-B-TEXT.md; way A's code was parked). The owner's words (12-05):
+    「심각한 오류나 버그가 아니면, 사용자에게 수리를 해야 한다고 보고를 '절대' 하지 말라.」 「그냥 묻어두고 간다.」 Serious = S1 Jarvis does not
+    start, S2 work assignment or message delivery blocked, S3 user files or work content lost, S4 update fails, S5 a safety guard broken.
+    One pin per changed sentence: the rule block (src/repair/rules.rs RULES_COMMON items 1, 3, 4, 5, 6), MASTER §1-B (three lines, and
+    the generated CEO template), WORKER §7-A (two lines) and the manual §12.7. The sentences say what seats are told to do; this
+    version's repair code does NOT enforce them (its own cap of 10 and its digest line are unchanged) - nothing here claims it does.
+    The EX sentences, items 7 and 8, the role blocks and the CSO directive are untouched (byte-budget ratchets)."""
+    EX1 = '제작자에게 물어보라고 하거나, 다음 업데이트를 기다리라고 하거나, 제보하라고 하는 것으로 수리를 대신하지 않는다.'
+    RULE = {1: '1. 심각한 결함(S1 안 켜짐·S2 배정·전달 막힘·S3 주인 파일·작업 유실·S4 업데이트 실패·S5 안전장치 고장)은 이 자비스가 스스로 고친다. 제작자에게 물어보라고 하거나, 다음 업데이트를 기다리라고 하거나, 제보하라고 하는 것으로 수리를 대신하지 않는다. 고칠 수 없는 이유를 먼저 늘어놓지 않는다.', 3: '3. 그 밖의 결함은 알리지도 고치지도 않고 `cys repair report`로 적고 묻어두고 간다. 심각한 것을 스스로 발견하면 주인이 자동 수리를 허락해 둔 경우에만 한도 안에서 묻지 않고 고치고 사후 보고하며, 허락이 없으면 한 번 쉽게 알리고 "고쳐라"를 기다린다. 취향 변경·기능 추가는 주인이 말했을 때만 한다.', 4: '4. 규칙 문서(soul.md·지침)는 주인이 고치라고 했을 때만 고친다. 자비스가 켜지지 않을 수 있는 수정(기동 필수 목록)은 먼저 알리고 수정 최종 승인을 받는다.', 5: '5. 고친 것은 반드시 수리 장부에 적는다. 업데이트는 장부에 적힌 수리를 지우지 못하고, 내장 예약 작업과 생명줄 훅은 언제나 복원된다.', 6: '6. 고쳐지지 않으면 매번 다른 방법으로 두 번까지 시도하고, 그래도 남으면 멈추고 시도한 것·남은 것을 한 번만 보고하며 주인에게 "고쳐라"를 다시 청하지 않는다.'}
+    M1 = '- 이 자비스의 **심각한 결함**(S1 켜지지 않음 · S2 작업 배정·메시지 전달 막힘 · S3 사용자 파일·작업 내용 유실 · S4 업데이트 실패 · S5 안전장치 고장)은 이 자비스가 스스로 고친다 — 오너에게 한 번 쉬운 말로 알리고 아래 길(오너의 "고쳐라" · 허락받은 자동 수리)로 고친다. 그 밖의 결함은 오너에게 수리가 필요하다고 알리지 않고 스스로 고치지도 않는다 — `cys repair report` 로 장부에 적고 묻어두고 간다. 오너(이 자비스를 설치해 쓰는 사용자)의 "고쳐라"는 어떤 결함이든 최우선으로 **워커에게 배정**한다 — 고칠 수 없는 이유를 먼저 늘어놓지 않는다.'
+    M2 = '시도는 한 결함에 **2번**까지 매번 다른 방법으로 하고, 남으면 거기서 멈추고 시도한 것·남은 것을 한 번만 사실대로 보고한다 — 오너에게 "고쳐라"를 다시 청하지 않는다.'
+    M3 = '- 보고 관문의 "열린 결함 N건 — 워커에게 맡길 것"은 장부에 열린 결함의 수이지 배정 명령이 아니다(이 판의 프로그램은 열린 결함의 심각 여부를 가리지 않고 그 줄을 보낸다) — 위 심각한 결함만 배정하고 나머지는 배정하지도 오너에게 전하지도 않는다. 자동 수리는 오너가 허락한 범위(동시 1건·하루 상한)에서만 한다 — 묻기 전에 `cys repair grant ask` 로 질문을 등록하고, 오너가 직접 친 답만 센다.'
+    W1 = '  로 접수하고 하던 일을 계속한다 — 심각한 결함(규칙 블록 1번의 S1~S5)이 아니면 거기까지다: 스스로 고치지도 오너에게 알리지도 않는다. 접수는 장부의 자료이지 master 에게 보내는 메시지가 아니다(따로 push 하지 않는다).'
+    W2 = '- 시도는 한 결함에 **2번**까지, 매번 다른 방법으로 한다(방법을 `record` 에 남긴다). 그래도 남으면 거기서 멈추고 시도한 것·남은 것을\n  한 번만 사실대로 master 에 보고한다 — 오너에게 "고쳐라"를 다시 청하지 않는다. 업데이트가'
+    OLD_OPPOSITE = (
+        "이 자비스에서 생긴 버그·기능 오류·에러·사용 불편은 이 자비스가 스스로 고친다",
+        "명백한 버그·오류를 스스로 발견하면",
+        "열 번까지 시도",
+        "시도는 장부 기준 **10회**까지",
+        "은 배정 신호다",
+        "팩 파일(지침·도구·훅·스킬)에서 생긴 버그·오류는 이 자비스가 스스로 고치며",
+    )
+
+    def _common(self):
+        import re
+        rules = repo_text(os.path.join("src", "repair", "rules.rs"))
+        return re.search(r'pub const RULES_COMMON: &str = r#"(.*?)"#;', rules, re.S).group(1)
+
+    def _line(self, n):
+        return next(l for l in self._common().splitlines() if l.startswith("%d. " % n))
+
+    def _dir(self, f):
+        with open(os.path.join(DIRECTIVES_DIR, f), encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_rule_lines_are_exactly_the_u16_sentences(self):
+        for n, want in self.RULE.items():
+            with self.subTest(item=n):
+                self.assertEqual(self._line(n), want)
+
+    def test_rule1_lists_the_five_serious_and_is_no_longer_fix_everything(self):
+        one = self._line(1)
+        for label in ("S1 안 켜짐", "S2 배정·전달 막힘", "S3 주인 파일·작업 유실", "S4 업데이트 실패", "S5 안전장치 고장"):
+            self.assertIn(label, one)
+        self.assertIn(self.EX1, one)
+        self.assertNotIn("버그·기능 오류·에러·사용 불편은 이 자비스가 스스로 고친다", self._common())
+
+    def test_rule3_buries_the_minor_and_tells_the_serious_once(self):
+        three = self._line(3)
+        self.assertTrue(three.startswith("3. 그 밖의 결함은 알리지도 고치지도 않고 `cys repair report`로 적고 묻어두고 간다."), three)
+        self.assertIn("주인이 자동 수리를 허락해 둔 경우에만 한도 안에서 묻지 않고 고치고 사후 보고하며", three)
+        self.assertIn("허락이 없으면 한 번 쉽게 알리고", three)
+        self.assertNotIn("명백한 버그·오류", three)
+
+    def test_rule6_is_two_tries_then_stop(self):
+        six = self._line(6)
+        self.assertIn("두 번까지 시도하고", six)
+        self.assertIn("멈추고", six)
+        self.assertIn("주인에게 \"고쳐라\"를 다시 청하지 않는다", six)
+        self.assertNotIn("열 번", self._common())
+
+    def test_ex_sentences_and_items_7_8_are_untouched(self):
+        seven = self._line(7)
+        self.assertTrue(seven.startswith("7. " + TIER1_EX[1] + ". "), seven)
+        self.assertEqual(self._line(8), "8. 다음 넷은 수리로도 없애지 않는다: 업데이트 서명 검사, 외부 발송·영구 삭제 전 주인 승인, 리뷰어가 검토 대상을 고치지 못하게 하는 장치, CSO의 파일 쓰기 제한.")
+        self.assertIn(TIER1_EX[0], self._line(1))
+
+    def test_every_composed_block_stays_inside_the_cap(self):
+        import re
+        rules = repo_text(os.path.join("src", "repair", "rules.rs"))
+        cap = int(re.search(r"pub const RULES_MAX_CHARS: usize = ([0-9_]+);", rules).group(1).replace("_", ""))
+        self.assertEqual(cap, 1455, "the cap is not raised")
+        common = self._common()
+        for c in ("RULES_MASTER_CEO", "RULES_WORKER", "RULES_CSO", "RULES_REVIEWER"):
+            body = re.search(r"pub const %s: &str = r#\"(.*?)\"#;" % c, rules, re.S).group(1)
+            self.assertLessEqual(len(common + body), cap, c)
+
+    def test_master_and_ceo_lines(self):
+        for f in ("MASTER_DIRECTIVE.md", "CEO_TEMPLATE.md"):
+            with self.subTest(file=f):
+                t = self._dir(f)
+                lines = t.splitlines()
+                self.assertIn(self.M1, lines)
+                self.assertIn(self.M3, lines)
+                flow = next(l for l in lines if l.startswith("- 흐름: 접수(`cys repair report`"))
+                self.assertIn(self.M2, flow)
+                sec = section(t, "## 1-B. 「스스로 해결」")
+                self.assertIsNotNone(sec)
+                for old in self.OLD_OPPOSITE:
+                    self.assertNotIn(old, sec)
+
+    def test_worker_lines(self):
+        t = self._dir("WORKER_DIRECTIVE.md")
+        self.assertIn(self.W1, t)
+        self.assertIn(self.W2, t)
+        self.assertNotIn("시도는 장부 기준 **10회**까지", t)
+
+    def test_manual_12_7_says_serious_only_and_that_the_code_does_not_enforce_it(self):
+        m = norm(repo_text("USER-MANUAL.md"))
+        for must in ("생긴 **심각한** 결함(자비스가 켜지지 않음", "심각하지 않은 결함은 여러분께 알리지도 스스로 고치지도 않고 장부에만 적어 두는 것이 자비스의 규칙입니다",
+                     "같은 결함은 두 번까지 시도하고 멈춥니다", "이 판의 프로그램이 강제하지는 않습니다"):
+            self.assertIn(must, m)
+        self.assertNotIn("팩 파일(지침·도구·훅·스킬)에서 생긴 버그·오류는 이 자비스가 스스로 고치며", m)
+
+    def test_the_old_opposite_sentences_are_gone_everywhere(self):
+        texts = {"rules.rs": repo_text(os.path.join("src", "repair", "rules.rs")), "manual": norm(repo_text("USER-MANUAL.md"))}
+        for f in ("MASTER_DIRECTIVE.md", "CEO_TEMPLATE.md", "WORKER_DIRECTIVE.md"):
+            texts[f] = self._dir(f)
+        for name, t in texts.items():
+            for old in self.OLD_OPPOSITE:
+                with self.subTest(file=name, old=old):
+                    self.assertNotIn(old, t)
+
+    def test_no_sentence_claims_a_flag_or_a_refusal_this_version_does_not_have(self):
+        for s in list(self.RULE.values()) + [self.M1, self.M2, self.M3, self.W1, self.W2]:
+            for bad in ("--class", "--evidence", "데몬이 거부", "시작하지 않는다", "코드가 막"):
+                self.assertNotIn(bad, s, s)
 
 
 if __name__ == "__main__":
