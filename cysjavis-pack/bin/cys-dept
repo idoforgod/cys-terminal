@@ -997,7 +997,7 @@ seed_agents_account(){
   local src="${CYS_PACK_DIR:-$HOME/.cys/pack}/agents.json"
   mkdir -p "$pk"
   python3 - "$src" "$pk/agents.json" "$acct_dir" <<'PY'
-import json,sys,os,re
+import json,sys,os,re,shutil
 src,dst,acct=sys.argv[1:4]
 d=json.load(open(src,encoding="utf-8"))                 # RC-6(T3): Windows cp1252 기본 회피(한글 UTF-8)
 claude=d.get("claude") or {}
@@ -1015,6 +1015,10 @@ else:
 tmp=dst+".tmp.%d"%os.getpid()
 with open(tmp,"w") as f: json.dump(d,f,ensure_ascii=False,indent=2); f.flush(); os.fsync(f.fileno())
 json.load(open(tmp))                                    # 쓰기후 파싱 검증
+if os.path.exists(dst) and open(dst,"rb").read()!=open(tmp,"rb").read():  # 0.15.4: 다르면 먼저 사본(앞 사본 보존) · 사본 실패=교체 안 함
+    side,n=dst+".before-seed",1
+    while os.path.lexists(side): n+=1; side="%s.before-seed.%d"%(dst,n)
+    shutil.copy2(dst,side)
 os.replace(tmp,dst)
 PY
 }

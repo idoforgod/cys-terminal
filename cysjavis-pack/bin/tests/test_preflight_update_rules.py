@@ -846,5 +846,31 @@ class ScheduleWriters(Rig):
         self.assertNotIn(b"\r", open(p, "rb").read())
 
 
+class BrokenJsonBackups(Rig):
+    """0.15.4 floor: preflight --fix moves a broken JSON file aside; a later one never takes an earlier copy's name."""
+
+    def test_every_broken_copy_survives(self):
+        p = os.path.join(self.pack, "agents.json")
+        check = pf.Preflight(fix=True, skips=[], mode="fix")
+
+        def reinstall():
+            with open(p, "wb") as f:
+                f.write(b"{}\n")
+            return True
+        check.repair_via_init_pack = reinstall
+        broken = [b"{ first\n", b"{ second\n", b"{ third\n"]
+        for data in broken:
+            with open(p, "wb") as f:
+                f.write(data)
+            self.assertTrue(check.restore_broken_json(p))
+        kept = {}
+        for n in os.listdir(self.pack):
+            if n.startswith("agents.json.broken-preflight"):
+                with open(os.path.join(self.pack, n), "rb") as f:
+                    kept[n] = f.read()
+        self.assertEqual(sorted(kept.values()), sorted(broken), "a broken copy was written over: %s" % kept)
+        self.assertEqual(kept.get("agents.json.broken-preflight"), broken[0], "the first copy keeps its name")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
