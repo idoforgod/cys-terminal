@@ -2036,7 +2036,7 @@ mod turn_tests {
     #[test]
     fn turn_of_state_table() {
         assert_eq!(turn_of_state("working"), Some(true));
-        assert_eq!(turn_of_state("waiting_for_input"), Some(true), "blocked on a decision panel = still inside the turn");
+        assert_eq!(turn_of_state("waiting_for_input"), None, "a decision panel is NOT KNOWN as a turn: null, never a guess");
         assert_eq!(turn_of_state("waiting"), Some(false));
         assert_eq!(turn_of_state("unknown"), None);
         assert_eq!(turn_of_state(""), None);
@@ -2215,6 +2215,175 @@ mod turn_tests {
         let a = include_str!("activity.rs");
         let tick = a.split_once("pub(crate) fn observe_tick(").expect("observe_tick").1;
         let body = &tick[..tick.find("\n}\n").expect("end")];
-        assert!(body.contains("publish_turn_events_at("), "the events come from the observer tick, not from a reader of the wire");
+        let obs = body.find("observe_seat(").expect("observe_seat in the tick");
+        let publ = body.find("publish_turn_events_guarded(").expect("the guarded publish is called by the tick");
+        assert!(body[obs..publ].contains("\n    }\n"), "the publish pass comes after the whole observation loop, not inside it");
+    }
+
+    // ---- the reduced unit after the codex CUT (head's ruling): (a) true only for working, (b) null when stale, (c) a publish
+    // cannot stall or kill the observer, (d) the last known state survives an identity epoch.
+
+    #[test]
+    fn an_idle_seat_whose_answer_ends_with_the_question_row_is_not_running() {
+        // F1 of the codex read, exact row: a resting claude composer plus an ordinary row equal to "Do you want to proceed?".
+        let f = fx("turn-f1");
+        let s = seat(&f, "worker", Some("claude"));
+        let mut frame = Frame::new();
+        let (state, tw, ev) = quiet_run(&s, "turn f1", || {
+            forget_turn_for_test(&f.daemon, s.id);
+            let base = f.daemon.bus.latest_seq();
+            publish(&s, "\x1b]0;\u{2733} some-seat\x07\x1b[2J\x1b[1;1HDo you want to proceed?\x1b[2;1H------------\x1b[3;1H\u{276f} \x1b[4;1H------------\x1b[3;3H".replace("------------", "\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}").as_bytes());
+            let mut st = Stats::default();
+            observe_seat(&f.daemon.activity, &s, &mut frame, grammars(), 1.0, crate::state::now_epoch(), &mut st);
+            publish_turn_events_at(&f.daemon, &s, 1.0);
+            let w = wire_at(&f.daemon.activity, &s, 1.0, &P);
+            (w["state"].clone(), turn_wire(&w), names(&turn_events(&f, base)))
+        });
+        assert_eq!(state, "waiting_for_input", "premise: the existing grammar reads this idle frame as a decision panel");
+        assert_eq!(tw, (json!(null), json!(null)), "not known, never true");
+        assert!(ev.is_empty(), "no started event from a decision-panel reading: {ev:?}");
+    }
+
+    #[test]
+    fn waiting_for_input_is_null_and_does_not_end_a_turn() {
+        let f = fx("turn-wfi");
+        let s = seat(&f, "worker", Some("claude"));
+        let mut frame = Frame::new();
+        let (tw, mid, end) = quiet_run(&s, "turn wfi", || {
+            forget_turn_for_test(&f.daemon, s.id);
+            let base = f.daemon.bus.latest_seq();
+            for t in 0..4 {
+                step(&f, &s, &mut frame, t as f64, &format!("SYN-CLAUDE-WORKING tick {t}"));
+            }
+            step(&f, &s, &mut frame, 4.0, "SYN-CLAUDE-ALLOW?");
+            let tw = turn_wire(&wire_at(&f.daemon.activity, &s, 4.0, &P));
+            let mid = names(&turn_events(&f, base));
+            step(&f, &s, &mut frame, 5.0, "SYN-CLAUDE-IDLE");
+            (tw, mid, names(&turn_events(&f, base)))
+        });
+        assert_eq!(tw, (json!(null), json!(null)));
+        assert_eq!(mid, vec!["turn.started"], "a decision panel is not an end");
+        assert_eq!(end, vec!["turn.started", "turn.ended"]);
+    }
+
+    #[test]
+    fn an_observation_older_than_the_lease_reads_null_for_every_state() {
+        // F2 of the codex read: a stalled observer must read null, not a stale false (or true).
+        let f = fx("turn-stale");
+        let s = seat(&f, "worker", Some("claude"));
+        let mut frame = Frame::new();
+        let (idle_fresh, idle_stale, work_fresh, work_stale) = quiet_run(&s, "turn stale", || {
+            step(&f, &s, &mut frame, 0.0, "SYN-CLAUDE-IDLE");
+            let a = turn_wire(&wire_at(&f.daemon.activity, &s, 5.9, &P));
+            let b = turn_wire(&wire_at(&f.daemon.activity, &s, 6.0, &P));
+            for t in 1..5 {
+                step(&f, &s, &mut frame, t as f64, &format!("SYN-CLAUDE-WORKING tick {t}"));
+            }
+            let c = turn_wire(&wire_at(&f.daemon.activity, &s, 8.9, &P));
+            let d = turn_wire(&wire_at(&f.daemon.activity, &s, 10.0, &P));
+            (a, b, c, d)
+        });
+        assert_eq!(idle_fresh, (json!(false), json!("screen")));
+        assert_eq!(idle_stale, (json!(null), json!(null)), "a waiting reading older than the lease is not known");
+        assert_eq!(work_fresh, (json!(true), json!("screen")));
+        assert_eq!(work_stale, (json!(null), json!(null)));
+    }
+
+    /// Frames for the tick-level pins: both seats work, then seat `a` rests.
+    fn tick(f: &Fx, frame: &mut Frame, t: f64) {
+        observe_tick_at(&f.daemon, frame, &grammars_t(), t, &|| t);
+    }
+
+    #[test]
+    fn a_stalled_publish_cannot_stop_the_observation_of_the_other_seats() {
+        let f = fx("turn-stall");
+        let a = seat(&f, "worker", Some("claude"));
+        let b = seat(&f, "master", Some("claude"));
+        let mut frame = Frame::new();
+        quiet_run(&a, "turn stall warm-up", || {
+            forget_turn_for_test(&f.daemon, a.id);
+            forget_turn_for_test(&f.daemon, b.id);
+            for t in 0..4 {
+                for s in [&a, &b] {
+                    publish(s, format!("\x1b[2J\x1b[1;1HSYN-CLAUDE-WORKING tick {t}").as_bytes());
+                }
+                tick(&f, &mut frame, t as f64);
+            }
+        });
+        let seq0 = |s: &Surface| wire_at(&f.daemon.activity, s, 3.0, &P)["observation_seq"].as_u64().unwrap();
+        let (seq_a0, seq_b0) = (seq0(&a), seq0(&b));
+        // BOTH seats end their turn (the roster order is not under the test's control, so whichever is visited first has an
+        // event due); the bus is stalled for any publisher
+        publish(&a, b"\x1b[2J\x1b[1;1HSYN-CLAUDE-IDLE");
+        publish(&b, b"\x1b[2J\x1b[1;1HSYN-CLAUDE-IDLE");
+        let hold = f.daemon.bus.hold_for_test();
+        let d2 = Arc::clone(&f.daemon);
+        let h = std::thread::spawn(move || {
+            crate::delivery::tests::isolate_state_dir_for_thread("turn-stall-tick");
+            let mut fr = Frame::new();
+            observe_tick_at(&d2, &mut fr, &grammars_t(), 4.0, &|| 4.0);
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let (mut seq_a1, mut seq_b1) = (seq_a0, seq_b0);
+        while std::time::Instant::now() < deadline {
+            seq_a1 = wire_at(&f.daemon.activity, &a, 4.0, &P)["observation_seq"].as_u64().unwrap();
+            seq_b1 = wire_at(&f.daemon.activity, &b, 4.0, &P)["observation_seq"].as_u64().unwrap();
+            if seq_a1 > seq_a0 && seq_b1 > seq_b0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let still_stuck = !h.is_finished();
+        drop(hold);
+        h.join().expect("the tick ends once the bus is free");
+        assert!(seq_a1 > seq_a0 && seq_b1 > seq_b0, "a seat was not observed while a publish was stuck: the observer is staled by the bus (a {seq_a0}->{seq_a1}, b {seq_b0}->{seq_b1})");
+        assert!(still_stuck, "premise: the tick was waiting on the stalled publish");
+    }
+
+    #[test]
+    fn a_panicking_publish_does_not_kill_the_observer() {
+        let f = fx("turn-panic");
+        let a = seat(&f, "worker", Some("claude"));
+        let mut frame = Frame::new();
+        quiet_run(&a, "turn panic warm-up", || {
+            forget_turn_for_test(&f.daemon, a.id);
+            for t in 0..4 {
+                publish(&a, format!("\x1b[2J\x1b[1;1HSYN-CLAUDE-WORKING tick {t}").as_bytes());
+                tick(&f, &mut frame, t as f64);
+            }
+        });
+        // poison the bus lock the way a panicking publisher would
+        let d = Arc::clone(&f.daemon);
+        let _ = std::thread::spawn(move || {
+            let _hold = d.bus.hold_for_test();
+            panic!("poison the bus for the test");
+        })
+        .join();
+        let seq0 = wire_at(&f.daemon.activity, &a, 3.0, &P)["observation_seq"].as_u64().unwrap();
+        publish(&a, b"\x1b[2J\x1b[1;1HSYN-CLAUDE-IDLE"); // an edge is due: its publish panics
+        tick(&f, &mut frame, 4.0); // must return
+        publish(&a, b"\x1b[2J\x1b[1;1HSYN-CLAUDE-IDLE again");
+        tick(&f, &mut frame, 5.0); // and the observer goes on
+        let seq1 = wire_at(&f.daemon.activity, &a, 5.0, &P)["observation_seq"].as_u64().unwrap();
+        assert_eq!(seq1, seq0 + 2, "the observer kept observing after the publish panic");
+    }
+
+    #[test]
+    fn the_last_known_state_survives_an_identity_epoch() {
+        // F3 of the codex read: started, the session identity changes, the seat rests: the turn is over, say so.
+        let f = fx("turn-epoch");
+        let s = seat(&f, "worker", Some("claude"));
+        let mut frame = Frame::new();
+        let got = quiet_run(&s, "turn epoch", || {
+            forget_turn_for_test(&f.daemon, s.id);
+            let base = f.daemon.bus.latest_seq();
+            for t in 0..4 {
+                step(&f, &s, &mut frame, t as f64, &format!("SYN-CLAUDE-WORKING tick {t}"));
+            }
+            invalidate_identity(&s);
+            step(&f, &s, &mut frame, 5.0, "SYN-CLAUDE-IDLE");
+            names(&turn_events(&f, base))
+        });
+        assert_eq!(got, vec!["turn.started", "turn.ended"]);
     }
 }

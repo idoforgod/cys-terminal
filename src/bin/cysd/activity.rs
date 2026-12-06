@@ -1407,19 +1407,24 @@ fn observer_loop(daemon: &Arc<Daemon>) {
 
 /// One observer tick over a short roster snapshot (the roster lock is released before any seat work).
 pub(crate) fn observe_tick(daemon: &Daemon, frame: &mut Frame) {
+    let now = daemon.started_instant.elapsed().as_secs_f64();
+    observe_tick_at(daemon, frame, grammars(), now, &|| daemon.started_instant.elapsed().as_secs_f64());
+}
+
+/// One observer tick at monotonic `now` with the given grammars; `clock` is the clock the publish pass reads (tests inject one).
+pub(crate) fn observe_tick_at(daemon: &Daemon, frame: &mut Frame, grammars: &[&dyn Grammar], now: f64, _clock: &dyn Fn() -> f64) {
     #[cfg(test)]
     let bench_tick = bench::tick_begin();
     let seats: Vec<Arc<Surface>> = {
         let g = daemon.surfaces.lock().unwrap_or_else(|e| e.into_inner());
         g.values().cloned().collect()
     };
-    let now = daemon.started_instant.elapsed().as_secs_f64();
     let now_epoch = crate::state::now_epoch();
     let mut stats = Stats::default();
     for s in &seats {
         #[cfg(test)]
         let bench_seat = bench::seat_begin();
-        observe_seat(&daemon.activity, s, frame, grammars(), now, now_epoch, &mut stats);
+        observe_seat(&daemon.activity, s, frame, grammars, now, now_epoch, &mut stats);
         publish_turn_events_at(daemon, s, now);
         #[cfg(test)]
         bench::seat_end(s.id, bench_seat);
@@ -1591,4 +1596,12 @@ pub(crate) fn publish_turn_events_at(daemon: &Daemon, s: &Surface, now: f64) {
             "from": match from { None => "unknown", Some(true) => "working", Some(false) => "waiting" },
         }),
     );
+}
+
+/// Test seam: forget the last known turn state of a seat (a retried `quiet_run` starts from nothing).
+#[cfg(test)]
+pub(crate) fn forget_turn_for_test(daemon: &Daemon, sid: u64) {
+    if let Some(rec) = daemon.activity.records.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&sid) {
+        rec.turn_known = None;
+    }
 }
