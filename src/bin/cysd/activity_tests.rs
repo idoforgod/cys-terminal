@@ -2213,7 +2213,7 @@ mod turn_tests {
         let turn = arm.find("row[\"turn_running\"]").expect("turn_running set on the row");
         assert!(created_by < turn, "new keys go after the literal (json! recursion limit)");
         let a = include_str!("activity.rs");
-        let tick = a.split_once("pub(crate) fn observe_tick(").expect("observe_tick").1;
+        let tick = a.split_once("pub(crate) fn observe_tick_at(").expect("observe_tick_at").1;
         let body = &tick[..tick.find("\n}\n").expect("end")];
         let obs = body.find("observe_seat(").expect("observe_seat in the tick");
         let publ = body.find("publish_turn_events_guarded(").expect("the guarded publish is called by the tick");
@@ -2385,5 +2385,32 @@ mod turn_tests {
             names(&turn_events(&f, base))
         });
         assert_eq!(got, vec!["turn.started", "turn.ended"]);
+    }
+
+    #[test]
+    fn the_publish_pass_reads_its_own_clock_not_the_ticks() {
+        // F4 of the codex read: events are judged at publish time. A publish pass that starts long after the observation
+        // (a stalled roster loop) must not publish an edge for a reading that is by then older than the lease.
+        let f = fx("turn-clock");
+        let a = seat(&f, "worker", Some("claude"));
+        let mut frame = Frame::new();
+        let (stale, fresh) = quiet_run(&a, "turn clock", || {
+            forget_turn_for_test(&f.daemon, a.id);
+            let base = f.daemon.bus.latest_seq();
+            for t in 0..4 {
+                publish(&a, format!("\x1b[2J\x1b[1;1HSYN-CLAUDE-WORKING tick {t}").as_bytes());
+                observe_tick_at(&f.daemon, &mut frame, &grammars_t(), t as f64, &|| t as f64);
+            }
+            // the seat rests at t = 5, but the publish pass only runs at clock 100: the reading is stale, no ended event
+            publish(&a, b"\x1b[2J\x1b[1;1HSYN-CLAUDE-IDLE");
+            observe_tick_at(&f.daemon, &mut frame, &grammars_t(), 5.0, &|| 100.0);
+            let stale = names(&turn_events(&f, base));
+            // the next tick observes the rest again and publishes at a fresh clock: now the end is said
+            publish(&a, b"\x1b[2J\x1b[1;1HSYN-CLAUDE-IDLE");
+            observe_tick_at(&f.daemon, &mut frame, &grammars_t(), 6.0, &|| 6.0);
+            (stale, names(&turn_events(&f, base)))
+        });
+        assert_eq!(stale, vec!["turn.started"], "an edge was published from a reading older than the lease");
+        assert_eq!(fresh, vec!["turn.started", "turn.ended"]);
     }
 }

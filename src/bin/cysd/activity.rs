@@ -1333,7 +1333,7 @@ pub(crate) fn observe_seat(
             rec.seq = 0;
             rec.view = None;
             rec.reducer = Reducer::new(now);
-            rec.turn_known = None;
+            // `turn_known` is deliberately kept: a seat whose session identity changed mid-turn still ends that turn when it rests.
         }
         rec.family = k.family;
     }
@@ -1412,7 +1412,7 @@ pub(crate) fn observe_tick(daemon: &Daemon, frame: &mut Frame) {
 }
 
 /// One observer tick at monotonic `now` with the given grammars; `clock` is the clock the publish pass reads (tests inject one).
-pub(crate) fn observe_tick_at(daemon: &Daemon, frame: &mut Frame, grammars: &[&dyn Grammar], now: f64, _clock: &dyn Fn() -> f64) {
+pub(crate) fn observe_tick_at(daemon: &Daemon, frame: &mut Frame, grammars: &[&dyn Grammar], now: f64, clock: &dyn Fn() -> f64) {
     #[cfg(test)]
     let bench_tick = bench::tick_begin();
     let seats: Vec<Arc<Surface>> = {
@@ -1425,7 +1425,6 @@ pub(crate) fn observe_tick_at(daemon: &Daemon, frame: &mut Frame, grammars: &[&d
         #[cfg(test)]
         let bench_seat = bench::seat_begin();
         observe_seat(&daemon.activity, s, frame, grammars, now, now_epoch, &mut stats);
-        publish_turn_events_at(daemon, s, now);
         #[cfg(test)]
         bench::seat_end(s.id, bench_seat);
     }
@@ -1449,6 +1448,11 @@ pub(crate) fn observe_tick_at(daemon: &Daemon, frame: &mut Frame, grammars: &[&d
     }
     #[cfg(test)]
     bench::tick_end(bench_tick, seats.len());
+    // Item 2: the publish pass comes AFTER every seat was observed, so a slow bus can delay events but never the observation of a
+    // later seat; each call reads the clock afresh and is guarded, so a panic in publish cannot end the observer thread.
+    for s in &seats {
+        publish_turn_events_guarded(daemon, s, clock());
+    }
 }
 
 fn unknown_wire(reason: &str) -> Value {
@@ -1537,20 +1541,31 @@ pub(crate) fn stats_wire(daemon: &Daemon) -> Value {
 // (>= 4 samples over >= 3 s), the first idle frame ends it, a transient failure can hold it for at most the 6 s lease.
 // ---------------------------------------------------------------------------------------------
 
-/// `working` / `waiting_for_input` -> Some(true) (inside a turn: a decision panel is a turn waiting for the owner),
-/// `waiting` -> Some(false) (resting at the composer), anything else -> None (cannot know).
+/// `working` -> Some(true) (inside a turn), `waiting` -> Some(false) (resting at the composer), everything else -> None (not
+/// known). A decision panel (`waiting_for_input`) is NOT mapped: the grammar can read an ordinary row of the transcript as a
+/// panel, so it never makes a turn "running"; read `display_activity.state` for it.
 pub(crate) fn turn_of_state(state: &str) -> Option<bool> {
     match state {
-        "working" | "waiting_for_input" => Some(true),
+        "working" => Some(true),
         "waiting" => Some(false),
         _ => None,
     }
 }
 
+/// The three-valued turn fact of one `display_activity` wire value: its state mapped by [`turn_of_state`], but only while the
+/// observation is younger than the lease - a stalled observer reads None, never a stale true or false.
+pub(crate) fn turn_of_wire(display_activity: &Value) -> Option<bool> {
+    let fresh = display_activity.get("observed_age_secs").and_then(Value::as_f64).is_some_and(|age| age < LEASE_SECS);
+    if !fresh {
+        return None;
+    }
+    display_activity.get("state").and_then(Value::as_str).and_then(turn_of_state)
+}
+
 /// (`turn_running`, `turn_source`) of one seat from its `display_activity` wire value: (true|false|null, "screen"|null).
-/// A family with no grammar (gemini/agy) and every Unknown reading give (null, null): never a guess.
+/// A family with no grammar (gemini/agy), a decision panel, an old observation and every Unknown reading give (null, null).
 pub(crate) fn turn_wire(display_activity: &Value) -> (Value, Value) {
-    match display_activity.get("state").and_then(Value::as_str).and_then(turn_of_state) {
+    match turn_of_wire(display_activity) {
         Some(running) => (json!(running), json!("screen")),
         None => (Value::Null, Value::Null),
     }
@@ -1571,7 +1586,7 @@ pub(crate) fn turn_edge(known: Option<bool>, cur: Option<bool>) -> (Option<bool>
 /// right after the seat's observation, with the tick's own clock. The bus lock is not held while the record is updated.
 pub(crate) fn publish_turn_events_at(daemon: &Daemon, s: &Surface, now: f64) {
     let w = wire_for(daemon, s, now);
-    let cur = w.get("state").and_then(Value::as_str).and_then(turn_of_state);
+    let cur = turn_of_wire(&w);
     let edge = {
         let mut records = daemon.activity.records.lock().unwrap_or_else(|e| e.into_inner());
         let Some(rec) = records.get_mut(&s.id) else { return };
@@ -1603,5 +1618,14 @@ pub(crate) fn publish_turn_events_at(daemon: &Daemon, s: &Surface, now: f64) {
 pub(crate) fn forget_turn_for_test(daemon: &Daemon, sid: u64) {
     if let Some(rec) = daemon.activity.records.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&sid) {
         rec.turn_known = None;
+    }
+}
+
+/// [`publish_turn_events_at`] that cannot take the observer down: a panic (a poisoned bus lock, say) is caught and reported on
+/// stderr, and the observer goes on observing.
+fn publish_turn_events_guarded(daemon: &Daemon, s: &Surface, now: f64) {
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| publish_turn_events_at(daemon, s, now))).is_err() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| eprintln!("cysd: a turn event could not be published (a panic was caught) - the display observer goes on"));
     }
 }
