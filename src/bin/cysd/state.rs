@@ -7035,10 +7035,49 @@ impl Daemon {
             item.clone()
         };
         self.persist_feed_item(&snapshot);
+        self.after_feed_resolved(&snapshot, request_id, decision, reason, caller_pid);
+        Some(snapshot)
+    }
+
+    /// ★0.15.4 item 3 (cut R2): resolve an `owner-need` record ONLY AFTER the append of its resolved snapshot succeeded. The append runs
+    /// under the item lock and BEFORE memory changes: on an I/O error nothing changed (the record is still pending, no event went out) and
+    /// the caller refuses the RPC, so what was acknowledged is what a restart reloads. `Ok(None)` = unknown or not pending.
+    pub fn resolve_owner_need(
+        &self,
+        request_id: &str,
+        decision: &str,
+        caller_pid: Option<u32>,
+        caller_surface: Option<u64>,
+    ) -> std::io::Result<Option<FeedItem>> {
+        let snapshot = {
+            let mut items = self.feed_items.lock().unwrap();
+            let Some(item) = items.iter_mut().find(|i| i.request_id == request_id) else {
+                return Ok(None);
+            };
+            if item.status != "pending" {
+                return Ok(None);
+            }
+            let mut snap = item.clone();
+            snap.status = "resolved".into();
+            snap.decision = Some(decision.to_string());
+            snap.resolved_at = Some(now_epoch());
+            snap.resolver_pid = caller_pid;
+            snap.resolver_surface = caller_surface;
+            self.try_persist_feed_item(&snap)?;
+            *item = snap.clone();
+            snap
+        };
+        self.after_feed_resolved(&snapshot, request_id, decision, None, caller_pid);
+        Ok(Some(snapshot))
+    }
+
+    /// What follows a stored resolution, for every way a feed item can end: the audit line (auto-route flag ON only), the waiter's wake,
+    /// the `feed.item.resolved` event and, for an owner-need record, its dedicated `owner_need.closed` event.
+    fn after_feed_resolved(&self, snapshot: &FeedItem, request_id: &str, decision: &str, reason: Option<&str>, caller_pid: Option<u32>) {
         // W3.5 감사 append는 자동결재 기능의 일부 — flag ON일 때만 기록한다(C-4: OFF=현행
         // 100% 동일, audit 파일도 미생성). OFF면 해소만 하고 감사는 건너뛴다.
         if self.config.approve_auto_route {
-            self.append_approval_audit(&snapshot, decision, reason, caller_pid);
+            self.append_approval_audit(snapshot, decision, reason, caller_pid);
         }
         if let Some(tx) = self.feed_waiters.lock().unwrap().remove(request_id) {
             let _ = tx.send(decision.to_string());
@@ -7053,8 +7092,8 @@ impl Daemon {
                    // W4-A additive: 해소 주체 surface(null=비-pane 해소). 기존 키 불변.
                    "resolver_surface": snapshot.resolver_surface}),
         );
-        // ★0.15.4 item 3: the dedicated closed event of an owner-need record, from the ONE resolve path (so every way a record
-        //   can end - the opener, the owner GUI, any later sweep - publishes it).
+        // ★0.15.4 item 3: the dedicated closed event of an owner-need record, from the ONE post-resolution step (so every way a record
+        //   can end - the opener, any later sweep - publishes it).
         if snapshot.kind == cys::owner_need::KIND {
             self.bus.publish(
                 "owner_need.closed",
@@ -7064,7 +7103,6 @@ impl Daemon {
                        "role": cys::owner_need::parse_body(&snapshot.body).ok().map(|b| b.role)}),
             );
         }
-        Some(snapshot)
     }
 
     /// ★(0.14.52 · S-a) The writer request journal, opened on first use. While it cannot be opened
@@ -7105,25 +7143,24 @@ impl Daemon {
 
     /// Feed 항목 스냅샷 한 줄을 JSONL에 append (영속화 — 데몬 재시작 복원용).
     pub fn persist_feed_item(&self, item: &FeedItem) {
+        let _ = self.try_persist_feed_item(item); // every other kind keeps its fire-and-forget append (unchanged)
+    }
+
+    /// The same append, but the caller learns whether the line is on disk (cut R2: an owner-need open or close is acknowledged only after
+    /// this returned Ok). Serialization, open, write and fsync errors are all returned.
+    pub fn try_persist_feed_item(&self, item: &FeedItem) -> std::io::Result<()> {
         // 직렬화 후에 락 — JSON 변환(락 불필요)은 임계영역 밖에서.
-        let Ok(line) = serde_json::to_string(item) else {
-            return;
-        };
+        let line = serde_json::to_string(item).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         let dir = state_dir(&self.socket_path);
         // feed_persist_lock으로 append 전 구간을 직렬화: write_all이 짧은 write로
         // 분할돼도 한 줄이 통째로 쓰여, 동시 appender의 라인이 끼어들어 JSONL을
         // 손상시키는 인터리빙(복원 시 pending 무음 유실)을 차단한다.
         let _guard = self.feed_persist_lock.lock().unwrap();
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(dir.join("feed.jsonl"))
-        {
-            let _ = std::io::Write::write_all(&mut f, format!("{line}\n").as_bytes());
-            // §9.1-1: append 후 fsync — 재부팅에도 미배달 승인요청(feed)이 디스크에 확정된다.
-            // (파일별 내구성 불균일 해소: topology는 이미 fsync, feed.jsonl은 누락돼 있었다.)
-            let _ = f.sync_all();
-        }
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("feed.jsonl"))?;
+        std::io::Write::write_all(&mut f, format!("{line}\n").as_bytes())?;
+        // §9.1-1: append 후 fsync — 재부팅에도 미배달 승인요청(feed)이 디스크에 확정된다.
+        // (파일별 내구성 불균일 해소: topology는 이미 fsync, feed.jsonl은 누락돼 있었다.)
+        f.sync_all()
     }
 
     /// W3.5 승인 감사 append(producer≠auditor): 해소된 항목 스냅샷 + decision·reason·caller를

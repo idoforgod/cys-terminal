@@ -10220,6 +10220,17 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                         return Reply::Single(err_response(&id, "team_proposal_limit", &m));
                     }
                 }
+                // ★0.15.4 item 3 (cut R2): an owner-need open is acknowledged only AFTER its line is on disk. The append runs here, under the item
+                //   lock and BEFORE memory changes: on an I/O error nothing changed (no record, no place used, no event) and the RPC is refused.
+                if need.is_some() {
+                    if let Err(e) = daemon.try_persist_feed_item(&item) {
+                        return Reply::Single(err_response(
+                            &id,
+                            "owner_need_storage_failed",
+                            &format!("owner-need: the record could not be stored ({e}); nothing was opened"),
+                        ));
+                    }
+                }
                 items.push(item.clone());
                 // 메모리 무한 누적 차단: 한도 초과 시 가장 오래된 종결 항목부터 퇴출
                 if items.len() > 5000 {
@@ -10239,7 +10250,9 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     None
                 }
             };
-            daemon.persist_feed_item(&item);
+            if need.is_none() {
+                daemon.persist_feed_item(&item); // an owner-need record was already appended (and acknowledged) above
+            }
             daemon.bus.publish(
                 "feed.item.created",
                 "feed",
@@ -10426,15 +10439,25 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     cys::team_spec::REPLY_DENIED,
                 ));
             }
-            // ★0.15.4 item 3: an owner-need record is closed only by its opener (matched by ROLE, inside a pane) or by the owner's
-            //   GUI (operator token) - see cys::owner_need::reply_allowed. Surface numbers are not used: they do not survive a restart.
+            // ★0.15.4 item 3 (cuts R1, R2): an owner-need record is closed ONLY by its opener (matched by ROLE, inside a pane) with answered /
+            //   withdrawn - cys::owner_need::reply_allowed; a token of any kind changes nothing and no decision claims the owner. Surface numbers
+            //   are not used: they do not survive a restart. The close is acknowledged only AFTER its snapshot is on disk (resolve_owner_need).
             if let Some(item_role) = &need_role {
                 let caller_role = caller_sid
                     .and_then(|s| daemon.get_surface(s))
                     .and_then(|s| s.role.lock().unwrap().clone());
-                if !cys::owner_need::reply_allowed(&decision, operator_ok, caller_role.as_deref(), item_role) {
+                if !cys::owner_need::reply_allowed(&decision, caller_role.as_deref(), item_role) {
                     return Reply::Single(err_response(&id, "owner_need_close_denied", cys::owner_need::REPLY_DENIED));
                 }
+                return match daemon.resolve_owner_need(&request_id, &decision, caller_pid, caller_sid) {
+                    Ok(Some(_)) => Reply::Single(ok_response(&id, json!({"request_id": request_id, "decision": decision}))),
+                    Ok(None) => Reply::Single(err_response(&id, "invalid_params", "item already resolved")),
+                    Err(e) => Reply::Single(err_response(
+                        &id,
+                        "owner_need_storage_failed",
+                        &format!("owner-need: the close could not be stored ({e}); the record is unchanged"),
+                    )),
+                };
             }
             // ★0.14.42: 토큰 검증을 통과한 팀 제안 allow 는 자기승인 가드를 건너뛴다 — 발행 좌석(대표)
             //   자신의 allow 지만 토큰이 곧 **오너 승인 발화의 증거**다(HITL 이 이미 일어났다 · operator
@@ -10509,6 +10532,10 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 None => Reply::Single(err_response(&id, "invalid_params", "item already resolved")),
             }
         }
+
+        // ★0.15.4 item 3 (cut R3): the capability probe `cys owner-need open` asks BEFORE it posts anything. An older daemon answers
+        //   "unknown method" and the CLI posts nothing. Read-only, no gate, creates nothing.
+        cys::owner_need::GATE_METHOD => Reply::Single(ok_response(&id, json!({"owner_need_gate": 1}))),
 
         "feed.list" => {
             let status_filter = param_str(&params, "status");

@@ -497,8 +497,8 @@ enum Command {
         purpose_file: Option<std::path::PathBuf>,
     },
     /// 오너 호출(0.15.4) — 대표(master 자리)가 오너의 결정이 필요하고 더 나아갈 수 없을 때 '오너가 필요합니다' 기록 1건을 연다.
-    /// 앱과 제어 센터가 이 기록을 보여 준다. 열 수 있는 것은 master 자리(본부 대표·부서장)뿐이고, 닫는 것은 연 자리
-    /// (`close --answered|--withdrawn`) 또는 오너의 앱 화면 [확인]뿐이다(데몬이 잠근다 — 사고 방지 층).
+    /// 앱과 제어 센터가 이 기록을 보여 준다(읽기 전용). 열 수 있는 것은 master 자리(본부 대표·부서장)뿐이고, 닫는 것도 연 자리
+    /// (`close --answered|--withdrawn`)뿐이다(데몬이 잠근다 — 사고 방지 층). 열기·닫기는 디스크에 적힌 뒤에만 성공으로 답한다.
     OwnerNeed {
         #[command(subcommand)]
         action: OwnerNeedAction,
@@ -7733,7 +7733,7 @@ fn run_feed(action: FeedAction) -> i32 {
 
 /// 0.15.4 item 3 — `cys owner-need open|list|close`. Every decision is the daemon's (who may open, how many, who may close);
 /// this only carries the words and turns the list into rows (`cys::owner_need::list_rows`). Exit: 0 done · 2 bad input ·
-/// 3 refused by the daemon (its reason on stderr) · 4 the daemon is older than 0.15.4 (the record was withdrawn).
+/// 3 refused by the daemon (its reason on stderr) · 4 the daemon is older than 0.15.4 (nothing was posted).
 fn run_owner_need(action: OwnerNeedAction) -> i32 {
     match action {
         OwnerNeedAction::Open { line } => {
@@ -7744,6 +7744,15 @@ fn run_owner_need(action: OwnerNeedAction) -> i32 {
                     return 2;
                 }
             };
+            // CUT R3 (codex F5): ask the daemon FIRST. A daemon older than 0.15.4 does not know the owner-need lock (it answers "unknown
+            // method" to this probe): nothing is posted to it - the old post-then-withdraw fallback is gone.
+            match request("owner_need.gate", json!({})) {
+                Ok(r) if cys::owner_need::gate_ok(&r) => {}
+                _ => {
+                    eprintln!("error: 이 데몬은 오너 호출 잠금을 모르는 구버전이다 — nothing was posted(아무것도 올리지 않았다). 앱을 다시 시작해 데몬을 갱신한 뒤 다시 열어라");
+                    return 4;
+                }
+            }
             let sid = cys::env_compat(ENV_SURFACE_ID).and_then(|s| parse_surface_ref(&s));
             match request(
                 "feed.push",
@@ -7756,16 +7765,11 @@ fn run_owner_need(action: OwnerNeedAction) -> i32 {
                     } else {
                         println!("오너 호출을 열었습니다. 앱과 제어 센터에 '오너가 필요합니다'로 보입니다. 기다리지 말고 하던 일을 정리하세요.");
                     }
-                    println!("오너가 답하면 닫으세요: cys owner-need close <id> --answered  (더 이상 필요 없으면 --withdrawn)");
+                    println!("오너가 대화에서 답하면 연 자리가 닫으세요: cys owner-need close <id> --answered  (더 이상 필요 없으면 --withdrawn)");
                     0
                 }
-                Ok(r) => {
-                    // A daemon that does not know the lock (older than 0.15.4): the record went up without it. Withdraw it
-                    // (the opener's own decision passes on an older daemon too: its self-approval guard stops only `allow`).
-                    if let Some(rid) = r["request_id"].as_str() {
-                        let _ = request("feed.reply", json!({"request_id": rid, "decision": cys::owner_need::WITHDRAWN}));
-                    }
-                    eprintln!("error: 이 데몬은 오너 호출 잠금을 모르는 구버전이다 — 올라간 기록을 거뒀다. 앱을 다시 시작해 데몬을 갱신한 뒤 다시 열어라");
+                Ok(_) => {
+                    eprintln!("error: 데몬의 답에 오너 호출 표지가 없다 — 목록으로 확인하라: cys owner-need list");
                     4
                 }
                 Err(e) => {

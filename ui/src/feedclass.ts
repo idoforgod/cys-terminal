@@ -33,8 +33,8 @@ import { TEAM_CREATE_KIND } from "./teamproposal";
 
 // [0.15.4 · item 3] "owner-need" 분류 신설 근거:
 //   대표(master 자리)가 "오너의 결정이 필요하다"고 올린 기록(kind=owner-need)의 일반 Allow/Deny 는 아무것도 승인하지 않는다 —
-//   기록은 연 자리의 `answered`/`withdrawn` 또는 오너의 [확인](`answered-by-owner`)으로만 닫힌다(데몬이 잠근다 · src/owner_need.rs).
-//   그래서 Allow/Deny 를 내리고 [확인] 하나만 둔다(기만 버튼 금지 — team-create 와 같은 규칙).
+//   기록은 연 자리의 `answered`/`withdrawn` 으로만 닫힌다(데몬이 잠근다 · src/owner_need.rs) — 오너 이름으로 닫는 길은 없다(컷 R1).
+//   그래서 Allow/Deny 를 내리고 읽기 전용 카드로 둔다(기만 버튼 금지 — team-create 와 같은 규칙).
 //   ★일부러 OWNER_CARD_FEED_KINDS 에 넣지 않는다: 연 좌석이 사라졌으면 「요청한 좌석이 종료됨」 표지가 붙어야 한다(만료 없음 — 죽은 질문자가 보여야 한다).
 //   kind 리터럴의 정본은 데몬 쪽 `cys::owner_need::KIND` 이고 ownerneed.test.ts 가 이 파일과 그 소스를 대조한다.
 export const OWNER_NEED_KIND = "owner-need";

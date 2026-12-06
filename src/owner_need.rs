@@ -1,7 +1,7 @@
 //! 0.15.4 item 3 — "this seat needs the owner": feed kind `owner-need`, the ONE definition of its rules.
 //!
 //! A head (or the CEO) who needs the owner's decision and cannot go on opens one record; the app and the owner's GUI list
-//! it; it is closed when answered. Built exactly like the other restricted feed kind, `team-create-request` (`team_spec.rs`):
+//! it (read only); the head closes it when the owner has answered. Built exactly like the other restricted feed kind, `team-create-request` (`team_spec.rs`):
 //! the daemon locks who may open it, how many, who may close it; the record is built by the daemon from kernel facts.
 //!
 //! The lock (accident-prevention layer):
@@ -10,15 +10,19 @@
 //!   ② the caller supplies ONE line ([`validate_line`]); the daemon builds the body ([`to_body`]: `{"v":1,"role","line"}`),
 //!      the title ([`title_for`]) and the id (`on-…`); tier is d (no remote mirror), never auto-routed, no `--wait`;
 //!   ③ at most [`PENDING_MAX`] pending per role; the same pending line again returns the existing id ([`admit`]);
-//!   ④ close: the opener (`answered` / `withdrawn`, matched by ROLE - surface numbers do not survive a daemon restart) or
-//!      the owner's GUI (operator token, `answered-by-owner`) - not any other seat, not the app ([`reply_allowed`]);
-//!   ⑤ no expiry: the record stays pending across a daemon restart until it is closed.
+//!   ④ close: ONLY the opener (`answered` / `withdrawn`, matched by ROLE - surface numbers do not survive a daemon restart); not
+//!      another seat, not the app, not a holder of the operator token ([`reply_allowed`]). No decision of this kind ever claims the
+//!      owner: the owner speaks to the head in the conversation, and the head closes the record;
+//!   ⑤ no expiry: the record stays pending across a daemon restart until it is closed;
+//!   ⑥ an open and a close are acknowledged only AFTER the append to `feed.jsonl` succeeded (otherwise the daemon refuses and memory
+//!      is unchanged), so what was acknowledged is what a restart reloads;
+//!   ⑦ the CLI asks the daemon first ([`GATE_METHOD`]) and posts nothing to a daemon that does not know the lock.
 //!
-//! ★Honest limit: this is an accident-prevention and visibility layer, not a security boundary. A process of the same OS
-//!   user that reads `operator.token` and writes raw RPC can still close a record, and a worker that claims the `master`
-//!   role of a lane whose head seat is dead inherits the product's role identity. What the lock closes is the ordinary
-//!   path: a seat opening a record as someone else, or closing another seat's. Every open and every close is stamped on
-//!   its `feed.jsonl` line (publisher_* / resolver_* fields).
+//! ★Honest limit: this is an accident-prevention and visibility layer, not a security boundary. A worker that claims the `master`
+//!   role of a lane whose head seat is dead inherits the product's role identity and can close that lane's records (the new master
+//!   seat IS the head). The operator token closes nothing here. What the lock closes is the ordinary path: a seat opening a
+//!   record as someone else, or closing another seat's. Every open and every close is stamped on its `feed.jsonl` line
+//!   (publisher_* / resolver_* fields).
 
 use serde_json::{json, Value};
 
@@ -37,14 +41,23 @@ pub const OPENER_ROLE: &str = "master";
 /// Opener's closing words.
 pub const ANSWERED: &str = "answered";
 pub const WITHDRAWN: &str = "withdrawn";
-/// The owner GUI's closing word (operator token only).
-pub const ANSWERED_BY_OWNER: &str = "answered-by-owner";
+/// The daemon probe the CLI asks BEFORE it posts anything: an older daemon answers "unknown method" and gets nothing posted.
+pub const GATE_METHOD: &str = "owner_need.gate";
 
-/// A character that must not be in the one line: any control character (newline, tab, NUL, C1) and the invisible
-/// formatting characters that can hide or reorder text (zero-width, bidi override/isolate, BOM).
+/// Every Unicode format (Cf), line-separator (Zl) and paragraph-separator (Zp) character (Unicode 15.0, generated from the standard
+/// library's table): soft hyphen, zero-width and direction marks, bidi controls and isolates, the BOM, interlinear anchors, tag characters ...
+const FORBIDDEN_RANGES: &[(u32, u32)] = &[
+    (0x00AD, 0x00AD), (0x0600, 0x0605), (0x061C, 0x061C), (0x06DD, 0x06DD), (0x070F, 0x070F), (0x0890, 0x0891), (0x08E2, 0x08E2),
+    (0x180E, 0x180E), (0x200B, 0x200F), (0x2028, 0x202E), (0x2060, 0x2064), (0x2066, 0x206F), (0xFEFF, 0xFEFF), (0xFFF9, 0xFFFB),
+    (0x110BD, 0x110BD), (0x110CD, 0x110CD), (0x13430, 0x1343F), (0x1BCA0, 0x1BCA3), (0x1D173, 0x1D17A), (0xE0001, 0xE0001),
+    (0xE0020, 0xE007F),
+];
+
+/// A character that must not be in the one line: any control character (newline, tab, NUL, C1) and every format / line- or
+/// paragraph-separator character in [`FORBIDDEN_RANGES`] (they can hide, reorder or split text).
 fn is_forbidden_char(c: char) -> bool {
-    c.is_control()
-        || matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+    let u = c as u32;
+    c.is_control() || FORBIDDEN_RANGES.iter().any(|&(a, b)| (a..=b).contains(&u))
 }
 
 /// The one line: trimmed, 1..=[`LINE_MAX_CHARS`] characters, no control or invisible formatting character.
@@ -58,7 +71,7 @@ pub fn validate_line(raw: &str) -> Result<String, String> {
         return Err(format!("owner-need: the line is {n} characters (limit {LINE_MAX_CHARS}) - cut it to one short line"));
     }
     if line.chars().any(is_forbidden_char) {
-        return Err("owner-need: the line holds a control or invisible formatting character (a newline, a tab, a zero-width or direction-override character) - write plain ONE line".into());
+        return Err("owner-need: the line holds a control, line-separator or invisible formatting character (a newline, a tab, U+2028, a soft hyphen, a zero-width or direction character) - write plain ONE line".into());
     }
     Ok(line.to_string())
 }
@@ -146,20 +159,18 @@ where
     Ok(Admission::New)
 }
 
-/// ④ who may close — the owner's GUI (operator token) with `answered-by-owner` only; the opener (the caller's role equals
-/// the record's role, caller inside a pane) with `answered` or `withdrawn` only. Nobody else; no other decision word.
-pub fn reply_allowed(decision: &str, operator_ok: bool, caller_role: Option<&str>, item_role: &str) -> bool {
-    (operator_ok && decision == ANSWERED_BY_OWNER)
-        || ((decision == ANSWERED || decision == WITHDRAWN)
-            && !item_role.is_empty()
-            && caller_role.is_some_and(|r| r == item_role))
+/// ④ who may close - ONLY the opener: the caller's role equals the record's role (the caller is inside a pane) and the decision is
+/// `answered` or `withdrawn`. Nobody else, no other decision word; a token (operator or any other) changes nothing.
+pub fn reply_allowed(decision: &str, caller_role: Option<&str>, item_role: &str) -> bool {
+    (decision == ANSWERED || decision == WITHDRAWN) && !item_role.is_empty() && caller_role.is_some_and(|r| r == item_role)
 }
 
-/// The refusal text (shown to the agent - it names the lawful paths).
-pub const REPLY_DENIED: &str = "owner-need: a record is closed only by the seat that opened it (`cys owner-need close <id> --answered` or `--withdrawn`) or by the owner's [확인] in the app window (answered-by-owner) - not by another seat and not by the app";
+/// The refusal text (shown to the agent - it names the one lawful path).
+pub const REPLY_DENIED: &str = "owner-need: a record is closed only by the seat (role) that opened it: `cys owner-need close <id> --answered` or `--withdrawn` - not by another seat, not by the app, not by a holder of the operator token";
 
 /// The daemon marks every `feed.push` reply of this kind with `owner_need_gate: 1`. A daemon that does not know the kind
-/// (0.15.3) leaves it out - the CLI then withdraws the record it just put up without the lock (fail-closed).
+/// (0.15.3) leaves it out. The CLI no longer posts first and withdraws after: it asks [`GATE_METHOD`] BEFORE it posts and posts nothing to a
+/// daemon that does not answer it.
 pub fn gate_ok(response: &Value) -> bool {
     response["owner_need_gate"].as_u64() == Some(1)
 }
@@ -215,6 +226,10 @@ mod tests {
         assert!(validate_line("a\u{202e}b").is_err(), "bidi override");
         assert!(validate_line("a\u{200b}b").is_err(), "zero width");
         assert!(validate_line("a\u{feff}b").is_err(), "BOM");
+        for (what, c) in [("line separator", '\u{2028}'), ("paragraph separator", '\u{2029}'), ("soft hyphen", '\u{00AD}'), ("arabic letter mark", '\u{061C}'), ("mongolian vowel separator", '\u{180E}'), ("nominal digit shapes", '\u{206F}'), ("interlinear anchor", '\u{FFF9}'), ("tag character", '\u{E0041}'), ("zero width joiner", '\u{200D}')] {
+            assert!(validate_line(&format!("a{c}b")).is_err(), "{what}");
+        }
+        assert!(validate_line("한글 · ASCII (ok) ✅ — ·").is_ok(), "ordinary text must stay");
         assert!(validate_line(&"x".repeat(200)).is_ok());
         assert!(validate_line(&"x".repeat(201)).is_err());
         assert!(validate_line(&"가".repeat(200)).is_ok(), "characters, not bytes");
@@ -268,21 +283,17 @@ mod tests {
     #[test]
     fn close_rules() {
         // the opener: its own two words, by role, inside a pane
-        assert!(reply_allowed(ANSWERED, false, Some("master"), "master"));
-        assert!(reply_allowed(WITHDRAWN, false, Some("master"), "master"));
-        assert!(!reply_allowed(ANSWERED_BY_OWNER, false, Some("master"), "master"), "the opener cannot speak for the owner");
-        for d in ["allow", "deny", "dismissed", "yes", ""] {
-            assert!(!reply_allowed(d, false, Some("master"), "master"), "{d}");
+        assert!(reply_allowed(ANSWERED, Some("master"), "master"));
+        assert!(reply_allowed(WITHDRAWN, Some("master"), "master"));
+        let owner_word = concat!("answered-by-", "owner");
+        for d in [owner_word, "allow", "deny", "dismissed", "yes", ""] {
+            assert!(!reply_allowed(d, Some("master"), "master"), "{d}");
         }
-        // another seat / no pane / a record without a readable role
-        assert!(!reply_allowed(ANSWERED, false, Some("worker"), "master"));
-        assert!(!reply_allowed(ANSWERED, false, None, "master"));
-        assert!(!reply_allowed(ANSWERED, false, Some("master"), ""));
-        // the owner's GUI: its own word only
-        assert!(reply_allowed(ANSWERED_BY_OWNER, true, None, "master"));
-        assert!(reply_allowed(ANSWERED_BY_OWNER, true, None, ""), "the owner can close an unreadable record");
-        for d in ["allow", "deny", ANSWERED, WITHDRAWN, "dismissed"] {
-            assert!(!reply_allowed(d, true, None, "master"), "the GUI used `{d}`");
+        // another seat / no pane / a record without a readable role: refused for every word (a token cannot change that - it is not an input)
+        for d in [ANSWERED, WITHDRAWN, owner_word, "allow"] {
+            assert!(!reply_allowed(d, Some("worker"), "master"), "{d}");
+            assert!(!reply_allowed(d, None, "master"), "{d}");
+            assert!(!reply_allowed(d, Some("master"), ""), "{d}");
         }
     }
 
@@ -291,6 +302,7 @@ mod tests {
         assert!(gate_ok(&json!({"request_id": "on-1-1", "status": "pending", "owner_need_gate": 1})));
         assert!(!gate_ok(&json!({"request_id": "x", "status": "pending"})), "an old daemon leaves the marker out");
         assert!(!gate_ok(&json!({"owner_need_gate": 2})));
+        assert_eq!(GATE_METHOD, "owner_need.gate", "the CLI spells the probe as a literal (its source pin reads it)");
     }
 
     #[test]
