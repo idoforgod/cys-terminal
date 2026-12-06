@@ -1751,6 +1751,15 @@ fn trash_owner_grade_ok(daemon: &Daemon, params: &Value, from_sid: Option<u64>) 
     from_sid.is_none() && daemon_token_matches(daemon, params, PARAM_OPERATOR_TOKEN)
 }
 
+/// ★0.15.4 item 3 — the `needs_owner` value of one seat row: the oldest pending owner-need record of the seat's ROLE, or null.
+/// A seat that has exited gets null (the record then belongs to the seat that takes the role next).
+fn owner_need_row_flag(flags: &std::collections::HashMap<String, Value>, row: &Value) -> Value {
+    if row["exited"].as_bool() == Some(true) {
+        return Value::Null;
+    }
+    row["role"].as_str().and_then(|r| flags.get(r)).cloned().unwrap_or(Value::Null)
+}
+
 fn caller_is_owner(daemon: &Daemon, params: &Value, from_sid: Option<u64>) -> bool {
     from_sid.is_none()
         && (daemon_token_matches(daemon, params, PARAM_OWNER_TOKEN)
@@ -7101,6 +7110,8 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             let usage_stale_secs = crate::accounts::account_alert_stale_secs();
             // ★0.14.45 좌석별 계정(`account`) — 같은 신원 표에서 만든다(추가 파일 IO 0 · surfaces 락 밖).
             let seat_accounts = crate::accounts::seat_account_map(daemon, &usage_view);
+            // ★0.15.4 item 3: the per-seat `needs_owner` flags are read BEFORE the surfaces lock (never nest the two).
+            let need_flags = daemon.owner_need_flags();
             let surfaces = daemon.surfaces.lock().unwrap();
             let mut list: Vec<Value> = surfaces
                 .values()
@@ -7222,6 +7233,11 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     })
                 })
                 .collect();
+            // ★0.15.4 item 3: same additive key as org.status (the repo keeps the two lists in step).
+            for row in list.iter_mut() {
+                let flag = owner_need_row_flag(&need_flags, row);
+                row["needs_owner"] = flag;
+            }
             list.sort_by_key(|v| v["surface_id"].as_u64().unwrap_or(0));
             Reply::Single(ok_response(&id, json!({"surfaces": list})))
         }
@@ -10092,6 +10108,47 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             } else {
                 (title, tier)
             };
+            // ★0.15.4 item 3 — kind `owner-need` ("this seat needs the owner"): a restricted kind built like the team proposal
+            //   above. Who may open it (a `master` pane of THIS daemon, by kernel peer pid), the one line, and the id / title /
+            //   body / tier are decided HERE, never taken from the caller. Rules and honest limit: cys::owner_need.
+            let owner_need = kind == cys::owner_need::KIND;
+            let need: Option<(String, String)> = if owner_need {
+                let role = publisher_surface
+                    .and_then(|sid| daemon.get_surface(sid))
+                    .and_then(|s| s.role.lock().unwrap().clone());
+                if let Err(m) = cys::owner_need::publisher_ok(role.as_deref()) {
+                    return Reply::Single(err_response(&id, "forbidden", &m));
+                }
+                if wait {
+                    return Reply::Single(err_response(
+                        &id,
+                        "invalid_params",
+                        "owner-need: do not use --wait (a tool time-out would close the owner's card)",
+                    ));
+                }
+                let line = match cys::owner_need::validate_line(&body) {
+                    Ok(l) => l,
+                    Err(m) => return Reply::Single(err_response(&id, "invalid_params", &m)),
+                };
+                Some((role.unwrap_or_default(), line))
+            } else {
+                None
+            };
+            let (request_id, body, title, tier, surface_id) = match &need {
+                Some((role, line)) => (
+                    format!(
+                        "{}{}-{}",
+                        cys::owner_need::ID_PREFIX,
+                        crate::state::now_epoch() as u64,
+                        FEED_REQ_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                    ),
+                    cys::owner_need::to_body(role, line),
+                    cys::owner_need::title_for(line),
+                    Some("d".to_string()),
+                    publisher_surface,
+                ),
+                None => (request_id, body, title, tier, surface_id),
+            };
             // W3.1 서버측 위험 파생 — 발행자 tier/kind 자기신고 무관, title·body 서술만으로.
             let risk = crate::approval_risk::derive_risk(&title, &body);
             // W3.2 자동결재 대상 = flag ON + risk=AutoEligible일 때만(fail-safe 기본 OFF).
@@ -10099,6 +10156,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             //   CEO 자동결재 원천 제외(fail-closed: 발행 주체를 증명 못 하는 요청이 무검증 자동
             //   해소로 흐르지 않는다). 항목은 pending 유지 = HighRisk 취급(사람 결재 경로).
             let auto_route = !team_proposal
+                && !owner_need
                 && daemon.config.approve_auto_route
                 && risk == crate::approval_risk::RiskClass::AutoEligible
                 && publisher_surface.is_some();
@@ -10134,6 +10192,24 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                         "invalid_params",
                         "duplicate request_id",
                     ));
+                }
+                // ★0.15.4 item 3: the same lock section - count (3 pending per role) and idempotency (the same pending line
+                //   returns the existing id, creating nothing) are decided where no other push can slip in.
+                if let Some((role, line)) = &need {
+                    match cys::owner_need::admit(
+                        items.iter().map(|i| (i.request_id.as_str(), i.kind.as_str(), i.status.as_str(), i.body.as_str())),
+                        role,
+                        line,
+                    ) {
+                        Err(m) => return Reply::Single(err_response(&id, "owner_need_limit", &m)),
+                        Ok(cys::owner_need::Admission::Existing(rid)) => {
+                            return Reply::Single(ok_response(
+                                &id,
+                                json!({"request_id": rid, "status": "pending", "owner_need_gate": 1, "existing": true}),
+                            ))
+                        }
+                        Ok(cys::owner_need::Admission::New) => {}
+                    }
                 }
                 // ★U16: 건수 잠금은 공개와 같은 임계영역 — 판정과 push 사이에 다른 push 가 끼지 못한다.
                 if team_proposal {
@@ -10175,6 +10251,14 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                        // W3.4 UI가 auto_route면 CC 전환 유예를 90초로 연장한다(비대상=현행 30초).
                        "risk_class": risk.as_str(), "auto_route": auto_route}),
             );
+            if let Some((role, line)) = &need {
+                daemon.bus.publish(
+                    "owner_need.opened",
+                    "feed",
+                    surface_id,
+                    json!({"request_id": request_id, "role": role, "line": line}),
+                );
+            }
             // 승인 미러(§2.4·§2.6 O9): tier≤C(a|b|c) + 원격승인 게이트 ON이면 등록 채널로 버튼 미러.
             // 무태그/D·게이트 OFF는 mirror_approval 내부에서 fail-closed로 무발행(버튼 없음=안전측).
             // feed_items 락은 위 임계영역에서 이미 해제됨 — channels 락만 잡으므로 lock-order 안전.
@@ -10191,7 +10275,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             //  · AutoEligible → CEO 좌석 즉시 배달(멱등·좌석부재 escalation)
             //  · HumanOnly    → CEO 이행 불가 → 즉시 오너 escalation(결재의 한 형태, W3.8-①·멱등)
             //  · HighRisk     → v1 사람 결재 유지(현행 CC 경로 — 무개입)
-            if daemon.config.approve_auto_route && !team_proposal {
+            if daemon.config.approve_auto_route && !team_proposal && !owner_need {
                 let over_pressure = record_approval_request(daemon, publisher_surface);
                 match risk {
                     crate::approval_risk::RiskClass::AutoEligible => {
@@ -10219,6 +10303,12 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     &id,
                     json!({"request_id": request_id, "status": "pending", "team_gate": 1}),
                 )),
+                // ★0.15.4 item 3: the marker a daemon that knows the lock puts on its reply; `cys owner-need open` withdraws the
+                //   record when it is missing (a 0.15.3 daemon has no lock).
+                None if need.is_some() => Reply::Single(ok_response(
+                    &id,
+                    json!({"request_id": request_id, "status": "pending", "owner_need_gate": 1}),
+                )),
                 None => Reply::Single(ok_response(
                     &id,
                     json!({"request_id": request_id, "status": "pending"}),
@@ -10243,7 +10333,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             // ②already-resolved를 구분(resolve_feed_item은 둘 다 None)하고, 자기승인 판정용 발행자
             // pid/pgid를 캡처한다.
             // ★0.14.42 R7: 팀 제안이면 **현재 본문**도 함께 캡처한다(토큰 본문 결박 대조 · 데몬 메모리가 정본).
-            let (pub_pid, pub_pgid, pub_sid, team_item, team_body) = {
+            let (pub_pid, pub_pgid, pub_sid, team_item, team_body, need_role) = {
                 let items = daemon.feed_items.lock().unwrap();
                 match items.iter().find(|i| i.request_id == request_id) {
                     None => {
@@ -10262,12 +10352,16 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     }
                     Some(item) => {
                         let team = item.kind == cys::team_spec::KIND;
+                        // ★0.15.4 item 3: an owner-need record carries its opener's role (empty = unreadable body: only the owner closes it).
+                        let need_role = (item.kind == cys::owner_need::KIND)
+                            .then(|| cys::owner_need::parse_body(&item.body).map(|b| b.role).unwrap_or_default());
                         (
                             item.publisher_pid,
                             item.publisher_pgid,
                             item.publisher_surface,
                             team,
                             if team { item.body.clone() } else { String::new() },
+                            need_role,
                         )
                     }
                 }
@@ -10331,6 +10425,16 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     "owner_gui_required",
                     cys::team_spec::REPLY_DENIED,
                 ));
+            }
+            // ★0.15.4 item 3: an owner-need record is closed only by its opener (matched by ROLE, inside a pane) or by the owner's
+            //   GUI (operator token) - see cys::owner_need::reply_allowed. Surface numbers are not used: they do not survive a restart.
+            if let Some(item_role) = &need_role {
+                let caller_role = caller_sid
+                    .and_then(|s| daemon.get_surface(s))
+                    .and_then(|s| s.role.lock().unwrap().clone());
+                if !cys::owner_need::reply_allowed(&decision, operator_ok, caller_role.as_deref(), item_role) {
+                    return Reply::Single(err_response(&id, "owner_need_close_denied", cys::owner_need::REPLY_DENIED));
+                }
             }
             // ★0.14.42: 토큰 검증을 통과한 팀 제안 allow 는 자기승인 가드를 건너뛴다 — 발행 좌석(대표)
             //   자신의 allow 지만 토큰이 곧 **오너 승인 발화의 증거**다(HITL 이 이미 일어났다 · operator
@@ -10408,6 +10512,9 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
 
         "feed.list" => {
             let status_filter = param_str(&params, "status");
+            // ★0.15.4 item 3: an additive `kind` filter. For kind `owner-need` the daemon itself leaves out daemon-issued items,
+            //   so a daemon alarm can never be listed as "a seat needs the owner". Without `kind` nothing changes.
+            let kind_filter = param_str(&params, "kind");
             // ★(0.14.44 · C3) 파생 칸 둘의 재료 — **잠금을 하나씩** 쥐었다 놓는다(겹쳐 쥐지 않는다): 살아 있는 좌석 집합 → 지금 결정을 기다리는 연결 집합 → 항목 목록.
             let alive_seats = feed_list_alive_seats(daemon);
             let daemon_started_at = daemon.started_at;
@@ -10421,6 +10528,12 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     status_filter
                         .as_deref()
                         .map(|s| i.status == s)
+                        .unwrap_or(true)
+                })
+                .filter(|i| {
+                    kind_filter
+                        .as_deref()
+                        .map(|k| i.kind == k && !(k == cys::owner_need::KIND && crate::state::is_daemon_issued(&i.request_id)))
                         .unwrap_or(true)
                 })
                 .map(|i| {
@@ -11739,6 +11852,13 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 })
                 .collect();
             drop(surfaces);
+            // ★0.15.4 item 3: additive per-seat key `needs_owner` (null | {request_id, since, line}), bound by ROLE among the pending
+            //   owner-need records of this daemon. Read with no other lock held (the surfaces lock was just released).
+            let need_flags = daemon.owner_need_flags();
+            for row in list.iter_mut() {
+                let flag = owner_need_row_flag(&need_flags, row);
+                row["needs_owner"] = flag;
+            }
             // d9_scope reads roles: never nest that lookup under the surfaces map lock.
             for s in writer_todo {
                 let snapshot = crate::governance::d9_writer_status(daemon, &s);

@@ -496,6 +496,13 @@ enum Command {
         #[arg(long)]
         purpose_file: Option<std::path::PathBuf>,
     },
+    /// 오너 호출(0.15.4) — 대표(master 자리)가 오너의 결정이 필요하고 더 나아갈 수 없을 때 '오너가 필요합니다' 기록 1건을 연다.
+    /// 앱과 제어 센터가 이 기록을 보여 준다. 열 수 있는 것은 master 자리(본부 대표·부서장)뿐이고, 닫는 것은 연 자리
+    /// (`close --answered|--withdrawn`) 또는 오너의 앱 화면 [확인]뿐이다(데몬이 잠근다 — 사고 방지 층).
+    OwnerNeed {
+        #[command(subcommand)]
+        action: OwnerNeedAction,
+    },
     /// ★(B-360 R3) The single sender of a kept-pane notice for a caller that deferred it (`CYS_KEPT_PANE_NOTICE=caller`):
     /// ONE queued `[kept-pane]` notice to master, optionally with the ready-marker withheld clause. Exit 0 queued ·
     /// 3 not sent (reason on stderr) · 2 bad input. Never autostarts a daemon. Internal (javis_bootstrap; hidden).
@@ -3446,6 +3453,34 @@ enum ScheduleAction {
     Remove { id: String },
     /// Fire a job immediately (verification; does not affect the schedule)
     RunNow { id: String },
+}
+
+/// 0.15.4 item 3 — `cys owner-need`: "this seat needs the owner" records (feed kind `owner-need`; rules in lib `cys::owner_need`).
+#[derive(Subcommand)]
+enum OwnerNeedAction {
+    /// Open ONE record: what the owner must decide - one line, 200 characters at most (master seats only)
+    Open {
+        /// the one line
+        line: String,
+    },
+    /// List the records still waiting for the owner (--all adds the closed ones; --json prints one JSON array)
+    List {
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Close one of this seat's records: the owner answered it, or you withdraw it
+    #[command(group(clap::ArgGroup::new("how").required(true).multiple(false).args(["answered", "withdrawn"])))]
+    Close {
+        id: String,
+        /// the owner answered
+        #[arg(long)]
+        answered: bool,
+        /// no longer needed
+        #[arg(long)]
+        withdrawn: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -7488,6 +7523,7 @@ fn run(command: Command) -> i32 {
         Command::TeamPropose { name, purpose, purpose_file } => {
             return run_team_propose(&name, purpose, purpose_file)
         }
+        Command::OwnerNeed { action } => return run_owner_need(action),
         Command::TeamToken { action } => return run_team_token(action),
 
         Command::Learn { topic, status } => {
@@ -7691,6 +7727,97 @@ fn run_feed(action: FeedAction) -> i32 {
         Err(e) => {
             eprintln!("error: {e}");
             1
+        }
+    }
+}
+
+/// 0.15.4 item 3 — `cys owner-need open|list|close`. Every decision is the daemon's (who may open, how many, who may close);
+/// this only carries the words and turns the list into rows (`cys::owner_need::list_rows`). Exit: 0 done · 2 bad input ·
+/// 3 refused by the daemon (its reason on stderr) · 4 the daemon is older than 0.15.4 (the record was withdrawn).
+fn run_owner_need(action: OwnerNeedAction) -> i32 {
+    match action {
+        OwnerNeedAction::Open { line } => {
+            let line = match cys::owner_need::validate_line(&line) {
+                Ok(l) => l,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return 2;
+                }
+            };
+            let sid = cys::env_compat(ENV_SURFACE_ID).and_then(|s| parse_surface_ref(&s));
+            match request(
+                "feed.push",
+                json!({"kind": cys::owner_need::KIND, "title": line, "body": line, "surface_id": sid, "wait": false, "tier": "d"}),
+            ) {
+                Ok(r) if cys::owner_need::gate_ok(&r) => {
+                    println!("{}", r["request_id"].as_str().unwrap_or("?"));
+                    if r["existing"].as_bool() == Some(true) {
+                        println!("이미 같은 호출이 오너를 기다리고 있습니다(새로 만들지 않았습니다).");
+                    } else {
+                        println!("오너 호출을 열었습니다. 앱과 제어 센터에 '오너가 필요합니다'로 보입니다. 기다리지 말고 하던 일을 정리하세요.");
+                    }
+                    println!("오너가 답하면 닫으세요: cys owner-need close <id> --answered  (더 이상 필요 없으면 --withdrawn)");
+                    0
+                }
+                Ok(r) => {
+                    // A daemon that does not know the lock (older than 0.15.4): the record went up without it. Withdraw it
+                    // (the opener's own decision passes on an older daemon too: its self-approval guard stops only `allow`).
+                    if let Some(rid) = r["request_id"].as_str() {
+                        let _ = request("feed.reply", json!({"request_id": rid, "decision": cys::owner_need::WITHDRAWN}));
+                    }
+                    eprintln!("error: 이 데몬은 오너 호출 잠금을 모르는 구버전이다 — 올라간 기록을 거뒀다. 앱을 다시 시작해 데몬을 갱신한 뒤 다시 열어라");
+                    4
+                }
+                Err(e) => {
+                    eprintln!("error: 오너 호출이 거부됐다: {e}");
+                    3
+                }
+            }
+        }
+        OwnerNeedAction::List { all, json } => {
+            let mut params = json!({"kind": cys::owner_need::KIND});
+            if !all {
+                params["status"] = json!("pending");
+            }
+            match request("feed.list", params) {
+                Ok(r) => {
+                    let rows = cys::owner_need::list_rows(&r, all);
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&Value::Array(rows)).unwrap_or_else(|_| "[]".into()));
+                    } else if rows.is_empty() {
+                        println!("(no owner-need records)");
+                    } else {
+                        for row in rows {
+                            println!(
+                                "{}\t[{}]\t{}\t{}\t{}",
+                                row["request_id"].as_str().unwrap_or("?"),
+                                row["status"].as_str().unwrap_or("?"),
+                                row["role"].as_str().unwrap_or("?"),
+                                row["since"].as_f64().map_or("?".to_string(), |t| format!("{t:.0}")),
+                                row["line"].as_str().unwrap_or(""),
+                            );
+                        }
+                    }
+                    0
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    1
+                }
+            }
+        }
+        OwnerNeedAction::Close { id, answered, withdrawn: _ } => {
+            let decision = if answered { cys::owner_need::ANSWERED } else { cys::owner_need::WITHDRAWN };
+            match request("feed.reply", json!({"request_id": id, "decision": decision})) {
+                Ok(_) => {
+                    println!("OK");
+                    0
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    3
+                }
+            }
         }
     }
 }

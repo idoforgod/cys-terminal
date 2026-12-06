@@ -6939,6 +6939,27 @@ impl Daemon {
             .any(|i| i.request_id == request_id && i.status == "pending")
     }
 
+    /// ★0.15.4 item 3 — pending `owner-need` records by ROLE: role → `{request_id, since, line}` of the OLDEST pending record of
+    /// that role (daemon-issued items never count). Surface numbers are not used - they do not survive a daemon restart.
+    pub fn owner_need_flags(&self) -> HashMap<String, Value> {
+        let items = self.feed_items.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out: HashMap<String, (f64, Value)> = HashMap::new();
+        for i in items.iter() {
+            if i.kind != cys::owner_need::KIND || i.status != "pending" || is_daemon_issued(&i.request_id) {
+                continue;
+            }
+            let Ok(b) = cys::owner_need::parse_body(&i.body) else { continue };
+            let flag = json!({"request_id": i.request_id, "since": i.created_at, "line": b.line});
+            match out.get(&b.role) {
+                Some((t, _)) if *t <= i.created_at => {}
+                _ => {
+                    out.insert(b.role, (i.created_at, flag));
+                }
+            }
+        }
+        out.into_iter().map(|(role, (_, flag))| (role, flag)).collect()
+    }
+
     /// 특정 surface에 데몬 발행(daemon-*) approval 감지 항목이 pending으로 남아 있는가 —
     /// governance 승인 감지의 재발행 억제(코얼레싱) 판정. 같은 프롬프트 에피소드가 살아 있는
     /// 동안 분당 신규 항목이 무한 누적되는 것을 막는다(2026-07-07 feed 189 폭주 재발방지 L3).
@@ -7032,6 +7053,17 @@ impl Daemon {
                    // W4-A additive: 해소 주체 surface(null=비-pane 해소). 기존 키 불변.
                    "resolver_surface": snapshot.resolver_surface}),
         );
+        // ★0.15.4 item 3: the dedicated closed event of an owner-need record, from the ONE resolve path (so every way a record
+        //   can end - the opener, the owner GUI, any later sweep - publishes it).
+        if snapshot.kind == cys::owner_need::KIND {
+            self.bus.publish(
+                "owner_need.closed",
+                "feed",
+                None,
+                json!({"request_id": request_id, "decision": decision,
+                       "role": cys::owner_need::parse_body(&snapshot.body).ok().map(|b| b.role)}),
+            );
+        }
         Some(snapshot)
     }
 
