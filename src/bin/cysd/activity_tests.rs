@@ -1987,3 +1987,234 @@ mod corpus_replay {
         assert!(failures.is_empty(), "{} replay failure(s) (report {}):\n{}", failures.len(), report_path.display(), failures.join("\n"));
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Item 2 (0.15.4): `turn_running` / `turn_source` and the `turn.started` / `turn.ended` events.
+// Synthetic frames and test grammars, like every pin above; no seat id, lane, socket or home path is written here.
+// ---------------------------------------------------------------------------------------------
+mod turn_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    /// The keys of a seat row of `org.status` at integ 4709a850 (read from the row literal and the lines after it).
+    const GOLDEN_ROW_KEYS: &[&str] = &[
+        "surface_id", "surface_ref", "role", "title", "cwd", "live_cwd", "effective_cwd", "cwd_source", "idle_source", "exited",
+        "idle_secs", "queue_depth", "queue_paused", "writer_claim", "queue_blocked_by", "queue_blocked_since", "queue_remedy_code",
+        "pending_input_bytes", "pending_input_human_bytes", "input_paste_open", "agent", "agent_alive", "seat", "seat_agent", "status",
+        "awakened_at", "directive_verified", "registered_session_id", "ack_nonce_ok", "ack_source", "boot_nonce_generation",
+        "alt_screen", "gate_pending", "cwd_blocked", "usage", "ctx_guard", "account", "line_count", "created_at", "parser_panics",
+        "last_parser_panic", "created_by",
+    ];
+    const NEW_ROW_KEYS: &[&str] = &["display_activity", "turn_running", "turn_source"];
+
+    fn row_of(f: &Fx, s: &Surface) -> Value {
+        let r = rpc(f, None, "org.status", json!({}));
+        r["result"]["surfaces"]
+            .as_array()
+            .expect("surfaces")
+            .iter()
+            .find(|v| v["surface_id"].as_u64() == Some(s.id))
+            .cloned()
+            .expect("seat row")
+    }
+
+    fn turn_events(f: &Fx, after_seq: u64) -> Vec<Value> {
+        f.daemon.bus.replay_after(after_seq).into_iter().filter(|e| e["name"].as_str().is_some_and(|n| n.starts_with("turn."))).collect()
+    }
+
+    fn names(evs: &[Value]) -> Vec<String> {
+        evs.iter().map(|e| e["name"].as_str().unwrap_or("").to_string()).collect()
+    }
+
+    /// One observation at injected time `t` of `text` (screen cleared first), then the event rule for that moment.
+    fn step(f: &Fx, s: &Surface, frame: &mut Frame, t: f64, text: &str) {
+        publish(s, format!("\x1b[2J\x1b[1;1H{text}").as_bytes());
+        observe(f, s, frame, t);
+        publish_turn_events_at(&f.daemon, s, t);
+    }
+
+    #[test]
+    fn turn_of_state_table() {
+        assert_eq!(turn_of_state("working"), Some(true));
+        assert_eq!(turn_of_state("waiting_for_input"), Some(true), "blocked on a decision panel = still inside the turn");
+        assert_eq!(turn_of_state("waiting"), Some(false));
+        assert_eq!(turn_of_state("unknown"), None);
+        assert_eq!(turn_of_state(""), None);
+        assert_eq!(turn_of_state("anything else"), None);
+    }
+
+    #[test]
+    fn turn_edge_table() {
+        // (known, now) -> (new known, event)
+        assert_eq!(turn_edge(None, Some(true)), (Some(true), Some("turn.started")));
+        assert_eq!(turn_edge(Some(false), Some(true)), (Some(true), Some("turn.started")));
+        assert_eq!(turn_edge(Some(true), Some(true)), (Some(true), None), "no duplicate started");
+        assert_eq!(turn_edge(Some(true), Some(false)), (Some(false), Some("turn.ended")));
+        assert_eq!(turn_edge(Some(false), Some(false)), (Some(false), None));
+        assert_eq!(turn_edge(None, Some(false)), (Some(false), None), "first sight at rest is not an end");
+        assert_eq!(turn_edge(Some(true), None), (Some(true), None), "a drop to unknown is not an end");
+        assert_eq!(turn_edge(Some(false), None), (Some(false), None));
+        assert_eq!(turn_edge(None, None), (None, None));
+    }
+
+    #[test]
+    fn turn_running_claude_frames() {
+        let f = fx("turn-claude");
+        let s = seat(&f, "worker", Some("claude"));
+        let mut frame = Frame::new();
+        let (at_work, at_rest) = quiet_run(&s, "turn claude", || {
+            for t in 0..4 {
+                step(&f, &s, &mut frame, t as f64, &format!("SYN-CLAUDE-WORKING tick {t}"));
+            }
+            let w = turn_wire(&wire_at(&f.daemon.activity, &s, 3.0, &P));
+            step(&f, &s, &mut frame, 4.0, "SYN-CLAUDE-IDLE");
+            (w, turn_wire(&wire_at(&f.daemon.activity, &s, 4.0, &P)))
+        });
+        assert_eq!(at_work, (json!(true), json!("screen")));
+        assert_eq!(at_rest, (json!(false), json!("screen")));
+    }
+
+    #[test]
+    fn turn_running_codex_frames() {
+        let f = fx("turn-codex");
+        let s = seat(&f, "worker", Some("codex"));
+        let mut frame = Frame::new();
+        let (at_work, at_rest) = quiet_run(&s, "turn codex", || {
+            for t in 0..4 {
+                step(&f, &s, &mut frame, t as f64, &format!("SYN-CODEX-WORKING tick {t}"));
+            }
+            let w = turn_wire(&wire_at(&f.daemon.activity, &s, 3.0, &P));
+            step(&f, &s, &mut frame, 4.0, "SYN-CODEX-IDLE");
+            (w, turn_wire(&wire_at(&f.daemon.activity, &s, 4.0, &P)))
+        });
+        assert_eq!(at_work, (json!(true), json!("screen")));
+        assert_eq!(at_rest, (json!(false), json!("screen")));
+    }
+
+    #[test]
+    fn turn_running_gemini_is_null() {
+        let f = fx("turn-gemini");
+        let s = seat(&f, "worker", Some("gemini"));
+        let mut frame = Frame::new();
+        // whatever the screen shows, gemini/agy has no grammar: the answer is "cannot know", never true, never false
+        quiet_run(&s, "turn gemini", || {
+            for t in 0..6 {
+                step(&f, &s, &mut frame, t as f64, "SYN-CLAUDE-WORKING looks like work");
+            }
+        });
+        let row = row_of(&f, &s);
+        assert!(row.get("turn_running").is_some_and(|v| v.is_null()), "turn_running must be present and null: {row}");
+        assert!(row.get("turn_source").is_some_and(|v| v.is_null()), "turn_source must be present and null: {row}");
+        assert_eq!(row["display_activity"]["state"], "unknown", "{row}");
+        assert!(turn_events(&f, 0).is_empty(), "no turn event for a seat nobody can observe");
+    }
+
+    #[test]
+    fn org_status_working_and_idle_seat_turn_running() {
+        let f = fx("turn-org-status");
+        let w = seat(&f, "worker", Some("claude"));
+        let i = seat(&f, "master", Some("claude"));
+        let mut frame = Frame::new();
+        quiet_run(&w, "org status working seat", || {
+            for t in 0..4 {
+                step(&f, &w, &mut frame, t as f64, &format!("SYN-CLAUDE-WORKING tick {t}"));
+            }
+        });
+        quiet_run(&i, "org status idle seat", || {
+            for t in 0..2 {
+                step(&f, &i, &mut frame, t as f64, "SYN-CLAUDE-IDLE");
+            }
+        });
+        let (rw, ri) = (row_of(&f, &w), row_of(&f, &i));
+        assert_eq!(rw["turn_running"], json!(true), "{rw}");
+        assert_eq!(rw["turn_source"], json!("screen"), "{rw}");
+        assert_eq!(rw["display_activity"]["state"], "working", "{rw}");
+        assert_eq!(ri["turn_running"], json!(false), "an idle seat is false: {ri}");
+        assert_eq!(ri["turn_source"], json!("screen"), "{ri}");
+    }
+
+    #[test]
+    fn turn_events_started_ended_once_each() {
+        let f = fx("turn-events");
+        let s = seat(&f, "worker", Some("claude"));
+        let mut frame = Frame::new();
+        let (a, b, c, payload) = quiet_run(&s, "turn events", || {
+            let base = f.daemon.bus.latest_seq();
+            for t in 0..4 {
+                step(&f, &s, &mut frame, t as f64, &format!("SYN-CLAUDE-WORKING tick {t}"));
+            }
+            step(&f, &s, &mut frame, 4.0, "SYN-CLAUDE-WORKING tick 4"); // still working: no second started
+            let a = names(&turn_events(&f, base));
+            step(&f, &s, &mut frame, 5.0, "SYN-CLAUDE-IDLE");
+            let b = names(&turn_events(&f, base));
+            step(&f, &s, &mut frame, 6.0, "SYN-CLAUDE-IDLE"); // still resting: no second ended
+            let c = names(&turn_events(&f, base));
+            (a, b, c, turn_events(&f, base).first().cloned().unwrap_or(Value::Null))
+        });
+        assert_eq!(a, vec!["turn.started"]);
+        assert_eq!(b, vec!["turn.started", "turn.ended"]);
+        assert_eq!(c, vec!["turn.started", "turn.ended"], "no duplicates");
+        assert_eq!(payload["category"], "agent");
+        assert_eq!(payload["surface_id"].as_u64(), Some(s.id));
+        assert_eq!(payload["payload"]["source"], "screen");
+        assert_eq!(payload["payload"]["role"], "worker");
+    }
+
+    #[test]
+    fn turn_drop_to_unknown_is_not_ended() {
+        let f = fx("turn-unknown");
+        let s = seat(&f, "worker", Some("claude"));
+        let mut frame = Frame::new();
+        let (mid, unknown, end) = quiet_run(&s, "turn unknown", || {
+            let base = f.daemon.bus.latest_seq();
+            for t in 0..4 {
+                step(&f, &s, &mut frame, t as f64, &format!("SYN-CLAUDE-WORKING tick {t}"));
+            }
+            // three frames with no complete signature: K = 2 retained, the third ends in Unknown
+            for t in 4..7 {
+                step(&f, &s, &mut frame, t as f64, "half a repaint ...");
+            }
+            let unknown = turn_wire(&wire_at(&f.daemon.activity, &s, 6.0, &P));
+            let mid = names(&turn_events(&f, base));
+            step(&f, &s, &mut frame, 7.0, "SYN-CLAUDE-IDLE");
+            (mid, unknown, names(&turn_events(&f, base)))
+        });
+        assert_eq!(unknown, (json!(null), json!(null)), "unknown is null, not false");
+        assert_eq!(mid, vec!["turn.started"], "a drop to Unknown is not an end");
+        assert_eq!(end, vec!["turn.started", "turn.ended"], "the idle frame that follows is the end");
+    }
+
+    #[test]
+    fn org_status_existing_keys_unchanged() {
+        let f = fx("turn-keys-old");
+        let s = seat(&f, "worker", Some("claude"));
+        let row = row_of(&f, &s);
+        let keys: BTreeSet<&str> = row.as_object().expect("row").keys().map(String::as_str).collect();
+        let missing: Vec<&&str> = GOLDEN_ROW_KEYS.iter().filter(|k| !keys.contains(**k)).collect();
+        assert!(missing.is_empty(), "existing seat-row keys vanished or were renamed: {missing:?}");
+    }
+
+    #[test]
+    fn org_status_adds_exactly_three_turn_keys() {
+        let f = fx("turn-keys-new");
+        let s = seat(&f, "worker", Some("claude"));
+        let row = row_of(&f, &s);
+        let golden: BTreeSet<&str> = GOLDEN_ROW_KEYS.iter().copied().collect();
+        let extra: BTreeSet<&str> = row.as_object().expect("row").keys().map(String::as_str).filter(|k| !golden.contains(k)).collect();
+        let want: BTreeSet<&str> = NEW_ROW_KEYS.iter().copied().collect();
+        assert_eq!(extra, want, "additive only: exactly the three new keys");
+    }
+
+    #[test]
+    fn turn_keys_are_set_after_the_row_literal_and_events_come_from_the_observer_tick() {
+        let h = include_str!("handlers.rs");
+        let arm = h.split_once("\"org.status\" => {").expect("org.status arm").1;
+        let created_by = arm.find("row[\"created_by\"]").expect("created_by after the literal");
+        let turn = arm.find("row[\"turn_running\"]").expect("turn_running set on the row");
+        assert!(created_by < turn, "new keys go after the literal (json! recursion limit)");
+        let a = include_str!("activity.rs");
+        let tick = a.split_once("pub(crate) fn observe_tick(").expect("observe_tick").1;
+        let body = &tick[..tick.find("\n}\n").expect("end")];
+        assert!(body.contains("publish_turn_events_at("), "the events come from the observer tick, not from a reader of the wire");
+    }
+}

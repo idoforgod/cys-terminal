@@ -1515,3 +1515,27 @@ pub(crate) fn stats_wire(daemon: &Daemon) -> Value {
     })
 }
 
+
+// ---------------------------------------------------------------------------------------------
+// Item 2 (0.15.4) - `turn_running`: the display observer's verdict as a three-valued fact.
+// RED STUBS: the bodies below are placeholders so the pins compile and fail for the production reason (feature absent).
+// ---------------------------------------------------------------------------------------------
+
+/// `working` / `waiting_for_input` -> Some(true) (inside a turn), `waiting` -> Some(false), anything else -> None (cannot know).
+pub(crate) fn turn_of_state(_state: &str) -> Option<bool> {
+    None
+}
+
+/// (`turn_running`, `turn_source`) of one seat from its `display_activity` wire value: (true|false|null, "screen"|null).
+pub(crate) fn turn_wire(_display_activity: &Value) -> (Value, Value) {
+    (Value::Null, Value::Null)
+}
+
+/// Pure edge rule. `known` = last known turn state of the seat, `cur` = the state now. Returns the new `known` and the
+/// event to publish (`turn.started` / `turn.ended`); a drop to unknown keeps `known` and publishes nothing.
+pub(crate) fn turn_edge(known: Option<bool>, _cur: Option<bool>) -> (Option<bool>, Option<&'static str>) {
+    (known, None)
+}
+
+/// Publishes `turn.started` / `turn.ended` for one seat when its known turn state changed.
+pub(crate) fn publish_turn_events_at(_daemon: &Daemon, _s: &Surface, _now: f64) {}
