@@ -54206,6 +54206,47 @@ mod team_propose_tests {
     }
 }
 
+// 0.15.4 item 3 — `cys owner-need open|list|close` surface pins. The daemon contract (who may open / close, limits,
+// the per-seat flag) is measured in cysd `owner_need_tests`; the pure rules live in lib `cys::owner_need`. Here: the
+// surface only - the subcommands exist, are visible in help, and `close` takes exactly one of --answered / --withdrawn.
+#[cfg(test)]
+mod owner_need_cli_tests {
+    use super::*;
+    use clap::CommandFactory as _;
+
+    #[test]
+    fn owner_need_subcommands_parse() {
+        for args in [
+            vec!["cys", "owner-need", "open", "the owner must decide the update window"],
+            vec!["cys", "owner-need", "list"],
+            vec!["cys", "owner-need", "list", "--all", "--json"],
+            vec!["cys", "owner-need", "close", "on-1-1", "--answered"],
+            vec!["cys", "owner-need", "close", "on-1-1", "--withdrawn"],
+        ] {
+            let c = Cli::try_parse_from(args.clone());
+            assert!(c.is_ok(), "{args:?} does not parse: {:?}", c.err().map(|e| e.to_string()));
+        }
+    }
+
+    #[test]
+    fn owner_need_close_takes_exactly_one_of_answered_or_withdrawn() {
+        assert!(Cli::try_parse_from(["cys", "owner-need", "close", "on-1-1"]).is_err(), "close without a reason parsed");
+        assert!(
+            Cli::try_parse_from(["cys", "owner-need", "close", "on-1-1", "--answered", "--withdrawn"]).is_err(),
+            "close with both reasons parsed"
+        );
+        assert!(Cli::try_parse_from(["cys", "owner-need", "open"]).is_err(), "open without a line parsed");
+    }
+
+    #[test]
+    fn owner_need_is_visible_in_help() {
+        let cmd = Cli::command();
+        let sub = cmd.get_subcommands().find(|s| s.get_name() == "owner-need");
+        assert!(sub.is_some(), "no `owner-need` subcommand");
+        assert!(!sub.map(|s| s.is_hide_set()).unwrap_or(true), "`owner-need` is hidden from help (a head must find it)");
+    }
+}
+
 // ★0.14.42 P5(설계 §11 R7·R8) 대화 승인 1회용 팀 생성 토큰 — CLI 배선 핀. 판정은 데몬(cysd
 // team_token_tests)이, 진리표는 lib `cys::team_spec` 이 잰다. 여기는 **표면**만: 인자가 데몬 RPC 로
 // 그대로 실리는가 · 거부 사유 코드가 stdout JSON 에 보존되는가 · 내부 동사가 도움말에 숨는가.
