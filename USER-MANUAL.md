@@ -2182,6 +2182,7 @@ v0.14.22 가산분(전부 additive — 기존 소비자 무해):
   큐 머리 기아 경보(`CYS_QUEUE_STARVE_ALERT_SECS`, 기본 600초 · `0`=끔 · 발행뿐, 자동 조치 없음 · 0.14.43 가산 키는 아래 가산분)
 - `queue.reordered` {queue_entry_id, from_index, to_index, cause} — `queue deliver --allow-reorder`
   명시 재정렬
+- `turn.started` / `turn.ended` (category=agent) {surface_ref, role, family, source:"screen", state, reason, from} — 좌석의 `turn_running` 이 `null`·`false` → `true` 로, `true` → `false` 로 바뀐 때 한 번씩(`from` = 바뀌기 전 알던 상태 `unknown`·`waiting`·`working`). `null`(알 수 없음)로 떨어지는 것은 끝이 아니고, 쉬는 상태로 처음 보인 좌석은 끝도 시작도 아닙니다. 데몬을 재시작하면 이미 하던 턴은 처음 관측될 때 `from:"unknown"` 의 `turn.started` 로 나옵니다. 이벤트는 4096건 링 버퍼에만 남고 데몬 재시작 때 사라집니다 · 가산 이벤트이며 파일에 쓰지 않습니다.
 - `master.idle` (category=info) {role, surface_ref, axis:"silence", idle_secs, …} — 생존 확정 +
   침묵의 정보성 신호. 사망(`master.deadman`)과 축 분리 — idle은 alert가 아니다
 - `surface.reap_requested` / `surface.reap_denied`(사유 코드) — `surface.reap` 감사 쌍(성패 무관
@@ -2247,6 +2248,9 @@ v0.14.43 가산분(큐 막힘 진단 · 전부 additive — 기존 키의 이름
   사유가 기록되지 않은 일시정지 좌석은 `remedy_code:"paused"` 와 처방 문장을 싣고 화면 판독 두 키는 null 입니다(화면을 읽지 않습니다).
 - `org.status` 좌석 객체에 가산 3키 `queue_blocked_by`(문자열 또는 null) · `queue_blocked_since`(epoch 초 또는 null) · `queue_remedy_code`(문자열 또는 null — 큐가 비면 null)
   · `daemon` 객체에 `pending_input_model`(`"v2"`·`"v3"` · 전역 노브 값)과 `paused`(bool · 최상위 `paused` 와 같은 값).
+- (0.15.4 · 앱 항목 2) `org.status`(= `cys status --json` · 각 줄이 같은 좌석 객체인 `cys fleet --json`) 좌석 객체에 가산 3키 `display_activity`(객체 — `surface.list` 의 같은 이름 키와 같은 값·같은 뜻) · `turn_running`(`true`·`false`·`null`) · `turn_source`(`"screen"` 또는 `null`). 기존 키는 하나도 바뀌지 않았습니다.
+  `turn_running` 은 데몬이 좌석 **화면**을 1초마다 읽어 얻은 관측입니다(좌석이 스스로 보고한 값이 아니고, 표시 전용이라 배달·사이클·복구 판단은 이 값을 읽지 않습니다): `true` = 작업 중이거나(`working`) 승인·질문 창에서 오너를 기다리는 중(`waiting_for_input`) · `false` = 입력줄에서 쉬는 중(`waiting`) · `null` = 알 수 없음(`turn_source` 도 `null`) — gemini(agy)는 화면 문법이 없어 **늘 `null`** 이고, 화면이 문법과 맞지 않을 때·데몬이 켜진 지 몇 초 안 됐을 때·관측이 꺼졌을 때(`CYS_DISPLAY_ACTIVITY=0`)도 `null` 입니다. `null` 을 `false`(쉬는 중)로 읽지 마십시오.
+  지연(실측 · 1초 표본, claude 2.1.336): 시작은 첫 출력 뒤 3~5초(중앙값 4초 — 작업 판정에 4표본·3초 이상이 필요해서, 3초보다 짧게 끝나는 응답은 `working` 으로 보이지 않습니다), 끝은 대화록 기준 약 2초 뒤입니다(입력줄 화면을 읽는 첫 표본에서 바뀌며, 화면을 일시적으로 읽지 못하면 `working` 이 최대 6초 더 유지될 수 있습니다 — 이 6초는 설계 상한이고 위 표본에서는 보이지 않았습니다). 문법은 claude 2.1.309 · codex 0.162.1 에서 뜬 것입니다: 실측은 claude 2.1.336 의 작업·휴지 화면과 codex 0.174.0 의 휴지 화면까지이고, codex 0.174.0 의 작업 화면은 아직 보지 못했습니다. 벤더 판이 바뀌어 화면이 맞지 않으면 그 좌석은 `null` 로 떨어질 뿐 `true`/`false` 를 지어내지 않습니다.
 - `queue.draft_gate_denied` 에 가산 2키 `draft_visible`(bool 또는 null) · `remedy_code`(`phantom_count`·`after_cursor_text` 또는 null — 유령 계수 처방이 붙은 거부에만 값).
 - 새 상태 파일 `queue-blocked.json`·`queue-blocked.prev.json`(데몬 상태 폴더 · §5.3). 가산 RPC 메서드는 없습니다.
 
