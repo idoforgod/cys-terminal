@@ -1545,7 +1545,8 @@ jobs:
       #   PACK_MIN_BINARY_OVERRIDE · docs/RELEASE.md §0-A 2단계 리터럴과 같은 커밋에서 동시 상향(두 값 동일 계약).
       #   security-floor.txt(보안 하한 0.12.48)는 건드리지 않는다.
       # ★0.15.3 상향(2026-12-04 · 헤드 판정 RG1-FIX2 · AE3 그대로): 이 판은 본체 병합과 팩 파이썬을 함께 바꿨다(hook-space) — 0.15.2 본체가 0.15.3 팩을 팩 경로로 받는 미시험 조합을 막는다. 이 레인의 다음 팩-only 발행은 v0.15.3 본체 태그 뒤에만 가능하다.
-      PACK_MIN_BINARY: '0.15.3'
+      # ★0.15.4 상향(2026-12-06 · 헤드 판정 RULING-ITEMS-3-5 · AE3 그대로): 0.15.4 는 새 CLI 표면 `cys owner-need open|list|close` 를 더한다(앱 제품 항목 3 — 대표가 오너의 결정을 기다리는 기록 · 데몬이 잠그는 새 feed 종류 owner-need). 이 판의 팩(지침·앱의 읽기)이 그 명령을 가리키는데 0.15.3 본체에는 없다 — 실측(2026-12-06 · 설치본 `cys 0.15.3`): `cys owner-need --help` 는 "unrecognized subcommand 'owner-need'". 그래서 0.15.4 미만 본체는 0.15.4 이상의 팩을 팩 경로로 받지 못하게 한다(docs/RELEASE.md §0-A 기능 의존 하한). 이 레인의 다음 팩-only 발행은 v0.15.4 본체 태그 뒤에만 가능하다. pack-release.yml PACK_MIN_BINARY_OVERRIDE · docs/RELEASE.md §0-A 2단계 리터럴과 같은 커밋에서 동시 상향(두 값 동일 계약). security-floor.txt(보안 하한 0.12.48)는 건드리지 않는다.
+      PACK_MIN_BINARY: '0.15.4'
     steps:
       - uses: actions/checkout@v4
 
