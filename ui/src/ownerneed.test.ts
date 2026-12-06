@@ -36,17 +36,19 @@ describe("owner-need — no deceptive Allow/Deny", () => {
     ).toBe(true);
   });
 
-  test("main.ts draws a card for the class: one [확인] that closes as answered-by-owner, no Allow/Deny", () => {
+  test("main.ts draws a READ-ONLY card for the class: no button, no feed_reply, no owner decision word (CUT R1: only the opener closes)", () => {
     expect(main).toContain('classifyPendingFeed(item) === "owner-need"');
     const at = main.indexOf('classifyPendingFeed(item) === "owner-need"');
     // the card is the branch up to the next `else if (item.status === "pending"` (the generic Allow/Deny branch follows it)
     const end = main.indexOf('} else if (item.status === "pending"', at + 10);
     expect(end).toBeGreaterThan(at);
     const card = main.slice(at, end);
-    expect(card).toContain("answered-by-owner");
+    expect(card).not.toContain('createElement("button")');
+    expect(card).not.toContain("feed_reply");
+    expect(card).not.toContain("answered-by-owner");
     expect(card).not.toContain('"Allow"');
     expect(card).not.toContain('"Deny"');
-    expect(card).not.toContain("allow");
+    expect(card).toContain("textContent");
   });
 
   test("the 'created' toast does not call it an approval request (the title comes from feedCreatedToastTitle; onDaemonEvent is untouched)", () => {
@@ -61,7 +63,8 @@ describe("owner-need — kind literal and body reader", () => {
   test("the kind literal is the daemon's (src/owner_need.rs is the one definition)", () => {
     const rust = readFileSync(new URL("../../src/owner_need.rs", import.meta.url), "utf-8");
     expect(rust).toContain(`pub const KIND: &str = "${OWNER_NEED_KIND}";`);
-    expect(rust).toContain("pub const ANSWERED_BY_OWNER: &str = \"answered-by-owner\";");
+    const prod = rust.slice(0, rust.indexOf("#[cfg(test)]"));
+    expect(prod).not.toContain("answered-by-owner"); // CUT R1: the daemon has no owner decision word any more
   });
 
   test("parseOwnerNeedBody reads the daemon-built body and refuses anything else", () => {

@@ -54365,6 +54365,24 @@ mod owner_need_cli_tests {
         assert!(Cli::try_parse_from(["cys", "owner-need", "open"]).is_err(), "open without a line parsed");
     }
 
+    /// CUT R3 (codex F5): `open` asks the daemon FIRST (`owner_need.gate`) and posts nothing to an old one - the old post-then-withdraw
+    /// fallback is out (between the old daemon's generic push and the withdraw an unguarded card existed, and the withdraw error was ignored).
+    #[test]
+    fn owner_need_open_asks_the_daemon_first_and_has_no_withdraw_fallback_source_pin() {
+        let src = include_str!("cys.rs");
+        let prod = &src[..src.find("\n#[cfg(test)]\nmod tests {").expect("test module boundary")];
+        let i = prod.find("\nfn run_owner_need(").expect("run_owner_need is gone");
+        let body = &prod[i..i + prod[i..].find("\n}\n").expect("end of run_owner_need")];
+        let open = &body[body.find("OwnerNeedAction::Open").expect("open arm")..body.find("OwnerNeedAction::List").expect("list arm")];
+        let probe = open.find("owner_need.gate").expect("`open` does not probe the daemon first");
+        let post = open.find("\"feed.push\"").expect("`open` no longer posts");
+        assert!(probe < post, "`open` posts before it asks the daemon whether it enforces the kind");
+        assert!(!open.contains("feed.reply"), "`open` still has a post-then-withdraw fallback");
+        assert!(!open.contains("WITHDRAWN"), "`open` still withdraws");
+        assert!(open.contains("nothing was posted"), "the refusal on an old daemon does not say that nothing was posted");
+        assert!(!prod.contains("answered-by-owner"), "cys.rs names the owner's decision word");
+    }
+
     #[test]
     fn owner_need_is_visible_in_help() {
         let cmd = Cli::command();

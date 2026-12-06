@@ -244,34 +244,48 @@ fn owner_need_opener_closes_answered_or_withdrawn_and_closed_event_fires() {
 }
 
 #[test]
-fn owner_need_only_the_opener_or_the_owner_gui_closes() {
+fn owner_need_only_the_opener_closes_and_the_operator_token_changes_nothing() {
+    // CUT R1 (codex F1): no owner-GUI close path, no `answered-by-owner`: an operator-token holder in a worker pane (or a plain process with
+    // the token) must NOT be able to write a decision that reads as the owner's. Only the opener's ROLE closes, with answered / withdrawn.
     let d = tmp_daemon("on-closer", false);
     seat(&d, "master", 730_050);
     seat(&d, "worker", 730_051);
     let tok = d.operator_token.clone().expect("a test daemon issues an operator token");
     let rid = rid_of(&open(&d, Some(730_050), "who may close this"));
-    // another seat, and a no-pane process: refused
-    for (pid, who) in [(Some(730_051), "worker"), (None, "no-pane process")] {
-        let r = close(&d, pid, &rid, "answered", None);
-        assert_eq!(r["ok"], json!(false), "{who} closed another seat's record: {r}");
-        assert_eq!(r["error"]["code"], json!("owner_need_close_denied"), "{who}: {r}");
+    let callers: [(Option<u32>, Option<&str>, &str); 4] = [
+        (Some(730_051), None, "a worker"),
+        (None, None, "a no-pane process"),
+        (Some(730_051), Some(tok.as_str()), "a worker pane holding the operator token"),
+        (None, Some(tok.as_str()), "a no-pane process holding the operator token (the old GUI path)"),
+    ];
+    for (pid, token, who) in callers {
+        for dec in ["answered", "withdrawn", "answered-by-owner", "allow", "deny", "dismissed"] {
+            let r = close(&d, pid, &rid, dec, token);
+            assert_eq!(r["ok"], json!(false), "{who} closed another seat's record with `{dec}`: {r}");
+            assert_eq!(r["error"]["code"], json!("owner_need_close_denied"), "{who} / {dec}: {r}");
+        }
     }
-    // the opener cannot speak for the owner
-    let r = close(&d, Some(730_050), &rid, "answered-by-owner", None);
-    assert_eq!(r["ok"], json!(false), "the opener used the owner's decision word: {r}");
-    // the opener cannot use a decision outside the contract
-    for dec in ["allow", "deny", "dismissed", "whatever"] {
+    assert_eq!(item(&d, &rid).unwrap().status, "pending", "a refused close changed the record");
+    // the opener: only its own two words
+    for dec in ["answered-by-owner", "allow", "deny", "dismissed", "whatever"] {
         let r = close(&d, Some(730_050), &rid, dec, None);
         assert_eq!(r["ok"], json!(false), "the opener closed with `{dec}`: {r}");
     }
-    // the owner's GUI (operator token) closes with its own word only
-    let r = close(&d, None, &rid, "allow", Some(&tok));
-    assert_eq!(r["ok"], json!(false), "the GUI closed with `allow`: {r}");
-    assert_eq!(item(&d, &rid).unwrap().status, "pending", "a refused close changed the record");
-    let r = close(&d, None, &rid, "answered-by-owner", Some(&tok));
-    assert_eq!(r["ok"], json!(true), "the owner GUI could not close: {r}");
-    assert_eq!(item(&d, &rid).unwrap().decision.as_deref(), Some("answered-by-owner"));
+    let r = close(&d, Some(730_050), &rid, "answered", None);
+    assert_eq!(r["ok"], json!(true), "the opener could not close its own record: {r}");
+    assert_eq!(item(&d, &rid).unwrap().decision.as_deref(), Some("answered"));
     assert_eq!(events_named(&d, "owner_need.closed").len(), 1);
+}
+
+#[test]
+fn owner_need_no_source_claims_the_owner() {
+    // CUT R1: no record can carry a decision that claims the owner - the word is gone from the rules and the daemon (tests excluded).
+    let lib = include_str!("../../owner_need.rs");
+    let lib_prod = &lib[..lib.find("#[cfg(test)]").expect("test module boundary")];
+    assert!(!lib_prod.contains("answered-by-owner"), "src/owner_need.rs still names the owner's decision word");
+    assert!(!lib_prod.contains("ANSWERED_BY_OWNER"), "src/owner_need.rs still has the owner's decision constant");
+    let handlers = include_str!("handlers.rs");
+    assert!(!handlers.contains("answered-by-owner"), "handlers.rs still names the owner's decision word");
 }
 
 // ── no expiry, restart ───────────────────────────────────────────────────────────────────────────────────────────
@@ -443,4 +457,109 @@ fn owner_need_other_kinds_push_exactly_as_before() {
     assert!(r["result"].get("owner_need_gate").is_none(), "the gate marker leaked into another kind's reply");
     let it = item(&d, "client-1").unwrap();
     assert_eq!((it.title.as_str(), it.body.as_str()), ("hello", "plain body"));
+}
+
+// ── CUT R2 (codex F3): acknowledge only after the append succeeded ───────────────────────────────────────────────
+
+fn feed_file(d: &Arc<Daemon>) -> std::path::PathBuf {
+    d.socket_path.parent().expect("state dir").join("feed.jsonl")
+}
+
+#[test]
+fn owner_need_open_is_refused_when_the_append_fails_and_leaves_nothing_after_a_restart() {
+    let d = tmp_daemon("on-open-fail", false);
+    seat(&d, "master", 730_120);
+    let feed = feed_file(&d);
+    std::fs::create_dir_all(&feed).expect("a directory where feed.jsonl belongs: every append fails");
+    let r = open(&d, Some(730_120), "this open cannot be stored");
+    assert_eq!(r["ok"], json!(false), "an open whose append failed was acknowledged: {r}");
+    assert_eq!(r["error"]["code"], json!("owner_need_storage_failed"), "{r}");
+    assert_eq!(count_kind(&d), 0, "memory changed although nothing was stored");
+    assert!(events_named(&d, "owner_need.opened").is_empty(), "an opened event went out for a record that was not stored");
+    std::fs::remove_dir(&feed).expect("remove the blocking directory");
+    let ok = open(&d, Some(730_120), "this open can be stored");
+    assert_eq!(ok["ok"], json!(true), "the refused open used up a place or poisoned the lane: {ok}");
+    let d2 = Daemon::new(d.socket_path.clone());
+    assert_eq!(count_kind(&d2), 1, "the lane reloads with a different number of records than were acknowledged");
+    assert_eq!(item(&d2, &rid_of(&ok)).unwrap().status, "pending");
+}
+
+#[test]
+fn owner_need_acknowledged_opens_all_survive_a_restart_and_the_limit_still_counts_them() {
+    let d = tmp_daemon("on-open-three", false);
+    seat(&d, "master", 730_122);
+    for line in ["one", "two", "three"] {
+        assert_eq!(open(&d, Some(730_122), line)["ok"], json!(true));
+    }
+    let d2 = Daemon::new(d.socket_path.clone());
+    assert_eq!(count_kind(&d2), 3, "three acknowledged opens reloaded as a different number");
+    seat(&d2, "master", 730_123);
+    let r = open(&d2, Some(730_123), "four");
+    assert_eq!(r["ok"], json!(false), "the limit lost count across a restart: {r}");
+    assert_eq!(r["error"]["code"], json!("owner_need_limit"), "{r}");
+}
+
+#[test]
+fn owner_need_close_is_refused_when_the_append_fails_and_the_record_stays_pending_after_a_restart() {
+    let d = tmp_daemon("on-close-fail", false);
+    seat(&d, "master", 730_121);
+    let rid = rid_of(&open(&d, Some(730_121), "this close cannot be stored"));
+    let feed = feed_file(&d);
+    let bak = feed.with_extension("jsonl.bak");
+    std::fs::rename(&feed, &bak).expect("move the feed file away");
+    std::fs::create_dir_all(&feed).expect("a directory where feed.jsonl belongs");
+    let r = close(&d, Some(730_121), &rid, "answered", None);
+    assert_eq!(r["ok"], json!(false), "a close whose append failed was acknowledged: {r}");
+    assert_eq!(r["error"]["code"], json!("owner_need_storage_failed"), "{r}");
+    assert_eq!(item(&d, &rid).unwrap().status, "pending", "memory changed although the close was not stored");
+    assert!(events_named(&d, "owner_need.closed").is_empty(), "a closed event went out for a close that was not stored");
+    assert!(d.owner_need_flags().contains_key("master"), "the flag disappeared for a close that was not stored");
+    std::fs::remove_dir(&feed).expect("remove the blocking directory");
+    std::fs::rename(&bak, &feed).expect("move the feed file back");
+    let ok = close(&d, Some(730_121), &rid, "answered", None);
+    assert_eq!(ok["ok"], json!(true), "the refused close poisoned the record: {ok}");
+    let d2 = Daemon::new(d.socket_path.clone());
+    let it = item(&d2, &rid).expect("record after restart");
+    assert_eq!((it.status.as_str(), it.decision.as_deref()), ("resolved", Some("answered")), "an acknowledged close came back as pending");
+}
+
+// ── CUT R3 (codex F5): the daemon is asked FIRST; nothing is posted to an old one ────────────────────────────────
+
+#[test]
+fn owner_need_gate_probe_answers_any_caller_and_creates_nothing() {
+    let d = tmp_daemon("on-gate", false);
+    seat(&d, "worker", 730_130);
+    for pid in [Some(730_130), None] {
+        let r = rpc(&d, pid, "owner_need.gate", json!({}));
+        assert_eq!(r["ok"], json!(true), "the probe is unknown to this daemon: {r}");
+        assert_eq!(r["result"]["owner_need_gate"], json!(1), "{r}");
+    }
+    assert_eq!(d.feed_items.lock().unwrap().len(), 0, "the probe created a record");
+}
+
+// ── CUT R4 (codex F4): more characters refused ───────────────────────────────────────────────────────────────────
+
+#[test]
+fn owner_need_open_refuses_unicode_line_separators_and_format_characters() {
+    let d = tmp_daemon("on-uni", false);
+    seat(&d, "master", 730_140);
+    let bad = [
+        ("U+2028 line separator", "a\u{2028}b"),
+        ("U+2029 paragraph separator", "a\u{2029}b"),
+        ("U+00AD soft hyphen", "a\u{00AD}b"),
+        ("U+061C arabic letter mark", "a\u{061C}b"),
+        ("U+180E mongolian vowel separator", "a\u{180E}b"),
+        ("U+206F nominal digit shapes", "a\u{206F}b"),
+        ("U+FFF9 interlinear annotation anchor", "a\u{FFF9}b"),
+        ("U+E0041 tag latin capital a", "a\u{E0041}b"),
+        ("U+200D zero width joiner", "a\u{200D}b"),
+    ];
+    for (what, line) in bad {
+        let r = open(&d, Some(730_140), line);
+        assert_eq!(r["ok"], json!(false), "{what} was accepted in the line: {r}");
+    }
+    assert_eq!(count_kind(&d), 0);
+    for line in ["한글 문장 · 그리고 ASCII punctuation: (ok) [ok] \"ok\"", "check mark ✅ and a dash — and a middle dot ·"] {
+        assert_eq!(open(&d, Some(730_140), line)["ok"], json!(true), "an ordinary line was refused: {line}");
+    }
 }
