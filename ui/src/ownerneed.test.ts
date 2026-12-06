@@ -1,7 +1,8 @@
 // 0.15.4 item 3 — feed kind `owner-need` (a head asks the owner): the GUI must not draw Allow/Deny on it.
-// Allow/Deny on this kind would do nothing the owner means (the record is closed by the opener or by the owner's
-// [확인], decision `answered-by-owner`): the product calls such a button deceptive and gives each such kind its own class
-// (cycle-verify, team-create, repair-approval). RED on the tree before the feature: the kind falls into "standard".
+// Allow/Deny on this kind would do nothing the owner means (only the opener's role closes the record, with `answered` or
+// `withdrawn`; the card is a read-only note and no owner decision word exists): the product calls such a button deceptive and
+// gives each such kind its own class (cycle-verify, team-create, repair-approval). RED on the tree before the feature: the
+// kind falls into "standard".
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import {
