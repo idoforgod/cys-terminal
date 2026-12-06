@@ -11735,6 +11735,13 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     row["created_by"] = s.created_by.get().map_or(Value::Null, |c| {
                         json!({"surface_id": c.surface, "surface_ref": surface_ref(c.surface), "role": c.role})
                     });
+                    // Item 2 (0.15.4): additive keys, set after the literal (same recursion limit). The observer's own record, as in
+                    //   surface.list, and the three-valued `turn_running` derived from it (null = cannot know · gemini/agy always null).
+                    let display_activity = crate::activity::wire(daemon, s);
+                    let (turn_running, turn_source) = crate::activity::turn_wire(&display_activity);
+                    row["display_activity"] = display_activity;
+                    row["turn_running"] = turn_running;
+                    row["turn_source"] = turn_source;
                     row
                 })
                 .collect();

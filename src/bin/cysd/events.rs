@@ -23,6 +23,10 @@ pub struct EventBus {
     diagnostic_publications: DiagnosticPublicationCounters,
 }
 
+/// Guard returned by [`EventBus::hold_for_test`].
+#[cfg(test)]
+pub(crate) struct BusHold<'a>(#[allow(dead_code)] std::sync::MutexGuard<'a, Inner>);
+
 struct Inner {
     seq: u64,
     ring: VecDeque<Value>,
@@ -254,6 +258,13 @@ impl EventBus {
             .filter(|e| e["seq"].as_u64().unwrap_or(0) > after_seq)
             .cloned()
             .collect()
+    }
+
+    /// Test seam: holds the bus's sequence lock (a stalled publisher); dropping the guard releases it. A panic while it is
+    /// held poisons the lock, as a panicking publisher would.
+    #[cfg(test)]
+    pub(crate) fn hold_for_test(&self) -> BusHold<'_> {
+        BusHold(self.inner.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     pub fn latest_seq(&self) -> u64 {
