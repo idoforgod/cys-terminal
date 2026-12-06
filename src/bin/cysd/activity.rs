@@ -1151,6 +1151,8 @@ pub(crate) struct Record {
     pub(crate) observed_at: f64,
     pub(crate) identity_rev: u64,
     pub(crate) view_rev: u64,
+    /// Item 2: the last KNOWN turn state of the seat (None = never known since the epoch began). In memory only.
+    turn_known: Option<bool>,
 }
 
 /// Bounded, measurement-only counters (no per-sample storage).
@@ -1320,6 +1322,7 @@ pub(crate) fn observe_seat(
             // start from the surface's current view so a seat that never yields a frame is judged on
             // its identity, while any later bump without an accepted frame still mismatches.
             view_rev: s.activity_view_rev.load(Ordering::Acquire),
+            turn_known: None,
         }
     });
     // a new epoch (identity revision / meta pair / session id) starts a fresh reducer.
@@ -1330,6 +1333,7 @@ pub(crate) fn observe_seat(
             rec.seq = 0;
             rec.view = None;
             rec.reducer = Reducer::new(now);
+            rec.turn_known = None;
         }
         rec.family = k.family;
     }
@@ -1416,6 +1420,7 @@ pub(crate) fn observe_tick(daemon: &Daemon, frame: &mut Frame) {
         #[cfg(test)]
         let bench_seat = bench::seat_begin();
         observe_seat(&daemon.activity, s, frame, grammars(), now, now_epoch, &mut stats);
+        publish_turn_events_at(daemon, s, now);
         #[cfg(test)]
         bench::seat_end(s.id, bench_seat);
     }
@@ -1448,6 +1453,11 @@ fn unknown_wire(reason: &str) -> Value {
 /// `surface.list` per-surface `display_activity`. Reads the cached record only; re-validates identity
 /// and view revisions around the snapshot and enforces the lease at `now` (R3-1 / R3-4).
 pub(crate) fn wire(daemon: &Daemon, s: &Surface) -> Value {
+    wire_for(daemon, s, daemon.started_instant.elapsed().as_secs_f64())
+}
+
+/// [`wire`] at a given monotonic `now` (the observer tick passes its own clock; tests inject one).
+fn wire_for(daemon: &Daemon, s: &Surface, now: f64) -> Value {
     let store = &daemon.activity;
     if store.nonce.is_none() {
         return unknown_wire("observer unavailable");
@@ -1455,7 +1465,6 @@ pub(crate) fn wire(daemon: &Daemon, s: &Surface) -> Value {
     if s.exited.load(Ordering::Relaxed) || s.agent_exit_notified.load(Ordering::Relaxed) {
         return unknown_wire(Invalid::Exited.as_str());
     }
-    let now = daemon.started_instant.elapsed().as_secs_f64();
     wire_at(store, s, now, &Params::LOCKED)
 }
 
@@ -1518,24 +1527,68 @@ pub(crate) fn stats_wire(daemon: &Daemon) -> Value {
 
 // ---------------------------------------------------------------------------------------------
 // Item 2 (0.15.4) - `turn_running`: the display observer's verdict as a three-valued fact.
-// RED STUBS: the bodies below are placeholders so the pins compile and fail for the production reason (feature absent).
+// It is an OBSERVATION of the seat's screen (`turn_source: "screen"`), never a report by the seat, and it drives nothing
+// operational (same rule as the rest of this module). Delays are the observer's: Working appears after the dwell
+// (>= 4 samples over >= 3 s), the first idle frame ends it, a transient failure can hold it for at most the 6 s lease.
 // ---------------------------------------------------------------------------------------------
 
-/// `working` / `waiting_for_input` -> Some(true) (inside a turn), `waiting` -> Some(false), anything else -> None (cannot know).
-pub(crate) fn turn_of_state(_state: &str) -> Option<bool> {
-    None
+/// `working` / `waiting_for_input` -> Some(true) (inside a turn: a decision panel is a turn waiting for the owner),
+/// `waiting` -> Some(false) (resting at the composer), anything else -> None (cannot know).
+pub(crate) fn turn_of_state(state: &str) -> Option<bool> {
+    match state {
+        "working" | "waiting_for_input" => Some(true),
+        "waiting" => Some(false),
+        _ => None,
+    }
 }
 
 /// (`turn_running`, `turn_source`) of one seat from its `display_activity` wire value: (true|false|null, "screen"|null).
-pub(crate) fn turn_wire(_display_activity: &Value) -> (Value, Value) {
-    (Value::Null, Value::Null)
+/// A family with no grammar (gemini/agy) and every Unknown reading give (null, null): never a guess.
+pub(crate) fn turn_wire(display_activity: &Value) -> (Value, Value) {
+    match display_activity.get("state").and_then(Value::as_str).and_then(turn_of_state) {
+        Some(running) => (json!(running), json!("screen")),
+        None => (Value::Null, Value::Null),
+    }
 }
 
 /// Pure edge rule. `known` = last known turn state of the seat, `cur` = the state now. Returns the new `known` and the
-/// event to publish (`turn.started` / `turn.ended`); a drop to unknown keeps `known` and publishes nothing.
-pub(crate) fn turn_edge(known: Option<bool>, _cur: Option<bool>) -> (Option<bool>, Option<&'static str>) {
-    (known, None)
+/// event to publish. A drop to unknown keeps `known` and publishes nothing; first sight at rest is not an end.
+pub(crate) fn turn_edge(known: Option<bool>, cur: Option<bool>) -> (Option<bool>, Option<&'static str>) {
+    match (known, cur) {
+        (_, None) => (known, None),
+        (Some(true), Some(false)) => (Some(false), Some("turn.ended")),
+        (None | Some(false), Some(true)) => (Some(true), Some("turn.started")),
+        (_, Some(now)) => (Some(now), None),
+    }
 }
 
-/// Publishes `turn.started` / `turn.ended` for one seat when its known turn state changed.
-pub(crate) fn publish_turn_events_at(_daemon: &Daemon, _s: &Surface, _now: f64) {}
+/// Publishes `turn.started` / `turn.ended` for one seat when its known turn state changed. Called by the observer tick
+/// right after the seat's observation, with the tick's own clock. The bus lock is not held while the record is updated.
+pub(crate) fn publish_turn_events_at(daemon: &Daemon, s: &Surface, now: f64) {
+    let w = wire_for(daemon, s, now);
+    let cur = w.get("state").and_then(Value::as_str).and_then(turn_of_state);
+    let edge = {
+        let mut records = daemon.activity.records.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(rec) = records.get_mut(&s.id) else { return };
+        let from = rec.turn_known;
+        let (known, event) = turn_edge(from, cur);
+        rec.turn_known = known;
+        event.map(|name| (name, from))
+    };
+    let Some((name, from)) = edge else { return };
+    let role = s.role.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    daemon.bus.publish(
+        name,
+        "agent",
+        Some(s.id),
+        json!({
+            "surface_ref": cys::surface_ref(s.id),
+            "role": role,
+            "family": w["family"],
+            "source": "screen",
+            "state": w["state"],
+            "reason": w["reason"],
+            "from": match from { None => "unknown", Some(true) => "working", Some(false) => "waiting" },
+        }),
+    );
+}
