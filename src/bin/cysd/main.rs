@@ -10065,3 +10065,7 @@ mod lane_pack_mismatch_log_tests {
 // 0.15.3 AUTOINSTALL-B FIX2 F2 - surface.send_text_to_idle_shell with the proof inside the pane writer (test-only module).
 #[cfg(all(test, unix))]
 mod idle_shell_tests;
+
+// 0.15.4 item 3 - feed kind `owner-need` (this seat needs the owner): daemon contract pins (test-only module; the end-of-file convention is the one above).
+#[cfg(test)]
+mod owner_need_tests;

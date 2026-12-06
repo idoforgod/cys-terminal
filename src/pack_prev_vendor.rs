@@ -16,7 +16,7 @@
 // unchanged      : 343   (identical in every tag they appeared in -> no row needed:
 //                  an unedited copy already equals the embed and Arm 1 matches before the table)
 // absent         : 0   (new in this release - no previous vendor content exists)
-// generated from : 3f71545d8f48906bdff6fe17d973a41a85e926a8
+// generated from : 78c80a5b45f566c827922d69b27297b1fea920da
 
 /// `(rel, &[sha256 of that path's content in each prior release where it differed])`.
 /// Sorted by `rel`; [`prev_vendor_hashes`] relies on that for a binary search.

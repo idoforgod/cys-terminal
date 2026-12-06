@@ -496,6 +496,13 @@ enum Command {
         #[arg(long)]
         purpose_file: Option<std::path::PathBuf>,
     },
+    /// 오너 호출(0.15.4) — 대표(master 자리)가 오너의 결정이 필요하고 더 나아갈 수 없을 때 '오너가 필요합니다' 기록 1건을 연다.
+    /// 앱과 제어 센터가 이 기록을 보여 준다(읽기 전용). 열 수 있는 것은 master 자리(본부 대표·부서장)뿐이고, 닫는 것도 연 자리
+    /// (`close --answered|--withdrawn`)뿐이다(데몬이 잠근다 — 사고 방지 층). 열기·닫기는 디스크에 적힌 뒤에만 성공으로 답한다.
+    OwnerNeed {
+        #[command(subcommand)]
+        action: OwnerNeedAction,
+    },
     /// ★(B-360 R3) The single sender of a kept-pane notice for a caller that deferred it (`CYS_KEPT_PANE_NOTICE=caller`):
     /// ONE queued `[kept-pane]` notice to master, optionally with the ready-marker withheld clause. Exit 0 queued ·
     /// 3 not sent (reason on stderr) · 2 bad input. Never autostarts a daemon. Internal (javis_bootstrap; hidden).
@@ -3446,6 +3453,34 @@ enum ScheduleAction {
     Remove { id: String },
     /// Fire a job immediately (verification; does not affect the schedule)
     RunNow { id: String },
+}
+
+/// 0.15.4 item 3 — `cys owner-need`: "this seat needs the owner" records (feed kind `owner-need`; rules in lib `cys::owner_need`).
+#[derive(Subcommand)]
+enum OwnerNeedAction {
+    /// Open ONE record: what the owner must decide - one line, 200 characters at most (master seats only)
+    Open {
+        /// the one line
+        line: String,
+    },
+    /// List the records still waiting for the owner (--all adds the closed ones; --json prints one JSON array)
+    List {
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Close one of this seat's records: the owner answered it, or you withdraw it
+    #[command(group(clap::ArgGroup::new("how").required(true).multiple(false).args(["answered", "withdrawn"])))]
+    Close {
+        id: String,
+        /// the owner answered
+        #[arg(long)]
+        answered: bool,
+        /// no longer needed
+        #[arg(long)]
+        withdrawn: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -7488,6 +7523,7 @@ fn run(command: Command) -> i32 {
         Command::TeamPropose { name, purpose, purpose_file } => {
             return run_team_propose(&name, purpose, purpose_file)
         }
+        Command::OwnerNeed { action } => return run_owner_need(action),
         Command::TeamToken { action } => return run_team_token(action),
 
         Command::Learn { topic, status } => {
@@ -7691,6 +7727,101 @@ fn run_feed(action: FeedAction) -> i32 {
         Err(e) => {
             eprintln!("error: {e}");
             1
+        }
+    }
+}
+
+/// 0.15.4 item 3 — `cys owner-need open|list|close`. Every decision is the daemon's (who may open, how many, who may close);
+/// this only carries the words and turns the list into rows (`cys::owner_need::list_rows`). Exit: 0 done · 2 bad input ·
+/// 3 refused by the daemon (its reason on stderr) · 4 the daemon is older than 0.15.4 (nothing was posted).
+fn run_owner_need(action: OwnerNeedAction) -> i32 {
+    match action {
+        OwnerNeedAction::Open { line } => {
+            let line = match cys::owner_need::validate_line(&line) {
+                Ok(l) => l,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return 2;
+                }
+            };
+            // CUT R3 (codex F5): ask the daemon FIRST. A daemon older than 0.15.4 does not know the owner-need lock (it answers "unknown
+            // method" to this probe): nothing is posted to it - the old post-then-withdraw fallback is gone.
+            match request("owner_need.gate", json!({})) {
+                Ok(r) if cys::owner_need::gate_ok(&r) => {}
+                _ => {
+                    eprintln!("error: 이 데몬은 오너 호출 잠금을 모르는 구버전이다 — nothing was posted(아무것도 올리지 않았다). 앱을 다시 시작해 데몬을 갱신한 뒤 다시 열어라");
+                    return 4;
+                }
+            }
+            let sid = cys::env_compat(ENV_SURFACE_ID).and_then(|s| parse_surface_ref(&s));
+            match request(
+                "feed.push",
+                json!({"kind": cys::owner_need::KIND, "title": line, "body": line, "surface_id": sid, "wait": false, "tier": "d"}),
+            ) {
+                Ok(r) if cys::owner_need::gate_ok(&r) => {
+                    println!("{}", r["request_id"].as_str().unwrap_or("?"));
+                    if r["existing"].as_bool() == Some(true) {
+                        println!("이미 같은 호출이 오너를 기다리고 있습니다(새로 만들지 않았습니다).");
+                    } else {
+                        println!("오너 호출을 열었습니다. 앱과 제어 센터에 '오너가 필요합니다'로 보입니다. 기다리지 말고 하던 일을 정리하세요.");
+                    }
+                    println!("오너가 대화에서 답하면 연 자리가 닫으세요: cys owner-need close <id> --answered  (더 이상 필요 없으면 --withdrawn)");
+                    0
+                }
+                Ok(_) => {
+                    eprintln!("error: 데몬의 답에 오너 호출 표지가 없다 — 목록으로 확인하라: cys owner-need list");
+                    4
+                }
+                Err(e) => {
+                    eprintln!("error: 오너 호출이 거부됐다: {e}");
+                    3
+                }
+            }
+        }
+        OwnerNeedAction::List { all, json } => {
+            let mut params = json!({"kind": cys::owner_need::KIND});
+            if !all {
+                params["status"] = json!("pending");
+            }
+            match request("feed.list", params) {
+                Ok(r) => {
+                    let rows = cys::owner_need::list_rows(&r, all);
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&Value::Array(rows)).unwrap_or_else(|_| "[]".into()));
+                    } else if rows.is_empty() {
+                        println!("(no owner-need records)");
+                    } else {
+                        for row in rows {
+                            println!(
+                                "{}\t[{}]\t{}\t{}\t{}",
+                                row["request_id"].as_str().unwrap_or("?"),
+                                row["status"].as_str().unwrap_or("?"),
+                                row["role"].as_str().unwrap_or("?"),
+                                row["since"].as_f64().map_or("?".to_string(), |t| format!("{t:.0}")),
+                                row["line"].as_str().unwrap_or(""),
+                            );
+                        }
+                    }
+                    0
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    1
+                }
+            }
+        }
+        OwnerNeedAction::Close { id, answered, withdrawn: _ } => {
+            let decision = if answered { cys::owner_need::ANSWERED } else { cys::owner_need::WITHDRAWN };
+            match request("feed.reply", json!({"request_id": id, "decision": decision})) {
+                Ok(_) => {
+                    println!("OK");
+                    0
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    3
+                }
+            }
         }
     }
 }
@@ -54203,6 +54334,65 @@ mod team_propose_tests {
         for (name, text) in [("cys.rs", prod), ("javis_bootstrap.py", boot)] {
             assert!(!text.contains("확인 창에서만"), "{name}: '확인 창에서만' — 대화 승인 토큰 경로가 생긴 뒤로 사실이 아니다");
         }
+    }
+}
+
+// 0.15.4 item 3 — `cys owner-need open|list|close` surface pins. The daemon contract (who may open / close, limits,
+// the per-seat flag) is measured in cysd `owner_need_tests`; the pure rules live in lib `cys::owner_need`. Here: the
+// surface only - the subcommands exist, are visible in help, and `close` takes exactly one of --answered / --withdrawn.
+#[cfg(test)]
+mod owner_need_cli_tests {
+    use super::*;
+    use clap::CommandFactory as _;
+
+    #[test]
+    fn owner_need_subcommands_parse() {
+        for args in [
+            vec!["cys", "owner-need", "open", "the owner must decide the update window"],
+            vec!["cys", "owner-need", "list"],
+            vec!["cys", "owner-need", "list", "--all", "--json"],
+            vec!["cys", "owner-need", "close", "on-1-1", "--answered"],
+            vec!["cys", "owner-need", "close", "on-1-1", "--withdrawn"],
+        ] {
+            let c = Cli::try_parse_from(args.clone());
+            assert!(c.is_ok(), "{args:?} does not parse: {:?}", c.err().map(|e| e.to_string()));
+        }
+    }
+
+    #[test]
+    fn owner_need_close_takes_exactly_one_of_answered_or_withdrawn() {
+        assert!(Cli::try_parse_from(["cys", "owner-need", "close", "on-1-1"]).is_err(), "close without a reason parsed");
+        assert!(
+            Cli::try_parse_from(["cys", "owner-need", "close", "on-1-1", "--answered", "--withdrawn"]).is_err(),
+            "close with both reasons parsed"
+        );
+        assert!(Cli::try_parse_from(["cys", "owner-need", "open"]).is_err(), "open without a line parsed");
+    }
+
+    /// CUT R3 (codex F5): `open` asks the daemon FIRST (`owner_need.gate`) and posts nothing to an old one - the old post-then-withdraw
+    /// fallback is out (between the old daemon's generic push and the withdraw an unguarded card existed, and the withdraw error was ignored).
+    #[test]
+    fn owner_need_open_asks_the_daemon_first_and_has_no_withdraw_fallback_source_pin() {
+        let src = include_str!("cys.rs");
+        let prod = &src[..src.find("\n#[cfg(test)]\nmod tests {").expect("test module boundary")];
+        let i = prod.find("\nfn run_owner_need(").expect("run_owner_need is gone");
+        let body = &prod[i..i + prod[i..].find("\n}\n").expect("end of run_owner_need")];
+        let open = &body[body.find("OwnerNeedAction::Open").expect("open arm")..body.find("OwnerNeedAction::List").expect("list arm")];
+        let probe = open.find("owner_need.gate").expect("`open` does not probe the daemon first");
+        let post = open.find("\"feed.push\"").expect("`open` no longer posts");
+        assert!(probe < post, "`open` posts before it asks the daemon whether it enforces the kind");
+        assert!(!open.contains("feed.reply"), "`open` still has a post-then-withdraw fallback");
+        assert!(!open.contains("WITHDRAWN"), "`open` still withdraws");
+        assert!(open.contains("nothing was posted"), "the refusal on an old daemon does not say that nothing was posted");
+        assert!(!prod.contains("answered-by-owner"), "cys.rs names the owner's decision word");
+    }
+
+    #[test]
+    fn owner_need_is_visible_in_help() {
+        let cmd = Cli::command();
+        let sub = cmd.get_subcommands().find(|s| s.get_name() == "owner-need");
+        assert!(sub.is_some(), "no `owner-need` subcommand");
+        assert!(!sub.map(|s| s.is_hide_set()).unwrap_or(true), "`owner-need` is hidden from help (a head must find it)");
     }
 }
 

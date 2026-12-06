@@ -31,7 +31,27 @@
 //   같이 고쳐야 한다(샷건 서저리). import 로 단일화.
 import { TEAM_CREATE_KIND } from "./teamproposal";
 
-export type PendingFeedClass = "cycle-verify" | "daemon-detected" | "team-create" | "repair-approval" | "standard";
+// [0.15.4 · item 3] "owner-need" 분류 신설 근거:
+//   대표(master 자리)가 "오너의 결정이 필요하다"고 올린 기록(kind=owner-need)의 일반 Allow/Deny 는 아무것도 승인하지 않는다 —
+//   기록은 연 자리의 `answered`/`withdrawn` 으로만 닫힌다(데몬이 잠근다 · src/owner_need.rs) — 오너 이름으로 닫는 길은 없다(컷 R1).
+//   그래서 Allow/Deny 를 내리고 읽기 전용 카드로 둔다(기만 버튼 금지 — team-create 와 같은 규칙).
+//   ★일부러 OWNER_CARD_FEED_KINDS 에 넣지 않는다: 연 좌석이 사라졌으면 「요청한 좌석이 종료됨」 표지가 붙어야 한다(만료 없음 — 죽은 질문자가 보여야 한다).
+//   kind 리터럴의 정본은 데몬 쪽 `cys::owner_need::KIND` 이고 ownerneed.test.ts 가 이 파일과 그 소스를 대조한다.
+export const OWNER_NEED_KIND = "owner-need";
+
+export type PendingFeedClass = "cycle-verify" | "daemon-detected" | "team-create" | "owner-need" | "repair-approval" | "standard";
+
+/** 데몬이 만든 owner-need 본문(`{"v":1,"role","line"}`)을 읽는다. 읽을 수 없으면 null — 그때 화면은 제목을 그대로 보인다(기록은 사라지지 않는다). */
+export function parseOwnerNeedBody(body: unknown): { role: string; line: string } | null {
+  if (typeof body !== "string") return null;
+  try {
+    const v = JSON.parse(body) as { v?: unknown; role?: unknown; line?: unknown };
+    if (v.v !== 1 || typeof v.role !== "string" || v.role === "" || typeof v.line !== "string" || v.line === "") return null;
+    return { role: v.role, line: v.line };
+  } catch {
+    return null;
+  }
+}
 
 /** 「스스로 해결」(0.15.0) 최종 승인 카드의 kind — 결정은 카드의 [수정 최종 승인] 뒤 데몬이 띄운 운영체제 본인 확인만 한다.
  *  일반 Allow 가 없고, 팔레트 'feed 승인'("standard" 만)에서 빠지며, 끝난 좌석 표지도 붙지 않는다(OWNER_CARD_FEED_KINDS). */
@@ -47,6 +67,7 @@ export function classifyPendingFeed(i: {
   // 순서가 안전 방향이다(오판이 Allow 를 살리는 쪽으로 나지 않게).
   if (i.kind === "cycle-verify") return "cycle-verify";
   if (i.kind === TEAM_CREATE_KIND) return "team-create";
+  if (i.kind === OWNER_NEED_KIND) return "owner-need";
   if (i.kind === REPAIR_APPROVAL_KIND) return "repair-approval";
   if (i.kind === "approval" && (i.daemon_issued ?? i.request_id.startsWith("daemon-")))
     return "daemon-detected";
@@ -89,8 +110,11 @@ export function isNoticeFeedKind(kind: unknown): boolean {
 
 export const FEED_TOAST_NOTICE_TITLE = "ℹ 알림";
 export const FEED_TOAST_APPROVAL_TITLE = "📥 승인 요청";
+/** [0.15.4 · item 3] 대표가 오너의 결정을 기다리는 기록(owner-need)은 승인 요청이 아니다 — 토스트 제목이 '승인 요청'이라고 말하지 않는다. */
+export const FEED_TOAST_OWNER_NEED_TITLE = "대표가 오너의 결정을 기다립니다";
 
 export function feedCreatedToastTitle(kind: unknown): string {
+  if (kind === OWNER_NEED_KIND) return FEED_TOAST_OWNER_NEED_TITLE;
   return isNoticeFeedKind(kind) ? FEED_TOAST_NOTICE_TITLE : FEED_TOAST_APPROVAL_TITLE;
 }
 
