@@ -4,7 +4,15 @@
 // (cycle-verify, team-create, repair-approval). RED on the tree before the feature: the kind falls into "standard".
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
-import { classifyPendingFeed, isEndedSeatRequest, isOwnerCardKind } from "./feedclass";
+import {
+  classifyPendingFeed,
+  feedCreatedToastTitle,
+  FEED_TOAST_APPROVAL_TITLE,
+  isEndedSeatRequest,
+  isOwnerCardKind,
+  OWNER_NEED_KIND,
+  parseOwnerNeedBody,
+} from "./feedclass";
 
 const main = readFileSync(new URL("./main.ts", import.meta.url), "utf-8");
 
@@ -28,16 +36,40 @@ describe("owner-need — no deceptive Allow/Deny", () => {
     ).toBe(true);
   });
 
-  test("main.ts draws a card for the class (one [확인], no Allow/Deny) and a toast that does not say 'approval request'", () => {
+  test("main.ts draws a card for the class: one [확인] that closes as answered-by-owner, no Allow/Deny", () => {
     expect(main).toContain('classifyPendingFeed(item) === "owner-need"');
     const at = main.indexOf('classifyPendingFeed(item) === "owner-need"');
-    const card = main.slice(at, at + 3200);
+    // the card is the branch up to the next `else if (item.status === "pending"` (the generic Allow/Deny branch follows it)
+    const end = main.indexOf('} else if (item.status === "pending"', at + 10);
+    expect(end).toBeGreaterThan(at);
+    const card = main.slice(at, end);
     expect(card).toContain("answered-by-owner");
     expect(card).not.toContain('"Allow"');
     expect(card).not.toContain('"Deny"');
-    const created = main.indexOf('if (name === "feed.item.created") {');
-    expect(created).toBeGreaterThan(0);
-    const toastBranch = main.slice(created, main.indexOf("refreshFeed();", created));
-    expect(toastBranch).toContain("OWNER_NEED_KIND");
+    expect(card).not.toContain("allow");
+  });
+
+  test("the 'created' toast does not call it an approval request (the title comes from feedCreatedToastTitle; onDaemonEvent is untouched)", () => {
+    const title = feedCreatedToastTitle("owner-need");
+    expect(title).not.toBe(FEED_TOAST_APPROVAL_TITLE);
+    expect(title).toContain("오너");
+    expect(feedCreatedToastTitle("permission")).toBe(FEED_TOAST_APPROVAL_TITLE);
+  });
+});
+
+describe("owner-need — kind literal and body reader", () => {
+  test("the kind literal is the daemon's (src/owner_need.rs is the one definition)", () => {
+    const rust = readFileSync(new URL("../../src/owner_need.rs", import.meta.url), "utf-8");
+    expect(rust).toContain(`pub const KIND: &str = "${OWNER_NEED_KIND}";`);
+    expect(rust).toContain("pub const ANSWERED_BY_OWNER: &str = \"answered-by-owner\";");
+  });
+
+  test("parseOwnerNeedBody reads the daemon-built body and refuses anything else", () => {
+    expect(parseOwnerNeedBody('{"v":1,"role":"master","line":"decide the window"}')).toEqual({ role: "master", line: "decide the window" });
+    for (const bad of ["", "not json", '{"v":2,"role":"master","line":"x"}', '{"v":1,"role":"","line":"x"}', '{"v":1,"role":"master","line":""}', "[]", "null"]) {
+      expect(parseOwnerNeedBody(bad)).toBeNull();
+    }
+    expect(parseOwnerNeedBody(undefined)).toBeNull();
+    expect(parseOwnerNeedBody(42)).toBeNull();
   });
 });

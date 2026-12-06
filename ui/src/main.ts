@@ -47,6 +47,7 @@ import {
 } from "./drainverify";
 import {
   classifyPendingFeed,
+  parseOwnerNeedBody,
   CYCLE_VERIFY_NOTE,
   CYCLE_VERIFY_DISMISS_TITLE,
   feedCreatedToastTitle,
@@ -7699,6 +7700,35 @@ async function refreshFeed(followUp = false) { // followUp = 밀린 승인 목�
         }
       });
       actions.append(openBtn, noBtn);
+      el.append(note, actions);
+    } else if (item.status === "pending" && classifyPendingFeed(item) === "owner-need") {
+      // ★0.15.4 item 3 — "오너가 필요합니다": 대표가 오너의 결정을 기다리는 기록. 일반 Allow/Deny 를 두지 않는다(아무것도 승인하지 않는 기만 버튼 ·
+      //  근거는 feedclass.ts). 닫는 길은 둘: 오너가 대화에서 답하면 연 대표가 닫고, 화면에서 직접 닫으려면 이 [확인](decision=answered-by-owner).
+      const need = parseOwnerNeedBody(item.body);
+      body.textContent = need ? need.line : item.title;
+      const note = document.createElement("div");
+      note.className = "fi-meta";
+      note.textContent = need
+        ? `${need.role === "master" ? "대표" : need.role}가 오너의 결정을 기다립니다 — 대화에서 답하시면 대표가 닫습니다. 직접 닫으시려면 [확인].`
+        : "대표가 오너의 결정을 기다립니다(기록 형식을 읽지 못해 제목을 그대로 보입니다) — [확인]으로 닫을 수 있습니다.";
+      const actions = document.createElement("div");
+      actions.className = "fi-actions";
+      const ok = document.createElement("button");
+      ok.textContent = NOTICE_CONFIRM_LABEL;
+      ok.title = "이 호출을 확인했습니다 — 목록에서 닫습니다(승인이 아닙니다).";
+      ok.addEventListener("click", async () => {
+        ok.disabled = true;
+        try {
+          await invoke("feed_reply", { requestId: item.request_id, decision: "answered-by-owner", socket: sock }); // 부서 항목은 그 부서 소켓으로(C2)
+          toast("feed", "오너 호출을 닫았습니다", item.title);
+        } catch (e) {
+          toast("health", "오너 호출 닫기 실패", feedReplyErrorText(e));
+        } finally {
+          refreshFeed();
+          refreshSidebarStatus();
+        }
+      });
+      actions.append(ok);
       el.append(note, actions);
     } else if (item.status === "pending" && isConfirmableNotice(item)) {
       // ★0.14.44 C3 — 정보성 알림(기다리는 연결 없음)에는 Allow·Deny 대신 「확인」 하나(`dismissed`) — 알림에 승인 단추가 달려 있으면 초보가 무엇을 승인하는지 알 수 없다.
