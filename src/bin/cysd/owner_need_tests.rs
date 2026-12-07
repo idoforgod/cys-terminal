@@ -364,15 +364,16 @@ fn owner_need_flag_is_in_org_status_and_surface_list_bound_by_role() {
     }
 }
 
-/// The golden key set of an `org.status` seat row on 0.15.3 / 0.15.4-before-item-3 (42 keys), measured from the source of the
-/// row builder (the 41 keys of its literal + `created_by`, set after it). Item 3 adds exactly one key: `needs_owner`.
-const ORG_STATUS_SEAT_KEYS_BEFORE: [&str; 42] = [
+/// The golden key set of an `org.status` seat row on the merged 0.15.4 tree BEFORE item 3's key (45 keys): the 42 keys of 0.15.3,
+/// measured from the source of the row builder (the 41 keys of its literal + `created_by`, set after it), plus item 2's three
+/// additive keys (`display_activity`, `turn_running`, `turn_source`, set right after `created_by`). Item 3 adds exactly one key: `needs_owner`.
+const ORG_STATUS_SEAT_KEYS_BEFORE: [&str; 45] = [
     "surface_id", "surface_ref", "role", "title", "cwd", "live_cwd", "effective_cwd", "cwd_source", "idle_source", "exited",
     "idle_secs", "queue_depth", "queue_paused", "writer_claim", "queue_blocked_by", "queue_blocked_since", "queue_remedy_code",
     "pending_input_bytes", "pending_input_human_bytes", "input_paste_open", "agent", "agent_alive", "seat", "seat_agent",
     "status", "awakened_at", "directive_verified", "registered_session_id", "ack_nonce_ok", "ack_source",
     "boot_nonce_generation", "alt_screen", "gate_pending", "cwd_blocked", "usage", "ctx_guard", "account", "line_count",
-    "created_at", "parser_panics", "last_parser_panic", "created_by",
+    "created_at", "parser_panics", "last_parser_panic", "created_by", "display_activity", "turn_running", "turn_source",
 ];
 
 #[test]

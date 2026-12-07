@@ -2201,8 +2201,10 @@ mod turn_tests {
         let row = row_of(&f, &s);
         let golden: BTreeSet<&str> = GOLDEN_ROW_KEYS.iter().copied().collect();
         let extra: BTreeSet<&str> = row.as_object().expect("row").keys().map(String::as_str).filter(|k| !golden.contains(k)).collect();
-        let want: BTreeSet<&str> = NEW_ROW_KEYS.iter().copied().collect();
-        assert_eq!(extra, want, "additive only: exactly the three new keys");
+        // On the merged 0.15.4 tree the row also carries item 3's `needs_owner` (set after these keys, handlers.rs org.status arm):
+        // the three turn keys plus that one, and nothing else.
+        let want: BTreeSet<&str> = NEW_ROW_KEYS.iter().copied().chain(["needs_owner"]).collect();
+        assert_eq!(extra, want, "additive only: exactly the three new turn keys (+ item 3's needs_owner)");
     }
 
     #[test]
