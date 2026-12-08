@@ -36137,7 +36137,8 @@ mod tests {
     /// cso·reviewer에는 포함되지 않는다. 단일-directive-per-role을 깨지 않고 RSI만 추가 주입함을
     /// 실측한다(추측 금지 — compose_directive 실출력에서 §1~§6 마커 존재/부재 검증).
     /// ★S1-SUPERVISOR 19b S6 (RULING-S1-SUPERVISOR-03 (c2) BAR 1): the command a launch builds for role overseer carries
-    /// `--model claude-haiku-5-5` (agents.json `_role_args`); every other role's command is the adapter's own; the agent
+    /// `--model claude-haiku-5-5` (agents.json `_role_args`), the cso's too (P15, owner's absolute rule 9); every other
+    /// role's command is the adapter's own unless its own entry says otherwise; the agent
     /// NAME stays "claude" (a "claude-haiku" name would break 22 claude-only sites - MEASURE-S6-claude-name-census.md).
     #[test]
     fn launch_cmd_for_overseer_carries_the_haiku_model_and_other_roles_do_not() {
@@ -36183,7 +36184,8 @@ mod tests {
             assert_eq!(got[0].as_deref(), Ok(haiku.as_str()), "{name}: overseer");
             assert_eq!(got[1].as_deref(), Ok(haiku.as_str()), "{name}: overseer-2");
             for (i, r) in ["worker", "master", "cso", "reviewer-codex"].iter().enumerate() {
-                let want = if name == "a worker entry too" && *r == "worker" { haiku.as_str() } else { base };
+                let own = (name == "a worker entry too" && *r == "worker") || (name == "embedded _role_args" && *r == "cso");
+                let want = if own { haiku.as_str() } else { base };
                 assert_eq!(got[2 + i].as_deref(), Ok(want), "{name}: role {r}");
             }
             let e = got[6].as_ref().expect_err("an overseer on the gemini adapter must refuse");
@@ -36378,6 +36380,19 @@ mod tests {
         let once = without_model_options("claude --a --model x --b --model=y", 1, false);
         assert_eq!(once, "claude --a --b");
         assert_eq!(without_model_options(&once, 1, false), once, "idempotent");
+    }
+
+    /// P15 S3: the vendor table pins the CSO - a pack whose agents.json predates the entry (no `_role_args`) gets it from the
+    /// built-in table, on a lane that names its own model too; every other role keeps the lane's line.
+    #[test]
+    fn p15_s3_the_vendor_table_pins_the_cso() {
+        let embedded = embedded_agents_json().expect("embedded agents.json");
+        assert_eq!(embedded["_role_args"]["cso"], json!({"claude": "--model claude-haiku-5-5"}));
+        for lane in ["claude --dangerously-skip-permissions", "claude --dangerously-skip-permissions --model claude-opus-5-5"] {
+            let got = p15_with_agents(&json!({"claude": {"cmd": lane}}), |build| [build("cso", "claude"), build("worker", "claude")]);
+            assert_eq!(got[0].as_deref(), Ok("claude --model claude-haiku-5-5 --dangerously-skip-permissions"), "{lane}");
+            assert_eq!(got[1].as_deref(), Ok(lane), "{lane}");
+        }
     }
 
     /// ★S1-SUPERVISOR 19b S6 BAR 1, per caller: every launch / relaunch types the command launch_cmd_for built -
@@ -36578,7 +36593,7 @@ mod tests {
     /// ★S1-WIRING-MGRLOOP (RULING-S1-WIRING-MGRLOOP-01 (2)(4)): a launch of role mgrloop-run* puts claude's tool walls FIRST
     /// (agents.json `_role_args` "mgrloop-run", the embedded table when the disk file has none), keeps the adapter's own words
     /// (its model = the head's model) and REFUSES on another adapter, a table without the entry, an entry without a wall, or an
-    /// adapter word later on the line that would undo a wall. Every other role's command is unchanged.
+    /// adapter word later on the line that would undo a wall. Every other role's command is unchanged, the cso's model apart.
     #[test]
     fn launch_cmd_for_mgrloop_run_puts_the_tool_walls_first_or_refuses() {
         let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -36633,7 +36648,13 @@ mod tests {
             assert!(got.is_err(), "the adapter word `{w}` would undo a wall, yet: {got:?}");
         }
         for (r, got) in &others {
-            assert_eq!(got.as_deref(), Ok("claude --dangerously-skip-permissions --model opus --effort xhigh"), "role {r} changed");
+            // P15: the CSO alone gets its own model in place of the lane's (owner's absolute rule 9).
+            let want = if *r == "cso" {
+                "claude --model claude-haiku-5-5 --dangerously-skip-permissions --effort xhigh"
+            } else {
+                "claude --dangerously-skip-permissions --model opus --effort xhigh"
+            };
+            assert_eq!(got.as_deref(), Ok(want), "role {r}");
         }
         assert_eq!(worker_gemini.as_deref(), Ok("agy"), "a worker on gemini changed");
     }
