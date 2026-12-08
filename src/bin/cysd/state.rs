@@ -15148,6 +15148,58 @@ mod u10_feed_restart_tests {
         cleanup(&td, &sock);
     }
 
+    #[test]
+    fn feed_restart_keeps_acknowledged_rows_after_every_tail_cut() {
+        let (td, sock) = scratch_sock("tail-cuts");
+        let initial = Daemon::new(sock.clone());
+        drop(initial);
+        let feed = state_dir(&sock).join("feed.jsonl");
+        let now = now_epoch();
+        let mut answered = item("answered", "permission", "resolved", now);
+        answered.decision = Some("allow".into());
+        let pending = item("pending", "permission", "pending", now + 1.0);
+        let next = item("next", "permission", "pending", now + 3.0);
+        let prefix = format!(
+            " {}\n{}\n",
+            serde_json::to_string(&answered).unwrap(),
+            serde_json::to_string(&pending).unwrap()
+        );
+        let mut counts = Vec::new();
+        for body in ["ascii", "한글"] {
+            let mut torn = item("torn", "permission", "pending", now + 2.0);
+            torn.body = body.into();
+            let row = serde_json::to_vec(&torn).unwrap();
+            let (mut lost, mut prior_changed, mut fragment_became_row) = (0, 0, 0);
+            for cut in 0..=row.len() {
+                let daemon = Daemon::new(sock.clone());
+                let mut before = prefix.as_bytes().to_vec();
+                before.extend_from_slice(&row[..cut]);
+                std::fs::write(&feed, &before).unwrap();
+                daemon.try_persist_feed_item(&next).expect("append acknowledged");
+                drop(daemon);
+                let restarted = Daemon::new(sock.clone());
+                let items = restarted.feed_items.lock().unwrap();
+                if !items.iter().any(|i| i.request_id == "next" && i.status == "pending") {
+                    lost += 1;
+                }
+                if !items.iter().any(|i| i.request_id == "answered" && i.status == "resolved"
+                    && i.decision.as_deref() == Some("allow"))
+                    || !items.iter().any(|i| i.request_id == "pending" && i.status == "pending")
+                    || !std::fs::read(&feed).unwrap().starts_with(&before)
+                {
+                    prior_changed += 1;
+                }
+                if items.iter().any(|i| i.request_id == "torn") != (cut == row.len()) {
+                    fragment_became_row += 1;
+                }
+            }
+            eprintln!("feed tail {body}: cuts={} next_lost={lost} prior_changed={prior_changed} fragment_mismatch={fragment_became_row}", row.len() + 1);
+            counts.push((lost, prior_changed, fragment_became_row));
+        }
+        cleanup(&td, &sock);
+        assert_eq!(counts, [(0, 0, 0), (0, 0, 0)]);
+    }
+
     /// 순수부 계약 — 결정 테이블 + 멱등 + TTL 0 = 끔.
     #[test]
     fn u10_reconcile_decision_table() {
