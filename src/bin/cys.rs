@@ -35970,7 +35970,7 @@ mod tests {
     fn launch_cmd_for_overseer_carries_the_haiku_model_and_other_roles_do_not() {
         // ★19b FIX 1 V1 (codex M1 + gemini major 3): Haiku is a RULE for role overseer*, not a default - every launch /
         //   relaunch builder (launch_cmd_for) REFUSES unless the typed command carries exactly one `--model claude-haiku-5-5`
-        //   on the claude adapter; only overseer* consults `_role_args` (a worker entry does not change the worker).
+        //   on the claude adapter. P15: every other role gets its own `_role_args` entry too (a worker entry changes the worker).
         let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let td = std::env::temp_dir().join(format!("cys-role-args-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&td);
@@ -36010,7 +36010,8 @@ mod tests {
             assert_eq!(got[0].as_deref(), Ok(haiku.as_str()), "{name}: overseer");
             assert_eq!(got[1].as_deref(), Ok(haiku.as_str()), "{name}: overseer-2");
             for (i, r) in ["worker", "master", "cso", "reviewer-codex"].iter().enumerate() {
-                assert_eq!(got[2 + i].as_deref(), Ok(base), "{name}: role {r} must not get a role argument");
+                let want = if name == "a worker entry too" && *r == "worker" { haiku.as_str() } else { base };
+                assert_eq!(got[2 + i].as_deref(), Ok(want), "{name}: role {r}");
             }
             let e = got[6].as_ref().expect_err("an overseer on the gemini adapter must refuse");
             assert!(e.contains("claude-haiku-5-5") && e.contains("gemini"), "{name}: {e}");
@@ -36025,6 +36026,94 @@ mod tests {
             }
             assert_eq!(got[2].as_deref(), Ok(if name.contains("own --model") { "claude --dangerously-skip-permissions --model claude-opus-5-5" } else { base }),
                        "{name}: the worker launch is untouched");
+        }
+    }
+
+    /// P15 (owner's absolute rule 9): runs `body` while `doc` is the disk agents.json. `body` gets "the command of (role,
+    /// adapter)": the adapter spec is loaded and launch_cmd_for applied, as boot_agent_on_surface does.
+    fn p15_with_agents<T>(doc: &Value, body: impl FnOnce(&dyn Fn(&str, &str) -> Result<String, String>) -> T) -> T {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let td = std::env::temp_dir().join(format!("cys-p15-args-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&td);
+        std::fs::create_dir_all(&td).unwrap();
+        std::fs::write(td.join("agents.json"), doc.to_string()).unwrap();
+        let saved = std::env::var_os(cys::pack::ENV_PACK_DIR);
+        std::env::set_var(cys::pack::ENV_PACK_DIR, &td);
+        let got = body(&|role: &str, agent: &str| -> Result<String, String> { launch_cmd_for(&load_agent_spec(agent)?, role, agent) });
+        match saved {
+            Some(v) => std::env::set_var(cys::pack::ENV_PACK_DIR, v),
+            None => std::env::remove_var(cys::pack::ENV_PACK_DIR),
+        }
+        let _ = std::fs::remove_dir_all(&td);
+        got
+    }
+
+    /// P15 S1: every role gets its `_role_args` words right after the program word; a role without an entry gets the adapter
+    /// cmd byte for byte (blanks and quoted text as written, as at f470ade4); a non-cso entry never overrides the lane's model.
+    #[test]
+    fn p15_s1_every_role_gets_its_role_argument_and_the_lane_model_stays() {
+        let plain = "FOO=1 claude  --dangerously-skip-permissions --append-system-prompt \"use --model  x\"";
+        let table = json!({"worker": {"claude": "--effort low", "codex": "--search"}, "worker-2": {"claude": "--effort high"},
+                           "reviewer": {"claude": "--model claude-sonnet-4-5 --effort low"}});
+        let doc = json!({"claude": {"cmd": plain}, "codex": {"cmd": "FOO=1 codex --yolo"}, "_role_args": table});
+        let cases = [("worker", "claude"), ("worker-2", "claude"), ("worker", "codex"), ("reviewer-gemini", "claude"),
+                     ("master", "claude"), ("planner", "claude"), ("someone-new", "claude"), ("master", "codex")];
+        let got = p15_with_agents(&doc, |build| cases.map(|(r, a)| build(r, a)));
+        let tail = "  --dangerously-skip-permissions --append-system-prompt \"use --model  x\"";
+        let want = [
+            format!("FOO=1 claude --effort low{tail}"),
+            format!("FOO=1 claude --effort high{tail}"), // the longest role prefix wins
+            "FOO=1 codex --search --yolo".to_string(),
+            format!("FOO=1 claude --model claude-sonnet-4-5 --effort low{tail}"), // quoted text names no model
+            plain.to_string(),
+            plain.to_string(),
+            plain.to_string(),
+            "FOO=1 codex --yolo".to_string(),
+        ];
+        for ((case, got), want) in cases.iter().zip(&got).zip(&want) {
+            assert_eq!(got.as_deref(), Ok(want.as_str()), "{case:?}");
+        }
+        // the lane names its model: the entry's model is left out, its other words stay
+        for lane in ["claude --model claude-opus-5-5 --x", "claude --model=claude-opus-5-5 --x"] {
+            let doc = json!({"claude": {"cmd": lane}, "_role_args": {"reviewer": {"claude": "--model claude-sonnet-4-5 --effort low"},
+                                                                     "worker": {"claude": "--model=claude-sonnet-4-5"}}});
+            let got = p15_with_agents(&doc, |build| [build("reviewer-codex", "claude"), build("worker", "claude")]);
+            assert_eq!(got[0].as_deref(), Ok(format!("claude --effort low{}", &lane[6..]).as_str()), "reviewer on `{lane}`");
+            assert_eq!(got[1].as_deref(), Ok(lane), "worker on `{lane}`");
+        }
+        // a word before claude (`env`) does not take the options
+        let doc = json!({"claude": {"cmd": "env -u NOPE claude --x"}, "_role_args": {"worker": {"claude": "--effort low"}}});
+        let got = p15_with_agents(&doc, |build| build("worker", "claude"));
+        assert_eq!(got.as_deref(), Ok("env -u NOPE claude --effort low --x"));
+    }
+
+    /// P15 S1, the boot path: whatever `_role_args` holds, the seat starts. A missing, malformed or empty entry, an entry that
+    /// is not plain words (nothing from the table adds shell syntax to the line), a claude adapter with no claude word or a
+    /// role nobody knows gives the adapter cmd unchanged.
+    #[test]
+    fn p15_s1_a_missing_malformed_or_unsafe_entry_leaves_the_seat_startable() {
+        let base = "claude --dangerously-skip-permissions";
+        let w = |v: Value| json!({"worker": {"claude": v}});
+        let tables = [
+            Value::Null, json!("junk"), json!([]), json!({}), json!({"worker": "junk"}), w(json!(7)), w(json!(["--x"])),
+            w(json!("")), w(json!(" \t ")), w(json!("--x; true")), w(json!("--x && true")), w(json!("--x $(id)")),
+            w(json!("--x `id`")), w(json!("--x \"q\"")), w(json!("--x 'q'")), w(json!("--x\ntrue")), w(json!("--x # c")),
+            w(json!("--x -- y")), w(json!("=claude")), w(json!("--x ~/y")), w(json!("--x *")),
+        ];
+        for table in tables {
+            let doc = json!({"claude": {"cmd": base}, "_role_args": table});
+            let got = p15_with_agents(&doc, |build| [build("worker", "claude"), build("no-such-role", "claude")]);
+            assert_eq!(got, [Ok(base.to_string()), Ok(base.to_string())], "{table}");
+        }
+        // no `_role_args` key at all, an adapter with no model flag, a wrapper that is not claude, an empty cmd
+        for (cmd, entry) in [(base, None), ("my-agent --go", Some("--effort low")), ("sh -c \"claude --x\"", Some("--effort low")),
+                             ("", Some("--effort low"))] {
+            let mut doc = json!({"claude": {"cmd": cmd}, "agy": {"cmd": "agy --y"}});
+            if let Some(e) = entry {
+                doc["_role_args"] = w(json!(e));
+            }
+            let got = p15_with_agents(&doc, |build| [build("worker", "claude"), build("worker", "agy")]);
+            assert_eq!(got, [Ok(cmd.to_string()), Ok("agy --y".to_string())], "{cmd}");
         }
     }
 
