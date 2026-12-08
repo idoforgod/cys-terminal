@@ -15741,15 +15741,15 @@ fn trust_prompt_hit(
 /// `--model OVERSEER_MODEL` / `--model=OVERSEER_MODEL`: an empty / other-model `_role_args`, a non-claude adapter or an adapter
 /// cmd with its own --model is a refusal with the reason, never a silent plain or Opus launch. Role mgrloop-run* goes to
 /// mgrloop_run_launch_cmd (S1-WIRING-MGRLOOP: its tool walls first, or a refusal). P15: every other role gets its role
-/// arguments after the program word and never a refusal (role_args_cmd). The runtime guard (javis_overseer.py M1) stays the
-/// second layer.
+/// arguments after the program word and never a refusal (role_args_cmd), and a cso* seat its one model (pin_cso_model, owner's
+/// absolute rule 9). The runtime guard (javis_overseer.py M1) stays the second layer.
 fn launch_cmd_for(spec: &Value, role: &str, agent: &str) -> Result<String, String> {
     let cmd = spec["cmd"].as_str().ok_or("agent cmd missing")?;
     if role.starts_with(MGRLOOP_RUN_ROLE) {
         return mgrloop_run_launch_cmd(cmd, role, agent);
     }
     if !role.starts_with("overseer") {
-        return Ok(role_args_cmd(cmd, role, agent, cfg!(windows)));
+        return Ok(pin_cso_model(&role_args_cmd(cmd, role, agent, cfg!(windows)), role, agent, cfg!(windows)));
     }
     if agent != "claude" {
         return Err(format!(
@@ -15795,7 +15795,7 @@ fn launch_words(cmd: &str, windows: bool) -> Vec<std::ops::Range<usize>> {
             }
         } else if matches!(c, '\'' | '"' | '`') {
             quote = Some(c);
-        } else if (c == '(' || c == '{') && previous == '$' {
+        } else if (c == '(' && (previous == '$' || !closers.is_empty())) || (c == '{' && previous == '$') {
             closers.push(if c == '(' { ')' } else { '}' });
         } else if closers.last() == Some(&c) {
             closers.pop();
@@ -15926,6 +15926,24 @@ fn role_args_cmd(cmd: &str, role: &str, agent: &str, windows: bool) -> String {
         args = without_model_options(&args, 0, windows).trim().to_string();
     }
     with_words_after(cmd, words[at].end, &args)
+}
+
+/// The CSO seat's model (owner's absolute rule 9: every CSO runs Claude Haiku 5.5).
+const CSO_MODEL: &str = "claude-haiku-5-5";
+
+/// P15 S2: a cso* seat's line carries exactly one model option, `--model CSO_MODEL`, as claude's first argument - the lane's
+/// and the role arguments' model and fallback-model options go. Idempotent: boot applies it again after the resume suffix.
+/// The seat always starts: where claude cannot be named (another adapter, a wrapper) the line stays and stderr says so.
+fn pin_cso_model(cmd: &str, role: &str, agent: &str, windows: bool) -> String {
+    if !role.starts_with("cso") || !role_launch_args(role, agent).is_some_and(|a| names_model(&a, 0, windows)) {
+        return cmd.to_string();
+    }
+    let words = launch_words(cmd, windows);
+    let Some(at) = launch_program_word(cmd, &words, agent, windows).filter(|_| agent == "claude") else {
+        eprintln!("[launch-agent] role={role}: {CSO_MODEL} cannot be set on adapter {agent} - the seat starts on its cmd's model");
+        return cmd.to_string();
+    };
+    with_words_after(&without_model_options(cmd, at + 1, windows), words[at].end, &format!("--model {CSO_MODEL}"))
 }
 
 /// The overseer seat's model (owner's absolute rule (2) "감독관의 모델은 하이쿠 5.5로 한다"; RULING-S1-SUPERVISOR-03).
@@ -18088,6 +18106,8 @@ fn boot_agent_on_surface(
             //   `apply_resume_suffix` 는 왼쪽이라 항상 실행된다(문자열 부착은 무조건 · 하위호환).
             effective_resume = apply_resume_suffix(&mut cmd, resolved.as_deref())
                 && resume_suffix_is_precise(agent, arg, session_id);
+            // P15: the suffix joined after launch_cmd_for - it cannot give the CSO a second model.
+            cmd = pin_cso_model(&cmd, role, agent, cfg!(windows));
         }
     }
     if requested_resume && !effective_resume {
@@ -36327,6 +36347,39 @@ mod tests {
         }
     }
 
+    /// P15: the word split, the program word and the model-option removal for each platform (the callers pass cfg!(windows)).
+    #[test]
+    fn p15_launch_words_program_and_model_options_per_platform() {
+        fn words(cmd: &str, windows: bool) -> Vec<&str> {
+            launch_words(cmd, windows).into_iter().map(|w| &cmd[w]).collect()
+        }
+        assert_eq!(words("a  \t\"b c\" 'd \" e' f\\ g;h&&i 2>j", false),
+                   ["a", "\"b c\"", "'d \" e'", "f\\ g", ";", "h", "&", "&", "i", "2", ">", "j"]);
+        assert_eq!(words("\"a \\\" b\" ${C:-d e} $(f (g) h) i", false), ["\"a \\\" b\"", "${C:-d e}", "$(f (g) h)", "i"]);
+        assert_eq!(words(r"C:\a\ b` c d `e", true), [r"C:\a\", "b` c", "d", "`e"]);
+        assert_eq!(words("", false), Vec::<&str>::new());
+        let program = |cmd: &str, agent: &str, windows: bool| {
+            let w = launch_words(cmd, windows);
+            launch_program_word(cmd, &w, agent, windows).map(|i| cmd[w[i].clone()].to_string())
+        };
+        for (cmd, windows, want) in [
+            (r"C:\tools\claude.exe --x", true, Some(r"C:\tools\claude.exe")),
+            ("& 'C:\\Program Files\\c\\Claude.CMD' --x", true, Some("'C:\\Program Files\\c\\Claude.CMD'")),
+            ("claude.ps1 --x", true, Some("claude.ps1")),
+            ("claude.exe --x", false, None),
+            ("Claude --x", false, None),
+            ("CLAUDE_CONFIG_DIR=/srv/claude my-agent", false, None),
+        ] {
+            assert_eq!(program(cmd, "claude", windows).as_deref(), want, "windows={windows} `{cmd}`");
+        }
+        assert_eq!(program("& 'x' --y", "codex", true).as_deref(), Some("'x'"));
+        assert_eq!(without_model_options(r"claude.exe --model opus --add-dir C:\a\", 1, true), r"claude.exe --add-dir C:\a\");
+        assert_eq!(without_model_options("claude `--model opus --x", 1, true), "claude --x");
+        let once = without_model_options("claude --a --model x --b --model=y", 1, false);
+        assert_eq!(once, "claude --a --b");
+        assert_eq!(without_model_options(&once, 1, false), once, "idempotent");
+    }
+
     /// ★S1-SUPERVISOR 19b S6 BAR 1, per caller: every launch / relaunch types the command launch_cmd_for built -
     /// launch-agent, in-seat restore, node-recover (all through boot_agent_on_surface), restore-fresh (run_restore ->
     /// run_launch_agent_opts) and the phoenix fallback (`cys launch-agent --role <role>`: pinned in the pack's
@@ -36490,6 +36543,9 @@ mod tests {
         let guard = boot.find("overseer_typed_line_refusal(&cmd, &env_pairs)").expect("boot does not check the overseer's typed line");
         assert!(guard < boot.find("render_launch(&cmd").unwrap(), "the typed-line check runs after the line is rendered");
         assert!(refl_fn_body(prod, "launch_cmd_for").contains("overseer_cmd_refusal(&cmd)"), "launch_cmd_for does not prove its command");
+        // P15: boot applies the CSO's model again after the resume suffix and before the line is rendered.
+        let repin = boot.find("cmd = pin_cso_model(&cmd, role, agent").expect("boot does not re-apply the CSO model");
+        assert!(boot.find("apply_resume_suffix(&mut cmd").unwrap() < repin && repin < boot.find("render_launch(&cmd").unwrap());
         assert!(refl_fn_body(prod, "overseer_cmd_refusal").contains("overseer_cmd_refusal_for(cmd, cfg!(windows))"));
         assert!(refl_fn_body(prod, "overseer_typed_line_refusal").contains("overseer_typed_line_refusal_for(cmd, env, cfg!(windows))"));
     }
