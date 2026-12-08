@@ -743,7 +743,8 @@ class Records:
                     sock = expand(raw, s["vars"]) if raw else lane_socket()
                     lane = bool(sock) and os.path.realpath(sock) == own if own else not s.get("socket")
                     self.sends.append({"t": t, "from": role, "to": s.get("to"), "socket": sock or "", "lane": lane,
-                                       "body": body, "src": src, "path": path, "line": line, "end": None})
+                                       "body": body, "src": src, "path": path, "line": line, "end": None,
+                                       "vars": claim_cmd_vars(data["cmd"], s["vars"])})
         self.sends.sort(key=lambda x: x["t"])
 
     def cut(self, role, t0, t1):
@@ -1161,6 +1162,23 @@ class ClaimRecord:
         return self._seen.get(token[:16])
 
 
+CLAIM_CMD_VAR = re.compile(r"""(?<![A-Za-z0-9_$])([A-Za-z_][A-Za-z0-9_]*)=["']?((?:~|/)[^\s"';&|)\\]+)""")
+
+
+def claim_cmd_vars(cmd, assigned=None):
+    """{NAME: absolute path} the sending command sets (E=/x, E="~/x", export E=/x; a value that expands from another one of them
+    or from `assigned` - the preceding assignments cys_sends found - too): what a name like E/REPORT.md in the line meant.
+    Only the command text is read (already in memory): no transcript scan, no stat."""
+    out = {}
+    for m in CLAIM_CMD_VAR.finditer(cmd or ""):
+        out[m.group(1)] = os.path.expanduser(m.group(2).rstrip(".:,"))
+    for k, v in (assigned or {}).items():
+        e = expand(v, out)
+        if e and e.startswith("/"):
+            out.setdefault(k, e)
+    return out
+
+
 def claim_roots():
     """Where a relative name in a line is looked for: the pack and its round/, the home and the shared pack (the sender's
     own cwd is not known to the twin: a name found nowhere is an F2? row for the seat)."""
@@ -1246,7 +1264,8 @@ def claim_named_paths(body, roots, variables=None):
     out.sort(key=lambda x: x[0])
     # a bare file name beside a folder the same line names
     dirs = [p for _, _, _, ex, _ in out for p in ex if os.path.isdir(p)]
-    dirs += [d for d in al.values() if not cloud_managed(d) and os.path.isdir(d)]
+    cdirs = [d for d in al.values() if cloud_managed(d)]       # a variable folder under a cloud root: never stat'd, only counted
+    dirs += [d for d in al.values() if d not in cdirs and os.path.isdir(d)]
     res = []
     for pos, end, t, ex, cloud in out:
         if not ex and not cloud and not t.startswith(("~", "/")):
@@ -1256,11 +1275,13 @@ def claim_named_paths(body, roots, variables=None):
                     cloud = True
                 elif os.path.exists(c):
                     ex.append(c)
+            if not ex and cdirs:
+                cloud = True          # the bare name could be in a folder the read boundary does not open: UNKNOWN, never a finding
         res.append((pos, end, t, ex, cloud))
     return res
 
 
-def claim_verdicts(body, t, record=None, roots=None):
+def claim_verdicts(body, t, record=None, roots=None, variables=None):
     """{token: (verdict, why, kind)} for every hash the line quotes; t = when the line was sent (epoch). kind names the
     reason of a NO_VERDICT: cloud, changed, unbound, unreadable, missing, unresolved (a relative name the twin cannot see),
     ambiguous, undecided. Read-only; nothing here is written or sent."""
@@ -1272,7 +1293,7 @@ def claim_verdicts(body, t, record=None, roots=None):
     if not toks:
         return {}
     roots = list(roots) if roots is not None else claim_roots()
-    named = claim_named_paths(body, roots, record.vars if (record is not None and "$" in body) else None)
+    named = claim_named_paths(body, roots, variables)
     refused, budget = [], [CLAIM_BUDGET]
     # every file the line could mean: the named files, the files of the named folders, the files beside a named file
     cands, seen_c, listed = [], set(), {}
@@ -1341,9 +1362,18 @@ def claim_verdicts(body, t, record=None, roots=None):
         hs = [(pos, tok) for pos, tok in toks if c0 <= pos < c1]
         files = {q for x in ents if c0 <= x[0] < c1 for q in x[3]}
         if len(hs) >= 2 and len(files) >= 2:
-            ok = {r: all(carries(tok, bind(pos, tok, r)[0]) for pos, tok in hs) for r in ("A", "B")}
+            # only a hash that some named file carries decides which order the clause is written in: a stale hash that no
+            # named file carries (benchmark C0102) must not make the pairing of the others ambiguous
+            ok = {r: all(carries(tok, bind(pos, tok, r)[0]) for pos, tok in hs if named_hit.get(tok)) for r in ("A", "B")}
             for pos, tok in hs:
-                reading[tok] = "A" if ok["A"] else ("B" if ok["B"] else "?")
+                if named_hit.get(tok):
+                    reading[tok] = "A" if ok["A"] else ("B" if ok["B"] else "?")
+                elif ok["A"] != ok["B"]:
+                    reading[tok] = "A" if ok["A"] else "B"
+                elif ok["A"] and bind(pos, tok, "A")[0] is bind(pos, tok, "B")[0]:
+                    reading[tok] = "A"          # both orders bind it to the same file
+                else:
+                    reading[tok] = "?"
     out = {}
     for pos, tok in toks:
         rd = reading.get(tok, "A")
@@ -1429,11 +1459,11 @@ def claim_verdicts(body, t, record=None, roots=None):
     return out
 
 
-def check_claims(body, send_t, live, stats, record=None, roots=None):
+def check_claims(body, send_t, live, stats, record=None, roots=None, variables=None):
     """F1 / F2? on one line: [(check, detail)]. One verdict per quoted hash (claim_verdicts); only an ALARM is a finding (F1);
     a row for the seat (F2?) when a relative name cannot be resolved by the twin (live only); everything else is a counter."""
     out = []
-    for tok, (verdict, why, kind) in claim_verdicts(body, send_t, record, roots).items():
+    for tok, (verdict, why, kind) in claim_verdicts(body, send_t, record, roots, variables).items():
         stats["f_checked"] += 1
         if verdict == "ALARM":
             out.append(("F1", why))
@@ -1595,7 +1625,7 @@ def decide(rec, t, t_prev, live, live_queue, status, st):
         body = s["body"].strip()
         if re.match(pats["machine_label"], body):
             continue
-        for chk, why in check_claims(body, s["t"], live, stats):
+        for chk, why in check_claims(body, s["t"], live, stats, variables=s.get("vars")):
             if chk == "F2?":      # an unresolvable relative path: a row for the seat
                 rows.append({"seat": s["from"], "check": "F2?", "dkey": "claim:%s:%d" % (s["path"], s["line"]),
                              "detail": "%s; line sent %s (%s:%d): %s" % (why, iso(s["t"]), s["path"], s["line"], norm(body)[:300])})
