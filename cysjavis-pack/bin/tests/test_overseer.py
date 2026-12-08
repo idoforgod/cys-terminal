@@ -1862,6 +1862,16 @@ def p7_claimcheck():
         check("P7 (b) the swap on two lines (each hash bound to one file, carried by the other named file): never VERIFIED, no alarm",
               verd(body) == {hb: "NO_VERDICT", ha: "NO_VERDICT"} and out == [] and st["f_match"] == 0, (verd(body), out, st))
 
+        # (b) a hash written right after a path the twin cannot resolve (benchmark MW0194: $PWD/$FR/RED.txt) is not confirmed by
+        # a file the line names elsewhere
+        body = "done: %s sha16 %s ; RED: $PWD/$FR/nothere.txt sha16 %s ; also %s" % (a, ha, hb, b)
+        out, st = run(body)
+        check("P7 (b) a hash set against an unresolvable path is NOT_VERIFIED by a named file elsewhere in the line (the other hash still is)",
+              verd(body) == {ha: "VERIFIED", hb: "NO_VERDICT"} and out == [], (verd(body), out, st))
+        body = "done: %s sha16 %s; the kept copy of %s, sha16 %s" % (a, ha, b, hb)
+        check("P7 (b) control: a hash after a prose word and a RESOLVED name of the file that carries it is VERIFIED",
+              verd(body) == {ha: "VERIFIED", hb: "VERIFIED"}, verd(body))
+
         # (b) a hash no named file carries must not make the pairing of the OTHER hashes ambiguous (benchmark C0102: three
         # files, three hashes, one of them stale: the two readings of the order disagree only about the stale one)
         STALE = h16("a stale value\n")
