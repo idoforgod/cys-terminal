@@ -15935,7 +15935,8 @@ const CSO_MODEL: &str = "claude-haiku-5-5";
 /// and the role arguments' model and fallback-model options go. Idempotent: boot applies it again after the resume suffix.
 /// The seat always starts: where claude cannot be named (another adapter, a wrapper) the line stays and stderr says so.
 fn pin_cso_model(cmd: &str, role: &str, agent: &str, windows: bool) -> String {
-    if !role.starts_with("cso") || !role_launch_args(role, agent).is_some_and(|a| names_model(&a, 0, windows)) {
+    // Held in code, not read from `_role_args`: a disk table replaces the vendor table and cannot take this away.
+    if !role.starts_with("cso") {
         return cmd.to_string();
     }
     let words = launch_words(cmd, windows);
