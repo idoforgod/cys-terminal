@@ -15777,28 +15777,30 @@ fn launch_cmd_for(spec: &Value, role: &str, agent: &str) -> Result<String, Strin
 }
 
 /// P15: the words of a launch line as byte ranges - split at unquoted blanks and shell operators (an operator is a word of
-/// its own); quotes, backquotes, `$(..)` and `${..}` keep a word whole. `windows`: PowerShell escapes with a backquote and
-/// `\` is a path character there.
+/// its own); quotes, backquotes, `$(..)` and `${..}` keep a word whole (`$(..)` quotes on its own, also inside double
+/// quotes). `windows`: PowerShell escapes with a backquote and `\` is a path character there.
 fn launch_words(cmd: &str, windows: bool) -> Vec<std::ops::Range<usize>> {
     let escape = if windows { '`' } else { '\\' };
     let (mut words, mut start, mut quote, mut closers) = (Vec::new(), None, None, Vec::new());
     let (mut escaped, mut previous) = (false, ' ');
     for (i, c) in cmd.char_indices() {
-        let (mut blank, mut operator) = (false, false);
+        let (mut blank, mut operator, was_escaped) = (false, false, escaped);
         if escaped {
             escaped = false;
         } else if c == escape && quote != Some('\'') {
             escaped = true;
+        } else if c == '(' && previous == '$' && quote != Some('\'') {
+            closers.push((')', quote.take()));
         } else if quote.is_some() {
             if quote == Some(c) {
                 quote = None;
             }
         } else if matches!(c, '\'' | '"' | '`') {
             quote = Some(c);
-        } else if (c == '(' && (previous == '$' || !closers.is_empty())) || (c == '{' && previous == '$') {
-            closers.push(if c == '(' { ')' } else { '}' });
-        } else if closers.last() == Some(&c) {
-            closers.pop();
+        } else if (c == '(' && !closers.is_empty()) || (c == '{' && previous == '$') {
+            closers.push((if c == '(' { ')' } else { '}' }, None));
+        } else if closers.last().is_some_and(|&(closer, _)| closer == c) {
+            quote = closers.pop().and_then(|(_, outer)| outer);
         } else if closers.is_empty() {
             blank = c == ' ' || c == '\t';
             operator = is_launch_operator(&cmd[i..i + c.len_utf8()]);
@@ -15811,7 +15813,7 @@ fn launch_words(cmd: &str, windows: bool) -> Vec<std::ops::Range<usize>> {
         } else if start.is_none() {
             start = Some(i);
         }
-        previous = c;
+        previous = if was_escaped { ' ' } else { c };
     }
     words.extend(start.map(|s| s..cmd.len()));
     words
@@ -15828,9 +15830,10 @@ fn bare_launch_word(word: &str, windows: bool) -> String {
 }
 
 /// P15: the word the added arguments go after. On the claude adapter it is the first word that names claude (a NAME=value
-/// prefix, `env` or PowerShell's `&` may stand before it), on another adapter the first word that is a program.
+/// prefix, `env` or PowerShell's `&` may stand before it; of two such words side by side the first is a wrapper's path
+/// argument), on another adapter the first word that is a program.
 fn launch_program_word(cmd: &str, words: &[std::ops::Range<usize>], agent: &str, windows: bool) -> Option<usize> {
-    words.iter().position(|range| {
+    let is_program = |range: &std::ops::Range<usize>| {
         let word = &cmd[range.clone()];
         if is_env_assignment(word) || is_launch_operator(word) {
             return false;
@@ -15845,7 +15848,9 @@ fn launch_program_word(cmd: &str, words: &[std::ops::Range<usize>], agent: &str,
         } else {
             name == "claude"
         }
-    })
+    };
+    let at = words.iter().position(is_program)?;
+    Some(if agent == "claude" && words.get(at + 1).is_some_and(is_program) { at + 1 } else { at })
 }
 
 /// P15: does a word from `from` on (before a `--`) name claude's model?
