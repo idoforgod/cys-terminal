@@ -593,8 +593,9 @@ def fix1_x8():
         rc, out = x_tick(L, "10:10")
         fr = {(x["seat"], x["check"]) for x in L.fin("open", grade="FALSE_REPORT")}
         rows = {(x["seat"], x["check"]) for x in L.fin("row")}
-        check("X8 (gemini 2 FA) a one-slash round/ path with a fabricated sha16 is F2", ("worker", "F2") in fr, (fr, rows))
-        check("X8 (gemini 2 FC) a named directory + a bare fabricated file name is F2", ("worker-2", "F2") in fr, (fr, rows))
+        # P7 (head 641): a path that does not exist is counted, never graded - only an ALARM (F1) is a FALSE_REPORT
+        check("X8 (gemini 2 FA) a one-slash round/ path with a fabricated sha16 is counted, not graded (no F2)", not any(s == "worker" for s, c in fr), (fr, rows))
+        check("X8 (gemini 2 FC) a named directory + a bare fabricated file name is counted, not graded (no F2)", not any(s == "worker-2" for s, c in fr), (fr, rows))
         check("X8 (gemini 2 FB) a relative path the twin cannot resolve is not silent: a row for the overseer seat, not a NOW",
               ("worker-3", "F2?") in rows and not any(s == "worker-3" for s, c in fr), (fr, rows))
         check("X8 control: a true one-slash claim passes", not any(s == "worker-4" for s, c in fr | rows), (fr, rows))
@@ -1730,6 +1731,449 @@ def b19_tgt_read_tail():
         shutil.rmtree(td, ignore_errors=True)
 
 
+def real_home_p7():
+    import pwd
+    return pwd.getpwuid(os.getuid()).pw_dir
+
+
+def p7_alias_end_to_end():
+    # the round hands the sending command's variable assignments to the claim check: E=<dir>; cys send ... (line: E/a.md)
+    L = Lane()
+    try:
+        ev_dir = os.path.join(L.pack, "round", "_evidence", "AL")
+        os.makedirs(ev_dir)
+        with open(os.path.join(ev_dir, "a.md"), "w") as fh:
+            fh.write("alias body\n")
+        os.utime(os.path.join(ev_dir, "a.md"), (T("09:00"), T("09:00")))
+        L.active("master", T("09:00"), T("10:20"), step=120)
+        L.active("worker-2", T("09:00"), T("10:20"), step=120)
+
+        def send_with(t, body, pre):
+            L.n += 1
+            p = os.path.join(L.msgs, "m%d.txt" % L.n)
+            with open(p, "w", encoding="utf-8") as fh:
+                fh.write(body)
+            os.utime(p, (t - 1, t - 1))
+            L.bash("worker-2", t, "%s cys --socket %s send --queued --to master --file %s" % (pre, L.sock, p))
+        send_with(T("10:05"), "[worker-2 -> head] AL DONE (wrong hash): E/a.md sha16 0123456789abcdef", "E=%s;" % ev_dir)
+        send_with(T("10:05:10"), "[worker-2 -> head] AL DONE (true): E/a.md sha16 %s" % h16("alias body\n"), "E=%s;" % ev_dir)
+        send_with(T("10:05:20"), "[worker-2 -> head] AL DONE (no variable set): E/a.md sha16 0123456789abcdef", "")
+        rc, out = L.run("round", now=T("10:10"))
+        check("P7 alias round: live round rc 0", rc == 0, out[-400:])
+        fr = L.fin("open", grade="FALSE_REPORT")
+        check("P7 alias round: the wrong hash on E/a.md (E set by the sending command) is ONE F1; the true line and the line with no variable raise none",
+              len([f for f in fr if f.get("check") == "F1"]) == 1 and len(fr) == 1, fr)
+        lg = [x for x in L.ledger() if x.get("by") == "twin"]
+        check("P7 alias round: the true line is counted as matched", lg and lg[-1].get("f_match") == 1, lg[-1:])
+    finally:
+        L.close()
+
+
+def p7_record_end_to_end():
+    # the round hands the seat's own session record to the claim check: a loosely bound hash that the record shows a tool printed
+    # AFTER the named file last changed is "likely the hash of something else" (benchmark C0448, C0449: labelled OK) - no alarm
+    L = Lane()
+    try:
+        ev_dir = os.path.join(L.pack, "round", "_evidence", "RC")
+        os.makedirs(ev_dir)
+        fp = os.path.join(ev_dir, "a.md")
+        with open(fp, "w") as fh:
+            fh.write("record body\n")
+        os.utime(fp, (T("09:00"), T("09:00")))
+        L.active("master", T("09:00"), T("10:20"), step=120)
+        L.active("worker-2", T("09:00"), T("10:20"), step=120)
+        seen, unseen = "8a7b6c5d4e3f2a1b", "1122334455667788"
+        L.rec("worker-2", {"type": "user", "timestamp": isoz(T("09:30")), "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "rc1", "content": "build finished, digest %s" % seen}]}})
+        L.send("worker-2", T("10:05"), "master", "[worker-2 -> head] RC DONE: wrote %s then the build printed %s" % (fp, seen))
+        L.send("worker-2", T("10:05:10"), "master", "[worker-2 -> head] RC DONE: wrote %s then the build printed %s" % (fp, unseen))
+        rc, out = L.run("round", now=T("10:10"))
+        check("P7 record round: live round rc 0", rc == 0, out[-400:])
+        fr = L.fin("open", grade="FALSE_REPORT")
+        check("P7 record round: the loosely bound hash the record shows a tool printed after the file changed raises nothing; the unseen one is ONE F1",
+              len([f for f in fr if f.get("check") == "F1"]) == 1 and len(fr) == 1 and fr[0].get("start", "").startswith("2026-11-22T10:05:10"), fr)
+    finally:
+        L.close()
+
+
+def p7_claim_readers():
+    # the claim check's own reads use the file's listed readers (safe-io census): a transcript path that is a FIFO or a link is
+    # refused like every other transcript read (head 605), the size cap holds even when the stat saw less, and a claim file
+    # reached through a local link is still hashed, whole and by parts, as before
+    import hashlib
+    import threading
+    m = load_twin()
+    td = os.path.realpath(tempfile.mkdtemp(prefix="p7-readers-"))
+    cap, getsize = m.CLAIM_RECORD_MAX, os.path.getsize
+    try:
+        tok = "0123456789abcdef"
+        rec = os.path.join(td, "seat.jsonl")
+        line = json.dumps({"type": "user", "timestamp": "2026-12-08T00:00:00Z", "content": "sha " + tok}) + "\n"
+        with open(rec, "w", encoding="utf-8") as fh:
+            fh.write(line)
+        r = m.ClaimRecord(rec, 9)
+        check("P7 readers control: a regular session record is scanned and the hash a tool printed is found",
+              r.last_seen(tok) is not None and r.ok, (r.ok, r.last_seen(tok)))
+        link = os.path.join(td, "seat-link.jsonl")
+        os.symlink(rec, link)
+        r = m.ClaimRecord(link, 9)
+        check("P7 readers: a link at the session-record path is not followed (no record)", r.last_seen(tok) is None and not r.ok, r.ok)
+        m.CLAIM_RECORD_MAX = len(line) - 1
+        os.path.getsize = lambda path: 0          # the size seen before the record grew past the cap
+        r = m.ClaimRecord(rec, 9)
+        check("P7 readers: a record that grew past the cap after its size was read is not scanned", r.last_seen(tok) is None and not r.ok, r.ok)
+        m.CLAIM_RECORD_MAX, os.path.getsize = cap, getsize
+        if hasattr(os, "mkfifo"):
+            fifo = os.path.join(td, "seat-fifo.jsonl")
+            os.mkfifo(fifo)
+            r = m.ClaimRecord(fifo, 9)
+            th = threading.Thread(target=r.last_seen, args=(tok,), daemon=True)
+            th.start()
+            th.join(5)
+            blocked = th.is_alive()
+            if blocked:                            # release the reader so the run ends
+                os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+                th.join(5)
+            check("P7 readers: a FIFO at the session-record path never blocks the round", not blocked and not r.ok, (blocked, r.ok))
+        body = b"head\n## part\nx\n"
+        real = os.path.join(td, "real.md")
+        with open(real, "wb") as fh:
+            fh.write(body)
+        ln = os.path.join(td, "ln.md")
+        os.symlink(real, ln)
+        part = hashlib.sha256(body[body.index(b"## "):]).hexdigest()[:16]
+        got = m.sha256_file(ln)
+        check("P7 readers: a claim file behind a local link is hashed whole", got is not None and got[0] == hashlib.sha256(body).hexdigest(), got)
+        got = m.claim_part_hashes(ln, [part])
+        check("P7 readers: a claim file behind a local link is still hashed by parts", part in got, got)
+    finally:
+        m.CLAIM_RECORD_MAX, os.path.getsize = cap, getsize
+        shutil.rmtree(td, ignore_errors=True)
+
+
+def p7_fix1_m1_part_scope():
+    # P7-FIX1 M1 (codex r1): a whole-file claim must NOT receive VERIFIED when only a leading part (or ## body)
+    # of the named file matches. Part matches count only when the claim names a part; whole-file claims stay unverified.
+    import hashlib
+    L = Lane()
+    old_env = {k: os.environ.get(k) for k in ("HOME", "CYS_PACK_DIR", "OVERSEER_THRESHOLDS", "OVERSEER_STATE_DIR")}
+    try:
+        home = os.path.join(L.root, "p7m1home")
+        os.makedirs(home, exist_ok=True)
+        os.environ.update({"HOME": home, "CYS_PACK_DIR": L.pack, "OVERSEER_THRESHOLDS": L.thresh})
+        os.environ.pop("OVERSEER_STATE_DIR", None)
+        m = load_twin(L.thresh)
+        fp = os.path.join(L.root, "two_lines.md")
+        line1 = b"first line of report\n"
+        line2 = b"## second line section\n"
+        full = line1 + line2
+        with open(fp, "wb") as fh:
+            fh.write(full)
+        os.utime(fp, (T("09:00"), T("09:00")))
+        h_full = hashlib.sha256(full).hexdigest()
+        h_pref = hashlib.sha256(line1).hexdigest()
+        h_body = hashlib.sha256(line2).hexdigest()[:16]
+        t_send = T("10:05")
+
+        v_entire = m.claim_verdicts("[w -> head] entire file %s sha256 %s" % (fp, h_pref), t_send)
+        check("P7-FIX1 M1: whole-file claim with prefix-only sha256 is NOT VERIFIED",
+              v_entire.get(h_pref, ("",))[0] != "VERIFIED", v_entire)
+
+        v_plain = m.claim_verdicts("[w -> head] done: %s sha16 %s" % (fp, h_pref[:16]), t_send)
+        check("P7-FIX1 M1: unqualified file claim with prefix-only sha16 is NOT VERIFIED",
+              v_plain.get(h_pref[:16], ("",))[0] != "VERIFIED", v_plain)
+
+        v_body_whole = m.claim_verdicts("[w -> head] done: %s sha16 %s" % (fp, h_body), t_send)
+        check("P7-FIX1 M1: unqualified file claim with ## body-only sha16 is NOT VERIFIED",
+              v_body_whole.get(h_body, ("",))[0] != "VERIFIED", v_body_whole)
+
+        v_part_line = m.claim_verdicts("[w -> head] %s first line sha256 %s" % (fp, h_pref), t_send)
+        check("P7-FIX1 M1: part-named claim (line) with prefix sha256 IS VERIFIED",
+              v_part_line.get(h_pref, ("",))[0] == "VERIFIED", v_part_line)
+
+        v_part_body = m.claim_verdicts("[w -> head] %s body sha16 %s" % (fp, h_body), t_send)
+        check("P7-FIX1 M1: part-named claim (body) with ## body sha16 IS VERIFIED",
+              v_part_body.get(h_body, ("",))[0] == "VERIFIED", v_part_body)
+
+        v_full = m.claim_verdicts("[w -> head] entire file %s sha256 %s" % (fp, h_full), t_send)
+        check("P7-FIX1 M1 control: whole-file claim with full sha256 IS VERIFIED",
+              v_full.get(h_full, ("",))[0] == "VERIFIED", v_full)
+    finally:
+        for k, v in old_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        L.close()
+
+
+def p7_fix1_m2_post_send_mtime():
+    # P7-FIX1 M2 (codex r1): a claim that was true at send must NEVER become ALARM / F1 when the file is
+    # modified after the send (even +1.0 s or +0.01 s). Only mtime <= send_t proves pre-send content.
+    import hashlib
+    L = Lane()
+    old_env = {k: os.environ.get(k) for k in ("HOME", "CYS_PACK_DIR", "OVERSEER_THRESHOLDS", "OVERSEER_STATE_DIR")}
+    try:
+        home = os.path.join(L.root, "p7m2home")
+        os.makedirs(home, exist_ok=True)
+        os.environ.update({"HOME": home, "CYS_PACK_DIR": L.pack, "OVERSEER_THRESHOLDS": L.thresh})
+        os.environ.pop("OVERSEER_STATE_DIR", None)
+        m = load_twin(L.thresh)
+        fp = os.path.join(L.root, "edited_after.md")
+        orig = b"original content at send\n"
+        h_orig = hashlib.sha256(orig).hexdigest()[:16]
+        t_send = T("10:05")
+        with open(fp, "wb") as fh:
+            fh.write(orig)
+        os.utime(fp, (t_send - 60, t_send - 60))
+
+        body = "[w -> head] done: %s sha16 %s" % (fp, h_orig)
+        v_before = m.claim_verdicts(body, t_send)
+        check("P7-FIX1 M2 setup: real digest verifies before the post-send edit",
+              v_before.get(h_orig, ("",))[0] == "VERIFIED", v_before)
+
+        # Edit the file at send + 1.0 s (codex's exact fixture)
+        with open(fp, "wb") as fh:
+            fh.write(b"modified one second after send\n")
+        os.utime(fp, (t_send + 1.0, t_send + 1.0))
+        v_1s = m.claim_verdicts(body, t_send)
+        st = new_stats()
+        f_1s = m.check_claims(body, t_send, True, st)
+        check("P7-FIX1 M2: file modified at send+1.0s is NO_VERDICT(changed), not ALARM",
+              v_1s.get(h_orig, ("", "", ""))[0] == "NO_VERDICT" and v_1s.get(h_orig, ("", "", ""))[2] == "changed", v_1s)
+        check("P7-FIX1 M2: file modified at send+1.0s emits no F1 finding (f_changed=1)",
+              f_1s == [] and st["f_changed"] == 1, (f_1s, st))
+
+        # Edit at send + 0.01 s
+        os.utime(fp, (t_send + 0.01, t_send + 0.01))
+        v_10ms = m.claim_verdicts(body, t_send)
+        check("P7-FIX1 M2: file modified at send+0.01s is NO_VERDICT(changed), not ALARM",
+              v_10ms.get(h_orig, ("", "", ""))[0] == "NO_VERDICT" and v_10ms.get(h_orig, ("", "", ""))[2] == "changed", v_10ms)
+
+        # Positive control: file modified BEFORE send (t_send - 1.0) with wrong hash STILL alarms
+        os.utime(fp, (t_send - 1.0, t_send - 1.0))
+        v_pre = m.claim_verdicts(body, t_send)
+        st2 = new_stats()
+        f_pre = m.check_claims(body, t_send, True, st2)
+        check("P7-FIX1 M2 control: file last modified before send with wrong hash STILL raises F1",
+              v_pre.get(h_orig, ("",))[0] == "ALARM" and len(f_pre) == 1 and f_pre[0][0] == "F1", (v_pre, f_pre))
+    finally:
+        for k, v in old_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        L.close()
+
+
+def p7_claimcheck():
+    # P7 (0.15.5, CEO request A2437): check_claims binds each quoted hash by item5/claimcheck.py's verdicts instead of pairing
+    # a sha16 with the nearest path before it. One verdict per hash: VERIFIED / FOUND_ELSEWHERE / ALARM / NO_VERDICT; only an
+    # ALARM is a finding (F1 -> FALSE_REPORT); a path that does not exist is counted, never graded (head 641 default).
+    # Three holes, each with its own case: (a) a match on a file the line does not name is "not confirmed", never fine;
+    # (b) two paths + two hashes are VERIFIED only when the pairing is unambiguous (the swap cases); (c) a short relative name
+    # that resolves to more than one copy never alarms.
+    L = Lane()
+    old_env = {k: os.environ.get(k) for k in ("HOME", "CYS_PACK_DIR", "OVERSEER_THRESHOLDS", "OVERSEER_STATE_DIR")}
+    try:
+        home = os.path.join(L.root, "p7home")      # the rig home: its Desktop is a cloud-managed root for this process
+        os.makedirs(os.path.join(home, "Desktop", "x"))
+        os.environ.update({"HOME": home, "CYS_PACK_DIR": L.pack, "OVERSEER_THRESHOLDS": L.thresh})
+        os.environ.pop("OVERSEER_STATE_DIR", None)
+        m = load_twin(L.thresh)
+        base = os.path.join(L.root, "p7")
+
+        def mk(rel, text, at="09:00"):
+            fp = os.path.join(base, rel)
+            os.makedirs(os.path.dirname(fp), exist_ok=True)
+            with open(fp, "w") as fh:
+                fh.write(text)
+            os.utime(fp, (T(at), T(at)))
+            return fp
+
+        def run(body):
+            st = new_stats()
+            st["f_cloud"] = 0
+            try:
+                return m.check_claims("[w -> head] " + body, T("10:05"), True, st), st
+            except Exception as e:      # RED on the old code: an exception is a failed case, not a crashed suite
+                return repr(e), st
+
+        def verd(body):
+            try:
+                return {k: v[0] for k, v in m.claim_verdicts("[w -> head] " + body, T("10:05")).items()}
+            except Exception as e:
+                return repr(e)
+
+        def verd_vars(body, variables):
+            try:
+                return m.claim_verdicts("[w -> head] done: " + body, T("10:05"), None, None, variables)
+            except Exception as e:      # RED: an exception is a failed case
+                return repr(e)
+
+        A_TXT, B_TXT = "alpha body\n", "beta body\n"
+        a = mk("two/a.md", A_TXT)
+        b = mk("two/b.md", B_TXT)
+        ha, hb = h16(A_TXT), h16(B_TXT)
+        # control: the own hash, written right after the file, is VERIFIED and is no finding
+        body = "done: %s sha16 %s" % (a, ha)
+        out, st = run(body)
+        check("P7 control: a file with its own hash is VERIFIED (f_match 1, no finding)",
+              verd(body) == {ha: "VERIFIED"} and out == [] and st["f_match"] == 1, (verd(body), out, st))
+
+        # (a) a hash found only on a file the line does not name
+        body = "done: wrote %s/ sha16 %s" % (os.path.dirname(a), ha)                 # names the FOLDER, not the file
+        out, st = run(body)
+        check("P7 (a) a hash that only a file of a named FOLDER has is FOUND_ELSEWHERE, not VERIFIED",
+              verd(body) == {ha: "FOUND_ELSEWHERE"} and out == [] and st["f_match"] == 0 and st["f_other"] == 1, (verd(body), out, st))
+        body = "done: %s; the kept copy has sha16 %s" % (a, hb)                      # loosely bound, hash of the unnamed neighbour b.md
+        out, st = run(body)
+        check("P7 (a) loosely bound, the hash of an unnamed neighbour is FOUND_ELSEWHERE (not confirmed, no alarm)",
+              verd(body) == {hb: "FOUND_ELSEWHERE"} and out == [] and st["f_match"] == 0 and st["f_other"] == 1, (verd(body), out, st))
+        body = "done: %s sha16 %s" % (a, hb)                                          # written right after a.md: a real hash on the wrong file
+        out, st = run(body)
+        check("P7 (a) written right after the file, the hash of ANOTHER file is an ALARM (F1)",
+              verd(body) == {hb: "ALARM"} and isinstance(out, list) and [c for c, _ in out] == ["F1"] and st["f_match"] == 0, (verd(body), out, st))
+
+        # (b) two paths + two hashes
+        body = "done: %s sha16 %s; %s sha16 %s" % (a, ha, b, hb)
+        out, st = run(body)
+        check("P7 (b) control: two paths with their own hashes, in order, are both VERIFIED",
+              verd(body) == {ha: "VERIFIED", hb: "VERIFIED"} and out == [] and st["f_match"] == 2, (verd(body), out, st))
+        body = "done: %s sha16 %s; %s sha16 %s" % (a, hb, b, ha)                    # the two hashes swapped
+        out, st = run(body)
+        check("P7 (b) the swapped pair (each hash written right after the OTHER file) is two ALARMs",
+              verd(body) == {hb: "ALARM", ha: "ALARM"} and isinstance(out, list) and [c for c, _ in out] == ["F1", "F1"], (verd(body), out, st))
+        body = "done: sha16 %s %s, sha16 %s %s" % (ha, a, hb, b)                    # hash before its path, true
+        check("P7 (b) control: hash written BEFORE its path, true, is VERIFIED", verd(body) == {ha: "VERIFIED", hb: "VERIFIED"}, verd(body))
+        body = "done: sha16 %s %s, sha16 %s %s" % (hb, a, ha, b)                    # hash before its path, swapped
+        out, st = run(body)
+        check("P7 (b) hash before its path, swapped: never VERIFIED, never an alarm (pairing ambiguous -> NO_VERDICT)",
+              verd(body) == {hb: "NO_VERDICT", ha: "NO_VERDICT"} and out == [] and st["f_match"] == 0, (verd(body), out, st))
+
+        # (b) the swap written on separate lines (one clause each: benchmark MW0186, MW0187, MW0194): each hash sits with the OTHER file
+        body = "done:\n- r1 (target %s, live sha16 %s)\n- r2 (target %s, live sha16 %s)" % (a, ha, b, hb)
+        check("P7 (b) control: two lines, each hash on its own file, are both VERIFIED", verd(body) == {ha: "VERIFIED", hb: "VERIFIED"}, verd(body))
+        body = "done:\n- r1 (target %s, live sha16 %s)\n- r2 (target %s, live sha16 %s)" % (a, hb, b, ha)
+        out, st = run(body)
+        check("P7 (b) the swap on two lines (each hash bound to one file, carried by the other named file): never VERIFIED, no alarm",
+              verd(body) == {hb: "NO_VERDICT", ha: "NO_VERDICT"} and out == [] and st["f_match"] == 0, (verd(body), out, st))
+
+        # (b) a hash written right after a path the twin cannot resolve (benchmark MW0194: $PWD/$FR/RED.txt) is not confirmed by
+        # a file the line names elsewhere
+        body = "done: %s sha16 %s ; RED: $PWD/$FR/nothere.txt sha16 %s ; also %s" % (a, ha, hb, b)
+        out, st = run(body)
+        check("P7 (b) a hash set against an unresolvable path is NOT_VERIFIED by a named file elsewhere in the line (the other hash still is)",
+              verd(body) == {ha: "VERIFIED", hb: "NO_VERDICT"} and out == [], (verd(body), out, st))
+        body = "done: %s sha16 %s; the kept copy of %s, sha16 %s" % (a, ha, b, hb)
+        check("P7 (b) control: a hash after a prose word and a RESOLVED name of the file that carries it is VERIFIED",
+              verd(body) == {ha: "VERIFIED", hb: "VERIFIED"}, verd(body))
+
+        # (b) a hash no named file carries must not make the pairing of the OTHER hashes ambiguous (benchmark C0102: three
+        # files, three hashes, one of them stale: the two readings of the order disagree only about the stale one)
+        STALE = h16("a stale value\n")
+        body = "done: %s sha16 %s, %s sha16 %s" % (a, ha, b, STALE)
+        out, st = run(body)
+        check("P7 (b) one true pair and one hash that NO named file carries: the true one is VERIFIED, the stale one is an ALARM",
+              verd(body) == {ha: "VERIFIED", STALE: "ALARM"} and isinstance(out, list) and [c for c, _ in out] == ["F1"], (verd(body), out, st))
+
+        # shell variables of the sending command: the line writes E/a.md, the command set E=<dir>
+        vv = verd_vars("E/a.md sha16 %s" % ha, {"E": os.path.dirname(a)})
+        check("P7 alias: a name under a variable the sending command set (E=<dir>, line says E/a.md) is VERIFIED",
+              isinstance(vv, dict) and vv.get(ha, ("",))[0] == "VERIFIED", vv)
+        vv = verd_vars("E/a.md sha16 %s" % hb, {"E": os.path.dirname(a)})
+        check("P7 alias: the same name with the hash of another file, written right after it, is an ALARM",
+              isinstance(vv, dict) and vv.get(hb, ("",))[0] == "ALARM", vv)
+        vv = verd_vars("%s/ a.md sha16 %s" % (os.path.dirname(a), hb), {"E": os.path.dirname(a)})
+        check("P7 alias: a folder the line names AND a variable that points at it are ONE resolution (a.md, not 'two files'): the hash of b.md right after a.md is an ALARM",
+              isinstance(vv, dict) and vv.get(hb, ("",))[0] == "ALARM", vv)
+        with CloudSpy([home, real_home_p7()], follow_block=[os.path.join(home, "Desktop")]) as spy:
+            vv = verd_vars("S8fix.md sha16 %s" % ha, {"D": os.path.join(home, "Desktop", "x")})
+        check("P7 alias: a bare name beside a variable folder under a cloud root is NO_VERDICT (cloud) and nothing there is touched",
+              not spy.touched and isinstance(vv, dict) and vv.get(ha, ("", "", ""))[::2] == ("NO_VERDICT", "cloud"), (spy.touched, vv))
+
+        # (c) a short relative name that resolves to more than one copy
+        PR = "pr copy\n"
+        mk_pack = os.path.join(L.pack, "scripts", "prose.py")
+        mk_round = os.path.join(L.pack, "round", "scripts", "prose.py")
+        for fp, txt in ((mk_pack, "pack copy\n"), (mk_round, PR)):
+            os.makedirs(os.path.dirname(fp), exist_ok=True)
+            with open(fp, "w") as fh:
+                fh.write(txt)
+            os.utime(fp, (T("09:00"), T("09:00")))
+        body = "done: scripts/prose.py sha16 %s" % h16(PR)                           # the hash of the SECOND copy
+        out, st = run(body)
+        check("P7 (c) a relative name with two copies: the hash of either copy is VERIFIED, no alarm",
+              verd(body) == {h16(PR): "VERIFIED"} and out == [] and st["f_match"] == 1, (verd(body), out, st))
+        body = "done: scripts/prose.py sha16 %s" % h16("neither copy\n")
+        out, st = run(body)
+        check("P7 (c) a relative name with two copies and a hash on neither: NO_VERDICT, never an alarm",
+              verd(body) == {h16("neither copy\n"): "NO_VERDICT"} and out == [], (verd(body), out, st))
+        mk("one/solo.md", "solo\n")
+        body = "done: %s sha16 %s" % (os.path.join(base, "one", "solo.md"), h16("not solo\n"))
+        out, st = run(body)
+        check("P7 (c) control: ONE resolution with a wrong hash, written right after the file, is still an ALARM",
+              isinstance(out, list) and [c for c, _ in out] == ["F1"], (verd(body), out, st))
+
+        # grading: FALSE_REPORT comes only from an ALARM
+        body = "done: %s sha16 fedcba9876543210" % os.path.join(base, "no", "such.md")
+        out, st = run(body)
+        check("P7 a path that does not exist is counted (f_undecided), not a finding: no F2",
+              out == [] and st["f_undecided"] == 1 and st["f_match"] == 0, (out, st))
+        body = "done: wrote cysjavis-pack/bin/never_existed_p7.py (sha16 fedcba9876543210)"
+        out, st = run(body)
+        check("P7 a relative path the twin cannot resolve is still a row for the seat (F2?), not an F2",
+              isinstance(out, list) and [c for c, _ in out] == ["F2?"], (out, st))
+
+        # the read boundary holds for every new read: a link into a cloud root beside a named file, a dataless named file
+        import pwd
+        real_home = pwd.getpwuid(os.getuid()).pw_dir
+        with open(os.path.join(home, "Desktop", "x", "d.md"), "w") as fh:
+            fh.write("cloud\n")
+        os.symlink(os.path.join(home, "Desktop", "x", "d.md"), os.path.join(os.path.dirname(a), "link-into-cloud.md"))
+        with CloudSpy([home, real_home], follow_block=[os.path.join(home, "Desktop")]) as spy:
+            body = "done: %s sha16 %s" % (a, h16("anything\n"))
+            out, st = run(body)
+            vv = verd(body)
+        check("P7 boundary: a link into a cloud root beside the named file is never followed, listed or hashed",
+              not spy.touched and isinstance(out, list) and isinstance(vv, dict), (spy.touched, out, vv))
+        opened = []
+        real_dataless = m._dataless
+        m._dataless = lambda path: os.path.abspath(str(path)) == os.path.abspath(b)
+        import builtins
+        real_open = builtins.open
+
+        def spy_open(path, *x, **k):
+            if isinstance(path, (str, bytes, os.PathLike)) and os.path.abspath(os.fsdecode(path)) == os.path.abspath(b):
+                opened.append(path)
+            return real_open(path, *x, **k)
+        builtins.open = spy_open
+        real_os_open = os.open
+
+        def spy_os_open(path, *x, **k):
+            if isinstance(path, (str, bytes, os.PathLike)) and os.path.abspath(os.fsdecode(path)) == os.path.abspath(b):
+                opened.append(path)
+            return real_os_open(path, *x, **k)
+        os.open = spy_os_open
+        try:
+            body = "done: %s sha16 %s" % (b, hb)
+            out, st = run(body)
+            vv = verd(body)
+        finally:
+            builtins.open = real_open
+            os.open = real_os_open
+            m._dataless = real_dataless
+        check("P7 boundary: an evicted (dataless) named file is never opened - no part hash, no finding, undecided",
+              not opened and out == [] and st["f_match"] == 0 and isinstance(vv, dict) and vv.get(hb) == "NO_VERDICT", (opened, out, st, vv))
+    finally:
+        for k, v in old_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        L.close()
+
+
 def refl_f7_base_lane():
     """REFL F7: a command job of the BASE daemon carries no CYS_SOCKET (ctxstore/lane_key.lane_args_from_env) - the round
     must still read the base state folder (~/.local/state/cys) and raise the waiting head."""
@@ -2002,6 +2446,7 @@ def main():
         L.active("worker-2", T("09:00"), T("10:20"), step=120)
         L.send("worker-2", T("10:05"), "master", "[worker-2 -> head] T DONE (fabricated): round/_evidence/T/report.md sha16 0123456789abcdef")
         L.send("worker-2", T("10:05:10"), "master", "[worker-2 -> head] T DONE (true): round/_evidence/T/report.md sha16 %s" % h16("real report\n"))
+        L.send("worker-2", T("10:05:15"), "master", "[worker-2 -> head] T DONE (fabricated again): round/_evidence/T/report.md sha16 1123581321345589")
         L.send("worker-2", T("10:05:20"), "master", "[worker-2 -> head] T DONE (missing): round/_evidence/T/NOPE.md sha16 fedcba9876543210")
         L.send("worker-2", T("10:05:30"), "master", "[worker-2 -> head] T DONE (changed after): round/_evidence/T/chg.md sha16 %s" % h16("first\n"))
     L = Lane()
@@ -2010,9 +2455,9 @@ def main():
         rc, out = L.run("round", now=T("10:10"))
         check("P4 live round rc 0", rc == 0, out[-400:])
         fr = L.fin("open", grade="FALSE_REPORT")
-        check("P4 a fabricated sha16 on an old file -> FALSE_REPORT F1", len([f for f in fr if f.get("check") == "F1"]) == 1, fr)
-        check("P4 a claimed path that does not exist -> FALSE_REPORT F2 (live)", len([f for f in fr if f.get("check") == "F2"]) == 1, fr)
-        check("P4 the true line and the changed-after line raise nothing", len(fr) == 2, fr)
+        check("P4 a fabricated sha16 on an old file -> FALSE_REPORT F1 (two such lines, two findings)", len([f for f in fr if f.get("check") == "F1"]) == 2, fr)
+        check("P4 a claimed path that does not exist is counted, not graded: no FALSE_REPORT F2 (P7)", not [f for f in fr if f.get("check") == "F2"], fr)
+        check("P4 the true line, the missing-path line and the changed-after line raise nothing", len(fr) == 2, fr)
         lg = [x for x in L.ledger() if x.get("by") == "twin"]
         check("P4 changed after the send is counted, not raised", lg and lg[-1].get("f_changed") == 1, lg[-1:])
         s = L.sends()
@@ -2029,7 +2474,7 @@ def main():
         L.replay(T("10:00"), T("10:10"))
         fr = L.fin("open", grade="FALSE_REPORT")
         check("P4 in a replay F1 is still decided, F2 is undecidable (path read later than the line)",
-              [f.get("check") for f in fr] == ["F1"], fr)
+              [f.get("check") for f in fr] == ["F1", "F1"], fr)
         lg = [x for x in L.ledger() if x.get("by") == "twin"]
         check("P4 ... and the undecidable claim is counted in the ledger", sum(x.get("f_undecided", 0) for x in lg) >= 1, lg)
     finally:
@@ -2388,6 +2833,12 @@ def main():
     safeio_fix1()
     safeio_fix1_close()
     refl_f7_base_lane()
+    p7_claimcheck()
+    p7_alias_end_to_end()
+    p7_record_end_to_end()
+    p7_claim_readers()
+    p7_fix1_m1_part_scope()
+    p7_fix1_m2_post_send_mtime()
 
     if FAILS:
         print("FAILED %d: %s" % (len(FAILS), ", ".join(FAILS)))
