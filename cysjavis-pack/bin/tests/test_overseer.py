@@ -1769,6 +1769,33 @@ def p7_alias_end_to_end():
         L.close()
 
 
+def p7_record_end_to_end():
+    # the round hands the seat's own session record to the claim check: a loosely bound hash that the record shows a tool printed
+    # AFTER the named file last changed is "likely the hash of something else" (benchmark C0448, C0449: labelled OK) - no alarm
+    L = Lane()
+    try:
+        ev_dir = os.path.join(L.pack, "round", "_evidence", "RC")
+        os.makedirs(ev_dir)
+        fp = os.path.join(ev_dir, "a.md")
+        with open(fp, "w") as fh:
+            fh.write("record body\n")
+        os.utime(fp, (T("09:00"), T("09:00")))
+        L.active("master", T("09:00"), T("10:20"), step=120)
+        L.active("worker-2", T("09:00"), T("10:20"), step=120)
+        seen, unseen = "8a7b6c5d4e3f2a1b", "1122334455667788"
+        L.rec("worker-2", {"type": "user", "timestamp": isoz(T("09:30")), "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "rc1", "content": "build finished, digest %s" % seen}]}})
+        L.send("worker-2", T("10:05"), "master", "[worker-2 -> head] RC DONE: wrote %s then the build printed %s" % (fp, seen))
+        L.send("worker-2", T("10:05:10"), "master", "[worker-2 -> head] RC DONE: wrote %s then the build printed %s" % (fp, unseen))
+        rc, out = L.run("round", now=T("10:10"))
+        check("P7 record round: live round rc 0", rc == 0, out[-400:])
+        fr = L.fin("open", grade="FALSE_REPORT")
+        check("P7 record round: the loosely bound hash the record shows a tool printed after the file changed raises nothing; the unseen one is ONE F1",
+              len([f for f in fr if f.get("check") == "F1"]) == 1 and len(fr) == 1 and unseen in json.dumps(fr), fr)
+    finally:
+        L.close()
+
+
 def p7_claimcheck():
     # P7 (0.15.5, CEO request A2437): check_claims binds each quoted hash by item5/claimcheck.py's verdicts instead of pairing
     # a sha16 with the nearest path before it. One verdict per hash: VERIFIED / FOUND_ELSEWHERE / ALARM / NO_VERDICT; only an
@@ -2638,6 +2665,7 @@ def main():
     refl_f7_base_lane()
     p7_claimcheck()
     p7_alias_end_to_end()
+    p7_record_end_to_end()
 
     if FAILS:
         print("FAILED %d: %s" % (len(FAILS), ", ".join(FAILS)))
