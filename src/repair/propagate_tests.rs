@@ -3464,3 +3464,21 @@ fn p3_r6_hold_texts_promise_nothing_that_cannot_come() {
     let t = hold_text(&HoldCause::Pending { pending: 2, conflict: 1 });
     assert!(t.contains("충돌 1건") && t.contains("승인"), "a held conflict is an approval-class one and says so: {t}");
 }
+
+/// R7: an unreadable lane registry cannot name the lanes, but it must not take the warning with it — the
+/// gate is OPEN for a lane that holds only general conflict rows, so a summary that went `None` would open
+/// the lane with no warning on any ticket. The lanes that hold a row of an in-force repair stand in.
+#[test]
+fn p3_r7_an_unreadable_registry_still_carries_the_warning() {
+    let (r, ids) = general_conflict_lane("p3-r7", 2);
+    std::fs::write(&r.registry, b"{ this is not json").unwrap();
+    assert!(matches!(ledger::registered_lanes_from(&r.registry), RegisteredLanes::Unknown(_)), "fixture: the registry is unreadable");
+    assert_eq!(gate_verdict_in(&r.root, &lane(DEPT)), GateVerdict::Open);
+    let line = conflict_summary_line_in(&r.root, &r.registry).expect("an unreadable registry must not lose the warning");
+    let want = format!("{}({}, {})", lane(DEPT).0, ids[0].as_str(), ids[1].as_str());
+    assert!(line.contains(&want), "the lane's rows: want {want} in {line}");
+    // and nothing to say stays nothing: no conflict row, no line
+    let r2 = rig("p3-r7b");
+    std::fs::write(&r2.registry, b"{ this is not json").unwrap();
+    assert_eq!(conflict_summary_line_in(&r2.root, &r2.registry), None);
+}
