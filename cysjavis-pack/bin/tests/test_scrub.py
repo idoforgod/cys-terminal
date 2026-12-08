@@ -423,6 +423,14 @@ check("cp1252 stdout: JWT 마스킹됨(n>=1, 값 없음)", "\nn=0" not in r.stdo
 check("cp1252 stdout: 옵트인 무작위 마스킹됨(n2>=1, 값 없음)", "n2=0" not in r.stdout and "n2=" in r.stdout and _rv not in r.stdout, r.stdout[:80])
 
 
+# ── ⑩ INTEG-FIX1 (P8 x Q9): 팩 발행 비밀 스캐너가 테스트 픽스처를 오탐·차단하지 않는다 ──
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+_PACK_SCANNER = os.path.join(_REPO_ROOT, "scripts", "scan-pack-secrets.sh")
+if os.path.isfile(_PACK_SCANNER) and os.path.exists(os.path.join(_REPO_ROOT, ".git")):
+    _scan = subprocess.run(["bash", _PACK_SCANNER], cwd=_REPO_ROOT, capture_output=True, text=True, timeout=60)
+    check("P8 x Q9: scripts/scan-pack-secrets.sh 통과(exit 0)", _scan.returncode == 0,
+          (_scan.returncode, (_scan.stdout + _scan.stderr).strip()[:300]))
+
 if _fail:
     print("\n%d FAIL: %s" % (len(_fail), _fail))
     sys.exit(1)
