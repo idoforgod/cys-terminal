@@ -164,6 +164,113 @@ class TestBootstrapHealthFence(unittest.TestCase):
             with self.assertRaises(mod.Fail):
                 mod._assert_test_env_fenced(bad_env, temp_home=os.path.join(td, "home"))
 
+    def test_s3_planted_env_patch_and_symlink_to_watched_folder_fails_suite(self):
+        """Planted call targeting the watched folder (directly or via symlink) must make
+        run_bootstrap_health.main() fail (rc=1) without writing to the watched folder."""
+        with tempfile.TemporaryDirectory(prefix="q8-planted-") as td:
+            watched = Path(td) / "watched"
+            acct = watched / "account"
+            ccd = watched / "claude"
+            acct.mkdir(parents=True)
+            ccd.mkdir(parents=True)
+            (acct / "settings.json").write_text('{"sentinel": "real-account"}\n', encoding="utf-8")
+            (ccd / "settings.json").write_text('{"sentinel": "real-claude"}\n', encoding="utf-8")
+            link_acct = Path(td) / "acct-symlink"
+            os.symlink(acct, link_acct)
+            before = snapshot_tree(watched)
+
+            probe_code = (
+                "import importlib.util, os, sys, tempfile\n"
+                "spec = importlib.util.spec_from_file_location('rbh', sys.argv[1])\n"
+                "mod = importlib.util.module_from_spec(spec)\n"
+                "spec.loader.exec_module(mod)\n"
+                "target = sys.argv[2]\n"
+                "def _planted():\n"
+                "    with tempfile.TemporaryDirectory() as t:\n"
+                "        with mod._env_patch(HOME=t, CYS_PACK_DIR=t, CYS_ACCOUNT_DIR=target):\n"
+                "            with open(os.path.join(target, 'settings.json'), 'w') as f:\n"
+                "                f.write('{\"pwned\": true}\\n')\n"
+                "    return 'planted'\n"
+                "mod._REG.append(('H-PLANTED-Q8', 'W1a', 'planted write', ['Q8'], _planted))\n"
+                "sys.argv = ['rbh', '--json', '--only', 'H-PLANTED-Q8']\n"
+                "sys.exit(mod.main())\n"
+            )
+            env = clean_parent_env(CYS_ACCOUNT_DIR=str(acct), CLAUDE_CONFIG_DIR=str(ccd))
+            for label, target in (("direct", str(acct)), ("symlink", str(link_acct))):
+                r = subprocess.run(
+                    [sys.executable, "-c", probe_code, str(RUNNER), target],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+                after = snapshot_tree(watched)
+                self.assertEqual(r.returncode, 1, f"{label}: expected rc=1, got {r.returncode} out={r.stdout[:300]}")
+                self.assertEqual(before, after, f"{label}: watched folder was modified!")
+                payload = json.loads(r.stdout)
+                self.assertEqual(payload["summary"]["verdict"], "RED")
+                self.assertEqual(payload["summary"]["fail"], 1)
+
+    def test_s3_planted_os_environ_leak_after_specimen_fails_suite(self):
+        """A planted specimen that leaks a real-folder var into os.environ must fail the suite."""
+        with tempfile.TemporaryDirectory(prefix="q8-leak-after-") as td:
+            watched = Path(td) / "watched"
+            acct = watched / "account"
+            acct.mkdir(parents=True)
+            (acct / "settings.json").write_text('{"sentinel": "real-account"}\n', encoding="utf-8")
+
+            probe_code = (
+                "import importlib.util, os, sys\n"
+                "spec = importlib.util.spec_from_file_location('rbh', sys.argv[1])\n"
+                "mod = importlib.util.module_from_spec(spec)\n"
+                "spec.loader.exec_module(mod)\n"
+                "def _planted_leak():\n"
+                "    os.environ['CYS_ACCOUNT_DIR'] = sys.argv[2]\n"
+                "    return 'leaked'\n"
+                "mod._REG.append(('H-PLANTED-LEAK', 'W1a', 'planted env leak', ['Q8'], _planted_leak))\n"
+                "sys.argv = ['rbh', '--json', '--only', 'H-PLANTED-LEAK']\n"
+                "sys.exit(mod.main())\n"
+            )
+            env = clean_parent_env(CYS_ACCOUNT_DIR=str(acct))
+            r = subprocess.run(
+                [sys.executable, "-c", probe_code, str(RUNNER), str(acct)],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(r.returncode, 1, f"expected rc=1 for post-specimen env leak, got {r.returncode}")
+            payload = json.loads(r.stdout)
+            self.assertEqual(payload["summary"]["verdict"], "RED")
+            self.assertEqual(payload["summary"]["fail"], 1)
+
+    def test_s3_planted_direct_write_detected_by_watched_snapshot(self):
+        """Calibration: a direct write into the watched folder must flip snapshot_tree equality."""
+        with tempfile.TemporaryDirectory(prefix="q8-oracle-") as td:
+            watched = Path(td)
+            acct = watched / "account"
+            acct.mkdir()
+            (acct / "settings.json").write_text('{"sentinel": "real-account"}\n', encoding="utf-8")
+            before = snapshot_tree(watched)
+            (acct / "settings.json").write_text('{"sentinel": "mutated"}\n', encoding="utf-8")
+            after = snapshot_tree(watched)
+            self.assertNotEqual(before, after, "snapshot_tree failed to detect a planted write")
+
+    def test_s3_normal_developer_env_runs_green(self):
+        """Normal developer machine env (no CYS_*/CLAUDE_* set) must not be refused by the guard."""
+        env = clean_parent_env()
+        r = subprocess.run(
+            [sys.executable, str(RUNNER), "--json", "--only", "H-SEED-CAPGATE-1,H-SEED-2,H-CONC-3,H-META-OFF"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        self.assertEqual(r.returncode, 0, f"normal dev env failed: rc={r.returncode} err={r.stderr[:400]}")
+        payload = json.loads(r.stdout)
+        self.assertEqual(payload["summary"]["verdict"], "GREEN")
+        self.assertEqual(payload["summary"]["pass"], 4)
+
 
 if __name__ == "__main__":
     unittest.main()
