@@ -226,6 +226,19 @@ for nm in ("Restore-Card-Stale-Marker-Review-Of-Quartz-Jumps-Fox-2026-12-07-V2",
     check("이름 전제(후보) %s…" % nm[:12], _candidate(nm))
     out, n = s.scrub("marker `" + nm + "` listed")
     check("일반 낱말을 하이픈·밑줄로 이은 이름은 비밀 아님 %s…" % nm[:12], n == 0 and out == "marker `" + nm + "` listed", (n, out))
+# 실제 TODO 의 lane·마커 이름은 낱말 사이에 시각(20261207T223705Z)·짧은 코드(P8·RC2)가 낀다 — 같은 모양을 부품으로 조립
+for nm in ("-".join(["PK", "RC2", "Plan", "review", "round", "notes", "draft", "sealed", "20261207T223705Z", "final"]),
+           "-".join(["RELEASE", "Review", "round", "notes", "draft", "20261207T223705Z"]),
+           "_".join(["IDEMPOTENT", "quartz", "vexing", "z20261207z", "final", "Check"]),
+           "-".join(["stale", "marker", "three", "plain", "words", "quartz", "jumps", "fox", "20261207T223705Z"])):
+    check("이름 전제(후보·시각 낀 모양) %s…" % nm[:12], _candidate(nm))
+    out, n = s.scrub("lane=" + nm + " status=active")
+    check("시각·코드가 낀 낱말 이름은 비밀 아님 %s…" % nm[:12], n == 0 and out == "lane=" + nm + " status=active", (n, out))
+# 낱말 접두가 붙어도 무작위 몸통은 잡는다(면제는 낱말형이 아닌 토막 합 20자 이하일 때만)
+for pre in ("prod-api-", "live_key_", "Release-Notes-"):
+    body = _mixed(51, 40)
+    ok, d = _masked("x " + pre + body + " y", body)
+    check("낱말 접두 + 무작위 40자는 잡는다 %s" % pre, ok, d)
 
 # ── ⑧ 짧은 여섯 모양 유지(이 하한 아래로 올리지 않는다) ──────────────────────
 for name, text, needle in (
