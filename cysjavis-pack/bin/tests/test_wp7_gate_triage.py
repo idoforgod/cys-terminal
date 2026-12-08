@@ -155,9 +155,13 @@ _TARGETS = ["cysjavis-pack/bin/javis_resource_gate.py",
 if not os.path.isfile(_SCAN):
     check("4-secret-scan존재", False, _SCAN)
 else:
-    r = subprocess.run(["bash", _SCAN] + _TARGETS, cwd=ROOT, capture_output=True, text=True)
+    scan_env = dict(os.environ)
+    default_pat = os.path.expanduser("~/.config/cys-terminal/secret-scan.local")
+    if "SECRET_SCAN_PATTERNS" not in scan_env and not os.path.isfile(default_pat):
+        scan_env["SECRET_SCAN_PATTERNS"] = "none"
+    r = subprocess.run(["bash", _SCAN] + _TARGETS, cwd=ROOT, env=scan_env, capture_output=True, text=True)
     hits = [ln for ln in (r.stdout or "").splitlines()
-            if ln.startswith(("PATH\t", "WIN-PATH\t", "PROFILE\t", "EMAIL\t", "SECRET\t", "HANDLE\t"))]
+            if ln.startswith(("PATH\t", "WIN-PATH\t", "PROFILE\t", "EMAIL\t", "SECRET\t", "LOCAL\t"))]
     check("4-WP7파일이발행게이트를통과한다", r.returncode == 0,
           "rc=%d · 적발 %d건 (예: %s)" % (r.returncode, len(hits),
                                           (hits[0][:120] if hits else "-")))

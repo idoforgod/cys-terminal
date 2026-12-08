@@ -40,6 +40,8 @@ jobs:
       # 누출을 차단한다. 비0이면 워크플로우 실패. windows 러너라 Git Bash로 실행(shell: bash).
       - name: Secret/PII scan (pre-build hard-gate)
         shell: bash
+        env:
+          SECRET_SCAN_PATTERNS: none
         run: bash scripts/secret-scan.sh --all
 
       - name: Setup Bun

@@ -25,6 +25,13 @@ sh scripts/version-check.sh      # version SOT consistency (release PRs only)
 do not push** (the gate is fail-closed; its output redacts the offending value). Exit 2 means
 "could not judge" and is **not** a pass either.
 
+Personal literal patterns live outside the repo in `~/.config/cys-terminal/secret-scan.local`
+(mode `600`, one ERE per line, `#` comments ignored; override path via `SECRET_SCAN_PATTERNS`).
+If that file is missing or empty, `secret-scan.sh` fails closed with exit 2. On a machine or CI
+runner with no personal literals to guard, set `SECRET_SCAN_PATTERNS=none` (or put a single line
+`none` in the pattern file) so the generic rules still run with a notice that personal literals are
+not checked.
+
 Wire it per clone so it also runs on every commit:
 `ln -sf ../../scripts/secret-scan.sh .git/hooks/pre-commit`. In a **linked worktree** the hooks
 directory is shared (`$GIT_COMMON_DIR/hooks`) and that relative path resolves to the *main

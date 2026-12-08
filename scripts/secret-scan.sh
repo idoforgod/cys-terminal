@@ -29,8 +29,36 @@ if [ -z "$top" ] || ! cd "$top"; then
   exit 2
 fi
 
-findings="$(mktemp)"; grep_errs="$(mktemp)"; grep_raw="$(mktemp)"; list_file="$(mktemp)"
-trap 'rm -f "$findings" "$grep_errs" "$grep_raw" "$list_file"' EXIT
+findings="$(mktemp)"; grep_errs="$(mktemp)"; grep_raw="$(mktemp)"; list_file="$(mktemp)"; local_pat_file="$(mktemp)"
+trap 'rm -f "$findings" "$grep_errs" "$grep_raw" "$list_file" "$local_pat_file"' EXIT
+
+# 로컬 개인 리터럴 패턴 파일(미추적, ERE 1줄 1패턴, # 주석·빈 줄 무시).
+# 미설정 기본값: ~/.config/cys-terminal/secret-scan.local
+# 파일 부재·빈 파일 = 판정 불가(exit 2). 개인 리터럴이 없는 환경(CI 등)은 SECRET_SCAN_PATTERNS=none 명시.
+local_mode="file"
+pat_spec="${SECRET_SCAN_PATTERNS:-$HOME/.config/cys-terminal/secret-scan.local}"
+if [ "$pat_spec" = "none" ]; then
+  local_mode="none"
+  echo "secret-scan: personal literals NOT checked (SECRET_SCAN_PATTERNS=none)" >&2
+else
+  if [ ! -f "$pat_spec" ] || [ ! -r "$pat_spec" ]; then
+    echo "✗ secret-scan: local pattern file missing or unreadable — cannot judge personal literals (exit 2)." >&2
+    echo "  Create ~/.config/cys-terminal/secret-scan.local (mode 600, one ERE per line, # comments)" >&2
+    echo "  or set SECRET_SCAN_PATTERNS=none (or a file containing only 'none') if this machine has no personal literals." >&2
+    exit 2
+  fi
+  grep -Ev '^[[:space:]]*(#|$)' "$pat_spec" > "$local_pat_file" || true
+  eff_lines=$(wc -l < "$local_pat_file" | tr -d ' ')
+  if [ "$eff_lines" -eq 0 ]; then
+    echo "✗ secret-scan: local pattern file has no effective patterns — cannot judge personal literals (exit 2)." >&2
+    echo "  Add one ERE per line to ~/.config/cys-terminal/secret-scan.local, or put 'none' / set SECRET_SCAN_PATTERNS=none." >&2
+    exit 2
+  fi
+  if [ "$eff_lines" -eq 1 ] && grep -qx 'none' "$local_pat_file"; then
+    local_mode="none"
+    echo "secret-scan: personal literals NOT checked (declared none in local pattern file)" >&2
+  fi
+fi
 
 mode="${1:-staged}"
 files=()
@@ -57,9 +85,11 @@ if [ "${#files[@]}" -eq 0 ]; then
 fi
 
 # 스캔 제외(노이즈·바이너리·잠금파일): 시크릿이 살지 않고 오탐만 만드는 파일들
-# 스캐너 자신과 형제 스캐너(scan-pack-secrets.sh)는 제외 — 둘 다 자기 패턴/정책 정의에 /Users/cys·
-# 토큰 형식·개인 핸들(ysfuture)이 리터럴로 들어 자기-오탐을 만든다(린터 관례)
-skip_re='\.(lock|png|jpe?g|gif|ico|svg|woff2?|ttf|wasm|pdf|zip|dmg|msi|exe)$|(^|/)Cargo\.lock$|(^|/)LICENSE$|(^|/)secret-scan\.sh$|(^|/)scan-pack-secrets\.sh$'
+# 바이너리·잠금파일은 일반·로컬 규칙 모두 건너뛴다.
+bin_skip_re='\.(lock|png|jpe?g|gif|ico|svg|woff2?|ttf|wasm|pdf|zip|dmg|msi|exe)$|(^|/)Cargo\.lock$'
+# 일반 규칙은 스캐너 자신·형제 스캐너·LICENSE 를 제외한다(정규식·공개 문구 자기오탐 방지).
+# 로컬 패턴 규칙은 bin_skip_re 만 제외하므로 secret-scan.sh · scan-pack-secrets.sh · LICENSE 도 검사한다.
+skip_re="$bin_skip_re"'|(^|/)LICENSE$|(^|/)secret-scan\.sh$|(^|/)scan-pack-secrets\.sh$'
 # 더미 username(제네릭화된 테스트 픽스처) — 그 외 /Users/<name>은 개인경로로 차단.
 # ★이름 목록은 **한 벌**이다(`dummy_names`). POSIX 판과 Windows 판이 각자 목록을 들면
 #   한쪽만 늘어나 같은 이름이 한 OS 에서만 통과하는 비대칭이 생긴다.
@@ -78,13 +108,6 @@ win_dummy_user_re='[A-Za-z]:\\+Users\\+('"$dummy_names"')([^A-Za-z0-9._-]|$)'
 #   전역 오탐 목록(email_fp_re)에 올린다 — 그 문서들을 포함해 저장소 어디서든 다른 실주소는
 #   그대로 잡힌다(허용 폭이 파일에서 리터럴 주소로 좁아졌다).
 email_fp_re='example\.(com|org|net)|noreply|@types/|@google/|@tauri|@scope|user@host|you@|cysinsight@gmail\.com'
-# 개인 계정 핸들 denylist(맨몸) — /Users·.claude- 접두 없이 계정키·설정값으로 박힌 개인 핸들도 차단한다.
-# 넓은 패턴 대신 '알려진 개인 핸들'만 명시 등재해 제네릭 영어단어 오탐을 배제한다(deny-by-default 유지).
-# ysfuture = 오너 개인 alias·이메일 prefix. 부분일치라 'claude-ysfuture'·'ysfuture@…'도 함께 걸린다.
-# cys-macbook = 오너 macOS/Windows 기계 계정명(2026-08-24 실측 누출 3파일 22곳). 경로 접두 없이
-#   pane 제목 꼬리(`cso-claude · cys-macbook`)·프롬프트 검체로도 박혀 있어 규칙 1·1′만으로는 안 걸린다.
-# ★브랜드 `cysinsight` 는 여기 넣지 않는다 — LICENSE·README·홈페이지 URL 에 실린 공개 식별자다.
-handle_deny_re='ysfuture|cys-macbook'
 
 # 첫 단 grep(파일 판독) — rc 0=매치 · 1=무매치 · ≥2=판독 실패/정규식 엔진 오류.
 #   ≥2 는 버리지 않고 기록한다(끝에서 판정 불가 exit 2). 매치 줄은 stdout 으로 넘겨 기존
@@ -108,6 +131,13 @@ for f in "${files[@]}"; do
     case "$mode" in --all|--staged|staged|"") ;; *) missing_args+=("$f") ;; esac
     continue
   fi
+  printf '%s' "$f" | grep -qE "$bin_skip_re" && continue
+  # 5) 로컬 패턴 파일 규칙 — 스캐너 자신과 LICENSE 포함 전 텍스트 파일에 적용.
+  #    매치 본문(리터럴)은 출력하지 않고 라벨과 file:line 만 기록한다.
+  if [ "$local_mode" = "file" ]; then
+    g "$f" -nE -f "$local_pat_file" \
+      | awk -F: -v f="$f" '{print "LOCAL\t" f ":" $1}' >> "$findings" || true
+  fi
   printf '%s' "$f" | grep -qE "$skip_re" && continue
   scanned=$((scanned + 1))
 
@@ -120,9 +150,8 @@ for f in "${files[@]}"; do
   #     이름 첫 글자를 영숫자로 못박아 문서의 생략 표기(`C:\Users\...`)를 오탐하지 않는다.
   g "$f" -nE '[A-Za-z]:\\+Users\\+[A-Za-z0-9][A-Za-z0-9._-]*' | grep -vE "$win_dummy_user_re" \
     | sed "s|^|WIN-PATH\t$f:|" >> "$findings" || true
-  # 2) 개인 프로필/홈 디렉터리명 (제네릭화 대상) — ★구분자 무관(`/Users/cys`·`C:\Users\cys` 둘 다).
-  #    종전 `/Users/cys` 는 정슬래시 전용이라 Windows 표기의 같은 계정을 통과시켰다(사각 ②).
-  g "$f" -nE '\.claude-(ysfuture|cysinsight|cysfuturist)|[/\\]Users[/\\]+cys' \
+  # 2) 개인 프로필 디렉터리명 (제네릭화 대상 — 개인 리터럴은 로컬 패턴 파일로 분리)
+  g "$f" -nE '\.claude-(cysinsight|cysfuturist)' \
     | sed "s|^|PROFILE\t$f:|" >> "$findings" || true
   # 3) 이메일 (오탐 제외 — 파일 단위 면제 없음, 모든 파일을 같은 규칙으로 스캔)
   g "$f" -nE '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.(com|net|org|io|dev)' \
@@ -131,9 +160,6 @@ for f in "${files[@]}"; do
   #    'api_key = resolve_api_key()' 같은 함수호출·변수참조(따옴표 없음) 오탐을 배제한다.
   g "$f" -nE 'sk-ant-[A-Za-z0-9]|sk-[A-Za-z0-9]{20}|ghp_[A-Za-z0-9]{10}|github_pat_[A-Za-z0-9]|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9]|-----BEGIN [A-Z ]*PRIVATE KEY-----|(password|passwd|secret|api[_-]?key|access[_-]?token)["'"'"' ]*[:=][ ]*["'"'"'][A-Za-z0-9/+=_-]{12,}' \
     | sed "s|^|SECRET\t$f:|" >> "$findings" || true
-  # 5) 개인 계정 핸들(맨몸 denylist) — 접두(/Users·.claude-) 없이 계정키로 박혀도 차단(규칙2 보강)
-  g "$f" -nE "$handle_deny_re" \
-    | sed "s|^|HANDLE\t$f:|" >> "$findings" || true
 done
 
 # 판정 불가 사유(③ 부재 경로 · ④ 판독 실패)를 먼저 모은다 — 발견(exit 1)이 있으면 그것이 우선이지만
