@@ -285,7 +285,7 @@ class WireLineIsEncodableOnTheStdoutEncoding(unittest.TestCase):
 
     SCRIPT = os.path.join(BIN, "javis_event.py")
     PW = "Qz" + "7k" * 6 + "Lm"          # built at run time: a source literal of this shape trips the commit hook
-    URI = "postgres://svc:%s@db.internal:5432/main" % PW
+    URI = "postgres://svc:%s@example.com:5432/main" % PW
 
     def child(self, enc, *args, code=None):
         env = _env(PYTHONIOENCODING=enc)

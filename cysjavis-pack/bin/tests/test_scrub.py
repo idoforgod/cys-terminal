@@ -181,7 +181,7 @@ check("JWT scrub_obj 값 단위", _jwt(7) not in s.scrub_obj({"note": "x " + _jw
 for scheme in ("postgres", "mysql", "redis", "amqp", "https", "mongodb+srv", "ftp"):
     rng = random.Random(len(scheme))
     pw = "".join(rng.choice(string.ascii_letters + string.digits) for _ in range(16))
-    uri = "%s://svc%d:%s@db.internal:5432/main" % (scheme, len(scheme), pw)
+    uri = "%s://svc%d:%s@example.com:5432/main" % (scheme, len(scheme), pw)
     ok, d = _masked("연결: " + uri + " 로 접속", pw)
     check("자격증명 URI 마스킹 %s" % scheme, ok, d)
 pw2 = _rs(3, string.ascii_letters, 12)
@@ -227,11 +227,11 @@ _item = {"id": "a1", "summary": "열기: https://example.com:8443?contact=" + _E
 check("M1 승인 항목 모양 왕복 동일", s.scrub_obj(_item) == _item)
 # 대조군(진짜 자격증명은 여전히 가려진다 — 같은 모양에 userinfo 가 붙은 것까지)
 _pwc = _rs(5, string.ascii_letters + string.digits, 14)
-for name, tpl in (("기본 user:pw@host", "postgres://svc:{}@db.internal:5432/main"),
+for name, tpl in (("기본 user:pw@host", "postgres://svc:{}@example.com:5432/main"),
                   ("자격증명 + 포트 + 질의 속 이메일", "https://svc:{}@example.com:8443?contact=" + _EM),
                   ("자격증명 + 경로 + 질의 속 이메일", "https://svc:{}@example.com:8443/path?contact=" + _EM),
                   ("자격증명 + IPv6 host", "postgres://svc:{}@[::1]:5432/db"),
-                  ("자격증명, 비밀번호에 ':' 포함", "redis://svc:{}:x@cache.internal:6379/0"),
+                  ("자격증명, 비밀번호에 ':' 포함", "redis://svc:{}:x@example.com:6379/0"),
                   ("자격증명, 다른 URL 속 중첩", "https://example.com:8443/go?next=http://svc:{}@h.internal/x")):
     ok, d = _masked("연결: " + tpl.format(_pwc) + " 끝", _pwc)
     check("M1 대조군: 진짜 자격증명은 가린다 [%s]" % name, ok, d)
