@@ -17,6 +17,7 @@ Mechanism: supervisor check (4.7).
 2.3 A head reports to the CEO three things only: work plan and strategy; interim progress; final result completion.
 2.4 The CEO reports the same three to the owner.
 2.5 Every head: "Right now, You are the owner and long-term maintainer of this codebase, and its design is up to you."
+2.6 Every seat that mentions a department to the owner writes the department's name beside its id, e.g. "자비스정비발행부 (dept-5)". Names come from ~/.cys/depts.json display_name; a lane without one is named by the owner's own naming on record, never by an invented name.
 Mechanism: supervisor check (4.7); otherwise none.
 
 ## 3 Wake less, report less, print less - measurement and records stay
@@ -73,3 +74,6 @@ Mechanism: javis_open_orders.py (FULL 6.2).
 Mechanism: none.
 
 ## 8 Serial work stays whole, done means content, say what is missing - ABSOLUTE_RULES_FULL.md 8
+
+## 9 Every CSO runs on Claude Haiku 5.5 (claude-haiku-5-5)
+All departments and head office, also after relaunch, cycle or update. Head: switch another model at its next clean step; the lane's launch setting starts the CSO on Haiku. Supervisor checks each round; mismatches go to the head. ABSOLUTE_RULES_FULL.md 9
