@@ -1408,6 +1408,11 @@ def claim_verdicts(body, t, record=None, roots=None, variables=None):
             elif rd == "?":
                 out[tok] = ("NO_VERDICT", "the clause names several files and several hashes and no single reading of the order makes every "
                             "hash true: %s" % nh[0][1], "ambiguous")
+            elif bound is not None and not own:
+                # the line sets this hash beside one file, and ANOTHER file it names carries it: a swap (hash written with the
+                # wrong file) or a loose mention - the pairing is not unambiguous, so it is never confirmed and never alarmed
+                out[tok] = ("NO_VERDICT", "the line sets this hash beside %s, which does not carry it; another file the line names does: %s"
+                            % (bound[2], nh[0][1]), "ambiguous")
             else:
                 out[tok] = ("VERIFIED", nh[0][1], "match")
             continue
