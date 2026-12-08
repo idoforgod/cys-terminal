@@ -386,7 +386,7 @@ def _status(roles, master_seat="occupied", master_alive=True):
     return {"surfaces": surfs}
 
 
-def _spec_b64(pid="tp-1790300000-ab12", display="일반저술출판부"):
+def _spec_b64(pid="tp-1790300000-ab12", display="시험용가상부서"):
     import base64
     import json as _j
     return base64.urlsafe_b64encode(_j.dumps({"v": 1, "id": pid, "display": display,
@@ -452,7 +452,7 @@ def onboard_gate(m):
               "pushes=%r" % pushes)
         check("14a4 완결 → 대표 좌석 정확히 1회 · 편성 완료 라벨 · 첫 과제 명령(부서 소켓 결박) · 오너 1줄 보고",
               len(to_ceo) == 1 and to_ceo[0][1].startswith("[편성 완료") and "첫 과제" in to_ceo[0][1]
-              and S in to_ceo[0][1] and "오너" in to_ceo[0][1] and "일반저술출판부" in to_ceo[0][1],
+              and S in to_ceo[0][1] and "오너" in to_ceo[0][1] and "시험용가상부서" in to_ceo[0][1],
               "ceo=%r" % to_ceo)
         check("14a5 부서장 지시가 대표 알림보다 먼저(각성 → 첫 과제 순서)",
               len(pushes) == 2 and pushes[0][0] == S, "pushes=%r" % pushes)

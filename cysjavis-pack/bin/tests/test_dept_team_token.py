@@ -57,7 +57,7 @@ def spec_b64(obj):
 
 
 def good_spec(i=PID):
-    return {"v": 1, "id": i, "display": "일반저술출판부", "purpose": "책을 쓰고 출판한다.\n원고를 편집한다."}
+    return {"v": 1, "id": i, "display": "시험용가상부서", "purpose": "책을 쓰고 출판한다.\n원고를 편집한다."}
 
 
 def consume_ok(spec=None, pid=PID):
@@ -185,7 +185,7 @@ class Base(unittest.TestCase):
         team_md = os.path.join(self.home, ".cys", "pack-dept-%s" % name, "TEAM.md")
         with open(team_md, encoding="utf-8") as f:
             body = f.read()
-        self.assertIn("일반저술출판부", body)
+        self.assertIn("시험용가상부서", body)
         self.assertIn(PID, body)
 
 
