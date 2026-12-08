@@ -15740,15 +15740,16 @@ fn trust_prompt_hit(
 /// (Err, the launch does not start) unless the adapter is claude and the typed command carries exactly one
 /// `--model OVERSEER_MODEL` / `--model=OVERSEER_MODEL`: an empty / other-model `_role_args`, a non-claude adapter or an adapter
 /// cmd with its own --model is a refusal with the reason, never a silent plain or Opus launch. Role mgrloop-run* goes to
-/// mgrloop_run_launch_cmd (S1-WIRING-MGRLOOP: its tool walls first, or a refusal). Every other role's command is the adapter's
-/// own. The runtime guard (javis_overseer.py M1) stays the second layer.
+/// mgrloop_run_launch_cmd (S1-WIRING-MGRLOOP: its tool walls first, or a refusal). P15: every other role gets its role
+/// arguments after the program word and never a refusal (role_args_cmd). The runtime guard (javis_overseer.py M1) stays the
+/// second layer.
 fn launch_cmd_for(spec: &Value, role: &str, agent: &str) -> Result<String, String> {
     let cmd = spec["cmd"].as_str().ok_or("agent cmd missing")?;
     if role.starts_with(MGRLOOP_RUN_ROLE) {
         return mgrloop_run_launch_cmd(cmd, role, agent);
     }
     if !role.starts_with("overseer") {
-        return Ok(cmd.to_string());
+        return Ok(role_args_cmd(cmd, role, agent, cfg!(windows)));
     }
     if agent != "claude" {
         return Err(format!(
@@ -15773,6 +15774,158 @@ fn launch_cmd_for(spec: &Value, role: &str, agent: &str) -> Result<String, Strin
         ));
     }
     Ok(cmd)
+}
+
+/// P15: the words of a launch line as byte ranges - split at unquoted blanks and shell operators (an operator is a word of
+/// its own); quotes, backquotes, `$(..)` and `${..}` keep a word whole. `windows`: PowerShell escapes with a backquote and
+/// `\` is a path character there.
+fn launch_words(cmd: &str, windows: bool) -> Vec<std::ops::Range<usize>> {
+    let escape = if windows { '`' } else { '\\' };
+    let (mut words, mut start, mut quote, mut closers) = (Vec::new(), None, None, Vec::new());
+    let (mut escaped, mut previous) = (false, ' ');
+    for (i, c) in cmd.char_indices() {
+        let (mut blank, mut operator) = (false, false);
+        if escaped {
+            escaped = false;
+        } else if c == escape && quote != Some('\'') {
+            escaped = true;
+        } else if quote.is_some() {
+            if quote == Some(c) {
+                quote = None;
+            }
+        } else if matches!(c, '\'' | '"' | '`') {
+            quote = Some(c);
+        } else if (c == '(' || c == '{') && previous == '$' {
+            closers.push(if c == '(' { ')' } else { '}' });
+        } else if closers.last() == Some(&c) {
+            closers.pop();
+        } else if closers.is_empty() {
+            blank = c == ' ' || c == '\t';
+            operator = is_launch_operator(&cmd[i..i + c.len_utf8()]);
+        }
+        if blank || operator {
+            words.extend(start.take().map(|s| s..i));
+            if operator {
+                words.push(i..i + 1);
+            }
+        } else if start.is_none() {
+            start = Some(i);
+        }
+        previous = c;
+    }
+    words.extend(start.map(|s| s..cmd.len()));
+    words
+}
+
+fn is_launch_operator(word: &str) -> bool {
+    matches!(word, ";" | "|" | "&" | "<" | ">" | "\n" | "\r")
+}
+
+/// P15: a word as the program receives it, quotes and escapes removed - enough to name an option or the program.
+fn bare_launch_word(word: &str, windows: bool) -> String {
+    let escape = if windows { '`' } else { '\\' };
+    word.chars().filter(|&c| c != '\'' && c != '"' && c != escape).collect()
+}
+
+/// P15: the word the added arguments go after. On the claude adapter it is the first word that names claude (a NAME=value
+/// prefix, `env` or PowerShell's `&` may stand before it), on another adapter the first word that is a program.
+fn launch_program_word(cmd: &str, words: &[std::ops::Range<usize>], agent: &str, windows: bool) -> Option<usize> {
+    words.iter().position(|range| {
+        let word = &cmd[range.clone()];
+        if is_env_assignment(word) || is_launch_operator(word) {
+            return false;
+        }
+        if agent != "claude" {
+            return true;
+        }
+        let bare = bare_launch_word(word, windows);
+        let name = bare.rsplit(['/', '\\']).next().unwrap_or_default();
+        if windows {
+            ["claude", "claude.exe", "claude.cmd", "claude.bat", "claude.ps1"].contains(&name.to_ascii_lowercase().as_str())
+        } else {
+            name == "claude"
+        }
+    })
+}
+
+/// P15: does a word from `from` on (before a `--`) name claude's model?
+fn names_model(cmd: &str, from: usize, windows: bool) -> bool {
+    launch_words(cmd, windows)
+        .into_iter()
+        .skip(from)
+        .map(|range| bare_launch_word(&cmd[range], windows))
+        .take_while(|w| w != "--")
+        .any(|w| w == "--model" || w.starts_with("--model="))
+}
+
+/// P15: `cmd` without claude's model options - `--model X`, `--model=X` and the same two forms of `--fallback-model` - from
+/// word `from` up to a `--`. Every other byte stays as written.
+fn without_model_options(cmd: &str, from: usize, windows: bool) -> String {
+    let words = launch_words(cmd, windows);
+    let bare = |i: usize| bare_launch_word(&cmd[words[i].clone()], windows);
+    let (mut out, mut kept, mut i) = (String::new(), 0, from);
+    while i < words.len() && bare(i) != "--" {
+        let word = bare(i);
+        let separate = word == "--model" || word == "--fallback-model";
+        if !separate && !word.starts_with("--model=") && !word.starts_with("--fallback-model=") {
+            i += 1;
+            continue;
+        }
+        // the value is the next word, unless that is an operator or another option
+        let value = separate
+            && i + 1 < words.len()
+            && !is_launch_operator(&cmd[words[i + 1].clone()])
+            && !bare(i + 1).starts_with('-');
+        let last = i + usize::from(value);
+        // the blanks in front of the option go with it
+        let cut = if i == 0 { words[i].start } else { words[i - 1].end };
+        out.push_str(&cmd[kept..cut]);
+        kept = words[last].end;
+        i = last + 1;
+    }
+    out.push_str(&cmd[kept..]);
+    out
+}
+
+/// `cmd` with ` add` right after byte `end` (the end of the program word).
+fn with_words_after(cmd: &str, end: usize, add: &str) -> String {
+    if add.is_empty() {
+        return cmd.to_string();
+    }
+    format!("{} {add}{}", &cmd[..end], &cmd[end..])
+}
+
+/// P15: a role's `_role_args` for a line that no refusal checks, so plain words only (overseer_cmd_refusal_for's characters
+/// plus `,`), no `--` and no `=word`: nothing from the table adds shell syntax to the line. Anything else is left out and said
+/// on stderr - the seat starts.
+fn plain_role_args(role: &str, agent: &str, windows: bool) -> String {
+    let Some(args) = role_launch_args(role, agent) else {
+        return String::new();
+    };
+    let plain = |c: char| c.is_ascii_alphanumeric() || "_./:=-, \t".contains(c) || (windows && c == '\\');
+    if args.chars().all(plain) && !args.split_whitespace().any(|w| w == "--" || w.starts_with('=')) {
+        return args;
+    }
+    eprintln!("[launch-agent] role={role}: agents.json `_role_args` for {agent} is not plain words - left out");
+    String::new()
+}
+
+/// P15 S1: the launch command of a role other than overseer* / mgrloop-run*: the adapter cmd with the role's arguments right
+/// after the program word; no entry = the adapter cmd byte for byte. An entry never overrides the model the lane's cmd names.
+fn role_args_cmd(cmd: &str, role: &str, agent: &str, windows: bool) -> String {
+    let mut args = plain_role_args(role, agent, windows);
+    if args.is_empty() {
+        return cmd.to_string();
+    }
+    let words = launch_words(cmd, windows);
+    let Some(at) = launch_program_word(cmd, &words, agent, windows) else {
+        eprintln!("[launch-agent] role={role}: no {agent} program word in the adapter cmd - `_role_args` left out");
+        return cmd.to_string();
+    };
+    if names_model(cmd, at + 1, windows) {
+        args = without_model_options(&args, 0, windows).trim().to_string();
+    }
+    with_words_after(cmd, words[at].end, &args)
 }
 
 /// The overseer seat's model (owner's absolute rule (2) "감독관의 모델은 하이쿠 5.5로 한다"; RULING-S1-SUPERVISOR-03).
@@ -15998,8 +16151,8 @@ fn mgrloop_run_typed_line_refusal_for(cmd: &str, env: &[(String, String)], windo
 /// Extra launch arguments of a role on an adapter, from agents.json `_role_args` = {"<role prefix>": {"<adapter>": "<args>"}}:
 /// the disk file's table when it has one (agents.json is user-owned - its table wins, even without an entry, and then
 /// launch_cmd_for refuses the overseer), else the embedded vendor table (an install whose agents.json predates the key still
-/// gets the overseer's model). The longest matching role prefix wins; keys starting with "_" are notes. Only launch_cmd_for's
-/// overseer* branch and mgrloop_run_launch_cmd call it. An unreadable disk file falls back to the embedded table - load_agent_spec reports that file.
+/// gets the overseer's model). The longest matching role prefix wins; keys starting with "_" are notes. launch_cmd_for's
+/// branches call it (P15: every role). An unreadable disk file falls back to the embedded table - load_agent_spec reports that file.
 fn role_launch_args(role: &str, agent: &str) -> Option<String> {
     let disk: Option<Value> = read_launch_file(&cys::pack::pack_dir().join("agents.json"))
         .text()
