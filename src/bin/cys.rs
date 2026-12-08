@@ -36422,6 +36422,19 @@ mod tests {
         }
     }
 
+    /// P15: a rewritten line still starts - `$(..)` inside double quotes has its own quoting (nothing is cut out of it), an
+    /// escaped `\$(` opens nothing, and a wrapper's path argument named claude is not taken for the program.
+    #[test]
+    fn p15_s2_a_rewritten_line_is_not_broken() {
+        let pin = |cmd: &str| pin_cso_model(cmd, "cso", "claude", false);
+        assert_eq!(
+            pin(r#"claude --append-system-prompt "$(echo "use --model x")" --model opus"#),
+            r#"claude --model claude-haiku-5-5 --append-system-prompt "$(echo "use --model x")""#
+        );
+        assert_eq!(pin(r#"claude --x "\$(" --model opus"#), r#"claude --model claude-haiku-5-5 --x "\$(""#);
+        assert_eq!(pin("env -C /srv/claude claude --x --model opus"), "env -C /srv/claude claude --model claude-haiku-5-5 --x");
+    }
+
     /// ★S1-SUPERVISOR 19b S6 BAR 1, per caller: every launch / relaunch types the command launch_cmd_for built -
     /// launch-agent, in-seat restore, node-recover (all through boot_agent_on_surface), restore-fresh (run_restore ->
     /// run_launch_agent_opts) and the phoenix fallback (`cys launch-agent --role <role>`: pinned in the pack's
