@@ -128,5 +128,37 @@ class LiveScreenFixtures(unittest.TestCase):
             self.assertIn(label, got)
 
 
+# ---- flattened home path (Users_<name>_) in tracked text files: only placeholder usernames -------------------------
+FLAT_HOME_RX = re.compile(r"Users_([A-Za-z0-9.-]+)_")
+FLAT_HOME_ALLOWED = {"x", "user", "youruser", "USERNAME", "runner", "home"}
+
+
+def flat_home_problems(text):
+    bad = [m.group(1) for m in FLAT_HOME_RX.finditer(text) if m.group(1) not in FLAT_HOME_ALLOWED]
+    return ["flattened-home: %d non-placeholder user(s)" % len(bad)] if bad else []
+
+
+class FlattenedHomePath(unittest.TestCase):
+    def test_tracked_files_have_no_real_flattened_home(self):
+        files = subprocess.check_output(["git", "-C", REPO, "ls-files"], text=True).splitlines()
+        found = {}
+        for rel in files:
+            path = os.path.join(REPO, rel)
+            if not os.path.isfile(path):
+                continue
+            try:
+                text = read(rel)
+            except UnicodeDecodeError:
+                continue
+            probs = flat_home_problems(text)
+            if probs:
+                found[rel] = probs
+        self.assertEqual(found, {})
+
+    def test_control_planted_flattened_home_is_seen(self):
+        self.assertEqual(len(flat_home_problems("delivery-Users_alice_.local_state_cys.sock.jsonl")), 1)
+        self.assertEqual(flat_home_problems("delivery-Users_x_.local_state_cys.sock.jsonl"), [])
+
+
 if __name__ == "__main__":
     unittest.main()
