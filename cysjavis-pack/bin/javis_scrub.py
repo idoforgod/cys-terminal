@@ -42,8 +42,11 @@ _SECRET_PATTERNS = [
 # ★0.15.5 P8 — 라벨·접두 없는 무작위 문자열. 정규식 하나로는 못 가린다(소문자·대문자·숫자 동시 포함, hex 아님,
 # 엔트로피, 경로 안의 파일 이름, 낱말로 이은 이름) — 그래서 열을 찾고 아래 함수로 가른다.
 _RUN_RE = re.compile(r"[A-Za-z0-9_-]{32,}")
-_FILE_TAIL_RE = re.compile(r"\.[A-Za-z]{1,10}\b|[/\\]")      # 열 바로 뒤: 확장자 또는 경로 구분자
+# 열 바로 뒤: 확장자 또는 경로 구분자. 확장자는 짧고(최대 10자) **토큰 문자가 이어지지 않아야** 한다 —
+# `\b` 만 쓰면 'abc.Xy-…'(다음 토막이 글자 몇 개 뒤 '-')가 확장자로 읽혀 앞 열이 면제됐다(적대 시험에서 실측: 5% 가량).
+_FILE_TAIL_RE = re.compile(r"\.[A-Za-z][A-Za-z0-9]{0,9}(?![A-Za-z0-9_-])|[/\\]")
 _HEX_ONLY_RE = re.compile(r"[0-9A-Fa-f]+")
+_DIGEST_PREFIX_RE = re.compile(r"sha(?:1|224|256|384|512)-")   # SRI 표기 sha256-<base64> 는 해시다
 _SEP_RE = re.compile(r"[-_]+")
 # 이름의 한 토막 '낱말형': 소문자 낱말 · 첫 글자만 대문자 · 대문자 약어 · 숫자 · 짧은 '문자+숫자'(V2·P8·A2481)
 _WORDISH_RE = re.compile(r"[a-z]{2,}|[A-Z][a-z]+|[A-Z]{2,}|[0-9]+|[A-Za-z]{1,3}[0-9]{1,4}")
@@ -73,8 +76,8 @@ def _name_like(v):
 def _looks_random(v):
     """32자 이상 열이 값처럼 보이는가: 소문자·대문자·숫자 모두 포함 · hex 만이 아님 · 엔트로피 ≥ 4.3 ·
     낱말로 이은 이름이 아님."""
-    if _HEX_ONLY_RE.fullmatch(v):
-        return False            # sha256·커밋 해시 — 값과 구별할 수 없다(요청서가 인정한 한계)
+    if _HEX_ONLY_RE.fullmatch(v) or _DIGEST_PREFIX_RE.match(v):
+        return False            # sha256·커밋 해시(hex) · sha256-<base64> — 값과 구별할 수 없다(요청서가 인정한 한계)
     if not (re.search("[a-z]", v) and re.search("[A-Z]", v) and re.search("[0-9]", v)):
         return False
     return _entropy(v) >= _ENTROPY_MIN and not _name_like(v)

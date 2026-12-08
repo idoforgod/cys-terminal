@@ -135,6 +135,12 @@ def _mixed(seed, n):
     return "".join(pool)
 
 
+def _rs(seed, alphabet, n):
+    """seed 한 번으로 n자 — (generator 안에서 Random(seed) 를 매번 만들면 같은 글자만 나온다)"""
+    rng = random.Random(seed)
+    return "".join(rng.choice(alphabet) for _ in range(n))
+
+
 def _entropy(s):
     c = collections.Counter(s)
     return -sum(v / len(s) * math.log2(v / len(s)) for v in c.values())
@@ -168,7 +174,7 @@ for scheme in ("postgres", "mysql", "redis", "amqp", "https", "mongodb+srv", "ft
     uri = "%s://svc%d:%s@db.internal:5432/main" % (scheme, len(scheme), pw)
     ok, d = _masked("연결: " + uri + " 로 접속", pw)
     check("자격증명 URI 마스킹 %s" % scheme, ok, d)
-pw2 = "".join(random.Random(3).choice(string.ascii_letters) for _ in range(12))
+pw2 = _rs(3, string.ascii_letters, 12)
 for ctx, tpl in (("대문자 스킴", "POSTGRES://u:{}@h/db"), ("라벨 뒤", "uri_value=redis://u:{}@h:6379"),
                  ("괄호·따옴표 안", "(see \"amqp://u:{}@h\")")):
     ok, d = _masked(tpl.format(pw2), pw2)
@@ -201,13 +207,17 @@ out, n = s.scrub("x " + v31 + " y")
 check("경계: 31자는 잡지 않는다", n == 0 and out == "x " + v31 + " y", (n, out))
 
 # ── ⑦ 무작위 문자열 오탐 0 — 해시·경로·이름 ──────────────────────────────────
-sha256 = "".join(random.Random(5).choice("0123456789abcdef") for _ in range(64))
+sha256 = _rs(5, "0123456789abcdef", 64)
 upper_hex = sha256.upper()
 check("sha256(hex) 는 비밀 아님", s.scrub("digest " + sha256 + " ok")[1] == 0)
 check("대문자 hex 도 비밀 아님", s.scrub("digest " + upper_hex + " ok")[1] == 0)
 check("40자 git 해시", s.scrub("commit " + sha256[:40])[1] == 0)
-lower_only = "".join(random.Random(6).choice(string.ascii_lowercase) for _ in range(40))
+_sri = "sha256-" + _rs(8, string.ascii_letters + string.digits, 43) + chr(61)
+check("전제(후보) SRI base64 해시", _candidate(_sri.rstrip(chr(61))))
+check("sha256-<base64> 표기는 비밀 아님", s.scrub("integrity " + _sri + " ok")[1] == 0)
+lower_only = _rs(6, string.ascii_lowercase, 40)
 check("소문자만의 긴 열", s.scrub(lower_only)[1] == 0)
+check("전제: 합성 표본이 한 글자 반복이 아니다", len(set(sha256)) > 8 and len(set(lower_only)) > 8 and len(set(pw2)) > 4, (len(set(sha256)), len(set(lower_only)), len(set(pw2))))
 check("한 문자 반복", s.scrub("A1" * 30)[1] == 0)
 long40 = _mixed(31, 40)
 for name, text in (
@@ -218,6 +228,14 @@ for name, text in (
         ("윈도 경로", "C:\\proj\\round\\" + long40 + ".md")):
     out, n = s.scrub(text)
     check("경로 규칙: %s" % name, n == 0 and out == text, (n, out))
+for name, text in (("확장자(숫자 포함) + 공백", "see " + long40 + ".mp3 ok"), ("확장자 + 쉼표", "see " + long40 + ".md, ok"),
+                   ("이중 확장자", "see " + long40 + ".tar.gz ok")):
+    out, n = s.scrub(text)
+    check("경로 규칙: %s" % name, n == 0 and out == text, (n, out))
+# 점 뒤가 '글자 몇 개 + 하이픈…' 인 값 사슬은 확장자가 아니다 — 앞 열은 잡혀야 한다(적대 시험에서 새던 면제)
+chain = long40 + ".Ab-" + _mixed(61, 40)
+ok, d = _masked("x " + chain + " y", long40)
+check("점 뒤 'Ab-…' 는 확장자로 읽지 않는다(앞 열을 잡는다)", ok, d)
 out, n = s.scrub("value is " + long40 + " and done")
 check("경로 밖의 같은 열은 잡는다(경로 규칙 대조군)", n >= 1 and long40 not in out, (n, out))
 for nm in ("Restore-Card-Stale-Marker-Review-Of-Quartz-Jumps-Fox-2026-12-07-V2",
