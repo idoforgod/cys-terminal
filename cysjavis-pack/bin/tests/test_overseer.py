@@ -1869,6 +1869,9 @@ def p7_claimcheck():
         vv = verd_vars("E/a.md sha16 %s" % hb, {"E": os.path.dirname(a)})
         check("P7 alias: the same name with the hash of another file, written right after it, is an ALARM",
               isinstance(vv, dict) and vv.get(hb, ("",))[0] == "ALARM", vv)
+        vv = verd_vars("%s/ a.md sha16 %s" % (os.path.dirname(a), hb), {"E": os.path.dirname(a)})
+        check("P7 alias: a folder the line names AND a variable that points at it are ONE resolution (a.md, not 'two files'): the hash of b.md right after a.md is an ALARM",
+              isinstance(vv, dict) and vv.get(hb, ("",))[0] == "ALARM", vv)
         with CloudSpy([home, real_home_p7()], follow_block=[os.path.join(home, "Desktop")]) as spy:
             vv = verd_vars("S8fix.md sha16 %s" % ha, {"D": os.path.join(home, "Desktop", "x")})
         check("P7 alias: a bare name beside a variable folder under a cloud root is NO_VERDICT (cloud) and nothing there is touched",
