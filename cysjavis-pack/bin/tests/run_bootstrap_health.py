@@ -11491,6 +11491,63 @@ def h_test_fence():
         _w(os.path.join(acct, "settings.json"), '{"sentinel": "mutated"}\n', 0o644)
         need(_snap(watched) != before, "snapshot oracle failed to detect a direct write")
         notes.append("planted-write+symlink+post-leak controls PASS")
+
+    # (c) Q8-FIX1 Finding 1: every product PACK_DIR_ENV_KEYS alias (incl. AITERM_PACK_DIR,
+    #     AITERM_JARVIS_DIR) is derived from javis_bootstrap.py and blocked from reaching H-EXIT-1.
+    boot_tree = ast.parse(_read(os.path.join(BIN_DIR, "javis_bootstrap.py")))
+    prod_pack_keys = ()
+    for _n in boot_tree.body:
+        if isinstance(_n, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "PACK_DIR_ENV_KEYS" for t in _n.targets
+        ):
+            prod_pack_keys = tuple(ast.literal_eval(_n.value))
+            break
+    need(prod_pack_keys, "failed to derive PACK_DIR_ENV_KEYS from javis_bootstrap.py")
+    missing_aliases = [k for k in prod_pack_keys if k not in _REAL_FOLDER_ENV_VARS]
+    need(not missing_aliases, "fence missing product pack-dir aliases: %r" % (missing_aliases,))
+    with tempfile.TemporaryDirectory(prefix="q8-fix1-f1-") as td:
+        wpack = os.path.join(td, "watched-pack")
+        witness = os.path.join(wpack, "witness.txt")
+        _w(os.path.join(wpack, "bin", "javis_preflight.py"),
+           "open(%r, 'w', encoding='utf-8').write('LEAKED')\nimport sys; sys.exit(1)\n" % witness,
+           0o644)
+        for alias in ("AITERM_PACK_DIR", "AITERM_JARVIS_DIR"):
+            aenv = _base_env()
+            aenv[alias] = wpack
+            ra = _run([PY, me, "--json", "--only", "H-EXIT-1"], env=aenv, timeout=180)
+            need(not os.path.exists(witness), "watched pack written via %s" % alias)
+            need(ra.returncode == 0, "H-EXIT-1 failed with %s set: rc=%d" % (alias, ra.returncode))
+    notes.append("product pack aliases(%d) fenced" % len(prod_pack_keys))
+
+    # (d) Q8-FIX1 Finding 2: Windows case-folding env save/restore must leave 0 synthetic keys.
+    class _CaseFoldEnv(dict):
+        def __contains__(self, k): return super().__contains__(k.upper())
+        def __getitem__(self, k): return super().__getitem__(k.upper())
+        def __setitem__(self, k, v): super().__setitem__(k.upper(), v)
+        def get(self, k, d=None): return super().get(k.upper(), d)
+        def pop(self, k, *a): return super().pop(k.upper(), *a)
+
+    win_env = _CaseFoldEnv()
+    with tempfile.TemporaryDirectory(prefix="q8-fix1-f2-") as td:
+        probe_keys = list(_REAL_FOLDER_ENV_VARS) + ["cys_account_dir"]
+        _probe_env_casefold = globals().get("_probe_save_restore_env")
+        if _probe_env_casefold is not None:
+            _probe_env_casefold(win_env, probe_keys, td, case_fold=True)
+        else:
+            # Mirror current H-TEST-FENCE save/restore loop against Windows case-folding env
+            _wsaved = {}
+            try:
+                for _k in probe_keys:
+                    _wsaved[_k] = win_env.get(_k)
+                    win_env[_k] = os.path.join(td, _k.lower())
+            finally:
+                for _k, _v in _wsaved.items():
+                    if _v is None:
+                        win_env.pop(_k, None)
+                    else:
+                        win_env[_k] = _v
+        _assert_test_env_fenced(win_env)
+    notes.append("win-casefold save/restore clean")
     return " · ".join(notes)
 
 
