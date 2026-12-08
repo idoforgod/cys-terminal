@@ -465,6 +465,14 @@ jobs:
                   "workflow runs either at release time. Branch lane only, for the same reason as test_homepage_switch: the "
                   "pre-tag procedure requires ci-branch green on the tag SHA, and release / pack-release never run these.",
               ),
+              "test_forward_scrub": (
+                  {"ci-branch"},
+                  "scripts/tests/ suite (not a pack suite; 0.15.5 Q9-SCRUB). Forward-scrub regression guard with planted controls "
+                  "covering download-page fixtures, team-token department names, synthetic screen fixtures, flattened home paths, "
+                  "secret-scan.sh local pattern-file contract, and U16TextOnlyB docstring. Reads tracked repo files only and is "
+                  "not shipped in the pack. Branch lane only: pre-tag-ci-check.py requires ci-branch green on the tag SHA, so "
+                  "release / pack-release would only repeat the same check on the same SHA.",
+              ),
                             "test_verify_win_crt": (
                   {"ci-branch", "release"},
                   "scripts/tests/ 스위트(팩 스위트 아님 · R1-repair 2026-08-29 편입 — 그 전에는 "
@@ -1709,6 +1717,18 @@ jobs:
           set -euo pipefail
           f="scripts/tests/test_release_verify.py"
           [ -f "$f" ] || { echo "Missing release-verify suite: $f" >&2; exit 1; }
+          PYTHONDONTWRITEBYTECODE=1 python3 "$f"
+
+      # ★(0.15.5 · Q9-SCRUB) Forward-scrub regression guard, registered by name: verifies made-up download-page fixture,
+      #   made-up department display name, synthetic screen fixtures, no flattened home paths, local pattern-file contract
+      #   for secret-scan.sh, and plain U16TextOnlyB docstring (with planted controls). Branch lane only:
+      #   ALLOWED("test_forward_scrub") in the lane-parity gate above gives the reason. ★No `if:`.
+      - name: Forward-scrub guard (Q9-SCRUB regression + planted controls)
+        shell: bash
+        run: |
+          set -euo pipefail
+          f="scripts/tests/test_forward_scrub.py"
+          [ -f "$f" ] || { echo "Missing forward-scrub guard: $f" >&2; exit 1; }
           PYTHONDONTWRITEBYTECODE=1 python3 "$f"
 
       - name: Windows --help gate step pin (release.yml + windows-build.yml)

@@ -658,8 +658,8 @@ pub const PROMPT_TRAILER_TOKENS: [&str; 3] = ["for shortcuts", "bypass permissio
 /// 프레임 자)과 같은 값이어야 한다(파리티 핀 `prompt_trailer_rule_run_matches_tui_frame_run_min` · cys.rs 테스트).
 pub const PROMPT_TRAILER_RULE_MIN_RUN: usize = 8;
 /// ★(0.14.31 · triage 2026-09-08 · codex blocking) **상태줄 장식 글리프.** 이 줄이 사람이 친
-/// 문장이 아니라 TUI 가 그린 상태 바임을 가리키는 표지다 — 실측 문면 `? for shortcuts` ·
-/// `⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents` · `…43% context left` 는
+/// 문장이 아니라 TUI 가 그린 상태 바임을 가리키는 표지다 — 합성 예 `? for shortcuts` ·
+/// `⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents` · `…50% context left` 는
 /// 모두 이 글리프를 포함하고, 사람이 치는 초안(`shift+tab 동작을 설명해 줘`)은 포함하지 않는다.
 pub const STATUS_ROW_DECOR: [char; 10] = ['?', '⏵', '▶', '·', '←', '→', '…', '%', '⇧', '│'];
 /// ★(0.14.31 · 수렴 R2 · reviewer-claude/codex major F1) 상태줄 조각(chip)을 가르는 **열 패딩**의
@@ -674,8 +674,8 @@ pub const STATUS_ROW_PAD_MIN: usize = 4;
 pub const STATUS_ROW_TAIL_WORDS: [&str; 2] = ["on", "off"];
 /// ★(0.14.31 · 성찰 R1 · codex blocking ≡ claude R1-F1) **둘째 조각 이후**의 낱말 상한.
 ///
-/// 실측 꼬리 조각은 전부 4낱말 이하다 — `← for agents` · `Gemini 3.8 Flash` · `hig` ·
-/// `2 shells, 1 monitor` · `gpt-6-astra medium` · `~63% context left`. 사람이 조각 구분자
+/// 예시 꼬리 조각은 전부 4낱말 이하다 — `← for agents` · `Gemini 3.8 Flash` · `hig` ·
+/// `2 shells, 1 monitor` · `gpt-6-astra medium` · `~50% context left`. 사람이 조각 구분자
 /// (`·` · 열 패딩) 뒤에 이어 붙이는 말은 문장이라 이보다 길다. 넘치면 **보류**(리셋 안 함)다.
 pub const STATUS_ROW_TAIL_CHIP_MAX_WORDS: usize = 4;
 /// ★(0.14.31 · 성찰 R1) 낱말의 앞뒤에서 벗기는 문장부호 — 조각 안 낱말의 **모양**을 보기 전에
@@ -1714,9 +1714,9 @@ fn status_row_word_ok(word: &str) -> bool {
 /// ★(0.14.31 · 성찰 R1 · blocking) **둘째 조각 이후**의 조각 문법 — 토큰을 담지 않는 조각이
 /// 상태 바의 조각인가, 사람이 이어 붙인 말인가.
 ///
-/// 【실측 꼬리 조각 전량】 `← for agents`(2.1.263) · `Gemini 3.8 Flash` · `hig`(사용자 statusLine) ·
-/// `2 shells, 1 monitor`(2.1.263) · `gpt-6-astra medium` · `~63% context left`(codex-cli 0.153.4) ·
-/// `/rc`·`CTX 35%`·`5h 20%`(실측 사용자 statusLine · `LIVE_TUI_2_1_261_STATUS_BELOW_PROMPT`).
+/// 【예시 꼬리 조각 전량(합성 수치)】 `← for agents`(2.1.263) · `Gemini 3.8 Flash` · `hig`(사용자 statusLine) ·
+/// `2 shells, 1 monitor`(2.1.263) · `gpt-6-astra medium` · `~50% context left`(codex-cli 0.153.4) ·
+/// `/rc`·`CTX 12%`·`5h 34%`(합성 사용자 statusLine · `LIVE_TUI_2_1_261_STATUS_BELOW_PROMPT`).
 ///
 /// 【규칙 — 전부 AND】 ⓐ 물음표·느낌표가 없다 ⓑ 낱말 수 ≤ [`STATUS_ROW_TAIL_CHIP_MAX_WORDS`]
 /// ⓒ 낱말 전부가 [`status_row_word_ok`] 다.
@@ -2009,7 +2009,7 @@ fn marker_row_is_composer_row(lines: &[&str], li: usize, marker: &str, box_width
 ///   ⓑ 첫 줄이 상태줄이다 → 꼬리에 괘선이 **하나도 없어야** 한다(상자 없는 2.1.241 계열 레이아웃).
 ///      상태줄 아래에 괘선이 있으면 그 상태줄은 아직 상자 **안**이다(= 초안이 상태줄 모양이다).
 ///   ⓒ 그 밖은 거짓이다.
-/// 실측 2.1.263(`괘선` + 사용자 statusLine `Opus 5 · CTX 35% … /rc` + `⏵⏵ bypass permissions …`)은
+/// 2.1.263 형태(`괘선` + 사용자 statusLine `Opus 5 · CTX 12% … /rc` + `⏵⏵ bypass permissions …`)은
 /// ⓐ로 통과한다 — **꼬리 줄 전량을 위젯 문법으로 검사하지 않는 이유가 그 사용자 statusLine 이다**
 /// (statusLine 출력에는 고정 문법이 없다 · codex 설계 검토 2026-09-10 이 실측 반례로 지적).
 ///
@@ -3084,7 +3084,7 @@ mod tests {
         const LIVE_GRID_TAIL: &str = "────────────────────────────────────────────────────────────\n\
             ❯ \n\
             ────────────────────────────────────────────────────────────\n\
-            \x20 Opus 5 · CTX 35% · 5h 20% · 7d 33%                      /rc\n";
+            \x20 Opus 5 · CTX 12% · 5h 34% · 7d 56%                      /rc\n";
         let transcribed_gate_needle_over_live_grid = format!(
             "리뷰 결과: 관문 화면을 본문으로 전사한다.\n{}\n{LIVE_GRID_TAIL}",
             fixtures::THEME
@@ -3167,7 +3167,7 @@ mod tests {
                  ────────────────────────────────────────────────────────────\n\
                  ❯ \n\
                  ────────────────────────────────────────────────────────────\n\
-                 \x20 Opus 5 · CTX 35% · 5h 20% · 7d 33%                      /rc\n"
+                 \x20 Opus 5 · CTX 12% · 5h 34% · 7d 56%                      /rc\n"
             );
             for (name, screen) in [("전사된 관문", transcribed.as_str()), ("살아 있는 관문", live)] {
                 let gate = first_run_gates::identify(&gates, screen)
@@ -5711,7 +5711,7 @@ mod tests {
         assert!(is_numbered_item_row("12."));
         assert!(!is_numbered_item_row("  2.5 hours"));
         assert!(!is_numbered_item_row("  123. 너무 큰 번호"));
-        assert!(!is_numbered_item_row("  Opus 5 · CTX 35% · 5h 20% · 7d 33%"));
+        assert!(!is_numbered_item_row("  Opus 5 · CTX 12% · 5h 34% · 7d 56%"));
     }
 
     // ===== ★INTEG-LABELLED-BORDER (F1b · integration item 14) - screens captured with surface.read_text from scratch

@@ -3708,7 +3708,7 @@ mod tests {
     // ══════════════════════════════════════════════════════════════════════════
 
     /// ★B-443 실측 원장 행 — 살아 있는 dept-6 원장
-    /// `~/.cys/state/delivery-Users_cys_.local_state_cys-dept-dept-6_cys.sock.jsonl` 의 19593번째
+    /// `~/.cys/state/delivery-Users_user_.local_state_cys-dept-dept-6_cys.sock.jsonl` 의 19593번째
     /// 줄을 **바이트 그대로** 싣는다(읽기 전용 복사 · 손으로 지은 줄이 아니다). 사본은
     /// `_evidence/dept5-0.14.53-wp9-missionping-20261023/fixtures/` 에 있다.
     const REAL_PING_ROW: &str = r#"{"chars":122,"from":null,"from_label":"cli:inject","origin":"send","preview":"\u001b[200~지침 각성 확인 핑: 너의 절대지침(디렉티브)이 컨텍스트에 살아있다면, 다음 두 토큰을 공백 없이 이어붙","sha256":"1abe408f75d167b833b88ae86251f699cb8f446aca7c1e6869dcea77059e1049","surface":"23","ts":"2026-10-22T23:54:30Z","ts_epoch":1792713270.168418,"units":1,"v":1}"#;

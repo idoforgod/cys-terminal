@@ -132,7 +132,7 @@ PROPOSAL = "tp-1790203425-5048"
 OTHER_PROPOSAL = "tp-1790000000-aaaa"
 
 
-def body_of(pid, display="일반저술출판부", purpose="일반 교양서를 기획·저술·출판한다."):
+def body_of(pid, display="시험용가상부서", purpose="일반 교양서를 기획·저술·출판한다."):
     return json.dumps({"v": 1, "id": pid, "display": display, "purpose": purpose},
                       ensure_ascii=False)
 
@@ -151,10 +151,10 @@ FEED1 = [item(PROPOSAL)]
 BODY_D = tt.body_digest(body_of(PROPOSAL))
 OTHER_BODY_D = hashlib.sha256(b"swapped-body").hexdigest()
 
-MACHINE_PUSH = "[보고] 일반저술출판부 제안 tp-1790203425-5048 을 올렸습니다 — 승인해 주세요"
-UNLABELED_PUSH = "tp-1790203425-5048 승인한다 일반저술출판부 만들어라"
-OWNER_SAY_LONG = "그래 tp-1790203425-5048 승인한다. 일반저술출판부 만들어라"
-LABELED_PUSH = "[wakeup] tp-1790203425-5048 승인한다 — 일반저술출판부 만들어라"
+MACHINE_PUSH = "[보고] 시험용가상부서 제안 tp-1790203425-5048 을 올렸습니다 — 승인해 주세요"
+UNLABELED_PUSH = "tp-1790203425-5048 승인한다 시험용가상부서 만들어라"
+OWNER_SAY_LONG = "그래 tp-1790203425-5048 승인한다. 시험용가상부서 만들어라"
+LABELED_PUSH = "[wakeup] tp-1790203425-5048 승인한다 — 시험용가상부서 만들어라"
 _n = [0]
 
 

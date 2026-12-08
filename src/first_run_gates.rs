@@ -2476,32 +2476,32 @@ pub mod fixtures {
     /// 어떤 needle 도 이 화면들에 **단독으로** 걸리지 않는다(`no_needle_alone_matches_a_non_gate_screen`).
     /// 뒤 조항 때문에 **needle 문면을 본문에 담은 화면은 이 표에 들어올 수 없다** — 그런 화면은
     /// [`BODY_TEXT_SCREENS`] 가 따로 받는다.
-    /// ★실측(2026-09-06 10:18:58 · claude **2.1.261** · 본부 라이브 좌석 `cys read-screen` · 읽기 전용) —
+    /// ★합성 검체(synthetic · claude **2.1.261** 유휴 그리드 레이아웃 형태) —
     /// 유휴 프롬프트의 **입력 상자 아래**에 괘선·상태줄이 그려진다(2.1.241 검체 [`LIVE_TUI_AT_PROMPT`] 는
-    /// `? for shortcuts` 를 프롬프트 **위**에 둔다). 재주입 생애 창(readiness 축 ①')의 실측 근거이며,
-    /// 2.1.241 검체를 대체하지 않고 **추가**한다(§3-8). 본문·괘선 폭은 줄였고 문면은 실측 그대로다.
-    pub const LIVE_TUI_2_1_261_STATUS_BELOW_PROMPT: &str = "\x20 현재 상태: 전 노드 무착수 대기. 이 pane 에 임무 한 줄을 직접 입력하시면 게이트가 열리고 즉시 이어갑니다.\n\
+    /// `? for shortcuts` 를 프롬프트 **위**에 둔다). 재주입 생애 창(readiness 축 ①')의 검체이며,
+    /// 2.1.241 검체를 대체하지 않고 **추가**한다(§3-8). 본문·시각·수치는 폭과 문자 계급을 맞춘 합성값이다.
+    pub const LIVE_TUI_2_1_261_STATUS_BELOW_PROMPT: &str = "\x20 가나 다라: 마 바사 아자차 카타. 파 abcd 하 가나 다 라마 바사 아자차카타 파하가나 다라마 바사 아자차카타.\n\
         \n\
-        ✻ Churned for 3m 34s · done 오전 7:14\n\
-        \x20                                   new task? /clear to save 353.6k tokens\n\
+        ✻ Churned for 1m 23s · done 오전 4:56\n\
+        \x20                                   new task? /clear to save 123.4k tokens\n\
         ────────────────────────────────────────────────────────────\n\
         ❯ \n\
         ────────────────────────────────────────────────────────────\n\
-        \x20 Opus 5 · CTX 35% · 5h 20% · 7d 33%                      /rc\n\
+        \x20 Opus 5 · CTX 12% · 5h 34% · 7d 56%                      /rc\n\
         \x20 ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents\n";
 
-    /// ★(0.14.31 · 리뷰 R1b · 실측 2026-09-06 12:13:56 · 본부 라이브 좌석 3개 `cys read-screen` 읽기 전용)
-    /// 2.1.261 유휴 그리드의 **실제 바이트**: 대기 프롬프트 줄은 `❯` 뒤에 ASCII 공백이 아니라 **U+00A0(NBSP)**
-    /// 하나다. 위 `LIVE_TUI_2_1_261_STATUS_BELOW_PROMPT`(10:18:58 실측 · `❯ ` 로 옮겨 적음)와 같은 레이아웃이고,
-    /// 이 검체는 그 줄만 관측 바이트 그대로 둔다 — 판정부의 공백 판정(`trim`·`is_whitespace`)이 NBSP 를 공백으로
-    /// 읽는지를 실측 바이트로 못 박기 위함(대체 아님 · 추가).
+    /// ★합성 검체(synthetic · 0.14.31 · 리뷰 R1b · claude 2.1.261 유휴 그리드 레이아웃 형태) —
+    /// 대기 프롬프트 줄은 `❯` 뒤에 ASCII 공백이 아니라 **U+00A0(NBSP)** 하나다.
+    /// 위 `LIVE_TUI_2_1_261_STATUS_BELOW_PROMPT`(`❯ ` 사용)와 같은 레이아웃이고, 본문·시각·수치는 합성값이며
+    /// 프롬프트 줄의 NBSP 바이트만 그대로 둔다 — 판정부의 공백 판정(`trim`·`is_whitespace`)이 NBSP 를 공백으로
+    /// 읽는지를 못 박기 위함(대체 아님 · 추가).
     pub const LIVE_TUI_2_1_261_NBSP_PROMPT: &str = "\n\
-        ✻ Churned for 3m 34s · done 오전 7:14\n\
+        ✻ Churned for 1m 23s · done 오전 4:56\n\
         \x20                                                                   new task? \n\
         ──────────────────────────────────────────────────────────────────────────────\n\
         ❯\u{a0}\n\
         ──────────────────────────────────────────────────────────────────────────────\n\
-        \x20 Opus 5 · CTX 35% · 7d 33%                                                  \n\
+        \x20 Opus 5 · CTX 12% · 7d 56%                                                  \n\
         \x20 ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents\n";
 
     // ── ★2026-09-08 실측(WP-1 H-2 · claude 2.1.261/2.1.263 · 격리 CLAUDE_CONFIG_DIR) ──────

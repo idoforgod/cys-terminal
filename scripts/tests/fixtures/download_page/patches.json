@@ -10,7 +10,7 @@
    ]
   ],
   "real_sha256": "62416f29e8eb78121a95bdac29ef08a7f8eac69785c6e08baf09d3f3cada8df1",
-  "sha256": "b97c7d0ea07ff5d684389ef22d7e13fe94274aa0ffef73f8a68d76ff5bc9105c"
+  "sha256": "b18bd53c06521a471e4969b4bca1b35da30478dcf3be9739724818c57cff76b5"
  },
  "h04_wrong_card": {
   "base": "old27",
@@ -37,7 +37,7 @@
    ]
   ],
   "real_sha256": "7e2093125339ab9e4207dec42d06449093bc371aa524ec7969fa64d07cc5a43c",
-  "sha256": "3cf08952bf7c7aee96487ea4a6a8dc0be4b8e80923bb4ecc6330a8ce3764f514"
+  "sha256": "cf9bad8d90570f9de643575ec47e1f6efcac26d28c57daf639e1a8995f923c32"
  },
  "js_wrong_selected_button": {
   "base": "old27",
@@ -54,7 +54,7 @@
    ]
   ],
   "real_sha256": "db6b6a7ca53e249297b5c7868aa59c65cda3d2ca1dd6c4390bcfbfa212c6eccd",
-  "sha256": "6b0692a91aae605cd7b921afdc142cd186f05e4528d3f3164434f8e778c47e8f"
+  "sha256": "f94ce94f7f53e2c13a6becca71ea7f8d1efffc42be933fa05e024a8dea63ceb7"
  },
  "old27": {
   "base": "now",
@@ -211,6 +211,6 @@
    ]
   ],
   "real_sha256": "bdbc94c0f1a4290cf207332476b958e708548f98a1bb908cd0d3739ce1477cf9",
-  "sha256": "e12c82658aa7879a0006fc7e220ed53c86219a3ce54cf6f6b90a11f47ec54e3b"
+  "sha256": "b986fed274e5709466181a7b042771a524f896a1befe9c8d0261ef8ef96d77e1"
  }
 }

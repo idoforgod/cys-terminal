@@ -224,7 +224,7 @@ class Lab(object):
         """배달 원장(기동 표식 1줄 = 상태 ok) + feed(이 좌석이 올린 대기 제안 1건)."""
         now = time.time() if now is None else now
         p = self.paths()
-        body = json.dumps({"v": 1, "id": PROPOSAL, "display": "일반저술출판부",
+        body = json.dumps({"v": 1, "id": PROPOSAL, "display": "시험용가상부서",
                            "purpose": "일반 교양서를 기획·저술·출판한다."}, ensure_ascii=False)
         item = {"request_id": PROPOSAL, "kind": "team-create-request", "title": "팀 만들기 제안",
                 "body": body, "surface_id": int(SURFACE), "publisher_surface": int(SURFACE),

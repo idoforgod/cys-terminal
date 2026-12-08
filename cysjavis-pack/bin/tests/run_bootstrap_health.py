@@ -734,17 +734,15 @@ SECRET_SCAN_ALL_FACTOR = 2.0
 SECRET_SCAN_ALL_TIMEOUT_S = int(math.ceil(SECRET_SCAN_ALL_OBSERVED_MAX_S * SECRET_SCAN_ALL_FACTOR))
 SECRET_SCAN_ONE_FILE_TIMEOUT_S = 300      # unchanged; named so the wiring test can see it
 
+_SECRET_LOCAL_NEEDLE = "synth-local-" + "probe-99"
 _SECRET_PROBES = (
     # (표본 id, 기대 라벨, 본문) — 라벨은 `scripts/secret-scan.sh` 의 규칙 이름 그대로다.
     ("path", "PATH", "log: wrote /Users/%s/work/notes.md" % ("jd" + "oe")),
     ("win-path", "WIN-PATH", "install dir = C:\\Users\\%s\\AppData\\Local\\cys" % ("jd" + "oe")),
-    # ★사각 ②의 직격 표본 — 구 PROFILE 규칙은 정슬래시 전용이라 이 줄을 통과시켰다.
-    ("profile-win", "PROFILE", "USERPROFILE=C:\\Users\\%s" % ("c" + "ys")),
-    ("profile-dot", "PROFILE", "config = ~/.claude-%s/settings.json" % ("ysfut" + "ure")),
+    ("profile-dot", "PROFILE", "config = ~/.claude-%s/settings.json" % ("cys" + "insight")),
     ("email", "EMAIL", "contact: %s" % ("probe" + "@" + "acme-corp.dev")),
     ("secret", "SECRET", "AWS_ACCESS_KEY_ID=%s" % ("AKIA" + "1234567890ABCDEF")),
-    # ★사각 ③의 직격 표본 — 경로 접두 없이 pane 제목 꼬리로 박힌 오너 기계 계정명.
-    ("handle", "HANDLE", "node title = cso-claude · %s" % ("cys-mac" + "book")),
+    ("local", "LOCAL", "node title = cso-claude · %s" % _SECRET_LOCAL_NEEDLE),
 )
 
 # 음성 대조 — **승인된 더미만** 담긴 파일은 0건이어야 한다. 이 축이 없으면 "무엇에나 FIRE 하는
@@ -791,29 +789,34 @@ def h_secret_1():
     scan = os.path.join(REPO_DIR, "scripts", "secret-scan.sh")
     need(os.path.isfile(scan), "발행 게이트 스캐너 부재: %s" % scan)
 
-    def _scan(*args, timeout=SECRET_SCAN_ONE_FILE_TIMEOUT_S):
-        return _run([BASH, scan] + list(args), cwd=REPO_DIR, timeout=timeout)
-
-    def _labels(out):
-        return {ln.split("\t", 1)[0] for ln in out.splitlines() if "\t" in ln}
-
-    # ⓐ 산 트리
-    t_all = time.monotonic()
-    r = _scan("--all", timeout=SECRET_SCAN_ALL_TIMEOUT_S)
-    all_s = time.monotonic() - t_all
-    need(r.returncode == 0,
-         "산 트리에 시크릿·개인정보가 남아 있다(발행 차단) — exit=%d\n%s"
-         % (r.returncode, (r.stdout + r.stderr)[-2000:]))
-    m = re.search(r"clean \(mode=--all, (\d+) 파일\)", r.stdout)
-    need(m, "스캐너 clean 요약을 읽지 못했다(출력 계약 변경?): %r" % r.stdout[-400:])
-    scanned = int(m.group(1))
-    need(scanned >= 500,
-         "스캔 대상이 %d 파일뿐 — `git ls-files` 가 비었거나 목록이 끊겼다. '0건 발견'이 "
-         "'아무것도 안 봤다'와 구별되지 않는다(측정 실패를 통과로 접지 않는다)" % scanned)
-
-    # ⓑ 합성 변조 — 규칙별 양성 표본 + 음성 대조
     tmp = tempfile.mkdtemp(prefix="cys-secret-probe-")   # ★저장소 밖 · HOME 무접촉
     try:
+        pat_file = os.path.join(tmp, "secret-scan.local")
+        with open(pat_file, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("# synthetic local pattern for H-SECRET-1\n%s\n" % _SECRET_LOCAL_NEEDLE)
+        scan_env = _base_env({"SECRET_SCAN_PATTERNS": pat_file})
+
+        def _scan(*args, timeout=SECRET_SCAN_ONE_FILE_TIMEOUT_S):
+            return _run([BASH, scan] + list(args), cwd=REPO_DIR, env=scan_env, timeout=timeout)
+
+        def _labels(out):
+            return {ln.split("\t", 1)[0] for ln in out.splitlines() if "\t" in ln}
+
+        # ⓐ 산 트리
+        t_all = time.monotonic()
+        r = _scan("--all", timeout=SECRET_SCAN_ALL_TIMEOUT_S)
+        all_s = time.monotonic() - t_all
+        need(r.returncode == 0,
+             "산 트리에 시크릿·개인정보가 남아 있다(발행 차단) — exit=%d\n%s"
+             % (r.returncode, (r.stdout + r.stderr)[-2000:]))
+        m = re.search(r"clean \(mode=--all, (\d+) 파일\)", r.stdout)
+        need(m, "스캐너 clean 요약을 읽지 못했다(출력 계약 변경?): %r" % r.stdout[-400:])
+        scanned = int(m.group(1))
+        need(scanned >= 500,
+             "스캔 대상이 %d 파일뿐 — `git ls-files` 가 비었거나 목록이 끊겼다. '0건 발견'이 "
+             "'아무것도 안 봤다'와 구별되지 않는다(측정 실패를 통과로 접지 않는다)" % scanned)
+
+        # ⓑ 합성 변조 — 규칙별 양성 표본 + 음성 대조
         fired = []
         for pid, label, body in _SECRET_PROBES:
             f = os.path.join(tmp, "probe-%s.txt" % pid)
@@ -827,6 +830,9 @@ def h_secret_1():
             need(label in got,
                  "합성 표본 %s 가 %s 규칙으로 잡히지 않았다(잡힌 라벨=%s) — 그 규칙이 죽었다"
                  % (pid, label, sorted(got) or "없음"))
+            if label == "LOCAL":
+                need(_SECRET_LOCAL_NEEDLE not in (pr.stdout + pr.stderr),
+                     "LOCAL 매치가 리터럴 본문을 그대로 출력했다")
             fired.append("%s→%s" % (pid, label))
 
         clean = os.path.join(tmp, "negative-control.txt")
@@ -899,7 +905,8 @@ def h_secret_2():
     try:
         home = os.path.join(tmp, "home")
         os.makedirs(home)
-        env = _base_env({"HOME": home, "GIT_CEILING_DIRECTORIES": tmp, "GIT_CONFIG_NOSYSTEM": "1"})
+        env = _base_env({"HOME": home, "GIT_CEILING_DIRECTORIES": tmp, "GIT_CONFIG_NOSYSTEM": "1",
+                         "SECRET_SCAN_PATTERNS": "none"})
 
         def _scan(cwd, *args):
             return _run([BASH, scan] + list(args), cwd=cwd, env=env, timeout=120)

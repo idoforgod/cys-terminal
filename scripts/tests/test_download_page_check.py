@@ -356,7 +356,7 @@ def fresh(name):
 
 class Fixtures(unittest.TestCase):
     def test_fixtures_are_the_sanitized_reviewed_bytes(self):
-        self.assertEqual(dpc.sha256(NOW), "bfd3156e89799be3fed564fec0525074df9e4429588f7ff7d583c0c2701ee956")
+        self.assertEqual(dpc.sha256(NOW), "2a5156806021eb340a79eae1cb687bdc1e87a3c9627f81392f05f646c355ebb7")
         self.assertEqual(SK28, SK_INDEX)
         self.assertEqual(dpc.sha256(DL), "3be907e6a0bd5d4d392205ff2a4f10c31cd0f751ff0435cd6c50b4f65e10e90c")   # the 2026-10-29 live downloads page
         self.assertEqual(len(cases), 60)

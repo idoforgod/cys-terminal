@@ -170,7 +170,7 @@ fn proposal(tag: &str, pid: u32) -> (Arc<Daemon>, u64, String, String) {
     let d = tmp_daemon(tag, false);
     let sid = seat(&d, "master", pid);
     let rid = format!("tp-{tag}");
-    let b = body(&rid, "일반저술출판부", "책을 쓰고 출판한다.\n원고를 편집한다.");
+    let b = body(&rid, "시험용가상부서", "책을 쓰고 출판한다.\n원고를 편집한다.");
     let r = push(&d, Some(pid), &rid, &b, json!({}));
     assert_eq!(r["ok"], json!(true), "제안 발행 실패: {r}");
     (d, sid, rid, b)
@@ -330,7 +330,7 @@ fn p5_body_changed_after_approval_is_token_body_mismatch() {
     let t = tok(30);
     issue(&d, &rid, sid, &digest(&d, &b), &t, 120.0);
     // 승인 뒤 본문이 바뀌었다(TOCTOU) — 데몬은 파일이 아니라 자기 메모리의 현재 본문으로 대조한다.
-    let b2 = body(&rid, "일반저술출판부", "전혀 다른 일을 한다.");
+    let b2 = body(&rid, "시험용가상부서", "전혀 다른 일을 한다.");
     for it in d.feed_items.lock().unwrap().iter_mut() {
         if it.request_id == rid {
             it.body = b2.clone();

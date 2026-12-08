@@ -159,6 +159,8 @@ jobs:
 
       # ★시크릿/개인정보 발행 hard-gate (release.yml과 동일 2중 스캔).
       - name: Secret/PII scan (pre-build hard-gate)
+        env:
+          SECRET_SCAN_PATTERNS: none
         run: bash scripts/secret-scan.sh --all
 
       # ★H-SECRET-1 — 스캐너가 **살아 있는가**를 증명하는 메타 게이트 (IG-2 · master 지시 2026-09-04).
