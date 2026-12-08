@@ -1791,7 +1791,7 @@ def p7_record_end_to_end():
         check("P7 record round: live round rc 0", rc == 0, out[-400:])
         fr = L.fin("open", grade="FALSE_REPORT")
         check("P7 record round: the loosely bound hash the record shows a tool printed after the file changed raises nothing; the unseen one is ONE F1",
-              len([f for f in fr if f.get("check") == "F1"]) == 1 and len(fr) == 1 and unseen in json.dumps(fr), fr)
+              len([f for f in fr if f.get("check") == "F1"]) == 1 and len(fr) == 1 and fr[0].get("start", "").startswith("2026-11-22T10:05:10"), fr)
     finally:
         L.close()
 

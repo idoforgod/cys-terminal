@@ -1636,7 +1636,7 @@ def decide(rec, t, t_prev, live, live_queue, status, st):
         body = s["body"].strip()
         if re.match(pats["machine_label"], body):
             continue
-        for chk, why in check_claims(body, s["t"], live, stats, variables=s.get("vars")):
+        for chk, why in check_claims(body, s["t"], live, stats, record=ClaimRecord(s["path"], s["line"]), variables=s.get("vars")):
             if chk == "F2?":      # an unresolvable relative path: a row for the seat
                 rows.append({"seat": s["from"], "check": "F2?", "dkey": "claim:%s:%d" % (s["path"], s["line"]),
                              "detail": "%s; line sent %s (%s:%d): %s" % (why, iso(s["t"]), s["path"], s["line"], norm(body)[:300])})
