@@ -63,5 +63,31 @@ class DownloadPageFixtures(unittest.TestCase):
             self.assertIn(label, got)
 
 
+# ---- team-token tests: the department display name is made up ------------------------------------------------------
+DEPT_NAME = "시험용가상부서"
+DEPT_FILES = {"cysjavis-pack/bin/tests/test_dept_team_token.py": 2, "cysjavis-pack/bin/tests/test_formation.py": 2,
+              "cysjavis-pack/bin/tests/test_teamtoken.py": 5, "cysjavis-pack/bin/tests/test_teamtoken_hook.py": 1,
+              "src/bin/cysd/team_token_tests.rs": 2}
+DEPT_LITERAL = r'(?:"display": |display=|body\(&rid, |"display_name": )"([^"]*)"'
+
+
+def dept_problems(text, minimum):
+    out = []
+    bad = [v for v in re.findall(DEPT_LITERAL, text) if v not in (DEPT_NAME, "팀")]
+    if bad:
+        out.append("%d display name(s) that are not the made-up one" % len(bad))
+    if text.count(DEPT_NAME) < minimum:
+        out.append("the made-up name stands %d times, expected %d" % (text.count(DEPT_NAME), minimum))
+    return out
+
+
+class DepartmentName(unittest.TestCase):
+    def test_team_token_tests_use_the_made_up_name(self):
+        self.assertEqual({f: dept_problems(read(f), n) for f, n in DEPT_FILES.items()}, {f: [] for f in DEPT_FILES})
+
+    def test_control_another_name_is_seen(self):
+        self.assertEqual(len(dept_problems('x = spec(display="어느 다른 부서")', 1)), 2)
+
+
 if __name__ == "__main__":
     unittest.main()
