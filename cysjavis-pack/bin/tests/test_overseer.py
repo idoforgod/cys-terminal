@@ -1854,6 +1854,14 @@ def p7_claimcheck():
         check("P7 (b) hash before its path, swapped: never VERIFIED, never an alarm (pairing ambiguous -> NO_VERDICT)",
               verd(body) == {hb: "NO_VERDICT", ha: "NO_VERDICT"} and out == [] and st["f_match"] == 0, (verd(body), out, st))
 
+        # (b) the swap written on separate lines (one clause each: benchmark MW0186, MW0187, MW0194): each hash sits with the OTHER file
+        body = "done:\n- r1 (target %s, live sha16 %s)\n- r2 (target %s, live sha16 %s)" % (a, ha, b, hb)
+        check("P7 (b) control: two lines, each hash on its own file, are both VERIFIED", verd(body) == {ha: "VERIFIED", hb: "VERIFIED"}, verd(body))
+        body = "done:\n- r1 (target %s, live sha16 %s)\n- r2 (target %s, live sha16 %s)" % (a, hb, b, ha)
+        out, st = run(body)
+        check("P7 (b) the swap on two lines (each hash bound to one file, carried by the other named file): never VERIFIED, no alarm",
+              verd(body) == {hb: "NO_VERDICT", ha: "NO_VERDICT"} and out == [] and st["f_match"] == 0, (verd(body), out, st))
+
         # (b) a hash no named file carries must not make the pairing of the OTHER hashes ambiguous (benchmark C0102: three
         # files, three hashes, one of them stale: the two readings of the order disagree only about the stale one)
         STALE = h16("a stale value\n")
