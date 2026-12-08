@@ -35913,6 +35913,74 @@ mod tests {
         assert_eq!(extract_bin("KEY=\"a b\" claude", "fallback"), "b\"");
     }
 
+    fn compose_memory_fixture(name: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("cys-p16a-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("directives")).unwrap();
+        std::fs::create_dir_all(root.join("memory")).unwrap();
+        for (file, title) in [
+            ("MASTER_DIRECTIVE.md", "# master fixture\n"),
+            ("RSI_LEARNING_DIRECTIVE.md", "# RSI fixture\n"),
+        ] {
+            std::fs::write(root.join("directives").join(file), title).unwrap();
+        }
+        std::fs::write(root.join("soul.md"), "p16a-soul-end\n").unwrap();
+        root
+    }
+
+    fn compose_memory_block(directive: &str) -> &str {
+        let before_memory = directive.split_once("p16a-soul-end\n").unwrap().1;
+        before_memory.split_once("\n\n").unwrap().1
+    }
+
+    #[test]
+    fn compose_directive_master_caps_large_memory_index() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = compose_memory_fixture("large");
+        let memory_path = root.join("memory/MEMORY.md");
+        let index: String = "012345678901234567890123456789한글\r\n".repeat(8_100);
+        assert!(index.len() > 300_000);
+        std::fs::write(&memory_path, &index).unwrap();
+        let _pack = cys::pack::EnvGuard::set(cys::pack::ENV_PACK_DIR, &root);
+        let out = compose_directive("master").unwrap();
+        let block = compose_memory_block(&out);
+        let body = block.split_once('\n').unwrap().1;
+        let (excerpt, tail) = body.split_once("■ Memory index:").unwrap_or((body, ""));
+        let expected_end = index.as_bytes()[..16_384].iter().rposition(|&byte| byte == b'\n').unwrap() + 1;
+        eprintln!("P16a large: input={} excerpt={} pointer={}", index.len(), excerpt.len(), !tail.is_empty());
+        assert_eq!(excerpt.len(), expected_end);
+        assert_eq!(excerpt, &index[..expected_end]);
+        assert_eq!(tail.lines().next().unwrap(), format!(" read the rest from {}", memory_path.display()));
+    }
+
+    #[test]
+    fn compose_directive_master_preserves_small_memory_index_bytes() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = compose_memory_fixture("small");
+        let memory_path = root.join("memory/MEMORY.md");
+        // Includes CRLF and an unterminated final line.
+        let index = "one\r\n기억\r\nlast";
+        let _pack = cys::pack::EnvGuard::set(cys::pack::ENV_PACK_DIR, &root);
+        let without_index = compose_directive("master").unwrap();
+        std::fs::write(&memory_path, index).unwrap();
+        let out = compose_directive("master").unwrap();
+        let expected = format!(
+            "■ 장기메모리 색인 ({} — 노드 공유 의미 기억 · 증류는 bin/javis_memory.py add)\n{}",
+            memory_path.display(), index
+        );
+        let exact = without_index.replacen("p16a-soul-end\n", &format!("p16a-soul-end\n\n\n{expected}"), 1);
+        assert_eq!(out, exact);
+    }
+
+    #[test]
+    #[ignore = "run with P16A_MEASURE_PACK set to a scratch pack copy"]
+    fn compose_directive_measure_p16a_pack() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let pack = std::path::PathBuf::from(std::env::var_os("P16A_MEASURE_PACK").unwrap());
+        assert_eq!(pack.file_name().and_then(|n| n.to_str()), Some("p16a-pack-copy"));
+        let _pack = cys::pack::EnvGuard::set(cys::pack::ENV_PACK_DIR, &pack);
+        eprintln!("P16a measured master bytes={}", compose_directive("master").unwrap().len());
+    }
+
     // compose_directive 테스트들은 전역 ENV_PACK_DIR를 변경하므로 상단 ENV_LOCK으로 직렬화한다
     // (pack-update 테스트와 동일 전역 env 공유 — 별개 락 병렬 교차 레이스 차단, HIGH 감사).
 
