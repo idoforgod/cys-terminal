@@ -52059,19 +52059,19 @@ mod tests {
     fn cycle_target_state_treats_a_transcribed_modal_label_over_a_healthy_composer_as_idle() {
         use cys::first_run_gates::fixtures;
 
-        /// 워커가 관문 라벨을 **자기 출력으로 인용**한 뒤 다시 유휴로 돌아온 라이브 그리드(2.1.261).
+        /// 워커가 관문 라벨을 **자기 출력으로 인용**한 뒤 다시 유휴로 돌아온 합성 그리드(2.1.261 형태).
         const TRANSCRIBED_CHOICE_ROW_OVER_LIVE_GRID: &str = "\x20 리뷰 결과: 관문 라벨 목록을 인용한다.\n\
             \x20   1. Yes, I trust this folder\n\
             \x20   2. No, exit\n\
             \n\
-            ✻ Churned for 3m 34s · done 오전 7:14\n\
+            ✻ Churned for 1m 23s · done 오전 4:56\n\
             ────────────────────────────────────────────────────────────\n\
             ❯ \n\
             ────────────────────────────────────────────────────────────\n\
-            \x20 Opus 5 · CTX 35% · 5h 20% · 7d 33%                      /rc\n\
+            \x20 Opus 5 · CTX 12% · 5h 34% · 7d 56%                      /rc\n\
             \x20 ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents\n";
 
-        /// 평시 대화 출력이 확인/취소 푸터 어휘를 **인용**한 프레임(모달 축 `confirm-cancel-footer`).
+        /// 평시 대화 출력이 확인/취소 푸터 어휘를 **인용**한 프레임(모달 축 `confirm-cancel-footer`, 합성 상태줄).
         const TRANSCRIBED_CONFIRM_FOOTER_OVER_LIVE_GRID: &str = "\x20 설계 문서를 옮긴다: 모달은 보통\n\
             \x20 Enter to confirm 과 Esc to cancel 두 줄을 아래에 그린다.\n\
             \x20 우리 좌석에는 지금 그런 모달이 없다.\n\
@@ -52079,7 +52079,7 @@ mod tests {
             ────────────────────────────────────────────────────────────\n\
             ❯ \n\
             ────────────────────────────────────────────────────────────\n\
-            \x20 Opus 5 · CTX 35% · 5h 20% · 7d 33%                      /rc\n";
+            \x20 Opus 5 · CTX 12% · 5h 34% · 7d 56%                      /rc\n";
 
         /// gemini 좌석(`prompt_marker` 에 `>` 신설)의 마크다운 인용 번호 목록.
         const TRANSCRIBED_QUOTED_NUMBERED_LIST_GEMINI: &str = "\x20 인용한다:\n\
@@ -52141,7 +52141,7 @@ mod tests {
         const LIVE_GRID_TAIL: &str = "────────────────────────────────────────────────────────────\n\
             ❯ \n\
             ────────────────────────────────────────────────────────────\n\
-            \x20 Opus 5 · CTX 35% · 5h 20% · 7d 33%                      /rc\n";
+            \x20 Opus 5 · CTX 12% · 5h 34% · 7d 56%                      /rc\n";
         // needle 문면을 복제하지 않고 기존 관문 검체를 워커 출력 본문으로 전사한다.
         let transcribed_gate_needle_over_live_grid = format!(
             " 리뷰 결과: 관문 화면을 본문으로 전사한다.\n{}\n{}",

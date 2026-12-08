@@ -22749,17 +22749,17 @@ mod tests {
     }
 
     const RULE: &str = "────────────────────────────────────────────────────────────────────────────────";
-    const STATUS1: &str = "  Opus 5 · CTX 36% · 5h 1% · 7d 34%                                        /rc";
+    const STATUS1: &str = "  Opus 5 · CTX 12% · 5h 3% · 7d 56%                                        /rc";
     const STATUS2: &str = "  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents";
 
-    /// 라이브 claude 2.1.263 유휴 화면(alt-screen 상주) — hub surface:109 실측 레이아웃.
+    /// 합성(synthetic) claude 2.1.263 유휴 화면(alt-screen 상주) 레이아웃.
     fn paint_claude_idle_alt(s: &Arc<crate::state::Surface>) {
         paint_screen(
             s,
             &[
-                "  판단: 조치 불필요 — 추이가 악화가 아니라 개선 방향이고 무결성은 초록입니다.",
+                "  가나: 다라 마바사 — 아자차 카타파 하가나 다라 마바사아 자차카타 파하가나다.",
                 "",
-                "✻ Sautéed for 1m 35s · done 오후 1:01",
+                "✻ Sautéed for 1m 23s · done 오전 4:56",
                 "                                    ✔ Update installed · Restart to update",
                 RULE,
                 "❯ ",
