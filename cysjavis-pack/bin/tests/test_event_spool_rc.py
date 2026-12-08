@@ -350,6 +350,16 @@ class WireLineIsEncodableOnTheStdoutEncoding(unittest.TestCase):
         self.assertTrue(out.isascii(), out)
         self.assertEqual(json.loads(out), {"type": "task.unblocked", "payload": want})
 
+    def test_parse_unknown_type_degrades_instead_of_crashing_under_cp1252(self):
+        # the degraded branch prints a Korean hint: at f470ade4 this raised UnicodeEncodeError (rc 1, no output)
+        r = self.child("cp1252", "parse", '[EVT v2] future.thing {"a": 1}')
+        self.assertEqual(r.returncode, E.EXIT_DEGRADED, (r.returncode, _txt(r.stderr)[-300:]))
+        self.assertNotIn(b"Traceback", r.stderr)
+        out = r.stdout.decode("cp1252")
+        self.assertTrue(out.isascii(), out)
+        got = json.loads(out)
+        self.assertEqual((got["type"], got["payload"], got["degraded"]), ("future.thing", {"a": 1}, "unknown-type"))
+
 
 if __name__ == "__main__":
     unittest.main()
