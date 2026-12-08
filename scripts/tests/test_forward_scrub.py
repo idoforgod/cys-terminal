@@ -89,5 +89,44 @@ class DepartmentName(unittest.TestCase):
         self.assertEqual(len(dept_problems('x = spec(display="어느 다른 부서")', 1)), 2)
 
 
+# ---- live-captured screen lines in tracked .rs files: only allow-listed synthetic figures --------------------------
+SCREEN_RULES = (
+    ("ctx-status", r"CTX \d+%(?: · 5h \d+%)? · 7d \d+%", {
+        "CTX 12% · 5h 34% · 7d 56%",
+        "CTX 12% · 7d 56%",
+        "CTX 12% · 5h 3% · 7d 56%",
+        "CTX 42% · 5h 41% · 7d 12%",
+    }),
+    ("ko-clock", r"done (?:오전|오후) \d+:\d\d", {"done 오전 4:56"}),
+    ("clear-save", r"/clear to save \d+\.\dk", {"/clear to save 123.4k"}),
+)
+
+
+def screen_problems(text):
+    out = []
+    for label, rx, allowed in SCREEN_RULES:
+        bad = [v for v in re.findall(rx, text) if v not in allowed]
+        if bad:
+            out.append("%s: %d non-synthetic figure(s)" % (label, len(bad)))
+    return out
+
+
+class LiveScreenFixtures(unittest.TestCase):
+    def test_rs_files_have_only_synthetic_screen_figures(self):
+        files = subprocess.check_output(["git", "-C", REPO, "ls-files", "*.rs"], text=True).splitlines()
+        found = {}
+        for rel in files:
+            probs = screen_problems(read(rel))
+            if probs:
+                found[rel] = probs
+        self.assertEqual(found, {})
+
+    def test_control_non_synthetic_screen_figures_are_seen(self):
+        planted = "CTX 88% · 5h 19% · 7d 77% | done 오후 9:45 | /clear to save 412.8k tokens"
+        got = " ".join(screen_problems(planted))
+        for label, _rx, _allowed in SCREEN_RULES:
+            self.assertIn(label, got)
+
+
 if __name__ == "__main__":
     unittest.main()
