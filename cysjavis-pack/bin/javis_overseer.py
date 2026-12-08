@@ -29,6 +29,7 @@ import datetime as dt
 import fnmatch
 import glob
 import hashlib
+import io
 import json
 import os
 import re
@@ -332,9 +333,9 @@ def seat_model(session_file, tail=262144):
     return model
 
 
-def h16_file(path):
-    """sha16 of a file's bytes, or None: a path under a cloud-managed root, an evicted (SF_DATALESS) file, an open that
-    fails. The dataless flag is read again from the OPENED descriptor (fstat) before the first read, so a file evicted
+def h16_file(path, full=False):
+    """sha16 of a file's bytes (full=True: the whole SHA-256, for the claim check), or None: a path under a cloud-managed
+    root, an evicted (SF_DATALESS) file, an open that fails. The dataless flag is read again from the OPENED descriptor (fstat) before the first read, so a file evicted
     between the stat and the open is still never read (codex-2 r2 race model)."""
     if cloud_managed(path) or _dataless(path):
         return None
@@ -349,7 +350,7 @@ def h16_file(path):
         d = hashlib.sha256()
         for b in iter(lambda: fh.read(1 << 20), b""):
             d.update(b)
-    return d.hexdigest()[:16]
+    return d.hexdigest() if full else d.hexdigest()[:16]
 
 
 def h16_text(s):
@@ -1045,25 +1046,18 @@ def sha256_file(path, budget=None):
         if budget[0] < st.st_size:
             return None
         budget[0] -= st.st_size
-    ensure_no_materialize()
-    try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
-    except OSError:
+    digest = h16_file(path, full=True)
+    if digest is None:
         return None
-    with os.fdopen(fd, "rb") as fh:
-        if getattr(os.fstat(fd), "st_flags", 0) & SF_DATALESS:
-            return None
-        d = hashlib.sha256()
-        for b in iter(lambda: fh.read(1 << 20), b""):
-            d.update(b)
     if len(_claim_sha_cache) > 4096:
         _claim_sha_cache.clear()
-    _claim_sha_cache[key] = (d.hexdigest(), st.st_mtime, st.st_size)
+    _claim_sha_cache[key] = (digest, st.st_mtime, st.st_size)
     return _claim_sha_cache[key]
 
 
 def _claim_read(path, cap):
-    """The first cap bytes of a regular local file under the same guards as sha256_file, or None."""
+    """The whole of a regular local file of at most cap bytes, or None, under the same guards as sha256_file. A local link is
+    followed as there: the root test first, then read_tail (which follows none) gets the resolved name."""
     if cloud_managed(path) or _dataless(path):
         return None
     try:
@@ -1072,15 +1066,8 @@ def _claim_read(path, cap):
         return None
     if not stat.S_ISREG(st.st_mode) or st.st_size > cap:
         return None
-    ensure_no_materialize()
-    try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
-    except OSError:
-        return None
-    with os.fdopen(fd, "rb") as fh:
-        if getattr(os.fstat(fd), "st_flags", 0) & SF_DATALESS:
-            return None
-        return fh.read(cap)
+    data = read_tail(os.path.realpath(path), cap + 1)      # more than cap = it grew: its end is not its beginning
+    return None if data is None or len(data) > cap else data
 
 
 def claim_part_hashes(path, want):
@@ -1125,12 +1112,14 @@ class ClaimRecord:
         try:
             if not p or cloud_managed(p) or _dataless(p) or os.path.getsize(p) > CLAIM_RECORD_MAX:
                 return
-            fh = open(p, "rb")
+            data = read_tail(p, CLAIM_RECORD_MAX + 1)      # as seat_model reads it: no link, no FIFO, bounded
         except OSError:
+            return
+        if data is None or len(data) > CLAIM_RECORD_MAX:
             return
         self.ok = True
         rx = re.compile(rb"(?<![0-9A-Za-z])([0-9a-f]{16})[0-9a-f]{0,48}(?![0-9A-Za-z])")
-        with fh:
+        with io.BytesIO(data) as fh:
             for n, raw in enumerate(fh, 1):
                 if n == self.upto:
                     for vm in re.finditer(rb'(?<![A-Za-z0-9_])([A-Za-z_][A-Za-z0-9_]*)=\\?"?((?:~|/)[^\s";\\]+)', raw):
