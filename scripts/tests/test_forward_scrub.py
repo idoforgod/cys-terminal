@@ -213,5 +213,24 @@ class SecretScanLocalPatterns(unittest.TestCase):
             self.assertNotIn(needle, combined)
 
 
+# ---- S6: U16TextOnlyB docstring states the rule plainly without a direct owner quote (no 「」) ---------------------
+def docstring_quote_problems(doc):
+    return ["direct-quote: 「」 found in U16TextOnlyB docstring"] if ("「" in doc or "」" in doc) else []
+
+
+class ParityTestQuote(unittest.TestCase):
+    def test_u16_docstring_has_no_corner_bracket_quote(self):
+        import ast
+        tree = ast.parse(read("cysjavis-pack/bin/tests/test_content_pins_parity.py"))
+        cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "U16TextOnlyB")
+        doc = ast.get_docstring(cls) or ""
+        self.assertTrue(doc, "U16TextOnlyB docstring missing")
+        self.assertEqual(docstring_quote_problems(doc), [])
+
+    def test_control_corner_bracket_quote_is_seen(self):
+        self.assertEqual(len(docstring_quote_problems("plain text 「quoted」")), 1)
+        self.assertEqual(docstring_quote_problems("plain rule summary without brackets"), [])
+
+
 if __name__ == "__main__":
     unittest.main()
