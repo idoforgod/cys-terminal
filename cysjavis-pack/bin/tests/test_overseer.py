@@ -1796,6 +1796,61 @@ def p7_record_end_to_end():
         L.close()
 
 
+def p7_claim_readers():
+    # the claim check's own reads use the file's listed readers (safe-io census): a transcript path that is a FIFO or a link is
+    # refused like every other transcript read (head 605), the size cap holds even when the stat saw less, and a claim file
+    # reached through a local link is still hashed, whole and by parts, as before
+    import hashlib
+    import threading
+    m = load_twin()
+    td = os.path.realpath(tempfile.mkdtemp(prefix="p7-readers-"))
+    cap, getsize = m.CLAIM_RECORD_MAX, os.path.getsize
+    try:
+        tok = "0123456789abcdef"
+        rec = os.path.join(td, "seat.jsonl")
+        line = json.dumps({"type": "user", "timestamp": "2026-12-08T00:00:00Z", "content": "sha " + tok}) + "\n"
+        with open(rec, "w", encoding="utf-8") as fh:
+            fh.write(line)
+        r = m.ClaimRecord(rec, 9)
+        check("P7 readers control: a regular session record is scanned and the hash a tool printed is found",
+              r.last_seen(tok) is not None and r.ok, (r.ok, r.last_seen(tok)))
+        link = os.path.join(td, "seat-link.jsonl")
+        os.symlink(rec, link)
+        r = m.ClaimRecord(link, 9)
+        check("P7 readers: a link at the session-record path is not followed (no record)", r.last_seen(tok) is None and not r.ok, r.ok)
+        m.CLAIM_RECORD_MAX = len(line) - 1
+        os.path.getsize = lambda path: 0          # the size seen before the record grew past the cap
+        r = m.ClaimRecord(rec, 9)
+        check("P7 readers: a record that grew past the cap after its size was read is not scanned", r.last_seen(tok) is None and not r.ok, r.ok)
+        m.CLAIM_RECORD_MAX, os.path.getsize = cap, getsize
+        if hasattr(os, "mkfifo"):
+            fifo = os.path.join(td, "seat-fifo.jsonl")
+            os.mkfifo(fifo)
+            r = m.ClaimRecord(fifo, 9)
+            th = threading.Thread(target=r.last_seen, args=(tok,), daemon=True)
+            th.start()
+            th.join(5)
+            blocked = th.is_alive()
+            if blocked:                            # release the reader so the run ends
+                os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+                th.join(5)
+            check("P7 readers: a FIFO at the session-record path never blocks the round", not blocked and not r.ok, (blocked, r.ok))
+        body = b"head\n## part\nx\n"
+        real = os.path.join(td, "real.md")
+        with open(real, "wb") as fh:
+            fh.write(body)
+        ln = os.path.join(td, "ln.md")
+        os.symlink(real, ln)
+        part = hashlib.sha256(body[body.index(b"## "):]).hexdigest()[:16]
+        got = m.sha256_file(ln)
+        check("P7 readers: a claim file behind a local link is hashed whole", got is not None and got[0] == hashlib.sha256(body).hexdigest(), got)
+        got = m.claim_part_hashes(ln, [part])
+        check("P7 readers: a claim file behind a local link is still hashed by parts", part in got, got)
+    finally:
+        m.CLAIM_RECORD_MAX, os.path.getsize = cap, getsize
+        shutil.rmtree(td, ignore_errors=True)
+
+
 def p7_claimcheck():
     # P7 (0.15.5, CEO request A2437): check_claims binds each quoted hash by item5/claimcheck.py's verdicts instead of pairing
     # a sha16 with the nearest path before it. One verdict per hash: VERIFIED / FOUND_ELSEWHERE / ALARM / NO_VERDICT; only an
@@ -2666,6 +2721,7 @@ def main():
     p7_claimcheck()
     p7_alias_end_to_end()
     p7_record_end_to_end()
+    p7_claim_readers()
 
     if FAILS:
         print("FAILED %d: %s" % (len(FAILS), ", ".join(FAILS)))
