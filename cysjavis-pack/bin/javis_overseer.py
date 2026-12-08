@@ -1376,7 +1376,7 @@ def claim_verdicts(body, t, record=None, roots=None, variables=None):
         c0, c1 = clause_of(pos)
         tight = bool(before) and bound is before[-1] and pos - bound[1] <= 24 and bool(CLAIM_TIGHT.match(body[bound[1]:pos]))
         fh = sha256_file(f, budget) if f else None
-        as_it_was = fh is not None and fh[1] <= t + 2
+        as_it_was = fh is not None and fh[1] <= t   # P7-FIX1 M2: no post-send allowance (matches base f470ade4)
         nh = named_hit.get(tok, [])
         ph = part_hit.get(tok, [])
         if bound is not None and bound[4]:
