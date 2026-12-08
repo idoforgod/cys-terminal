@@ -15829,28 +15829,58 @@ fn bare_launch_word(word: &str, windows: bool) -> String {
     word.chars().filter(|&c| c != '\'' && c != '"' && c != escape).collect()
 }
 
-/// P15: the word the added arguments go after. On the claude adapter it is the first word that names claude (a NAME=value
-/// prefix, `env` or PowerShell's `&` may stand before it; of two such words side by side the first is a wrapper's path
-/// argument), on another adapter the first word that is a program.
+/// P15: find the executable of the first command. An env option's operand
+/// may look like an executable, so consume the wrapper's known options first.
 fn launch_program_word(cmd: &str, words: &[std::ops::Range<usize>], agent: &str, windows: bool) -> Option<usize> {
-    let is_program = |range: &std::ops::Range<usize>| {
-        let word = &cmd[range.clone()];
-        if is_env_assignment(word) || is_launch_operator(word) {
-            return false;
+    let word = |i: usize| words.get(i).map(|range| &cmd[range.clone()]);
+    let mut at = usize::from(windows && word(0) == Some("&"));
+    while is_env_assignment(word(at)?) {
+        at += 1;
+    }
+    let first = bare_launch_word(word(at)?, windows);
+    let name = first.rsplit(['/', '\\']).next()?;
+    if name == "env" || (windows && name.eq_ignore_ascii_case("env.exe")) {
+        at += 1;
+        loop {
+            let raw = word(at)?;
+            let option = bare_launch_word(raw, windows);
+            match option.as_str() {
+                "--" => {
+                    at += 1;
+                    break;
+                }
+                "-u" | "--unset" | "-C" | "--chdir" | "-P" => {
+                    if is_launch_operator(word(at + 1)?) {
+                        return None;
+                    }
+                    at += 2;
+                }
+                "-" | "-i" | "--ignore-environment" => at += 1,
+                _ if option.starts_with("--unset=") || option.starts_with("--chdir=") => at += 1,
+                _ if option.starts_with('-') => return None,
+                _ => break,
+            }
         }
-        if agent != "claude" {
-            return true;
+        while is_env_assignment(word(at)?) {
+            at += 1;
         }
-        let bare = bare_launch_word(word, windows);
-        let name = bare.rsplit(['/', '\\']).next().unwrap_or_default();
-        if windows {
-            ["claude", "claude.exe", "claude.cmd", "claude.bat", "claude.ps1"].contains(&name.to_ascii_lowercase().as_str())
-        } else {
-            name == "claude"
-        }
+    }
+    let program = word(at)?;
+    if is_launch_operator(program) {
+        return None;
+    }
+    if agent != "claude" {
+        return Some(at);
+    }
+    let bare = bare_launch_word(program, windows);
+    let name = bare.rsplit(['/', '\\']).next()?;
+    let named_claude = if windows {
+        ["claude", "claude.exe", "claude.cmd", "claude.bat", "claude.ps1"]
+            .contains(&name.to_ascii_lowercase().as_str())
+    } else {
+        name == "claude"
     };
-    let at = words.iter().position(is_program)?;
-    Some(if agent == "claude" && words.get(at + 1).is_some_and(is_program) { at + 1 } else { at })
+    named_claude.then_some(at)
 }
 
 /// P15: does a word from `from` on (before a `--`) name claude's model?
@@ -15858,18 +15888,20 @@ fn names_model(cmd: &str, from: usize, windows: bool) -> bool {
     launch_words(cmd, windows)
         .into_iter()
         .skip(from)
-        .map(|range| bare_launch_word(&cmd[range], windows))
+        .map(|range| &cmd[range])
+        .take_while(|word| !is_launch_operator(word))
+        .map(|word| bare_launch_word(word, windows))
         .take_while(|w| w != "--")
         .any(|w| w == "--model" || w.starts_with("--model="))
 }
 
 /// P15: `cmd` without claude's model options - `--model X`, `--model=X` and the same two forms of `--fallback-model` - from
-/// word `from` up to a `--`. Every other byte stays as written.
+/// word `from` to the end of this command's options. Every other byte stays as written.
 fn without_model_options(cmd: &str, from: usize, windows: bool) -> String {
     let words = launch_words(cmd, windows);
     let bare = |i: usize| bare_launch_word(&cmd[words[i].clone()], windows);
     let (mut out, mut kept, mut i) = (String::new(), 0, from);
-    while i < words.len() && bare(i) != "--" {
+    while i < words.len() && !is_launch_operator(&cmd[words[i].clone()]) && bare(i) != "--" {
         let word = bare(i);
         let separate = word == "--model" || word == "--fallback-model";
         if !separate && !word.starts_with("--model=") && !word.starts_with("--fallback-model=") {
