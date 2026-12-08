@@ -165,11 +165,29 @@ def validate(evt_type, payload):
     return True, None
 
 
-def to_wire(evt_type, payload):
+def to_wire(evt_type, payload, ensure_ascii=False):
     # ★G2(cokacdir 성찰 2026-07-04): 와이어 기록 직전 비밀 마스킹 — 값 단위 재귀
     #   (직렬화 '후' 마스킹은 JSON 구조 훼손 위험이라 scrub_obj로 str 값만 교체).
     payload = javis_scrub.scrub_obj(payload)
-    return f"{WIRE_PREFIX} {evt_type} {json.dumps(payload, ensure_ascii=False)}"
+    return f"{WIRE_PREFIX} {evt_type} {json.dumps(payload, ensure_ascii=ensure_ascii)}"
+
+
+def _stdout_encodable(text):
+    """True when `text` encodes STRICTLY on the encoding stdout uses (an errors= handler that substitutes does not count:
+    a substituted line no longer decodes to the same payload)."""
+    try:
+        text.encode(getattr(sys.stdout, "encoding", None) or "utf-8")
+    except (UnicodeEncodeError, LookupError):
+        return False
+    return True
+
+
+def _json_for_stdout(obj):
+    """json.dumps(obj) that the stdout in use can carry. Readable (ensure_ascii=False) when it can; otherwise the same
+    JSON with ASCII \\uXXXX escapes, which json.loads turns back into the same object (P8-FIX1 M2: the default mask
+    text is Hangul, so on a cp1252 stdout a bare print raised UnicodeEncodeError before one byte was written)."""
+    text = json.dumps(obj, ensure_ascii=False)
+    return text if _stdout_encodable(text) else json.dumps(obj, ensure_ascii=True)
 
 
 def parse_wire(line, lenient_unknown=False):
@@ -270,7 +288,10 @@ def cmd_emit(a):
         print(f"invalid: bad --surface key: {surface} "
               f"(surface:N · <slug>@surface:N · auto)", file=sys.stderr)
         return EXIT_INVALID
-    print(to_wire(a.type, payload))
+    line = to_wire(a.type, payload)
+    if not _stdout_encodable(line):   # P8-FIX1 M2: same wire line, ASCII escapes — decodes to the same payload
+        line = to_wire(a.type, payload, ensure_ascii=True)
+    print(line)
     if getattr(a, "spool", False):
         try:  # spool 기록 실패는 wire 방출을 막지 않는다 (best-effort 수송로)
             _spool_append(a.type, payload, surface)   # auto 해석·검증 통과한 key(또는 None)
@@ -289,12 +310,11 @@ def cmd_parse(a):
         print(f"invalid: {e}", file=sys.stderr)
         return EXIT_INVALID
     if evt_type not in SCHEMA:
-        print(json.dumps({"type": evt_type, "payload": payload, "degraded": "unknown-type",
-                          "hint": "소비자 스키마보다 새 이벤트 — 스키마 갱신 전까지 강등 표시(무음 드롭 금지)"},
-                         ensure_ascii=False))
+        print(_json_for_stdout({"type": evt_type, "payload": payload, "degraded": "unknown-type",
+                                "hint": "소비자 스키마보다 새 이벤트 — 스키마 갱신 전까지 강등 표시(무음 드롭 금지)"}))
         print(f"degraded: unknown type {evt_type} — 소비자 스키마 갱신 필요(EVENT_CONTRACT)", file=sys.stderr)
         return EXIT_DEGRADED
-    print(json.dumps({"type": evt_type, "payload": payload}, ensure_ascii=False))
+    print(_json_for_stdout({"type": evt_type, "payload": payload}))
     return EXIT_OK
 
 
