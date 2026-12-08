@@ -444,6 +444,84 @@ class TicketGate(unittest.TestCase):
             _, _, e3 = run_tp()
         self.assertIn("dept-b(R-1)", e3)
 
+    # P3 (0.15.5 · CAUSE-A2 option 2): a lane's GENERAL conflict rows no longer hold the gate — they are a
+    # WARNING on EVERY ticket of that lane (count + R-ids + the road), read from the gate's one JSON
+    def _summary(self, *parts):
+        return ("수리 충돌로 남은 부서 %d곳: %s — 일반 수리 충돌은 작업 배정을 막지 않고 티켓마다 경고로 따라갑니다"
+                % (len(parts), ", ".join(parts)))
+
+    def _warning_lines(self, with_gate_out, plain_out):
+        have = set(plain_out.splitlines())
+        return [x for x in with_gate_out.splitlines() if x not in have]
+
+    def test_a_lane_with_general_conflict_rows_gets_the_warning_on_every_ticket(self):
+        g = dict(GATE_OPEN, conflict_summary=self._summary("base(R-4)", "dept-a(R-2, R-4, R-6)"))
+        with path_with(self.stub(GATE_OPEN, 0)):
+            _, plain, _ = run_tp()
+        with path_with(self.stub(g, 0)):
+            for n in range(3):                       # EVERY ticket — not once per summary
+                rc, out, err = run_tp()
+                self.assertEqual(rc, 0, err)
+                warn = self._warning_lines(out, plain)
+                self.assertTrue(warn, "ticket %d carries no warning" % n)
+                text = "\n".join(warn)
+                self.assertIn("1건", text)
+                self.assertIn("R-4", text)
+                self.assertNotIn("R-2", text)         # another lane's rows are not this lane's warning
+                self.assertIn("cys repair recheck", text)   # the road: merge, then recheck
+                self.assertIn("막지 않", text)
+
+    def test_a_ticket_for_a_department_carries_that_departments_rows(self):
+        sock = os.path.join(self.tmp, "state", "cys-dept-dept-a", "cys.sock")
+        with open(os.environ["CYS_DEPTS_JSON"], "w", encoding="utf-8") as f:
+            json.dump({"depts": {"dept-a": {"socket": sock}}}, f)
+        import javis_lane
+        key = javis_lane.lane_key(sock)
+        g = dict(GATE_OPEN, conflict_summary=self._summary("base(R-4)", "%s(R-2, R-4, R-6)" % key))
+        with path_with(self.stub(GATE_OPEN, 0)):
+            _, plain, _ = run_tp(surface="dept-a/surface:5")
+        with path_with(self.stub(g, 0)):
+            rc, out, err = run_tp(surface="dept-a/surface:5")
+        self.assertEqual(rc, 0, err)
+        text = "\n".join(self._warning_lines(out, plain))
+        for rid in ("R-2", "R-4", "R-6"):
+            self.assertIn(rid, text)
+        self.assertIn("3건", text)
+
+    def test_the_holding_row_is_not_in_the_warning_and_a_foreign_lane_gets_none(self):
+        # a row marked as the one that HOLDS belongs to the hold text, not to the warning
+        g = dict(GATE_OPEN, conflict_summary=self._summary("base(R-2, R-6[최종 승인 필요])"))
+        with path_with(self.stub(GATE_OPEN, 0)):
+            _, plain, _ = run_tp()
+        with path_with(self.stub(g, 0)):
+            _, out, _ = run_tp()
+        text = "\n".join(self._warning_lines(out, plain))
+        self.assertIn("R-2", text)
+        self.assertNotIn("R-6", text)
+        # a summary that names only other lanes (even one whose key ends with ours) → the ticket is unchanged
+        g2 = dict(GATE_OPEN, conflict_summary=self._summary("other-base(R-9)", "dept-b(R-1)"))
+        with path_with(self.stub(g2, 0)):
+            _, out2, _ = run_tp()
+        self.assertEqual(out2, plain)
+
+    def test_the_warning_is_on_phase_plans_and_repair_tickets_too(self):
+        g = dict(GATE_OPEN, conflict_summary=self._summary("base(R-4)"))
+        with path_with(self.stub(GATE_OPEN, 0)):
+            _, plain_pp, _ = run_pp()
+        with path_with(self.stub(g, 0)):
+            rc, out, err = run_pp()
+            rc2, out2, err2 = run_tp(repair="R-7")
+        self.assertEqual((rc, rc2), (0, 0), (err, err2))
+        self.assertIn("R-4", "\n".join(self._warning_lines(out, plain_pp)))
+        self.assertIn("R-4", out2)
+
+    def test_a_held_gate_still_refuses_and_the_warning_never_replaces_the_cause(self):
+        g = dict(GATE_HELD, conflict_summary=self._summary("base(R-4)"))
+        with path_with(self.stub(g, 95)):
+            rc, out, err = run_tp()
+        self.assertEqual((rc, out), (1, ""))
+        self.assertIn("대기 1건", err)
+
     # T-7 · Q4 census: every place that builds a delegation ticket calls the gate; a new builder
     # without it fails (mutation below)
     def test_every_ticket_builder_calls_the_gate(self):

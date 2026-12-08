@@ -3200,3 +3200,264 @@ fn wp1_controls_rows_without_an_open_bundle_follow_todays_rules() {
     // (c) the lane really had the result and replaced nothing
     assert_eq!(after.probation.as_ref().and_then(|p| p.closed.as_deref()), Some(NOTHING_REPLACED_HERE));
 }
+
+// ───────────────────────────── P3 (0.15.5 · CAUSE-A2 option 2): a GENERAL conflict row warns, it does not hold ─────────────────────────────
+//
+// Rule under test: only a pending row (no row counts as pending), a boot-critical / protection row and an
+// unreadable record, row or job state hold a lane's work assignment; a general 충돌 row is a warning (shown
+// by the summary line and on every ticket of the lane). The gate stays stateless over the rows.
+
+/// `n` general repairs R-1..R-n, each on its own file; the department's copy of each differs from the
+/// repair's pre-image AND its result, so the department's first pass writes `n` general `충돌` rows — the
+/// shape of dept-7 in the live ledger (three rows, the catch-up never recorded).
+fn general_conflict_lane(tag: &str, n: u32) -> (Rig, Vec<RepairId>) {
+    let r = rig(tag);
+    let mut ids = Vec::new();
+    for i in 1..=n {
+        let id = rid(&format!("R-{i}"));
+        let rel = format!("bin/f{i}.py");
+        committed_in_hq(&r, &id, Classification::General, &rel, Some((b"old\n", 0o644)), Some((b"new\n", 0o644)));
+        r.put(DEPT, &rel, b"somebody else's edit\n", 0o644);
+        ids.push(id);
+    }
+    tick(&r, DEPT, &doubles(), &fid(1));
+    for id in &ids {
+        assert_eq!(r.row(id, DEPT).unwrap().state, LaneState::Conflict, "fixture: {} is a general conflict", id.as_str());
+    }
+    assert!(!r.job(DEPT).initial_catchup_complete, "fixture: the catch-up is never recorded over a conflict");
+    (r, ids)
+}
+
+/// R1 (a): a NEW department whose first pass left only general conflict rows — no update ever ran — is
+/// OPEN at its next gate read.
+#[test]
+fn p3_r1a_a_new_department_with_only_general_conflict_rows_is_open() {
+    let (r, _ids) = general_conflict_lane("p3-r1a", 3);
+    assert_eq!(gate_verdict_in(&r.root, &lane(DEPT)), GateVerdict::Open);
+}
+
+/// R1 (b): the same department after an IN-PLACE update (same pack folder, a new generation → the
+/// verify-only pass, which skips conflict rows): three rows, still OPEN — the dept-7 shape.
+#[test]
+fn p3_r1b_a_held_department_after_an_in_place_update_is_open() {
+    let (r, ids) = general_conflict_lane("p3-r1b", 3);
+    std::fs::write(r.dept.join(".pack-version"), "0.15.1\n").unwrap();
+    let t = tick(&r, DEPT, &doubles(), &fid(2));
+    assert!(matches!(t.pass, Some(PassOutcome::VerifyOnly { .. })), "{:?}", t.pass);
+    for id in &ids {
+        assert_eq!(r.row(id, DEPT).unwrap().state, LaneState::Conflict, "a standing general conflict ends only through recheck");
+    }
+    assert_eq!(gate_verdict_in(&r.root, &lane(DEPT)), GateVerdict::Open);
+}
+
+/// R1 (c): the department's base twin — the same rows in HQ's own lane — gives the same verdict (the
+/// base / new-department asymmetry of CAUSE-A2 §2 is gone: no job state is read to decide it).
+#[test]
+fn p3_r1c_the_verdict_is_the_same_with_and_without_a_recorded_catch_up() {
+    let (r, _ids) = general_conflict_lane("p3-r1c", 2);
+    let before = gate_verdict_in(&r.root, &lane(DEPT));
+    let mut st = r.job(DEPT);
+    st.initial_catchup_complete = true; // what the shipped gate treats as "caught up for ever"
+    write_job_state(&r.root, &st).unwrap();
+    // the recorded instance equals the id file in the recorded pack: the same lane, now "caught up"
+    assert_eq!(gate_verdict_in(&r.root, &lane(DEPT)), before);
+    assert_eq!(before, GateVerdict::Open);
+}
+
+/// R1 (d): the summary line is the warning's carrier on every gate read: it names the lane, every R-id
+/// of its general conflict rows, and the road (merge, then `recheck`); an approval-class row is marked
+/// as the one that HOLDS.
+#[test]
+fn p3_r1d_the_summary_line_names_the_rows_and_the_road_and_marks_the_holding_one() {
+    let r = rig("p3-r1d");
+    let dept_key = crate::repair::types::LaneKey::of_socket(Path::new("/x/cys-dept-dept-a/cys.sock"));
+    for (n, class) in [(1u32, Classification::General), (2, Classification::General), (3, Classification::BootCritical)] {
+        let id = rid(&format!("R-{n}"));
+        committed_in_hq(&r, &id, class, &format!("bin/f{n}.py"), Some((b"old\n", 0o644)), Some((b"new\n", 0o644)));
+        let mut row = new_row(&id, &dept_key, T0);
+        row.state = LaneState::Conflict;
+        ledger::write_lane_durable_in(&r.root, &row).unwrap();
+    }
+    let line = conflict_summary_line_in(&r.root, &r.registry).unwrap();
+    assert!(!line.contains('\n'), "{line}");
+    let want = format!("{}(R-1, R-2, R-3[최종 승인 필요])", dept_key.0);
+    assert!(line.contains(&want), "the lane's rows, the holding one marked: want {want} in {line}");
+    assert!(line.contains("cys repair recheck"), "the road: {line}");
+    assert!(line.contains("작업 배정을 막지 않"), "says it does not hold: {line}");
+}
+
+/// R2 (a): a boot-critical or protection conflict row still HOLDS — next to a general one that alone
+/// does not.
+#[test]
+fn p3_r2a_an_approval_class_conflict_row_holds_even_next_to_a_general_one() {
+    for class in [Classification::BootCritical, Classification::ProtectionRelated] {
+        let r = rig("p3-r2a");
+        let (g, a) = (rid("R-1"), rid("R-2"));
+        committed_in_hq(&r, &g, Classification::General, "bin/g.py", Some((b"old\n", 0o644)), Some((b"new\n", 0o644)));
+        r.put(DEPT, "bin/g.py", b"somebody else's edit\n", 0o644);
+        tick(&r, DEPT, &doubles(), &fid(1));
+        assert_eq!(r.row(&g, DEPT).unwrap().state, LaneState::Conflict, "{class:?}: the general row");
+        assert_eq!(gate_verdict_in(&r.root, &lane(DEPT)), GateVerdict::Open, "{class:?}: a general row alone");
+        committed_in_hq(&r, &a, class, "hooks/x.sh", Some((b"#!/bin/sh\nold\n", 0o755)), Some((b"#!/bin/sh\nnew\n", 0o755)));
+        r.put(DEPT, "hooks/x.sh", b"#!/bin/sh\nold\n", 0o755);
+        tick(&r, DEPT, &doubles(), &fid(2));
+        assert_eq!(r.row(&a, DEPT).unwrap().state, LaneState::Conflict, "{class:?}: the approval-class row");
+        assert_eq!(gate_verdict_in(&r.root, &lane(DEPT)), GateVerdict::Held(HoldCause::AwaitingFinalApproval { rows: 1 }), "{class:?}");
+    }
+}
+
+/// R2 (b): an approval-class row the DAEMON wrote as such holds even when the record says general and
+/// no compiled list names the target (the daemon's classifier saw what the gate's lists cannot — an
+/// identity alias): the gate reads the sentence the daemon's approval path puts on the row.
+#[test]
+fn p3_r2b_a_row_the_daemon_wrote_through_the_approval_path_holds_whatever_the_lists_say() {
+    let (r, ids) = general_conflict_lane("p3-r2b", 1);
+    let rec = ledger::read_record_in(&r.root, &ids[0]).unwrap().unwrap();
+    assert_eq!(gate_verdict_in(&r.root, &lane(DEPT)), GateVerdict::Open, "a general row alone");
+    let mut row = r.row(&ids[0], DEPT).unwrap();
+    row.reason = approval_conflict_text(&rec);
+    ledger::write_lane_durable_in(&r.root, &row).unwrap();
+    assert!(matches!(gate_verdict_in(&r.root, &lane(DEPT)), GateVerdict::Held(_)), "the daemon's own approval sentence holds");
+}
+
+/// R2 (c): a pending row — a repair the department has not decided yet — holds, next to general conflicts.
+#[test]
+fn p3_r2c_a_pending_row_holds_next_to_general_conflicts() {
+    let (r, _ids) = general_conflict_lane("p3-r2c", 2);
+    assert_eq!(gate_verdict_in(&r.root, &lane(DEPT)), GateVerdict::Open);
+    let late = rid("R-9");
+    committed_in_hq(&r, &late, Classification::General, "bin/late.py", Some((b"old\n", 0o644)), Some((b"new\n", 0o644)));
+    // no row at all for R-9 = pending
+    assert_eq!(gate_verdict_in(&r.root, &lane(DEPT)), GateVerdict::Held(HoldCause::Pending { pending: 1, conflict: 0 }));
+    let mut row = new_row(&late, &lane(DEPT), T0);
+    row.state = LaneState::Pending;
+    ledger::write_lane_durable_in(&r.root, &row).unwrap();
+    assert_eq!(gate_verdict_in(&r.root, &lane(DEPT)), GateVerdict::Held(HoldCause::Pending { pending: 1, conflict: 0 }));
+}
+
+/// R2 (d): an unreadable record, row or job state HOLDS — also on the recorded-catch-up path (finding
+/// D3: the shipped gate returned Open there before it read the ledger).
+#[test]
+fn p3_r2d_an_unreadable_record_row_or_job_state_holds_also_after_a_recorded_catch_up() {
+    // a lane that caught up (E④ before P3: an unreadable record of another repair did not hold it)
+    let r = rig("p3-r2d");
+    let id = rid("R-1");
+    committed_in_hq(&r, &id, Classification::General, "bin/a.py", Some((b"old\n", 0o644)), Some((b"new\n", 0o644)));
+    r.put(DEPT, "bin/a.py", b"old\n", 0o644);
+    assert!(tick(&r, DEPT, &doubles(), &fid(1)).catchup_completed);
+    assert_eq!(gate_verdict_in(&r.root, &lane(DEPT)), GateVerdict::Open);
+    let bad = rid("R-9");
+    std::fs::create_dir_all(ledger::repair_dir_in(&r.root, &bad)).unwrap();
+    std::fs::write(ledger::record_path_in(&r.root, &bad), b"{ broken").unwrap();
+    assert!(matches!(gate_verdict_in(&r.root, &lane(DEPT)), GateVerdict::Held(HoldCause::StateUnreadable(_))), "unreadable record, caught-up lane");
+    std::fs::remove_dir_all(ledger::repair_dir_in(&r.root, &bad)).unwrap();
+    assert_eq!(gate_verdict_in(&r.root, &lane(DEPT)), GateVerdict::Open, "readable again");
+    // an unreadable ROW of a lane that is not caught up
+    let (r, ids) = general_conflict_lane("p3-r2d2", 1);
+    assert_eq!(gate_verdict_in(&r.root, &lane(DEPT)), GateVerdict::Open);
+    let rp = ledger::lane_path_in(&r.root, &ids[0], &lane(DEPT));
+    std::fs::write(&rp, b"{ broken").unwrap();
+    assert!(matches!(gate_verdict_in(&r.root, &lane(DEPT)), GateVerdict::Held(HoldCause::StateUnreadable(_))), "unreadable row");
+    // an unreadable JOB STATE of a lane with general conflicts
+    let (r, _ids) = general_conflict_lane("p3-r2d3", 1);
+    std::fs::write(job_state_path_in(&r.root, &lane(DEPT)), b"{ not json").unwrap();
+    assert!(matches!(gate_verdict_in(&r.root, &lane(DEPT)), GateVerdict::Held(HoldCause::StateUnreadable(_))), "unreadable job state");
+}
+
+/// R3: RESTART — the first pass stopped (the daemon killed) at each of its steps, the gate read at that
+/// instant, the pass run again: never an Open that the uninterrupted run does not reach, and after the
+/// restart the verdict is the uninterrupted run's.
+#[test]
+fn p3_r3_a_killed_first_pass_never_opens_what_the_uninterrupted_run_does_not() {
+    let (u, _ids) = general_conflict_lane("p3-r3-u", 3);
+    let uninterrupted = gate_verdict_in(&u.root, &lane(DEPT));
+    assert_eq!(uninterrupted, GateVerdict::Open);
+    for at in [PassStep::AfterCatchupCleared, PassStep::AfterRowsDemoted, PassStep::AfterIdWritten, PassStep::AfterRecorded] {
+        let r = rig("p3-r3");
+        for i in 1..=3u32 {
+            let rel = format!("bin/f{i}.py");
+            committed_in_hq(&r, &rid(&format!("R-{i}")), Classification::General, &rel, Some((b"old\n", 0o644)), Some((b"new\n", 0o644)));
+            r.put(DEPT, &rel, b"somebody else's edit\n", 0o644);
+        }
+        let stop = move |s: PassStep| s == at;
+        let killed = tick_with(&r, DEPT, &doubles(), &fid(1), &NoFaults, &stop);
+        assert!(killed.is_err(), "{at:?}: the pass was stopped");
+        // the instant of the kill: no row was written yet (the rows are written after the pass), so
+        // nothing was verified — the gate must hold
+        assert!(matches!(gate_verdict_in(&r.root, &lane(DEPT)), GateVerdict::Held(_)), "{at:?}: an Open that nothing verified");
+        // the restart
+        tick(&r, DEPT, &doubles(), &fid(2));
+        assert_eq!(gate_verdict_in(&r.root, &lane(DEPT)), uninterrupted, "{at:?}: after the restart");
+    }
+}
+
+/// R4: a kill between the last row write and the catch-up write (the BEFORE_CATCHUP point): every row
+/// is applied, the flag is not recorded — the gate holds (nothing completed the pass); the next pass
+/// records it and the gate opens. (Existing property, kept as a guard of the rule's other side.)
+#[test]
+fn p3_r4_a_kill_between_the_last_row_and_the_catch_up_record_holds_until_the_next_pass() {
+    let r = rig("p3-r4");
+    let id = rid("R-1");
+    committed_in_hq(&r, &id, Classification::General, "bin/a.py", Some((b"old\n", 0o644)), Some((b"new\n", 0o644)));
+    r.put(DEPT, "bin/a.py", b"old\n", 0o644);
+    let seen: std::rc::Rc<std::cell::RefCell<Vec<GateVerdict>>> = Default::default();
+    let (root, seen2) = (r.root.clone(), seen.clone());
+    BEFORE_CATCHUP.with(|h| *h.borrow_mut() = Some(Box::new(move |_: &Path| seen2.borrow_mut().push(gate_verdict_in(&root, &lane(DEPT))))));
+    let t = tick(&r, DEPT, &doubles(), &fid(1));
+    BEFORE_CATCHUP.with(|h| *h.borrow_mut() = None);
+    assert!(t.catchup_completed);
+    assert_eq!(*seen.borrow(), vec![GateVerdict::Held(HoldCause::FirstPassNotDone)], "rows applied, flag not yet recorded");
+    assert_eq!(gate_verdict_in(&r.root, &lane(DEPT)), GateVerdict::Open);
+}
+
+/// R5: OLD / NEW SWAP — the job state and the rows the SHIPPED daemon writes are read by the new gate to
+/// the same verdict; the new code writes no new field (the swap in the other direction: the shipped
+/// gate reads the same bytes and holds on the general rows, never opens — it is the stricter reader).
+#[test]
+fn p3_r5_shipped_job_state_and_rows_are_read_by_the_new_gate_and_no_new_field_is_written() {
+    let (r, _ids) = general_conflict_lane("p3-r5", 3);
+    let p = job_state_path_in(&r.root, &lane(DEPT));
+    let written: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+    let mut keys: Vec<&str> = written.as_object().unwrap().keys().map(|k| k.as_str()).collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        vec!["initial_catchup_complete", "lane", "last_incarnation", "last_probation_check", "last_sweep", "pack_dir", "pack_dir_identity", "pack_generation", "pack_instance", "schema"],
+        "the job state carries exactly the shipped fields (no stamp, no new key)"
+    );
+    // a job state with a field this build does not know (written by a later build): ignored, the rows decide
+    let mut v = written.clone();
+    v["a_field_of_a_later_build"] = serde_json::json!(true);
+    std::fs::write(&p, serde_json::to_vec(&v).unwrap()).unwrap();
+    assert_eq!(gate_verdict_in(&r.root, &lane(DEPT)), GateVerdict::Open);
+    // the shipped job state of a lane with no row yet: pending — hold
+    let r2 = rig("p3-r5b");
+    committed_in_hq(&r2, &rid("R-1"), Classification::General, "bin/a.py", Some((b"old\n", 0o644)), Some((b"new\n", 0o644)));
+    r2.put(DEPT, "bin/a.py", b"old\n", 0o644);
+    let no = |_: PassStep| false;
+    pack_instance_pass_in(&pass_env(&r2, &lane(DEPT), DEPT, &no), &fid(1));
+    assert!(matches!(gate_verdict_in(&r2.root, &lane(DEPT)), GateVerdict::Held(HoldCause::Pending { pending: 1, conflict: 0 })));
+}
+
+/// R6: the hold texts are built from what the gate observed and promise no automatic way out that cannot
+/// come (F1-3, F2-4): no "about two minutes", no "the next turn re-aligns and opens"; the approval text
+/// says how a Windows user gets out.
+#[test]
+fn p3_r6_hold_texts_promise_nothing_that_cannot_come() {
+    let causes = [
+        HoldCause::Pending { pending: 2, conflict: 1 },
+        HoldCause::FirstPassNotDone,
+        HoldCause::StateUnreadable("x".into()),
+        HoldCause::PackInstanceChanged,
+        HoldCause::AwaitingFinalApproval { rows: 1 },
+    ];
+    for c in &causes {
+        let t = hold_text(c);
+        assert!(!t.contains("약 2분"), "{c:?}: {t}");
+        assert!(!t.contains("다시 맞춘 뒤 열립니다"), "{c:?}: {t}");
+    }
+    let t = hold_text(&HoldCause::AwaitingFinalApproval { rows: 1 });
+    assert!(t.contains("Windows") && t.contains("P12"), "the way out on Windows: {t}");
+    let t = hold_text(&HoldCause::Pending { pending: 2, conflict: 1 });
+    assert!(t.contains("충돌 1건") && t.contains("승인"), "a held conflict is an approval-class one and says so: {t}");
+}
