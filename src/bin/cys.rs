@@ -36270,6 +36270,63 @@ mod tests {
         }
     }
 
+    /// P15 S2: on a lane whose claude cmd names a model, the CSO's role argument REPLACES it - one `--model`, claude's first
+    /// argument. `--model=`, `--fallback-model` and quoted spellings go too; text after `--` and quoted text stay as written.
+    /// Every other role keeps the lane's model.
+    #[test]
+    fn p15_s2_the_cso_model_replaces_the_lanes_model() {
+        let pin = "--model claude-haiku-5-5";
+        let table = json!({"cso": {"claude": pin}});
+        // (adapter cmd, the CSO's command)
+        let cases = [
+            ("claude --dangerously-skip-permissions --model claude-opus-5-5 --settings /srv/s.json",
+             format!("claude {pin} --dangerously-skip-permissions --settings /srv/s.json")),
+            ("claude --model=claude-opus-5-5 --x", format!("claude {pin} --x")),
+            ("claude --model opus --x --model sonnet", format!("claude {pin} --x")),
+            ("claude --fallback-model sonnet --x --fallback-model=opus", format!("claude {pin} --x")),
+            ("claude --model \"claude opus\" --x", format!("claude {pin} --x")),
+            ("claude '--model' opus \"--model=sonnet\" --mo'del' x --y", format!("claude {pin} --y")),
+            ("claude --model ${M:-claude opus} --x", format!("claude {pin} --x")),
+            ("claude --model $(cat /srv/m) --x", format!("claude {pin} --x")),
+            ("claude --append-system-prompt \"keep --model  opus\" --x",
+             format!("claude {pin} --append-system-prompt \"keep --model  opus\" --x")),
+            ("claude --x -- --model opus", format!("claude {pin} --x -- --model opus")),
+            ("claude --x --model", format!("claude {pin} --x")),
+            ("claude --model --settings /srv/s.json", format!("claude {pin} --settings /srv/s.json")),
+            ("claude --model -- --x", format!("claude {pin} -- --x")),
+            ("claude --model opus;true", format!("claude {pin};true")),
+            ("claude --x --model && true", format!("claude {pin} --x && true")),
+            ("CLAUDE_CONFIG_DIR=/srv/claude  /opt/bin/claude  --model opus", format!("CLAUDE_CONFIG_DIR=/srv/claude  /opt/bin/claude {pin}")),
+            ("env -u NOPE claude --model opus --x", format!("env -u NOPE claude {pin} --x")),
+            ("\"/srv/a b/claude\" --model opus", format!("\"/srv/a b/claude\" {pin}")),
+        ];
+        // the POSIX shell's own spellings (on Windows a backquote escapes and `\` is a path character)
+        let posix: &[&str] = if cfg!(windows) { &[] } else { &["claude --model `cat /srv/m` --x", "claude --model claude\\ opus --x"] };
+        let posix = posix.iter().map(|c| (*c, format!("claude {pin} --x")));
+        for (cmd, want) in &cases.into_iter().chain(posix).collect::<Vec<_>>() {
+            let doc = json!({"claude": {"cmd": cmd}, "_role_args": table});
+            let got = p15_with_agents(&doc, |build| [build("cso", "claude"), build("worker", "claude")]);
+            assert_eq!(got[0].as_deref(), Ok(want.as_str()), "cso on `{cmd}`");
+            assert_eq!(got[1].as_deref(), Ok(*cmd), "the worker keeps the lane's line `{cmd}`");
+        }
+        // who is a CSO: the product's role prefix (case matters); nobody else gets its model
+        let lane = "claude --x --model claude-opus-5-5";
+        let doc = json!({"claude": {"cmd": lane}, "_role_args": table});
+        let roles = ["cso", "cso-2", "csox", "CSO", "Cso", "master", "worker", "reviewer-claude", "xcso", "cs"];
+        let got = p15_with_agents(&doc, |build| roles.map(|r| build(r, "claude")));
+        for (role, got) in roles.iter().zip(&got) {
+            let want = if ["cso", "cso-2", "csox"].contains(role) { format!("claude {pin} --x") } else { lane.to_string() };
+            assert_eq!(got.as_deref(), Ok(want.as_str()), "role {role}");
+        }
+        // the seat starts where the option cannot go: another adapter, a program that is not claude, an empty cmd
+        for (agent, cmd) in [("codex", "codex --model gpt-x"), ("claude", "my-agent --model opus"), ("claude", "")] {
+            let mut doc = json!({"_role_args": table});
+            doc[agent] = json!({"cmd": cmd});
+            let got = p15_with_agents(&doc, |build| build("cso", agent));
+            assert_eq!(got.as_deref(), Ok(cmd), "{agent}: `{cmd}`");
+        }
+    }
+
     /// ★S1-SUPERVISOR 19b S6 BAR 1, per caller: every launch / relaunch types the command launch_cmd_for built -
     /// launch-agent, in-seat restore, node-recover (all through boot_agent_on_surface), restore-fresh (run_restore ->
     /// run_launch_agent_opts) and the phoenix fallback (`cys launch-agent --role <role>`: pinned in the pack's
@@ -56584,6 +56641,80 @@ mod b360_tests {
         assert_eq!(rc, 0, "{out}");
         assert_eq!(calls.iter().filter(|(m, _)| m == "surface.create").count(), 0);
         assert_eq!(calls.iter().filter(|(m, _)| m == "surface.send_text").count(), 2);
+    }
+
+    // ── P15 (owner's absolute rule 9): the CSO's launch line, read from what a run types (no live seat) ──
+
+    /// A fixture pack whose claude adapter has the shape of a lane that names its own model, with `role_args` as the disk
+    /// `_role_args` and a CSO directive. Returns the child's environment: HOME and the account folder inside the fixture.
+    #[cfg(unix)]
+    fn p15_pack(resume_arg: &str, role_args: Value) -> (R2cPack, Vec<(&'static str, std::ffi::OsString)>) {
+        let pack = R2cPack::new();
+        let table = pack.dir.join("pack/agents.json");
+        let mut agents: Value = serde_json::from_str(&std::fs::read_to_string(&table).unwrap()).unwrap();
+        agents["claude"]["cmd"] = json!("claude --dangerously-skip-permissions --model claude-opus-5-5 --settings /srv/lane.json");
+        agents["claude"]["resume_arg"] = json!(resume_arg);
+        agents["claude"]["inject_delay_secs"] = json!(1);
+        agents["_role_args"] = role_args;
+        std::fs::write(&table, agents.to_string()).unwrap();
+        std::fs::write(pack.dir.join("pack/directives/CSO_DIRECTIVE.md"), "C").unwrap();
+        let mut envs = pack.boot_envs();
+        envs.push(("CYS_ACCOUNT_DIR", pack.dir.join("account").into_os_string()));
+        (pack, envs)
+    }
+
+    /// The launch line of a run (its first paste) is the CSO's: one model option, claude's first argument.
+    #[cfg(unix)]
+    fn p15_assert_cso_line(calls: &[(String, Value)], what: &str) -> String {
+        let line = calls.iter().find(|(m, _)| m == "surface.send_text").and_then(|(_, p)| p["text"].as_str()).unwrap_or("");
+        assert!(line.contains("claude --model claude-haiku-5-5 --dangerously-skip-permissions"), "{what}: {line:?}");
+        assert_eq!(line.matches("--model").count(), 1, "{what}: one model option: {line:?}");
+        assert!(!line.contains("opus") && !line.contains("--fallback-model"), "{what}: another model: {line:?}");
+        line.to_string()
+    }
+
+    /// `cys node-recover` of a dead CSO seat that has a session to resume: the typed line.
+    #[cfg(unix)]
+    fn p15_node_recover(resume_arg: &str, role_args: Value) -> Vec<(String, Value)> {
+        let (pack, mut envs) = p15_pack(resume_arg, role_args);
+        let (cwd, cfg) = (pack.dir.clone(), pack.dir.join("account"));
+        let project = cfg.join("projects").join(cys::claude_project_component(cwd.to_str().unwrap()));
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("S-1.jsonl"), "{}\n").unwrap();
+        let (mut launched, mut acked) = (false, false);
+        let daemon = R2cDaemon::start(move |method, _| match method {
+            "surface.list" => {
+                let mut row = json!({"surface_id": 7, "surface_ref": "surface:7", "role": "cso", "agent": "claude", "exited": false,
+                    "agent_alive": launched, "line_count": 40, "cwd": cwd, "claude_config_dir": cfg, "session_id": "S-1"});
+                if acked {
+                    row["awakened_at"] = json!(1.0);
+                }
+                r2c_ok(json!({"surfaces": [row]}))
+            }
+            "surface.read_text" => r2c_ok(json!({"text": cys::first_run_gates::fixtures::LIVE_TUI_AT_PROMPT,
+                                                 "quiet_secs": 5.0, "line_count": 40, "next_cursor": 40})),
+            "surface.send_text" => {
+                acked = launched;
+                launched = true;
+                r2c_ok(json!({}))
+            }
+            "surface.create" => r2c_reply("p15: this fake daemon makes no new surface"),
+            _ => r2c_ok(json!({})),
+        });
+        envs.push(("CYS_B360_CLI_ARGS", r#"["cys","node-recover","--surface","surface:7"]"#.into()));
+        let (_rc, _out, _err) = r2c_child("cli", &daemon, &envs);
+        daemon.calls()
+    }
+
+    /// P15 S2 (relaunch): the resume suffix joins after launch_cmd_for - a resume_arg that names a model cannot give the
+    /// relaunched CSO a second one.
+    #[cfg(unix)]
+    #[test]
+    fn p15_s2_relaunch_with_a_resume_suffix_keeps_one_cso_model() {
+        let table = json!({"cso": {"claude": "--model claude-haiku-5-5"}});
+        let calls = p15_node_recover("--resume {session_id} --model claude-opus-5-5 --fallback-model=sonnet", table);
+        let line = p15_assert_cso_line(&calls, "node-recover with a model in resume_arg");
+        assert!(line.contains("--settings /srv/lane.json --resume S-1"), "the resume suffix itself stays: {line:?}");
     }
 
     // ── rows 9-10 · `cys pack-update` ──
