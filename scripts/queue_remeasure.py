@@ -73,12 +73,13 @@ STATE_DIRS = {
     "dept-2": f"{HOME}/.local/state/cys-dept-dept-2",
     "dept-3": f"{HOME}/.local/state/cys-dept-dept-3",
 }
+_HOME_FLAT = HOME.lstrip("/").replace("/", "_")
 LEDGERS = {
     "hub": ["delivery-base.jsonl", "delivery-base.jsonl.1"],
-    "dept-1": ["delivery-Users_cys_.local_state_cys-dept-dept-1_cys.sock.jsonl",
-               "delivery-Users_cys_.local_state_cys-dept-dept-1_cys.sock.jsonl.1"],
-    "dept-2": ["delivery-Users_cys_.local_state_cys-dept-dept-2_cys.sock.jsonl"],
-    "dept-3": ["delivery-Users_cys_.local_state_cys-dept-dept-3_cys.sock.jsonl"],
+    "dept-1": [f"delivery-{_HOME_FLAT}_.local_state_cys-dept-dept-1_cys.sock.jsonl",
+               f"delivery-{_HOME_FLAT}_.local_state_cys-dept-dept-1_cys.sock.jsonl.1"],
+    "dept-2": [f"delivery-{_HOME_FLAT}_.local_state_cys-dept-dept-2_cys.sock.jsonl"],
+    "dept-3": [f"delivery-{_HOME_FLAT}_.local_state_cys-dept-dept-3_cys.sock.jsonl"],
 }
 DEFAULT_SOURCES = {
     # 본부: 구 세션의 `cys events` 캡처(pid 61127 · 0.14.29 구간 · 07:03 재시작에서 끊김) + 이 감사의 수집기 출력

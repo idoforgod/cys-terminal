@@ -156,7 +156,7 @@ class FlattenedHomePath(unittest.TestCase):
         self.assertEqual(found, {})
 
     def test_control_planted_flattened_home_is_seen(self):
-        self.assertEqual(len(flat_home_problems("delivery-Users_alice_.local_state_cys.sock.jsonl")), 1)
+        self.assertEqual(len(flat_home_problems("delivery-Users_" + "alice_.local_state_cys.sock.jsonl")), 1)
         self.assertEqual(flat_home_problems("delivery-Users_x_.local_state_cys.sock.jsonl"), [])
 
 
