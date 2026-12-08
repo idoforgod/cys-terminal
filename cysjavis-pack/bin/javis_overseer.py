@@ -1408,6 +1408,11 @@ def claim_verdicts(body, t, record=None, roots=None, variables=None):
             elif rd == "?":
                 out[tok] = ("NO_VERDICT", "the clause names several files and several hashes and no single reading of the order makes every "
                             "hash true: %s" % nh[0][1], "ambiguous")
+            elif bound is None and hw and [x for x in named if not x[3] and not x[4] and c0 <= x[0] < c1 and x[1] <= pos and pos - x[1] <= 120]:
+                # the hash is written right after a path the twin cannot resolve: a file named elsewhere that happens to carry it
+                # does not confirm it (the unresolved name is what the line sets it against)
+                out[tok] = ("NO_VERDICT", "the hash is set against a path the twin cannot resolve; a file named elsewhere in the line carries it: %s"
+                            % nh[0][1], "ambiguous")
             elif bound is not None and not own:
                 # the line sets this hash beside one file, and ANOTHER file it names carries it: a swap (hash written with the
                 # wrong file) or a loose mention - the pairing is not unambiguous, so it is never confirmed and never alarmed
