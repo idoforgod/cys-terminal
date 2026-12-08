@@ -6,7 +6,7 @@ use regex::Regex;
 use serde_json::json;
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
-use std::io::Write;
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 // ★(0.14.43 · RQFIX2 m-2) PTY master raw fd 캐시(`Surface::pty_master_fd`)는 unix 전용이다.
@@ -6525,91 +6525,202 @@ fn wal_write_verdict(
     ))
 }
 
+// Feed RPC requests are capped at 10 MiB. Leave room for the original payload and its
+// resolution in one snapshot, while bounding the allocation for a garbage journal line.
+const FEED_MAX_RECORD_BYTES: usize = 64 * 1024 * 1024;
+
+fn open_feed(path: &std::path::Path, append: bool) -> io::Result<(std::fs::File, u64)> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).append(append).create(append);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.file_type().is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "feed journal is not a regular file"));
+    }
+    Ok((file, metadata.len()))
+}
+
+#[derive(Default)]
+struct FeedReplay {
+    items: Vec<FeedItem>,
+    unparsed: VecDeque<Vec<u8>>,
+    can_compact: bool,
+}
+
+fn restore_feed(path: &std::path::Path) -> FeedReplay {
+    let open = open_feed(path, false).map(|(file, len)| file.take(len));
+    let mut reader = match open {
+        Ok(snapshot) => BufReader::new(snapshot),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return FeedReplay::default(),
+        Err(error) => {
+            eprintln!("[cysd] feed.jsonl replay open failed: {error}");
+            return FeedReplay::default();
+        }
+    };
+    let mut by_id = HashMap::<String, FeedItem>::new();
+    let mut line = Vec::new();
+    const FEED_UNPARSED_KEEP: usize = 200;
+    let mut unparsed: VecDeque<Vec<u8>> = VecDeque::new();
+    let mut unparsed_bytes = 0;
+    let mut unparsed_over_budget = false;
+    let (mut torn, mut malformed, mut oversized) = (0_u64, 0_u64, 0_u64);
+    let read: io::Result<()> = (|| {
+        loop {
+            line.clear();
+            if (&mut reader).take((FEED_MAX_RECORD_BYTES + 1) as u64).read_until(b'\n', &mut line)? == 0 {
+                break;
+            }
+            let delimited = line.last() == Some(&b'\n');
+            if delimited {
+                line.pop();
+            }
+            if line.len() > FEED_MAX_RECORD_BYTES {
+                oversized += 1;
+                reader.skip_until(b'\n')?;
+            } else if let Some(item) = std::str::from_utf8(&line)
+                .ok().and_then(|text| serde_json::from_str::<FeedItem>(text).ok())
+            {
+                // Terminal snapshots win even when a racing pending snapshot was
+                // appended later. A complete legacy object without a LF is readable.
+                if !by_id.get(&item.request_id).is_some_and(|prev| {
+                    prev.status != "pending" && item.status == "pending"
+                }) {
+                    by_id.insert(item.request_id.clone(), item);
+                }
+            } else if !line.iter().all(u8::is_ascii_whitespace) {
+                if delimited {
+                    malformed += 1;
+                    if !unparsed_over_budget {
+                        if unparsed.len() == FEED_UNPARSED_KEEP {
+                            unparsed_bytes -= unparsed.pop_front().unwrap().len();
+                        }
+                        if unparsed_bytes + line.len() + 1 <= FEED_MAX_RECORD_BYTES {
+                            line.push(b'\n');
+                            unparsed_bytes += line.len();
+                            unparsed.push_back(line.clone());
+                        } else {
+                            unparsed_over_budget = true;
+                            unparsed.clear();
+                        }
+                    }
+                } else {
+                    torn += 1;
+                }
+            }
+        }
+        Ok(())
+    })();
+    if let Err(error) = &read {
+        eprintln!("[cysd] feed.jsonl replay read failed: {error}");
+    }
+    if torn + malformed + oversized != 0 {
+        eprintln!(
+            "[cysd] feed.jsonl replay skipped: torn tail={torn}, malformed delimited rows={malformed}, oversized rows={oversized}"
+        );
+    }
+    FeedReplay {
+        items: by_id.into_values().collect(),
+        unparsed,
+        // An unread or oversized row might be valid. Keep the original file if
+        // replay did not cover it or its preserved corruption exceeds our budget.
+        can_compact: read.is_ok() && oversized == 0 && !unparsed_over_budget,
+    }
+}
+
+fn compact_feed(
+    path: &std::path::Path,
+    unparsed: VecDeque<Vec<u8>>,
+    items: &[FeedItem],
+) -> io::Result<()> {
+    let mut replacement = Vec::new();
+    for line in unparsed.into_iter().map(Ok).chain(items.iter().map(encode_feed_record)) {
+        let line = line?;
+        if replacement.len() + line.len() > FEED_MAX_RECORD_BYTES {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "feed compaction exceeds memory budget"));
+        }
+        replacement.extend_from_slice(&line);
+    }
+    // This helper creates a unique same-directory file, writes and syncs it,
+    // and renames it over the journal only after the sync succeeds.
+    cys::pack::write_atomic_durable(path, &replacement)
+}
+
+fn encode_feed_record(item: &FeedItem) -> io::Result<Vec<u8>> {
+    let mut line = serde_json::to_vec(item).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    if line.len() > FEED_MAX_RECORD_BYTES {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "feed record exceeds journal line limit"));
+    }
+    line.push(b'\n');
+    Ok(line)
+}
+
+// Called before startup publishes the daemon, or while the daemon holds feed_persist_lock.
+fn append_feed_records(
+    path: &std::path::Path,
+    lines: impl IntoIterator<Item = io::Result<Vec<u8>>>,
+) -> io::Result<()> {
+    let (mut file, len) = open_feed(path, true)?;
+    if len != 0 {
+        let mut last = [0];
+        file.seek(SeekFrom::Start(len - 1))?;
+        file.read_exact(&mut last)?;
+        if last[0] != b'\n' {
+            // Seal the old fragment first. Killing this writer here still leaves the
+            // next writer at a record boundary.
+            file.write_all(b"\n")?;
+        }
+    }
+    for line in lines {
+        file.write_all(&line?)?;
+    }
+    file.sync_all()
+}
+
 impl Daemon {
     pub fn new(socket_path: PathBuf) -> Arc<Self> {
         let dir = state_dir(&socket_path);
         let _ = std::fs::create_dir_all(&dir);
-        // Feed 복원: JSONL replay. 같은 request_id는 '종결 상태 승리' — append 순서가
-        // 경합으로 뒤집혀도 resolved/timeout이 pending에 지지 않는다.
-        let mut restored: Vec<FeedItem> = Vec::new();
         let feed_path = dir.join("feed.jsonl");
-        if let Ok(content) = std::fs::read_to_string(&feed_path) {
-            let mut by_id: HashMap<String, FeedItem> = HashMap::new();
-            // ★U10(0.14.41): 파싱 불가 줄(찢긴 append·구조가 다른 레코드)은 **원문 그대로 보존**한다 — 재시작
-            //   정리가 도는 이 재기록이 해석하지 못한 기록을 지우지 않는다(추측 금지 · 판독자 python 은 줄 단위
-            //   try/except 라 무해). 유계: 가장 최근 FEED_UNPARSED_KEEP 줄만(손상 누적의 상한).
-            const FEED_UNPARSED_KEEP: usize = 200;
-            let mut unparsed: Vec<&str> = Vec::new();
-            for line in content.lines() {
-                if let Ok(item) = serde_json::from_str::<FeedItem>(line) {
-                    match by_id.get(&item.request_id) {
-                        Some(prev) if prev.status != "pending" && item.status == "pending" => {}
-                        _ => {
-                            by_id.insert(item.request_id.clone(), item);
-                        }
-                    }
-                } else if !line.trim().is_empty() {
-                    unparsed.push(line);
-                }
-            }
-            if unparsed.len() > FEED_UNPARSED_KEEP {
-                unparsed.drain(..unparsed.len() - FEED_UNPARSED_KEEP);
-            }
-            restored = by_id.into_values().collect();
-            restored.sort_by(|a, b| {
-                a.created_at
-                    .partial_cmp(&b.created_at)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-            // ★U10(0.14.41 · D3a/D4): 서빙 전 재시작 정리 — 이벤트 0(구독자 없음)·allow 0·순수 함수.
-            //   아래 보존 한도·압축 재기록 **전에** 적용해 정리 결과가 디스크에도 남는다(다음 기동 멱등).
-            let rec = reconcile_restored_feed(
-                &mut restored,
-                now_epoch(),
-                feed_notice_ttl_from(std::env::var("CYS_FEED_NOTICE_TTL_SECS").ok().as_deref()),
+        let FeedReplay { items: mut restored, unparsed, can_compact } = restore_feed(&feed_path);
+        restored.sort_by(|a, b| {
+            a.created_at
+                .partial_cmp(&b.created_at)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let rec = reconcile_restored_feed(
+            &mut restored,
+            now_epoch(),
+            feed_notice_ttl_from(std::env::var("CYS_FEED_NOTICE_TTL_SECS").ok().as_deref()),
+        );
+        if rec != RestoredFeedReconcile::default() {
+            eprintln!(
+                "[cysd] feed 재시작 정리: 고아 화면감지 {}건(stale-restart) · 만료 알림 {}건(expired-notice) — 서빙 전·allow 0",
+                rec.stale_restart, rec.expired_notice
             );
-            if rec != RestoredFeedReconcile::default() {
-                eprintln!(
-                    "[cysd] feed 재시작 정리: 고아 화면감지 {}건(stale-restart) · 만료 알림 {}건(expired-notice) — 서빙 전·allow 0",
-                    rec.stale_restart, rec.expired_notice
-                );
+        }
+        const FEED_RETAIN: usize = 1000;
+        let mut drop_n = restored.iter().filter(|i| i.status != "pending").count()
+            .saturating_sub(FEED_RETAIN);
+        restored.retain(|item| {
+            if item.status != "pending" && drop_n > 0 {
+                drop_n -= 1;
+                return false;
             }
-            // 보존 한도: pending 전부 + 종결 항목 최근 1000건 (메모리·디스크 무한 누적 차단)
-            const FEED_RETAIN: usize = 1000;
-            let resolved_count = restored.iter().filter(|i| i.status != "pending").count();
-            if resolved_count > FEED_RETAIN {
-                let mut drop_n = resolved_count - FEED_RETAIN;
-                restored.retain(|i| {
-                    if i.status != "pending" && drop_n > 0 {
-                        drop_n -= 1;
-                        false
-                    } else {
-                        true
-                    }
-                });
-            }
-            // 기동 시 1회 compaction — 서빙 전 단일 스레드 구간이라 append 경합 없음
-            let tmp = dir.join("feed.jsonl.tmp");
-            if let Ok(mut f) = std::fs::File::create(&tmp) {
-                let mut ok = true;
-                // ★U10: 보존한 파싱 불가 줄을 **먼저** 쓴다 — 뒤따르는 정상 레코드가 last-wins 로 우선한다.
-                for raw in &unparsed {
-                    if writeln!(f, "{raw}").is_err() {
-                        ok = false;
-                        break;
-                    }
-                }
-                for item in &restored {
-                    if let Ok(line) = serde_json::to_string(item) {
-                        if writeln!(f, "{line}").is_err() {
-                            ok = false;
-                            break;
-                        }
-                    }
-                }
-                if ok {
-                    let _ = std::fs::rename(&tmp, &feed_path);
-                }
+            true
+        });
+        if can_compact {
+            if let Err(error) = compact_feed(&feed_path, unparsed, &restored) {
+                eprintln!("[cysd] feed.jsonl compaction failed: {error}");
             }
         }
         // T4-15 kill-switch 상태 복원 — 재부팅 후에도 pause는 유지된다 (명시 resume까지)
@@ -7149,18 +7260,9 @@ impl Daemon {
     /// The same append, but the caller learns whether the line is on disk (cut R2: an owner-need open or close is acknowledged only after
     /// this returned Ok). Serialization, open, write and fsync errors are all returned.
     pub fn try_persist_feed_item(&self, item: &FeedItem) -> std::io::Result<()> {
-        // 직렬화 후에 락 — JSON 변환(락 불필요)은 임계영역 밖에서.
-        let line = serde_json::to_string(item).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        let dir = state_dir(&self.socket_path);
-        // feed_persist_lock으로 append 전 구간을 직렬화: write_all이 짧은 write로
-        // 분할돼도 한 줄이 통째로 쓰여, 동시 appender의 라인이 끼어들어 JSONL을
-        // 손상시키는 인터리빙(복원 시 pending 무음 유실)을 차단한다.
+        let line = encode_feed_record(item)?;
         let _guard = self.feed_persist_lock.lock().unwrap();
-        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("feed.jsonl"))?;
-        std::io::Write::write_all(&mut f, format!("{line}\n").as_bytes())?;
-        // §9.1-1: append 후 fsync — 재부팅에도 미배달 승인요청(feed)이 디스크에 확정된다.
-        // (파일별 내구성 불균일 해소: topology는 이미 fsync, feed.jsonl은 누락돼 있었다.)
-        f.sync_all()
+        append_feed_records(&state_dir(&self.socket_path).join("feed.jsonl"), [Ok(line)])
     }
 
     /// W3.5 승인 감사 append(producer≠auditor): 해소된 항목 스냅샷 + decision·reason·caller를
@@ -15123,7 +15225,7 @@ mod u10_feed_restart_tests {
     }
 
     /// 손상 줄(찢긴 append·구조가 다른 레코드)이 섞인 feed.jsonl — 패닉 0 · 정상 항목은 정리 · 파싱 불가 줄은
-    /// 원문 그대로 보존(재시작 정리의 재기록이 해석 못 한 기록을 지우지 않는다) · 재기동해도 같은 결과(멱등).
+    /// Malformed middle rows survive compaction, and the reconciled record is idempotent.
     #[test]
     fn u10_restart_with_corrupt_lines_preserves_them_and_still_reconciles() {
         let (td, sock) = scratch_sock("corrupt");
@@ -15132,7 +15234,9 @@ mod u10_feed_restart_tests {
         let torn = r#"{"request_id":"daemon-5-1","kind":"approval","status":"pend"#;
         let alien = r#"{"hello":"world"}"#;
         let bin = "\u{1}garbage \u{FFFD}";
-        std::fs::write(&feed, format!("{torn}\n{good}\n\n{alien}\n{bin}\n")).unwrap();
+        let original = format!("{torn}\n{good}\n\n{alien}\n{bin}\n");
+        std::fs::write(&feed, &original).unwrap();
+        let mut first_replay = None;
         for round in 0..2 {
             let d = Daemon::new(sock.clone());
             let items = d.feed_items.lock().unwrap().clone();
@@ -15143,9 +15247,229 @@ mod u10_feed_restart_tests {
             for raw in [torn, alien, bin] {
                 assert_eq!(disk.matches(raw).count(), 1, "round {round}: 파싱 불가 줄 보존 실패/중복: {raw:?}");
             }
-            assert!(!disk.contains("\n\n"), "빈 줄은 보존 대상이 아니다");
+            assert!(disk.contains("stale-restart"));
+            if let Some(first) = &first_replay {
+                assert_eq!(&disk, first, "compaction did not settle to the same journal");
+            } else {
+                first_replay = Some(disk);
+            }
         }
         cleanup(&td, &sock);
+    }
+
+    #[test]
+    fn feed_restart_keeps_acknowledged_rows_after_every_tail_cut() {
+        let (td, sock) = scratch_sock("tail-cuts");
+        let initial = Daemon::new(sock.clone());
+        drop(initial);
+        let feed = state_dir(&sock).join("feed.jsonl");
+        let now = now_epoch();
+        let mut answered = item("answered", "permission", "resolved", now);
+        answered.decision = Some("allow".into());
+        let pending = item("pending", "permission", "pending", now + 1.0);
+        let next = item("next", "permission", "pending", now + 3.0);
+        let prefix = format!(
+            " {}\n{}\n",
+            serde_json::to_string(&answered).unwrap(),
+            serde_json::to_string(&pending).unwrap()
+        );
+        let mut counts = Vec::new();
+        for body in ["ascii", "한글"] {
+            let mut torn = item("torn", "permission", "pending", now + 2.0);
+            torn.body = body.into();
+            let row = serde_json::to_vec(&torn).unwrap();
+            let (mut lost, mut prior_changed, mut fragment_became_row) = (0, 0, 0);
+            for cut in 0..=row.len() {
+                let daemon = Daemon::new(sock.clone());
+                let mut before = prefix.as_bytes().to_vec();
+                before.extend_from_slice(&row[..cut]);
+                std::fs::write(&feed, &before).unwrap();
+                daemon.try_persist_feed_item(&next).expect("append acknowledged");
+                let prefix_preserved = std::fs::read(&feed).unwrap().starts_with(&before);
+                drop(daemon);
+                let restarted = Daemon::new(sock.clone());
+                let items = restarted.feed_items.lock().unwrap();
+                if !items.iter().any(|i| i.request_id == "next" && i.status == "pending") {
+                    lost += 1;
+                }
+                if !items.iter().any(|i| i.request_id == "answered" && i.status == "resolved"
+                    && i.decision.as_deref() == Some("allow"))
+                    || !items.iter().any(|i| i.request_id == "pending" && i.status == "pending")
+                    || !prefix_preserved
+                {
+                    prior_changed += 1;
+                }
+                if items.iter().any(|i| i.request_id == "torn") != (cut == row.len()) {
+                    fragment_became_row += 1;
+                }
+            }
+            eprintln!("feed tail {body}: cuts={} next_lost={lost} prior_changed={prior_changed} fragment_mismatch={fragment_became_row}", row.len() + 1);
+            counts.push((lost, prior_changed, fragment_became_row));
+        }
+        cleanup(&td, &sock);
+        assert_eq!(counts, [(0, 0, 0), (0, 0, 0)]);
+    }
+
+    #[test]
+    fn feed_restart_reports_damage_and_preserves_record_bytes() {
+        let (td, sock) = scratch_sock("damaged");
+        let file = state_dir(&sock).join("feed.jsonl");
+        let mut answered = item("answer", "permission", "resolved", 1.0);
+        answered.decision = Some("allow".into());
+        let pending = item("answer", "permission", "pending", 1.0);
+        let next = item("next", "permission", "pending", 2.0);
+        let mut original = encode_feed_record(&answered).unwrap();
+        original.extend_from_slice(&encode_feed_record(&pending).unwrap());
+        original.extend_from_slice(b"\x00garbage\n{\xFF}\n");
+        original.extend_from_slice(&encode_feed_record(&next).unwrap());
+        original.extend_from_slice(b"{\"incomplete\":\"\xED\x95");
+        std::fs::write(&file, &original).unwrap();
+
+        let daemon = Daemon::new(sock.clone());
+        let feed = daemon.feed_items.lock().unwrap();
+        assert_eq!(feed.len(), 2);
+        assert_eq!(find(&feed, "answer").decision.as_deref(), Some("allow"));
+        assert_eq!(find(&feed, "next").status, "pending");
+        drop(feed);
+        drop(daemon);
+        let compacted = std::fs::read(&file).unwrap();
+        assert!(compacted.starts_with(b"\x00garbage\n{\xFF}\n"));
+        assert!(!compacted.windows(b"{\"incomplete\":".len()).any(|w| w == b"{\"incomplete\":"));
+
+        for bytes in [b"".as_slice(), b"{\"incomplete\":".as_slice()] {
+            std::fs::write(&file, bytes).unwrap();
+            let daemon = Daemon::new(sock.clone());
+            assert!(daemon.feed_items.lock().unwrap().is_empty());
+            daemon.try_persist_feed_item(&next).unwrap();
+            drop(daemon);
+            let daemon = Daemon::new(sock.clone());
+            assert_eq!(daemon.feed_items.lock().unwrap().len(), 1);
+            drop(daemon);
+
+        }
+        cleanup(&td, &sock);
+    }
+
+    #[test]
+    fn feed_restart_replays_rows_on_both_sides_of_100_mib_garbage_line() {
+        let (td, sock) = scratch_sock("huge");
+        let file = state_dir(&sock).join("feed.jsonl");
+        let mut journal = std::fs::File::create(&file).unwrap();
+        let old = encode_feed_record(&item("old", "permission", "pending", 1.0)).unwrap();
+        journal.write_all(&old).unwrap();
+        // Extend with 100 MiB of NUL bytes without allocating a giant fixture in the test.
+        let delimiter = old.len() as u64 + 100 * 1024 * 1024;
+        journal.set_len(delimiter).unwrap();
+        journal.seek(SeekFrom::Start(delimiter)).unwrap();
+        journal.write_all(b"\n").unwrap();
+        let new = encode_feed_record(&item("new", "permission", "pending", 2.0)).unwrap();
+        journal.write_all(&new).unwrap();
+        drop(journal);
+        let restarted = Daemon::new(sock.clone());
+        let feed = restarted.feed_items.lock().unwrap();
+        assert_eq!(feed.len(), 2);
+        assert_eq!(find(&feed, "old").status, "pending");
+        assert_eq!(find(&feed, "new").status, "pending");
+        drop(feed);
+        drop(restarted);
+        assert_eq!(std::fs::metadata(&file).unwrap().len(), delimiter + 1 + new.len() as u64);
+        cleanup(&td, &sock);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn feed_restart_refuses_fifo() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let (td, sock) = scratch_sock("fifo");
+        let file = state_dir(&sock).join("feed.jsonl");
+        let path = std::ffi::CString::new(file.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        let daemon = Daemon::new(sock.clone());
+        assert!(daemon.feed_items.lock().unwrap().is_empty());
+        assert!(daemon.try_persist_feed_item(&item("new", "permission", "pending", 1.0)).is_err());
+        drop(daemon);
+        cleanup(&td, &sock);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "spawned by the isolated P10 kill witness"]
+    fn feed_kill_witness_child() {
+        let root = PathBuf::from(std::env::var_os("P10_FEED_WITNESS_DIR").unwrap());
+        assert_eq!(root.parent(), Some(std::path::Path::new("/private/tmp")));
+        assert!(root.file_name().unwrap().to_string_lossy().starts_with("p10-kill-"));
+        let directory = root.canonicalize().unwrap();
+        assert_eq!(root, directory);
+        let sock = directory.join("cysd.sock");
+        let file = directory.join("feed.jsonl");
+        let operation = std::env::var("P10_FEED_WITNESS_OP").unwrap();
+        let sample = |id: &str| item(id, "permission", "pending", 1000.0);
+        let append = |item: &FeedItem| append_feed_records(&file, [encode_feed_record(item)]);
+        if operation == "recover" {
+            append(&sample("after-kill")).unwrap();
+            let restarted = Daemon::new(sock);
+            let feed = restarted.feed_items.lock().unwrap();
+            assert_eq!(feed.len(), 2);
+            for id in ["acknowledged", "after-kill"] {
+                assert_eq!(find(&feed, id).status, "pending");
+            }
+            return;
+        }
+
+        let compaction = operation == "compact-before" || operation == "compact-after";
+        append(&sample("acknowledged")).unwrap();
+        if compaction {
+            // Compaction collapses an earlier snapshot of the same ID.
+            let mut terminal = sample("acknowledged");
+            terminal.status = "resolved".into();
+            append(&terminal).unwrap();
+        }
+        println!("P10 ACK acknowledged");
+        std::io::stdout().flush().unwrap();
+        if operation == "between" || operation == "compact-after" {
+            if compaction {
+                let replay = restore_feed(&file);
+                compact_feed(&file, replay.unparsed, &replay.items).unwrap();
+            }
+            unsafe { libc::raise(libc::SIGSTOP) };
+            panic!("controller resumed child without killing it");
+        }
+
+        let mut interrupted = sample("interrupted");
+        interrupted.body = "한글".repeat(128);
+        let original_len = std::fs::metadata(&file).unwrap().len();
+        let cutoff = if compaction {
+            5
+        } else {
+            let cut = operation.parse::<u64>().unwrap();
+            assert!(cut > 0 && cut < encode_feed_record(&interrupted).unwrap().len() as u64);
+            original_len + cut
+        };
+
+        extern "C" fn stop_on_file_limit(_: libc::c_int) {
+            unsafe {
+                // This signal arrives on write_all's retry after an actual partial
+                // write hit RLIMIT_FSIZE. Stop inside append until the parent kills us.
+                libc::kill(libc::getpid(), libc::SIGSTOP);
+                libc::_exit(101);
+            }
+        }
+        unsafe {
+            let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            assert_eq!(libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit), 0);
+            limit.rlim_cur = cutoff as libc::rlim_t;
+            assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &limit), 0);
+            let handler = stop_on_file_limit as *const () as libc::sighandler_t;
+            assert_ne!(libc::signal(libc::SIGXFSZ, handler), libc::SIG_ERR);
+        }
+        let result = if compaction {
+            let replay = restore_feed(&file);
+            compact_feed(&file, replay.unparsed, &replay.items)
+        } else {
+            append(&interrupted)
+        };
+        panic!("write returned before SIGKILL: {result:?}");
     }
 
     /// 순수부 계약 — 결정 테이블 + 멱등 + TTL 0 = 끔.
