@@ -1907,6 +1907,65 @@ def p7_fix1_m1_part_scope():
         L.close()
 
 
+def p7_fix1_m2_post_send_mtime():
+    # P7-FIX1 M2 (codex r1): a claim that was true at send must NEVER become ALARM / F1 when the file is
+    # modified after the send (even +1.0 s or +0.01 s). Only mtime <= send_t proves pre-send content.
+    import hashlib
+    L = Lane()
+    old_env = {k: os.environ.get(k) for k in ("HOME", "CYS_PACK_DIR", "OVERSEER_THRESHOLDS", "OVERSEER_STATE_DIR")}
+    try:
+        home = os.path.join(L.root, "p7m2home")
+        os.makedirs(home, exist_ok=True)
+        os.environ.update({"HOME": home, "CYS_PACK_DIR": L.pack, "OVERSEER_THRESHOLDS": L.thresh})
+        os.environ.pop("OVERSEER_STATE_DIR", None)
+        m = load_twin(L.thresh)
+        fp = os.path.join(L.root, "edited_after.md")
+        orig = b"original content at send\n"
+        h_orig = hashlib.sha256(orig).hexdigest()[:16]
+        t_send = T("10:05")
+        with open(fp, "wb") as fh:
+            fh.write(orig)
+        os.utime(fp, (t_send - 60, t_send - 60))
+
+        body = "[w -> head] done: %s sha16 %s" % (fp, h_orig)
+        v_before = m.claim_verdicts(body, t_send)
+        check("P7-FIX1 M2 setup: real digest verifies before the post-send edit",
+              v_before.get(h_orig, ("",))[0] == "VERIFIED", v_before)
+
+        # Edit the file at send + 1.0 s (codex's exact fixture)
+        with open(fp, "wb") as fh:
+            fh.write(b"modified one second after send\n")
+        os.utime(fp, (t_send + 1.0, t_send + 1.0))
+        v_1s = m.claim_verdicts(body, t_send)
+        st = new_stats()
+        f_1s = m.check_claims(body, t_send, True, st)
+        check("P7-FIX1 M2: file modified at send+1.0s is NO_VERDICT(changed), not ALARM",
+              v_1s.get(h_orig, ("", "", ""))[0] == "NO_VERDICT" and v_1s.get(h_orig, ("", "", ""))[2] == "changed", v_1s)
+        check("P7-FIX1 M2: file modified at send+1.0s emits no F1 finding (f_changed=1)",
+              f_1s == [] and st["f_changed"] == 1, (f_1s, st))
+
+        # Edit at send + 0.01 s
+        os.utime(fp, (t_send + 0.01, t_send + 0.01))
+        v_10ms = m.claim_verdicts(body, t_send)
+        check("P7-FIX1 M2: file modified at send+0.01s is NO_VERDICT(changed), not ALARM",
+              v_10ms.get(h_orig, ("", "", ""))[0] == "NO_VERDICT" and v_10ms.get(h_orig, ("", "", ""))[2] == "changed", v_10ms)
+
+        # Positive control: file modified BEFORE send (t_send - 1.0) with wrong hash STILL alarms
+        os.utime(fp, (t_send - 1.0, t_send - 1.0))
+        v_pre = m.claim_verdicts(body, t_send)
+        st2 = new_stats()
+        f_pre = m.check_claims(body, t_send, True, st2)
+        check("P7-FIX1 M2 control: file last modified before send with wrong hash STILL raises F1",
+              v_pre.get(h_orig, ("",))[0] == "ALARM" and len(f_pre) == 1 and f_pre[0][0] == "F1", (v_pre, f_pre))
+    finally:
+        for k, v in old_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        L.close()
+
+
 def p7_claimcheck():
     # P7 (0.15.5, CEO request A2437): check_claims binds each quoted hash by item5/claimcheck.py's verdicts instead of pairing
     # a sha16 with the nearest path before it. One verdict per hash: VERIFIED / FOUND_ELSEWHERE / ALARM / NO_VERDICT; only an
@@ -2779,6 +2838,7 @@ def main():
     p7_record_end_to_end()
     p7_claim_readers()
     p7_fix1_m1_part_scope()
+    p7_fix1_m2_post_send_mtime()
 
     if FAILS:
         print("FAILED %d: %s" % (len(FAILS), ", ".join(FAILS)))
