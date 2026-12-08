@@ -1387,8 +1387,9 @@ class PrintRcForm(unittest.TestCase):
 
 
 class U16TextOnlyB(unittest.TestCase):
-    """0.15.4 U16, way B = RULE TEXT ONLY (head ruling RULING-U16-B-TEXT.md; way A's code was parked). The owner's words (12-05):
-    「심각한 오류나 버그가 아니면, 사용자에게 수리를 해야 한다고 보고를 '절대' 하지 말라.」 「그냥 묻어두고 간다.」 Serious = S1 Jarvis does not
+    """0.15.4 U16, way B = RULE TEXT ONLY (head ruling RULING-U16-B-TEXT.md; way A's code was parked).
+    Policy pinned: non-serious defects are logged and set aside without prompting the user to repair them;
+    only serious defects are escalated/repaired. Serious = S1 Jarvis does not
     start, S2 work assignment or message delivery blocked, S3 user files or work content lost, S4 update fails, S5 a safety guard broken.
     One pin per changed sentence: the rule block (src/repair/rules.rs RULES_COMMON items 1, 3, 4, 5, 6), MASTER §1-B (three lines, and
     the generated CEO template), WORKER §7-A (two lines) and the manual §12.7. The sentences say what seats are told to do; this
