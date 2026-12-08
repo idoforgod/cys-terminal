@@ -361,6 +361,12 @@ pub fn catchup_status_in(root: &Path, lane: &LaneKey) -> Result<apply::CatchupSt
     Ok(apply::CatchupStatus { complete, pending, conflict })
 }
 
+/// RED STUB (P3-FIX1 · M1) — answers "no conflict" for every lane, which is the lost warning itself; the
+/// GREEN commit replaces the body.
+pub fn lane_conflict_ids_in(_root: &Path, _lane: &LaneKey) -> Result<Vec<String>, String> {
+    Ok(Vec::new())
+}
+
 /// RULINGS HH7 — ONE line over every registered lane holding a `충돌` row of an in-force repair
 /// (`None` when there is none). A pure read; shown by `status` / the delegation tool — never sent.
 pub fn conflict_summary_line_in(root: &Path, registry: &Path) -> Option<String> {

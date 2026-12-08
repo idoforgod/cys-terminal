@@ -3482,3 +3482,105 @@ fn p3_r7_an_unreadable_registry_still_carries_the_warning() {
     std::fs::write(&r2.registry, b"{ this is not json").unwrap();
     assert_eq!(conflict_summary_line_in(&r2.root, &r2.registry), None);
 }
+
+// ───────────────────────────── P3-FIX1 (M1): the lane's own structured read of its general conflicts ─────────────────────────────
+
+/// A 충돌 row of `id` in the lane `key` — a lane the registry may not know (the shape of `p3_r1d`).
+fn conflict_row_for(r: &Rig, id: &RepairId, key: &LaneKey) {
+    let mut row = new_row(id, key, T0);
+    row.state = LaneState::Conflict;
+    ledger::write_lane_durable_in(&r.root, &row).unwrap();
+}
+
+/// A lane key `lane::lane_key` can make: a department's key is its socket path with only `/` `\` `:`
+/// replaced, so it holds the HOME folder's name — spaces, a spaced em dash, parentheses, a comma, Hangul.
+const F1_KEYS: [&str; 8] = [
+    "dept-a",
+    "Cho Yoon-sik — Work Folder",
+    "My Dept Folder",
+    "dept (a) (b)",
+    "a, b",
+    "홍길동 — 영업 1팀 (본부)",
+    "weird(R-9), other — tail",
+    " — ",
+];
+
+/// M1 (a): the gate read of the REQUESTED lane returns the R-ids of that lane's general conflict rows as
+/// data, whatever the lane key looks like; the row that HOLDS (approval class) is not in the list; the
+/// list is in id order.
+#[test]
+fn p3_f1a_the_lanes_own_read_names_its_general_conflict_ids_for_every_supported_key() {
+    for key in F1_KEYS {
+        let r = rig("p3-f1a");
+        let k = lane(key);
+        for (n, class) in [(1u32, Classification::General), (2, Classification::General), (3, Classification::BootCritical), (4, Classification::General)] {
+            let id = rid(&format!("R-{n}"));
+            committed_in_hq(&r, &id, class, &format!("bin/f{n}.py"), Some((b"old\n", 0o644)), Some((b"new\n", 0o644)));
+            conflict_row_for(&r, &id, &k);
+        }
+        assert_eq!(lane_conflict_ids_in(&r.root, &k), Ok(vec!["R-1".to_string(), "R-2".to_string(), "R-4".to_string()]), "lane key {key:?}");
+        // another lane's rows are not this lane's
+        assert_eq!(lane_conflict_ids_in(&r.root, &lane("some-other-lane")), Ok(Vec::new()), "lane key {key:?}: a lane with no row has none");
+    }
+}
+
+/// M1 (b): the ids come from the lane's own rows, not from the registry — a lane the registry does not
+/// list (a department absent from a readable registry), a missing registry and an unreadable one give the
+/// same answer.
+#[test]
+fn p3_f1b_the_ids_do_not_depend_on_the_registry() {
+    let key = lane("Cho Yoon-sik — Work Folder");
+    let r = rig("p3-f1b");
+    for n in 1..=2u32 {
+        let id = rid(&format!("R-{n}"));
+        committed_in_hq(&r, &id, Classification::General, &format!("bin/f{n}.py"), Some((b"old\n", 0o644)), Some((b"new\n", 0o644)));
+        conflict_row_for(&r, &id, &key);
+    }
+    let want = Ok(vec!["R-1".to_string(), "R-2".to_string()]);
+    // readable registry that does not list this lane (rig: only `a`)
+    assert!(matches!(ledger::registered_lanes_from(&r.registry), RegisteredLanes::Known(l) if !l.contains(&key)), "fixture: the registry does not list the lane");
+    assert_eq!(lane_conflict_ids_in(&r.root, &key), want, "absent from a readable registry");
+    // missing registry
+    std::fs::remove_file(&r.registry).unwrap();
+    assert_eq!(lane_conflict_ids_in(&r.root, &key), want, "missing registry");
+    // unreadable registry
+    std::fs::write(&r.registry, b"{ this is not json").unwrap();
+    assert!(matches!(ledger::registered_lanes_from(&r.registry), RegisteredLanes::Unknown(_)), "fixture: unreadable");
+    assert_eq!(lane_conflict_ids_in(&r.root, &key), want, "unreadable registry");
+}
+
+/// M1: nothing to list is an empty list (not an error); a record or a row that cannot be read is an error
+/// (never "no conflict") — the consumer then says it could not list them.
+#[test]
+fn p3_f1c_no_conflict_is_empty_and_an_unreadable_member_is_an_error() {
+    // no repair at all, and a lane whose only row is applied
+    let r = rig("p3-f1c");
+    assert_eq!(lane_conflict_ids_in(&r.root, &lane(DEPT)), Ok(Vec::new()), "no repair");
+    let id = rid("R-1");
+    committed_in_hq(&r, &id, Classification::General, "bin/a.py", Some((b"old\n", 0o644)), Some((b"new\n", 0o644)));
+    r.put(DEPT, "bin/a.py", b"old\n", 0o644);
+    assert!(tick(&r, DEPT, &doubles(), &fid(1)).catchup_completed);
+    assert!(matches!(r.row(&id, DEPT).unwrap().state, LaneState::Applied | LaneState::Verified), "fixture: the row is applied or verified");
+    assert_eq!(lane_conflict_ids_in(&r.root, &lane(DEPT)), Ok(Vec::new()), "an applied row is not a conflict");
+    // an unreadable record of another repair
+    let bad = rid("R-9");
+    std::fs::create_dir_all(ledger::repair_dir_in(&r.root, &bad)).unwrap();
+    std::fs::write(ledger::record_path_in(&r.root, &bad), b"{ broken").unwrap();
+    assert!(lane_conflict_ids_in(&r.root, &lane(DEPT)).is_err(), "unreadable record");
+    // an unreadable ROW of the lane
+    let (r, ids) = general_conflict_lane("p3-f1c2", 2);
+    std::fs::write(ledger::lane_path_in(&r.root, &ids[0], &lane(DEPT)), b"{ broken").unwrap();
+    assert!(lane_conflict_ids_in(&r.root, &lane(DEPT)).is_err(), "unreadable row");
+}
+
+/// M1: a lane the gate opens through its recorded catch-up (arm 3) still lists its general conflict rows —
+/// the verdict and the warning are two answers.
+#[test]
+fn p3_f1d_a_caught_up_lane_still_lists_its_general_conflicts() {
+    let (r, ids) = general_conflict_lane("p3-f1d", 2);
+    let mut st = r.job(DEPT);
+    st.initial_catchup_complete = true;
+    write_job_state(&r.root, &st).unwrap();
+    assert_eq!(gate_verdict_in(&r.root, &lane(DEPT)), GateVerdict::Open);
+    assert_eq!(lane_conflict_ids_in(&r.root, &lane(DEPT)), Ok(ids.iter().map(|i| i.as_str().to_string()).collect::<Vec<_>>()));
+}

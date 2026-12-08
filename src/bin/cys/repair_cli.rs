@@ -2321,6 +2321,105 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// P3-FIX1 (M1): the gate's JSON carries the REQUESTED lane's general conflict R-ids as DATA
+    /// (`lane_conflicts`) — the display summary is for display only. A lane key with a spaced em dash, a
+    /// comma, parentheses or Hangul loses nothing; the registry is absent here (it cannot list any lane) and
+    /// the ids are still there; the row that HOLDS (boot-critical) is not in the list; a member that cannot be
+    /// read makes the field `null` with a reason — never an empty list.
+    #[test]
+    fn gate_json_carries_the_lanes_general_conflict_ids_for_any_key() {
+        use cys::repair::ledger as lg;
+        use cys::repair::types as t;
+        let base = std::env::temp_dir().join(format!("cys-cli-gate-m1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let root = base.join("repairs");
+        let registry = base.join("depts.json"); // absent: no lane can be named from it
+        let seed = |key: &str| {
+            let _ = std::fs::remove_dir_all(&root);
+            for (n, class) in [(1u32, t::Classification::General), (2, t::Classification::General), (3, t::Classification::BootCritical)] {
+                let id = t::RepairId::parse(&format!("R-{n}")).unwrap();
+                std::fs::create_dir_all(lg::repair_dir_in(&root, &id)).unwrap();
+                let rec = lg::RepairRecord {
+                    schema: cys::repair::REPAIR_SCHEMA,
+                    id: id.clone(),
+                    created_at: 1.0,
+                    trigger: t::Trigger::OwnerOrder,
+                    symptom: String::new(),
+                    cause: String::new(),
+                    classification: class,
+                    files: Vec::new(),
+                    worker_record: None,
+                    verify: None,
+                    audit: None,
+                    audit_due_at: None,
+                    approval: None,
+                    owner_token_sha256: None,
+                    attempt: 1,
+                    methods: Vec::new(),
+                    resubmits: Vec::new(),
+                    pending_request: None,
+                    lock: None,
+                    state: t::RepairState::Probation,
+                    intake_signatures: Vec::new(),
+                    owner_original: false,
+                    origin_lane: t::LaneKey("base".into()),
+                    resolves: None,
+                    committed: Vec::new(),
+                    fixer_seats: Vec::new(),
+                    checks: Vec::new(),
+                    reapplies: None,
+                };
+                lg::write_record_in(&root, &rec).unwrap();
+                let row = lg::LaneRecord {
+                    schema: cys::repair::REPAIR_SCHEMA,
+                    repair: id,
+                    lane: t::LaneKey(key.to_string()),
+                    state: t::LaneState::Conflict,
+                    probation: None,
+                    merge: None,
+                    merge_history: Vec::new(),
+                    approval_ref: None,
+                    conflict_live: Vec::new(),
+                    applied: Vec::new(),
+                    applied_history: Vec::new(),
+                    merge_base: Vec::new(),
+                    merge_lock: None,
+                    merge_attempt: 0,
+                    reason: String::new(),
+                    updated_at: 1.0,
+                };
+                lg::write_lane_durable_in(&root, &row).unwrap();
+            }
+        };
+        for key in ["dept-a", "Cho Yoon-sik — Work Folder", "a, b", "dept (a)", "홍길동 — 영업 1팀 (본부)"] {
+            seed(key);
+            let mut out = Vec::new();
+            gate_local_in(key, true, &mut out, &mut Vec::new(), &root, &registry);
+            let v: Value = serde_json::from_slice(&out).unwrap();
+            assert_eq!(v["lane_conflicts"], json!(["R-1", "R-2"]), "lane key {key:?}: {v}");
+            assert!(v.get("lane_conflicts_error").is_none(), "no reason when the read worked: {v}");
+        }
+        // a record that cannot be read: null + a reason, never an empty list
+        let key = "Cho Yoon-sik — Work Folder";
+        seed(key);
+        let bad = t::RepairId::parse("R-9").unwrap();
+        std::fs::create_dir_all(lg::repair_dir_in(&root, &bad)).unwrap();
+        std::fs::write(lg::record_path_in(&root, &bad), b"{ broken").unwrap();
+        let mut out = Vec::new();
+        gate_local_in(key, true, &mut out, &mut Vec::new(), &root, &registry);
+        let v: Value = serde_json::from_slice(&out).unwrap();
+        assert!(v["lane_conflicts"].is_null(), "{v}");
+        assert!(v["lane_conflicts_error"].as_str().is_some_and(|s| !s.is_empty()), "{v}");
+        // nothing to list: an empty list
+        let _ = std::fs::remove_dir_all(&root);
+        let mut out = Vec::new();
+        gate_local_in(key, true, &mut out, &mut Vec::new(), &root, &registry);
+        let v: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v["lane_conflicts"], json!([]), "{v}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// O-C1-8: the local tombstone reader prints the struct's JSON (field order fixed) for the
     /// caller's lane; an unreadable file → exit 95, nothing on stdout.
     #[test]

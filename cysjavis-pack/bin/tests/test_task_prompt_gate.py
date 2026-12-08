@@ -30,11 +30,11 @@ sys.path.insert(0, BIN)
 
 import javis_orchestra as orch  # noqa: E402
 
-GATE_OPEN = {"lane": "x", "verdict": "open", "cause": None, "conflict_summary": None}
+GATE_OPEN = {"lane": "x", "verdict": "open", "cause": None, "conflict_summary": None, "lane_conflicts": []}
 GATE_HELD = {"lane": "x", "verdict": "held",
              "cause": {"kind": "pending", "text": "이 부서가 아직 따라잡지 못한 수리가 있습니다(대기 1건 · 충돌 0건)",
                        "pending": 1, "conflict": 0, "rows": None},
-             "conflict_summary": None}
+             "conflict_summary": None, "lane_conflicts": []}
 
 
 def make_stub(d, gate_reply, gate_rc, status_reply=None, log=None):
@@ -455,7 +455,7 @@ class TicketGate(unittest.TestCase):
         return [x for x in with_gate_out.splitlines() if x not in have]
 
     def test_a_lane_with_general_conflict_rows_gets_the_warning_on_every_ticket(self):
-        g = dict(GATE_OPEN, conflict_summary=self._summary("base(R-4)", "dept-a(R-2, R-4, R-6)"))
+        g = dict(GATE_OPEN, lane_conflicts=["R-4"], conflict_summary=self._summary("base(R-4)", "dept-a(R-2, R-4, R-6)"))
         with path_with(self.stub(GATE_OPEN, 0)):
             _, plain, _ = run_tp()
         with path_with(self.stub(g, 0)):
@@ -477,7 +477,7 @@ class TicketGate(unittest.TestCase):
             json.dump({"depts": {"dept-a": {"socket": sock}}}, f)
         import javis_lane
         key = javis_lane.lane_key(sock)
-        g = dict(GATE_OPEN, conflict_summary=self._summary("base(R-4)", "%s(R-2, R-4, R-6)" % key))
+        g = dict(GATE_OPEN, lane_conflicts=["R-2", "R-4", "R-6"], conflict_summary=self._summary("base(R-4)", "%s(R-2, R-4, R-6)" % key))
         with path_with(self.stub(GATE_OPEN, 0)):
             _, plain, _ = run_tp(surface="dept-a/surface:5")
         with path_with(self.stub(g, 0)):
@@ -490,7 +490,7 @@ class TicketGate(unittest.TestCase):
 
     def test_the_holding_row_is_not_in_the_warning_and_a_foreign_lane_gets_none(self):
         # a row marked as the one that HOLDS belongs to the hold text, not to the warning
-        g = dict(GATE_OPEN, conflict_summary=self._summary("base(R-2, R-6[최종 승인 필요])"))
+        g = dict(GATE_OPEN, lane_conflicts=["R-2"], conflict_summary=self._summary("base(R-2, R-6[최종 승인 필요])"))
         with path_with(self.stub(GATE_OPEN, 0)):
             _, plain, _ = run_tp()
         with path_with(self.stub(g, 0)):
@@ -499,13 +499,13 @@ class TicketGate(unittest.TestCase):
         self.assertIn("R-2", text)
         self.assertNotIn("R-6", text)
         # a summary that names only other lanes (even one whose key ends with ours) → the ticket is unchanged
-        g2 = dict(GATE_OPEN, conflict_summary=self._summary("other-base(R-9)", "dept-b(R-1)"))
+        g2 = dict(GATE_OPEN, lane_conflicts=[], conflict_summary=self._summary("other-base(R-9)", "dept-b(R-1)"))
         with path_with(self.stub(g2, 0)):
             _, out2, _ = run_tp()
         self.assertEqual(out2, plain)
 
     def test_the_warning_is_on_phase_plans_and_repair_tickets_too(self):
-        g = dict(GATE_OPEN, conflict_summary=self._summary("base(R-4)"))
+        g = dict(GATE_OPEN, lane_conflicts=["R-4"], conflict_summary=self._summary("base(R-4)"))
         with path_with(self.stub(GATE_OPEN, 0)):
             _, plain_pp, _ = run_pp()
         with path_with(self.stub(g, 0)):
@@ -516,11 +516,166 @@ class TicketGate(unittest.TestCase):
         self.assertIn("R-4", out2)
 
     def test_a_held_gate_still_refuses_and_the_warning_never_replaces_the_cause(self):
-        g = dict(GATE_HELD, conflict_summary=self._summary("base(R-4)"))
+        g = dict(GATE_HELD, lane_conflicts=["R-4"], conflict_summary=self._summary("base(R-4)"))
         with path_with(self.stub(g, 95)):
             rc, out, err = run_tp()
         self.assertEqual((rc, out), (1, ""))
         self.assertIn("대기 1건", err)
+
+    # ── P3-FIX1 (M1): the warning is decided by DATA (the gate's `lane_conflicts`), never by parsing the display text ──
+    # a lane key can hold spaces and a spaced em dash (a HOME folder's name); the display summary puts the key in
+    # unchanged, and the old reader split that text at the first " — " and lost the lane with its R-ids.
+    F1_NAMES = ("Cho Yoon-sik — Work Folder", "My Dept Folder", "dept (a) (b)", "a, b", "홍길동 — 영업 1팀 (본부)",
+                "weird(R-9), other — tail")
+
+    def _dept_key(self, name, dept="dept-a"):
+        import javis_lane
+        sock = os.path.join(self.tmp, "Users", name, ".local", "state", "cys-dept-%s" % dept, "cys.sock")
+        with open(os.environ["CYS_DEPTS_JSON"], "w", encoding="utf-8") as f:
+            json.dump({"depts": {dept: {"socket": sock}}}, f, ensure_ascii=False)
+        return javis_lane.lane_key(sock)
+
+    def test_a_lane_key_with_a_spaced_em_dash_or_other_odd_characters_still_gets_the_warning(self):
+        for name in self.F1_NAMES:
+            key = self._dept_key(name)
+            g = dict(GATE_OPEN, lane_conflicts=["R-2", "R-4"],
+                     conflict_summary=self._summary("base(R-1)", "%s(R-2, R-4)" % key))
+            with path_with(self.stub(GATE_OPEN, 0)):
+                _, plain, _ = run_tp(surface="dept-a/surface:5")
+            with path_with(self.stub(g, 0)):
+                rc, out, err = run_tp(surface="dept-a/surface:5")
+            self.assertEqual(rc, 0, "%r: %s" % (name, err))
+            text = "\n".join(self._warning_lines(out, plain))
+            self.assertIn("R-2", text, "lane %r: the warning was lost" % key)
+            self.assertIn("R-4", text, "lane %r" % key)
+            self.assertIn("2건", text, "lane %r" % key)
+
+    def test_the_decision_is_the_field_and_the_display_text_never_decides(self):
+        key = self._dept_key("Cho Yoon-sik — Work Folder")
+        with path_with(self.stub(GATE_OPEN, 0)):
+            _, plain, _ = run_tp(surface="dept-a/surface:5")
+        # the text names the lane with rows, the field says none → no warning
+        g = dict(GATE_OPEN, lane_conflicts=[], conflict_summary=self._summary("%s(R-9)" % key))
+        with path_with(self.stub(g, 0)):
+            _, out, _ = run_tp(surface="dept-a/surface:5")
+        self.assertEqual(out, plain)
+        # the text says nothing (no summary at all), the field lists rows → warning
+        g2 = dict(GATE_OPEN, lane_conflicts=["R-3"], conflict_summary=None)
+        with path_with(self.stub(g2, 0)):
+            _, out2, _ = run_tp(surface="dept-a/surface:5")
+        self.assertIn("R-3", "\n".join(self._warning_lines(out2, plain)))
+
+    def test_an_open_answer_without_a_readable_field_carries_a_plain_could_not_list_warning(self):
+        with path_with(self.stub(GATE_OPEN, 0)):
+            _, plain, _ = run_tp()
+        bad = {"missing (an old binary)": {k: v for k, v in GATE_OPEN.items() if k != "lane_conflicts"},
+               "null": dict(GATE_OPEN, lane_conflicts=None),
+               "a string": dict(GATE_OPEN, lane_conflicts="R-1"),
+               "an object": dict(GATE_OPEN, lane_conflicts={"ids": ["R-1"]}),
+               "a bad member": dict(GATE_OPEN, lane_conflicts=["R-1", "bogus"]),
+               "a number": dict(GATE_OPEN, lane_conflicts=["R-1", 5])}
+        for what, g in bad.items():
+            with path_with(self.stub(g, 0)):
+                rc, out, err = run_tp()
+            self.assertEqual(rc, 0, "%s: %s" % (what, err))
+            warn = "\n".join(self._warning_lines(out, plain))
+            self.assertTrue(warn, "%s: the ticket went out with NOTHING" % what)
+            self.assertIn("확인할 수 없", warn, what)
+            self.assertIn("cys repair status", warn, what)
+        # the gate's own reason rides along when it gave one (the lane's read failed)
+        g = dict(GATE_OPEN, lane_conflicts=None, lane_conflicts_error="R-9: 수리 기록을 읽을 수 없습니다")
+        with path_with(self.stub(g, 0)):
+            _, out, _ = run_tp()
+        self.assertIn("R-9: 수리 기록을 읽을 수 없습니다", "\n".join(self._warning_lines(out, plain)))
+        # an empty list is "none": the ticket is unchanged
+        with path_with(self.stub(dict(GATE_OPEN, lane_conflicts=[]), 0)):
+            _, same, _ = run_tp()
+        self.assertEqual(same, plain)
+
+    # the real binary + a real ledger fixture on disk: the whole road, not a stub of it
+    def _real_cli_exe(self):
+        td = os.environ.get("CARGO_TARGET_DIR")
+        exe = os.path.join(td, "debug", "cys.exe" if os.name == "nt" else "cys") if td else None
+        if not exe or not os.path.exists(exe):
+            self.skipTest("the built cys binary is not available here (CARGO_TARGET_DIR/debug/cys)")
+        return exe
+
+    def _write_ledger(self, key, general_ids, holding_ids=()):
+        """`<local>/repairs`: one in-force repair per id, a conflict row of `key` for each, and the lane's job state
+        (no catch-up recorded) — what a department born with only conflict rows looks like on disk."""
+        root = os.path.join(os.environ["CYS_LOCAL_DIR"], "repairs")
+        os.makedirs(os.path.join(root, "lanes"), exist_ok=True)
+        for rid, cls in [(i, "general") for i in general_ids] + [(i, "boot_critical") for i in holding_ids]:
+            rec = {"schema": 1, "id": rid, "created_at": 1.0, "trigger": "owner_order", "symptom": "", "cause": "",
+                   "classification": cls, "files": [], "worker_record": None, "verify": None, "audit": None,
+                   "audit_due_at": None, "approval": None, "owner_token_sha256": None, "attempt": 1, "methods": [],
+                   "resubmits": [], "pending_request": None, "lock": None, "state": "probation",
+                   "intake_signatures": [], "owner_original": False, "origin_lane": "base", "resolves": None,
+                   "committed": [], "fixer_seats": [], "checks": [], "reapplies": None}
+            row = {"schema": 1, "repair": rid, "lane": key, "state": "conflict", "probation": None, "merge": None,
+                   "merge_history": [], "approval_ref": None, "conflict_live": [], "applied": [], "applied_history": [],
+                   "merge_base": [], "merge_lock": None, "merge_attempt": 0, "reason": "", "updated_at": 1.0}
+            d = os.path.join(root, rid)
+            os.makedirs(os.path.join(d, "lanes"), exist_ok=True)
+            with open(os.path.join(d, "record.json"), "w", encoding="utf-8") as f:
+                json.dump(rec, f, ensure_ascii=False)
+            with open(os.path.join(d, "lanes", key + ".json"), "w", encoding="utf-8") as f:
+                json.dump(row, f, ensure_ascii=False)
+        job = {"schema": 1, "lane": key, "last_incarnation": "t", "last_probation_check": 1.0, "last_sweep": 1.0,
+               "initial_catchup_complete": False, "pack_instance": None, "pack_dir": None, "pack_dir_identity": None,
+               "pack_generation": None}
+        with open(os.path.join(root, "lanes", key + ".job.json"), "w", encoding="utf-8") as f:
+            json.dump(job, f, ensure_ascii=False)
+
+    def test_the_real_cli_and_a_real_ledger_warn_for_a_lane_with_a_spaced_em_dash(self):
+        exe = self._real_cli_exe()
+        saved = {k: os.environ.get(k) for k in ("HOME", "CYS_NO_AUTOSTART", "CYS_SOCKET")}
+        os.environ["HOME"] = self.tmp
+        os.environ["CYS_NO_AUTOSTART"] = "1"
+        os.makedirs(os.environ["CYS_LOCAL_DIR"])
+        try:
+            for name in ("Cho Yoon-sik — Work Folder", "홍길동 — 영업 1팀 (본부)", "dept (a) (b)", "a, b"):
+                key = self._dept_key(name, "sales")
+                shutil.rmtree(os.path.join(os.environ["CYS_LOCAL_DIR"], "repairs"), ignore_errors=True)
+                with path_with(os.path.dirname(exe)):
+                    _, plain, _ = run_tp(surface="sales/surface:5")   # the same ticket, empty ledger: no warning
+                self._write_ledger(key, ["R-1", "R-2"])
+                with path_with(os.path.dirname(exe)):
+                    state, v, why = orch._repair_gate(key)
+                    self.assertEqual(state, "open", "%s → %s" % (key, why))
+                    self.assertEqual(v.get("lane_conflicts"), ["R-1", "R-2"], "%s: %s" % (key, v))
+                    rc, out, err = run_tp(surface="sales/surface:5")
+                self.assertEqual(rc, 0, err)
+                warn = "\n".join(self._warning_lines(out, plain))
+                self.assertIn("R-1", warn, "lane %r: the ticket carries no warning" % key)
+                self.assertIn("R-2", warn, key)
+                self.assertIn("2건", warn, key)
+            # the registry cannot list the lane at all (none on disk): the ids still come from the lane's own rows
+            key = self._dept_key("Cho Yoon-sik — Work Folder", "sales")
+            sock = os.path.join(self.tmp, "Users", "Cho Yoon-sik — Work Folder", ".local", "state", "cys-dept-sales", "cys.sock")
+            os.remove(os.environ["CYS_DEPTS_JSON"])
+            shutil.rmtree(os.path.join(os.environ["CYS_LOCAL_DIR"], "repairs"), ignore_errors=True)
+            os.environ["CYS_SOCKET"] = sock
+            with path_with(os.path.dirname(exe)):
+                _, plain, _ = run_tp()
+            self._write_ledger(key, ["R-1", "R-2"])
+            with path_with(os.path.dirname(exe)):
+                rc, out, err = run_tp()
+            self.assertEqual(rc, 0, err)
+            self.assertIn("R-2", "\n".join(self._warning_lines(out, plain)), "no registry: the warning was lost")
+            # the row that HOLDS is not in the list, and the gate is held then
+            shutil.rmtree(os.path.join(os.environ["CYS_LOCAL_DIR"], "repairs"), ignore_errors=True)
+            self._write_ledger(key, ["R-1"], ["R-5"])
+            with path_with(os.path.dirname(exe)):
+                state, v, why = orch._repair_gate(key)
+            self.assertEqual(state, "held", why)
+            self.assertEqual(v.get("lane_conflicts"), ["R-1"], v)
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
 
     # T-7 · Q4 census: every place that builds a delegation ticket calls the gate; a new builder
     # without it fails (mutation below)
