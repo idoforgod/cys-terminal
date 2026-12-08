@@ -273,5 +273,83 @@ class NoBytecodeIntoTheRigBin(RigCase):
         self.assertEqual(_pycache_dirs(self.rig_bin), [], "a __pycache__ was written into the rig bin")
 
 
+class WireLineIsEncodableOnTheStdoutEncoding(unittest.TestCase):
+    """P8-FIX1 M2 (codex r1): the default scrub mask is Hangul, and `emit` printed the wire line bare, so on a cp1252
+    stdout an ASCII event that base emitted fine raised UnicodeEncodeError before one byte was written.
+
+    Contract: the printed wire line is encodable on the stdout encoding in use AND decodes (json.loads) to the same
+    payload; where stdout can carry the line as written, it is unchanged byte for byte.
+
+    The child runs WITHOUT -I on purpose: -I implies -E, which drops PYTHONIOENCODING, so a cp1252 stdout could not be
+    set. It drives the real `emit` / `parse` print paths (not a repr). No --spool: nothing is written anywhere."""
+
+    SCRIPT = os.path.join(BIN, "javis_event.py")
+    PW = "Qz" + "7k" * 6 + "Lm"          # built at run time: a source literal of this shape trips the commit hook
+    URI = "postgres://svc:%s@db.internal:5432/main" % PW
+
+    def child(self, enc, *args, code=None):
+        env = _env(PYTHONIOENCODING=enc)
+        env.pop("PYTHONUTF8", None)       # UTF-8 mode would be a second knob on the same stream
+        argv = [sys.executable, "-B"] + (["-c", code] if code else [self.SCRIPT]) + list(args)
+        return subprocess.run(argv, capture_output=True, timeout=30, env=env)
+
+    def emit(self, enc, payload):
+        return self.child(enc, "emit", "task.unblocked", "--payload", json.dumps(payload, ensure_ascii=True))
+
+    def test_control_child_really_has_a_cp1252_stdout(self):
+        r = self.child("cp1252", code="import sys;sys.stdout.write(sys.stdout.encoding)")
+        self.assertEqual(r.returncode, 0, _txt(r.stderr))
+        self.assertEqual(_txt(r.stdout).lower().replace("-", ""), "cp1252")
+
+    def test_control_hangul_is_not_encodable_on_that_stdout(self):  # the premise: the mask text cannot ride cp1252
+        with self.assertRaises(UnicodeEncodeError):
+            E.javis_scrub.MASK.encode("cp1252")
+
+    def test_ascii_credential_uri_event_emits_under_cp1252(self):  # the codex probe 2 shape, through the real print
+        payload = {"task": "see " + self.URI}
+        want = E.javis_scrub.scrub_obj(payload)
+        self.assertNotEqual(want, payload, "premise: the credential URI is masked")
+        r = self.emit("cp1252", payload)
+        self.assertEqual(r.returncode, E.EXIT_OK, (r.returncode, _txt(r.stderr)[-300:]))
+        self.assertNotIn(b"Traceback", r.stderr)
+        line = r.stdout.decode("cp1252")                      # encodable on the stdout encoding in use ...
+        self.assertTrue(line.isascii(), line)
+        evt, got = E.parse_wire(line)                          # ... and a consumer reads the same payload back
+        self.assertEqual((evt, got), ("task.unblocked", want))
+        self.assertNotIn(self.PW, line)
+        self.assertIn(E.javis_scrub.MASK, got["task"])
+
+    def test_hangul_and_astral_payload_round_trips_under_cp1252(self):
+        payload = {"task": "한국어 작업 \U0001F600 끝"}
+        r = self.emit("cp1252", payload)
+        self.assertEqual(r.returncode, E.EXIT_OK, (r.returncode, _txt(r.stderr)[-300:]))
+        line = r.stdout.decode("cp1252")
+        self.assertTrue(line.isascii(), line)
+        self.assertEqual(E.parse_wire(line), ("task.unblocked", payload))
+
+    def test_wire_line_is_unchanged_where_stdout_can_carry_it(self):
+        payload = {"task": "see " + self.URI}
+        r = self.emit("utf-8", payload)
+        self.assertEqual(r.returncode, E.EXIT_OK, _txt(r.stderr)[-300:])
+        self.assertEqual(r.stdout, (E.to_wire("task.unblocked", payload) + "\n").encode("utf-8"))
+        self.assertIn(E.javis_scrub.MASK.encode("utf-8"), r.stdout)   # still the readable form, not escapes
+
+    def test_to_wire_default_form_is_unchanged(self):
+        payload = {"task": "한국어"}
+        self.assertEqual(E.to_wire("task.unblocked", payload),
+                         '[EVT v2] task.unblocked {"task": "한국어"}')
+
+    def test_parse_prints_a_masked_payload_under_cp1252(self):  # the consumer side of the same line (297/309)
+        payload = {"task": "see " + self.URI}
+        want = E.javis_scrub.scrub_obj(payload)
+        line = E.to_wire("task.unblocked", payload, ensure_ascii=True)
+        self.assertTrue(line.isascii())
+        r = self.child("cp1252", "parse", line)
+        self.assertEqual(r.returncode, E.EXIT_OK, (r.returncode, _txt(r.stderr)[-300:]))
+        out = r.stdout.decode("cp1252")
+        self.assertTrue(out.isascii(), out)
+        self.assertEqual(json.loads(out), {"type": "task.unblocked", "payload": want})
+
+
 if __name__ == "__main__":
     unittest.main()

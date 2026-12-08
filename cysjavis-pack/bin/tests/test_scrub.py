@@ -197,6 +197,45 @@ for name, text in (("자격증명 없는 URL", "https://example.com/a/b?x=1"), (
     out, n = s.scrub(text)
     check("자격증명 URI 오탐 0: %s" % name, n == 0 and out == text, (n, out))
 
+# ── ⑤-b P8-FIX1 M1 — 자격증명 검출은 권한부(authority) 안에서 끝난다: 첫 / ? # 공백 이전 ─────────────────
+# 까닭: 비밀번호 문자 클래스가 포트 뒤 '?'·'#' 를 넘어 질의 속 이메일의 '@' 까지 삼켜, userinfo 없는 평범한 URL 이
+#   통째로 마스킹됐다(codex r1 M1). approval_queue 는 마스킹본을 원본 위에 다시 쓰므로 그것이 곧 기록 손실이다.
+# 표본은 런타임에 조각으로 조립한다(커밋 훅이 비밀형 리터럴을 거부한다 — 우회 금지).
+_AT = chr(64)
+_EM = "ops" + _AT + "example.com"
+_NOCRED = [
+    ("codex 표본: host:port + 질의 속 이메일", "https://example.com:8443?contact=" + _EM),
+    ("host:port + 경로 + 질의 속 이메일", "https://example.com:8443/path?contact=" + _EM),
+    ("host:port + 조각(#) 속 이메일", "https://example.com:8443#" + _EM),
+    ("IPv6 host:port + 질의 속 이메일", "https://[2001:db8::1]:8443?contact=" + _EM),
+    ("IPv6 loopback + 질의 속 이메일", "http://[::1]:8080?e=" + _EM),
+    ("IPv6 host:port + 경로 + 질의 속 이메일", "https://[2001:db8::1]:8443/path?contact=" + _EM),
+    ("질의 속 이메일(포트 없음)", "https://example.com/p?contact=" + _EM),
+    ("경로 속 이메일(포트 있음)", "https://example.com:8443/users/" + _EM + "/profile"),
+    ("mailto 이메일", "mailto:" + _EM),
+    ("mailto 이메일 + 질의에 콜론", "mailto:" + _EM + "?subject=a:b"),
+]
+for name, uri in _NOCRED:
+    for ctx, tpl in (("맨값", "{}"), ("문장 속", "승인 요청: 링크 {} 확인 바랍니다.")):
+        text = tpl.format(uri)
+        out, n = s.scrub(text)
+        check("M1 userinfo 없는 URL 바이트 보존 [%s] %s" % (name, ctx), n == 0 and out == text, (n, out))
+    obj = {"summary": "see " + uri, "urls": [uri], "n": 7}
+    check("M1 scrub_obj 값 단위 보존 [%s]" % name, s.scrub_obj(obj) == obj)
+# 승인 큐가 마스킹본을 되쓰는 모양 그대로(요약 필드를 가진 항목): 평범한 URL 이 든 항목은 한 바이트도 안 변한다
+_item = {"id": "a1", "summary": "열기: https://example.com:8443?contact=" + _EM + " 만료 전 확인", "status": "pending"}
+check("M1 승인 항목 모양 왕복 동일", s.scrub_obj(_item) == _item)
+# 대조군(진짜 자격증명은 여전히 가려진다 — 같은 모양에 userinfo 가 붙은 것까지)
+_pwc = _rs(5, string.ascii_letters + string.digits, 14)
+for name, tpl in (("기본 user:pw@host", "postgres://svc:{}@db.internal:5432/main"),
+                  ("자격증명 + 포트 + 질의 속 이메일", "https://svc:{}@example.com:8443?contact=" + _EM),
+                  ("자격증명 + 경로 + 질의 속 이메일", "https://svc:{}@example.com:8443/path?contact=" + _EM),
+                  ("자격증명 + IPv6 host", "postgres://svc:{}@[::1]:5432/db"),
+                  ("자격증명, 비밀번호에 ':' 포함", "redis://svc:{}:x@cache.internal:6379/0"),
+                  ("자격증명, 다른 URL 속 중첩", "https://example.com:8443/go?next=http://svc:{}@h.internal/x")):
+    ok, d = _masked("연결: " + tpl.format(_pwc) + " 끝", _pwc)
+    check("M1 대조군: 진짜 자격증명은 가린다 [%s]" % name, ok, d)
+
 # ── ⑥-0 헤드 판정(P8): 기본 scrub = 여덟 + JWT + 자격증명 URI. 무작위 문자열 층은 기본 꺼짐(옵트인) ──
 # 까닭: approval_queue 처럼 마스킹본을 원본 파일 위에 다시 쓰는 호출자가 있어, 오탐이 곧 기록 손실이다.
 _dv = _mixed(71, 40)
