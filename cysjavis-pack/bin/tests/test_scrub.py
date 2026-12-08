@@ -158,6 +158,16 @@ def _masked(text, secret):
     return n >= 1 and secret not in out, (n, len(out))
 
 
+def _sr(text):
+    """무작위 문자열 층(옵트인 bare_random=True)까지 켠 scrub."""
+    return s.scrub(text, bare_random=True)
+
+
+def _masked_r(text, secret):
+    out, n = _sr(text)
+    return n >= 1 and secret not in out, (n, len(out))
+
+
 # ── ④ JWT ────────────────────────────────────────────────────────────────────
 for seed in range(1, 6):
     j = _jwt(seed)
@@ -187,38 +197,59 @@ for name, text in (("자격증명 없는 URL", "https://example.com/a/b?x=1"), (
     out, n = s.scrub(text)
     check("자격증명 URI 오탐 0: %s" % name, n == 0 and out == text, (n, out))
 
-# ── ⑥ 무작위 문자열(라벨·접두 없음) ──────────────────────────────────────────
+# ── ⑥-0 헤드 판정(P8): 기본 scrub = 여덟 + JWT + 자격증명 URI. 무작위 문자열 층은 기본 꺼짐(옵트인) ──
+# 까닭: approval_queue 처럼 마스킹본을 원본 파일 위에 다시 쓰는 호출자가 있어, 오탐이 곧 기록 손실이다.
+_dv = _mixed(71, 40)
+check("전제(후보) 기본-꺼짐 표본", _candidate(_dv))
+out, n = s.scrub("note " + _dv + " end")
+check("기본 scrub 은 무작위 문자열을 건드리지 않는다", n == 0 and out == "note " + _dv + " end", (n,))
+_plain = {"note": "x " + _dv, "l": ["y " + _dv], "n": 3}
+check("기본 scrub_obj 도 건드리지 않는다", s.scrub_obj(_plain) == _plain)
+out, n = s.scrub("note " + _dv + " end", bare_random=True)
+check("옵트인(bare_random=True) 은 같은 열을 가린다", n >= 1 and _dv not in out, (n,))
+red = s.scrub_obj(_plain, bare_random=True)
+check("옵트인 scrub_obj: 중첩 dict·list 까지 전달, 비문자열 보존", _dv not in red["note"] and _dv not in red["l"][0] and red["n"] == 3, red)
+try:
+    s.scrub("x " + _dv, True)
+    _pos = False
+except TypeError:
+    _pos = True
+check("옵트인은 키워드 전용(위치 인자로는 켜지지 않는다)", _pos)
+out, n = s.scrub("x " + _jwt(17) + " y postgres://u:" + _rs(4, string.ascii_letters, 12) + "@h/db")
+check("기본에서도 JWT·자격증명 URI 는 가린다", n == 2, n)
+
+# ── ⑥ 무작위 문자열(라벨·접두 없음) — 옵트인 층(bare_random=True) ──────────────────────────────────────────
 for seed in range(1, 6):
     v = _mixed(seed, 40)
     check("전제(후보) seed%d" % seed, _candidate(v))
-    ok, d = _masked("note " + v + " end", v)
+    ok, d = _masked_r("note " + v + " end", v)
     check("무작위 40자 맨값 seed%d" % seed, ok, d)
 rng_u = random.Random(11)
 tok = _b64u(rng_u, 32)
 while not (_candidate(tok) and "_" in tok and "-" in tok):
     tok = _b64u(rng_u, 32)
-ok, d = _masked("key: " + tok, tok)
+ok, d = _masked_r("key: " + tok, tok)
 check("token_urlsafe 형(43자, '-'·'_' 포함)", ok, d)
 v32, v31 = _mixed(21, 32), _mixed(21, 31)
 check("경계 전제", _candidate(v32) and not _candidate(v31))
-ok, d = _masked("x " + v32 + " y", v32)
+ok, d = _masked_r("x " + v32 + " y", v32)
 check("경계: 32자는 잡는다", ok, d)
-out, n = s.scrub("x " + v31 + " y")
+out, n = _sr("x " + v31 + " y")
 check("경계: 31자는 잡지 않는다", n == 0 and out == "x " + v31 + " y", (n, out))
 
-# ── ⑦ 무작위 문자열 오탐 0 — 해시·경로·이름 ──────────────────────────────────
+# ── ⑦ 무작위 문자열 오탐 0 — 해시·경로·이름 (옵트인 층을 켠 가장 엄격한 모드로 잰다) ──────────────────────────────────
 sha256 = _rs(5, "0123456789abcdef", 64)
 upper_hex = sha256.upper()
-check("sha256(hex) 는 비밀 아님", s.scrub("digest " + sha256 + " ok")[1] == 0)
-check("대문자 hex 도 비밀 아님", s.scrub("digest " + upper_hex + " ok")[1] == 0)
-check("40자 git 해시", s.scrub("commit " + sha256[:40])[1] == 0)
+check("sha256(hex) 는 비밀 아님", _sr("digest " + sha256 + " ok")[1] == 0)
+check("대문자 hex 도 비밀 아님", _sr("digest " + upper_hex + " ok")[1] == 0)
+check("40자 git 해시", _sr("commit " + sha256[:40])[1] == 0)
 _sri = "sha256-" + _rs(8, string.ascii_letters + string.digits, 43) + chr(61)
 check("전제(후보) SRI base64 해시", _candidate(_sri.rstrip(chr(61))))
-check("sha256-<base64> 표기는 비밀 아님", s.scrub("integrity " + _sri + " ok")[1] == 0)
+check("sha256-<base64> 표기는 비밀 아님", _sr("integrity " + _sri + " ok")[1] == 0)
 lower_only = _rs(6, string.ascii_lowercase, 40)
-check("소문자만의 긴 열", s.scrub(lower_only)[1] == 0)
+check("소문자만의 긴 열", _sr(lower_only)[1] == 0)
 check("전제: 합성 표본이 한 글자 반복이 아니다", len(set(sha256)) > 8 and len(set(lower_only)) > 8 and len(set(pw2)) > 4, (len(set(sha256)), len(set(lower_only)), len(set(pw2))))
-check("한 문자 반복", s.scrub("A1" * 30)[1] == 0)
+check("한 문자 반복", _sr("A1" * 30)[1] == 0)
 long40 = _mixed(31, 40)
 for name, text in (
         ("경로 `/` 바로 뒤", "/Users/x/round/tickets/" + long40 + ".md"),
@@ -226,23 +257,23 @@ for name, text in (
         ("`/` 바로 앞", "dir " + long40 + "/inner"),
         ("`/` 뒤 + `/` 앞(폴더 이름)", "/a/" + long40 + "/b"),
         ("윈도 경로", "C:\\proj\\round\\" + long40 + ".md")):
-    out, n = s.scrub(text)
+    out, n = _sr(text)
     check("경로 규칙: %s" % name, n == 0 and out == text, (n, out))
 for name, text in (("확장자(숫자 포함) + 공백", "see " + long40 + ".mp3 ok"), ("확장자 + 쉼표", "see " + long40 + ".md, ok"),
                    ("이중 확장자", "see " + long40 + ".tar.gz ok")):
-    out, n = s.scrub(text)
+    out, n = _sr(text)
     check("경로 규칙: %s" % name, n == 0 and out == text, (n, out))
 # 점 뒤가 '글자 몇 개 + 하이픈…' 인 값 사슬은 확장자가 아니다 — 앞 열은 잡혀야 한다(적대 시험에서 새던 면제)
 chain = long40 + ".Ab-" + _mixed(61, 40)
-ok, d = _masked("x " + chain + " y", long40)
+ok, d = _masked_r("x " + chain + " y", long40)
 check("점 뒤 'Ab-…' 는 확장자로 읽지 않는다(앞 열을 잡는다)", ok, d)
-out, n = s.scrub("value is " + long40 + " and done")
+out, n = _sr("value is " + long40 + " and done")
 check("경로 밖의 같은 열은 잡는다(경로 규칙 대조군)", n >= 1 and long40 not in out, (n, out))
 for nm in ("Restore-Card-Stale-Marker-Review-Of-Quartz-Jumps-Fox-2026-12-07-V2",
            "Frozen-Bench-Cards-Dev-Blind-Seal-Mixed-Query-Judge-2026-12-06",
            "Review_Round_Quartz_Vexing_Jumps_Fox_Blind_Plan_0155_P8"):
     check("이름 전제(후보) %s…" % nm[:12], _candidate(nm))
-    out, n = s.scrub("marker `" + nm + "` listed")
+    out, n = _sr("marker `" + nm + "` listed")
     check("일반 낱말을 하이픈·밑줄로 이은 이름은 비밀 아님 %s…" % nm[:12], n == 0 and out == "marker `" + nm + "` listed", (n, out))
 # 실제 TODO 의 lane·마커 이름은 낱말 사이에 시각(20261207T223705Z)·짧은 코드(P8·RC2)가 낀다 — 같은 모양을 부품으로 조립
 for nm in ("-".join(["PK", "RC2", "Plan", "review", "round", "notes", "draft", "sealed", "20261207T223705Z", "final"]),
@@ -250,12 +281,12 @@ for nm in ("-".join(["PK", "RC2", "Plan", "review", "round", "notes", "draft", "
            "_".join(["IDEMPOTENT", "quartz", "vexing", "z20261207z", "final", "Check"]),
            "-".join(["stale", "marker", "three", "plain", "words", "quartz", "jumps", "fox", "20261207T223705Z"])):
     check("이름 전제(후보·시각 낀 모양) %s…" % nm[:12], _candidate(nm))
-    out, n = s.scrub("lane=" + nm + " status=active")
+    out, n = _sr("lane=" + nm + " status=active")
     check("시각·코드가 낀 낱말 이름은 비밀 아님 %s…" % nm[:12], n == 0 and out == "lane=" + nm + " status=active", (n, out))
 # 낱말 접두가 붙어도 무작위 몸통은 잡는다(면제는 낱말형이 아닌 토막 합 20자 이하일 때만)
 for pre in ("prod-api-", "live_key_", "Release-Notes-"):
     body = _mixed(51, 40)
-    ok, d = _masked("x " + pre + body + " y", body)
+    ok, d = _masked_r("x " + pre + body + " y", body)
     check("낱말 접두 + 무작위 40자는 잡는다 %s" % pre, ok, d)
 
 # ── ⑧ 짧은 여섯 모양 유지(이 하한 아래로 올리지 않는다) ──────────────────────
@@ -284,8 +315,12 @@ for name, text, needle in (("xox", "xoxb-" + "1234567890-abcdefgh", "1234567890-
 mixed_text = "보고 " + _jwt(9) + " 그리고 postgres://u:" + pw2 + "@h/db 그리고 " + _mixed(41, 40) + " 끝"
 once, n1 = s.scrub(mixed_text)
 twice, n2 = s.scrub(once)
-check("세 모양 마스킹 건수", n1 >= 3, n1)
-check("마스킹본을 다시 scrub 해도 변화 없음(멱등)", n2 == 0 and twice == once, (n2,))
+check("기본: JWT·URI 두 모양 마스킹 건수", n1 >= 2, n1)
+check("기본: 마스킹본을 다시 scrub 해도 변화 없음(멱등)", n2 == 0 and twice == once, (n2,))
+once_r, n1r = _sr(mixed_text)
+twice_r, n2r = _sr(once_r)
+check("옵트인: 세 모양 마스킹 건수", n1r >= 3, n1r)
+check("옵트인: 마스킹본을 다시 scrub 해도 변화 없음(멱등)", n2r == 0 and twice_r == once_r, (n2r,))
 
 # ── ⑩ 1 MB 적대 입력 — 정규식 시간이 선형이어야 한다(자식 프로세스 + 시한) ─────
 _ADV_CODE = r"""
@@ -305,14 +340,15 @@ cases = {
     "label_long_value": "password=" + "x" * MB,
 }
 for name, text in cases.items():
-    t0 = time.perf_counter()
-    out, n = m.scrub(text)
-    print("%s %.3f" % (name, time.perf_counter() - t0))
+    for label, kw in (("", {}), ("_optin", {"bare_random": True})):
+        t0 = time.perf_counter()
+        out, n = m.scrub(text, **kw)
+        print("%s%s %.3f" % (name, label, time.perf_counter() - t0))
 """
 try:
     r = subprocess.run([sys.executable, "-B", "-c", _ADV_CODE, _SCRUB_PATH], capture_output=True, text=True, timeout=120)
     times = dict(line.split() for line in r.stdout.splitlines() if line.strip())
-    check("1 MB 적대 입력 8종: 자식 정상 종료", r.returncode == 0 and len(times) == 8, (r.returncode, r.stderr[-300:]))
+    check("1 MB 적대 입력 8종 x 2모드(기본·옵트인): 자식 정상 종료", r.returncode == 0 and len(times) == 16, (r.returncode, r.stderr[-300:]))
     for name, t in sorted(times.items()):
         check("1 MB 적대 입력 %s 가 10초 안(%.2fs)" % (name, float(t)), float(t) < 10.0, t)
 except subprocess.TimeoutExpired:
@@ -324,6 +360,10 @@ import sys, importlib.util
 spec = importlib.util.spec_from_file_location("javis_scrub", sys.argv[1])
 m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
 j = sys.argv[2]
+rv = sys.argv[3]
+out2, n2 = m.scrub("한국어 줄: " + rv + " 끝", bare_random=True)
+sys.stdout.write("n2=%d\n" % n2)
+sys.stdout.write(ascii(out2) + "\n")
 out, n = m.scrub("한국어 보고 줄: " + j + " 끝")
 red = m.scrub_obj({"메모": "값 " + j, "목록": ["다음 " + j]})
 sys.stdout.write("enc=" + sys.stdout.encoding.lower().replace("-", "") + "\n")
@@ -335,11 +375,13 @@ _env = dict(os.environ)
 _env.pop("PYTHONUTF8", None)
 _env["PYTHONIOENCODING"] = "cp1252"
 _jw = _jwt(13)
-r = subprocess.run([sys.executable, "-B", "-c", _CP_CODE, _SCRUB_PATH, _jw], capture_output=True, text=True,
+_rv = _mixed(77, 40)
+r = subprocess.run([sys.executable, "-B", "-c", _CP_CODE, _SCRUB_PATH, _jw, _rv], capture_output=True, text=True,
                    env=_env, timeout=60)
 check("cp1252 stdout: 자식 정상 종료", r.returncode == 0, (r.returncode, r.stderr[-300:]))
 check("cp1252 stdout: 대조군(실제로 cp1252)", "enc=cp1252" in r.stdout, r.stdout[:60])
-check("cp1252 stdout: JWT 마스킹됨(n>=1, 값 없음)", "n=0" not in r.stdout and _jw not in r.stdout, r.stdout[:80])
+check("cp1252 stdout: JWT 마스킹됨(n>=1, 값 없음)", "\nn=0" not in r.stdout and _jw not in r.stdout, r.stdout[:80])
+check("cp1252 stdout: 옵트인 무작위 마스킹됨(n2>=1, 값 없음)", "n2=0" not in r.stdout and "n2=" in r.stdout and _rv not in r.stdout, r.stdout[:80])
 
 
 if _fail:
