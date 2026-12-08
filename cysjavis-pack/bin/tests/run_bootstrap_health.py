@@ -17121,6 +17121,7 @@ def main(argv=None):
             try:
                 _assert_test_env_fenced(os.environ)
                 detail = fn()
+                _assert_test_env_fenced(os.environ)
                 row["status"] = "pass"
                 row["detail"] = detail or ""
             except Disabled as e:
@@ -17139,6 +17140,9 @@ def main(argv=None):
                 row["status"] = "fail"
                 row["reason"] = "검체 크래시 %s: %s" % (type(e).__name__, e)
                 row["fail_kind"] = "crash"
+            finally:
+                for _rk in _REAL_FOLDER_ENV_VARS:
+                    os.environ.pop(_rk, None)
             # B-344 R4: what the specimen stored for its row arrives on every branch above, the crash one included.
             ev = _SPECIMEN_EVIDENCE.pop(sid, None)
             if ev is not None:
