@@ -9,28 +9,28 @@
 <link rel="icon" type="image/svg+xml" href="./assets/favicon-BzUyCdFw.svg">
 <link rel="alternate icon" type="image/png" href="./assets/favicon-32-a-CE3aoU.png">
 <script>(function(){try{var t=localStorage.getItem('theme');if(t==='light'||((!t||t==='system')&&window.matchMedia&&!matchMedia('(prefers-color-scheme:dark)').matches))document.documentElement.setAttribute('data-theme','light');var l=localStorage.getItem('lang');if(l==='en')document.documentElement.lang='en';}catch(e){}document.documentElement.classList.add('js');setTimeout(function(){if(!window.__navEnhanced)document.documentElement.classList.add('nav-fallback-show');if(!window.__revealReady){var r=document.querySelectorAll('.reveal');for(var i=0;i<r.length;i++)r[i].classList.add('in');}},1800);})();</script>
-<title>최윤식 — 미래학자 | 아시아미래인재연구소</title>
-<meta name="description" content="미래학자 최윤식. 아시아미래인재연구소 소장. 국가와 기업이 마주할 미래를 시나리오로 그리고, 강연·자문으로 전략을 돕습니다.">
-<meta name="author" content="최윤식">
+<title>홍길동 — 미래학자 | 아시아미래인재연구소</title>
+<meta name="description" content="미래학자 홍길동. 아시아미래인재연구소 소장. 국가와 기업이 마주할 미래를 시나리오로 그리고, 강연·자문으로 전략을 돕습니다.">
+<meta name="author" content="홍길동">
 <!-- ★R14 배포(도메인 확정 https://www.cysinsight.com): canonical 절대URL + hreflang self-referential(ko/x-default). i18n=클라사이드 단일URL이라 별도 /en/ URL 부재 → 날조 alternate 금지·자기참조만. -->
 <link rel="canonical" href="https://www.cysinsight.com/">
 <link rel="alternate" hreflang="ko" href="https://www.cysinsight.com/">
 <link rel="alternate" hreflang="x-default" href="https://www.cysinsight.com/">
 <meta name="theme-color" content="#F5F5F2" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#121212" media="(prefers-color-scheme: dark)">
-<meta property="og:title" content="최윤식 — 미래학자">
+<meta property="og:title" content="홍길동 — 미래학자">
 <meta property="og:url" content="https://www.cysinsight.com/">
-<meta property="og:description" content="국가와 기업이 마주할 미래를 시나리오로 그리는 미래학자 최윤식">
+<meta property="og:description" content="국가와 기업이 마주할 미래를 시나리오로 그리는 미래학자 홍길동">
 <meta property="og:type" content="website">
-<meta property="og:site_name" content="최윤식 — 미래학자">
+<meta property="og:site_name" content="홍길동 — 미래학자">
 <meta property="og:locale" content="ko_KR">
 <meta property="og:image" content="https://www.cysinsight.com/assets/img/generated/og-image.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="최윤식 — 미래학자, 아시아미래인재연구소 소장">
+<meta property="og:image:alt" content="홍길동 — 미래학자, 아시아미래인재연구소 소장">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="최윤식 — 미래학자">
-<meta name="twitter:description" content="국가와 기업이 마주할 미래를 시나리오로 그리는 미래학자 최윤식">
+<meta name="twitter:title" content="홍길동 — 미래학자">
+<meta name="twitter:description" content="국가와 기업이 마주할 미래를 시나리오로 그리는 미래학자 홍길동">
 <meta name="twitter:image" content="https://www.cysinsight.com/assets/img/generated/og-image.png">
 <!-- R9 SEO(RSI cycle1·content SOT spec _round/R9_jsonld_schema.md): JSON-LD Person + 4 dated Book = PROOF-DISCIPLINE(날짜 기록) SEO 기계가독화. ★환각0: 전 필드 SOT verbatim·sameAs aladin 실프로필만·역임 affiliation/aggregateRating/award/적중/우위 schema 절대 미포함. -->
 <script type="application/ld+json">
@@ -40,19 +40,19 @@
     {
       "@type": "Person",
       "@id": "#choi-yoonsik",
-      "name": "최윤식",
+      "name": "홍길동",
       "jobTitle": "전문 미래학자",
       "description": "휴스턴대학교에서 미래학을 전공한 전문 미래학자, 아시아미래인재연구소 소장.",
       "alumniOf": [
         { "@type": "CollegeOrUniversity", "name": "University of Houston Clear Lake" },
         { "@type": "CollegeOrUniversity", "name": "University of Phoenix" }
       ],
-      "worksFor": { "@type": "Organization", "name": "아시아미래인재연구소", "foundingDate": "2003", "founder": { "@type": "Person", "name": "최윤식" } },
+      "worksFor": { "@type": "Organization", "name": "아시아미래인재연구소", "foundingDate": "2003", "founder": { "@type": "Person", "name": "홍길동" } },
       "knowsAbout": ["미래예측", "미래학", "AX(AI Transformation)", "AI 자동화", "미·중 지정학", "미래 경제"],
       "sameAs": [
         "https://www.aladin.co.kr/author/wauthor_overview.aspx?AuthorSearch=@45367",
         "https://www.youtube.com/channel/UCUJmeHNP4s4MYuGD_Rq8BTQ",
-        "https://product.kyobobook.co.kr/person/detail/1000344501"
+        "https://product.kyobobook.co.kr/person/detail/1000000001"
       ]
     },
     { "@type": "Book", "name": "2020 부의 전쟁 in Asia", "datePublished": "2010", "author": { "@id": "#choi-yoonsik" }, "url": "https://product.kyobobook.co.kr/detail/S000001523183" },
@@ -88,7 +88,7 @@
 <header class="site-header" data-site-header>
   <!-- R9 no-JS resilience(codex item1#2): 정적 fallback nav. site-shell.js가 innerHTML 교체로 풍부한 header enhance(JS 성공시 자동 대체=중복0). no-JS/JS-fail=nav 항상 접근. -->
   <div class="wrap nav-fallback">
-    <a class="brand" href="index.html">최윤식 <span lang="en">· Futurist</span></a>
+    <a class="brand" href="index.html">홍길동 <span lang="en">· Futurist</span></a>
     <nav aria-label="주요 메뉴">
       <a href="pages/about.html">연구소 소개</a>
       <a href="pages/insights.html">미래통찰</a>
@@ -157,12 +157,12 @@
   }catch(e){}})();</script>
 
   <!-- HERO (S0) — R1 강렬화: FUTURIST 표지(정적 LCP·webp preload 불변) + 라이브 above-fold 헤드라인 밴드(표지 상단).
-       밴드=design .hero-band 계약(css/hero-band.noir.css 타이포·시안) + content 카피(슬로건B·환각0). ★h1=식별('최윤식…소장' SEO/a11y)·슬로건B=h2 시각 dominant.
+       밴드=design .hero-band 계약(css/hero-band.noir.css 타이포·시안) + content 카피(슬로건B·환각0). ★h1=식별('홍길동…소장' SEO/a11y)·슬로건B=h2 시각 dominant.
        레이아웃(frontend): 밴드→표지 stacked·표지 ≤60vw fit(100svh내). 영문 'grows with you'·AX=표지 carry/Tier2 생략. CSS 비주얼=design·--dump-dom 1:1. ⑤ KT 진입=hero.noir. -->
   <section class="hero hero--cover" aria-labelledby="hero-h">
     <div class="wrap hero-stage">
       <div class="hero-band is-entering">
-        <h1 id="hero-h" class="hero-band__name" data-i18n-html="hero-h1">최윤식 박사 · 미래학자<span class="sr-only"> · 아시아미래인재연구소 소장</span></h1>
+        <h1 id="hero-h" class="hero-band__name" data-i18n-html="hero-h1">홍길동 박사 · 미래학자<span class="sr-only"> · 아시아미래인재연구소 소장</span></h1>
         <h2 class="hero-band__title" data-i18n-html="hero-slogan">미래를 맞히지 않는다. 미래를 <em class="em">준비한다</em>.</h2>
         <!-- G7 이전(OB-544-01 구 태그라인 verbatim·ZWSP 포함 바이트 보존 — BLOCK_MAP 제안 목적지=히어로 · 박사님 사후 평가 대상(G7·CEO 집행지시 2026-07-07)) -->
         <p class="hero-band__tagline" lang="en">Entrepreneur, Writer and Speaker.​</p>
@@ -177,7 +177,7 @@
           <source type="image/webp"
                   srcset="./assets/futurist-cover-onrecord-360-706wUa9O.webp 360w, ./assets/futurist-cover-onrecord-480--QNJ-Hq7.webp 480w, ./assets/futurist-cover-onrecord-520-BJTqgdFI.webp 520w, ./assets/futurist-cover-onrecord-640-IA-FoLSZ.webp 640w, ./assets/futurist-cover-onrecord-720-siDM79Sd.webp 720w, ./assets/futurist-cover-onrecord-800-CpunUIMb.webp 800w, ./assets/futurist-cover-onrecord-840-bMmZVBT9.webp 840w, ./assets/futurist-cover-onrecord-900-Z0zGn6V8.webp 900w, ./assets/futurist-cover-onrecord-B4mp1G0E.webp 946w"
                   sizes="(max-width:1023px) calc(92vw - 2px), (max-width:1090px) calc(85vw - 50px), (max-width:1279px) calc(80.6vw - 2px), (max-width:1818px) calc(45.6vw - 50px), calc(50vw - 130px)">
-          <img src="./assets/futurist-cover-onrecord-D6ZGMs34.jpeg" alt="미래학자 최윤식" width="946" height="830" loading="eager" fetchpriority="high" decoding="async">
+          <img src="./assets/futurist-cover-onrecord-D6ZGMs34.jpeg" alt="미래학자 홍길동" width="946" height="830" loading="eager" fetchpriority="high" decoding="async">
         </picture>
       </figure>
       <!-- AX Tier2 — 차별성 라이브 라인(SEO crawl·표지 baked 아님). content profile.expertise.headline verbatim·환각0. 밴드 분리 얇은 절제(표지 하단). 시각=design 선-핑. -->
@@ -355,7 +355,7 @@
           <span class="en" lang="en">03</span>
           <h3>칼럼 · 기고</h3>
           <ul class="fact-list">
-            <li>전자신문 연재 『최윤식의 부의 미래』 · <time>2010</time></li>
+            <li>전자신문 연재 『홍길동의 부의 미래』 · <time>2010</time></li>
             <li>전자신문 연재 『미래칼럼』 · <time>2010</time>~<time>2011</time></li>
             <li>동아일보 특별기고 “2020년, 대변혁기를 대비하라” · <time>2014</time></li>
           </ul>
@@ -434,12 +434,12 @@
         <!-- ★RSI R2 resource: cwebp 변환(724KB jpg→61/130KB webp·실사진 변형0)·jpg fallback 보존 -->
         <picture>
           <source type="image/webp" srcset="./assets/profile-portrait-480-4CVZ4scR.webp 480w, ./assets/profile-portrait-800-kxKluVqH.webp 800w" sizes="(max-width:768px) 92vw, 480px">
-          <img src="./assets/profile-portrait-DzQKnUlB.jpg" alt="미래학자 최윤식" width="480" height="600" loading="lazy" decoding="async">
+          <img src="./assets/profile-portrait-DzQKnUlB.jpg" alt="미래학자 홍길동" width="480" height="600" loading="lazy" decoding="async">
         </picture>
       </figure>
       <div class="reveal">
         <p class="kicker" lang="en">ABOUT</p>
-        <h2 data-i18n="최윤식">최윤식</h2>
+        <h2 data-i18n="홍길동">홍길동</h2>
         <p class="about-lede measure" data-i18n-html="hm-ab-lede">휴스턴대학교(<span lang="en">University of Houston Clear Lake</span>)에서 미래학을 전공한 전문 미래학자이자 AI 전략 컨설턴트. <strong>아시아미래인재연구소</strong>(2003년 설립, 민간 미래학 연구소) 소장입니다. 세계전문미래학자협회(APF) 운영이사를 역임했습니다.</p>
         <div class="about-cols">
           <div>
@@ -482,7 +482,7 @@
         <!-- R9 #4 no-JS/mailto-fail fallback(codex item1#4): 폼은 JS로 mailto 구성→JS/mail앱 미동작 시 직접 이메일=★항상 가시(no-JS 도달·email SOT nobody@example.com). -->
         <p class="contact-direct" data-i18n-html="hm-ct-direct">메일 폼이 열리지 않으면 직접 이메일로 보내 주세요 — <a href="mailto:nobody@example.com" lang="en">nobody@example.com</a></p>
         <!-- G2 이전(OB-544-03 구 공식 연락처 verbatim·원문 앵커 속성열 그대로·신 연락처 병존 · 박사님 사후 평가 대상(G2·CEO 집행지시 2026-07-07)) -->
-        <p class="contact-legacy" lang="en"><a href="mailto:cysinsight@gmail.com" target="_blank" rel="noopener" title="">cysinsight@gmail.com</a><br>010-3444-0910</p>
+        <p class="contact-legacy" lang="en"><a href="mailto:guest001@example.com" target="_blank" rel="noopener" title="">guest001@example.com</a><br>010-0000-0001</p>
       </div>
       <form class="contact-form reveal" id="contactForm" novalidate>
         <div class="field">
@@ -523,19 +523,19 @@
 <footer class="site-footer" data-site-footer>
   <!-- R9 no-JS resilience(codex item1#2): 정적 fallback footer. site-shell.js innerHTML 교체로 enhance(중복0). no-JS=email/링크 항상 접근. email SOT=nobody@example.com. -->
   <div class="wrap footer-fallback">
-    <p class="footer-brand">최윤식 <span lang="en">· Futurist</span> · 아시아미래인재연구소</p>
+    <p class="footer-brand">홍길동 <span lang="en">· Futurist</span> · 아시아미래인재연구소</p>
     <nav aria-label="사이트맵">
       <a href="pages/about.html">연구소 소개</a> · <a href="pages/insights.html">미래통찰</a> · <a href="pages/speaking.html">강연·자문</a> · <a href="pages/books.html">출간 도서</a> · <a href="pages/media.html">미디어</a> · <a href="pages/academy.html">통찰아카데미</a> · <a href="pages/archive.html">자료실</a> · <a href="index.html#contact">문의</a>
     </nav>
     <p>문의: <a href="mailto:nobody@example.com" lang="en">nobody@example.com</a></p>
-    <p><small lang="en">© Choi Yoonsik. All rights reserved.</small></p>
+    <p><small lang="en">© Hong Gildong. All rights reserved.</small></p>
   </div>
 </footer>
 
 <!-- FOOTER-LEGAL: 사업자 법정 표기 (SOT=_round/migration/FOOTER_LEGAL_VERBATIM.txt · verbatim 불변·임의 교정 금지 · 법정 표기=번역 대상 아님→i18n 키 미부여 · [data-site-footer] 밖 형제 배치=site-shell.js innerHTML 교체(js/site-shell.js:245) 소실 방지) -->
 <aside class="site-legal" aria-label="사업자 정보">
   <div class="wrap">
-    <p>2018 by 아시아미래연구소 | 아시아미래연구소 | 대표자: 최현식 | 사업자등록번호: 185-38-00094 / 주소: 경기도 용인시 기흥구 중부대로 579 508호 | 문의전화: 010-8233-2150 | 통신판매업 신고번호: 제 2020-서울강남-03560호</p>
+    <p>2018 by 아시아미래연구소 | 아시아미래연구소 | 대표자: 김철수 | 사업자등록번호: 123-45-67890 / 주소: 가나다 라마바 사아자 차카타파 000 000하 | 문의전화: 010-0000-0002 | 통신판매업 신고번호: 제 0000-가상가상-00000호</p>
   </div>
 </aside>
 
