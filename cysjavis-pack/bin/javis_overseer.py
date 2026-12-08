@@ -1266,6 +1266,7 @@ def claim_named_paths(body, roots, variables=None):
     dirs = [p for _, _, _, ex, _ in out for p in ex if os.path.isdir(p)]
     cdirs = [d for d in al.values() if cloud_managed(d)]       # a variable folder under a cloud root: never stat'd, only counted
     dirs += [d for d in al.values() if d not in cdirs and os.path.isdir(d)]
+    dirs = list(dict.fromkeys(dirs))            # a folder the line names and a variable that points at it: ONE folder
     res = []
     for pos, end, t, ex, cloud in out:
         if not ex and not cloud and not t.startswith(("~", "/")):
@@ -1273,7 +1274,7 @@ def claim_named_paths(body, roots, variables=None):
                 c = os.path.join(d, t)
                 if cloud_managed(c):
                     cloud = True
-                elif os.path.exists(c):
+                elif os.path.exists(c) and c not in ex:
                     ex.append(c)
             if not ex and cdirs:
                 cloud = True          # the bare name could be in a folder the read boundary does not open: UNKNOWN, never a finding
