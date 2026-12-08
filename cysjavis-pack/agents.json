@@ -97,8 +97,9 @@
     "overseer": "directives/OVERSEER_DIRECTIVE.md"
   },
   "_role_args": {
-    "_doc": "S1-SUPERVISOR 19b (RULING-S1-SUPERVISOR-03 (c2)): extra launch arguments per role, appended to the adapter cmd by every launch / relaunch (launch-agent, restore, node-recover, phoenix fallback - all through boot_agent_on_surface). Key = role prefix, value = {adapter key: arguments}. The agent NAME stays the adapter key. The overseer runs on Haiku 5.5 (owner's absolute rule (2)). S1-WIRING-MGRLOOP (RULING-S1-WIRING-MGRLOOP-01 (2)(4)): the nightly research run seat (mgrloop-run*) gets claude's tool walls as its first arguments and keeps the adapter's model; a launch without them refuses.",
+    "_doc": "S1-SUPERVISOR 19b (RULING-S1-SUPERVISOR-03 (c2)): extra launch arguments per role, appended to the adapter cmd by every launch / relaunch (launch-agent, restore, node-recover, phoenix fallback - all through boot_agent_on_surface). Key = role prefix, value = {adapter key: arguments}. The agent NAME stays the adapter key. The overseer runs on Haiku 5.5 (owner's absolute rule (2)). P15: every role gets its entry (plain words only); the CSO (cso*) on claude always runs claude-haiku-5-5 (owner's absolute rule 9) - the code sets that one model, whatever the adapter cmd or a disk table says. S1-WIRING-MGRLOOP (RULING-S1-WIRING-MGRLOOP-01 (2)(4)): the nightly research run seat (mgrloop-run*) gets claude's tool walls as its first arguments and keeps the adapter's model; a launch without them refuses.",
     "overseer": {"claude": "--model claude-haiku-5-5"},
+    "cso": {"claude": "--model claude-haiku-5-5"},
     "mgrloop-run": {"claude": "--tools Bash,Read,Grep,Glob --disallowedTools Edit,Write,NotebookEdit,WebFetch,WebSearch,Agent,Skill --strict-mcp-config --disable-slash-commands"}
   },
   "_tier_nodes": {
