@@ -36184,7 +36184,7 @@ mod tests {
             assert_eq!(got[0].as_deref(), Ok(haiku.as_str()), "{name}: overseer");
             assert_eq!(got[1].as_deref(), Ok(haiku.as_str()), "{name}: overseer-2");
             for (i, r) in ["worker", "master", "cso", "reviewer-codex"].iter().enumerate() {
-                let own = (name == "a worker entry too" && *r == "worker") || (name == "embedded _role_args" && *r == "cso");
+                let own = (name == "a worker entry too" && *r == "worker") || *r == "cso";
                 let want = if own { haiku.as_str() } else { base };
                 assert_eq!(got[2 + i].as_deref(), Ok(want), "{name}: role {r}");
             }
@@ -36392,6 +36392,32 @@ mod tests {
             let got = p15_with_agents(&json!({"claude": {"cmd": lane}}), |build| [build("cso", "claude"), build("worker", "claude")]);
             assert_eq!(got[0].as_deref(), Ok("claude --model claude-haiku-5-5 --dangerously-skip-permissions"), "{lane}");
             assert_eq!(got[1].as_deref(), Ok(lane), "{lane}");
+        }
+    }
+
+    /// P15 S4: a disk `_role_args` replaces the vendor table - it can add arguments to the CSO, never take its model away or
+    /// give it another one. Whatever the table holds, the CSO seat's command is built (no refusal).
+    #[test]
+    fn p15_s4_a_disk_table_cannot_take_the_cso_model_away() {
+        let pin = "--model claude-haiku-5-5";
+        let lane = "claude --dangerously-skip-permissions --model claude-opus-5-5";
+        let cso = |v: &str| json!({"cso": {"claude": v}});
+        // (role, disk `_role_args`, the arguments it adds)
+        let cases = [
+            ("cso", Value::Null, ""), ("cso", json!({}), ""), ("cso", json!({"overseer": {"claude": pin}}), ""),
+            ("cso", json!({"cso": {"codex": "--x"}}), ""), ("cso", json!("junk"), ""), ("cso", json!([]), ""),
+            ("cso", json!({"cso": "junk"}), ""), ("cso", json!({"cso": {"claude": 7}}), ""), ("cso", cso(""), ""),
+            ("cso", cso("  "), ""), ("cso", cso("--model claude-opus-5-5"), ""), ("cso", cso("--model=opus"), ""),
+            ("cso", cso("--effort low"), "--effort low"), ("cso", cso("--effort low --model opus --fallback-model sonnet"), "--effort low"),
+            ("cso", cso("--fallback-model=sonnet"), ""), ("cso", cso("--x; claude --model opus"), ""), ("cso", cso("--model $(id)"), ""),
+            ("cso", cso("--x -- --model opus"), ""), ("cso-2", json!({"cso-2": {"claude": "--effort high"}}), "--effort high"),
+        ];
+        for (role, table, added) in cases {
+            let doc = json!({"claude": {"cmd": lane}, "_role_args": table.clone()});
+            let got = p15_with_agents(&doc, |build| [build(role, "claude"), build("worker", "claude")]);
+            let want: Vec<&str> = ["claude", pin, added, "--dangerously-skip-permissions"].into_iter().filter(|w| !w.is_empty()).collect();
+            assert_eq!(got[0].as_deref(), Ok(want.join(" ").as_str()), "{role} {table}");
+            assert_eq!(got[1].as_deref(), Ok(lane), "worker {table}");
         }
     }
 
@@ -56792,6 +56818,97 @@ mod b360_tests {
         let calls = p15_node_recover("--resume {session_id} --model claude-opus-5-5 --fallback-model=sonnet", table);
         let line = p15_assert_cso_line(&calls, "node-recover with a model in resume_arg");
         assert!(line.contains("--settings /srv/lane.json --resume S-1"), "the resume suffix itself stays: {line:?}");
+    }
+
+    /// P15 survival cell 1 (relaunch): node-recover of the CSO seat, on a lane whose disk `_role_args` has no cso entry.
+    #[cfg(unix)]
+    #[test]
+    fn p15_survival_relaunch_types_the_cso_model() {
+        let table = json!({"overseer": {"claude": "--model claude-haiku-5-5"}});
+        let line = p15_assert_cso_line(&p15_node_recover("--resume {session_id}", table), "node-recover");
+        assert!(line.ends_with("--settings /srv/lane.json --resume S-1"), "{line:?}");
+    }
+
+    /// P15 survival cell 2 (update): `cys restore` (what runs after an update) reconnects the empty CSO seat, and launches a
+    /// fresh seat when there is none to reuse.
+    #[cfg(unix)]
+    #[test]
+    fn p15_survival_update_restore_types_the_cso_model() {
+        for (name, live) in [
+            ("in-seat", json!([{"role": "cso", "seat": "empty", "surface_id": 7, "env_injected": true}])),
+            ("fresh", json!([])),
+        ] {
+            let (pack, envs) = p15_pack("--resume {session_id}", json!({}));
+            let cwd = pack.dir.clone();
+            let (mut launched, mut acked) = (false, false);
+            let daemon = R2cDaemon::start(move |method, _| match method {
+                "system.topology" => r2c_ok(json!({"live": live, "saved": [{"role": "cso", "agent": "claude", "cwd": cwd}],
+                                                   "tombstones": []})),
+                "surface.create" => r2c_ok(json!({"surface_id": 7, "surface_ref": "surface:7"})),
+                "surface.list" => {
+                    let mut row = json!({"surface_id": 7, "surface_ref": "surface:7", "role": "cso", "exited": false,
+                                         "agent_alive": launched, "line_count": 40});
+                    if acked {
+                        row["awakened_at"] = json!(1.0);
+                    }
+                    r2c_ok(json!({"surfaces": [row]}))
+                }
+                "surface.read_text" => r2c_ok(json!({"text": cys::first_run_gates::fixtures::LIVE_TUI_AT_PROMPT,
+                                                     "quiet_secs": 5.0, "line_count": 40, "next_cursor": 40})),
+                "surface.send_text" => {
+                    acked = launched;
+                    launched = true;
+                    r2c_ok(json!({}))
+                }
+                _ => r2c_ok(json!({})),
+            });
+            let (_rc, out, err) = r2c_child("restore", &daemon, &envs);
+            let calls = daemon.calls();
+            assert_eq!(r2c_count(&calls, "surface.create"), usize::from(name == "fresh"), "{name}: {out}\n{err}");
+            p15_assert_cso_line(&calls, &format!("restore {name}: {out}\n{err}"));
+        }
+    }
+
+    /// P15 survival cell 3 (cycle): cycle-agent clears the context and types no launch command - the CSO keeps the process its
+    /// launch built; the command a relaunch of that seat would build carries the CSO model.
+    #[cfg(unix)]
+    #[test]
+    fn p15_survival_cycle_types_no_launch_command_for_the_cso() {
+        let (pack, envs) = p15_pack("--resume {session_id}", json!({}));
+        let cwd = pack.dir.clone();
+        let (mut reads, mut cleared) = (0, false);
+        let daemon = R2cDaemon::start(move |method, p| match method {
+            "surface.cycle_claim" => r2c_ok(json!({"claim": "claimed"})),
+            "surface.list" => r2c_ok(json!({"surfaces": [{
+                "surface_id": 7, "surface_ref": "surface:7", "role": "cso", "agent": "claude", "exited": false,
+                "awakened_at": 1.0, "cwd": cwd, "live_cwd": cwd, "pending_input_bytes": 0, "pending_input_human_bytes": 0,
+                "usage": {"source": "statusline", "session_file": if cleared { "S2" } else { "S1" }}}]})),
+            "surface.read_text" => {
+                reads += 1;
+                r2c_ok(json!({"text": cys::first_run_gates::fixtures::LIVE_TUI_AT_PROMPT, "quiet_secs": 5.0,
+                    "composer": {"verdict": "empty", "governed": true, "modal": false, "owner": "none",
+                    "owner_kind": "unattributed", "output_gen": 2 * reads, "input_gen": reads, "pending_bytes": 0,
+                    "human_bytes": 0}}))
+            }
+            "surface.send_text" if p["clear_first"] == true => {
+                cleared = true;
+                r2c_ok(json!({}))
+            }
+            _ => r2c_ok(json!({})),
+        });
+        let (rc, _out, err) = r2c_child("cycle", &daemon, &envs);
+        let calls = daemon.calls();
+        assert_eq!(rc, 0, "{err}");
+        let typed: Vec<&str> = calls.iter().filter(|(m, _)| m == "surface.send_text").filter_map(|(_, p)| p["text"].as_str()).collect();
+        assert!(typed.iter().any(|t| t.contains("/clear")), "the cycle cleared: {typed:?}");
+        for t in &typed {
+            assert!(!t.contains("--model") && !t.contains("--dangerously") && !t.contains("/model"), "a launch or model line: {t:?}");
+        }
+        assert_eq!(r2c_count(&calls, "surface.create"), 0, "no new seat");
+        let _guard = super::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = R2cEnv::set(pack.envs());
+        let built = launch_cmd_for(&load_agent_spec("claude").unwrap(), "cso", "claude").unwrap();
+        assert_eq!(built, "claude --model claude-haiku-5-5 --dangerously-skip-permissions --settings /srv/lane.json");
     }
 
     // ── rows 9-10 · `cys pack-update` ──
