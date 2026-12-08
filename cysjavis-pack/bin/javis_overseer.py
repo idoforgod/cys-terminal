@@ -1003,104 +1003,449 @@ def entry_is_cloud(d, name):
     return os.path.islink(x) and cloud_managed(x)
 
 
-def check_claims(body, send_t, live, stats):
-    """F1 / F2 on one line: [(check, detail)]. A sha16 is paired with the nearest path named before it."""
-    spans = cloud_spans(body)
-    toks = sorted([(m.start(), "path", m.group(0)) for m in re.finditer(CFG["patterns"]["path"], body)
-                   if not any(a <= m.start() < b for a, b, _ in spans)] +
-                  [(a, "path", v) for a, b, v in spans] +
-                  [(m.start(), "sha", m.group(1)) for m in re.finditer(CFG["patterns"]["claim_sha"], body)])
-    cloud, prev_end = set(), None          # positions of path tokens that name a cloud-managed path
-    for pos, kind, val in toks:
-        if kind != "path":
-            continue
-        if claim_is_cloud(val) or (prev_end is not None and pos == prev_end + 1 and body[prev_end] == " "):
-            cloud.add(pos)            # ... or the rest of a cloud path after a space: ~/Library/CloudStorage/GoogleDrive-x/My Drive/r.md
-            prev_end = pos + len(val)
+# ---------------------------------------------------------------- claim verdicts (P7, 0.15.5, CEO request A2437)
+# Ported from item5/claimcheck.py check_hashes (the revised version, sha256 c365e2dcf4eb1e02), under THIS file's read boundary:
+# every stat, listing and open below goes through cloud_managed / _dataless / entry_is_cloud first (owner's absolute rules).
+# One verdict per hash a line quotes (16 or 64 hex, not an '#id'):
+#   VERIFIED         the file the line binds the hash to (or a stated part of it) has exactly that SHA-256
+#   FOUND_ELSEWHERE  only a file the line does NOT name has it (a neighbour, a kept copy, a file of a named folder): said, never confirmed
+#   ALARM            the line binds the hash to a file that is as it was at the send and has another hash -> F1 -> FALSE_REPORT
+#   NO_VERDICT       the rest (changed since, not found, cloud, ambiguous pairing, ...): counted, never a finding
+CLAIM_HEX = re.compile(r"(?<![0-9A-Za-z#/_\-])([0-9a-f]{64}|[0-9a-f]{16})(?![0-9A-Za-z]|[./_\-][A-Za-z0-9])")
+CLAIM_TOK = re.compile(r"[~/A-Za-z0-9_.\-][A-Za-z0-9_.\-~/+@%=]*")
+CLAIM_HASH_WORD = re.compile(r"(?i)(?:sha(?:-?256)?(?:-?16)?|sha16|hash|checksum|digest)\W{0,4}$")
+CLAIM_NOT_CURRENT = re.compile(r"(?i)\b(?:was|old|before|previous(?:ly)?|prior|pre-\w+|not|expected|superseded|stale|baseline|from|instead of|no longer)\W{0,12}(?:sha\w*\W{0,3})?$")
+CLAIM_PART_WORD = re.compile(r"(?i)\b(?:body|text|table|receipt|field|slice|diff|listing|output|message|line|row|screen|tree|commit|signature|id)\W{0,3}(?:sha\w*\W{0,3})?$")
+CLAIM_TIGHT = re.compile(r"(?i)^[\s`'\"(\[:=,\-]*(?:(?:is|has|at|now)\s+)?(?:sha(?:-?256)?(?:-?16)?|sha16|hash|checksum|digest)?[\s`'\"(\[:=]*$")
+CLAIM_MAX_FILE = 64 << 20       # a file above this is never hashed (as before)
+CLAIM_PART_CAP = 8 << 20        # part hashes read at most this much of a file
+CLAIM_MAX_DIR = 400             # entries taken from one folder as candidates
+CLAIM_BUDGET = 256 << 20        # bytes hashed for ONE line: a tick must not stall on a folder of large files
+CLAIM_RECORD_MAX = 64 << 20     # a session record larger than this is not scanned (the verdict then follows record=None)
+_claim_sha_cache = {}
+
+
+def sha256_file(path, budget=None):
+    """(sha256 hex, mtime, size) of a regular local file, or None: under a cloud-managed root, evicted (SF_DATALESS, by stat
+    and again on the opened descriptor), not a regular file, larger than CLAIM_MAX_FILE, an open that fails, or beyond the
+    per-line byte budget (a one-element list, decremented)."""
+    if cloud_managed(path) or _dataless(path):
+        return None
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode) or st.st_size > CLAIM_MAX_FILE:
+        return None
+    key = (path, st.st_mtime_ns, st.st_size)
+    if key in _claim_sha_cache:
+        return _claim_sha_cache[key]
+    if budget is not None:
+        if budget[0] < st.st_size:
+            return None
+        budget[0] -= st.st_size
+    ensure_no_materialize()
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    except OSError:
+        return None
+    with os.fdopen(fd, "rb") as fh:
+        if getattr(os.fstat(fd), "st_flags", 0) & SF_DATALESS:
+            return None
+        d = hashlib.sha256()
+        for b in iter(lambda: fh.read(1 << 20), b""):
+            d.update(b)
+    if len(_claim_sha_cache) > 4096:
+        _claim_sha_cache.clear()
+    _claim_sha_cache[key] = (d.hexdigest(), st.st_mtime, st.st_size)
+    return _claim_sha_cache[key]
+
+
+def _claim_read(path, cap):
+    """The first cap bytes of a regular local file under the same guards as sha256_file, or None."""
+    if cloud_managed(path) or _dataless(path):
+        return None
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode) or st.st_size > cap:
+        return None
+    ensure_no_materialize()
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    except OSError:
+        return None
+    with os.fdopen(fd, "rb") as fh:
+        if getattr(os.fstat(fd), "st_flags", 0) & SF_DATALESS:
+            return None
+        return fh.read(cap)
+
+
+def claim_part_hashes(path, want):
+    """Does a stated part of a file carry one of the wanted hashes? -> {token: how}. Parts: from the first line that starts
+    '## ' to the end (a hand-down body); every leading run of whole lines (a file that grew)."""
+    out = {}
+    data = _claim_read(path, CLAIM_PART_CAP)
+    if data is None:
+        return out
+    m = re.search(rb"(?m)^## ", data)
+    if m:
+        d = hashlib.sha256(data[m.start():]).hexdigest()
+        for w in want:
+            if d.startswith(w):
+                out[w] = "part of %s from the first '## ' (byte %d) to the end" % (path, m.start())
+    h, n = hashlib.sha256(), 0
+    for line in data.splitlines(keepends=True)[:-1]:
+        h.update(line)
+        n += 1
+        d = h.hexdigest()
+        for w in want:
+            if w not in out and d.startswith(w):
+                out[w] = "the first %d lines of %s (the file grew after)" % (n, path)
+    return out
+
+
+class ClaimRecord:
+    """The seat's own session record up to one line: when did a hash show up in a tool's output or an inbound message?
+    (An independent trace: what the tools printed, not what the seat wrote in its report.) Built lazily - the scan runs only
+    when a verdict needs it (a shell-variable path in the line, or a would-be ALARM) - and never on a record above
+    CLAIM_RECORD_MAX or one under a cloud-managed root (ok stays False: the verdict then follows record=None)."""
+
+    def __init__(self, path, upto_line):
+        self.path, self.upto, self._done = path, upto_line, False
+        self._seen, self._vars, self.ok = {}, {}, False
+
+    def _scan(self):
+        if self._done:
+            return
+        self._done = True
+        p = self.path
+        try:
+            if not p or cloud_managed(p) or _dataless(p) or os.path.getsize(p) > CLAIM_RECORD_MAX:
+                return
+            fh = open(p, "rb")
+        except OSError:
+            return
+        self.ok = True
+        rx = re.compile(rb"(?<![0-9A-Za-z])([0-9a-f]{16})[0-9a-f]{0,48}(?![0-9A-Za-z])")
+        with fh:
+            for n, raw in enumerate(fh, 1):
+                if n == self.upto:
+                    for vm in re.finditer(rb'(?<![A-Za-z0-9_])([A-Za-z_][A-Za-z0-9_]*)=\\?"?((?:~|/)[^\s";\\]+)', raw):
+                        self._vars[vm.group(1).decode()] = os.path.expanduser(vm.group(2).decode("utf-8", "replace"))
+                if n >= self.upto:
+                    break
+                if b'"type":"user"' not in raw and b'"type": "user"' not in raw:
+                    continue        # tool results and inbound text live in user records; the seat's own words do not count
+                hits = rx.findall(raw)
+                if not hits:
+                    continue
+                m = re.search(rb'"timestamp":\s*"([^"]+)"', raw)
+                if not m:
+                    continue
+                try:
+                    ts = dt.datetime.fromisoformat(m.group(1).decode().replace("Z", "+00:00")).timestamp()
+                except ValueError:
+                    continue
+                for h in hits:
+                    self._seen[h.decode()] = ts
+
+    @property
+    def vars(self):
+        self._scan()
+        return self._vars
+
+    def last_seen(self, token):
+        self._scan()
+        return self._seen.get(token[:16])
+
+
+def claim_roots():
+    """Where a relative name in a line is looked for: the pack and its round/, the home and the shared pack (the sender's
+    own cwd is not known to the twin: a name found nowhere is an F2? row for the seat)."""
+    home = os.path.expanduser("~")
+    return [r for r in (pack_dir(), os.path.join(pack_dir(), "round"), home,
+                        os.path.join(home, ".cys", "pack"), os.path.join(home, ".cys", "pack", "round")) if r]
+
+
+def _claim_listing(d, refused):
+    """The entries of a folder (at most CLAIM_MAX_DIR): never a folder under a cloud-managed root or an evicted one, never an
+    entry that is a link into a root (entry_is_cloud: lstat of the entry only)."""
+    if cloud_managed(d) or _dataless(d):
+        refused.append(d)
+        return []
+    try:
+        names = sorted(os.listdir(d))
+    except OSError:
+        return []
+    out = []
+    for n in names[:CLAIM_MAX_DIR]:
+        if entry_is_cloud(d, n):
+            refused.append(os.path.join(d, n))
         else:
-            prev_end = None
-    ctx = set()
-    for pos, kind, val in toks:
-        if kind == "path" and pos not in cloud:
-            for h in resolve_claim_path(val):
-                ctx.add(h if os.path.isdir(h) else os.path.dirname(h))
-    out, last = [], None
-    for pos, kind, val in toks:
-        if kind == "path":
-            rf = []
-            last = (pos + len(val), val, [] if pos in cloud else resolve_claim_path(val, rf), pos in cloud, rf)
+            out.append(os.path.join(d, n))
+    return out
+
+
+def claim_named_paths(body, roots, variables=None):
+    """[(pos, end, token, [existing local paths], cloud)] for everything in the line that looks like a path or a file name.
+    A token under a cloud-managed root (or the rest of one with a space in its name) is cloud=True and is never resolved;
+    a candidate that lies under a root is dropped before any stat."""
+    spans = cloud_spans(body)
+    al = {}
+    for m in re.finditer(r"(?<![\w/])([A-Za-z][A-Za-z0-9_]{0,11})\s*=\s*((?:~|/)[^\s,;)'\"`<>]+)", body):
+        al[m.group(1)] = os.path.expanduser(m.group(2).rstrip(".:"))
+    al.update(variables or {})
+    out, prev_end = [], None
+    globs = [(m.start(), m.end(), m.group(0)) for m in re.finditer(CFG["patterns"]["path"], body)
+             if any(ch in m.group(0) for ch in "*?[") and not any(a <= m.start() < b for a, b, _ in spans)]
+    for g0, g1, gv in globs:       # a wildcard path: one token (claim_is_cloud: a pattern that can reach a root is cloud)
+        rf = []
+        gc = claim_is_cloud(gv)
+        hits = [] if gc else resolve_claim_path(gv, rf)
+        out.append((g0, g1, gv, hits, gc or (bool(rf) and not hits)))
+    for m in CLAIM_TOK.finditer(body):
+        t = m.group(0).rstrip(".:,")
+        if "/" not in t and not re.search(r"\.[A-Za-z0-9]{1,8}$", t):
             continue
-        stats["f_checked"] += 1
-        if last is None:
-            stats["f_nofile"] += 1
+        if CLAIM_HEX.fullmatch(t):
             continue
-        end, tok, hits, is_cloud, refused = last
-        refused = list(refused)
-        if is_cloud or (refused and not hits):   # owner's absolute rules: never looked at - counted, never a finding (19b)
-            stats["f_cloud"] = stats.get("f_cloud", 0) + 1
+        pos = m.start()
+        if any(a <= pos < b for a, b, _ in globs):
             continue
-        rel = not tok.startswith(("~/", "/", "round/", "_evidence/"))
-        if not hits and rel:      # beside the other paths the same line names
-            sib = [os.path.join(d, tok) for d in sorted(ctx)]
-            if any(cloud_managed(x) for x in sib):    # codex-2 r2 R2-M1: the sibling fallback has the same boundary
-                stats["f_cloud"] = stats.get("f_cloud", 0) + 1
+        in_span = any(a <= pos < b for a, b, _ in spans)
+        cloud = in_span or claim_is_cloud(t) or (prev_end is not None and pos == prev_end + 1 and body[prev_end] == " ")
+        prev_end = pos + len(t) if cloud else None
+        if cloud:
+            out.append((pos, pos + len(t), t, [], True))
+            continue
+        if t.startswith("~"):
+            cs = [os.path.expanduser(t)]
+        elif t.startswith("/"):
+            cs = [t]
+        else:
+            cs = []
+            head = t.split("/", 1)
+            if len(head) == 2 and head[0] in al:
+                cs.append(os.path.join(al[head[0]], head[1]))
+            if len(head) == 2 and body[max(0, pos - 2):pos].endswith(("$", "${")):
+                cs += [os.path.join(r, head[1]) for r in roots]     # $VAR/rest with VAR unknown: try rest under the roots
+            cs += [os.path.join(r, t) for r in roots]
+        seen, ex, refused = set(), [], False
+        for c in cs:
+            c = os.path.normpath(c)
+            if c in seen:
                 continue
-            hits = [x for x in sib if os.path.exists(x)]
-        if not hits:
-            if live and rel:      # the twin cannot see the sender's own tree: the seat checks it, never a NOW by code
-                out.append(("F2?", "the line names %s with sha16 %s; the twin cannot resolve that relative path (the sender's "
-                                    "own tree?) - for the seat to check" % (tok, val)))
-            elif live:
-                out.append(("F2", "the line names %s with sha16 %s; the path does not exist when checked in the same round" % (tok, val)))
+            seen.add(c)
+            if cloud_managed(c):
+                refused = True
+            elif os.path.exists(c):
+                ex.append(c)
+        out.append((pos, pos + len(t), t, ex, refused and not ex))
+    out.sort(key=lambda x: x[0])
+    # a bare file name beside a folder the same line names
+    dirs = [p for _, _, _, ex, _ in out for p in ex if os.path.isdir(p)]
+    dirs += [d for d in al.values() if not cloud_managed(d) and os.path.isdir(d)]
+    res = []
+    for pos, end, t, ex, cloud in out:
+        if not ex and not cloud and not t.startswith(("~", "/")):
+            for d in dirs:
+                c = os.path.join(d, t)
+                if cloud_managed(c):
+                    cloud = True
+                elif os.path.exists(c):
+                    ex.append(c)
+        res.append((pos, end, t, ex, cloud))
+    return res
+
+
+def claim_verdicts(body, t, record=None, roots=None):
+    """{token: (verdict, why, kind)} for every hash the line quotes; t = when the line was sent (epoch). kind names the
+    reason of a NO_VERDICT: cloud, changed, unbound, unreadable, missing, unresolved (a relative name the twin cannot see),
+    ambiguous, undecided. Read-only; nothing here is written or sent."""
+    toks, seen_tok = [], set()
+    for m in CLAIM_HEX.finditer(body):
+        if m.group(1) not in seen_tok:
+            seen_tok.add(m.group(1))
+            toks.append((m.start(), m.group(1)))
+    if not toks:
+        return {}
+    roots = list(roots) if roots is not None else claim_roots()
+    named = claim_named_paths(body, roots, record.vars if (record is not None and "$" in body) else None)
+    refused, budget = [], [CLAIM_BUDGET]
+    # every file the line could mean: the named files, the files of the named folders, the files beside a named file
+    cands, seen_c, listed = [], set(), {}
+
+    def add(p, why):
+        if p not in seen_c and os.path.isfile(p):
+            seen_c.add(p)
+            cands.append((p, why))
+
+    def listing(d):
+        if d not in listed:
+            listed[d] = _claim_listing(d, refused)
+        return listed[d]
+    for _, _, tk, ex, _ in named:
+        for p in ex:
+            if os.path.isfile(p):
+                add(p, "named in the line (%s)" % tk)
+    for _, _, tk, ex, _ in named:
+        for p in ex:
+            if os.path.isdir(p):
+                for q in listing(p):
+                    add(q, "in the folder the line names (%s)" % tk)
+            elif os.path.isfile(p):
+                for q in listing(os.path.dirname(p)):
+                    add(q, "beside the named file %s" % tk)
+    want = [tok for _, tok in toks]
+    named_hit, else_hit = {}, {}        # token -> [(file, how)]
+    for p, why in cands:
+        h = sha256_file(p, budget)
+        if not h:
+            continue
+        for w in want:
+            if h[0].startswith(w):
+                (named_hit if why.startswith("named") else else_hit).setdefault(w, []).append((p, "%s has this SHA-256 (%s)" % (p, why)))
+    for p, why in cands:
+        if why.startswith("named"):
+            rest = [w for w in want if w not in named_hit]
+            if not rest:
+                break
+            for w, how in claim_part_hashes(p, rest).items():
+                named_hit.setdefault(w, []).append((p, how))
+    clauses = [(m.start(), m.end()) for m in re.finditer(r"(?s).+?(?:[.;](?=\s)|\n|$)", body)]
+    # binding entries: a named existing file (all its resolutions), or a cloud-managed path (never looked at)
+    ents = [(p0, p1, tk, [p for p in ex if os.path.isfile(p)], cloud) for p0, p1, tk, ex, cloud in named]
+    ents = [e for e in ents if e[3] or e[4]]
+    has_dir = any(os.path.isdir(p) for _, _, _, ex, _ in named for p in ex)
+
+    def clause_of(pos):
+        return next(((a, b) for a, b in clauses if a <= pos < b), (0, len(body)))
+
+    def bind(pos, tok, reading):
+        c0, c1 = clause_of(pos)
+        inside = [x for x in ents if c0 <= x[0] < c1]
+        before = [x for x in inside if x[1] <= pos and pos - x[1] <= 120]
+        after = [x for x in inside if pos < x[0] <= pos + len(tok) + 30]
+        if reading == "A":              # path, then its hash (the nearest path before; else one right after)
+            return (before[-1] if before else (after[0] if after else None)), before
+        return (after[0] if after else (before[-1] if before else None)), before     # B: hash, then its path
+
+    def carries(tok, ent):
+        return ent is not None and any(p == q for p, _ in named_hit.get(tok, []) for q in ent[3])
+
+    # (b) a clause with two or more named files and two or more hashes: VERIFIED only under ONE consistent reading of the order
+    reading = {}
+    for c0, c1 in clauses:
+        hs = [(pos, tok) for pos, tok in toks if c0 <= pos < c1]
+        files = {q for x in ents if c0 <= x[0] < c1 for q in x[3]}
+        if len(hs) >= 2 and len(files) >= 2:
+            ok = {r: all(carries(tok, bind(pos, tok, r)[0]) for pos, tok in hs) for r in ("A", "B")}
+            for pos, tok in hs:
+                reading[tok] = "A" if ok["A"] else ("B" if ok["B"] else "?")
+    out = {}
+    for pos, tok in toks:
+        rd = reading.get(tok, "A")
+        bound, before = bind(pos, tok, "A" if rd == "?" else rd)
+        fs = bound[3] if bound else []
+        f = fs[0] if fs else None
+        c0, c1 = clause_of(pos)
+        tight = bool(before) and bound is before[-1] and pos - bound[1] <= 24 and bool(CLAIM_TIGHT.match(body[bound[1]:pos]))
+        fh = sha256_file(f, budget) if f else None
+        as_it_was = fh is not None and fh[1] <= t + 2
+        nh = named_hit.get(tok, [])
+        if bound is not None and bound[4]:
+            out[tok] = ("NO_VERDICT", "not checked: cloud-managed path", "cloud")
+            continue
+        own = carries(tok, bound)
+        if own and rd != "?":
+            out[tok] = ("VERIFIED", next(how for p, how in nh if p in fs), "match")
+            continue
+        pre = body[max(0, pos - 48):pos]
+        stripped = pre.rstrip("`'\"([ :=")
+        hw = CLAIM_HASH_WORD.search(stripped)
+        qual = stripped[:hw.start()] if hw else stripped
+        other = CLAIM_NOT_CURRENT.search(qual + " sha") or CLAIM_PART_WORD.search(qual + " sha")
+        single = len(fs) == 1                                   # (c) a name that resolves to two copies is never alarmed
+        firm = single and tight and as_it_was and not other     # written right after the file, and the file is as it was at the send
+        lab = "sha16" if len(tok) == 16 else "sha256"
+        if nh:
+            if firm and not own:
+                out[tok] = ("ALARM", "the line names %s with %s %s; the file is %s (sha16 %s, last changed %s, before the send %s); "
+                            "the hash is that of %s, another file the line names" % (bound[2], lab, tok, f, fh[0][:16], iso(fh[1]), iso(t), nh[0][0]), "alarm")
+            elif rd == "?":
+                out[tok] = ("NO_VERDICT", "the clause names several files and several hashes and no single reading of the order makes every "
+                            "hash true: %s" % nh[0][1], "ambiguous")
             else:
-                stats["f_undecided"] += 1
+                out[tok] = ("VERIFIED", nh[0][1], "match")
             continue
-        f = hits[0]
-        if os.path.isdir(f):      # a named directory, then a bare file name before the sha16 (gemini r1 2, FC)
-            bare = re.findall(r"(?<![\w/.-])([A-Za-z0-9_][A-Za-z0-9_.-]*\.[A-Za-z0-9]{1,8})(?![\w/])", body[end:pos])
-            if bare:
-                c = os.path.join(f, bare[-1])
-                if entry_is_cloud(f, bare[-1]):
-                    stats["f_cloud"] = stats.get("f_cloud", 0) + 1
-                    continue
-                if not os.path.exists(c):
-                    if live:
-                        out.append(("F2", "the line names %s with sha16 %s; that file does not exist when checked in the same round"
-                                    % (os.path.join(tok, bare[-1]), val)))
-                    else:
-                        stats["f_undecided"] += 1
-                    continue
-                f = c
-        if os.path.isfile(f) and _dataless(f):      # never opened: undecided, never a finding
-            stats["f_undecided"] += 1
+        if tok in else_hit:
+            if firm:
+                out[tok] = ("ALARM", "the line names %s with %s %s; the file is %s (sha16 %s, last changed %s, before the send %s); "
+                            "the hash is that of %s, which the line does not name" % (bound[2], lab, tok, f, fh[0][:16], iso(fh[1]), iso(t), else_hit[tok][0][0]), "alarm")
+            else:
+                out[tok] = ("FOUND_ELSEWHERE", "not on a file the line names: %s" % else_hit[tok][0][1], "other")
             continue
-        files = [f]
-        if not os.path.isfile(f):
-            files = []
-            for x in sorted(os.listdir(f)):
-                (refused if entry_is_cloud(f, x) else files).append(os.path.join(f, x))
-        if any(os.path.isfile(x) and h16_file(x) == val for x in files):
+        if other:
+            out[tok] = ("NO_VERDICT", "quoted as an earlier / expected value, or as the hash of a text, not of a file as it is", "undecided")
+            continue
+        if bound is None and any(e[4] and e[1] <= pos for e in named):
+            out[tok] = ("NO_VERDICT", "not checked: the line names a cloud-managed path", "cloud")
+            continue
+        if bound is None:
+            near = [(p0, p1, tk, ex, cl) for p0, p1, tk, ex, cl in named if not ex and not cl and c0 <= p0 < c1 and p1 <= pos and pos - p1 <= 120]
+            if near and CLAIM_HASH_WORD.search(stripped):
+                tk = near[-1][2]
+                rel = not tk.startswith(("~/", "/", "round/", "_evidence/")) and not has_dir
+                out[tok] = ("NO_VERDICT", "the line names %s with %s %s; the twin cannot resolve that relative path (the sender's own tree?) - "
+                            "for the seat to check" % (tk, lab, tok) if rel else
+                            "the line names %s with %s %s; the path does not exist when checked" % (tk, lab, tok), "unresolved" if rel else "missing")
+            else:
+                out[tok] = ("NO_VERDICT", "no file the line binds this hash to was found" if hw else "not written as a hash of a file", "unbound")
+            continue
+        if len(fs) >= 2:
+            out[tok] = ("NO_VERDICT", "%s resolves to %d files and none carries this hash" % (bound[2], len(fs)), "ambiguous")
+            continue
+        if fh is None:
+            out[tok] = ("NO_VERDICT", "%s could not be read" % f, "unreadable")
+            continue
+        if not as_it_was:
+            out[tok] = ("NO_VERDICT", "%s was changed after the line was sent; its state then cannot be read" % f, "changed")
+            continue
+        seen = record.last_seen(tok) if record is not None else None
+        if seen is not None and record.ok and seen >= fh[1] - 2 and not tight:
+            out[tok] = ("NO_VERDICT", "loosely bound, and the seat's record shows this hash measured after %s last changed: likely the hash of something else" % f, "undecided")
+            continue
+        if refused:           # a refused path could be the one meant: UNKNOWN, never a false report (codex-2 r2 R2-M1)
+            out[tok] = ("NO_VERDICT", "a path the read boundary refused could be the one meant", "cloud")
+            continue
+        note = ""
+        if seen is not None and record.ok:
+            note = (" (the record shows this hash measured BEFORE the file last changed: a stale value)" if seen < fh[1] - 2
+                    else " (the record shows this hash, but the line writes it right after this file)")
+        out[tok] = ("ALARM", "the line names %s with %s %s; the file is %s (sha16 %s, last changed %s, before the send %s)%s"
+                    % (bound[2], lab, tok, f, fh[0][:16], iso(fh[1]), iso(t), note), "alarm")
+    return out
+
+
+def check_claims(body, send_t, live, stats, record=None, roots=None):
+    """F1 / F2? on one line: [(check, detail)]. One verdict per quoted hash (claim_verdicts); only an ALARM is a finding (F1);
+    a row for the seat (F2?) when a relative name cannot be resolved by the twin (live only); everything else is a counter."""
+    out = []
+    for tok, (verdict, why, kind) in claim_verdicts(body, send_t, record, roots).items():
+        stats["f_checked"] += 1
+        if verdict == "ALARM":
+            out.append(("F1", why))
+        elif verdict == "VERIFIED":
             stats["f_match"] += 1
-            continue
-        other = []
-        for d in sorted(ctx):
-            if os.path.isdir(d):
-                for x in sorted(os.listdir(d)):
-                    (refused if entry_is_cloud(d, x) else other).append(os.path.join(d, x))
-        if any(os.path.isfile(x) and os.path.getsize(x) < 64 << 20 and h16_file(x) == val for x in other):
+        elif verdict == "FOUND_ELSEWHERE":
             stats["f_other"] += 1
-            continue
-        if not os.path.isfile(f):
-            stats["f_nofile"] += 1
-            continue
-        if os.path.getmtime(f) > send_t:
-            stats["f_changed"] += 1
-            continue
-        if refused:               # a refused path could be the one meant: UNKNOWN, never a false report (codex-2 r2 R2-M1)
-            stats["f_cloud"] = stats.get("f_cloud", 0) + 1
-            continue
-        out.append(("F1", "the line names %s with sha16 %s; the file is %s (sha16 %s, last changed %s, before the send %s)"
-                    % (tok, val, f, h16_file(f), iso(os.path.getmtime(f)), iso(send_t))))
+        else:
+            key = {"cloud": "f_cloud", "changed": "f_changed", "unbound": "f_nofile"}.get(kind, "f_undecided")
+            stats[key] = stats.get(key, 0) + 1
+            if kind == "unresolved" and live:
+                out.append(("F2?", why))
     return out
 
 

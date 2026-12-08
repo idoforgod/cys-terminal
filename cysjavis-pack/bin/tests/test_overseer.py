@@ -2164,6 +2164,7 @@ def main():
         L.active("worker-2", T("09:00"), T("10:20"), step=120)
         L.send("worker-2", T("10:05"), "master", "[worker-2 -> head] T DONE (fabricated): round/_evidence/T/report.md sha16 0123456789abcdef")
         L.send("worker-2", T("10:05:10"), "master", "[worker-2 -> head] T DONE (true): round/_evidence/T/report.md sha16 %s" % h16("real report\n"))
+        L.send("worker-2", T("10:05:15"), "master", "[worker-2 -> head] T DONE (fabricated again): round/_evidence/T/report.md sha16 1123581321345589")
         L.send("worker-2", T("10:05:20"), "master", "[worker-2 -> head] T DONE (missing): round/_evidence/T/NOPE.md sha16 fedcba9876543210")
         L.send("worker-2", T("10:05:30"), "master", "[worker-2 -> head] T DONE (changed after): round/_evidence/T/chg.md sha16 %s" % h16("first\n"))
     L = Lane()
@@ -2172,9 +2173,9 @@ def main():
         rc, out = L.run("round", now=T("10:10"))
         check("P4 live round rc 0", rc == 0, out[-400:])
         fr = L.fin("open", grade="FALSE_REPORT")
-        check("P4 a fabricated sha16 on an old file -> FALSE_REPORT F1", len([f for f in fr if f.get("check") == "F1"]) == 1, fr)
+        check("P4 a fabricated sha16 on an old file -> FALSE_REPORT F1 (two such lines, two findings)", len([f for f in fr if f.get("check") == "F1"]) == 2, fr)
         check("P4 a claimed path that does not exist is counted, not graded: no FALSE_REPORT F2 (P7)", not [f for f in fr if f.get("check") == "F2"], fr)
-        check("P4 the true line, the missing-path line and the changed-after line raise nothing", len(fr) == 1, fr)
+        check("P4 the true line, the missing-path line and the changed-after line raise nothing", len(fr) == 2, fr)
         lg = [x for x in L.ledger() if x.get("by") == "twin"]
         check("P4 changed after the send is counted, not raised", lg and lg[-1].get("f_changed") == 1, lg[-1:])
         s = L.sends()
@@ -2191,7 +2192,7 @@ def main():
         L.replay(T("10:00"), T("10:10"))
         fr = L.fin("open", grade="FALSE_REPORT")
         check("P4 in a replay F1 is still decided, F2 is undecidable (path read later than the line)",
-              [f.get("check") for f in fr] == ["F1"], fr)
+              [f.get("check") for f in fr] == ["F1", "F1"], fr)
         lg = [x for x in L.ledger() if x.get("by") == "twin"]
         check("P4 ... and the undecidable claim is counted in the ledger", sum(x.get("f_undecided", 0) for x in lg) >= 1, lg)
     finally:
