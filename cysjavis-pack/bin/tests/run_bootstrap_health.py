@@ -134,7 +134,9 @@ _REAL_FOLDER_ENV_VARS = (
     "MGRLOOP_FROZEN_DIR",
     "XDG_STATE_HOME",
 )
+_REAL_FOLDER_ENV_VARS_UPPER = frozenset(k.upper() for k in _REAL_FOLDER_ENV_VARS)
 _WIN_PROFILE_ENV_VARS = ("USERPROFILE", "APPDATA", "LOCALAPPDATA")
+_WIN_PROFILE_ENV_VARS_UPPER = frozenset(k.upper() for k in _WIN_PROFILE_ENV_VARS)
 _INHERITED_REAL_FOLDER_ENV = {}
 
 
@@ -150,37 +152,35 @@ def _path_within(path, root):
 
 def _assert_test_env_fenced(env, *, temp_home=None, allowed=()):
     """Refuse to run when a real-folder env variable survives into a test env."""
-    allow_set = set(allowed or ())
+    allow_upper = {k.upper() for k in (allowed or ())}
     repo_pack_real = os.path.realpath(PACK_DIR)
-    for k in _REAL_FOLDER_ENV_VARS:
-        val = env.get(k)
+    for k, val in env.items():
         if not val:
             continue
-        if k not in allow_set:
+        ku = k.upper()
+        if ku in _REAL_FOLDER_ENV_VARS_UPPER:
+            if ku not in allow_upper:
+                raise Fail(
+                    "test-fence: real-folder env var %s=%r survived into test env"
+                    % (k, val)
+                )
+            # Even if explicitly passed, refuse targeting any inherited parent real folder
+            # (exempting PACK_DIR itself when CYS_PACK_DIR points to the repo pack under test).
+            for inh_k, inh_v in _INHERITED_REAL_FOLDER_ENV.items():
+                if not inh_v:
+                    continue
+                if ku == "CYS_PACK_DIR" and os.path.realpath(val) == repo_pack_real:
+                    continue
+                if _path_within(val, inh_v):
+                    raise Fail(
+                        "test-fence: env var %s=%r targets inherited real folder %s=%r"
+                        % (k, val, inh_k, inh_v)
+                    )
+        elif temp_home and ku in _WIN_PROFILE_ENV_VARS_UPPER and ku not in allow_upper:
             raise Fail(
-                "test-fence: real-folder env var %s=%r survived into test env"
-                % (k, val)
+                "test-fence: Windows profile env var %s=%r survived alongside temp HOME=%r"
+                % (k, val, temp_home)
             )
-        # Even if explicitly passed, refuse targeting any inherited parent real folder
-        # (exempting PACK_DIR itself when CYS_PACK_DIR points to the repo pack under test).
-        for inh_k, inh_v in _INHERITED_REAL_FOLDER_ENV.items():
-            if not inh_v:
-                continue
-            if k == "CYS_PACK_DIR" and os.path.realpath(val) == repo_pack_real:
-                continue
-            if _path_within(val, inh_v):
-                raise Fail(
-                    "test-fence: env var %s=%r targets inherited real folder %s=%r"
-                    % (k, val, inh_k, inh_v)
-                )
-    if temp_home:
-        for k in _WIN_PROFILE_ENV_VARS:
-            val = env.get(k)
-            if val and k not in allow_set:
-                raise Fail(
-                    "test-fence: Windows profile env var %s=%r survived alongside temp HOME=%r"
-                    % (k, val, temp_home)
-                )
 
 _GIT_CHECKOUT = None          # _is_git_checkout() 1회 판정 캐시(환경 질의라 런 중 불변)
 
@@ -516,7 +516,7 @@ def _sh_which(cmd, path):
 
 def _base_env(extra=None, drop=()):
     env = dict(os.environ)
-    for k in _REAL_FOLDER_ENV_VARS + (
+    extra_strip_upper = {
         "CYS_SURFACE_ID", "AITERM_SURFACE_ID", "CYS_ROLE", "CYS_LOCK_BACKEND",
         # ★임무 게이트 신호는 러너 환경에서 새어 들어오면 안 된다(검체가 자기 조건을
         #   명시적으로 만든다 — `_rb_sandbox(mission=...)`).
@@ -532,11 +532,14 @@ def _base_env(extra=None, drop=()):
         # ★(U11 · 0.14.41) ④′ 부하 재확인 예산 손잡이 — 줄이기만 되는 롤백 스위치다(0=종전
         #   1회). 운영자 셸에 남아 있으면 부트를 모는 검체가 **재확인이 꺼진 제품**을 잰다.
         "CYS_BOOT_RESOURCE_RECHECK_TOTAL_S", "CYS_BOOT_RESOURCE_RECHECK_INTERVAL_S",
-    ):
-        env.pop(k, None)
-    if extra and extra.get("HOME"):
-        for k in _WIN_PROFILE_ENV_VARS:
+    } | _REAL_FOLDER_ENV_VARS_UPPER
+    for k in list(env):
+        if k.upper() in extra_strip_upper:
             env.pop(k, None)
+    if extra and extra.get("HOME"):
+        for k in list(env):
+            if k.upper() in _WIN_PROFILE_ENV_VARS_UPPER:
+                env.pop(k, None)
     for k in drop:
         env.pop(k, None)
     if extra:
@@ -10709,9 +10712,13 @@ class _env_patch:
         self.saved = {}
 
     def __enter__(self):
-        strip_keys = [k for k in _REAL_FOLDER_ENV_VARS if k not in self.kw]
+        kw_upper = {k.upper() for k in self.kw}
+        strip_keys = [k for k in list(os.environ) if k.upper() in _REAL_FOLDER_ENV_VARS_UPPER and k.upper() not in kw_upper]
         if self.kw.get("HOME"):
-            strip_keys.extend(k for k in _WIN_PROFILE_ENV_VARS if k not in self.kw)
+            strip_keys.extend(
+                k for k in list(os.environ)
+                if k.upper() in _WIN_PROFILE_ENV_VARS_UPPER and k.upper() not in kw_upper
+            )
         for k in strip_keys:
             self.saved[k] = os.environ.get(k)
             os.environ.pop(k, None)
@@ -11361,6 +11368,130 @@ def h_seed_capgate_1():
              "계측 타당성 실패: 구 preflight 가 이미 표식을 기록한다")
         calib += " · 구 preflight 표식 부재 확인"
     return " · ".join(notes) + " · 계측검증=%s" % calib
+
+
+@specimen("H-TEST-FENCE", "W3",
+          "temp HOME test fence: inherited real-folder env vars never leak or write",
+          ["Q8-TESTFENCE"])
+def h_test_fence():
+    """Q8-TESTFENCE: verify that inherited CYS_ACCOUNT_DIR / CLAUDE_CONFIG_DIR and all S0
+    real-folder vars are stripped by _base_env / _env_patch / main, that H-SEED-CAPGATE-1
+    writes nothing to a watched scratch folder, and that planted writes/leaks fail the suite."""
+    me = os.path.abspath(__file__)
+
+    def _snap(root):
+        out = {}
+        for dp, dns, fns in os.walk(root):
+            dns.sort()
+            for fn in sorted(fns):
+                p = os.path.join(dp, fn)
+                with open(p, "rb") as f:
+                    out[os.path.relpath(p, root)] = hashlib.sha256(f.read()).hexdigest()
+        return out
+
+    notes = []
+    # (a) _base_env drops all S0 real-folder vars (including mixed-case)
+    with tempfile.TemporaryDirectory(prefix="q8-fence-a-") as td:
+        saved = {}
+        probe_keys = list(_REAL_FOLDER_ENV_VARS) + ["cys_account_dir"]
+        try:
+            for k in probe_keys:
+                saved[k] = os.environ.get(k)
+                os.environ[k] = os.path.join(td, k.lower())
+            env = _base_env()
+            leaked = [k for k in probe_keys if k in env]
+            need(not leaked, "_base_env leaked real-folder vars: %r" % (leaked,))
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        # Direct guard refusal (uppercase + mixed-case)
+        for bad_k in ("CYS_ACCOUNT_DIR", "cys_account_dir"):
+            refused = False
+            try:
+                _assert_test_env_fenced(
+                    {"HOME": os.path.join(td, "home"), bad_k: os.path.join(td, "outside")},
+                    temp_home=os.path.join(td, "home"),
+                )
+            except Fail:
+                refused = True
+            need(refused, "_assert_test_env_fenced did not refuse %s" % bad_k)
+    notes.append("_base_env+guard(case-insensitive)")
+
+    # (b) Watched folder untouched by H-SEED-CAPGATE-1 + planted-write controls (direct, symlink, post-leak)
+    with tempfile.TemporaryDirectory(prefix="q8-fence-b-") as td:
+        watched = os.path.join(td, "watched")
+        acct = os.path.join(watched, "account")
+        ccd = os.path.join(watched, "claude")
+        os.makedirs(acct, exist_ok=True)
+        os.makedirs(ccd, exist_ok=True)
+        _w(os.path.join(acct, "settings.json"), '{"sentinel": "real-account"}\n', 0o644)
+        _w(os.path.join(ccd, "settings.json"), '{"sentinel": "real-claude"}\n', 0o644)
+        link_acct = os.path.join(td, "acct-link")
+        if hasattr(os, "symlink"):
+            try:
+                os.symlink(acct, link_acct)
+            except OSError:
+                link_acct = None
+        else:
+            link_acct = None
+        before = _snap(watched)
+
+        child_env = _base_env()
+        child_env["CYS_ACCOUNT_DIR"] = acct
+        child_env["CLAUDE_CONFIG_DIR"] = ccd
+        r = _run([PY, me, "--json", "--only", "H-SEED-CAPGATE-1"], env=child_env, timeout=120)
+        after = _snap(watched)
+        need(before == after, "watched folder modified by H-SEED-CAPGATE-1: before=%r after=%r" % (before, after))
+        need(r.returncode == 0, "H-SEED-CAPGATE-1 failed under watched env: rc=%d err=%s" % (r.returncode, r.stderr[-300:]))
+        notes.append("H-SEED-CAPGATE-1 watched untouched")
+
+        # Planted write via _env_patch (direct + symlink) must fail suite and leave watched untouched
+        probe_write = (
+            "import importlib.util, os, sys, tempfile\n"
+            "spec = importlib.util.spec_from_file_location('rbh', sys.argv[1])\n"
+            "mod = importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(mod)\n"
+            "target = sys.argv[2]\n"
+            "def _planted():\n"
+            "    with tempfile.TemporaryDirectory() as t:\n"
+            "        with mod._env_patch(HOME=t, CYS_PACK_DIR=t, CYS_ACCOUNT_DIR=target):\n"
+            "            with open(os.path.join(target, 'settings.json'), 'w') as f:\n"
+            "                f.write('{\"pwned\": true}\\n')\n"
+            "    return 'planted'\n"
+            "mod._REG.append(('H-PLANTED-Q8', 'W1a', 'planted write', ['Q8'], _planted))\n"
+            "sys.argv = ['rbh', '--json', '--only', 'H-PLANTED-Q8']\n"
+            "sys.exit(mod.main())\n"
+        )
+        targets = [("direct", acct)] + ([("symlink", link_acct)] if link_acct else [])
+        for label, tgt in targets:
+            rp = _run([PY, "-c", probe_write, me, tgt], env=child_env, timeout=60)
+            need(rp.returncode == 1, "planted(%s) did not fail suite: rc=%d" % (label, rp.returncode))
+            need(_snap(watched) == before, "planted(%s) modified watched folder" % label)
+
+        # Planted post-specimen os.environ leak must fail suite
+        probe_leak = (
+            "import importlib.util, os, sys\n"
+            "spec = importlib.util.spec_from_file_location('rbh', sys.argv[1])\n"
+            "mod = importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(mod)\n"
+            "def _planted_leak():\n"
+            "    os.environ['CYS_ACCOUNT_DIR'] = sys.argv[2]\n"
+            "    return 'leaked'\n"
+            "mod._REG.append(('H-PLANTED-LEAK', 'W1a', 'planted leak', ['Q8'], _planted_leak))\n"
+            "sys.argv = ['rbh', '--json', '--only', 'H-PLANTED-LEAK']\n"
+            "sys.exit(mod.main())\n"
+        )
+        rl = _run([PY, "-c", probe_leak, me, acct], env=child_env, timeout=60)
+        need(rl.returncode == 1, "planted post-specimen env leak did not fail suite: rc=%d" % rl.returncode)
+
+        # Oracle calibration: direct write changes snapshot hash
+        _w(os.path.join(acct, "settings.json"), '{"sentinel": "mutated"}\n', 0o644)
+        need(_snap(watched) != before, "snapshot oracle failed to detect a direct write")
+        notes.append("planted-write+symlink+post-leak controls PASS")
+    return " · ".join(notes)
 
 
 @specimen("H-SEED-3", "W3", "settings.json 없는 프로필 디렉터리 → 후보화·생성 등록", ["G7"])
@@ -17090,9 +17221,9 @@ def main(argv=None):
             _out_fd = None
     _saved_real_env = {}
     _INHERITED_REAL_FOLDER_ENV.clear()
-    for _rk in _REAL_FOLDER_ENV_VARS:
-        _rv = os.environ.get(_rk)
-        if _rv is not None:
+    for _rk in list(os.environ):
+        if _rk.upper() in _REAL_FOLDER_ENV_VARS_UPPER:
+            _rv = os.environ.get(_rk)
             _saved_real_env[_rk] = _rv
             if _rv:
                 _INHERITED_REAL_FOLDER_ENV[_rk] = _rv
@@ -17141,8 +17272,9 @@ def main(argv=None):
                 row["reason"] = "검체 크래시 %s: %s" % (type(e).__name__, e)
                 row["fail_kind"] = "crash"
             finally:
-                for _rk in _REAL_FOLDER_ENV_VARS:
-                    os.environ.pop(_rk, None)
+                for _rk in list(os.environ):
+                    if _rk.upper() in _REAL_FOLDER_ENV_VARS_UPPER:
+                        os.environ.pop(_rk, None)
             # B-344 R4: what the specimen stored for its row arrives on every branch above, the crash one included.
             ev = _SPECIMEN_EVIDENCE.pop(sid, None)
             if ev is not None:
