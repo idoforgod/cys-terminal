@@ -36440,6 +36440,53 @@ mod tests {
         assert_eq!(pin("env -C /srv/claude claude --x --model opus"), "env -C /srv/claude claude --model claude-haiku-5-5 --x");
     }
 
+    #[test]
+    fn p15_s2_model_rewrite_stays_with_the_invoked_program() {
+        let pin = "--model claude-haiku-5-5";
+        let cases = [
+            (
+                "env -u claude -- claude --model opus --verbose",
+                format!("env -u claude -- claude {pin} --verbose"),
+            ),
+            (
+                "claude --model opus; note --model label",
+                format!("claude {pin}; note --model label"),
+            ),
+            (
+                "FOO=1 env -u claude -- claude --model=opus",
+                format!("FOO=1 env -u claude -- claude {pin}"),
+            ),
+        ];
+        for (original, wanted) in cases {
+            assert_eq!(pin_cso_model(original, "cso-2", "claude", false), wanted, "{original}");
+        }
+    }
+
+    #[test]
+    fn p15_s4_disk_role_args_keep_env_wrapper_operands() {
+        let doc = json!({
+            "claude": {"cmd": "env -u claude -- claude --model=opus"},
+            "codex": {"cmd": "env -u OLD -- codex --yolo"},
+            "_role_args": {
+                "cso-2": {"claude": "--model wrong --effort high"},
+                "worker-2": {"codex": "--search"}
+            }
+        });
+        let want = [
+            "env -u claude -- claude --model claude-haiku-5-5 --effort high",
+            "env -u OLD -- codex --search --yolo",
+            "env -u claude -- claude --model=opus",
+        ];
+        let got = p15_with_agents(&doc, |build| [
+            build("cso-2", "claude"),
+            build("worker-2", "codex"),
+            build("reviewer-codex", "claude"),
+        ]);
+        for (actual, expected) in got.iter().zip(want) {
+            assert_eq!(actual.as_deref(), Ok(expected));
+        }
+    }
+
     /// P15: edges of the word judge - a `--` ends the options for both readers, a missing value takes neither an operator nor
     /// the next option, and on Windows alone a path's `\` counts as a plain word of the role table.
     #[test]
