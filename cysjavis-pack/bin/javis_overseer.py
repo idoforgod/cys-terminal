@@ -1310,7 +1310,7 @@ def claim_verdicts(body, t, record=None, roots=None, variables=None):
                 for q in listing(os.path.dirname(p)):
                     add(q, "beside the named file %s" % tk)
     want = [tok for _, tok in toks]
-    named_hit, else_hit = {}, {}        # token -> [(file, how)]
+    named_hit, part_hit, else_hit = {}, {}, {}        # token -> [(file, how)]; full-file vs part kept distinct (P7-FIX1 M1)
     for p, why in cands:
         h = sha256_file(p, budget)
         if not h:
@@ -1324,7 +1324,7 @@ def claim_verdicts(body, t, record=None, roots=None, variables=None):
             if not rest:
                 break
             for w, how in claim_part_hashes(p, rest).items():
-                named_hit.setdefault(w, []).append((p, how))
+                part_hit.setdefault(w, []).append((p, how))
     clauses = [(m.start(), m.end()) for m in re.finditer(r"(?s).+?(?:[.;](?=\s)|\n|$)", body)]
     # binding entries: a named existing file (all its resolutions), or a cloud-managed path (never looked at)
     ents = [(p0, p1, tk, [p for p in ex if os.path.isfile(p)], cloud) for p0, p1, tk, ex, cloud in named]
@@ -1345,6 +1345,9 @@ def claim_verdicts(body, t, record=None, roots=None, variables=None):
 
     def carries(tok, ent):
         return ent is not None and any(p == q for p, _ in named_hit.get(tok, []) for q in ent[3])
+
+    def carries_part(tok, ent):
+        return ent is not None and any(p == q for p, _ in part_hit.get(tok, []) for q in ent[3])
 
     # (b) a clause with two or more named files and two or more hashes: VERIFIED only under ONE consistent reading of the order
     reading = {}
@@ -1375,18 +1378,28 @@ def claim_verdicts(body, t, record=None, roots=None, variables=None):
         fh = sha256_file(f, budget) if f else None
         as_it_was = fh is not None and fh[1] <= t + 2
         nh = named_hit.get(tok, [])
+        ph = part_hit.get(tok, [])
         if bound is not None and bound[4]:
             out[tok] = ("NO_VERDICT", "not checked: cloud-managed path", "cloud")
-            continue
-        own = carries(tok, bound)
-        if own and rd != "?":
-            out[tok] = ("VERIFIED", next(how for p, how in nh if p in fs), "match")
             continue
         pre = body[max(0, pos - 48):pos]
         stripped = pre.rstrip("`'\"([ :=")
         hw = CLAIM_HASH_WORD.search(stripped)
         qual = stripped[:hw.start()] if hw else stripped
-        other = CLAIM_NOT_CURRENT.search(qual + " sha") or CLAIM_PART_WORD.search(qual + " sha")
+        part_named = bool(CLAIM_PART_WORD.search(qual + " sha"))
+        other = bool(CLAIM_NOT_CURRENT.search(qual + " sha")) or part_named
+        own = carries(tok, bound)
+        if own and rd != "?":
+            out[tok] = ("VERIFIED", next(how for p, how in nh if p in fs), "match")
+            continue
+        own_part = carries_part(tok, bound)
+        if own_part and rd != "?":
+            how_part = next(how for p, how in ph if p in fs)
+            if part_named:
+                out[tok] = ("VERIFIED", how_part, "match")
+            else:
+                out[tok] = ("NO_VERDICT", "only a part of %s matches (%s); whole-file claim is not verified" % (f, how_part), "undecided")
+            continue
         single = len(fs) == 1                                   # (c) a name that resolves to two copies is never alarmed
         firm = single and tight and as_it_was and not other     # written right after the file, and the file is as it was at the send
         lab = "sha16" if len(tok) == 16 else "sha256"
