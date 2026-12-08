@@ -271,6 +271,27 @@ class TestBootstrapHealthFence(unittest.TestCase):
         self.assertEqual(payload["summary"]["verdict"], "GREEN")
         self.assertEqual(payload["summary"]["pass"], 4)
 
+    def test_r1_mixed_case_real_folder_var_blocked(self):
+        """R1 adversarial: mixed-case env var (e.g. cys_account_dir) must be stripped and refused."""
+        mod = load_runner_module()
+        with tempfile.TemporaryDirectory(prefix="q8-r1-case-") as td:
+            outside = os.path.join(td, "outside-acct")
+            saved = os.environ.get("cys_account_dir")
+            try:
+                os.environ["cys_account_dir"] = outside
+                env = mod._base_env()
+                self.assertNotIn("cys_account_dir", env, "_base_env leaked lowercase cys_account_dir")
+                with self.assertRaises(mod.Fail):
+                    mod._assert_test_env_fenced(
+                        {"HOME": os.path.join(td, "home"), "cys_account_dir": outside},
+                        temp_home=os.path.join(td, "home"),
+                    )
+            finally:
+                if saved is None:
+                    os.environ.pop("cys_account_dir", None)
+                else:
+                    os.environ["cys_account_dir"] = saved
+
 
 if __name__ == "__main__":
     unittest.main()
