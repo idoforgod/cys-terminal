@@ -1731,6 +1731,44 @@ def b19_tgt_read_tail():
         shutil.rmtree(td, ignore_errors=True)
 
 
+def real_home_p7():
+    import pwd
+    return pwd.getpwuid(os.getuid()).pw_dir
+
+
+def p7_alias_end_to_end():
+    # the round hands the sending command's variable assignments to the claim check: E=<dir>; cys send ... (line: E/a.md)
+    L = Lane()
+    try:
+        ev_dir = os.path.join(L.pack, "round", "_evidence", "AL")
+        os.makedirs(ev_dir)
+        with open(os.path.join(ev_dir, "a.md"), "w") as fh:
+            fh.write("alias body\n")
+        os.utime(os.path.join(ev_dir, "a.md"), (T("09:00"), T("09:00")))
+        L.active("master", T("09:00"), T("10:20"), step=120)
+        L.active("worker-2", T("09:00"), T("10:20"), step=120)
+
+        def send_with(t, body, pre):
+            L.n += 1
+            p = os.path.join(L.msgs, "m%d.txt" % L.n)
+            with open(p, "w", encoding="utf-8") as fh:
+                fh.write(body)
+            os.utime(p, (t - 1, t - 1))
+            L.bash("worker-2", t, "%s cys --socket %s send --queued --to master --file %s" % (pre, L.sock, p))
+        send_with(T("10:05"), "[worker-2 -> head] AL DONE (wrong hash): E/a.md sha16 0123456789abcdef", "E=%s;" % ev_dir)
+        send_with(T("10:05:10"), "[worker-2 -> head] AL DONE (true): E/a.md sha16 %s" % h16("alias body\n"), "E=%s;" % ev_dir)
+        send_with(T("10:05:20"), "[worker-2 -> head] AL DONE (no variable set): E/a.md sha16 0123456789abcdef", "")
+        rc, out = L.run("round", now=T("10:10"))
+        check("P7 alias round: live round rc 0", rc == 0, out[-400:])
+        fr = L.fin("open", grade="FALSE_REPORT")
+        check("P7 alias round: the wrong hash on E/a.md (E set by the sending command) is ONE F1; the true line and the line with no variable raise none",
+              len([f for f in fr if f.get("check") == "F1"]) == 1 and len(fr) == 1, fr)
+        lg = [x for x in L.ledger() if x.get("by") == "twin"]
+        check("P7 alias round: the true line is counted as matched", lg and lg[-1].get("f_match") == 1, lg[-1:])
+    finally:
+        L.close()
+
+
 def p7_claimcheck():
     # P7 (0.15.5, CEO request A2437): check_claims binds each quoted hash by item5/claimcheck.py's verdicts instead of pairing
     # a sha16 with the nearest path before it. One verdict per hash: VERIFIED / FOUND_ELSEWHERE / ALARM / NO_VERDICT; only an
@@ -1768,6 +1806,12 @@ def p7_claimcheck():
             try:
                 return {k: v[0] for k, v in m.claim_verdicts("[w -> head] " + body, T("10:05")).items()}
             except Exception as e:
+                return repr(e)
+
+        def verd_vars(body, variables):
+            try:
+                return m.claim_verdicts("[w -> head] done: " + body, T("10:05"), None, None, variables)
+            except Exception as e:      # RED: an exception is a failed case
                 return repr(e)
 
         A_TXT, B_TXT = "alpha body\n", "beta body\n"
@@ -1809,6 +1853,26 @@ def p7_claimcheck():
         out, st = run(body)
         check("P7 (b) hash before its path, swapped: never VERIFIED, never an alarm (pairing ambiguous -> NO_VERDICT)",
               verd(body) == {hb: "NO_VERDICT", ha: "NO_VERDICT"} and out == [] and st["f_match"] == 0, (verd(body), out, st))
+
+        # (b) a hash no named file carries must not make the pairing of the OTHER hashes ambiguous (benchmark C0102: three
+        # files, three hashes, one of them stale: the two readings of the order disagree only about the stale one)
+        STALE = h16("a stale value\n")
+        body = "done: %s sha16 %s, %s sha16 %s" % (a, ha, b, STALE)
+        out, st = run(body)
+        check("P7 (b) one true pair and one hash that NO named file carries: the true one is VERIFIED, the stale one is an ALARM",
+              verd(body) == {ha: "VERIFIED", STALE: "ALARM"} and isinstance(out, list) and [c for c, _ in out] == ["F1"], (verd(body), out, st))
+
+        # shell variables of the sending command: the line writes E/a.md, the command set E=<dir>
+        vv = verd_vars("E/a.md sha16 %s" % ha, {"E": os.path.dirname(a)})
+        check("P7 alias: a name under a variable the sending command set (E=<dir>, line says E/a.md) is VERIFIED",
+              isinstance(vv, dict) and vv.get(ha, ("",))[0] == "VERIFIED", vv)
+        vv = verd_vars("E/a.md sha16 %s" % hb, {"E": os.path.dirname(a)})
+        check("P7 alias: the same name with the hash of another file, written right after it, is an ALARM",
+              isinstance(vv, dict) and vv.get(hb, ("",))[0] == "ALARM", vv)
+        with CloudSpy([home, real_home_p7()], follow_block=[os.path.join(home, "Desktop")]) as spy:
+            vv = verd_vars("S8fix.md sha16 %s" % ha, {"D": os.path.join(home, "Desktop", "x")})
+        check("P7 alias: a bare name beside a variable folder under a cloud root is NO_VERDICT (cloud) and nothing there is touched",
+              not spy.touched and isinstance(vv, dict) and vv.get(ha, ("", "", ""))[::2] == ("NO_VERDICT", "cloud"), (spy.touched, vv))
 
         # (c) a short relative name that resolves to more than one copy
         PR = "pr copy\n"
@@ -2552,6 +2616,7 @@ def main():
     safeio_fix1_close()
     refl_f7_base_lane()
     p7_claimcheck()
+    p7_alias_end_to_end()
 
     if FAILS:
         print("FAILED %d: %s" % (len(FAILS), ", ".join(FAILS)))
