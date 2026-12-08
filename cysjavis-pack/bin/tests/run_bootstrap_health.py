@@ -93,14 +93,31 @@ HOOKS_DIR = os.path.join(PACK_DIR, "hooks")
 REPO_DIR = os.path.dirname(PACK_DIR)          # 레포 체크아웃일 때만 유효(배포 팩은 무의미)
 
 # ── Q8-TESTFENCE: real-folder environment isolation fence ─────────────────────
+# Derive pack-dir override aliases directly from the product's single canonical
+# lookup tuple: cysjavis-pack/bin/javis_bootstrap.py `PACK_DIR_ENV_KEYS` (L185).
+def _load_product_pack_env_keys():
+    bp = os.path.join(BIN_DIR, "javis_bootstrap.py")
+    if os.path.isfile(bp):
+        with open(bp, encoding="utf-8") as _f:
+            _tree = ast.parse(_f.read(), filename=bp)
+        for _n in _tree.body:
+            if isinstance(_n, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id == "PACK_DIR_ENV_KEYS" for t in _n.targets
+            ):
+                _vals = tuple(ast.literal_eval(_n.value))
+                if _vals:
+                    return _vals
+    return ("CYS_PACK_DIR", "JAVIS_PACK_DIR", "AITERM_PACK_DIR", "AITERM_JARVIS_DIR")
+
+
+_PRODUCT_PACK_ENV_KEYS = _load_product_pack_env_keys()
 # Every product override variable that can redirect code under test to a real
-# user/lane folder, config, state dir, or daemon socket (measured in S0).
-_REAL_FOLDER_ENV_VARS = (
+# user/lane folder, config, state dir, or daemon socket (measured in S0 + derived aliases).
+_REAL_FOLDER_ENV_VARS = tuple(dict.fromkeys((
     "CYS_ACCOUNT_DIR",
     "CLAUDE_CONFIG_DIR",
     "CYS_CONFIG_DIR",
-    "CYS_PACK_DIR",
-    "JAVIS_PACK_DIR",
+) + _PRODUCT_PACK_ENV_KEYS + (
     "CYS_STATE_DIR",
     "CYS_SOCKET",
     "AITERM_SOCKET",
@@ -133,7 +150,7 @@ _REAL_FOLDER_ENV_VARS = (
     "PHOENIX_DEPT_STATE_ROOT",
     "MGRLOOP_FROZEN_DIR",
     "XDG_STATE_HOME",
-)
+)))
 _REAL_FOLDER_ENV_VARS_UPPER = frozenset(k.upper() for k in _REAL_FOLDER_ENV_VARS)
 _WIN_PROFILE_ENV_VARS = ("USERPROFILE", "APPDATA", "LOCALAPPDATA")
 _WIN_PROFILE_ENV_VARS_UPPER = frozenset(k.upper() for k in _WIN_PROFILE_ENV_VARS)
@@ -148,6 +165,26 @@ def _path_within(path, root):
         return os.path.commonpath([rp, rr]) == rr
     except (ValueError, OSError):
         return False
+
+
+def _probe_save_restore_env(env, probe_keys, td, *, case_fold=None, on_populated=None):
+    """Populate synthetic values into `env` and restore cleanly, folding keys on Windows."""
+    fold = (os.name == "nt") if case_fold is None else case_fold
+    saved = {}
+    try:
+        for k in probe_keys:
+            nk = k.upper() if fold else k
+            if nk not in saved:
+                saved[nk] = (k, env.get(k))
+            env[k] = os.path.join(td, k.lower())
+        if on_populated is not None:
+            on_populated()
+    finally:
+        for _nk, (orig_k, orig_v) in saved.items():
+            if orig_v is None:
+                env.pop(orig_k, None)
+            else:
+                env[orig_k] = orig_v
 
 
 def _assert_test_env_fenced(env, *, temp_home=None, allowed=()):
@@ -1829,7 +1866,8 @@ def _boot_sandbox(tmp, *, cys_extra="", check_exit=0):
     _w(os.path.join(pack, "bin", "javis_preflight.py"), "import sys; sys.exit(0)\n", 0o644)
     _w(os.path.join(pack, "bin", "javis_orchestra.py"),
        "import sys; sys.exit(%d)\n" % check_exit, 0o644)
-    env = _base_env({"HOME": home, "PATH": bindir + os.pathsep + os.environ.get("PATH", ""),
+    env = _base_env({"HOME": home, "CYS_PACK_DIR": pack,
+                     "PATH": bindir + os.pathsep + os.environ.get("PATH", ""),
                      "CYS_SURFACE_ID": "7", "CYS_BOOT_CHECK_RETRIES": "1",
                      "CYS_BOOT_CHECK_INTERVAL_S": "0.05"})
     return env, home
@@ -11392,21 +11430,14 @@ def h_test_fence():
     notes = []
     # (a) _base_env drops all S0 real-folder vars (including mixed-case)
     with tempfile.TemporaryDirectory(prefix="q8-fence-a-") as td:
-        saved = {}
         probe_keys = list(_REAL_FOLDER_ENV_VARS) + ["cys_account_dir"]
-        try:
-            for k in probe_keys:
-                saved[k] = os.environ.get(k)
-                os.environ[k] = os.path.join(td, k.lower())
+
+        def _check_base_env_strip():
             env = _base_env()
             leaked = [k for k in probe_keys if k in env]
             need(not leaked, "_base_env leaked real-folder vars: %r" % (leaked,))
-        finally:
-            for k, v in saved.items():
-                if v is None:
-                    os.environ.pop(k, None)
-                else:
-                    os.environ[k] = v
+
+        _probe_save_restore_env(os.environ, probe_keys, td, on_populated=_check_base_env_strip)
         # Direct guard refusal (uppercase + mixed-case)
         for bad_k in ("CYS_ACCOUNT_DIR", "cys_account_dir"):
             refused = False
@@ -11530,22 +11561,7 @@ def h_test_fence():
     win_env = _CaseFoldEnv()
     with tempfile.TemporaryDirectory(prefix="q8-fix1-f2-") as td:
         probe_keys = list(_REAL_FOLDER_ENV_VARS) + ["cys_account_dir"]
-        _probe_env_casefold = globals().get("_probe_save_restore_env")
-        if _probe_env_casefold is not None:
-            _probe_env_casefold(win_env, probe_keys, td, case_fold=True)
-        else:
-            # Mirror current H-TEST-FENCE save/restore loop against Windows case-folding env
-            _wsaved = {}
-            try:
-                for _k in probe_keys:
-                    _wsaved[_k] = win_env.get(_k)
-                    win_env[_k] = os.path.join(td, _k.lower())
-            finally:
-                for _k, _v in _wsaved.items():
-                    if _v is None:
-                        win_env.pop(_k, None)
-                    else:
-                        win_env[_k] = _v
+        _probe_save_restore_env(win_env, probe_keys, td, case_fold=True)
         _assert_test_env_fenced(win_env)
     notes.append("win-casefold save/restore clean")
     return " · ".join(notes)
