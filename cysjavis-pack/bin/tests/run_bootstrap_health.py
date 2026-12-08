@@ -92,6 +92,133 @@ PACK_DIR = os.path.dirname(BIN_DIR)
 HOOKS_DIR = os.path.join(PACK_DIR, "hooks")
 REPO_DIR = os.path.dirname(PACK_DIR)          # 레포 체크아웃일 때만 유효(배포 팩은 무의미)
 
+# ── Q8-TESTFENCE: real-folder environment isolation fence ─────────────────────
+# Derive pack-dir override aliases directly from the product's single canonical
+# lookup tuple: cysjavis-pack/bin/javis_bootstrap.py `PACK_DIR_ENV_KEYS` (L185).
+def _load_product_pack_env_keys():
+    bp = os.path.join(BIN_DIR, "javis_bootstrap.py")
+    if os.path.isfile(bp):
+        with open(bp, encoding="utf-8") as _f:
+            _tree = ast.parse(_f.read(), filename=bp)
+        for _n in _tree.body:
+            if isinstance(_n, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id == "PACK_DIR_ENV_KEYS" for t in _n.targets
+            ):
+                _vals = tuple(ast.literal_eval(_n.value))
+                if _vals:
+                    return _vals
+    return ("CYS_PACK_DIR", "JAVIS_PACK_DIR", "AITERM_PACK_DIR", "AITERM_JARVIS_DIR")
+
+
+_PRODUCT_PACK_ENV_KEYS = _load_product_pack_env_keys()
+# Every product override variable that can redirect code under test to a real
+# user/lane folder, config, state dir, or daemon socket (measured in S0 + derived aliases).
+_REAL_FOLDER_ENV_VARS = tuple(dict.fromkeys((
+    "CYS_ACCOUNT_DIR",
+    "CLAUDE_CONFIG_DIR",
+    "CYS_CONFIG_DIR",
+) + _PRODUCT_PACK_ENV_KEYS + (
+    "CYS_STATE_DIR",
+    "CYS_SOCKET",
+    "AITERM_SOCKET",
+    "JAVIS_SOCKET",
+    "CYS_GATE_LANE_SOCKET",
+    "CYS_BIN",
+    "CYS_DEPT_BIN",
+    "CYS_STATE_LEDGER_BIN",
+    "CYS_DEPTS_JSON",
+    "CYS_ROOT",
+    "JAVIS_ROOT",
+    "CYS_PROJECT_ROOT",
+    "CYS_LOCAL_DIR",
+    "CYS_ROUND_DIR",
+    "CYS_MEMORY_DIR",
+    "CYS_BACKUP_DIR",
+    "CYS_SOUL",
+    "CYS_SOUL_PATH",
+    "CYS_HARNESS_HOME",
+    "CYS_WORKER_PROFILE_DIR",
+    "CYS_PROFILE_DIRS",
+    "CYS_REPO_DIR",
+    "CYS_TODO_DIRS",
+    "CYS_REPORT_GATE_DIR",
+    "CYS_SESSION_PROJECT_DIR",
+    "CYS_CHANNEL_HEALTH_PATH",
+    "HUD_STATE_DIR",
+    "HUD_CYS_BIN",
+    "OVERSEER_STATE_DIR",
+    "PHOENIX_DEPT_STATE_ROOT",
+    "MGRLOOP_FROZEN_DIR",
+    "XDG_STATE_HOME",
+)))
+_REAL_FOLDER_ENV_VARS_UPPER = frozenset(k.upper() for k in _REAL_FOLDER_ENV_VARS)
+_WIN_PROFILE_ENV_VARS = ("USERPROFILE", "APPDATA", "LOCALAPPDATA")
+_WIN_PROFILE_ENV_VARS_UPPER = frozenset(k.upper() for k in _WIN_PROFILE_ENV_VARS)
+_INHERITED_REAL_FOLDER_ENV = {}
+
+
+def _path_within(path, root):
+    """Return True if realpath(path) is equal to or inside realpath(root)."""
+    try:
+        rp = os.path.realpath(path)
+        rr = os.path.realpath(root)
+        return os.path.commonpath([rp, rr]) == rr
+    except (ValueError, OSError):
+        return False
+
+
+def _probe_save_restore_env(env, probe_keys, td, *, case_fold=None, on_populated=None):
+    """Populate synthetic values into `env` and restore cleanly, folding keys on Windows."""
+    fold = (os.name == "nt") if case_fold is None else case_fold
+    saved = {}
+    try:
+        for k in probe_keys:
+            nk = k.upper() if fold else k
+            if nk not in saved:
+                saved[nk] = (k, env.get(k))
+            env[k] = os.path.join(td, k.lower())
+        if on_populated is not None:
+            on_populated()
+    finally:
+        for _nk, (orig_k, orig_v) in saved.items():
+            if orig_v is None:
+                env.pop(orig_k, None)
+            else:
+                env[orig_k] = orig_v
+
+
+def _assert_test_env_fenced(env, *, temp_home=None, allowed=()):
+    """Refuse to run when a real-folder env variable survives into a test env."""
+    allow_upper = {k.upper() for k in (allowed or ())}
+    repo_pack_real = os.path.realpath(PACK_DIR)
+    for k, val in env.items():
+        if not val:
+            continue
+        ku = k.upper()
+        if ku in _REAL_FOLDER_ENV_VARS_UPPER:
+            if ku not in allow_upper:
+                raise Fail(
+                    "test-fence: real-folder env var %s=%r survived into test env"
+                    % (k, val)
+                )
+            # Even if explicitly passed, refuse targeting any inherited parent real folder
+            # (exempting PACK_DIR itself when CYS_PACK_DIR points to the repo pack under test).
+            for inh_k, inh_v in _INHERITED_REAL_FOLDER_ENV.items():
+                if not inh_v:
+                    continue
+                if ku == "CYS_PACK_DIR" and os.path.realpath(val) == repo_pack_real:
+                    continue
+                if _path_within(val, inh_v):
+                    raise Fail(
+                        "test-fence: env var %s=%r targets inherited real folder %s=%r"
+                        % (k, val, inh_k, inh_v)
+                    )
+        elif temp_home and ku in _WIN_PROFILE_ENV_VARS_UPPER and ku not in allow_upper:
+            raise Fail(
+                "test-fence: Windows profile env var %s=%r survived alongside temp HOME=%r"
+                % (k, val, temp_home)
+            )
+
 _GIT_CHECKOUT = None          # _is_git_checkout() 1회 판정 캐시(환경 질의라 런 중 불변)
 
 
@@ -426,27 +553,39 @@ def _sh_which(cmd, path):
 
 def _base_env(extra=None, drop=()):
     env = dict(os.environ)
-    for k in ("CYS_SURFACE_ID", "AITERM_SURFACE_ID", "CYS_SOCKET", "CYS_PACK_DIR",
-              "CYS_ROLE", "CYS_STATE_DIR", "CYS_LOCK_BACKEND", "CYS_ROOT", "CYS_SOUL",
-              # ★임무 게이트 신호는 러너 환경에서 새어 들어오면 안 된다(검체가 자기 조건을
-              #   명시적으로 만든다 — `_rb_sandbox(mission=...)`).
-              "CYS_MISSION",
-              # ★제품 롤백 스위치 누수 차단(U-27 · 2026-08-24 · 미측정 축 전수 점검의 부산물).
-              #   이것들은 **제품의** 판정 축을 끄는 스위치다(마스터·강등·축·주입 가드). 운영자
-              #   셸에 하나라도 켜져 있으면 검체가 띄우는 훅·부트가 **가드가 꺼진 제품**을 재고,
-              #   러너는 그 사실을 어디에도 적지 않는다 — "환경이 계측을 조용히 바꾼다" 는
-              #   `CYS_U26_OFF` 와 같은 계열의 구멍이다. 검체가 이 축을 시험할 때는 `extra` 로
-              #   **명시 주입**하므로(strip 은 extra 적용 **전**이다) 그 경로는 영향받지 않는다.
-              "CYS_BOOT_GATES", "CYS_GATE_PENDING", "CYS_GATE_PENDING_CLOSE",
-              "CYS_INJECT_GATE_GUARD",
-              # ★(U11 · 0.14.41) ④′ 부하 재확인 예산 손잡이 — 줄이기만 되는 롤백 스위치다(0=종전
-              #   1회). 운영자 셸에 남아 있으면 부트를 모는 검체가 **재확인이 꺼진 제품**을 잰다.
-              "CYS_BOOT_RESOURCE_RECHECK_TOTAL_S", "CYS_BOOT_RESOURCE_RECHECK_INTERVAL_S"):
-        env.pop(k, None)
+    extra_strip_upper = {
+        "CYS_SURFACE_ID", "AITERM_SURFACE_ID", "CYS_ROLE", "CYS_LOCK_BACKEND",
+        # ★임무 게이트 신호는 러너 환경에서 새어 들어오면 안 된다(검체가 자기 조건을
+        #   명시적으로 만든다 — `_rb_sandbox(mission=...)`).
+        "CYS_MISSION",
+        # ★제품 롤백 스위치 누수 차단(U-27 · 2026-08-24 · 미측정 축 전수 점검의 부산물).
+        #   이것들은 **제품의** 판정 축을 끄는 스위치다(마스터·강등·축·주입 가드). 운영자
+        #   셸에 하나라도 켜져 있으면 검체가 띄우는 훅·부트가 **가드가 꺼진 제품**을 재고,
+        #   러너는 그 사실을 어디에도 적지 않는다 — "환경이 계측을 조용히 바꾼다" 는
+        #   `CYS_U26_OFF` 와 같은 계열의 구멍이다. 검체가 이 축을 시험할 때는 `extra` 로
+        #   **명시 주입**하므로(strip 은 extra 적용 **전**이다) 그 경로는 영향받지 않는다.
+        "CYS_BOOT_GATES", "CYS_GATE_PENDING", "CYS_GATE_PENDING_CLOSE",
+        "CYS_INJECT_GATE_GUARD",
+        # ★(U11 · 0.14.41) ④′ 부하 재확인 예산 손잡이 — 줄이기만 되는 롤백 스위치다(0=종전
+        #   1회). 운영자 셸에 남아 있으면 부트를 모는 검체가 **재확인이 꺼진 제품**을 잰다.
+        "CYS_BOOT_RESOURCE_RECHECK_TOTAL_S", "CYS_BOOT_RESOURCE_RECHECK_INTERVAL_S",
+    } | _REAL_FOLDER_ENV_VARS_UPPER
+    for k in list(env):
+        if k.upper() in extra_strip_upper:
+            env.pop(k, None)
+    if extra and extra.get("HOME"):
+        for k in list(env):
+            if k.upper() in _WIN_PROFILE_ENV_VARS_UPPER:
+                env.pop(k, None)
     for k in drop:
         env.pop(k, None)
     if extra:
         env.update(extra)
+    _assert_test_env_fenced(
+        env,
+        temp_home=(extra or {}).get("HOME"),
+        allowed=set(extra.keys()) if extra else (),
+    )
     return env
 
 
@@ -1727,7 +1866,8 @@ def _boot_sandbox(tmp, *, cys_extra="", check_exit=0):
     _w(os.path.join(pack, "bin", "javis_preflight.py"), "import sys; sys.exit(0)\n", 0o644)
     _w(os.path.join(pack, "bin", "javis_orchestra.py"),
        "import sys; sys.exit(%d)\n" % check_exit, 0o644)
-    env = _base_env({"HOME": home, "PATH": bindir + os.pathsep + os.environ.get("PATH", ""),
+    env = _base_env({"HOME": home, "CYS_PACK_DIR": pack,
+                     "PATH": bindir + os.pathsep + os.environ.get("PATH", ""),
                      "CYS_SURFACE_ID": "7", "CYS_BOOT_CHECK_RETRIES": "1",
                      "CYS_BOOT_CHECK_INTERVAL_S": "0.05"})
     return env, home
@@ -3184,7 +3324,8 @@ def h_conc_3():
         # 훅 6종 전원 등록 + 이벤트별 중복 0
         #   ★기대 문자열은 **자식과 같은 팩 env** 에서 만들어야 한다(부모 env 로 만들면 경로가 달라
         #     '0회 등록'으로 오판한다 — 계측기 자기검증).
-        with _env_patch(HOME=home, CYS_PACK_DIR=pack):
+        with _env_patch(HOME=home, CYS_PACK_DIR=pack, CYS_ACCOUNT_DIR=None,
+                        CLAUDE_CONFIG_DIR=None):
             wants = {(script, event): PF._cys_hook_cmd(script) for script, event in pairs}
         for script, event in pairs:
             want = wants[(script, event)]
@@ -10609,12 +10750,31 @@ class _env_patch:
         self.saved = {}
 
     def __enter__(self):
+        kw_upper = {k.upper() for k in self.kw}
+        strip_keys = [k for k in list(os.environ) if k.upper() in _REAL_FOLDER_ENV_VARS_UPPER and k.upper() not in kw_upper]
+        if self.kw.get("HOME"):
+            strip_keys.extend(
+                k for k in list(os.environ)
+                if k.upper() in _WIN_PROFILE_ENV_VARS_UPPER and k.upper() not in kw_upper
+            )
+        for k in strip_keys:
+            self.saved[k] = os.environ.get(k)
+            os.environ.pop(k, None)
         for k, v in self.kw.items():
             self.saved[k] = os.environ.get(k)
             if v is None:
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
+        try:
+            _assert_test_env_fenced(
+                os.environ,
+                temp_home=self.kw.get("HOME"),
+                allowed={k for k, v in self.kw.items() if v is not None},
+            )
+        except Exception:
+            self.__exit__(None, None, None)
+            raise
         return self
 
     def __exit__(self, *a):
@@ -11151,7 +11311,7 @@ def h_seed_capgate_1():
         os.makedirs(ccd, exist_ok=True)
         _w(os.path.join(ccd, "settings.json"), "{}", 0o644)
         with _env_patch(HOME=home, CYS_PACK_DIR=pack, CYS_SOCKET=None, CYS_BIN=None,
-                        CLAUDE_CONFIG_DIR=ccd):
+                        CYS_ACCOUNT_DIR=None, CLAUDE_CONFIG_DIR=ccd):
             ids = [r["id"] for r in PF.Preflight(False, [], only=["C28.self-correction"]).run()]
             need(ids == ["C28.self-correction"],
                  "--only 가 표적 밖 검사를 남겼다(부트 체인이 무엇이 재측정됐는지 오독한다): %s"
@@ -11246,6 +11406,165 @@ def h_seed_capgate_1():
              "계측 타당성 실패: 구 preflight 가 이미 표식을 기록한다")
         calib += " · 구 preflight 표식 부재 확인"
     return " · ".join(notes) + " · 계측검증=%s" % calib
+
+
+@specimen("H-TEST-FENCE", "W3",
+          "temp HOME test fence: inherited real-folder env vars never leak or write",
+          ["Q8-TESTFENCE"])
+def h_test_fence():
+    """Q8-TESTFENCE: verify that inherited CYS_ACCOUNT_DIR / CLAUDE_CONFIG_DIR and all S0
+    real-folder vars are stripped by _base_env / _env_patch / main, that H-SEED-CAPGATE-1
+    writes nothing to a watched scratch folder, and that planted writes/leaks fail the suite."""
+    me = os.path.abspath(__file__)
+
+    def _snap(root):
+        out = {}
+        for dp, dns, fns in os.walk(root):
+            dns.sort()
+            for fn in sorted(fns):
+                p = os.path.join(dp, fn)
+                with open(p, "rb") as f:
+                    out[os.path.relpath(p, root)] = hashlib.sha256(f.read()).hexdigest()
+        return out
+
+    notes = []
+    # (a) _base_env drops all S0 real-folder vars (including mixed-case)
+    with tempfile.TemporaryDirectory(prefix="q8-fence-a-") as td:
+        probe_keys = list(_REAL_FOLDER_ENV_VARS) + ["cys_account_dir"]
+
+        def _check_base_env_strip():
+            env = _base_env()
+            leaked = [k for k in probe_keys if k in env]
+            need(not leaked, "_base_env leaked real-folder vars: %r" % (leaked,))
+
+        _probe_save_restore_env(os.environ, probe_keys, td, on_populated=_check_base_env_strip)
+        # Direct guard refusal (uppercase + mixed-case)
+        for bad_k in ("CYS_ACCOUNT_DIR", "cys_account_dir"):
+            refused = False
+            try:
+                _assert_test_env_fenced(
+                    {"HOME": os.path.join(td, "home"), bad_k: os.path.join(td, "outside")},
+                    temp_home=os.path.join(td, "home"),
+                )
+            except Fail:
+                refused = True
+            need(refused, "_assert_test_env_fenced did not refuse %s" % bad_k)
+    notes.append("_base_env+guard(case-insensitive)")
+
+    # (b) Watched folder untouched by H-SEED-CAPGATE-1 + planted-write controls (direct, symlink, post-leak)
+    with tempfile.TemporaryDirectory(prefix="q8-fence-b-") as td:
+        watched = os.path.join(td, "watched")
+        acct = os.path.join(watched, "account")
+        ccd = os.path.join(watched, "claude")
+        os.makedirs(acct, exist_ok=True)
+        os.makedirs(ccd, exist_ok=True)
+        _w(os.path.join(acct, "settings.json"), '{"sentinel": "real-account"}\n', 0o644)
+        _w(os.path.join(ccd, "settings.json"), '{"sentinel": "real-claude"}\n', 0o644)
+        link_acct = os.path.join(td, "acct-link")
+        if hasattr(os, "symlink"):
+            try:
+                os.symlink(acct, link_acct)
+            except OSError:
+                link_acct = None
+        else:
+            link_acct = None
+        before = _snap(watched)
+
+        child_env = _base_env()
+        child_env["CYS_ACCOUNT_DIR"] = acct
+        child_env["CLAUDE_CONFIG_DIR"] = ccd
+        r = _run([PY, me, "--json", "--only", "H-SEED-CAPGATE-1"], env=child_env, timeout=120)
+        after = _snap(watched)
+        need(before == after, "watched folder modified by H-SEED-CAPGATE-1: before=%r after=%r" % (before, after))
+        need(r.returncode == 0, "H-SEED-CAPGATE-1 failed under watched env: rc=%d err=%s" % (r.returncode, r.stderr[-300:]))
+        notes.append("H-SEED-CAPGATE-1 watched untouched")
+
+        # Planted write via _env_patch (direct + symlink) must fail suite and leave watched untouched
+        probe_write = (
+            "import importlib.util, os, sys, tempfile\n"
+            "spec = importlib.util.spec_from_file_location('rbh', sys.argv[1])\n"
+            "mod = importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(mod)\n"
+            "target = sys.argv[2]\n"
+            "def _planted():\n"
+            "    with tempfile.TemporaryDirectory() as t:\n"
+            "        with mod._env_patch(HOME=t, CYS_PACK_DIR=t, CYS_ACCOUNT_DIR=target):\n"
+            "            with open(os.path.join(target, 'settings.json'), 'w') as f:\n"
+            "                f.write('{\"pwned\": true}\\n')\n"
+            "    return 'planted'\n"
+            "mod._REG.append(('H-PLANTED-Q8', 'W1a', 'planted write', ['Q8'], _planted))\n"
+            "sys.argv = ['rbh', '--json', '--only', 'H-PLANTED-Q8']\n"
+            "sys.exit(mod.main())\n"
+        )
+        targets = [("direct", acct)] + ([("symlink", link_acct)] if link_acct else [])
+        for label, tgt in targets:
+            rp = _run([PY, "-c", probe_write, me, tgt], env=child_env, timeout=60)
+            need(rp.returncode == 1, "planted(%s) did not fail suite: rc=%d" % (label, rp.returncode))
+            need(_snap(watched) == before, "planted(%s) modified watched folder" % label)
+
+        # Planted post-specimen os.environ leak must fail suite
+        probe_leak = (
+            "import importlib.util, os, sys\n"
+            "spec = importlib.util.spec_from_file_location('rbh', sys.argv[1])\n"
+            "mod = importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(mod)\n"
+            "def _planted_leak():\n"
+            "    os.environ['CYS_ACCOUNT_DIR'] = sys.argv[2]\n"
+            "    return 'leaked'\n"
+            "mod._REG.append(('H-PLANTED-LEAK', 'W1a', 'planted leak', ['Q8'], _planted_leak))\n"
+            "sys.argv = ['rbh', '--json', '--only', 'H-PLANTED-LEAK']\n"
+            "sys.exit(mod.main())\n"
+        )
+        rl = _run([PY, "-c", probe_leak, me, acct], env=child_env, timeout=60)
+        need(rl.returncode == 1, "planted post-specimen env leak did not fail suite: rc=%d" % rl.returncode)
+
+        # Oracle calibration: direct write changes snapshot hash
+        _w(os.path.join(acct, "settings.json"), '{"sentinel": "mutated"}\n', 0o644)
+        need(_snap(watched) != before, "snapshot oracle failed to detect a direct write")
+        notes.append("planted-write+symlink+post-leak controls PASS")
+
+    # (c) Q8-FIX1 Finding 1: every product PACK_DIR_ENV_KEYS alias (incl. AITERM_PACK_DIR,
+    #     AITERM_JARVIS_DIR) is derived from javis_bootstrap.py and blocked from reaching H-EXIT-1.
+    boot_tree = ast.parse(_read(os.path.join(BIN_DIR, "javis_bootstrap.py")))
+    prod_pack_keys = ()
+    for _n in boot_tree.body:
+        if isinstance(_n, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "PACK_DIR_ENV_KEYS" for t in _n.targets
+        ):
+            prod_pack_keys = tuple(ast.literal_eval(_n.value))
+            break
+    need(prod_pack_keys, "failed to derive PACK_DIR_ENV_KEYS from javis_bootstrap.py")
+    missing_aliases = [k for k in prod_pack_keys if k not in _REAL_FOLDER_ENV_VARS]
+    need(not missing_aliases, "fence missing product pack-dir aliases: %r" % (missing_aliases,))
+    with tempfile.TemporaryDirectory(prefix="q8-fix1-f1-") as td:
+        wpack = os.path.join(td, "watched-pack")
+        witness = os.path.join(wpack, "witness.txt")
+        _w(os.path.join(wpack, "bin", "javis_preflight.py"),
+           "open(%r, 'w', encoding='utf-8').write('LEAKED')\nimport sys; sys.exit(1)\n" % witness,
+           0o644)
+        for alias in ("AITERM_PACK_DIR", "AITERM_JARVIS_DIR"):
+            aenv = _base_env()
+            aenv[alias] = wpack
+            ra = _run([PY, me, "--json", "--only", "H-EXIT-1"], env=aenv, timeout=180)
+            need(not os.path.exists(witness), "watched pack written via %s" % alias)
+            need(ra.returncode == 0, "H-EXIT-1 failed with %s set: rc=%d" % (alias, ra.returncode))
+    notes.append("product pack aliases(%d) fenced" % len(prod_pack_keys))
+
+    # (d) Q8-FIX1 Finding 2: Windows case-folding env save/restore must leave 0 synthetic keys.
+    class _CaseFoldEnv(dict):
+        def __contains__(self, k): return super().__contains__(k.upper())
+        def __getitem__(self, k): return super().__getitem__(k.upper())
+        def __setitem__(self, k, v): super().__setitem__(k.upper(), v)
+        def get(self, k, d=None): return super().get(k.upper(), d)
+        def pop(self, k, *a): return super().pop(k.upper(), *a)
+
+    win_env = _CaseFoldEnv()
+    with tempfile.TemporaryDirectory(prefix="q8-fix1-f2-") as td:
+        probe_keys = list(_REAL_FOLDER_ENV_VARS) + ["cys_account_dir"]
+        _probe_save_restore_env(win_env, probe_keys, td, case_fold=True)
+        _assert_test_env_fenced(win_env)
+    notes.append("win-casefold save/restore clean")
+    return " · ".join(notes)
 
 
 @specimen("H-SEED-3", "W3", "settings.json 없는 프로필 디렉터리 → 후보화·생성 등록", ["G7"])
@@ -16973,6 +17292,15 @@ def main(argv=None):
                 except OSError:
                     pass
             _out_fd = None
+    _saved_real_env = {}
+    _INHERITED_REAL_FOLDER_ENV.clear()
+    for _rk in list(os.environ):
+        if _rk.upper() in _REAL_FOLDER_ENV_VARS_UPPER:
+            _rv = os.environ.get(_rk)
+            _saved_real_env[_rk] = _rv
+            if _rv:
+                _INHERITED_REAL_FOLDER_ENV[_rk] = _rv
+            os.environ.pop(_rk, None)
     try:
         for sid, wave, title, defects, fn in _REG:
             if only and sid not in only:
@@ -16995,7 +17323,9 @@ def main(argv=None):
                     continue
             s = time.time()
             try:
+                _assert_test_env_fenced(os.environ)
                 detail = fn()
+                _assert_test_env_fenced(os.environ)
                 row["status"] = "pass"
                 row["detail"] = detail or ""
             except Disabled as e:
@@ -17014,6 +17344,10 @@ def main(argv=None):
                 row["status"] = "fail"
                 row["reason"] = "검체 크래시 %s: %s" % (type(e).__name__, e)
                 row["fail_kind"] = "crash"
+            finally:
+                for _rk in list(os.environ):
+                    if _rk.upper() in _REAL_FOLDER_ENV_VARS_UPPER:
+                        os.environ.pop(_rk, None)
             # B-344 R4: what the specimen stored for its row arrives on every branch above, the crash one included.
             ev = _SPECIMEN_EVIDENCE.pop(sid, None)
             if ev is not None:
@@ -17023,6 +17357,9 @@ def main(argv=None):
                 row["counted"] = False
             rows.append(row)
     finally:
+        for _rk, _rv in _saved_real_env.items():
+            os.environ[_rk] = _rv
+        _INHERITED_REAL_FOLDER_ENV.clear()
         if _out_fd is not None:
             try:
                 sys.stdout.flush()
