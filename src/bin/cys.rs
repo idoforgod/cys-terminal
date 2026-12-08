@@ -36440,6 +36440,19 @@ mod tests {
         assert_eq!(pin("env -C /srv/claude claude --x --model opus"), "env -C /srv/claude claude --model claude-haiku-5-5 --x");
     }
 
+    /// P15: edges of the word judge - a `--` ends the options for both readers, a missing value takes neither an operator nor
+    /// the next option, and on Windows alone a path's `\` counts as a plain word of the role table.
+    #[test]
+    fn p15_option_edges_end_at_a_double_dash_and_windows_paths_are_plain() {
+        assert!(!names_model("claude -- --model x", 0, false) && names_model("claude --model x -- y", 0, false));
+        assert_eq!(without_model_options("claude -- --model x", 1, false), "claude -- --model x");
+        assert_eq!(without_model_options("claude --model; true", 1, false), "claude; true");
+        assert_eq!(without_model_options("claude --model --x", 1, false), "claude --x");
+        let doc = json!({"claude": {"cmd": "claude --x"}, "_role_args": {"worker": {"claude": r"--add-dir C:\w"}}});
+        let got = p15_with_agents(&doc, |_| [true, false].map(|windows| role_args_cmd("claude --x", "worker", "claude", windows)));
+        assert_eq!(got, [r"claude --add-dir C:\w --x", "claude --x"]);
+    }
+
     /// ★S1-SUPERVISOR 19b S6 BAR 1, per caller: every launch / relaunch types the command launch_cmd_for built -
     /// launch-agent, in-seat restore, node-recover (all through boot_agent_on_surface), restore-fresh (run_restore ->
     /// run_launch_agent_opts) and the phoenix fallback (`cys launch-agent --role <role>`: pinned in the pack's
