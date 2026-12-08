@@ -92,6 +92,96 @@ PACK_DIR = os.path.dirname(BIN_DIR)
 HOOKS_DIR = os.path.join(PACK_DIR, "hooks")
 REPO_DIR = os.path.dirname(PACK_DIR)          # 레포 체크아웃일 때만 유효(배포 팩은 무의미)
 
+# ── Q8-TESTFENCE: real-folder environment isolation fence ─────────────────────
+# Every product override variable that can redirect code under test to a real
+# user/lane folder, config, state dir, or daemon socket (measured in S0).
+_REAL_FOLDER_ENV_VARS = (
+    "CYS_ACCOUNT_DIR",
+    "CLAUDE_CONFIG_DIR",
+    "CYS_CONFIG_DIR",
+    "CYS_PACK_DIR",
+    "JAVIS_PACK_DIR",
+    "CYS_STATE_DIR",
+    "CYS_SOCKET",
+    "AITERM_SOCKET",
+    "JAVIS_SOCKET",
+    "CYS_GATE_LANE_SOCKET",
+    "CYS_BIN",
+    "CYS_DEPT_BIN",
+    "CYS_STATE_LEDGER_BIN",
+    "CYS_DEPTS_JSON",
+    "CYS_ROOT",
+    "JAVIS_ROOT",
+    "CYS_PROJECT_ROOT",
+    "CYS_LOCAL_DIR",
+    "CYS_ROUND_DIR",
+    "CYS_MEMORY_DIR",
+    "CYS_BACKUP_DIR",
+    "CYS_SOUL",
+    "CYS_SOUL_PATH",
+    "CYS_HARNESS_HOME",
+    "CYS_WORKER_PROFILE_DIR",
+    "CYS_PROFILE_DIRS",
+    "CYS_REPO_DIR",
+    "CYS_TODO_DIRS",
+    "CYS_REPORT_GATE_DIR",
+    "CYS_SESSION_PROJECT_DIR",
+    "CYS_CHANNEL_HEALTH_PATH",
+    "HUD_STATE_DIR",
+    "HUD_CYS_BIN",
+    "OVERSEER_STATE_DIR",
+    "PHOENIX_DEPT_STATE_ROOT",
+    "MGRLOOP_FROZEN_DIR",
+    "XDG_STATE_HOME",
+)
+_WIN_PROFILE_ENV_VARS = ("USERPROFILE", "APPDATA", "LOCALAPPDATA")
+_INHERITED_REAL_FOLDER_ENV = {}
+
+
+def _path_within(path, root):
+    """Return True if realpath(path) is equal to or inside realpath(root)."""
+    try:
+        rp = os.path.realpath(path)
+        rr = os.path.realpath(root)
+        return os.path.commonpath([rp, rr]) == rr
+    except (ValueError, OSError):
+        return False
+
+
+def _assert_test_env_fenced(env, *, temp_home=None, allowed=()):
+    """Refuse to run when a real-folder env variable survives into a test env."""
+    allow_set = set(allowed or ())
+    repo_pack_real = os.path.realpath(PACK_DIR)
+    for k in _REAL_FOLDER_ENV_VARS:
+        val = env.get(k)
+        if not val:
+            continue
+        if k not in allow_set:
+            raise Fail(
+                "test-fence: real-folder env var %s=%r survived into test env"
+                % (k, val)
+            )
+        # Even if explicitly passed, refuse targeting any inherited parent real folder
+        # (exempting PACK_DIR itself when CYS_PACK_DIR points to the repo pack under test).
+        for inh_k, inh_v in _INHERITED_REAL_FOLDER_ENV.items():
+            if not inh_v:
+                continue
+            if k == "CYS_PACK_DIR" and os.path.realpath(val) == repo_pack_real:
+                continue
+            if _path_within(val, inh_v):
+                raise Fail(
+                    "test-fence: env var %s=%r targets inherited real folder %s=%r"
+                    % (k, val, inh_k, inh_v)
+                )
+    if temp_home:
+        for k in _WIN_PROFILE_ENV_VARS:
+            val = env.get(k)
+            if val and k not in allow_set:
+                raise Fail(
+                    "test-fence: Windows profile env var %s=%r survived alongside temp HOME=%r"
+                    % (k, val, temp_home)
+                )
+
 _GIT_CHECKOUT = None          # _is_git_checkout() 1회 판정 캐시(환경 질의라 런 중 불변)
 
 
@@ -426,27 +516,36 @@ def _sh_which(cmd, path):
 
 def _base_env(extra=None, drop=()):
     env = dict(os.environ)
-    for k in ("CYS_SURFACE_ID", "AITERM_SURFACE_ID", "CYS_SOCKET", "CYS_PACK_DIR",
-              "CYS_ROLE", "CYS_STATE_DIR", "CYS_LOCK_BACKEND", "CYS_ROOT", "CYS_SOUL",
-              # ★임무 게이트 신호는 러너 환경에서 새어 들어오면 안 된다(검체가 자기 조건을
-              #   명시적으로 만든다 — `_rb_sandbox(mission=...)`).
-              "CYS_MISSION",
-              # ★제품 롤백 스위치 누수 차단(U-27 · 2026-08-24 · 미측정 축 전수 점검의 부산물).
-              #   이것들은 **제품의** 판정 축을 끄는 스위치다(마스터·강등·축·주입 가드). 운영자
-              #   셸에 하나라도 켜져 있으면 검체가 띄우는 훅·부트가 **가드가 꺼진 제품**을 재고,
-              #   러너는 그 사실을 어디에도 적지 않는다 — "환경이 계측을 조용히 바꾼다" 는
-              #   `CYS_U26_OFF` 와 같은 계열의 구멍이다. 검체가 이 축을 시험할 때는 `extra` 로
-              #   **명시 주입**하므로(strip 은 extra 적용 **전**이다) 그 경로는 영향받지 않는다.
-              "CYS_BOOT_GATES", "CYS_GATE_PENDING", "CYS_GATE_PENDING_CLOSE",
-              "CYS_INJECT_GATE_GUARD",
-              # ★(U11 · 0.14.41) ④′ 부하 재확인 예산 손잡이 — 줄이기만 되는 롤백 스위치다(0=종전
-              #   1회). 운영자 셸에 남아 있으면 부트를 모는 검체가 **재확인이 꺼진 제품**을 잰다.
-              "CYS_BOOT_RESOURCE_RECHECK_TOTAL_S", "CYS_BOOT_RESOURCE_RECHECK_INTERVAL_S"):
+    for k in _REAL_FOLDER_ENV_VARS + (
+        "CYS_SURFACE_ID", "AITERM_SURFACE_ID", "CYS_ROLE", "CYS_LOCK_BACKEND",
+        # ★임무 게이트 신호는 러너 환경에서 새어 들어오면 안 된다(검체가 자기 조건을
+        #   명시적으로 만든다 — `_rb_sandbox(mission=...)`).
+        "CYS_MISSION",
+        # ★제품 롤백 스위치 누수 차단(U-27 · 2026-08-24 · 미측정 축 전수 점검의 부산물).
+        #   이것들은 **제품의** 판정 축을 끄는 스위치다(마스터·강등·축·주입 가드). 운영자
+        #   셸에 하나라도 켜져 있으면 검체가 띄우는 훅·부트가 **가드가 꺼진 제품**을 재고,
+        #   러너는 그 사실을 어디에도 적지 않는다 — "환경이 계측을 조용히 바꾼다" 는
+        #   `CYS_U26_OFF` 와 같은 계열의 구멍이다. 검체가 이 축을 시험할 때는 `extra` 로
+        #   **명시 주입**하므로(strip 은 extra 적용 **전**이다) 그 경로는 영향받지 않는다.
+        "CYS_BOOT_GATES", "CYS_GATE_PENDING", "CYS_GATE_PENDING_CLOSE",
+        "CYS_INJECT_GATE_GUARD",
+        # ★(U11 · 0.14.41) ④′ 부하 재확인 예산 손잡이 — 줄이기만 되는 롤백 스위치다(0=종전
+        #   1회). 운영자 셸에 남아 있으면 부트를 모는 검체가 **재확인이 꺼진 제품**을 잰다.
+        "CYS_BOOT_RESOURCE_RECHECK_TOTAL_S", "CYS_BOOT_RESOURCE_RECHECK_INTERVAL_S",
+    ):
         env.pop(k, None)
+    if extra and extra.get("HOME"):
+        for k in _WIN_PROFILE_ENV_VARS:
+            env.pop(k, None)
     for k in drop:
         env.pop(k, None)
     if extra:
         env.update(extra)
+    _assert_test_env_fenced(
+        env,
+        temp_home=(extra or {}).get("HOME"),
+        allowed=set(extra.keys()) if extra else (),
+    )
     return env
 
 
@@ -3184,7 +3283,8 @@ def h_conc_3():
         # 훅 6종 전원 등록 + 이벤트별 중복 0
         #   ★기대 문자열은 **자식과 같은 팩 env** 에서 만들어야 한다(부모 env 로 만들면 경로가 달라
         #     '0회 등록'으로 오판한다 — 계측기 자기검증).
-        with _env_patch(HOME=home, CYS_PACK_DIR=pack):
+        with _env_patch(HOME=home, CYS_PACK_DIR=pack, CYS_ACCOUNT_DIR=None,
+                        CLAUDE_CONFIG_DIR=None):
             wants = {(script, event): PF._cys_hook_cmd(script) for script, event in pairs}
         for script, event in pairs:
             want = wants[(script, event)]
@@ -10609,12 +10709,27 @@ class _env_patch:
         self.saved = {}
 
     def __enter__(self):
+        strip_keys = [k for k in _REAL_FOLDER_ENV_VARS if k not in self.kw]
+        if self.kw.get("HOME"):
+            strip_keys.extend(k for k in _WIN_PROFILE_ENV_VARS if k not in self.kw)
+        for k in strip_keys:
+            self.saved[k] = os.environ.get(k)
+            os.environ.pop(k, None)
         for k, v in self.kw.items():
             self.saved[k] = os.environ.get(k)
             if v is None:
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
+        try:
+            _assert_test_env_fenced(
+                os.environ,
+                temp_home=self.kw.get("HOME"),
+                allowed={k for k, v in self.kw.items() if v is not None},
+            )
+        except Exception:
+            self.__exit__(None, None, None)
+            raise
         return self
 
     def __exit__(self, *a):
@@ -11151,7 +11266,7 @@ def h_seed_capgate_1():
         os.makedirs(ccd, exist_ok=True)
         _w(os.path.join(ccd, "settings.json"), "{}", 0o644)
         with _env_patch(HOME=home, CYS_PACK_DIR=pack, CYS_SOCKET=None, CYS_BIN=None,
-                        CLAUDE_CONFIG_DIR=ccd):
+                        CYS_ACCOUNT_DIR=None, CLAUDE_CONFIG_DIR=ccd):
             ids = [r["id"] for r in PF.Preflight(False, [], only=["C28.self-correction"]).run()]
             need(ids == ["C28.self-correction"],
                  "--only 가 표적 밖 검사를 남겼다(부트 체인이 무엇이 재측정됐는지 오독한다): %s"
@@ -16973,6 +17088,15 @@ def main(argv=None):
                 except OSError:
                     pass
             _out_fd = None
+    _saved_real_env = {}
+    _INHERITED_REAL_FOLDER_ENV.clear()
+    for _rk in _REAL_FOLDER_ENV_VARS:
+        _rv = os.environ.get(_rk)
+        if _rv is not None:
+            _saved_real_env[_rk] = _rv
+            if _rv:
+                _INHERITED_REAL_FOLDER_ENV[_rk] = _rv
+            os.environ.pop(_rk, None)
     try:
         for sid, wave, title, defects, fn in _REG:
             if only and sid not in only:
@@ -16995,6 +17119,7 @@ def main(argv=None):
                     continue
             s = time.time()
             try:
+                _assert_test_env_fenced(os.environ)
                 detail = fn()
                 row["status"] = "pass"
                 row["detail"] = detail or ""
@@ -17023,6 +17148,9 @@ def main(argv=None):
                 row["counted"] = False
             rows.append(row)
     finally:
+        for _rk, _rv in _saved_real_env.items():
+            os.environ[_rk] = _rv
+        _INHERITED_REAL_FOLDER_ENV.clear()
         if _out_fd is not None:
             try:
                 sys.stdout.flush()
