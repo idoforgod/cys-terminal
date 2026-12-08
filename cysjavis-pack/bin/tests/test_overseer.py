@@ -1851,6 +1851,62 @@ def p7_claim_readers():
         shutil.rmtree(td, ignore_errors=True)
 
 
+def p7_fix1_m1_part_scope():
+    # P7-FIX1 M1 (codex r1): a whole-file claim must NOT receive VERIFIED when only a leading part (or ## body)
+    # of the named file matches. Part matches count only when the claim names a part; whole-file claims stay unverified.
+    import hashlib
+    L = Lane()
+    old_env = {k: os.environ.get(k) for k in ("HOME", "CYS_PACK_DIR", "OVERSEER_THRESHOLDS", "OVERSEER_STATE_DIR")}
+    try:
+        home = os.path.join(L.root, "p7m1home")
+        os.makedirs(home, exist_ok=True)
+        os.environ.update({"HOME": home, "CYS_PACK_DIR": L.pack, "OVERSEER_THRESHOLDS": L.thresh})
+        os.environ.pop("OVERSEER_STATE_DIR", None)
+        m = load_twin(L.thresh)
+        fp = os.path.join(L.root, "two_lines.md")
+        line1 = b"first line of report\n"
+        line2 = b"## second line section\n"
+        full = line1 + line2
+        with open(fp, "wb") as fh:
+            fh.write(full)
+        os.utime(fp, (T("09:00"), T("09:00")))
+        h_full = hashlib.sha256(full).hexdigest()
+        h_pref = hashlib.sha256(line1).hexdigest()
+        h_body = hashlib.sha256(line2).hexdigest()[:16]
+        t_send = T("10:05")
+
+        v_entire = m.claim_verdicts("[w -> head] entire file %s sha256 %s" % (fp, h_pref), t_send)
+        check("P7-FIX1 M1: whole-file claim with prefix-only sha256 is NOT VERIFIED",
+              v_entire.get(h_pref, ("",))[0] != "VERIFIED", v_entire)
+
+        v_plain = m.claim_verdicts("[w -> head] done: %s sha16 %s" % (fp, h_pref[:16]), t_send)
+        check("P7-FIX1 M1: unqualified file claim with prefix-only sha16 is NOT VERIFIED",
+              v_plain.get(h_pref[:16], ("",))[0] != "VERIFIED", v_plain)
+
+        v_body_whole = m.claim_verdicts("[w -> head] done: %s sha16 %s" % (fp, h_body), t_send)
+        check("P7-FIX1 M1: unqualified file claim with ## body-only sha16 is NOT VERIFIED",
+              v_body_whole.get(h_body, ("",))[0] != "VERIFIED", v_body_whole)
+
+        v_part_line = m.claim_verdicts("[w -> head] %s first line sha256 %s" % (fp, h_pref), t_send)
+        check("P7-FIX1 M1: part-named claim (line) with prefix sha256 IS VERIFIED",
+              v_part_line.get(h_pref, ("",))[0] == "VERIFIED", v_part_line)
+
+        v_part_body = m.claim_verdicts("[w -> head] %s body sha16 %s" % (fp, h_body), t_send)
+        check("P7-FIX1 M1: part-named claim (body) with ## body sha16 IS VERIFIED",
+              v_part_body.get(h_body, ("",))[0] == "VERIFIED", v_part_body)
+
+        v_full = m.claim_verdicts("[w -> head] entire file %s sha256 %s" % (fp, h_full), t_send)
+        check("P7-FIX1 M1 control: whole-file claim with full sha256 IS VERIFIED",
+              v_full.get(h_full, ("",))[0] == "VERIFIED", v_full)
+    finally:
+        for k, v in old_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        L.close()
+
+
 def p7_claimcheck():
     # P7 (0.15.5, CEO request A2437): check_claims binds each quoted hash by item5/claimcheck.py's verdicts instead of pairing
     # a sha16 with the nearest path before it. One verdict per hash: VERIFIED / FOUND_ELSEWHERE / ALARM / NO_VERDICT; only an
@@ -2722,6 +2778,7 @@ def main():
     p7_alias_end_to_end()
     p7_record_end_to_end()
     p7_claim_readers()
+    p7_fix1_m1_part_scope()
 
     if FAILS:
         print("FAILED %d: %s" % (len(FAILS), ", ".join(FAILS)))
