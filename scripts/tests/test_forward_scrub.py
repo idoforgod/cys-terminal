@@ -160,5 +160,58 @@ class FlattenedHomePath(unittest.TestCase):
         self.assertEqual(flat_home_problems("delivery-Users_x_.local_state_cys.sock.jsonl"), [])
 
 
+# ---- S3: secret-scan.sh uses an untracked local pattern file (fail-closed when missing, no literal echo) ----------
+class SecretScanLocalPatterns(unittest.TestCase):
+    SCAN = os.path.join(REPO, "scripts", "secret-scan.sh")
+
+    def _run_scan(self, args, env_extra):
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("CYS_", "JAVIS_", "SECRET_SCAN_"))}
+        env.update(env_extra)
+        return subprocess.run(["bash", self.SCAN] + list(args), cwd=REPO, env=env, capture_output=True, text=True, timeout=60)
+
+    def test_scanner_has_no_hardcoded_handle_denylist_or_personal_profile_path(self):
+        text = read("scripts/secret-scan.sh")
+        self.assertNotIn("handle_deny_re=", text)
+        self.assertIn("SECRET_SCAN_PATTERNS", text)
+        self.assertIsNone(re.search(r"\[/\\\\\]Users\[/\\\\\]\+", text))
+
+    def test_missing_pattern_file_fails_closed_with_exit_2(self):
+        import tempfile
+        with tempfile.TemporaryDirectory(prefix="q9-s3-") as td:
+            clean = os.path.join(td, "clean.txt")
+            with open(clean, "w", encoding="utf-8") as fh:
+                fh.write("hello world\n")
+            missing = os.path.join(td, "does-not-exist.local")
+            r = self._run_scan([clean], {"HOME": td, "SECRET_SCAN_PATTERNS": missing})
+            self.assertEqual(r.returncode, 2, (r.returncode, r.stdout, r.stderr))
+            self.assertIn("~/.config/cys-terminal/secret-scan.local", r.stdout + r.stderr)
+
+    def test_declared_none_runs_generic_rules_with_notice(self):
+        import tempfile
+        with tempfile.TemporaryDirectory(prefix="q9-s3-") as td:
+            clean = os.path.join(td, "clean.txt")
+            with open(clean, "w", encoding="utf-8") as fh:
+                fh.write("hello world\n")
+            r = self._run_scan([clean], {"HOME": td, "SECRET_SCAN_PATTERNS": "none"})
+            self.assertEqual(r.returncode, 0, (r.returncode, r.stdout, r.stderr))
+            self.assertIn("personal literals NOT checked", r.stdout + r.stderr)
+
+    def test_control_local_pattern_blocks_without_printing_literal(self):
+        import tempfile
+        with tempfile.TemporaryDirectory(prefix="q9-s3-") as td:
+            needle = "synth-local-" + "needle-7741"
+            pat = os.path.join(td, "patterns.local")
+            with open(pat, "w", encoding="utf-8") as fh:
+                fh.write("# comment\n\n" + needle + "\n")
+            target = os.path.join(td, "sample.txt")
+            with open(target, "w", encoding="utf-8") as fh:
+                fh.write("line 1\nfound " + needle + " here\n")
+            r = self._run_scan([target], {"HOME": td, "SECRET_SCAN_PATTERNS": pat})
+            self.assertEqual(r.returncode, 1, (r.returncode, r.stdout, r.stderr))
+            combined = r.stdout + r.stderr
+            self.assertIn("LOCAL\t", combined)
+            self.assertNotIn(needle, combined)
+
+
 if __name__ == "__main__":
     unittest.main()
