@@ -5,10 +5,12 @@
 voice_gate.py(mask_secrets)의 고신뢰 패턴 계층을 팩 공용으로 이식. 원장 특성상 hex 전용 열·
 경로·커밋해시·task key 는 가리지 않는다 — 원장의 정상 구성요소라 오탐 0 이 요구되기 때문
 (음성 게이트는 '낭독 불가' 근거로 과탐 계층 유지 — 별개 정책).
-★0.15.5 P8: 위 정규식 여덟에 JWT·자격증명 URI 두 모양과, 정규식이 아닌 '무작위 문자열' 층
-(_mask_random: [A-Za-z0-9_-] 32자 이상 열이 소문자·대문자·숫자를 모두 담고, hex 전용이 아니며,
-엔트로피 4.3 bit/문자 이상)을 더했다. 경로 규칙(열 바로 앞 `/`, 바로 뒤 `.확장자`·`/` = 파일 이름)과
-단어를 하이픈·밑줄로 이은 이름은 값으로 보지 않는다.
+★0.15.5 P8: 기본 scrub 은 정규식 열 개 — 기존 여덟 + JWT + 자격증명 URI. 정규식이 아닌 '무작위 문자열'
+층(_mask_random: [A-Za-z0-9_-] 32자 이상 열이 소문자·대문자·숫자를 모두 담고, hex 전용이 아니며, 엔트로피
+4.3 bit/문자 이상)은 **옵트인**이다 — scrub(text, bare_random=True) / scrub_obj(obj, bare_random=True)
+(키워드 전용·기본 꺼짐). 마스킹본을 원본 위에 다시 쓰는 호출자(승인 큐 등)가 있어 오탐이 곧 기록
+손실이라서다(헤드 판정). 옵트인 층의 경로 규칙(열 바로 앞 `/`, 바로 뒤 `.확장자`·`/` = 파일 이름)과 낱말을
+하이픈·밑줄로 이은 이름 제외는 그 층에만 걸린다.
 
 계약:
 - scrub(text) -> (text', n): 비밀 미검출(n=0)이면 원문 바이트 그대로, 검출 시
@@ -136,15 +138,19 @@ def _normalize(text):
     return _strip_invisibles(unicodedata.normalize("NFKC", text))
 
 
-def scrub(text):
-    """비밀 의심 토큰 마스킹. 반환 (텍스트, 마스킹 건수) — n=0이면 원문 바이트 보존."""
+def scrub(text, *, bare_random=False):
+    """비밀 의심 토큰 마스킹. 반환 (텍스트, 마스킹 건수) — n=0이면 원문 바이트 보존.
+    기본(bare_random=False) = 정규식 열 개(기존 여덟 + JWT + 자격증명 URI). bare_random=True 는 거기에
+    무작위 문자열 층(_mask_random)을 더한다 — 키워드 전용·기본 꺼짐(0.15.5 P8 헤드 판정: 마스킹본을
+    원본 위에 다시 쓰는 호출자가 있어, 오탐이 곧 기록 손실이다. 켜는 것은 표시 전용 호출자의 몫)."""
     t = _normalize(text)
     n = 0
     for pat in _SECRET_PATTERNS:
         t, k = pat.subn(MASK, t)
         n += k
-    t, k = _mask_random(t)
-    n += k
+    if bare_random:
+        t, k = _mask_random(t)
+        n += k
     return (t if n else text), n
 
 
@@ -154,19 +160,20 @@ def scrub(text):
 _SECRET_KEY_RE = re.compile(r"(?i)(api[_-]?key|secret|token|passwd|password|비밀번호|암호)")
 
 
-def scrub_obj(obj):
+def scrub_obj(obj, *, bare_random=False):
     """dict/list/str 재귀 마스킹 — str 값만 교체, 키·구조·비문자열 보존.
-    ★WP-8(P-UTIL-1): 키 이름이 민감(_SECRET_KEY_RE)하면 값이 패턴에 안 걸려도 전체 마스킹."""
+    ★WP-8(P-UTIL-1): 키 이름이 민감(_SECRET_KEY_RE)하면 값이 패턴에 안 걸려도 전체 마스킹.
+    bare_random 은 scrub() 의 같은 이름 옵션을 그대로 전달한다(기본 꺼짐)."""
     if isinstance(obj, str):
-        return scrub(obj)[0]
+        return scrub(obj, bare_random=bare_random)[0]
     if isinstance(obj, dict):
         out = {}
         for k, v in obj.items():
             if isinstance(v, str) and _SECRET_KEY_RE.search(str(k)):
                 out[k] = MASK.strip()  # 민감키의 문자열 값은 내용 무관 마스킹(불투명 토큰 차단)
             else:
-                out[k] = scrub_obj(v)
+                out[k] = scrub_obj(v, bare_random=bare_random)
         return out
     if isinstance(obj, list):
-        return [scrub_obj(v) for v in obj]
+        return [scrub_obj(v, bare_random=bare_random) for v in obj]
     return obj
