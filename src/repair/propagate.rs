@@ -364,9 +364,13 @@ pub fn catchup_status_in(root: &Path, lane: &LaneKey) -> Result<apply::CatchupSt
 /// RULINGS HH7 — ONE line over every registered lane holding a `충돌` row of an in-force repair
 /// (`None` when there is none). A pure read; shown by `status` / the delegation tool — never sent.
 pub fn conflict_summary_line_in(root: &Path, registry: &Path) -> Option<String> {
-    let lanes = match ledger::registered_lanes_from(registry) {
-        RegisteredLanes::Known(l) => l,
-        RegisteredLanes::Unknown(_) => return None,
+    // an unreadable registry cannot name the lanes — and must not take the warning with it (P3): the gate is OPEN
+    // for a lane that holds only general conflict rows, so a summary lost here would open it with no warning on
+    // any ticket. The lanes that hold a row of an in-force repair stand in (a lane no longer registered shows
+    // up too: harmless; a lost warning is not).
+    let registered = match ledger::registered_lanes_from(registry) {
+        RegisteredLanes::Known(l) => Some(l),
+        RegisteredLanes::Unknown(_) => None,
     };
     let ids = ledger::list_ids_checked_in(root).ok()?;
     let mut by_lane: Vec<(String, Vec<String>)> = Vec::new();
@@ -374,6 +378,10 @@ pub fn conflict_summary_line_in(root: &Path, registry: &Path) -> Option<String> 
         let rec = match ledger::read_record_in(root, &id) {
             Ok(Some(rec)) if in_force(&rec) => rec,
             _ => continue, // display only: an unreadable member is shown by `status` itself
+        };
+        let lanes: Vec<LaneKey> = match &registered {
+            Some(l) => l.clone(),
+            None => ledger::lane_rows_in(root, &id).0.into_iter().map(|r| r.lane).collect(),
         };
         for lane in &lanes {
             if !concerns_lane(&rec, lane) {
