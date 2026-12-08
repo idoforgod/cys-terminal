@@ -361,10 +361,23 @@ pub fn catchup_status_in(root: &Path, lane: &LaneKey) -> Result<apply::CatchupSt
     Ok(apply::CatchupStatus { complete, pending, conflict })
 }
 
-/// RED STUB (P3-FIX1 · M1) — answers "no conflict" for every lane, which is the lost warning itself; the
-/// GREEN commit replaces the body.
-pub fn lane_conflict_ids_in(_root: &Path, _lane: &LaneKey) -> Result<Vec<String>, String> {
-    Ok(Vec::new())
+/// P3-FIX1 (M1) — the R-ids of the GENERAL 충돌 rows of `lane`, as DATA, from the lane's OWN rows: the in-force
+/// repairs that concern it and its row of each (the same reads the gate's verdict makes), in listing order.
+/// No registry is read — a lane the registry cannot list (absent from a readable one, missing, unreadable) is
+/// answered all the same. The row that HOLDS (`holding_conflict`) is not listed: it belongs to the hold text.
+/// `Err` names the first member that could not be read; the consumer then says it could not list the
+/// conflicts — never "none". A lane key is a folder's name (spaces, a spaced em dash, parentheses, a comma,
+/// Hangul): nothing here builds or parses text from it.
+pub fn lane_conflict_ids_in(root: &Path, lane: &LaneKey) -> Result<Vec<String>, String> {
+    let mut ids = Vec::new();
+    for rec in in_force_for_lane(root, lane)? {
+        match ledger::read_lane_in(root, &rec.id, lane) {
+            Ok(Some(row)) if row.state == LaneState::Conflict && !holding_conflict(&rec, &row) => ids.push(rec.id.as_str().to_string()),
+            Ok(_) => {}
+            Err(e) => return Err(format!("{}: 이 부서의 행을 읽을 수 없습니다({e:?})", rec.id.as_str())),
+        }
+    }
+    Ok(ids)
 }
 
 /// RULINGS HH7 — ONE line over every registered lane holding a `충돌` row of an in-force repair

@@ -2174,18 +2174,21 @@ def _repair_gate(lane_key):
     return "unknown", None, "exit %d · %s" % (r.returncode, tail[0][:200])
 
 
-def _lane_conflict_ids(summary, key):
-    """P3 (0.15.5): the R-ids of THIS lane's general 충돌 rows, read from the gate's one `conflict_summary` line
-    (`수리 충돌로 남은 부서 N곳: <lane>(R-2, R-4[최종 승인 필요]), … — …`). A row marked `[…]` HOLDS the gate and belongs to the
-    hold text, not to the warning. A lane the line does not name (or no line) → `[]`; the lane key is matched whole
-    (`other-base(…)` is not `base(…)`)."""
-    if not isinstance(summary, str) or not summary or not key:
-        return []
-    head = summary.split(" — ", 1)[0]
-    m = re.search(r"(?:^|[:,]\s)" + re.escape(key) + r"\(([^)]*)\)", head)
-    if not m:
-        return []
-    return [x for x in m.group(1).split(", ") if re.fullmatch(_REPAIR_ID, x)]
+def _lane_conflict_ids(reply):
+    """P3-FIX1 (M1): the R-ids of THIS lane's general 충돌 rows, read from the gate answer's `lane_conflicts` field — DATA
+    the gate read from the lane's own rows. The display line `conflict_summary` is never parsed for a decision (a lane key
+    is a folder's name: it can hold a spaced em dash, parentheses, a comma — the old reader split the text and lost the
+    lane). → `(ids, "")` with `ids` a list (empty = none), or `(None, why)` when the answer carries no readable field (an
+    old binary, a bad shape, or the gate's own `lane_conflicts_error`): the caller then says so — never nothing."""
+    if not isinstance(reply, dict) or "lane_conflicts" not in reply:
+        return None, "관문의 답에 lane_conflicts 가 없음(옛 cys 바이너리일 수 있음)"
+    v = reply["lane_conflicts"]
+    if v is None:
+        why = reply.get("lane_conflicts_error")
+        return None, (why.strip()[:200] if isinstance(why, str) and why.strip() else "관문이 이 부서의 충돌 목록을 읽지 못함")
+    if not isinstance(v, list) or not all(isinstance(x, str) and re.fullmatch(_REPAIR_ID, x) for x in v):
+        return None, "lane_conflicts 의 형식이 R-번호 목록이 아님"
+    return list(v), ""
 
 
 def _lane_conflict_warning(ids, key):
@@ -2195,6 +2198,13 @@ def _lane_conflict_warning(ids, key):
             "(이 행들의 파일은 이 부서에서 수리 결과와 다를 수 있습니다). 합치는 길: 이 부서 워커가 "
             "`cys repair begin --joins <R>` 로 합친 뒤 `cys repair recheck <R>` (행별 사유: `cys repair status`)"
             % (key, len(ids), ", ".join(ids)))
+
+
+def _lane_conflict_unlisted_warning(key, why):
+    """P3-FIX1 (c): the gate is open and could not say which general conflicts this lane holds — the ticket says so, in
+    plain words (never nothing: since P3 an open gate with conflict rows leaves the warning as the only signal)."""
+    return ("수리 충돌 경고 — 이 부서(%s)의 일반 수리 충돌 목록을 확인할 수 없습니다(%s). 합쳐지지 않은 충돌이 남아 있을 수 "
+            "있습니다: `cys repair status` 로 직접 확인하세요. 작업 배정은 막지 않습니다" % (key, why))
 
 
 def _summary_told(line):
@@ -2394,9 +2404,11 @@ def _ticket_gate(prefix, args, lane_token):
         print("[%s] %s" % (prefix, summary), file=sys.stderr)
     # P3 (0.15.5 · CAUSE-A2 option 2): a general conflict row does not hold the gate — EVERY ticket of the lane
     # carries it as a warning (not once per summary: that filter is the finding D4 of the cut U3 branch)
-    warn_ids = _lane_conflict_ids(summary, key)
+    warn_ids, why_ids = _lane_conflict_ids(reply)
     if warn_ids:
         extra.append(_lane_conflict_warning(warn_ids, key))
+    elif warn_ids is None and verdict == "open":
+        extra.append(_lane_conflict_unlisted_warning(key, why_ids))   # P3-FIX1 (c): open + no readable field ≠ silent
     return None, extra
 
 

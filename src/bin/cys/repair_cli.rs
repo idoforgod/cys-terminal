@@ -1051,6 +1051,8 @@ fn gate_local_in(lane: &str, json_out: bool, out: &mut dyn Write, err: &mut dyn 
     let key = cys::repair::types::LaneKey(lane.to_string());
     let verdict = cys::repair::propagate::gate_verdict_in(root, &key);
     let summary = cys::repair::propagate::conflict_summary_line_in(root, registry);
+    // P3-FIX1 (M1): the requested lane's general conflict R-ids as DATA — the summary above is for display only
+    let lane_conflicts = cys::repair::propagate::lane_conflict_ids_in(root, &key);
     let (open, cause) = match &verdict {
         cys::repair::ledger::GateVerdict::Open => (true, None),
         cys::repair::ledger::GateVerdict::Held(c) => (false, Some(c)),
@@ -1064,11 +1066,15 @@ fn gate_local_in(lane: &str, json_out: bool, out: &mut dyn Write, err: &mut dyn 
             };
             json!({"kind": cys::repair::propagate::hold_kind(c), "text": cys::repair::propagate::hold_text(c), "pending": pending, "conflict": conflict, "rows": rows})
         });
-        let _ = writeln!(
-            out,
-            "{}",
-            json!({"lane": lane, "verdict": if open { "open" } else { "held" }, "cause": cause_json, "conflict_summary": summary})
-        );
+        let mut answer = json!({"lane": lane, "verdict": if open { "open" } else { "held" }, "cause": cause_json, "conflict_summary": summary});
+        match &lane_conflicts {
+            Ok(ids) => answer["lane_conflicts"] = json!(ids),
+            Err(why) => {
+                answer["lane_conflicts"] = Value::Null;
+                answer["lane_conflicts_error"] = json!(why);
+            }
+        }
+        let _ = writeln!(out, "{answer}");
     } else {
         match cause {
             None => {
