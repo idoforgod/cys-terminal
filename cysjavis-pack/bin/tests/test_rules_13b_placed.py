@@ -21,9 +21,10 @@ DIRS = os.path.join(PACK, "directives")
 
 SHIPPED = {   # re-cut at the 13c slot fill (integration 0.15.2 R-14, head ruling (b)): S1-HOME + S1-OPENITEMS filled; S1-SUPERVISOR from 19b 7be26c4c;
     #   INTEG-CORE-TRIM (C-18): HOME / OPENITEMS sentences to FULL only (one pointer each in CORE) + 3 restatements trimmed;
-    #   ADD-RULES8 (owner order 2026-11-30): section 8 in FULL + its one-line pointer heading in CORE
-    "ABSOLUTE_RULES.md": ("95e72ccb4c99f6191cb298e985906ef46fd4c10d3b7d7e4bae59a402b3ec584b", 7595),
-    "ABSOLUTE_RULES_FULL.md": ("fcba295f2490cd065d935290657721ec880d226f93314ed099c72af0f83222ae", 20046),
+    #   ADD-RULES8 (owner order 2026-11-30): section 8 in FULL + its one-line pointer heading in CORE;
+    #   P15 (owner orders of 2026-12-08): the base pack's files with rule 2.6 and rule 9 (every CSO on claude-haiku-5-5)
+    "ABSOLUTE_RULES.md": ("e904a28ca20d22ddfa7b315ca1e7f115a43b2fd261474e559195a445cf2dd9b6", 8191),
+    "ABSOLUTE_RULES_FULL.md": ("e4589ae5cb0f6d41f3687bb96af02b1f3e2f221be48f039be9f236d4070e5a36", 21540),
 }
 
 HEADER = "## 0.15.2 WORKING RULES (unit 13b - English; the owner's words quoted as he wrote them)"

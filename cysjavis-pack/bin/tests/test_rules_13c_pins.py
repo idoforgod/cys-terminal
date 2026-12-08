@@ -6,7 +6,7 @@ and the proof that a ONE-BYTE change turns them red.
 Pins (HANDOVER-13c PINS, re-targeted to the two files):
   - CORE (directives/ABSOLUTE_RULES.md) and FULL (directives/ABSOLUTE_RULES_FULL.md): sha256 + size - test_rules_13b_placed
     Shipped; every 13b line exactly once in its directive - test_rules_13b_placed Placed;
-  - CORE's first line names the FULL path and says FULL wins; CORE's headings are `## 1` .. `## 8` in order; CORE is at most
+  - CORE's first line names the FULL path and says FULL wins; CORE's headings are `## 1` .. `## 9` in order; CORE is at most
     8,192 B (the hooks print at most 8,192 B of it).
 Not here: "no slot at release" is RED until the last step of unit 13 fills the slots - test_rules_13c_release.py. The FULL
 quote check against the owner's order text runs from the 13a tool at fill time (the order text is not shipped).
@@ -38,8 +38,8 @@ def core_problems(dirs):
             or "FULL wins" not in first:
         out.append("first line")
     heads = [l for l in b.decode("utf-8", "replace").split("\n") if l.startswith("## ")]
-    if [h.split(" ")[1] for h in heads] != [str(i) for i in range(1, 9)]:
-        out.append("headings ## 1 .. ## 8: %r" % [h[:12] for h in heads])
+    if [h.split(" ")[1] for h in heads] != [str(i) for i in range(1, 10)]:
+        out.append("headings ## 1 .. ## 9: %r" % [h[:12] for h in heads])
     if len(b) > CORE_CAP:
         out.append("CORE %d B > %d" % (len(b), CORE_CAP))
     return out
