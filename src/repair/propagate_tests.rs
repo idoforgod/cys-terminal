@@ -357,12 +357,14 @@ fn gate_holds_until_the_lane_caught_up_then_opens_without_a_daemon() {
     assert!(t.catchup_completed, "{t:?}");
     assert_eq!(gate_verdict_in(&r.root, &lane(DEPT)), GateVerdict::Open);
     assert_eq!(r.live(DEPT, "bin/a.py"), r.live(HQ, "bin/a.py"));
-    // once OPEN by catch-up, an unreadable record of another repair does not hold it again
+    // P3 (finding D3): the ledger is read BEFORE a recorded catch-up opens — an unreadable record of another
+    // repair now holds the lane (before P3 it did not: E④ named only the LATER repair, below)
     let bad = rid("R-9");
     std::fs::create_dir_all(ledger::repair_dir_in(&r.root, &bad)).unwrap();
     std::fs::write(ledger::record_path_in(&r.root, &bad), b"{ broken").unwrap();
-    assert_eq!(gate_verdict_in(&r.root, &lane(DEPT)), GateVerdict::Open);
+    assert!(matches!(gate_verdict_in(&r.root, &lane(DEPT)), GateVerdict::Held(HoldCause::StateUnreadable(_))));
     std::fs::remove_dir_all(ledger::repair_dir_in(&r.root, &bad)).unwrap();
+    assert_eq!(gate_verdict_in(&r.root, &lane(DEPT)), GateVerdict::Open);
     // once OPEN by catch-up, a later repair does not hold it again (E④)
     let id2 = rid("R-2");
     committed_in_hq(&r, &id2, Classification::General, "bin/b.py", Some((b"x\n", 0o644)), Some((b"y\n", 0o644)));
@@ -692,11 +694,12 @@ fn a_failing_copy_check_leaves_the_lane_untouched() {
     tick(&r, DEPT, &d, &fid(2));
     assert_eq!(r.row(&id, DEPT).unwrap().state, LaneState::Conflict, "a general 충돌 ends only through recheck");
     assert_eq!(d.checks.get(), n, "no check on a standing conflict");
-    assert!(matches!(gate_verdict_in(&r.root, &lane(DEPT)), GateVerdict::Held(HoldCause::Pending { conflict: 1, .. })));
+    // P3: a standing GENERAL conflict warns, it does not hold
+    assert_eq!(gate_verdict_in(&r.root, &lane(DEPT)), GateVerdict::Open);
 }
 
 /// I7 (4) / J2: "already there" writes nothing (bytes and mtime) and becomes 검증됨 only after the
-/// lane's own check; a failing check → 충돌 and the new lane stays HELD.
+/// lane's own check; a failing check → 충돌 (P3: a general one — the lane is OPEN and warned, not held).
 #[test]
 fn already_there_never_skips_the_check() {
     let r = rig("a16");
@@ -708,7 +711,7 @@ fn already_there_never_skips_the_check() {
     d.pass.set(false);
     tick(&r, DEPT, &d, &fid(1));
     assert_eq!(r.row(&id, DEPT).unwrap().state, LaneState::Conflict);
-    assert!(matches!(gate_verdict_in(&r.root, &lane(DEPT)), GateVerdict::Held(_)));
+    assert_eq!(gate_verdict_in(&r.root, &lane(DEPT)), GateVerdict::Open, "P3: a general conflict warns, it does not hold");
     let r2 = rig("a16b");
     committed_in_hq(&r2, &id, Classification::General, "bin/a.py", Some((b"old\n", 0o644)), Some((b"new\n", 0o644)));
     r2.put(DEPT, "bin/a.py", b"new\n", 0o644);

@@ -217,14 +217,34 @@ fn approval_class_by_lists(rec: &RepairRecord) -> bool {
 
 // ───────────────────────────── the assignment gate (I1 / I7 / I8 / P5) ─────────────────────────────
 
-/// RULINGS I7 / I8 decision table: (1) no in-force repair → OPEN; (2) catch-up recorded and the id
-/// file in the recorded pack equals the recorded instance → OPEN; (6) catch-up recorded but the id
-/// absent / unreadable / different → HELD "pack instance changed"; (4) job state unreadable → HELD;
-/// (3) otherwise HELD with the cause. No time escape, no allow-on-error; reads only.
+/// A 충돌 row that HOLDS work assignment (P3 · CAUSE-A2 option 2): the row of a boot-critical or
+/// protection-related repair — by the record's class, by a target on a compiled list, or by the sentence the
+/// daemon's own approval path put on the row (the daemon's classifier saw an identity alias that the gate's
+/// lists cannot). Every other 충돌 row is a GENERAL one: a warning, never a hold.
+fn holding_conflict(rec: &RepairRecord, row: &LaneRecord) -> bool {
+    approval_class_by_lists(rec) || row.reason.starts_with(APPROVAL_CONFLICT_PREFIX)
+}
+
+/// RULINGS I7 / I8 decision table (P3 · 0.15.5, CAUSE-A2 option 2): (1) the ledger is read FIRST — an
+/// in-force record that cannot be read HOLDS, a recorded catch-up included (finding D3); (2) no in-force
+/// repair → OPEN; (3) catch-up recorded and the id file in the recorded pack equals the recorded instance →
+/// OPEN; (4) catch-up recorded but the id file absent / unreadable / different → HELD "pack instance
+/// changed"; (5) job state absent / unreadable → HELD; (6) otherwise the lane's rows decide, with no stamp
+/// and no pack comparison: a pending row (no row counts as pending) and a boot-critical / protection-related
+/// 충돌 row HOLD; a GENERAL 충돌 row does not — it is a warning (`conflict_summary_line_in`, and on every
+/// ticket of the lane); every row applied or verified with no catch-up recorded yet is HELD "first pass not
+/// done". No time escape, no allow-on-error; reads only.
 pub fn gate_verdict_in(root: &Path, lane: &LaneKey) -> GateVerdict {
     let job = read_job_state_checked(root, lane);
-    // (2): a recorded catch-up with the same pack instance is OPEN for ever — no other ledger file is
-    // read, so a later unreadable record of another repair cannot hold a lane that caught up (E④)
+    // (1) the ledger before any Open — a recorded catch-up does not skip it (D3)
+    let recs = match in_force_for_lane(root, lane) {
+        Ok(r) => r,
+        Err(why) => return GateVerdict::Held(HoldCause::StateUnreadable(why)),
+    };
+    if recs.is_empty() {
+        return GateVerdict::Open;
+    }
+    // (3): a recorded catch-up with the same pack instance is OPEN — a later repair does not hold it (E④)
     if let FileRead::Value(st) = &job {
         if st.initial_catchup_complete {
             if let (Some(dir), Some(id)) = (&st.pack_dir, &st.pack_instance) {
@@ -234,34 +254,28 @@ pub fn gate_verdict_in(root: &Path, lane: &LaneKey) -> GateVerdict {
             }
         }
     }
-    let recs = match in_force_for_lane(root, lane) {
-        Ok(r) => r,
-        Err(why) => return GateVerdict::Held(HoldCause::StateUnreadable(why)),
-    };
-    if recs.is_empty() {
-        return GateVerdict::Open;
-    }
     let st = match job {
         FileRead::Value(st) => st,
         FileRead::Absent => return GateVerdict::Held(HoldCause::FirstPassNotDone),
         FileRead::Malformed(w) | FileRead::ReadError(w) => return GateVerdict::Held(HoldCause::StateUnreadable(w)),
     };
     if st.initial_catchup_complete {
-        // (6) / interpretation 24: recorded, but the id file absent, unreadable or different
+        // (4) / interpretation 24: recorded, but the id file absent, unreadable or different
         return GateVerdict::Held(HoldCause::PackInstanceChanged);
     }
-    let (mut pending, mut conflict, mut awaiting) = (0u32, 0u32, 0u32);
+    let (mut pending, mut held, mut awaiting, mut warned) = (0u32, 0u32, 0u32, 0u32);
     for rec in &recs {
         match ledger::read_lane_in(root, &rec.id, lane) {
             Ok(None) => pending += 1,
             Ok(Some(row)) => match row.state {
                 LaneState::Pending => pending += 1,
-                LaneState::Conflict => {
-                    conflict += 1;
-                    if rec.origin_lane != *lane && approval_class_by_lists(rec) {
+                LaneState::Conflict if holding_conflict(rec, &row) => {
+                    held += 1;
+                    if rec.origin_lane != *lane {
                         awaiting += 1;
                     }
                 }
+                LaneState::Conflict => warned += 1,
                 LaneState::Applied | LaneState::Verified => {}
             },
             Err(e) => return GateVerdict::Held(HoldCause::StateUnreadable(format!("{}: 이 부서의 행({e:?})", rec.id.as_str()))),
@@ -269,30 +283,48 @@ pub fn gate_verdict_in(root: &Path, lane: &LaneKey) -> GateVerdict {
     }
     if awaiting > 0 {
         GateVerdict::Held(HoldCause::AwaitingFinalApproval { rows: awaiting })
-    } else if pending == 0 && conflict == 0 {
-        GateVerdict::Held(HoldCause::FirstPassNotDone)
+    } else if pending > 0 || held > 0 {
+        GateVerdict::Held(HoldCause::Pending { pending, conflict: held })
+    } else if warned > 0 {
+        GateVerdict::Open
     } else {
-        GateVerdict::Held(HoldCause::Pending { pending, conflict })
+        // every row applied / verified, the catch-up not recorded yet: nothing completed the pass
+        GateVerdict::Held(HoldCause::FirstPassNotDone)
     }
 }
+
+/// The first words of the sentence the daemon's approval path puts on an approval-class 충돌 row — the gate
+/// reads them as the daemon's own classification of that row (P3).
+const APPROVAL_CONFLICT_PREFIX: &str = "기동 필수·보호장치 수리는 부서마다 그 부서의 승인으로 적용됩니다";
+/// The mark of a row that holds work assignment, in the summary line (read by `javis_orchestra.py`).
+const APPROVAL_MARK: &str = "최종 승인 필요";
 
 /// The P5 wording of O1(c)'s cause (contract text, quoted verbatim).
 pub const AWAITING_FINAL_APPROVAL_EN: &str =
     "needs a candidate, both reviewer signatures and the owner's final approval in this department — see `cys repair status`";
 
-/// The sentence of a HELD cause (what `cys repair gate` and `task-prompt` print).
+/// The sentence of a HELD cause (what `cys repair gate` and `task-prompt` print). Built from what the gate
+/// observed — never a promise of an automatic way out that cannot come (P3 · F1-3 / F2-4).
 pub fn hold_text(cause: &HoldCause) -> String {
     match cause {
-        HoldCause::Pending { pending, conflict } => format!(
-            "이 부서가 아직 따라잡지 못한 수리가 있습니다(대기 {pending}건 · 충돌 {conflict}건) — 수리 티켓과 팀 편성은 되고, 일반 작업 배정은 따라잡은 뒤에 됩니다(cys repair status)"
-        ),
-        HoldCause::FirstPassNotDone => "이 부서의 데몬이 수리 따라잡기의 첫 차례를 아직 마치지 않았습니다(first pass not done) — 데몬이 켜져 있으면 약 2분 안에 끝납니다".to_string(),
+        HoldCause::Pending { pending, conflict } => {
+            let mut s = format!("이 부서가 아직 따라잡지 못한 수리가 있습니다(대기 {pending}건 · 승인이 필요한 충돌 {conflict}건)");
+            if *pending > 0 {
+                s.push_str(" — 대기 건은 이 부서 데몬의 다음 차례에 결정됩니다(데몬이 꺼져 있으면 결정되지 않습니다)");
+            }
+            if *conflict > 0 {
+                s.push_str(" — 승인이 필요한 충돌 건은 데몬이 적용하지 않고, 이 부서의 후보 · 리뷰어 두 서명 · 주인의 최종 승인이 있어야 풀립니다(Windows 에서는 이 최종 승인 경로가 이 릴리스에 아직 없습니다 · P12)");
+            }
+            s.push_str(" · 수리 티켓과 팀 편성은 되고, 일반 작업 배정은 풀린 뒤에 됩니다(cys repair status)");
+            s
+        }
+        HoldCause::FirstPassNotDone => "이 부서의 수리 따라잡기 첫 차례가 끝났다는 기록이 없습니다(first pass not done) — 그 차례는 이 부서의 데몬이 켜져 있어야 하고, 끝나면 대기 · 충돌 행이 장부에 쓰입니다. 언제 끝나는지는 약속하지 않습니다(cys repair status 로 행을 확인하세요)".to_string(),
         HoldCause::StateUnreadable(why) => format!("이 부서의 수리 상태 파일을 읽을 수 없어 일반 작업 배정을 보류합니다 — {why}"),
         HoldCause::PackInstanceChanged => {
-            "이 부서의 팩이 바뀌었습니다(pack instance changed — first pass not done) — 데몬의 다음 차례가 다시 맞춘 뒤 열립니다".to_string()
+            "이 부서의 팩이 바뀌었습니다(pack instance changed — first pass not done) — 이 부서의 데몬이 켜져 있으면 다음 차례에 팩 식별을 다시 맞추고 행을 새로 결정합니다. 그 결과 대기 건이나 승인이 필요한 충돌이 남으면 계속 보류되고, 데몬이 꺼져 있으면 열리지 않습니다".to_string()
         }
         HoldCause::AwaitingFinalApproval { rows } => format!(
-            "이 부서의 기동 필수·보호장치 수리 충돌 {rows}건: 이 부서에서 후보, 리뷰어 두 서명, 주인의 최종 승인이 필요합니다 ({AWAITING_FINAL_APPROVAL_EN})"
+            "이 부서의 기동 필수·보호장치 수리 충돌 {rows}건: 이 부서에서 후보, 리뷰어 두 서명, 주인의 최종 승인이 필요합니다 ({AWAITING_FINAL_APPROVAL_EN}) — 데몬은 이 행을 적용하지 않습니다. Windows 에서는 기동 필수 파일의 최종 승인 경로가 이 릴리스에 아직 없습니다(P12 의 승인 경로가 필요합니다) — 그때까지 이 부서의 일반 작업 배정은 보류됩니다"
         ),
     }
 }
@@ -349,9 +381,11 @@ pub fn conflict_summary_line_in(root: &Path, registry: &Path) -> Option<String> 
             }
             if let Ok(Some(row)) = ledger::read_lane_in(root, &id, lane) {
                 if row.state == LaneState::Conflict {
+                    // a row that HOLDS work assignment is marked; the others are the lane's warning (P3)
+                    let shown = if holding_conflict(&rec, &row) { format!("{}[{APPROVAL_MARK}]", id.as_str()) } else { id.as_str().to_string() };
                     match by_lane.iter_mut().find(|(l, _)| *l == lane.0) {
-                        Some((_, v)) => v.push(id.as_str().to_string()),
-                        None => by_lane.push((lane.0.clone(), vec![id.as_str().to_string()])),
+                        Some((_, v)) => v.push(shown),
+                        None => by_lane.push((lane.0.clone(), vec![shown])),
                     }
                 }
             }
@@ -363,7 +397,7 @@ pub fn conflict_summary_line_in(root: &Path, registry: &Path) -> Option<String> 
     by_lane.sort();
     let list: Vec<String> = by_lane.iter().map(|(l, v)| format!("{l}({})", v.join(", "))).collect();
     Some(format!(
-        "수리 충돌로 남은 부서 {}곳: {} — 그 부서의 마스터가 티켓으로 그 부서 워커에게 맡깁니다(팀이 없는 부서는 팀을 만들면 그 워커가 합칩니다)",
+        "수리 충돌로 남은 부서 {}곳: {} — 일반 수리 충돌은 작업 배정을 막지 않고 그 부서의 티켓마다 경고로 따라갑니다(합치는 길: 그 부서 워커가 `cys repair begin --joins <R>` 로 합친 뒤 `cys repair recheck <R>`). [{APPROVAL_MARK}] 표시는 작업 배정을 막습니다(그 부서의 후보 · 리뷰어 두 서명 · 주인의 최종 승인)",
         by_lane.len(),
         list.join(", ")
     ))
@@ -1269,7 +1303,7 @@ pub fn approval_conflict_text(rec: &RepairRecord) -> String {
         super::types::Trigger::Update => "update",
     };
     format!(
-        "기동 필수·보호장치 수리는 부서마다 그 부서의 승인으로 적용됩니다 — 이 부서의 워커가 `cys repair begin --files {} --trigger {trigger} --resolves {}` 로 이 부서의 수리를 시작해 후보를 만들고, 리뷰어 두 서명과 주인의 최종 승인을 받습니다(cys repair status · {AWAITING_FINAL_APPROVAL_EN})",
+        "{APPROVAL_CONFLICT_PREFIX} — 이 부서의 워커가 `cys repair begin --files {} --trigger {trigger} --resolves {}` 로 이 부서의 수리를 시작해 후보를 만들고, 리뷰어 두 서명과 주인의 최종 승인을 받습니다(cys repair status · {AWAITING_FINAL_APPROVAL_EN})",
         files.join(" "),
         rec.id.as_str()
     )

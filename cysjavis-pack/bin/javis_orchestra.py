@@ -2174,6 +2174,29 @@ def _repair_gate(lane_key):
     return "unknown", None, "exit %d · %s" % (r.returncode, tail[0][:200])
 
 
+def _lane_conflict_ids(summary, key):
+    """P3 (0.15.5): the R-ids of THIS lane's general 충돌 rows, read from the gate's one `conflict_summary` line
+    (`수리 충돌로 남은 부서 N곳: <lane>(R-2, R-4[최종 승인 필요]), … — …`). A row marked `[…]` HOLDS the gate and belongs to the
+    hold text, not to the warning. A lane the line does not name (or no line) → `[]`; the lane key is matched whole
+    (`other-base(…)` is not `base(…)`)."""
+    if not isinstance(summary, str) or not summary or not key:
+        return []
+    head = summary.split(" — ", 1)[0]
+    m = re.search(r"(?:^|[:,]\s)" + re.escape(key) + r"\(([^)]*)\)", head)
+    if not m:
+        return []
+    return [x for x in m.group(1).split(", ") if re.fullmatch(_REPAIR_ID, x)]
+
+
+def _lane_conflict_warning(ids, key):
+    """P3: the warning every ticket of the lane carries — count, R-ids, and the road (merge, then recheck). It never
+    says the gate is held (it is not: a general conflict does not hold work assignment)."""
+    return ("수리 충돌 경고 — 이 부서(%s)에는 합쳐지지 않은 일반 수리 충돌 %d건이 남아 있습니다: %s. 작업 배정은 막지 않습니다"
+            "(이 행들의 파일은 이 부서에서 수리 결과와 다를 수 있습니다). 합치는 길: 이 부서 워커가 "
+            "`cys repair begin --joins <R>` 로 합친 뒤 `cys repair recheck <R>` (행별 사유: `cys repair status`)"
+            % (key, len(ids), ", ".join(ids)))
+
+
 def _summary_told(line):
     """HH7: 같은 요약 줄은 한 번만 — 표식은 이 도구 자신의 상태 파일(수리 장부 밖). 쓸 수 없으면 다음에 다시 낸다."""
     key = hashlib.sha256(line.encode("utf-8")).hexdigest()[:16]
@@ -2369,6 +2392,11 @@ def _ticket_gate(prefix, args, lane_token):
     own, _w = _issuer_lane()
     if isinstance(summary, str) and summary and own == BASE_LANE and not _summary_told(summary):
         print("[%s] %s" % (prefix, summary), file=sys.stderr)
+    # P3 (0.15.5 · CAUSE-A2 option 2): a general conflict row does not hold the gate — EVERY ticket of the lane
+    # carries it as a warning (not once per summary: that filter is the finding D4 of the cut U3 branch)
+    warn_ids = _lane_conflict_ids(summary, key)
+    if warn_ids:
+        extra.append(_lane_conflict_warning(warn_ids, key))
     return None, extra
 
 
