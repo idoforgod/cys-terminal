@@ -4429,16 +4429,6 @@ async fn restore_sidecar_attempt(socket: Option<std::path::PathBuf>, cys: std::p
     .unwrap_or(RestoreAttempt::Unverified)
 }
 
-#[cfg(test)]
-#[test]
-fn row21_restore_attempt_exit_classifies_unknown_separately() {
-    assert_eq!(RestoreAttempt::from_exit(Some(0)), RestoreAttempt::CommandCompleted);
-    assert_eq!(RestoreAttempt::from_exit(Some(1)), RestoreAttempt::Failed);
-    assert_eq!(RestoreAttempt::from_exit(Some(90)), RestoreAttempt::Failed);
-    assert_eq!(RestoreAttempt::from_exit(Some(91)), RestoreAttempt::Unverified);
-    assert_eq!(RestoreAttempt::from_exit(None), RestoreAttempt::Unverified);
-}
-
 /// ★TCC 처방(오너 2026-07-15 — EPERM 실사고 구조 수리): 서명이 바뀌는 업그레이드마다 macOS가
 /// 폴더 접근 권한(TCC)을 리셋해 pane 자식(claude 등)이 작업 폴더 읽기에서 EPERM으로 죽는다.
 /// ①GUI(UI 프로세스)가 기동 시 데스크톱/문서를 read_dir — 미결정 상태면 macOS 권한 팝업이 떠
@@ -9866,6 +9856,15 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn row21_restore_attempt_exit_classifies_unknown_separately() {
+        assert_eq!(RestoreAttempt::from_exit(Some(0)), RestoreAttempt::CommandCompleted);
+        assert_eq!(RestoreAttempt::from_exit(Some(1)), RestoreAttempt::Failed);
+        assert_eq!(RestoreAttempt::from_exit(Some(90)), RestoreAttempt::Failed);
+        assert_eq!(RestoreAttempt::from_exit(Some(91)), RestoreAttempt::Unverified);
+        assert_eq!(RestoreAttempt::from_exit(None), RestoreAttempt::Unverified);
+    }
 
     /// ★(0.14.53 WP12 · P1 · BAR B14) `--cys-probe` takes the probe path only with exactly one file argument.
     #[test]
