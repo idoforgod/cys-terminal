@@ -1029,9 +1029,8 @@ describe("M2 the default daemon's owner repair on the group-delete route, and th
     expect(h.ws()[h.target.activeWs as number]).toBe(d);
     expect(h.count("setFocus")).toBe(0);
   });
-  test.each(["chip close", "group delete"] as const)(
-    "M2f [R] a pending department launch cannot stand in for the last default-daemon owner (%s)",
-    async (route) => {
+  for (const route of ["chip close", "group delete"] as const) {
+    test(`M2f [R] a pending department launch cannot stand in for the last default-daemon owner (${route})`, async () => {
       const pending = { id: 4, name: "…", tree: null, pending: true };
       const { o, st, d, h } = world(2, pending);
       if (route === "chip close") await h.chip(o).close!.fire("click");
@@ -1053,8 +1052,8 @@ describe("M2 the default daemon's owner repair on the group-delete route, and th
       h.noSetupFaults();
       expect(sidsOf(repaired.tree)).toEqual([500, 501]);
       expect(sidsOf(st.tree)).toEqual([22]);
-    },
-  );
+    });
+  }
   test("M2g [G] a genuine surviving ordinary default owner needs no repair", async () => {
     const survivor = dept(4, undefined, pane(41));
     const { h } = world(2, survivor);
@@ -1117,7 +1116,10 @@ describe("M3 a hidden arrival or a finished New/Split never re-mounts the tab th
     const b = eY();
     const entered = deferred<void>();
     const reply = deferred<void>();
-    const rows = { [X]: [...base(), row(15, null, "codex")], [Y]: [row(31, "master", "claude")] };
+    const rows: Record<string, Row[]> = {
+      [X]: [...base(), row(15, null, "codex")],
+      [Y]: [row(31, "master", "claude")],
+    };
     const h = tickHarness([a, b], 0, rows, {
       defs: {
         listTransport: {
