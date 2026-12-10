@@ -198,7 +198,11 @@ function chipHarness(workspaces: Any[], activeWs = 0, groups: Any[] = [], realFn
     ...DL, ...more,
     workspaces, activeWs, groups, groupCounter: 1, wsCounter: 100, layoutLoaded: true, focusedSid: null, panes: runtimes,
     nodeSig: new Map(), seatAccts: new Map(), UNTITLED: "non title", T_REG: 8000, T_STOP: 8000, pendingApprovals: 0,
-    rotatingDaemon: false, purgingDept: false,
+    rotatingDaemon: false, purgingDept: false, ccOpen: false, ccTab: "feed",
+    requestApprovalRefresh: (includeBoard: boolean, supersede: boolean) => {
+      calls.push({ command: "requestApprovalRefresh", args: { includeBoard, supersede } });
+      return { done: Promise.resolve() };
+    },
     WS_COLORS: ["#000"], SIG_STALE_MS_UI: 1000, wsAcctIdxForRender: null, winWheelNotice: { forget: () => {} },
     document: { createElement: (t: string) => new FakeEl(t), getElementById: () => null },
     localStorage: { getItem: (k: string) => storage.get(k) ?? null, setItem: (k: string, v: string) => { storage.set(k, v); }, removeItem: (k: string) => { storage.delete(k); } },

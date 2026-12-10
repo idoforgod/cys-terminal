@@ -89,6 +89,7 @@ function harness(workspaces = [ws(1, SOURCE, [42])]) {
   const scope: Any = {
     workspaces, activeWs: 0, focusedSid: 42, panes: runtimes,
     purgingDept: false, rotatingDaemon: false, UNTITLED: "untitled", TRASH_SVG: "trash",
+    ccOpen: false, ccTab: "feed", requestApprovalRefresh: () => ({ done: Promise.resolve() }),
     T_REG: 8000, T_STOP: 8000, nodeSig: new Map(), seatAccts: new Map(),
     destinationCanReceive, destinationGone, handoffAckPath, handoffInstruction,
     originCloseVerdict, parseEnqueueReceipt, pickLaunchedAgentSid, transferRetryAction,

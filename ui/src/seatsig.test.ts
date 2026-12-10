@@ -457,7 +457,7 @@ describe("배선 핀 — main.ts", () => {
     const body = sliceBody("async function ceoIsActivelyGenerating", "\n}\n");
     expect(ns(body)).toBe(
       ns(
-        "async function ceoIsActivelyGenerating(): Promise<boolean> {\n  await refreshSidebarStatus().catch(() => {});\n  return ceoActiveFromSigs(nodeSig.values(), Date.now(), SIG_STALE_MS_UI);",
+        "async function ceoIsActivelyGenerating(): Promise<boolean> {\n  await refreshSidebarStatus(false, true).catch(() => {});\n  return ceoActiveFromSigs(nodeSig.values(), Date.now(), SIG_STALE_MS_UI);",
       ),
     );
     expect(src.includes(j("const alive = sig.agent_alive !", "== false;"))).toBe(false);
