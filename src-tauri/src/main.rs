@@ -4423,7 +4423,10 @@ async fn restore_sidecar_attempt(socket: Option<std::path::PathBuf>, cys: std::p
             cmd.env(cys::ENV_SOCKET, sock);
         }
         no_console(&mut cmd);
-        RestoreAttempt::from_exit(cmd.status().ok().and_then(|status| status.code()))
+        let Ok(mut child) = cmd.spawn() else {
+            return RestoreAttempt::Failed;
+        };
+        RestoreAttempt::from_exit(child.wait().ok().and_then(|status| status.code()))
     })
     .await
     .unwrap_or(RestoreAttempt::Unverified)

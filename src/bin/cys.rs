@@ -32089,7 +32089,9 @@ fn run_pack_update(
                     &cys::pack::pack_update_uptodate_line(&outcome.pack_version))?);
                 // Legacy reinjection details follow, never precede, the terminal compatibility record.
                 println!("{}", pack_update_result_line(&outcome.pack_version, &rep));
-                eprintln!(
+                // The records are already emitted. A diagnostic write must not change the exit code.
+                let _ = writeln!(
+                    std::io::stderr().lock(),
                     "[pack-update] 디스크 반영 완료: 팩 {}. 라이브 노드 재주입 {} · 건너뜀 {} · 보류 {} · 실패 {} · 결과 미확인 {}.",
                     outcome.pack_version, rep.injected, rep.skipped, rep.deferred, rep.failed, rep.unknown,
                 );
@@ -32106,7 +32108,8 @@ fn run_pack_update(
                     "{}",
                     pack_update_reinject_skipped_line(&outcome.pack_version, REINJECT_SKIP_REASON_RPC)
                 );
-                eprintln!(
+                let _ = writeln!(
+                    std::io::stderr().lock(),
                     "[pack-update] 디스크 반영 완료: 팩 {}. 라이브 노드 재주입은 하지 못했습니다.",
                     outcome.pack_version,
                 );
