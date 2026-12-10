@@ -1024,7 +1024,9 @@ describe("U2+U3 좌석 배치 배선 — 대표 1/3 · 역할 자리 기억(seat
     // Actual rejection/marker/partial-batch behavior runs in closecallbacks.test.ts.
     const closeCalls = [...code.matchAll(/invoke\("close_surface"/g)];
     expect(closeCalls.length).toBe(1);
-    expect((code.match(/await closePane\(sid, socket\)/g) ?? []).length).toBe(4);
+    // P17 fix round, changed on purpose: 4 -> 5. The fifth site is releaseNewShell (closes the plain shell a New / Split / slot click ITSELF just made when its tab
+    // is gone or going down; never a seat, never a department). seattab.test.ts F2b pins the exact list of functions that may call closePane.
+    expect((code.match(/await closePane\(sid, socket\)/g) ?? []).length).toBe(5);
     expect((code.match(/await closePane\(sid, srcSock\)/g) ?? []).length).toBe(2);
     expect((code.match(/await closePane\(newSid, destSock\)/g) ?? []).length).toBe(1);
     const guarded = code.slice(code.indexOf("async function closePane("), code.indexOf("interface PaneRuntime"));

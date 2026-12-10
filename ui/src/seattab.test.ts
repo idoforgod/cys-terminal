@@ -393,7 +393,8 @@ describe("F2 no End-seat control (D major 2, closed by absence)", () => {
     expect((code.match(/invoke\(\s*["']close_surface["']/g) ?? []).length).toBe(1);
     expect(callers(/invoke\(\s*["']close_surface["']/g)).toEqual(["closePane"]);
     expect(callers(/\bclosePane\(/g).filter((n) => n !== "closePane")).toEqual(
-      ["actionClose", "awaitHandoffAck", "buildTab", "confirmDeleteGroup", "makePane", "transferCrossDept"]);
+      ["actionClose", "awaitHandoffAck", "buildTab", "confirmDeleteGroup", "makePane", "releaseNewShell", "transferCrossDept"]);
+    // releaseNewShell (fix round, deliberate): closes only the plain shell a New / Split / slot click ITSELF just made when its tab is gone - never a seat
   });
   test("F2d [G tripwire] the department-ending commands (tombstone, daemon stop, purge) are invoked only from the base's department-root functions: a seat tab adds no root", () => {
     expect(callers(/invoke\(\s*["']dept_tombstone_by_socket["']/g)).toEqual(["buildTab", "confirmDeleteGroup"]);
