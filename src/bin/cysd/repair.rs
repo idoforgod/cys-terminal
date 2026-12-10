@@ -4467,7 +4467,7 @@ mod apply_verbs {
     /// in a request (the CLI waits 40 s): held by `cys pack-update` → refused, nothing changed.
     pub(crate) fn revert(ctx: &Ctx<'_>, caller: &Caller, p: &Value) -> Result<Value, VerbError> {
         let expected_stamp = if let Some(preview) = p.get("preview") {
-            if ctx.windows || param_str(p, "repair").is_none()
+            if ctx.windows || p["repair"].as_str().is_none()
                 || preview["lane"].as_str() != Some(ctx.lane.0.as_str())
                 || preview["incarnation"].as_str() != Some(ctx.incarnation.as_str())
             {
