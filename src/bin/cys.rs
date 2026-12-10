@@ -35135,6 +35135,25 @@ mod tests {
         assert!(f.is_empty(), "{}\n--- stdout (exit {rc}) ---\n{out}--- stderr ---\n{err}", f.join("\n"));
     }
 
+    #[test]
+    fn row21_pack_apply_clearly_reports_disk_result_on_stderr() {
+        let (rc, stdout, stderr) = po1_command_output("snapshot");
+        // The pre-change PO1 snapshot fixture has a real disk apply and an absent daemon.
+        // Older GUI consumers depend on the exact first record and the following detail line.
+        let pinned_stdout = concat!(
+            "PACK_UPDATE_OUTCOME gate=up-to-date schema=2 terminal=applied pack_action=applied ",
+            "compat=unknown exit=0 observed_remote=2.0.0 observed_disk=2.0.0 ",
+            "failed=0 deferred=0 unknown=0 new_unknown=0 node_unknown=0 node_new_unknown=0 ",
+            "pending_kept=0 intent_refused=0 pending_persist=0 reinject_skipped=1 accepted_degraded=0\n",
+            "PACK_UPDATE_RESULT pack_version=2.0.0 reinject=skipped reason=daemon_rpc_failed\n",
+        );
+        assert_eq!(rc, 0, "{stderr}");
+        assert_eq!(stdout.as_bytes(), pinned_stdout.as_bytes(), "stdout={stdout:?}; stderr={stderr}");
+        assert!(stderr.lines().any(|line| line ==
+            "[pack-update] 디스크 반영 완료: 팩 2.0.0. 라이브 노드 재주입은 하지 못했습니다."),
+            "missing applied disk result on stderr after the follow-up outcome: {stderr}");
+    }
+
     /// PO1 (a) — RED on b821759c: line 0 of stdout is `[init-pack] 업데이트 전 스냅샷 …` (src/pack.rs 6575, `println!`),
     /// the record is line 1 and `parse` returns Err (the measured PU1 case: `stage5/runs/pu1-234839/rowAC/cmd-04-A-apply.out`).
     #[test]
