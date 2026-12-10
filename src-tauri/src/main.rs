@@ -4379,14 +4379,42 @@ fn maybe_apply_pending_update(app: &AppHandle) {
     spawn_org_restore(app.clone());
 }
 
-/// (T2) `cys restore --include-master`를 사이드카로 1회 실행한다. socket=Some이면 그 부서 소켓
-/// 대상(CYS_SOCKET), None이면 기본(본부) 소켓. CYS_NO_AUTOSTART=1로 죽은 소켓에 빈 cysd가
-/// autostart되는 것을 막는다(살아있는 대상에만 호출하므로 평시 무영향인 심층방어). 반환=성공 여부.
-async fn run_sidecar_restore(socket: Option<std::path::PathBuf>) -> bool {
-    run_sidecar_restore_using(socket, resolve_sidecar(if cfg!(windows) { "cys.exe" } else { "cys" })).await
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RestoreAttempt {
+    CommandCompleted,
+    Failed,
+    Unverified,
+}
+
+impl RestoreAttempt {
+    fn from_exit(code: Option<i32>) -> Self {
+        match code {
+            Some(0) => Self::CommandCompleted,
+            // cys restore's exit contract distinguishes an unknown write (91) from failure.
+            Some(91) | None => Self::Unverified,
+            Some(_) => Self::Failed,
+        }
+    }
+
+    fn event_value(self) -> &'static str {
+        match self {
+            Self::CommandCompleted => "command-completed",
+            Self::Failed => "failed",
+            Self::Unverified => "unverified",
+        }
+    }
+}
+
+/// Run the same restore command while retaining its result for the organization progress event.
+async fn run_sidecar_restore(socket: Option<std::path::PathBuf>) -> RestoreAttempt {
+    restore_sidecar_attempt(socket, resolve_sidecar(if cfg!(windows) { "cys.exe" } else { "cys" })).await
 }
 
 async fn run_sidecar_restore_using(socket: Option<std::path::PathBuf>, cys: std::path::PathBuf) -> bool {
+    restore_sidecar_attempt(socket, cys).await == RestoreAttempt::CommandCompleted
+}
+
+async fn restore_sidecar_attempt(socket: Option<std::path::PathBuf>, cys: std::path::PathBuf) -> RestoreAttempt {
     tokio::task::spawn_blocking(move || {
         let mut cmd = std::process::Command::new(cys);
         cmd.arg("restore").arg("--include-master");
@@ -4395,10 +4423,20 @@ async fn run_sidecar_restore_using(socket: Option<std::path::PathBuf>, cys: std:
             cmd.env(cys::ENV_SOCKET, sock);
         }
         no_console(&mut cmd);
-        cmd.status().map(|s| s.success()).unwrap_or(false)
+        RestoreAttempt::from_exit(cmd.status().ok().and_then(|status| status.code()))
     })
     .await
-    .unwrap_or(false)
+    .unwrap_or(RestoreAttempt::Unverified)
+}
+
+#[cfg(test)]
+#[test]
+fn row21_restore_attempt_exit_classifies_unknown_separately() {
+    assert_eq!(RestoreAttempt::from_exit(Some(0)), RestoreAttempt::CommandCompleted);
+    assert_eq!(RestoreAttempt::from_exit(Some(1)), RestoreAttempt::Failed);
+    assert_eq!(RestoreAttempt::from_exit(Some(90)), RestoreAttempt::Failed);
+    assert_eq!(RestoreAttempt::from_exit(Some(91)), RestoreAttempt::Unverified);
+    assert_eq!(RestoreAttempt::from_exit(None), RestoreAttempt::Unverified);
 }
 
 /// ★TCC 처방(오너 2026-07-15 — EPERM 실사고 구조 수리): 서명이 바뀌는 업그레이드마다 macOS가
@@ -4441,7 +4479,7 @@ fn spawn_org_restore(app: AppHandle) {
         let _boot_guard = boot_guard;
         let _ = app.emit("restore-progress", json!({"phase": "start"}));
         // 본부(기본 소켓) — setup의 ensure_daemon으로 이미 가동 확정.
-        let hq_ok = run_sidecar_restore(None).await;
+        let hq_result = run_sidecar_restore(None).await;
         // ★WP-3 리바이버 게이트: base 데몬 dept 묘비 — 삭제-의도 부서는 재기동에서 제외(+생존 시 reap).
         //
         // ★fail-closed 전환(2026-09-17 · v0.14.37 성찰 3회). 종전 주석은 "RPC 실패=빈 집합(보수적
@@ -4472,7 +4510,7 @@ fn spawn_org_restore(app: AppHandle) {
         }
         let tombs = tombs.unwrap_or_default();
         // 부서 순회 — 등록 부서(depts.json)만 대상(유령 부서 재-launch 차단).
-        let mut ok = 0usize;
+        let mut unverified = 0usize;
         let mut fail = 0usize;
         // ★D5-b(2026-09-17 4라운드): 레지스트리 판독 실패(cp949·손상 JSON — C2 정책으로 Err)는 종전 `if let Ok` 로
         // 부서 0개를 **무음** 순회했다. 데이터 손실은 없으나 '왜 부서가 하나도 복원되지 않았는지'가 어디에도 남지
@@ -4547,21 +4585,22 @@ fn spawn_org_restore(app: AppHandle) {
                         );
                         continue;
                     }
-                    let dept_ok = if alive {
+                    let attempt = if alive {
                         run_sidecar_restore(Some(sock.clone())).await
+                    } else if launch_dept_daemon(app.clone(), name.clone()).await.is_ok() {
+                        // Daemon identification is available before cold-boot seat restore completes.
+                        RestoreAttempt::Unverified
                     } else {
-                        // 죽은 부서 → 기존 launch 경로 재사용(콜드부트 auto-restore가 노드 부활).
-                        launch_dept_daemon(app.clone(), name.clone()).await.is_ok()
+                        RestoreAttempt::Failed
                     };
-                    if dept_ok {
-                        ok += 1;
-                    } else {
-                        fail += 1;
+                    match attempt {
+                        RestoreAttempt::Failed => fail += 1,
+                        RestoreAttempt::CommandCompleted | RestoreAttempt::Unverified => unverified += 1,
                     }
                 }
             }
         }
-        if !hq_ok && ok == 0 && fail == 0 {
+        if hq_result == RestoreAttempt::Failed && unverified == 0 && fail == 0 {
             // 본부 복원조차 못 돌고 부서도 없음 = 복원 경로 자체 실패 → 가시화(UI health 토스트).
             let _ = app.emit(
                 "restore-progress",
@@ -4569,11 +4608,11 @@ fn spawn_org_restore(app: AppHandle) {
             );
             return;
         }
-        // hq_ok를 done에 실어 부서가 있을 때도 본부(HQ) 복원 실패가 묻히지 않게 한다(침묵 실패 차단 —
-        // 이 작업의 목적). error 페이즈는 '본부 실패 + 부서 없음' 전면 실패만 담당(위).
+        // This event reports attempts. A command exit or daemon startup never establishes
+        // a department's restored seats.
         let _ = app.emit(
             "restore-progress",
-            json!({"phase": "done", "hq_ok": hq_ok, "ok": ok, "fail": fail}),
+            json!({"phase": "done", "hq_result": hq_result.event_value(), "fail": fail, "unverified": unverified}),
         );
     });
 }
