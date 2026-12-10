@@ -36,6 +36,8 @@ import subprocess
 import sys
 import tempfile
 import time
+from pathlib import Path
+from unittest.mock import patch
 
 SELF = os.path.dirname(os.path.abspath(__file__))
 BIN = os.path.dirname(SELF)
@@ -493,6 +495,113 @@ raw = open(evp, encoding="utf-8").read() if os.path.isfile(evp) else ""
 wr(evp, raw.replace('"claim"', '"close"', 1))
 check("F14 a rewritten event breaks the chain", '"claim"' in raw and not M.verify_chain(P2)[0])
 wr(evp, raw)
+
+
+def test_p1_verify_empty_boundary():
+    env = sub_env(HOME)
+    for shape, events in (("missing", None), ("empty", ""), ("LF-only", "\n\n")):
+        for label, head, expected_rc, diagnostic in (
+            ("absent head", None, 0, "events"),
+            ("genesis", M.GENESIS, 0, "events"),
+            ("non-genesis head", "a" * 64, 1, "LOSS"),
+            ("malformed head", "not a digest", 1, "unavailable"),
+        ):
+            pack = new_pack(TMP, "p1-empty-" + shape + "-" + label.replace(" ", "-"))
+            store = Path(M.store_dir(pack))
+            store.mkdir()
+            if events is not None:
+                (store / "events.jsonl").write_bytes(events.encode("ascii"))
+            if head is not None:
+                (store / "events.head").write_text(head, encoding="ascii")
+            rc, out, err = run(["--pack", pack, "verify"], env)
+            check("test_p1_verify_empty_boundary: " + shape + " / " + label,
+                  rc == expected_rc and diagnostic in out and not err, (rc, out, err))
+
+    pack = new_pack(TMP, "p1-moving")
+    store = Path(M.store_dir(pack))
+    store.mkdir()
+    event_path = store / "events.jsonl"
+    event_path.write_bytes(b"")
+    real_read = M._read_bytes
+    first_read = True
+
+    def publish_after_empty_sample(path, *args, **kwargs):
+        nonlocal first_read
+        observed = real_read(path, *args, **kwargs)
+        if Path(path) == event_path and first_read:
+            first_read = False
+            # The shipped writer publishes E and then H. Pause verification at exactly this boundary.
+            M._append_event(str(store), {"kind": "order", "oid": "first"})
+        return observed
+
+    output = []
+    with patch.object(M, "_read_bytes", publish_after_empty_sample), patch.object(M, "_out", output.append):
+        rc = M.main(["--pack", pack, "verify"])
+    check("test_p1_verify_empty_boundary: first event arrives between samples",
+          rc == 1 and len(output) == 1 and "changed" in output[0] and "LOSS" not in output[0], (rc, output))
+    check("test_p1_verify_empty_boundary: retry sees the clean first event",
+          M.verify_chain(pack) == (True, "1 events, chain intact"))
+
+    for filename in ("events.jsonl", "events.head"):
+        pack = new_pack(TMP, "p1-permission-" + filename)
+        store = Path(M.store_dir(pack))
+        store.mkdir()
+        M._append_event(str(store), {"kind": "order", "oid": "permission-control"})
+        target = store / filename
+        original_mode = stat.S_IMODE(target.stat().st_mode)
+        target.chmod(0o000)
+        try:
+            try:
+                target.read_bytes()
+            except PermissionError:
+                rc, out, err = run(["--pack", pack, "verify"], env)
+                observed = (rc, out, err)
+                ok = rc == 1 and "unavailable" in out and filename in out and not err
+            else:
+                # Privileged and Windows runners may still read mode 000. Exercise their error path explicitly.
+                def read_with_denial(path, *args, **kwargs):
+                    if Path(path) == target:
+                        raise PermissionError("fixture read denied")
+                    return real_read(path, *args, **kwargs)
+
+                with patch.object(M, "_read_bytes", read_with_denial):
+                    try:
+                        observed = M.verify_chain(pack)
+                    except OSError as exc:
+                        observed = (None, str(exc))
+                ok = observed[0] is False and "unavailable" in observed[1] and filename in observed[1]
+        finally:
+            target.chmod(original_mode)
+        check("test_p1_verify_empty_boundary: unreadable " + filename, ok, observed)
+
+
+def test_p1_verify_empty_boundary_read_only():
+    def snapshot(root):
+        return {
+            str(path.relative_to(root)): (path.lstat().st_mode, path.read_bytes() if path.is_file() else None)
+            for path in root.rglob("*")
+        }
+
+    for shape in ("absent store", "stable loss", "healthy chain"):
+        pack = new_pack(TMP, "p1-read-only-" + shape.replace(" ", "-"))
+        store = Path(M.store_dir(pack))
+        if shape != "absent store":
+            store.mkdir()
+            (store / "spool.jsonl").write_bytes(b"retained input\n")
+        if shape == "stable loss":
+            (store / "events.head").write_text("a" * 64, encoding="ascii")
+        elif shape == "healthy chain":
+            M._append_event(str(store), {"kind": "order", "oid": "healthy-control"})
+        before = snapshot(Path(pack))
+        rc, out, err = run(["--pack", pack, "verify"], sub_env(HOME))
+        check("test_p1_verify_empty_boundary_read_only: " + shape + " result",
+              rc == (1 if shape == "stable loss" else 0) and not err, (rc, out, err))
+        check("test_p1_verify_empty_boundary_read_only: " + shape + " file names, bytes and modes",
+              snapshot(Path(pack)) == before)
+
+
+test_p1_verify_empty_boundary()
+test_p1_verify_empty_boundary_read_only()
 
 # ---------------------------------------------------------------------------------------------------------- G check (Q2)
 P6 = new_pack(TMP, "pack-dept-dept-4")
