@@ -54,7 +54,7 @@ function declaration(name: string): string {
  *  in main.ts it is cut out with the rest (a helper is real code under test, never a stub). Added in the second tests-only commit. */
 const SEAT_HELPERS = ["seatTabsOf", "isCodexRow", "placeCodexSeat", "extractCodexToSeatTabs", "pruneEmptySeatTabs", "dropOrphanSeatTabs",
   "shellHome", "takeSeatTabs", "dropSeatTabs",
-  // fix round (ADDENDUM 3): owner repair for both close paths, release of a shell that could not be placed, the visible-only render of New/Split
+  // Owner repair, the old automatic cleanup present on the RED base, and visible-only render.
   "defaultOwnerLost", "restoreDefaultOwner", "releaseNewShell", "showNewShell"];
 function hasFn(name: string): boolean {
   return new RegExp(`^(?:async )?function ${name}\\(`, "m").test(SRC);
@@ -393,8 +393,7 @@ describe("F2 no End-seat control (D major 2, closed by absence)", () => {
     expect((code.match(/invoke\(\s*["']close_surface["']/g) ?? []).length).toBe(1);
     expect(callers(/invoke\(\s*["']close_surface["']/g)).toEqual(["closePane"]);
     expect(callers(/\bclosePane\(/g).filter((n) => n !== "closePane")).toEqual(
-      ["actionClose", "awaitHandoffAck", "buildTab", "confirmDeleteGroup", "makePane", "releaseNewShell", "transferCrossDept"]);
-    // releaseNewShell (fix round, deliberate): closes only the plain shell a New / Split / slot click ITSELF just made when its tab is gone - never a seat
+      ["actionClose", "awaitHandoffAck", "buildTab", "confirmDeleteGroup", "makePane", "transferCrossDept"]);
   });
   test("F2d [G tripwire] the department-ending commands (tombstone, daemon stop, purge) are invoked only from the base's department-root functions: a seat tab adds no root", () => {
     expect(callers(/invoke\(\s*["']dept_tombstone_by_socket["']/g)).toEqual(["buildTab", "confirmDeleteGroup"]);
@@ -937,7 +936,7 @@ describe("M1 the waiting-role panel (renderRoleSlot) on a seat tab (verdict majo
   });
 
   const holeOrdinary = () => dept(1, X, split(pane(11, "master"), pane(-1, "worker")));
-  test("M1c [R] the click handler re-checks its destination after the await: the tab was closed meanwhile: nothing is written to it and the shell THIS click made is closed", async () => {
+  test("M1c [R] the role-slot click skips a closed destination without automatically closing a shell", async () => {
     const d = holeOrdinary(), e = dept(2, Y, pane(31, "master"));
     const { h, gates } = slotWorld([d, e], 0, { [X]: [row(11, "master", "claude")], [Y]: [row(31, "master", "claude")] });
     const slot = h.api.renderRoleSlot({ sid: -1, role: "worker" }) as FakeEl;
@@ -949,9 +948,9 @@ describe("M1 the waiting-role panel (renderRoleSlot) on a seat tab (verdict majo
     await clicking;
     expect(h.missing).toEqual([]);
     expect(sidsOf(d.tree).includes(90)).toBe(false); // nothing written into the gone tab
-    expect(h.calls.filter((c) => c.command === "close_surface").map((c) => c.args)).toEqual([{ socket: X, surfaceId: 90 }]);
+    expect(h.calls.filter((c) => c.command === "close_surface")).toHaveLength(0);
   });
-  test("M1d [R] ... and the same when the tab is being deleted (group delete under way): the shell is released, not attached to a dying tab", async () => {
+  test("M1d [R] the role-slot click skips a deleting destination without automatically closing a shell", async () => {
     const d = holeOrdinary(), e = dept(2, Y, pane(31, "master"));
     const { h, gates } = slotWorld([d, e], 0, { [X]: [row(11, "master", "claude")], [Y]: [row(31, "master", "claude")] });
     const slot = h.api.renderRoleSlot({ sid: -1, role: "worker" }) as FakeEl;
@@ -962,7 +961,7 @@ describe("M1 the waiting-role panel (renderRoleSlot) on a seat tab (verdict majo
     await clicking;
     expect(h.missing).toEqual([]);
     expect(sidsOf(d.tree).includes(90)).toBe(false);
-    expect(h.calls.filter((c) => c.command === "close_surface").map((c) => c.args)).toEqual([{ socket: X, surfaceId: 90 }]);
+    expect(h.calls.filter((c) => c.command === "close_surface")).toHaveLength(0);
   });
   test("M1e [G] an ORDINARY tab whose role came back during the await: the shell still joins the split by the base's representative rule (the panel's own comment) - the destination check does not touch this", async () => {
     const d = holeOrdinary();
@@ -982,15 +981,15 @@ describe("M1 the waiting-role panel (renderRoleSlot) on a seat tab (verdict majo
 });
 
 describe("M2 the default daemon's owner repair on the group-delete route, and the repair never takes the selection (verdict major 2)", () => {
-  const world = (activeIdx: number) => {
+  const world = (activeIdx: number, ...extraTabs: Any[]) => {
     const o = { id: 1, name: "hq", socket: undefined, tree: pane(21), groupId: 7 }; // the LAST ordinary default-daemon tab, in the group
     const st = { id: 2, name: "reviewer-codex", socket: undefined, seat: true, tree: pane(22, "reviewer-codex") }; // default-daemon seat tab, outside it
     const d = dept(3, X, pane(31, "master")); // the tab the owner is working in
     let n = 500;
-    const h = chipHarness([o, st, d], activeIdx, [{ id: 7, name: "G" }], ["addWorkspace", "actionNew"], { ...SL, newSurface: async () => n++ });
+    const h = chipHarness([o, st, d, ...extraTabs], activeIdx, [{ id: 7, name: "G" }], ["addWorkspace", "actionNew"], { ...SL, newSurface: async () => n++ });
     return { o, st, d, h };
   };
-  const ordinaryDefault = (h: ReturnType<typeof chipHarness>) => h.ws().filter((w) => !w.seat && !w.socket);
+  const ordinaryDefault = (h: ReturnType<typeof chipHarness>) => h.ws().filter((w) => !w.pending && !w.seat && w.socket == null);
   const deleteGroup = async (h: ReturnType<typeof chipHarness>) => { h.api.armGroup(7); await h.api.confirmDeleteGroup({ id: 7, name: "G" }); };
 
   test("M2a [R] the real confirmDeleteGroup on the group holding the last ordinary default tab: afterwards an ordinary default tab exists and the seat tab keeps id, name and flag", async () => {
@@ -1029,6 +1028,39 @@ describe("M2 the default daemon's owner repair on the group-delete route, and th
     expect(h.ws().includes(st)).toBe(true);
     expect(h.ws()[h.target.activeWs as number]).toBe(d);
     expect(h.count("setFocus")).toBe(0);
+  });
+  test.each(["chip close", "group delete"] as const)(
+    "M2f [R] a pending department launch cannot stand in for the last default-daemon owner (%s)",
+    async (route) => {
+      const pending = { id: 4, name: "…", tree: null, pending: true };
+      const { o, st, d, h } = world(2, pending);
+      if (route === "chip close") await h.chip(o).close!.fire("click");
+      else await deleteGroup(h);
+      h.noSetupFaults();
+      expect(h.ws()).not.toContain(o);
+      expect(h.ws()).toContain(pending);
+      expect(pending.pending).toBe(true);
+      expect(h.ws()[h.target.activeWs as number]).toBe(d);
+      expect(h.count("setFocus")).toBe(0);
+      expect(h.ws()).toContain(st);
+      expect([st.id, st.seat, ...sidsOf(st.tree)]).toEqual([2, true, 22]);
+      expect(ordinaryDefault(h)).toHaveLength(1);
+
+      const [repaired] = ordinaryDefault(h);
+      expect(sidsOf(repaired.tree)).toEqual([500]);
+      await h.chip(st).tab.fire("mousedown", { button: 0 });
+      await h.api.actionNew();
+      h.noSetupFaults();
+      expect(sidsOf(repaired.tree)).toEqual([500, 501]);
+      expect(sidsOf(st.tree)).toEqual([22]);
+    },
+  );
+  test("M2g [G] a genuine surviving ordinary default owner needs no repair", async () => {
+    const survivor = dept(4, undefined, pane(41));
+    const { h } = world(2, survivor);
+    await deleteGroup(h);
+    h.noSetupFaults();
+    expect(ordinaryDefault(h)).toEqual([survivor]);
   });
   test("M2e [G] closing the ONLY tab (nothing left to select) still creates the new tab AND selects and focuses it (the base's rule: the list had no selected live tab)", async () => {
     const o = { id: 1, name: "hq", socket: undefined, tree: pane(21) };
@@ -1079,6 +1111,62 @@ describe("M3 a hidden arrival or a finished New/Split never re-mounts the tab th
   });
   test("M3a3 [R] the same when the active tab is the department's own ordinary tab (the Codex pane is not in its split)", async () => {
     await hiddenArrival(row(15, null, "codex"), false);
+  });
+  test("M3g [R] hidden Codex arrival during an A-to-B tab switch keeps B's mounted terminal", async () => {
+    const a = dX();
+    const b = eY();
+    const entered = deferred<void>();
+    const reply = deferred<void>();
+    const rows = { [X]: [...base(), row(15, null, "codex")], [Y]: [row(31, "master", "claude")] };
+    const h = tickHarness([a, b], 0, rows, {
+      defs: {
+        listTransport: {
+          settledFor: (socket: string) => {
+            if (socket !== X) return Promise.resolve();
+            entered.resolve();
+            return reply.promise;
+          },
+          take: (socket: string) => ({ value: { surfaces: rows[socket] } }),
+        },
+        document: { createElement: (tag: string) => new FakeEl(tag) },
+        WS_COLORS: ["#000"], pendingApprovals: 0, SIG_STALE_MS_UI: 1,
+        deptPlaceholderLabel: (ws: Any) => ws.name,
+        summarizeWsSigsSafe: () => ({ dot: "gray" }),
+        alertsQuiet: () => true, wsSubBits: () => [], buildWsAcctLine: () => null,
+        startWsDrag: () => {},
+        setFocus: (sid: number) => {
+          h.target.focusedSid = sid;
+          h.calls.push({ command: "setFocus", args: { sid } });
+        },
+      },
+      fns: ["buildTab"],
+    });
+    h.api.render();
+    const tick = h.api.refreshPaneTitles();
+    expect(await Promise.race([entered.promise.then(() => "waiting"), tick.then(() => "finished")])).toBe("waiting");
+    await (h.api.buildTab(b) as FakeEl).fire("mousedown", { button: 0 });
+    expect(h.mounted()).toBe(b.id);
+    expect(h.target.focusedSid).toBe(31);
+    const host = h.root.children[0];
+    const clears = h.root.clears;
+    const terminal = h.panes.get(key(31, Y)).el;
+    terminal.removed = false;
+    h.calls.length = 0;
+
+    reply.resolve();
+    await tick;
+    h.noSetupFaults();
+    const arrivingTabs = h.ws().filter((w) => w.seat && w.socket === X);
+    expect(arrivingTabs).toHaveLength(1);
+    expect(sidsOf(arrivingTabs[0].tree)).toEqual([15]);
+    expect(h.panes.has(key(15, X))).toBe(true);
+    expect(h.active()).toBe(b);
+    expect(h.root.clears).toBe(clears);
+    expect(h.root.children[0]).toBe(host);
+    expect(terminal.removed).toBe(false);
+    expect(h.calls.some((c) => c.command === "setFocus")).toBe(false);
+    expect(h.calls.some((c) => c.command === "renderWsTabs")).toBe(true);
+    expect(h.calls.some((c) => c.command === "saveLayout")).toBe(true);
   });
   test("M3b [G] control: an ORDINARY arrival into the ACTIVE tab still renders (its tree changed)", async () => {
     const d = dX();
@@ -1142,9 +1230,10 @@ describe("M3 a hidden arrival or a finished New/Split never re-mounts the tab th
   });
 });
 
-describe("C carries: New / Split re-check their destination after the await and release the shell THIS request made", () => {
-  const closeCalls = (h: ReturnType<typeof actionHarness>) => h.calls.filter((c) => c.command === "closePane").map((c) => c.args);
-  test("C1 [R] actionNew: the initiating tab is closed during the await and its socket has no other ordinary tab: the shell is closed, no other daemon's tab gets it", async () => {
+describe("C carries: New / Split re-check their destination after the await without automatic cleanup", () => {
+  const cleanupCalls = (h: ReturnType<typeof actionHarness>) =>
+    h.calls.filter((c) => c.command === "closePane" || c.command === "destroyPaneRuntime");
+  test("C1 [R] actionNew does not close a shell or attach it to another daemon's tab if its destination closed", async () => {
     const a = dept(1, X, pane(11, "master")), b = dept(2, Y, pane(31, "master"));
     const h = actionHarness([a, b], 0, 11);
     h.holdNewSurface();
@@ -1155,10 +1244,10 @@ describe("C carries: New / Split re-check their destination after the await and 
     h.gates[0].resolve(90);
     await pending;
     expect(h.missing).toEqual([]);
-    expect(closeCalls(h)).toEqual([{ sid: 90, socket: X }]);
+    expect(cleanupCalls(h)).toHaveLength(0);
     expect(sidsOf(b.tree)).toEqual([31]);
   });
-  test("C2 [R] actionNew: the initiating tab becomes `deleting` during the await (sole tab of its socket): the shell is closed, the dying tab gets nothing", async () => {
+  test("C2 [R] actionNew skips a deleting destination without automatic cleanup if it has no same-socket fallback", async () => {
     const a = dept(1, X, pane(11, "master"));
     const h = actionHarness([a], 0, 11);
     h.holdNewSurface();
@@ -1168,7 +1257,7 @@ describe("C carries: New / Split re-check their destination after the await and 
     h.gates[0].resolve(90);
     await pending;
     expect(h.missing).toEqual([]);
-    expect(closeCalls(h)).toEqual([{ sid: 90, socket: X }]);
+    expect(cleanupCalls(h)).toHaveLength(0);
     expect(sidsOf(a.tree)).toEqual([11]);
   });
   test("C2b [R] ... with ANOTHER ordinary tab of the same socket alive, the shell goes there instead of the dying tab", async () => {
@@ -1183,9 +1272,9 @@ describe("C carries: New / Split re-check their destination after the await and 
     expect(h.missing).toEqual([]);
     expect(sidsOf(a2.tree).includes(90)).toBe(true);
     expect(sidsOf(a.tree)).toEqual([11]);
-    expect(closeCalls(h)).toEqual([]);
+    expect(cleanupCalls(h)).toHaveLength(0);
   });
-  test("C3 [R] actionSplit: the tab is closed during the await: the shell is closed, nothing is written to the gone tab, nothing is rendered or focused", async () => {
+  test("C3 [R] actionSplit skips a closed destination without automatic cleanup or a focus change", async () => {
     const a = dept(1, X, split(pane(11, "master"), pane(12, "worker"))), b = dept(2, Y, pane(31, "master"));
     const h = actionHarness([a, b], 0, 12);
     h.holdNewSurface();
@@ -1196,11 +1285,11 @@ describe("C carries: New / Split re-check their destination after the await and 
     h.gates[0].resolve(90);
     await pending;
     expect(h.missing).toEqual([]);
-    expect(closeCalls(h)).toEqual([{ sid: 90, socket: X }]);
+    expect(cleanupCalls(h)).toHaveLength(0);
     expect(sidsOf(a.tree).sort((x, y) => x - y)).toEqual([11, 12]);
     expect(h.calls.some((c) => c.command === "setFocus")).toBe(false);
   });
-  test("C4 [R] actionSplit: the tab becomes `deleting` during the await: the shell is closed, the dying tab keeps its two panes", async () => {
+  test("C4 [R] actionSplit skips a deleting destination without automatic cleanup", async () => {
     const a = dept(1, X, split(pane(11, "master"), pane(12, "worker")));
     const h = actionHarness([a], 0, 12);
     h.holdNewSurface();
@@ -1210,7 +1299,7 @@ describe("C carries: New / Split re-check their destination after the await and 
     h.gates[0].resolve(90);
     await pending;
     expect(h.missing).toEqual([]);
-    expect(closeCalls(h)).toEqual([{ sid: 90, socket: X }]);
+    expect(cleanupCalls(h)).toHaveLength(0);
     expect(sidsOf(a.tree).sort((x, y) => x - y)).toEqual([11, 12]);
   });
 });
