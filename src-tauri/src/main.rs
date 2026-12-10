@@ -13,6 +13,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWrite
 
 // ★S1 수정2: 걷어낸 기능이 사용자 홈에 남긴 폴더의 정리(그 폴더 하나 · 정확한 경로). 계약은 모듈 머리말.
 mod retired_feedback;
+mod p12rest;
 
 type Stream = Box<dyn AsyncReadWrite>;
 trait AsyncReadWrite: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -9602,6 +9603,9 @@ fn main() {
             repair_approval_list,
             repair_approval_decide,
             repair_revert_last,
+            p12rest::repair_registration_notice,
+            p12rest::repair_revert_preview,
+            p12rest::repair_revert_confirm,
         ])
         .setup(|app| {
             let handle = app.handle().clone();

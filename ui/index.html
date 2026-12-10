@@ -20,7 +20,7 @@
     <button id="btn-equalize" title="역할별 표준 배치로 정렬 — master(좌 1/3 단독) · 워커(가운데 균등) · 리뷰어·CSO(우 한 열, 같은 높이 · CSO 맨 아래) · 끌어 둔 비율을 표준으로 되돌립니다">정렬</button>
     <button id="btn-close" class="icon-btn" title="pane 닫기 — 자식 트리 강제 종료 (⌘W)" aria-label="pane 닫기 (⌘W)"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
     <button id="btn-files" class="icon-btn" title="파일 트리 (선택한 surface의 폴더)" aria-label="파일 트리"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M3 7V6a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M3 10h18"/></svg></button>
-    <button id="btn-cc" title="Control Center — 실시간 플릿·사용량·시스템 모니터링 · 승인 Feed">Control Center <span id="cc-pending-badge" class="badge" hidden>0</span></button>
+    <button id="btn-cc" title="Control Center — 실시간 플릿·사용량·시스템 모니터링 · 승인 Feed">Control Center <span id="cc-pending-badge" class="badge" hidden>0</span> <span id="cc-approval-availability" class="badge" aria-live="polite" hidden></span></button>
     <button id="btn-update" title="업데이트 확인">Update <span id="update-badge" class="badge ok" hidden>…</span></button>
     <button id="btn-agent-install" title="Claude Code · OpenAI Codex CLI · Antigravity CLI 설치 — 동의 화면을 열어 고른 도구만 공급사 설치 스크립트로 설치합니다(관리자 권한 없음 · 로그인은 직접)">CLI 설치</button>
     <button id="btn-restart-daemon" title="데몬 재시작 — 진행 중인 노드에 저장(drain) 신호를 보낸 뒤 데몬을 새로 켜고, 부서·노드를 대화 기억까지 자동 복원합니다(피닉스). 마지막 미저장분은 손실될 수 있습니다.">↻ 재시작</button>
@@ -155,7 +155,7 @@
         </div>
         <div id="cc-view-feed" hidden>
           <div class="cc-board-note">노드·CSO·워커가 올린 승인 요청을 검토하고 Allow/Deny 합니다. 대기 건수는 상단 Control Center 버튼과 이 탭에 표시됩니다.</div>
-          <div class="cc-section"><div class="cc-h">승인 Feed</div><div id="cc-feed-items"></div></div>
+          <div class="cc-section"><div class="cc-h">승인 Feed</div><div id="cc-feed-availability" class="cc-empty" role="status" hidden></div><div id="cc-feed-items"></div></div>
         </div>
         <div id="cc-view-alarms" hidden>
           <div class="cc-board-note">화면에 떴던 알람 이력(최신순 · 이 세션에서 최대 200건). 모든 알람은 종류 불문 일정 시간이 지나면 화면에서 자동으로 사라지고, 내용은 여기에 남습니다.</div>

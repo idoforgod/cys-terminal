@@ -124,7 +124,7 @@ function fixture(open = true) {
   };
   const required = ["refreshFeed", "refreshSidebarStatus", "onDaemonEvent", "updatePendingBadges", "decideRepair"];
   const optional = ["runApprovalRefresh", "requestApprovalRefresh", "approvalRead", "finishApprovalReads", "renderApprovalFeed",
-    "refreshApprovalRegistrationNotice", "runMacRepairRevert"];
+    "refreshApprovalRegistrationNotice", "runMacRepairRevert", "shellHome"];
   const names = [...required, ...optional.filter((name) => new RegExp(`^(async )?function ${name}\\(`, "m").test(source))];
   const functions = names.map((name) => {
     const start = source.search(new RegExp(`^(async )?function ${name}\\(`, "m"));
@@ -354,7 +354,7 @@ test("A3540 C1 a stale card denied by the registry gate gives one reason and sen
   expect(typeof reject?.onclick).toBe("function");
   await reject!.onclick!();
   await drain();
-  expect(w.feedback).toEqual(["등록이 해제된 부서라 승인 요청에 응답하지 않았습니다."]);
+  expect(w.feedback).toEqual(["부서 등록을 확인할 수 없어 승인 요청에 응답하지 않았습니다."]);
   expect(w.calls.filter((method) => method === "repair_approval_decide")).toHaveLength(1);
   expect(w.daemonDecisions).toEqual([]);
   expect(w.ids()).toEqual([]);

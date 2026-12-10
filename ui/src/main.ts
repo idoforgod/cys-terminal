@@ -7586,6 +7586,7 @@ function finishApprovalReads(generation: number, ordinary?: Map<string | undefin
 async function runApprovalRefresh({ generation, includeBoard, followUp }: {
   generation: number; includeBoard: boolean; followUp: boolean;
 }) {
+  const registrationNotice = IS_MACOS ? refreshApprovalRegistrationNotice(generation) : undefined;
   const includeFeed = includeBoard && ccOpen && ccTab === "feed";
   const feed = includeFeed ? rpcT(invoke("feed_list_all", { status: null }), T_LIST).catch((error: unknown) => {
     // Only a legacy host without the command needs this fallback. Never queue a second pooled read.
@@ -7641,7 +7642,10 @@ async function runApprovalRefresh({ generation, includeBoard, followUp }: {
     }
   });
   finishApprovalReads(generation);
-  if (!(includeFeed && ccOpen && ccTab === "feed")) return;
+  if (!(includeFeed && ccOpen && ccTab === "feed")) {
+    await registrationNotice;
+    return;
+  }
   const ordinaryRows = Array.isArray(received?.sockets) ? received.sockets.filter((row) => row && typeof row.socket === "string") : [];
   const baseRow = ordinaryRows.find((row) => row.dept === null);
   const deptSections = known ? roster.map((lane) => {
@@ -7653,6 +7657,28 @@ async function runApprovalRefresh({ generation, includeBoard, followUp }: {
   const legacyItems = Array.isArray(received?.legacy?.items) ? received.legacy.items : [];
   renderApprovalFeed({ items: (baseRow?.ok && Array.isArray(baseRow.items) ? baseRow.items : legacyItems).slice().reverse(),
     deptSections, repair, legacyMode: !!received?.legacy, baseUnreachable: !baseRow?.ok && !received?.legacy, registryUnknown: !known });
+  await registrationNotice;
+}
+
+async function refreshApprovalRegistrationNotice(generation: number) {
+  const notice = await rpcT(invoke("repair_registration_notice"), T_REPAIR_LIST).catch(() => undefined) as
+    { labels: string[]; unknown: boolean } | undefined;
+  if (!notice || !Array.isArray(notice.labels) || !approvalRefresh.current(generation)) return;
+  const labels = notice.labels.map((label) => `미확인 부서 후보 ${label}`);
+  const message = labels.length
+    ? `${labels.join(", ")}의 승인 요청은 부서 등록이 확인될 때까지 열거나 응답할 수 없습니다.`
+    : notice.unknown ? "부서 등록을 확인할 수 없어 일부 승인 요청이 보이지 않을 수 있습니다." : "";
+  const indicator = document.getElementById("cc-approval-availability");
+  if (indicator) {
+    indicator.hidden = !message;
+    indicator.textContent = labels[0] ? `승인 확인 필요 · ${labels[0]}${labels.length > 1 ? " 외" : ""}` : message ? "승인 확인 필요" : "";
+    indicator.title = message;
+  }
+  const feed = document.getElementById("cc-feed-availability");
+  if (feed) {
+    feed.hidden = !message;
+    feed.textContent = message ? `${message} 관리 경로에서 부서 등록을 확인한 뒤 승인 Feed를 다시 여세요. 요청이 만료됐다면 담당 워커에게 재제출을 요청하세요.` : "";
+  }
 }
 
 /** 「스스로 해결」(T5b): 카드의 결정 — `approve` 는 데몬이 도우미(운영체제 본인 확인)를 **시작만** 하고 곧바로 돌아온다(결과는 사건으로 온다 · 기다리지 않는다).
@@ -7662,7 +7688,11 @@ async function decideRepair(requestId: string, decision: "approve" | "reject", s
     await invoke("repair_approval_decide", { requestId, decision, socket: socket ?? null });
     if (decision === "approve") daemonToast("feed", "본인 확인 창을 띄웠습니다", "운영체제 창에서 Touch ID 또는 로그인 암호로 확인하세요.");
   } catch (e) {
-    daemonToast("feed", "수리 승인 요청을 처리하지 못했습니다", String(e));
+    if (/^(socket_not_allowed|registry_unavailable):/.test(String(e))) {
+      toast("feed", "부서 등록을 확인할 수 없어 승인 요청에 응답하지 않았습니다.", "");
+    } else {
+      daemonToast("feed", "수리 승인 요청을 처리하지 못했습니다", String(e));
+    }
   }
   refreshFeed();
 }
@@ -8975,6 +9005,41 @@ interface PaletteItem {
   confirm?: { title: string; body: string }; // 있으면 실행 전 confirmModal 통과 요구(파괴적 액션)
 }
 
+async function runMacRepairRevert() {
+  const selected = current();
+  const home = selected && shellHome(selected);
+  if (!home || home.pending || home.deleting) {
+    toast("health", "되돌리기를 미리 보려면 준비된 부서 탭을 선택하세요.", "");
+    return;
+  }
+  const socket = home.socket ?? null;
+  const preview = await invoke("repair_revert_preview", { socket }).catch(() => undefined) as
+    { kind: "ready"; handle: string; lane: string; repair: string } | { kind: "empty" } | undefined;
+  if (preview?.kind === "empty") {
+    toast("health", "되돌릴 수 있는 수리가 없습니다.", "");
+    return;
+  }
+  if (preview?.kind !== "ready") {
+    toast("health", "선택한 부서를 확인할 수 없어 되돌리기 요청을 보내지 않았습니다.", "");
+    return;
+  }
+  if (!(await confirmModal("직전 수리 되돌리기",
+    `${preview.lane}의 수리 ${preview.repair}을(를) 적용 전 상태로 되돌립니다. 현재 사본은 보관소에 남습니다.`))) return;
+  const result = await invoke("repair_revert_confirm", { handle: preview.handle }).catch(() => undefined) as
+    { kind: "reverted" | "refused" | "changed" | "uncertain" | "declined"; reason?: string } | undefined;
+  if (result?.kind === "reverted") {
+    toast("watchdog", "수리를 되돌렸습니다", `${preview.lane} · ${preview.repair}`);
+  } else if (result?.kind === "refused") {
+    toast("health", "선택한 부서를 확인할 수 없어 되돌리기 요청을 보내지 않았습니다.", "");
+  } else if (result?.kind === "changed") {
+    toast("health", "선택한 수리가 바뀌었습니다. 다시 미리 보세요.", "");
+  } else if (result?.kind === "declined") {
+    toast("health", "수리를 되돌리지 않았습니다.", result.reason ?? "");
+  } else {
+    toast("health", "되돌리기 결과를 확인할 수 없습니다.", "");
+  }
+}
+
 // org.status surface 1개의 webview 타입(필요 필드만 — 데몬 핸들러 handlers.rs org.status arm와 일치)
 interface OrgSurface {
   surface_id: number;
@@ -9298,14 +9363,14 @@ async function buildPaletteItems(): Promise<PaletteItem[]> {
     title: "직전 수리 되돌리기",
     subtitle: "이 부서에 가장 최근에 적용된 수리(시험 기간·사용 중) 한 건을 되돌립니다 — 고친 사본은 보관소에 남습니다",
     keywords: "repair revert 수리 되돌리기 직전 스스로 해결 롤백",
-    confirm: {
+    confirm: IS_MACOS ? undefined : {
       title: "직전 수리 되돌리기",
       // RULINGS CT11: the sentence says what THIS platform does (Windows: the two-move deposit-first form)
       body: IS_WINDOWS
         ? "이 부서에 가장 최근에 적용된 수리 한 건을 적용 전 내용으로 되돌립니다. 윈도우에서는 바뀐 파일을 먼저 보관소로 옮긴 뒤 비어 있는 자리에 적용 전 내용을 놓습니다(맞바꾸기가 아닙니다). 새로 만든 파일은 보관소로 옮기기만 하고, 지운 파일은 적용 전 내용을 놓기만 하며, 훅 등록은 다시 등록합니다. 고친 사본은 보관소에 남습니다(cys repair status 로 확인). 업데이트가 그 파일을 이미 바꿨으면 아무것도 바꾸지 않고 그 사실을 알립니다."
         : "이 부서에 가장 최근에 적용된 수리 한 건을 적용 전 내용으로 되돌립니다. 바뀐 파일은 원자적 맞바꾸기로, 새로 만든 파일은 보관소로 옮겨서, 지운 파일은 적용 전 내용을 빈 자리에 놓아서 되돌리고, 훅 등록은 다시 등록합니다. 고친 사본은 보관소에 남습니다(cys repair status 로 확인). 업데이트가 그 파일을 이미 바꿨으면 아무것도 바꾸지 않고 그 사실을 알립니다.",
     },
-    action: async () => {
+    action: IS_MACOS ? runMacRepairRevert : async () => {
       try {
         const r = (await invoke("repair_revert_last", { socket: null })) as { repair?: string; reverted?: boolean; result?: { why?: string } } | null;
         if (r?.reverted) {
