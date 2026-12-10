@@ -46,6 +46,7 @@ function fixture(open = true) {
   let member = true;
   let unknown = false;
   let denyRepair = false;
+  let denyDecisionForOtherGate = false;
   let requests = [card];
   let feedRead: (() => Promise<unknown>) | undefined;
   let repairRead: (() => Promise<unknown>) | undefined;
@@ -87,6 +88,7 @@ function fixture(open = true) {
       }
       case "repair_approval_decide":
         if (!member && args?.socket === lane) throw Error("socket_not_allowed: registry removed");
+        if (denyDecisionForOtherGate && args?.socket === lane) throw Error("socket_not_allowed: operator directory unavailable");
         daemonDecisions.push(name); return {};
       case "repair_revert_preview": return preview;
       case "repair_revert_confirm": return outcome;
@@ -165,6 +167,7 @@ function fixture(open = true) {
     omit: (labels: string[], unknown = false) => { notice = { labels, unknown }; },
     setPreview: (value: unknown) => { preview = value; },
     setOutcome: (value: unknown) => { outcome = value; },
+    denyDecision: () => { denyDecisionForOtherGate = true; },
     ids: () => board.children.flatMap((child) => child.dataset.requestId ?? []),
     feedCalls: () => furtherFeed,
     setFeed: (read: () => Promise<unknown>) => { feedRead = read; },
@@ -354,7 +357,7 @@ test("A3540 C1 a stale card denied by the registry gate gives one reason and sen
   expect(typeof reject?.onclick).toBe("function");
   await reject!.onclick!();
   await drain();
-  expect(w.feedback).toEqual(["부서 등록을 확인할 수 없어 승인 요청에 응답하지 않았습니다."]);
+  expect(w.feedback).toEqual(["부서의 승인 연결을 확인할 수 없어 요청에 응답하지 않았습니다."]);
   expect(w.calls.filter((method) => method === "repair_approval_decide")).toHaveLength(1);
   expect(w.daemonDecisions).toEqual([]);
   expect(w.ids()).toEqual([]);
@@ -417,4 +420,40 @@ test("A3540 keeps shared omitted-workspace events and org_status unchanged", asy
   expect(w.missing).toEqual([]);
   expect(w.io.filter(({ name }) => name === "org_status")).toEqual([{ name: "org_status", args: { socket: lane } }]);
   expect(w.events).toEqual([["cell", "dept-1", 42, {}], ["cell", "dept-1", 42, {}], ["exit", 42, lane, true]]);
+});
+
+test("A3542 a different gate can refuse a registered approval without blaming registration", async () => {
+  const w = fixture(true);
+  await w.refreshFeed();
+  const card = w.board.children.find((child) => child.dataset.requestId === "rq-1");
+  const actions = card?.children.find((child) => child.className === "cc-feed-actions");
+  const reject = actions?.children.find((child) => child.textContent === repair.REPAIR_REJECT_LABEL);
+  expect(typeof reject?.onclick).toBe("function");
+  w.denyDecision();
+  await reject!.onclick!();
+  await drain();
+  expect(w.feedback).toEqual(["부서의 승인 연결을 확인할 수 없어 요청에 응답하지 않았습니다."]);
+  expect(w.daemonDecisions).toEqual([]);
+  expect(w.ids()).toContain("rq-1");
+});
+
+test("A3542 reports restored files and the failed hook when a revert is incomplete", async () => {
+  const w = fixture(false);
+  w.setOutcome({
+    kind: "incomplete",
+    files: [{ rel: "bin/a.py", outcome: "applied" }],
+    hook_step: { error: "hook unavailable" },
+  });
+  await w.invokeRevertFromPalette();
+  expect(w.feedback[0]).toBe("수리 되돌리기를 마치지 못했습니다.");
+  expect(w.feedback[1]).toContain("bin/a.py");
+  expect(w.feedback[1]).toContain("hook unavailable");
+});
+
+test("A3542 separates unavailable preview from a proven empty store", async () => {
+  const w = fixture(false);
+  w.setPreview({ kind: "unavailable" });
+  await w.invokeRevertFromPalette();
+  expect(w.feedback).toEqual(["수리 기록을 확인할 수 없어 되돌리기를 미리 볼 수 없습니다."]);
+  expect(w.calls).toEqual(["repair_revert_preview"]);
 });
