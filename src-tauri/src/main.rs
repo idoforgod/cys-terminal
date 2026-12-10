@@ -19183,7 +19183,7 @@ osascript 를 실행할 수 없어 건너뜁니다({e}) — macOS 가 아닌 환
             (ApprovalSocket::RegistryUnknown, "registry_unavailable:"),
         ] {
             let blocked = repair_approval_params(access, json!({}), || panic!("refused route read token"))
-                .map(|_| panic!("refused route reached the RPC boundary"));
+                .map(|_| -> Value { panic!("refused route reached the RPC boundary") });
             assert!(blocked.unwrap_err().starts_with(code));
         }
     }

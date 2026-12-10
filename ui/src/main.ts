@@ -7532,7 +7532,7 @@ interface ApprovalView {
 }
 let approvalScope: ApprovalScope | undefined;
 let approvalRoster: ApprovalLane[] = [];
-const confirmedApprovals = new Map<string | undefined, { value: ApprovalRead; readable: boolean }>();
+const confirmedApprovals = new Map<string | undefined, { value: ApprovalRead; readable: boolean; count: number }>();
 const approvalFlights = new Map<string | undefined, { generation: number; request: Promise<ApprovalRead>; followUp: boolean }>();
 const approvalRefresh = createApprovalRefresh(runApprovalRefresh);
 
@@ -7578,12 +7578,7 @@ function finishApprovalReads(generation: number, ordinary?: Map<string | undefin
     for (const key of pendingBySocket.keys()) if (!eligible(key)) pendingBySocket.delete(key);
     for (const [socket, value] of ordinary) if (eligible(keyOf(socket))) pendingBySocket.set(keyOf(socket), value);
   }
-  let repairCount = 0;
-  const now = Date.now();
-  for (const { value } of confirmedApprovals.values()) {
-    repairCount += new Set(value.requests.filter((card) => card.state === "pending" &&
-      (card.expires_at === undefined || card.expires_at * 1000 > now)).map((card) => card.request_id)).size;
-  }
+  const repairCount = [...confirmedApprovals.values()].reduce((n, { count }) => n + count, 0);
   pendingApprovals = [...pendingBySocket.values()].reduce((n, value) => n + value, repairCount);
   updatePendingBadges(pendingApprovals);
 }
@@ -7612,7 +7607,8 @@ async function runApprovalRefresh({ generation, includeBoard, followUp }: {
   const received = await feed as { sockets?: { socket: string; dept: string | null; display_name?: string; ok: boolean; items?: FeedItem[]; replyable?: boolean }[];
     legacy?: { items?: FeedItem[] } } | null;
   if (!approvalRefresh.current(generation)) return;
-  approvalScope = { base_socket: rawScope?.base_socket ?? approvalScope?.base_socket ?? "", known, lanes: roster };
+  const baseSocket = typeof rawScope?.base_socket === "string" ? rawScope.base_socket : approvalScope?.base_socket ?? "";
+  approvalScope = { base_socket: baseSocket, known, lanes: roster };
   approvalRoster = roster;
   if (known) {
     for (const key of confirmedApprovals.keys()) if (key !== undefined && !roster.some((row) => sameSocket(row.socket, key))) confirmedApprovals.delete(key);
@@ -7621,6 +7617,7 @@ async function runApprovalRefresh({ generation, includeBoard, followUp }: {
   }
   const repair: RepairBoard = { cards: [], failed: [] };
   const names = new Map(roster.map((row) => [row.dept, ownerNamedDept(row.socket, row.display_name || row.dept)]));
+  const now = Date.now();
   [undefined, ...roster.map((row) => row.socket)].forEach((socket, index) => {
     const row = roster[index - 1];
     const result = results[index];
@@ -7629,7 +7626,9 @@ async function runApprovalRefresh({ generation, includeBoard, followUp }: {
     const previous = confirmedApprovals.get(previousKey);
     if (previousKey !== socket) confirmedApprovals.delete(previousKey);
     const value = result ?? previous?.value;
-    if (value) confirmedApprovals.set(socket, { value, readable: result !== undefined });
+    const count = result ? new Set(result.requests.filter((card) => card.state === "pending" &&
+      (card.expires_at === undefined || card.expires_at * 1000 > now)).map((card) => card.request_id)).size : previous?.count ?? 0;
+    if (value) confirmedApprovals.set(socket, { value, readable: result !== undefined, count });
     const label = row ? names.get(row.dept)! : "본부";
     if (!result) repair.failed.push({ label, error: "현재 목록을 확인할 수 없습니다" });
     if (!value) return;
@@ -7643,14 +7642,16 @@ async function runApprovalRefresh({ generation, includeBoard, followUp }: {
   });
   finishApprovalReads(generation);
   if (!(includeFeed && ccOpen && ccTab === "feed")) return;
-  const baseRow = received?.sockets?.find((row) => row.dept === null);
+  const ordinaryRows = Array.isArray(received?.sockets) ? received.sockets.filter((row) => row && typeof row.socket === "string") : [];
+  const baseRow = ordinaryRows.find((row) => row.dept === null);
   const deptSections = known ? roster.map((lane) => {
-    const row = received?.sockets?.find((row) => row.dept === lane.dept && sameSocket(row.socket, lane.socket));
+    const row = ordinaryRows.find((row) => row.dept === lane.dept && sameSocket(row.socket, lane.socket));
     const items = row?.ok && Array.isArray(row.items) ? row.items : [];
     return { socket: lane.socket, dept: lane.dept, label: names.get(lane.dept)!, items,
       ok: row?.ok === true, replyable: row?.replyable === true && lane.replyable };
   }) : [];
-  renderApprovalFeed({ items: (baseRow?.ok && Array.isArray(baseRow.items) ? baseRow.items : received?.legacy?.items ?? []).slice().reverse(),
+  const legacyItems = Array.isArray(received?.legacy?.items) ? received.legacy.items : [];
+  renderApprovalFeed({ items: (baseRow?.ok && Array.isArray(baseRow.items) ? baseRow.items : legacyItems).slice().reverse(),
     deptSections, repair, legacyMode: !!received?.legacy, baseUnreachable: !baseRow?.ok && !received?.legacy, registryUnknown: !known });
 }
 

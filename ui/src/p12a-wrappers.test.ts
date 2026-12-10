@@ -189,6 +189,7 @@ test("P12A superseded refresh preserves the visible board until the newer refres
 
 test("P12A a removed lane cannot return through an admitted old repair reply", async () => {
   const w = fixture(false);
+  w.state.workspaces = [{}, { socket: lane, seat: true }];
   const reply = hold<unknown>();
   let admitted = false;
   w.setRepair(() => { admitted = true; return reply.promise; });

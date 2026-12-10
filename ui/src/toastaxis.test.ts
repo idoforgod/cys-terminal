@@ -202,7 +202,7 @@ function build(opts: { quiet: boolean; ccOpen?: boolean; slugs?: Record<string, 
     taskRow: () => "<row/>",
     invoke: getSpy("invoke", (command) => Promise.resolve(
       command === "approval_scope" ? { known: true, base_socket: "/fixture/cys.sock", lanes: [] } :
-      command === "feed_list_all" ? { sockets: [{ dept: null, ok: true, items: [] }] } :
+      command === "feed_list_all" ? { sockets: [{ socket: "/fixture/cys.sock", dept: null, ok: true, items: [] }] } :
       command === "repair_approval_list" ? { lane: "base", requests: [] } : { items: [], groups: [], total: 0 })),
   };
   const out: Record<string, (...a: any[]) => any> = {};
