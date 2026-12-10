@@ -45,6 +45,55 @@ describe("U7-B the restore-progress toasts", () => {
   });
 });
 
+// Drive the real registered callback with the producer's result event. No application window or daemon.
+const restoreListenerJs = new Bun.Transpiler({ loader: "ts" }).transformSync(restoreListener);
+async function restoreResultToast(payload: Record<string, unknown>): Promise<[string, string, string]> {
+  const notices: [string, string, string][] = [];
+  const run = new Function("listen", "toast", "dismissToast", "stickyToast", "factoryResetting", "resetCompleted",
+    `return (async () => { ${restoreListenerJs} })();`);
+  await run(
+    (_name: string, callback: (e: { payload: unknown }) => void) => { callback({ payload }); },
+    (...args: [string, string, string]) => { notices.push(args); },
+    () => {}, () => {}, false, false,
+  );
+  expect(notices).toHaveLength(1);
+  return notices[0]!;
+}
+
+describe("row 21 organization restore results", () => {
+  it("keeps a failed attempt separate from an unverified department", async () => {
+    const [kind, title, body] = await restoreResultToast({
+      phase: "done", hq_ok: true, ok: 1, fail: 1, hq_result: "command-completed", unverified: 1,
+    });
+    expect(kind).toBe("health");
+    expect(title).toContain("실패");
+    expect(body).toContain("실패 1");
+    expect(body).toContain("미확인 1");
+    expect(body).not.toContain("성공");
+  });
+
+  it("reports an explicitly unverified HQ result without calling it a failure", async () => {
+    const [kind, title, body] = await restoreResultToast({
+      phase: "done", hq_ok: false, hq_result: "unverified", fail: 0, unverified: 0,
+    });
+    expect(kind).toBe("watchdog");
+    expect(title).toContain("미확인");
+    expect(body).toContain("본부");
+    expect(body).not.toContain("실패");
+  });
+
+  it("keeps a known HQ attempt failure visible alongside an unverified department", async () => {
+    const [kind, title, body] = await restoreResultToast({
+      phase: "done", hq_ok: false, ok: 1, hq_result: "failed", fail: 0, unverified: 1,
+    });
+    expect(kind).toBe("health");
+    expect(title).toContain("본부");
+    expect(body).toContain("실패");
+    expect(body).toContain("미확인 1");
+    expect(body).not.toContain("성공");
+  });
+});
+
 // the real rotation function, run with the same rig style as rotationprobe.test.ts
 const begin = main.indexOf("let verSkewBadge:");
 const end = main.indexOf("async function promptPackInstall", begin);
