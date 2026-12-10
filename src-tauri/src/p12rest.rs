@@ -303,11 +303,18 @@ mod mac {
         let line = frame("repair.revert", json!({"repair":selected.repair, "preview":selected.proof, "operator_token":token}));
         match roundtrip(&mut stream, &line).await {
             Some(value) if value["ok"] == true && value["result"]["reverted"] == true => json!({"kind":"reverted"}),
-            Some(value) if value["ok"] == true && value["result"]["reverted"] == false =>
-                json!({"kind":"declined","reason":value["result"]["result"]["why"].as_str().unwrap_or("")}),
+            Some(value) if value["ok"] == true && value["result"]["reverted"] == false => {
+                let result = &value["result"];
+                let reason = result["result"]["why"].as_str().unwrap_or("");
+                if result["effect"] == "none" {
+                    json!({"kind":"declined", "reason":reason})
+                } else {
+                    json!({"kind":"incomplete", "reason":reason, "files":result["files"], "hook_step":result["hook_step"]})
+                }
+            }
             Some(value) if value["ok"] == false && value["error"]["code"] == "revert_preview_changed" => json!({"kind":"changed"}),
-            // A daemon error can be reported after a filesystem operation. Only a
-            // successful negative result or checked preview mismatch proves refusal.
+            // A daemon error can follow a filesystem effect. An explicit no-effect reply
+            // or a checked preview mismatch is needed to say nothing was reverted.
             _ => json!({"kind":"uncertain"}),
         }
     }

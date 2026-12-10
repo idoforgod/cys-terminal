@@ -9027,13 +9027,23 @@ async function runMacRepairRevert() {
   if (!(await confirmModal("직전 수리 되돌리기",
     `${preview.lane}의 수리 ${preview.repair}을(를) 적용 전 상태로 되돌립니다. 현재 사본은 보관소에 남습니다.`))) return;
   const result = await invoke("repair_revert_confirm", { handle: preview.handle }).catch(() => undefined) as
-    { kind: "reverted" | "refused" | "changed" | "uncertain" | "declined"; reason?: string } | undefined;
+    { kind: "reverted" | "refused" | "changed" | "uncertain" | "declined"; reason?: string } |
+    { kind: "incomplete"; reason?: string; files?: Array<{ rel: string; outcome: string; why?: string }>;
+      hook_step?: "ok" | { error?: string } } | undefined;
   if (result?.kind === "reverted") {
     toast("watchdog", "수리를 되돌렸습니다", `${preview.lane} · ${preview.repair}`);
   } else if (result?.kind === "refused") {
     toast("health", "선택한 부서를 확인할 수 없어 되돌리기 요청을 보내지 않았습니다.", "");
   } else if (result?.kind === "changed") {
     toast("health", "선택한 수리가 바뀌었습니다. 다시 미리 보세요.", "");
+  } else if (result?.kind === "incomplete") {
+    const details = (result.files ?? []).map(({ rel, outcome, why }) => {
+      const status = outcome === "applied" ? "복구됨" : outcome === "superseded" ? "복구하지 않음" : "복구 미완료";
+      return `${rel} · ${status}${why ? ` (${why})` : ""}`;
+    });
+    if (result.hook_step === "ok") details.push("훅 재등록 완료");
+    else if (result.hook_step?.error) details.push(`훅 재등록 실패 · ${result.hook_step.error}`);
+    toast("health", "수리 되돌리기를 마치지 못했습니다.", details.join(" · ") || result.reason || "");
   } else if (result?.kind === "declined") {
     toast("health", "수리를 되돌리지 않았습니다.", result.reason ?? "");
   } else {

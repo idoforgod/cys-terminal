@@ -4585,13 +4585,22 @@ mod apply_verbs {
             }
             v
         })?;
-        Ok(json!({
+        let mut reply = json!({
             "repair": id.as_str(),
             "reverted": report.outcome == ApplyOutcome::Applied,
             "result": outcome_json(&report.outcome),
             "files": report.files.iter().map(|(rel, o)| { let mut v = outcome_json(o); v["rel"] = json!(rel); v }).collect::<Vec<_>>(),
             "hook_step": match &report.hook_step { None => Value::Null, Some(Ok(())) => json!("ok"), Some(Err(e)) => json!({"error": e}) },
-        }))
+        });
+        // The palette needs the effect classification. Preserve the legacy revert reply.
+        if expected_stamp.is_some() {
+            reply["effect"] = json!(match &report.outcome {
+                ApplyOutcome::Applied => "complete",
+                ApplyOutcome::Superseded(_) => "none",
+                ApplyOutcome::Declined(_) => "incomplete",
+            });
+        }
+        Ok(reply)
     }
 
     pub(crate) fn revert_preview(ctx: &Ctx<'_>) -> Result<Value, VerbError> {
