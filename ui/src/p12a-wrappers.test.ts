@@ -251,7 +251,9 @@ test("P12REST C2 sends one raw repair read for equivalent pipe spellings", async
   w.setPipe(() => reply.promise);
   const name = "\\\\.\\pipe\\cys-dept-dept-1";
   const first = w.approvalRead(name, 1, false);
-  const second = w.approvalRead("\\\\.\\pipe\\CYS-DEPT-DEPT-1", 1, false);
+  // Treat the alias as a follow-up reader so this fixture does not schedule
+  // another refresh when it joins. Only the aliased in-flight read is under test.
+  const second = w.approvalRead("\\\\.\\pipe\\CYS-DEPT-DEPT-1", 1, true);
   const requested = () => w.calls.filter((call) => call === "repair_approval_list").length;
   const during = requested();
   const result = { lane: "cys-dept-dept-1", requests: [] };
