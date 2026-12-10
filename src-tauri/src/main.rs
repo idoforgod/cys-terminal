@@ -9858,6 +9858,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn row21_restore_sidecar_spawn_failure_is_failed() {
+        // The current executable is a file, so a path beneath it cannot start a child.
+        let missing = std::env::current_exe().unwrap().join("missing-restore-sidecar");
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        assert_eq!(
+            runtime.block_on(restore_sidecar_attempt(None, missing)),
+            RestoreAttempt::Failed,
+        );
+    }
+
+    #[test]
     fn row21_restore_attempt_exit_classifies_unknown_separately() {
         assert_eq!(RestoreAttempt::from_exit(Some(0)), RestoreAttempt::CommandCompleted);
         assert_eq!(RestoreAttempt::from_exit(Some(1)), RestoreAttempt::Failed);
