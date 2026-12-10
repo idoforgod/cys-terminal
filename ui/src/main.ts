@@ -7688,7 +7688,8 @@ async function decideRepair(requestId: string, decision: "approve" | "reject", s
     await invoke("repair_approval_decide", { requestId, decision, socket: socket ?? null });
     if (decision === "approve") daemonToast("feed", "본인 확인 창을 띄웠습니다", "운영체제 창에서 Touch ID 또는 로그인 암호로 확인하세요.");
   } catch (e) {
-    if (/^(socket_not_allowed|registry_unavailable):/.test(String(e))) {
+    const reason = e instanceof Error ? e.message : String(e);
+    if (/^(socket_not_allowed|registry_unavailable):/.test(reason)) {
       toast("feed", "부서 등록을 확인할 수 없어 승인 요청에 응답하지 않았습니다.", "");
     } else {
       daemonToast("feed", "수리 승인 요청을 처리하지 못했습니다", String(e));
