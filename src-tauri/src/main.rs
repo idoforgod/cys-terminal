@@ -9604,8 +9604,6 @@ fn main() {
             repair_approval_decide,
             repair_revert_last,
             p12rest::repair_registration_notice,
-            p12rest::repair_revert_preview,
-            p12rest::repair_revert_confirm,
         ])
         .setup(|app| {
             let handle = app.handle().clone();

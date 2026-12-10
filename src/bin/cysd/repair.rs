@@ -693,7 +693,6 @@ pub(crate) fn handle_with(
         "commit" => ledger_verbs::commit(ctx, caller, params),
         "attest_verify" => ledger_verbs::attest(ctx, caller, params, ReviewerSlot::Reviewer1),
         "attest_audit" => ledger_verbs::attest(ctx, caller, params, ReviewerSlot::Reviewer2),
-        "list" if params["revert_preview"] == true => apply_verbs::revert_preview(ctx),
         "list" => ledger_verbs::list(ctx, params),
         "close_defect" => ledger_verbs::decide_defect(ctx, caller, params, cys::repair::intake::DecisionAction::Close),
         "merge_defect" => ledger_verbs::decide_defect(ctx, caller, params, cys::repair::intake::DecisionAction::Merge),
@@ -4434,7 +4433,7 @@ pub(crate) mod propagate_verbs {
 mod apply_verbs {
     use super::{Caller, Ctx, VerbError};
     use cys::repair::apply::{
-        end_unapplied_in, never_applied_blocker_in, ApplyOutcome, EndUnapplied,
+        end_unapplied_in, never_applied_blocker_in, revert_in, ApplyOutcome, EndUnapplied,
         NoFaults, OpEnv, RevertCaller,
     };
     use cys::repair::ledger::{self, RepairRecord};
@@ -4466,17 +4465,6 @@ mod apply_verbs {
     /// CH3: a running repair may still CLOSE). The existing pack-apply lock is TRIED, never waited for
     /// in a request (the CLI waits 40 s): held by `cys pack-update` → refused, nothing changed.
     pub(crate) fn revert(ctx: &Ctx<'_>, caller: &Caller, p: &Value) -> Result<Value, VerbError> {
-        let expected_stamp = if let Some(preview) = p.get("preview") {
-            if ctx.windows || p["repair"].as_str().is_none()
-                || preview["lane"].as_str() != Some(ctx.lane.0.as_str())
-                || preview["incarnation"].as_str() != Some(ctx.incarnation.as_str())
-            {
-                return Err(VerbError::new("revert_preview_changed", "the selected lane changed"));
-            }
-            Some(preview["stamp"].as_str().ok_or_else(|| VerbError::new("invalid_params", "missing revert preview stamp"))?)
-        } else {
-            None
-        };
         // CT11: `{"latest": true}` (the app's "직전 수리 되돌리기") — the most recently APPLIED repair
         // of THIS lane, chosen by this lane's application evidence (the time its row records the
         // apply here), never by repair number or by origin
@@ -4521,7 +4509,7 @@ mod apply_verbs {
         // 0.15.2 ADD-WINREPAIR W1: a repair that never changed this installation is simply ENDED —
         // every platform and class (no live file changes; its files are free again).
         let mut not_ended = None;
-        if expected_stamp.is_none() && rec.origin_lane == ctx.lane
+        if rec.origin_lane == ctx.lane
             && matches!(rec.state, RepairState::InProgress | RepairState::AwaitingApproval)
         {
             // a repair with any trace of an application takes the ordinary revert below, unchanged
@@ -4563,7 +4551,7 @@ mod apply_verbs {
         }
         let lock_file = cys::pack_apply_lock::pack_apply_lock_path_for(&ctx.pack_dir);
         let ran = cys::pack_apply_lock::try_with_apply_lock(&lock_file, || {
-            cys::repair::apply::revert_with_preview(&env, &id, by, ctx.hook_step, &locked, expected_stamp)
+            revert_in(&env, &id, by, ctx.hook_step, &locked)
         })
         .map_err(|e| VerbError::new("io", e))?;
         let Some(result) = ran else {
@@ -4576,70 +4564,19 @@ mod apply_verbs {
             ));
         };
         let report = result.map_err(|e| {
-            if matches!(&e, RepairError::Precondition(reason) if reason == cys::repair::apply::REVERT_PREVIEW_CHANGED) {
-                return VerbError::new("revert_preview_changed", cys::repair::apply::REVERT_PREVIEW_CHANGED);
-            }
             let mut v = VerbError::from(e);
             if let Some(why) = &not_ended {
                 v.message = format!("{} · 적용 전 수리로 끝내지도 않았습니다: {why}", v.message);
             }
             v
         })?;
-        let mut reply = json!({
+        Ok(json!({
             "repair": id.as_str(),
             "reverted": report.outcome == ApplyOutcome::Applied,
             "result": outcome_json(&report.outcome),
             "files": report.files.iter().map(|(rel, o)| { let mut v = outcome_json(o); v["rel"] = json!(rel); v }).collect::<Vec<_>>(),
             "hook_step": match &report.hook_step { None => Value::Null, Some(Ok(())) => json!("ok"), Some(Err(e)) => json!({"error": e}) },
-        });
-        // The palette needs the effect classification. Preserve the legacy revert reply.
-        if expected_stamp.is_some() {
-            reply["effect"] = json!(match &report.outcome {
-                ApplyOutcome::Applied => "complete",
-                ApplyOutcome::Superseded(_) => "none",
-                ApplyOutcome::Declined(_) => "incomplete",
-            });
-        }
-        Ok(reply)
-    }
-
-    // Unlike the legacy picker, the palette may only show "empty" after a checked read.
-    // An unreadable selected-lane row could contain the most recent application.
-    fn latest_applied_checked(ctx: &Ctx<'_>) -> Result<Option<RepairId>, RepairError> {
-        let mut best: Option<(f64, RepairId)> = None;
-        for id in ledger::list_ids_checked_in(&ctx.root)? {
-            let Some(row) = ledger::read_lane_in(&ctx.root, &id, &ctx.lane)? else {
-                continue;
-            };
-            let rec = ledger::read_record_in(&ctx.root, &id)?
-                .ok_or_else(|| RepairError::Corrupt(format!("{}: repair record is missing", id.as_str())))?;
-            if cys::repair::apply::revertible_here(&rec, &row, &ctx.lane) {
-                let at = row.probation.as_ref().map(|p| p.applied_at).unwrap_or(row.updated_at);
-                if best.as_ref().is_none_or(|(t, _)| at > *t) {
-                    best = Some((at, id));
-                }
-            }
-        }
-        Ok(best.map(|(_, id)| id))
-    }
-
-    pub(crate) fn revert_preview(ctx: &Ctx<'_>) -> Result<Value, VerbError> {
-        let unavailable = |error: RepairError| VerbError::new("revert_preview_unavailable", error.to_string());
-        let Some(id) = latest_applied_checked(ctx).map_err(unavailable)? else {
-            return Ok(json!({"kind": "empty", "lane": &ctx.lane.0, "incarnation": &ctx.incarnation}));
-        };
-        ctx.locked(id.as_str(), || -> Result<Value, RepairError> {
-            let rec = ledger::read_record_in(&ctx.root, &id)?
-                .ok_or_else(|| RepairError::Precondition("repair changed".into()))?;
-            let row = ledger::read_lane_in(&ctx.root, &id, &ctx.lane)?
-                .ok_or_else(|| RepairError::Precondition("lane row changed".into()))?;
-            if !cys::repair::apply::revertible_here(&rec, &row, &ctx.lane) {
-                return Err(RepairError::Precondition("repair changed".into()));
-            }
-            let stamp = cys::repair::apply::revert_application_stamp(&rec, &row)?;
-            Ok(json!({"kind": "ready", "repair": id.as_str(), "stamp": stamp,
-                "lane": &ctx.lane.0, "incarnation": &ctx.incarnation}))
-        }).map_err(unavailable)
+        }))
     }
 
     /// CT11 / DX1: the repair whose apply in THIS lane is the most recent (its row's `applied_at`)

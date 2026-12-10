@@ -2257,26 +2257,6 @@ pub fn revert_in(
     hooks: &HookStepFn<'_>,
     locked: &RepairLock<'_>,
 ) -> Result<RevertReport, RepairError> {
-    revert_with_preview(env, id, by, hooks, locked, None)
-}
-
-pub const REVERT_PREVIEW_CHANGED: &str = "the selected repair changed";
-
-pub fn revert_application_stamp(rec: &RepairRecord, row: &ledger::LaneRecord) -> Result<String, RepairError> {
-    use sha2::{Digest, Sha256};
-    let bytes = serde_json::to_vec(&(rec, row))
-        .map_err(|error| RepairError::Corrupt(error.to_string()))?;
-    Ok(format!("{:x}", Sha256::digest(bytes)))
-}
-
-pub fn revert_with_preview(
-    env: &OpEnv<'_>,
-    id: &RepairId,
-    by: RevertCaller,
-    hooks: &HookStepFn<'_>,
-    locked: &RepairLock<'_>,
-    expected_stamp: Option<&str>,
-) -> Result<RevertReport, RepairError> {
     // EJ4: the repair's ONE guard for the whole revert (tried; held → busy, never waited for)
     let Some(_guard) = super::guard::RepairGuard::try_take(env.root, id) else {
         return Err(RepairError::Locked(format!("{}: {}", id.as_str(), super::guard::BUSY)));
@@ -2297,11 +2277,6 @@ pub fn revert_with_preview(
     let row = ledger::read_lane_in(env.root, id, env.lane)?.ok_or_else(|| {
         RepairError::Precondition(format!("{}: 이 부서에는 이 수리의 행이 없습니다", id.as_str()))
     })?;
-    if let Some(expected) = expected_stamp {
-        if !revertible_here(&rec, &row, env.lane) || revert_application_stamp(&rec, &row)? != expected {
-            return Err(RepairError::Precondition(REVERT_PREVIEW_CHANGED.into()));
-        }
-    }
     let has_hooks = ledger::hook_lines(&rec).next().is_some();
     // DR7: an interrupted revert of this repair in this lane is completed first (never re-planned
     // against a row an already-restored file no longer matches)

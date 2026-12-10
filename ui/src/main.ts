@@ -9008,55 +9008,6 @@ interface PaletteItem {
   confirm?: { title: string; body: string }; // 있으면 실행 전 confirmModal 통과 요구(파괴적 액션)
 }
 
-async function runMacRepairRevert() {
-  const selected = current();
-  const home = selected && shellHome(selected);
-  if (!home || home.pending || home.deleting) {
-    toast("health", "되돌리기를 미리 보려면 준비된 부서 탭을 선택하세요.", "");
-    return;
-  }
-  const socket = home.socket ?? null;
-  const preview = await invoke("repair_revert_preview", { socket }).catch(() => undefined) as
-    { kind: "ready"; handle: string; lane: string; repair: string } | { kind: "empty" | "unavailable" } | undefined;
-  if (preview?.kind === "empty") {
-    toast("health", "되돌릴 수 있는 수리가 없습니다.", "");
-    return;
-  }
-  if (preview?.kind === "unavailable") {
-    toast("health", "수리 기록을 확인할 수 없어 되돌리기를 미리 볼 수 없습니다.", "");
-    return;
-  }
-  if (preview?.kind !== "ready") {
-    toast("health", "선택한 부서를 확인할 수 없어 되돌리기 요청을 보내지 않았습니다.", "");
-    return;
-  }
-  if (!(await confirmModal("직전 수리 되돌리기",
-    `${preview.lane}의 수리 ${preview.repair}을(를) 적용 전 상태로 되돌립니다. 현재 사본은 보관소에 남습니다.`))) return;
-  const result = await invoke("repair_revert_confirm", { handle: preview.handle }).catch(() => undefined) as
-    { kind: "reverted" | "refused" | "changed" | "uncertain" | "declined"; reason?: string } |
-    { kind: "incomplete"; reason?: string; files?: Array<{ rel: string; outcome: string; why?: string }>;
-      hook_step?: "ok" | { error?: string } } | undefined;
-  if (result?.kind === "reverted") {
-    toast("watchdog", "수리를 되돌렸습니다", `${preview.lane} · ${preview.repair}`);
-  } else if (result?.kind === "refused") {
-    toast("health", "선택한 부서를 확인할 수 없어 되돌리기 요청을 보내지 않았습니다.", "");
-  } else if (result?.kind === "changed") {
-    toast("health", "선택한 수리가 바뀌었습니다. 다시 미리 보세요.", "");
-  } else if (result?.kind === "incomplete") {
-    const details = (result.files ?? []).map(({ rel, outcome, why }) => {
-      const status = outcome === "applied" ? "복구됨" : outcome === "superseded" ? "복구하지 않음" : "복구 미완료";
-      return `${rel} · ${status}${why ? ` (${why})` : ""}`;
-    });
-    if (result.hook_step === "ok") details.push("훅 재등록 완료");
-    else if (result.hook_step?.error) details.push(`훅 재등록 실패 · ${result.hook_step.error}`);
-    toast("health", "수리 되돌리기를 마치지 못했습니다.", details.join(" · ") || result.reason || "");
-  } else if (result?.kind === "declined") {
-    toast("health", "수리를 되돌리지 않았습니다.", result.reason ?? "");
-  } else {
-    toast("health", "되돌리기 결과를 확인할 수 없습니다.", "");
-  }
-}
-
 // org.status surface 1개의 webview 타입(필요 필드만 — 데몬 핸들러 handlers.rs org.status arm와 일치)
 interface OrgSurface {
   surface_id: number;
@@ -9380,14 +9331,14 @@ async function buildPaletteItems(): Promise<PaletteItem[]> {
     title: "직전 수리 되돌리기",
     subtitle: "이 부서에 가장 최근에 적용된 수리(시험 기간·사용 중) 한 건을 되돌립니다 — 고친 사본은 보관소에 남습니다",
     keywords: "repair revert 수리 되돌리기 직전 스스로 해결 롤백",
-    confirm: IS_MACOS ? undefined : {
+    confirm: {
       title: "직전 수리 되돌리기",
       // RULINGS CT11: the sentence says what THIS platform does (Windows: the two-move deposit-first form)
       body: IS_WINDOWS
         ? "이 부서에 가장 최근에 적용된 수리 한 건을 적용 전 내용으로 되돌립니다. 윈도우에서는 바뀐 파일을 먼저 보관소로 옮긴 뒤 비어 있는 자리에 적용 전 내용을 놓습니다(맞바꾸기가 아닙니다). 새로 만든 파일은 보관소로 옮기기만 하고, 지운 파일은 적용 전 내용을 놓기만 하며, 훅 등록은 다시 등록합니다. 고친 사본은 보관소에 남습니다(cys repair status 로 확인). 업데이트가 그 파일을 이미 바꿨으면 아무것도 바꾸지 않고 그 사실을 알립니다."
         : "이 부서에 가장 최근에 적용된 수리 한 건을 적용 전 내용으로 되돌립니다. 바뀐 파일은 원자적 맞바꾸기로, 새로 만든 파일은 보관소로 옮겨서, 지운 파일은 적용 전 내용을 빈 자리에 놓아서 되돌리고, 훅 등록은 다시 등록합니다. 고친 사본은 보관소에 남습니다(cys repair status 로 확인). 업데이트가 그 파일을 이미 바꿨으면 아무것도 바꾸지 않고 그 사실을 알립니다.",
     },
-    action: IS_MACOS ? runMacRepairRevert : async () => {
+    action: async () => {
       try {
         const r = (await invoke("repair_revert_last", { socket: null })) as { repair?: string; reverted?: boolean; result?: { why?: string } } | null;
         if (r?.reverted) {

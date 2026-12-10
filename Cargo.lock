@@ -768,10 +768,8 @@ name = "cys-app"
 version = "0.15.5"
 dependencies = [
  "base64 0.22.1",
- "core-foundation",
  "cys-terminal",
  "libc",
- "security-framework",
  "serde",
  "serde_json",
  "tauri",
