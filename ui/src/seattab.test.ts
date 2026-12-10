@@ -1248,3 +1248,26 @@ describe("S sibling entry points (verdict: look for the SAME class at every othe
     expect(callers(/\bfillHole\(/g, "fillHole")).toEqual(["placeCodexSeat", "renderRoleSlot"]);
   });
 });
+
+describe("M3f the role-slot click is a third finisher of the same class (found in the self-review of the fix round)", () => {
+  test("M3f [R] the slot's 'new shell' click finishing after the owner left the tab: the shell is in that tab, the owner's tab is NOT re-mounted and his focus is not taken", async () => {
+    const d = dept(1, X, split(pane(11, "master"), pane(-1, "worker"))), e = dept(2, Y, pane(31, "master"));
+    const { h, gates } = slotWorld([d, e], 0, { [X]: [row(11, "master", "claude")], [Y]: [row(31, "master", "claude")] });
+    h.target.focusedSid = 11;
+    const slot = h.api.renderRoleSlot({ sid: -1, role: "worker" }) as FakeEl;
+    h.api.render();
+    h.calls.length = 0;
+    const clears = h.root.clears;
+    const clicking = btnOf(slot, SHELL_BTN)!.fire("click");
+    await Promise.resolve();
+    h.target.activeWs = 1; // the owner clicked the other department while the shell was being made
+    gates[0].resolve(90);
+    await clicking;
+    expect(h.missing).toEqual([]);
+    expect(sidsOf(d.tree).includes(90)).toBe(true); // placed in the tab the click started in
+    expect(h.root.clears).toBe(clears); // the owner's tab was not re-mounted
+    expect(h.calls.some((c) => c.command === "setFocus")).toBe(false);
+    expect(h.calls.some((c) => c.command === "renderWsTabs")).toBe(true);
+    expect(h.calls.some((c) => c.command === "saveLayout")).toBe(true);
+  });
+});
