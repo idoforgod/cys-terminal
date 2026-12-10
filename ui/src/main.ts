@@ -6888,7 +6888,8 @@ function dropSeatTabs(tabs: Workspace[]): void {
 }
 /** ★R2: the default daemon has a seat tab but no ordinary tab of its own - the seat tab would be an orphan (New/Split from it do nothing, new rows have no home). */
 function defaultOwnerLost(): boolean {
-  return workspaces.some((w) => w.seat && !w.socket) && !workspaces.some((w) => !w.seat && !w.socket);
+  return workspaces.some((w) => w.seat && !w.socket) &&
+    !workspaces.some((w) => !w.pending && !w.seat && w.socket == null);
 }
 /** After a close path removed tabs: the base's "an empty list gets a tab, selected" plus the default-owner repair. The repair tab joins the list WITHOUT
  *  taking selection or focus (the owner is on another live tab); only an empty list has no selected tab, and then the new tab is selected as in the base. */
