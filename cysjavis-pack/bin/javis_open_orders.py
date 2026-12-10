@@ -868,14 +868,41 @@ def _append_event(sd, ev):
 
 def verify_chain(pack):
     sd = store_dir(pack)
+    events_path = _events_path(sd)
+    head_path = _head_path(sd)
+
+    def read_optional(path, limit=None):
+        try:
+            return _read_bytes(path, limit=limit)[0]
+        except FileNotFoundError:
+            return None
+
+    path = events_path
+    try:
+        raw_all = read_optional(path)
+        if raw_all is None or not raw_all.strip(b"\n"):
+            path = head_path
+            raw_head = read_optional(path)
+            # The first append writes events.jsonl before publishing events.head.
+            # Detect movement without reading a newly populated ledger in full.
+            path = events_path
+            if read_optional(path, limit=len(raw_all or b"") + 1) != raw_all:
+                return False, "ledger boundary changed during verify; retry"
+            path = head_path
+            if read_optional(path) != raw_head:
+                return False, "ledger boundary changed during verify; retry"
+            if raw_head is not None:
+                head = raw_head.strip()
+                if not re.fullmatch(rb"[0-9a-f]{64}", head):
+                    return False, "events.head unavailable: expected a SHA-256 digest"
+                if head != GENESIS.encode("ascii"):
+                    return False, "LOSS: events.head records history but events.jsonl has no events"
+            return True, "no events" if raw_all is None else "0 events, chain intact"
+    except OSError as exc:
+        return False, "%s unavailable: %s" % (os.path.basename(path), exc)
+
     prev = GENESIS
     n = 0
-    try:
-        raw_all = _read_bytes(_events_path(sd))[0]
-    except FileNotFoundError:
-        return True, "no events"
-    except NotRegular as e:
-        return False, str(e)
     if True:
         for raw in raw_all.split(b"\n"):
             if True:
@@ -891,12 +918,10 @@ def verify_chain(pack):
                     return False, "event %d does not follow event %d (chain broken)" % (n, n - 1)
                 prev = hashlib.sha256(line).hexdigest()
     try:
-        head = _read_bytes(_head_path(sd))[0].decode("ascii", "replace").strip()
-    except FileNotFoundError:
-        head = None
-    except NotRegular as e:
-        return False, str(e)
-    if n and head != prev:
+        raw_head = read_optional(head_path)
+    except OSError as exc:
+        return False, "events.head unavailable: %s" % exc
+    if raw_head is None or raw_head.decode("ascii", "replace").strip() != prev:
         return False, "the last event does not match events.head (rewritten or cut)"
     return True, "%d events, chain intact" % n
 
