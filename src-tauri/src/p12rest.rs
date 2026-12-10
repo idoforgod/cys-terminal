@@ -508,6 +508,8 @@ mod mac {
                 let fake_bytes: usize = std::fs::read_to_string(fixture.join("received-bytes")).unwrap().parse().unwrap();
                 std::fs::remove_file(&selected).unwrap();
 
+                let local = fixture.join("repair-local");
+                std::fs::create_dir_all(local.join("repairs")).unwrap();
                 let log = std::fs::File::create(fixture.join("daemon.log")).unwrap();
                 let mut real = FixtureProcess(Command::new(&daemon)
                     .env_clear()
@@ -515,6 +517,7 @@ mod mac {
                     .env("CYS_SOCKET", &actual)
                     .env("CYS_PACK_DIR", fixture.join("pack"))
                     .env("CYS_STATE_DIR", fixture.join("state"))
+                    .env("CYS_LOCAL_DIR", &local)
                     .env("CYS_DEPTS_JSON", fixture.join("depts.json"))
                     .env("CYS_NO_AUTORESTORE", "1")
                     .env("CYS_NO_OFFICE_BRIDGE", "1")
