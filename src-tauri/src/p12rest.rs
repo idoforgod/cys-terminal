@@ -23,6 +23,9 @@ mod mac {
     const PREVIEW_TTL: Duration = Duration::from_secs(120);
     const SOL_LOCAL: libc::c_int = 0;
     const LOCAL_PEERPID: libc::c_int = 2;
+    const LOCAL_PEERTOKEN: libc::c_int = 6;
+
+    type AuditToken = [u32; 8];
 
     #[derive(Default)]
     struct Notice {
@@ -165,7 +168,7 @@ mod mac {
         handle: String,
         expires: Instant,
         socket: PathBuf,
-        peer: Identity,
+        audit: AuditToken,
         repair: String,
         proof: Value,
     }
@@ -176,27 +179,59 @@ mod mac {
     #[cfg(test)]
     static REVERT_WRITE_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-    async fn checked_revert_connection(path: &Path) -> Option<(UnixStream, Identity)> {
+    fn peer_audit_token(stream: &UnixStream) -> Option<AuditToken> {
+        let fd = stream.as_raw_fd();
+        let (mut uid, mut gid) = (0, 0);
+        if unsafe { libc::getpeereid(fd, &mut uid, &mut gid) } != 0
+            || uid != unsafe { libc::geteuid() }
+        {
+            return None;
+        }
+        let mut audit = [0; 8];
+        let mut len = std::mem::size_of_val(&audit) as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(fd, SOL_LOCAL, LOCAL_PEERTOKEN, audit.as_mut_ptr().cast(), &mut len)
+        };
+        (rc == 0 && len as usize == std::mem::size_of_val(&audit)).then_some(audit)
+    }
+
+    async fn checked_revert_connection(path: &Path) -> Option<(BufReader<UnixStream>, AuditToken, String)> {
         if check_approval_socket(path) != ApprovalSocket::Allowed || !local_socket(path).ok()? {
             return None;
         }
         let stream = tokio::time::timeout(CONNECT_BUDGET, UnixStream::connect(path)).await.ok()?.ok()?;
-        let identity = peer(&stream).ok().flatten().filter(is_daemon)?;
-        Some((stream, identity))
+        let audit = peer_audit_token(&stream)?;
+        if !tauri::async_runtime::spawn_blocking(move || signature::trusted_daemon(audit)).await.ok()? {
+            return None;
+        }
+
+        // Authenticate execution before the first request. Authenticate the selected lane on
+        // this same stream, and confirm that the reply came from the observed peer.
+        let mut stream = BufReader::new(stream);
+        let reply = roundtrip(&mut stream, &frame("system.identify", json!({}))).await?;
+        let identity = &reply["result"];
+        if reply["ok"] != true || identity["socket_path"].as_str() != path.to_str()
+            || identity["daemon_pid"].as_u64() != Some(u64::from(audit[5]))
+            || peer_audit_token(stream.get_ref()) != Some(audit)
+        {
+            return None;
+        }
+        let incarnation = identity["incarnation"].as_str().filter(|s| !s.is_empty())?.to_owned();
+        Some((stream, audit, incarnation))
     }
 
-    async fn roundtrip(mut stream: UnixStream, line: &[u8]) -> Option<Value> {
+    async fn roundtrip(stream: &mut BufReader<UnixStream>, line: &[u8]) -> Option<Value> {
         // A failed write may have sent a prefix. Never retry this stream or open a new one.
         tokio::time::timeout(RPC_BUDGET, async {
             #[cfg(test)]
             if line.starts_with(b"{") && serde_json::from_slice::<Value>(line).is_ok_and(|frame| frame["method"] == "repair.revert") {
                 REVERT_WRITE_BYTES.fetch_add(line.len(), std::sync::atomic::Ordering::Relaxed);
             }
-            stream.write_all(line).await.ok()?;
+            stream.get_mut().write_all(line).await.ok()?;
             let mut reply = String::new();
-            let bytes = BufReader::new(stream).read_line(&mut reply).await.ok()?;
-            if bytes == 0 { return None; }
-            serde_json::from_str(&reply).ok()
+            if stream.read_line(&mut reply).await.ok()? == 0 { return None; }
+            let reply: Value = serde_json::from_str(&reply).ok()?;
+            (reply["id"] == 1).then_some(reply)
         }).await.ok().flatten()
     }
 
@@ -216,20 +251,29 @@ mod mac {
             let Some((name, _, label)) = entry else { return json!({"kind":"refused"}); };
             label.map(|label| format!("{label} ({name})")).unwrap_or(name)
         };
-        let Some((stream, peer)) = checked_revert_connection(&path).await else { return json!({"kind":"refused"}); };
-        let Some(response) = roundtrip(stream, &frame("repair.list", json!({"revert_preview":true}))).await else {
+        let Some((mut stream, audit, identified_incarnation)) = checked_revert_connection(&path).await else { return json!({"kind":"refused"}); };
+        let Some(response) = roundtrip(&mut stream, &frame("repair.list", json!({"revert_preview":true}))).await else {
             return json!({"kind":"refused"});
         };
         if response["ok"] != true { return json!({"kind":"refused"}); }
+        if peer_audit_token(stream.get_ref()) != Some(audit)
+            || check_approval_socket(&path) != ApprovalSocket::Allowed
+        {
+            return json!({"kind":"refused"});
+        }
         let result = &response["result"];
         if result["kind"] == "empty" { return json!({"kind":"empty"}); }
         let (Some(repair), Some(stamp), Some(lane), Some(incarnation)) = (
             result["repair"].as_str(), result["stamp"].as_str(), result["lane"].as_str(), result["incarnation"].as_str()
         ) else { return json!({"kind":"refused"}); };
-        if result["kind"] != "ready" { return json!({"kind":"refused"}); }
+        if result["kind"] != "ready" || lane != cys::lane::lane_key(&path)
+            || incarnation != identified_incarnation
+        {
+            return json!({"kind":"refused"});
+        }
         let handle = cys::repair::replay::random_hex(16);
         *REVERT.lock().unwrap() = Some(RevertPreview {
-            handle: handle.clone(), expires: Instant::now() + PREVIEW_TTL, socket: path, peer,
+            handle: handle.clone(), expires: Instant::now() + PREVIEW_TTL, socket: path, audit,
             repair: repair.to_owned(), proof: json!({"stamp": stamp, "lane": lane, "incarnation": incarnation}),
         });
         json!({"kind":"ready", "handle":handle, "lane":lane_name, "repair":repair})
@@ -245,17 +289,19 @@ mod mac {
             }
         };
         let Some(selected) = selected else { return json!({"kind":"refused"}); };
-        let Some((stream, peer)) = checked_revert_connection(&selected.socket).await else { return json!({"kind":"refused"}); };
-        if (peer.pid, peer.birth_seconds, peer.birth_microseconds, &peer.executable) !=
-           (selected.peer.pid, selected.peer.birth_seconds, selected.peer.birth_microseconds, &selected.peer.executable)
-           || check_approval_socket(&selected.socket) != ApprovalSocket::Allowed {
+        let Some((mut stream, audit, incarnation)) = checked_revert_connection(&selected.socket).await else {
+            return json!({"kind":"refused"});
+        };
+        if audit != selected.audit || selected.proof["incarnation"].as_str() != Some(incarnation.as_str())
+            || check_approval_socket(&selected.socket) != ApprovalSocket::Allowed
+        {
             return json!({"kind":"refused"});
         }
         #[cfg(test)]
         TOKEN_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let Some(token) = read_operator_token_for(&selected.socket) else { return json!({"kind":"refused"}); };
         let line = frame("repair.revert", json!({"repair":selected.repair, "preview":selected.proof, "operator_token":token}));
-        match roundtrip(stream, &line).await {
+        match roundtrip(&mut stream, &line).await {
             Some(value) if value["ok"] == true && value["result"]["reverted"] == true => json!({"kind":"reverted"}),
             Some(value) if value["ok"] == true && value["result"]["reverted"] == false =>
                 json!({"kind":"declined","reason":value["result"]["result"]["why"].as_str().unwrap_or("")}),
@@ -263,6 +309,92 @@ mod mac {
             // A daemon error can be reported after a filesystem operation. Only a
             // successful negative result or checked preview mismatch proves refusal.
             _ => json!({"kind":"uncertain"}),
+        }
+    }
+
+    mod signature {
+        use super::{AuditToken, Path};
+        use core_foundation::base::{CFType, CFTypeRef, TCFType};
+        use core_foundation::data::CFData;
+        use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
+        use core_foundation::string::{CFString, CFStringRef};
+        use core_foundation::url::CFURL;
+        use security_framework::os::macos::code_signing::{
+            Flags, GuestAttributes, SecCode, SecRequirement, SecStaticCode,
+        };
+        use std::fmt::Write;
+
+        #[link(name = "Security", kind = "framework")]
+        extern "C" {
+            // Security accepts either a live code or static code reference here.
+            fn SecCodeCopySigningInformation(code: CFTypeRef, flags: u32, out: *mut CFDictionaryRef) -> i32;
+            static kSecCodeInfoUnique: CFStringRef;
+            static kSecCodeInfoTeamIdentifier: CFStringRef;
+        }
+
+        fn signing_value(code: CFTypeRef, key: CFStringRef) -> Option<CFType> {
+            let mut info = std::ptr::null();
+            if unsafe { SecCodeCopySigningInformation(code, 0, &mut info) } != 0 || info.is_null() {
+                return None;
+            }
+            let info: CFDictionary<CFString, CFType> = unsafe { TCFType::wrap_under_create_rule(info) };
+            let key = unsafe { CFString::wrap_under_get_rule(key) };
+            info.find(&key).map(|value| (*value).clone())
+        }
+
+        fn signed_bundled_daemon() -> Option<SecStaticCode> {
+            let app = SecCode::for_self(Flags::NONE).ok()?;
+            let team = signing_value(app.as_CFTypeRef(), unsafe { kSecCodeInfoTeamIdentifier })?
+                .downcast::<CFString>()?.to_string();
+            if team.len() != 10 || !team.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()) {
+                return None;
+            }
+            // Bind the claimed team to the running app's validated signature before using it
+            // as the trust anchor for the bundled sidecar. Never consult PATH or the peer's path.
+            let signer = format!("anchor apple generic and certificate leaf[subject.OU] = \"{team}\"");
+            let app_requirement: SecRequirement = signer.parse().ok()?;
+            app.check_validity(Flags::NONE, &app_requirement).ok()?;
+            let path = std::env::current_exe().ok()?.parent()?.join("cysd");
+            let daemon = static_code(&path)?;
+            let daemon_requirement: SecRequirement = format!("{signer} and identifier \"cysd\"").parse().ok()?;
+            daemon.check_validity(Flags::NO_NETWORK_ACCESS, &daemon_requirement).ok()?;
+            Some(daemon)
+        }
+
+        fn static_code(path: &Path) -> Option<SecStaticCode> {
+            SecStaticCode::from_path(&CFURL::from_path(path, false)?, Flags::NONE).ok()
+        }
+
+        fn reference() -> Option<SecStaticCode> {
+            #[cfg(test)]
+            if let Some(path) = std::env::var_os("P12REST_TEST_CYSD") {
+                return static_code(&std::path::PathBuf::from(path));
+            }
+            signed_bundled_daemon()
+        }
+
+        fn verify(audit: AuditToken) -> Option<()> {
+            let reference = reference()?;
+            let hash = signing_value(reference.as_CFTypeRef(), unsafe { kSecCodeInfoUnique })?
+                .downcast::<CFData>()?;
+            if hash.bytes().len() != 20 {
+                return None;
+            }
+            let mut hex = String::with_capacity(40);
+            for byte in hash.bytes() {
+                write!(&mut hex, "{byte:02x}").ok()?;
+            }
+            let requirement: SecRequirement = format!("cdhash H\"{hex}\"").parse().ok()?;
+            let audit_bytes = audit.map(u32::to_ne_bytes).concat();
+            let token = CFData::from_buffer(&audit_bytes);
+            let mut attributes = GuestAttributes::new();
+            attributes.set_audit_token(token.as_concrete_TypeRef());
+            let guest = SecCode::copy_guest_with_attribues(None, &attributes, Flags::NONE).ok()?;
+            guest.check_validity(Flags::NONE, &requirement).ok()
+        }
+
+        pub(super) fn trusted_daemon(audit: AuditToken) -> bool {
+            verify(audit).is_some()
         }
     }
 
@@ -348,7 +480,7 @@ mod mac {
             let actual = fixture.join("cys-dept-actual/cys.sock");
             std::fs::create_dir_all(selected.parent().unwrap()).unwrap();
             std::fs::create_dir_all(default_socket().parent().unwrap()).unwrap();
-            std::fs::write(depts_registry_path(), json!({"depts":{"selected":{"socket":selected}}}).to_string()).unwrap();
+            std::fs::write(depts_registry_path(), json!({"depts":{"selected":{"socket":selected},"actual":{"socket":actual}}}).to_string()).unwrap();
             assert_eq!(check_approval_socket(&selected), ApprovalSocket::Allowed);
             let fake_dir = fixture.join("untrusted");
             std::fs::create_dir(&fake_dir).unwrap();
@@ -385,6 +517,9 @@ mod mac {
                 assert_eq!(identified["result"]["daemon_pid"], real.0.id());
                 assert_eq!(identified["result"]["socket_path"], actual.to_string_lossy().as_ref());
                 drop(identify_stream);
+                let expected = revert_preview(Some(actual.to_string_lossy().into_owned())).await;
+                assert_eq!(expected["kind"], "empty", "the trusted daemon is accepted on its own lane");
+                println!("trusted daemon on its own lane: {}", expected["kind"]);
                 std::fs::rename(&actual, &selected).unwrap();
                 let wrong = revert_preview(Some(selected.to_string_lossy().into_owned())).await;
                 let refused_handle = wrong["handle"].as_str().unwrap_or("no-preview");
