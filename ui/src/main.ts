@@ -3135,7 +3135,7 @@ async function refreshPaneTitles() {
   }
   if (refreshing) return; // 겹친 호출의 이중 입양 방지(입양·제목 소비는 직렬 하나)
   refreshing = true;
-  const activeAtStart = current(); // ★P17 M3: what is on screen when this tick starts
+  const activeAtStart = workspaces[activeWs]; // ★P17 M3: what is on screen when this tick starts (= current())
   const activeTreeAtStart = activeAtStart?.tree;
   let adoptedWs = false; // 이번 틱에서 워크스페이스/트리를 고쳤는가(render 필요 판정)
   const blockedTick: CwdBlockedEntry[] = []; // 이번 틱에 모든 소켓에서 모은 cwd_blocked
