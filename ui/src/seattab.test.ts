@@ -21,6 +21,7 @@ import * as RA from "./roleactivity";
 import * as FA from "./folderaccess";
 import * as DP from "./deptprogress";
 import * as DL from "./deptlabel";
+import * as TR from "./transfer";
 import { missingKnownWorkspaces } from "./wsreconcile";
 
 declare const Bun: { Transpiler: new (o: { loader: "ts" }) => { transformSync(s: string): string } };
@@ -174,7 +175,7 @@ function tickHarness(workspaces: Any[], activeWs: number, rowsBySock: Record<str
 }
 
 // ================================================================ harness 2: chips (buildTab), close, group delete, save
-function chipHarness(workspaces: Any[], activeWs = 0, groups: Any[] = [], realFns: string[] = []) {
+function chipHarness(workspaces: Any[], activeWs = 0, groups: Any[] = [], realFns: string[] = [], more: Record<string, unknown> = {}) {
   const calls: { command: string; args: Any }[] = [];
   const toasts: string[] = [];
   const menus: { label: string }[][] = [];
@@ -188,7 +189,7 @@ function chipHarness(workspaces: Any[], activeWs = 0, groups: Any[] = [], realFn
   for (const w of workspaces) for (const s of sidsOf(w.tree)) mkRuntime(s, w.socket);
   let scripted: (c: string, a: Any) => Any = () => undefined;
   const defs: Record<string, unknown> = {
-    ...DL,
+    ...DL, ...more,
     workspaces, activeWs, groups, groupCounter: 1, wsCounter: 100, layoutLoaded: true, focusedSid: null, panes: runtimes,
     nodeSig: new Map(), seatAccts: new Map(), UNTITLED: "non title", T_REG: 8000, T_STOP: 8000, pendingApprovals: 0,
     rotatingDaemon: false, purgingDept: false,
@@ -854,5 +855,21 @@ describe("X cascade and guards added with the second tests-only commit", () => {
     expect(sidsOf(a.tree).includes(90)).toBe(true);
     expect(sidsOf(b.tree)).toEqual([31]);
     expect(h.target.activeWs).toBe(1);
+  });
+});
+
+describe("X4 drag onto a tab chip (the base's own transfer path) respects the seat tab", () => {
+  test("X4 [R] a pane is never transferred INTO a seat tab, and a seat tab's pane never leaves it", async () => {
+    const d = dept(1, X, split(pane(11, "master"), pane(12, "worker")));
+    const st = seat(2, X, 13);
+    const h = chipHarness([d, st], 0, [], ["transferPaneToWs"], { ...TR });
+    await h.api.transferPaneToWs(12, 2); // department pane dropped on the seat chip
+    expect(h.missing).toEqual([]);
+    expect(sidsOf(st.tree)).toEqual([13]);
+    expect(sidsOf(d.tree).sort((a, b) => a - b)).toEqual([11, 12]);
+    h.target.activeWs = 1; // the seat tab is selected; its pane dropped on the department chip
+    await h.api.transferPaneToWs(13, 1);
+    expect(sidsOf(st.tree)).toEqual([13]);
+    expect(sidsOf(d.tree).sort((a, b) => a - b)).toEqual([11, 12]);
   });
 });
