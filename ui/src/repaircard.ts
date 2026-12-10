@@ -300,7 +300,6 @@ export function createApprovalRefresh(run: (job: ApprovalRefreshJob) => Promise<
   return {
     request,
     current: (generation: number) => generation !== 0 && generation === writable,
-    generation: () => writable,
   };
 }
 

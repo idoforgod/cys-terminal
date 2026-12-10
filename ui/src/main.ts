@@ -5115,7 +5115,6 @@ async function actionEqualize() {
 // 응답 키: 노드배열=surfaces, 대기수=중첩 feed.pending (top-level pending 아님).
 async function refreshSidebarStatus(supersede = false, statusOnly = false) {
   const job = statusOnly ? undefined : requestApprovalRefresh(ccOpen && ccTab === "feed", supersede);
-  const generation = job?.generation || approvalRefresh.generation();
   const sockets = new Set(workspaces.map((w) => w.socket));
   const pending = new Map<string | undefined, number>();
   for (const sock of sockets) {
@@ -5162,7 +5161,7 @@ async function refreshSidebarStatus(supersede = false, statusOnly = false) {
   }
   if (job) {
     await job.done;
-    if (approvalRefresh.current(generation)) finishApprovalReads(generation, pending);
+    if (approvalRefresh.current(job.generation)) finishApprovalReads(job.generation, pending);
   }
   renderWsTabs(); // 신호 반영 재렌더
   // ★U1 사용량 패널 — 새 타이머 없이 이 10초 틱(과 이벤트 구동 호출)에 얹는다. 조회는 부팅 유예·30초 간격·
@@ -7541,7 +7540,8 @@ function requestApprovalRefresh(includeBoard: boolean, supersede = false, follow
 }
 
 function approvalRead(socket: string | undefined, generation: number, followUp: boolean) {
-  const existing = approvalFlights.get(socket);
+  const key = [...approvalFlights.keys()].find((active) => sameSocket(active, socket)) ?? socket;
+  const existing = approvalFlights.get(key);
   if (existing) {
     if (!followUp) existing.followUp = true;
     return existing.generation === generation
@@ -7555,9 +7555,9 @@ function approvalRead(socket: string | undefined, generation: number, followUp: 
     return value;
   });
   const flight = { generation, request, followUp: false };
-  approvalFlights.set(socket, flight);
+  approvalFlights.set(key, flight);
   const settled = () => {
-    approvalFlights.delete(socket);
+    approvalFlights.delete(key);
     const survives = socket === undefined || !approvalScope?.known || approvalRoster.some((lane) => sameSocket(lane.socket, socket));
     if (flight.followUp && survives) void requestApprovalRefresh(ccOpen && ccTab === "feed", false, true).done;
   };

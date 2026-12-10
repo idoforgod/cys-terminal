@@ -42,6 +42,7 @@ function fixture(open = true) {
   let requests = [card];
   let feedRead: (() => Promise<unknown>) | undefined;
   let repairRead: (() => Promise<unknown>) | undefined;
+  let pipeRead: (() => Promise<unknown>) | undefined;
   let furtherFeed = 0;
   const entries = () => member ? { "dept-1": { socket: lane, display_name: "Department 1" } } : {};
   const rows = () => [
@@ -65,6 +66,7 @@ function fixture(open = true) {
       case "feed_list": return { items: [] };
       case "org_status": return org;
       case "repair_approval_list": {
+        if (args?.socket?.startsWith("\\\\.\\pipe\\")) return pipeRead?.() ?? { lane: "cys-dept-dept-1", requests: [] };
         if (args?.socket !== lane) return { lane: "base", requests: [] };
         if (unknown || denyRepair) throw Error("registry_unavailable: registry read failed");
         const blocked = repairRead;
@@ -105,7 +107,7 @@ function fixture(open = true) {
   }).join("\n");
   const initializers = source.match(/^const approvalRefresh = .*;$/m)?.[0] ?? "";
   const api = new Function("scope", `with (scope) { ${transpiler.transformSync(functions + "\n" + initializers)}
-    return { refreshFeed, refreshSidebarStatus, onDaemonEvent }; }`)(new Proxy(state, {
+    return { refreshFeed, refreshSidebarStatus, onDaemonEvent, ${names.includes("approvalRead") ? "approvalRead" : ""} }; }`)(new Proxy(state, {
     has: (_target, key) => typeof key === "string" && (key in state || !(key in globalThis)),
     get: (target, key) => {
       if (typeof key !== "string") return undefined;
@@ -117,17 +119,20 @@ function fixture(open = true) {
     refreshFeed: (followUp?: boolean, supersede?: boolean) => Promise<void>;
     refreshSidebarStatus: (supersede?: boolean) => Promise<void>;
     onDaemonEvent: (event: Record<string, unknown>) => void;
+    approvalRead: (socket: string, generation: number, followUp: boolean) => Promise<unknown>;
   };
   return {
     ...api, state, board, badge, calls, rows, missing,
     ids: () => board.children.flatMap((child) => child.dataset.requestId ?? []),
     feedCalls: () => furtherFeed,
     setFeed: (read: () => Promise<unknown>) => { feedRead = read; },
+    setPipe: (read: () => Promise<unknown>) => { pipeRead = read; },
     setRepair: (read: () => Promise<unknown>) => { repairRead = read; },
     setUnknown: () => { unknown = true; },
     setGateUnreadable: () => { unknown = false; denyRepair = true; },
     removeLane: () => { member = false; },
     clearRequests: () => { requests = []; },
+    setOrdinaryCount: (count: number) => { org.feed.pending = count; },
     count: () => Number(badge.textContent),
   };
 }
@@ -220,4 +225,40 @@ test("P12A closed Control Center updates the badge on repair-created and resolve
   await drain();
   expect(w.count()).toBe(0);
   expect(w.calls.filter((name) => name === "feed_list" || name === "feed_list_all")).toHaveLength(0);
+});
+
+test("P12REST C1 publishes the ordinary count from an admitted trailing sidebar refresh", async () => {
+  const w = fixture(false);
+  const reply = hold<unknown>();
+  let admitted = false;
+  w.clearRequests();
+  w.setRepair(() => { admitted = true; return reply.promise; });
+  const first = w.refreshSidebarStatus();
+  await drain();
+  expect(admitted).toBe(true);
+  w.setOrdinaryCount(3);
+  const trailing = w.refreshSidebarStatus();
+  await drain();
+  reply.release({ lane: "cys-dept-dept-1", requests: [] });
+  await Promise.all([first, trailing]);
+  expect(w.missing).toEqual([]);
+  expect(w.count()).toBe(3);
+});
+
+test("P12REST C2 sends one raw repair read for equivalent pipe spellings", async () => {
+  const w = fixture(false);
+  const reply = hold<unknown>();
+  w.setPipe(() => reply.promise);
+  const name = "\\\\.\\pipe\\cys-dept-dept-1";
+  const first = w.approvalRead(name, 1, false);
+  const second = w.approvalRead("\\\\.\\pipe\\CYS-DEPT-DEPT-1", 1, false);
+  const requested = () => w.calls.filter((call) => call === "repair_approval_list").length;
+  const during = requested();
+  const result = { lane: "cys-dept-dept-1", requests: [] };
+  reply.release(result);
+  expect(await Promise.all([first, second])).toEqual([result, result]);
+  expect(w.missing).toEqual([]);
+  expect(during).toBe(1);
+  await w.approvalRead(name, 2, false);
+  expect(requested()).toBe(2);
 });
