@@ -288,7 +288,7 @@ mod mac {
         // connection, counts incoming bytes and never responds or parses an RPC.
         #[test]
         #[ignore = "child of the isolated peer regression"]
-        fn p12rest_inert_listener_child() {
+        fn inert_listener_child() {
             use std::io::Read;
             let root = PathBuf::from(std::env::var_os("P12REST_PEER_FIXTURE").unwrap());
             let listener = std::os::unix::net::UnixListener::bind(root.join("cys-dept-selected/cys.sock")).unwrap();
@@ -322,21 +322,26 @@ mod mac {
             let fixture = PathBuf::from("/tmp").join(format!("p12rm-{}", cys::repair::replay::random_hex(5)));
             std::fs::create_dir(&fixture).unwrap();
             let log = std::fs::File::create(fixture.join("test.log")).unwrap();
+            let daemon = std::env::var_os("P12REST_TEST_CYSD").expect("pin the test daemon path");
             let status = Command::new(std::env::current_exe().unwrap())
-                .args(["--ignored", "--exact", "p12rest::mac::tests::p12rest_peer_cases_child", "--nocapture"])
+                .env_clear()
+                .env("P12REST_TEST_CYSD", daemon)
+                .current_dir(&fixture)
+                .args(["--ignored", "--exact", "p12rest::mac::tests::peer_cases_child", "--nocapture"])
                 .env("P12REST_PEER_FIXTURE", &fixture)
                 .env("HOME", &fixture)
                 .env("CYS_DEPTS_JSON", fixture.join("depts.json"))
                 .stdout(log.try_clone().unwrap()).stderr(log)
                 .status().unwrap();
             let output = std::fs::read_to_string(fixture.join("test.log")).unwrap();
-            assert!(output.contains("running 1 test") && status.success(), "{output}");
+            assert!(output.contains("running 1 test") && status.success(), "fixture {}\n{output}", fixture.display());
             print!("{output}");
+            std::fs::remove_dir_all(&fixture).unwrap();
         }
 
         #[test]
         #[ignore = "subprocess with a private HOME/registry"]
-        fn p12rest_peer_cases_child() {
+        fn peer_cases_child() {
             let fixture = PathBuf::from(std::env::var_os("P12REST_PEER_FIXTURE").unwrap());
             let daemon = PathBuf::from(std::env::var_os("P12REST_TEST_CYSD").unwrap());
             let selected = fixture.join("cys-dept-selected/cys.sock");
@@ -350,7 +355,7 @@ mod mac {
             let inert = fake_dir.join("cysd");
             std::fs::copy(std::env::current_exe().unwrap(), &inert).unwrap();
             let mut fake = FixtureProcess(Command::new(&inert)
-                .args(["--ignored", "--exact", "p12rest::mac::tests::p12rest_inert_listener_child"])
+                .args(["--ignored", "--exact", "p12rest::mac::tests::inert_listener_child"])
                 .spawn().unwrap());
             let (fake_kind, fake_bytes, wrong_kind) = tauri::async_runtime::block_on(async {
                 wait_for_socket(&selected, &mut fake).await;
