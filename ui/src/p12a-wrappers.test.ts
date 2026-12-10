@@ -24,6 +24,7 @@ class Element {
   hidden = false;
   textContent = "";
   clears = 0;
+  onclick?: () => void | Promise<void>;
   set innerHTML(_value: string) { this.children = []; this.clears++; }
   appendChild(child: Element) { this.children.push(child); return child; }
   append(...children: Element[]) { this.children.push(...children); }
@@ -34,7 +35,13 @@ class Element {
 function fixture(open = true) {
   const board = new Element();
   const badge = new Element();
+  const indicator = new Element();
+  const noticeRow = new Element();
   const calls: string[] = [];
+  const io: { name: string; args: unknown }[] = [];
+  const events: unknown[][] = [];
+  const feedback: string[] = [];
+  const daemonDecisions: string[] = [];
   const missing: string[] = [];
   let member = true;
   let unknown = false;
@@ -44,6 +51,9 @@ function fixture(open = true) {
   let repairRead: (() => Promise<unknown>) | undefined;
   let pipeRead: (() => Promise<unknown>) | undefined;
   let furtherFeed = 0;
+  let notice = { labels: [] as string[], unknown: false };
+  let preview: unknown = { kind: "ready", handle: "preview-1", lane: "Department 1", repair: "R-12" };
+  let outcome: unknown = { kind: "reverted" };
   const entries = () => member ? { "dept-1": { socket: lane, display_name: "Department 1" } } : {};
   const rows = () => [
     { socket: base, dept: null, ok: true, items: [], replyable: true },
@@ -52,8 +62,10 @@ function fixture(open = true) {
   const org = { feed: { pending: 0 }, surfaces: [] };
   async function invoke(name: string, args?: { socket?: string }) {
     calls.push(name);
+    io.push({ name, args });
     switch (name) {
       case "approval_scope": return { base_socket: base, known: !unknown, lanes: unknown ? [] : rows().slice(1) };
+      case "repair_registration_notice": return notice;
       case "list_depts":
         if (unknown) throw Error("registry read failed");
         return { depts: entries() };
@@ -73,7 +85,12 @@ function fixture(open = true) {
         repairRead = undefined;
         return blocked ? blocked() : { lane: "cys-dept-dept-1", requests };
       }
-      case "repair_approval_decide": return {};
+      case "repair_approval_decide":
+        if (!member && args?.socket === lane) throw Error("socket_not_allowed: registry removed");
+        daemonDecisions.push(name); return {};
+      case "repair_revert_preview": return preview;
+      case "repair_revert_confirm": return outcome;
+      case "repair_revert_last": return { reverted: true };
       default: throw Error(`Unhandled test IPC ${name}`);
     }
   }
@@ -86,28 +103,49 @@ function fixture(open = true) {
     approvalScope: undefined, approvalRoster: [], confirmedApprovals: new Map(), approvalFlights: new Map(),
     pendingBySocket: new Map(), repairPendingBySocket: new Map(), pendingApprovals: 0,
     DEFAULT_SOCKET_KEY: "", T_LIST: 5_000, T_REG: 5_000, T_REPAIR_LIST: 5_000, PENDING_RENDER_CAP: 50,
-    document: { createElement: () => new Element(), getElementById: (id: string) => id === "cc-feed-items" ? board : badge },
+    document: { createElement: () => new Element(), getElementById: (id: string) =>
+      id === "cc-feed-items" ? board : id === "cc-approval-availability" ? indicator : id === "cc-feed-availability" ? noticeRow : badge },
     repairStore: repair.createRepairStore({ ask: (socket) => invoke("repair_approval_list", { socket: socket ?? undefined }), wait: (p) => p, limitMs: 5_000, again() {} }),
     rpcT: (p: Promise<unknown>) => p,
     claimFlight: (key: string) => !flights.has(key) && !!flights.add(key),
     releaseFlightWhenSettled: (key: string, p: Promise<unknown>) => void p.then(() => flights.delete(key), () => flights.delete(key)),
-    current: () => ({}), nodeSig: new Map(), seatAccts: new Map(),
+    current: () => (state.selected ?? {}), nodeSig: new Map(), seatAccts: new Map(),
+    selected: { socket: lane, name: "Department 1" }, IS_WINDOWS: false, IS_MACOS: true,
+    confirmModal: async () => true,
+    socketForSlug: new Map([["dept-1", lane]]),
+    upsertTaskCell: (...args: unknown[]) => events.push(["cell", ...args]),
+    removeDeadPane: (...args: unknown[]) => events.push(["exit", ...args]),
+    isClosingSid: () => false,
     ownerNamedDept: (_socket: string, name: string) => name,
     deptPendingRows: () => [], renderOtherWorkspacePending() {}, renderBulkConfirm() {},
     alertsQuiet: () => false, renderWsTabs() {}, refreshAccountsShared() {}, renderUsageBar() {},
-    daemonToast() {}, toast() {},
+    daemonToast: (_kind: string, title: string, body?: string) => { feedback.push(...[title, body].filter((x): x is string => !!x)); },
+    toast: (_kind: string, title: string, body?: string) => { feedback.push(...[title, body].filter((x): x is string => !!x)); },
   };
   const required = ["refreshFeed", "refreshSidebarStatus", "onDaemonEvent", "updatePendingBadges", "decideRepair"];
-  const optional = ["runApprovalRefresh", "requestApprovalRefresh", "approvalRead", "finishApprovalReads", "renderApprovalFeed"];
+  const optional = ["runApprovalRefresh", "requestApprovalRefresh", "approvalRead", "finishApprovalReads", "renderApprovalFeed",
+    "refreshApprovalRegistrationNotice", "runMacRepairRevert"];
   const names = [...required, ...optional.filter((name) => new RegExp(`^(async )?function ${name}\\(`, "m").test(source))];
   const functions = names.map((name) => {
     const start = source.search(new RegExp(`^(async )?function ${name}\\(`, "m"));
     if (start < 0) throw Error(`Setup: missing production wrapper ${name}`);
     return source.slice(start, source.indexOf("\n}\n", start) + 2);
   }).join("\n");
+  const itemId = source.indexOf('id: "act:repair-revert-last"');
+  const itemStart = source.lastIndexOf("items.push(", itemId);
+  const itemEnd = source.indexOf("\n  });", itemId);
+  const runStart = source.indexOf("  const run = async (it: PaletteItem) =>");
+  const runEnd = source.indexOf("\n  const onKey", runStart);
+  if ([itemId, itemStart, itemEnd, runStart, runEnd].some((n) => n < 0)) throw Error("Setup: missing production palette action");
+  const palette = `function invokeRevertFromPalette() {
+    const items: PaletteItem[] = []; const close = () => {};
+    ${source.slice(itemStart, itemEnd + "\n  });".length)}
+    ${source.slice(runStart, runEnd)}
+    return run(items[0]);
+  }`;
   const initializers = source.match(/^const approvalRefresh = .*;$/m)?.[0] ?? "";
-  const api = new Function("scope", `with (scope) { ${transpiler.transformSync(functions + "\n" + initializers)}
-    return { refreshFeed, refreshSidebarStatus, onDaemonEvent, ${names.includes("approvalRead") ? "approvalRead" : ""} }; }`)(new Proxy(state, {
+  const api = new Function("scope", `with (scope) { ${transpiler.transformSync(functions + "\n" + initializers + "\n" + palette)}
+    return { refreshFeed, refreshSidebarStatus, onDaemonEvent, invokeRevertFromPalette, ${names.includes("approvalRead") ? "approvalRead" : ""} }; }`)(new Proxy(state, {
     has: (_target, key) => typeof key === "string" && (key in state || !(key in globalThis)),
     get: (target, key) => {
       if (typeof key !== "string") return undefined;
@@ -120,9 +158,13 @@ function fixture(open = true) {
     refreshSidebarStatus: (supersede?: boolean) => Promise<void>;
     onDaemonEvent: (event: Record<string, unknown>) => void;
     approvalRead: (socket: string, generation: number, followUp: boolean) => Promise<unknown>;
+    invokeRevertFromPalette: () => Promise<void>;
   };
   return {
-    ...api, state, board, badge, calls, rows, missing,
+    ...api, state, board, badge, indicator, noticeRow, calls, io, events, rows, missing, feedback, daemonDecisions,
+    omit: (labels: string[], unknown = false) => { notice = { labels, unknown }; },
+    setPreview: (value: unknown) => { preview = value; },
+    setOutcome: (value: unknown) => { outcome = value; },
     ids: () => board.children.flatMap((child) => child.dataset.requestId ?? []),
     feedCalls: () => furtherFeed,
     setFeed: (read: () => Promise<unknown>) => { feedRead = read; },
@@ -263,4 +305,116 @@ test("P12REST C2 sends one raw repair read for equivalent pipe spellings", async
   expect(during).toBe(1);
   await w.approvalRead(name, 2, false);
   expect(requested()).toBe(2);
+});
+
+test("A3540 notice appears beside the closed panel and in Feed without changing its numeric count", async () => {
+  const w = fixture(false);
+  await w.refreshSidebarStatus();
+  expect(w.count()).toBe(1);
+  w.omit(["dept-2"]);
+  await w.refreshSidebarStatus();
+  await drain();
+  expect(w.missing).toEqual([]);
+  expect(w.count()).toBe(1);
+  expect(w.indicator.textContent).toContain("미확인 부서 후보 dept-2");
+  expect(w.calls.filter((method) => method === "feed_list_all" || method === "feed_list")).toHaveLength(0);
+  w.state.ccOpen = true;
+  await w.refreshFeed();
+  await drain();
+  expect(w.noticeRow.textContent).toContain("미확인 부서 후보 dept-2");
+  expect(w.ids()).toEqual(["rq-1"]);
+  expect(w.io.some(({ args }) => JSON.stringify(args)?.includes("dept-2"))).toBe(false);
+  expect(w.daemonDecisions).toEqual([]);
+});
+
+test("A3540 notice neither claims an absent candidate nor invents a name for an unknown registry", async () => {
+  const w = fixture();
+  await w.refreshFeed();
+  expect(w.indicator.textContent).toBe("");
+  expect(w.noticeRow.textContent).toBe("");
+  w.omit([], true);
+  await w.refreshFeed();
+  await drain();
+  expect(w.noticeRow.textContent).toContain("등록");
+  expect(w.noticeRow.textContent).not.toContain("dept-");
+});
+
+test("A3540 C1 a stale card denied by the registry gate gives one reason and sends no daemon decision", async () => {
+  const w = fixture();
+  const reply = hold<unknown>();
+  w.setRepair(() => reply.promise);
+  const pending = w.refreshFeed();
+  await drain();
+  w.removeLane();
+  reply.release({ lane: "cys-dept-dept-1", requests: [card] });
+  await pending;
+  const rendered = w.board.children.find((child) => child.dataset.requestId === "rq-1");
+  const actions = rendered?.children.find((child) => child.className === "cc-feed-actions");
+  const reject = actions?.children.find((child) => child.textContent === repair.REPAIR_REJECT_LABEL);
+  expect(typeof reject?.onclick).toBe("function");
+  await reject!.onclick!();
+  await drain();
+  expect(w.feedback).toEqual(["등록이 해제된 부서라 승인 요청에 응답하지 않았습니다."]);
+  expect(w.calls.filter((method) => method === "repair_approval_decide")).toHaveLength(1);
+  expect(w.daemonDecisions).toEqual([]);
+  expect(w.ids()).toEqual([]);
+});
+
+test("A3540 palette captures and shows the exact revert target before the owner changes tabs", async () => {
+  const w = fixture(false);
+  const confirmation = hold<boolean>();
+  let prompt = "";
+  w.state.confirmModal = (_title: string, body: string) => { prompt = body; return confirmation.promise; };
+  const action = w.invokeRevertFromPalette();
+  await drain();
+  w.state.selected = { name: "HQ" };
+  confirmation.release(true);
+  await action;
+  expect(w.missing).toEqual([]);
+  expect(prompt).toContain("Department 1");
+  expect(prompt).toContain("R-12");
+  expect(w.io.filter(({ name }) => name.startsWith("repair_revert"))).toEqual([
+    { name: "repair_revert_preview", args: { socket: lane } },
+    { name: "repair_revert_confirm", args: { handle: "preview-1" } },
+  ]);
+});
+
+test("A3540 palette separates pending lane, empty preview, refused send and uncertain outcome", async () => {
+  const pending = fixture(false);
+  pending.state.selected = { pending: true };
+  await pending.invokeRevertFromPalette();
+  expect(pending.feedback).toContain("되돌리기를 미리 보려면 준비된 부서 탭을 선택하세요.");
+  expect(pending.io).toEqual([]);
+  const empty = fixture(false);
+  empty.setPreview({ kind: "empty" });
+  await empty.invokeRevertFromPalette();
+  expect(empty.feedback).toContain("되돌릴 수 있는 수리가 없습니다.");
+  expect(empty.calls).toEqual(["repair_revert_preview"]);
+  for (const [kind, sentence] of [
+    ["refused", "선택한 부서를 확인할 수 없어 되돌리기 요청을 보내지 않았습니다."],
+    ["uncertain", "되돌리기 결과를 확인할 수 없습니다."],
+  ]) {
+    const w = fixture(false);
+    w.setOutcome({ kind });
+    await w.invokeRevertFromPalette();
+    expect(w.feedback).toContain(sentence);
+    expect(w.calls.filter((name) => name === "repair_revert_confirm")).toHaveLength(1);
+  }
+  const cancelled = fixture(false);
+  cancelled.state.confirmModal = async () => false;
+  await cancelled.invokeRevertFromPalette();
+  expect(cancelled.calls).toEqual(["repair_revert_preview"]);
+});
+
+test("A3540 keeps shared omitted-workspace events and org_status unchanged", async () => {
+  const w = fixture(false);
+  w.removeLane();
+  w.state.workspaces = [{ socket: lane }];
+  for (const name of ["status.changed", "task.changed", "surface.exited"]) {
+    w.onDaemonEvent({ name, socket_slug: "dept-1", surface_id: 42 });
+  }
+  await drain();
+  expect(w.missing).toEqual([]);
+  expect(w.io.filter(({ name }) => name === "org_status")).toEqual([{ name: "org_status", args: { socket: lane } }]);
+  expect(w.events).toEqual([["cell", "dept-1", 42, {}], ["cell", "dept-1", 42, {}], ["exit", 42, lane, true]]);
 });
