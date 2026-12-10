@@ -115,6 +115,7 @@ import {
   restoreTree,
   roleLayout,
   roleSlotText,
+  sanitizeRole,
   seatPriority,
   tidyHoles,
   type DaemonIdent,
@@ -377,6 +378,9 @@ interface Workspace {
   pending?: boolean;
   // 06: 소속 그룹 id(undefined=ungrouped). 부서 ws도 그룹에 들어가면 set. 진실원=localStorage(cys-layout-v2).
   groupId?: number;
+  // ★P17 seat tab: a Codex seat (agent === "codex") is not in the shared split; it has this tab, which is the whole terminal area (one pane, no group).
+  //   Owner of a socket = its ORDINARY tabs only; a seat tab is never an owner. Saved with the tab; never dropped by the normalizer.
+  seat?: boolean;
   // 이 탭을 사람이 만든 것이 아니라 **복원이 레지스트리를 보고 자동 생성**했는가.
   // ★회차 팬아웃 상한의 면제 판정에 쓴다. '저장본에 있었나'로 판정하면 안 된다 —
   // 자동 생성된 탭도 곧바로 저장본에 기록되므로 다음 기동엔 전부 면제되어 상한이 1회짜리가 된다.
@@ -2858,7 +2862,7 @@ function normalizeWorkspaces(list: Workspace[]): Workspace[] {
   for (const w of list) {
     if (w.pending) continue; // 런칭 중 임시 placeholder는 저장·복원에서 배제 (미완료 유령 탭 누수 차단)
     if (seenId.has(w.id)) continue;
-    if (w.socket) {
+    if (w.socket && !w.seat) { // ★P17: a seat tab is beside its department tab, never a duplicate of it
       const prev = seenSock.get(w.socket);
       if (prev) {
         // 같은 부서 socket 중복: 비어있지 않은 트리를 우선 보존(사용자 분할 레이아웃 유실 방지)
@@ -3168,6 +3172,7 @@ async function refreshPaneTitles() {
             idle_source?: string;
             account?: unknown;
             exited: boolean;
+            agent?: string | null; // ★P17: cysd's surface.list row carries the agent label (handlers.rs surface.list)
             agent_alive?: boolean | null; // ★WP11 deadReason — false = 관측된 사망만(null = 미측정)
             usage?: ObservedUsage | null;
             cwd_blocked?: unknown;
@@ -3237,28 +3242,34 @@ async function refreshPaneTitles() {
         // ★U2·U3(0.14.41): 순서 = seatPriority(대표 칸 술어와 같은 모듈) · 붙이는 곳 = adoptSeat(① 같은 역할
         //   구멍 = 원래 칸에 결속 → ② 없으면 대표 1/3 규칙 · 대상 탭은 master 가 있는 탭 우선).
         for (const s of [...r.surfaces].sort((a, b) => seatPriority(a.role) - seatPriority(b.role))) {
-          if (s.exited || !s.role || panes.has(paneKey(s.surface_id, sk))) continue;
+          // ★P17: a labelled Codex row is routed before the no-role filter (a Codex seat without a role is still a Codex seat).
+          if (s.exited || (!s.role && !isCodexRow(s)) || panes.has(paneKey(s.surface_id, sk))) continue;
           // !w.pending — 런칭 중 placeholder(socket 미정)에는 입양 금지(타 데몬 surface 오입양 차단).
           // ★G4(2026-09-17 10라운드 · opus 9R minor): `!w.deleting` — **삭제 중**(stop 을 기다리는) 탭에도 입양
           //   금지. F3 이 splice 를 stop 뒤로 미뤘으므로 그 탭은 최대 T_STOP(그룹 삭제는 N×T_STOP) 동안 목록에
           //   남는다. 그 창에서 죽어 가는 부서의 잔여 role surface 를 입양하면, 탭이 곧 splice 될 때 삭제 경로는
           //   **stop 이전에 수집한 sid** 만 회수하므로(collectSids(ws.tree)) 방금 붙은 pane 런타임이 회수 대상에서
           //   빠진다 — WebSocket·xterm 이 화면 없이 살아남는다(입양 1건당 런타임 1건 누수).
-          const adoptable = () =>
+          // ★P17: `held` = every tab that may hold the sid (seat tabs too); `adoptable` = where an ordinary row may land (ordinary tabs only).
+          const held = () =>
             workspaces.filter((w) => !w.pending && !w.deleting && (w.socket ?? undefined) === (sk ?? undefined));
+          const adoptable = () => held().filter((w) => !w.seat);
           const before = adoptable();
-          if (!before.length || before.some((w) => collectSids(w.tree).includes(s.surface_id))) continue;
+          if (!before.length || held().some((w) => collectSids(w.tree).includes(s.surface_id))) continue;
           setRoleDot(await makePane(s.surface_id, s.title, sk), s.role, deadReason(s)); // 입양 즉시 역할 점 채색(다음 틱 대기 없이 · ★F-01 같은 렌더러 — 관측이 없으면 '모름')
           // 계획은 makePane 의 await **뒤에** 짠다 — 그 사이 다른 경로(종료 이벤트·사용자)가 트리를 바꿨어도 옛 트리로
           // 덮지 않게(종전 코드도 await 뒤의 ws.tree 에 붙였다). adoptSeat 는 전역 함수 — 어떤 실패도 종전 오른쪽 부착.
           const cands = adoptable();
-          const plan = adoptSeat(cands, sk, s.surface_id, s.role, roleOf);
-          if (!plan) {
+          const codex = isCodexRow(s); // ★P17: a Codex row is not in the shared split — it gets its own seat tab
+          const plan = codex ? null : adoptSeat(cands, sk, s.surface_id, s.role, roleOf);
+          if (!plan && !(codex && cands.length)) {
             destroyPaneRuntime(s.surface_id, sk); // 그 사이 붙일 탭이 사라졌다 — 화면 밖 고아 런타임을 남기지 않는다
             continue;
           }
-          cands[plan.idx].tree = plan.tree;
-          if (plan.boundHole != null) holeUntil.delete(paneKey(plan.boundHole, sk));
+          if (plan) {
+            cands[plan.idx].tree = plan.tree;
+            if (plan.boundHole != null) holeUntil.delete(paneKey(plan.boundHole, sk));
+          } else placeCodexSeat(sk, s.surface_id, s.role, s.title);
           adopted = true;
         }
         // ★U2 구멍 위생 — 역할 하나에 칸 하나(산 칸이 있으면 그 역할 구멍 제거 · 중복 · 상한). 실패해도 입양은 끝났다.
@@ -4074,6 +4085,11 @@ async function transferPaneToWs(sid: number, destWsId: number) {
   const srcWs = current();
   const destWs = workspaces.find((w) => w.id === destWsId);
   if (!destWs || destWs === srcWs) return;
+  if (srcWs.seat || destWs.seat) {
+    // ★P17: a seat tab is the whole terminal area for one Codex seat - no pane enters it, its pane does not join a split
+    toast("watchdog", "전출 불가", "Codex 좌석 탭에는 pane 을 옮기거나 꺼낼 수 없습니다");
+    return;
+  }
   if (destWs.pending) {
     toast("watchdog", "전출 불가", "대상 부서 데몬이 아직 준비 중입니다");
     return;
@@ -4610,6 +4626,7 @@ function setOsDropTarget(rt: PaneRuntime | undefined) {
 // ---------- render ----------
 
 function render() {
+  pruneEmptySeatTabs(); // ★P17 R1: selection and mounted host are decided together, after the emptied seat tab has left
   for (const rt of panes.values()) rt.el.remove();
   root.innerHTML = "";
   const ws = current();
@@ -5565,7 +5582,7 @@ function buildTab(ws: Workspace): HTMLElement {
   close.className = "ws-close";
   close.textContent = "×";
   close.title = "완전 삭제 — 클릭하면 확인 창이 열립니다 (부서면 데몬 종료·부활 차단 포함)";
-  titleRow.append(label, close);
+  titleRow.append(label, ...(ws.seat ? [] : [close])); // ★P17: a seat tab has no close control (its pane closes by the base's pane-level routes)
   // WP-10: 부서 준비 중 탭엔 스피너 글리프를 라벨 앞에 붙이고 aria-busy 로 진행을 알린다(CSS가 회전·정지 담당).
   if (ws.pending) {
     const spin = document.createElement("span");
@@ -5674,9 +5691,9 @@ function buildTab(ws: Workspace): HTMLElement {
     e.preventDefault();
     showCtxMenu(e.clientX, e.clientY, [
       { label: "이름 변경", action: startRename },
-      ...wsGroupCtxItems(ws), // 06: 그룹 만들기/넣기/빼기
+      ...(ws.seat ? [] : wsGroupCtxItems(ws)), // 06: 그룹 만들기/넣기/빼기 (★P17: a seat tab is rename-only)
       // ★기능2: 부서 탭에만 — 대화기억까지 격리하고 부활을 영구 차단하는 완전 삭제(기존 2-click close 무접촉).
-      ...(ws.socket ? [{ label: "완전 삭제(부활 차단)", action: () => purgeDept(ws) }] : []),
+      ...(ws.socket && !ws.seat ? [{ label: "완전 삭제(부활 차단)", action: () => purgeDept(ws) }] : []),
     ]);
   });
   close.addEventListener("click", async () => {
@@ -5706,6 +5723,8 @@ function buildTab(ws: Workspace): HTMLElement {
     close.textContent = "…";
     close.style.pointerEvents = "none";
     tab.setAttribute("aria-busy", "true");
+    // ★P17: the last ordinary tab of a department takes the department's seat tabs with it (same guard flag; released in the finally below).
+    const seats = !!socket && !workspaces.some((w) => w !== ws && !w.seat && w.socket === socket) ? takeSeatTabs(socket) : [];
     try {
       // ★WP-3 의도 선기록(제1행위): teardown 이전에 base 데몬에 dept 묘비 기록 — 이후 체인이
       // 무음 실패해도 재시작 부활을 차단한다. 실패=가시화(같은 탭 재삭제가 재시도 — 무음 삼킴 금지).
@@ -5729,7 +5748,7 @@ function buildTab(ws: Workspace): HTMLElement {
         }
       }
       const closeFailures: string[] = [];
-      for (const sid of collectSids(ws.tree)) {
+      for (const sid of [...collectSids(ws.tree), ...seats.flatMap((t) => collectSids(t.tree))]) {
         try {
           await closePane(sid, socket);
         } catch (e) {
@@ -5747,7 +5766,7 @@ function buildTab(ws: Workspace): HTMLElement {
       if (workspaces.indexOf(ws) < 0) { render(); return; } // 이미 제거된 ws 재클릭 — no-op
       // 부서 데몬 teardown은 '그 socket을 쓰는 마지막 탭'일 때만(중복 탭 잔존 시 다른 탭 보호).
       // ★자기 자신은 아직 목록에 있다 — splice 를 종료 뒤로 미뤘으므로 `w !== ws` 로 제외하고 센다.
-      const stillUsed = !!socket && workspaces.some((w) => w !== ws && w.socket === socket);
+      const stillUsed = !!socket && workspaces.some((w) => w !== ws && !w.seat && w.socket === socket); // ★P17: owner = ordinary tabs only
       // socket 기준 teardown(order 8) — ws rename으로 name↔socket이 끊겨도 정확히 종료.
       // ★D1(2026-09-17 4라운드 · codex 2차 ③): Rust stop_dept_daemon_by_socket 이 spawn·join 실패와 비0 rc 를 Err 로
       //   전달한다. rc 10(레지스트리 판독 실패)은 kill 도 등재 제거도 확인되지 않은 '종료 완료 미확인'이다.
@@ -5783,14 +5802,18 @@ function buildTab(ws: Workspace): HTMLElement {
       const i = workspaces.indexOf(ws); // 캡처된 idx는 stale일 수 있음 — 실시간 위치로 식별
       if (i < 0) { render(); return; } // 종료를 기다리는 사이 다른 경로가 지웠다 — no-op
       workspaces.splice(i, 1);
-      if (workspaces.length === 0) {
+      if (i < activeWs) activeWs -= 1; // 활성보다 앞 탭을 닫으면 인덱스가 한 칸 당겨진다
+      dropSeatTabs(seats);
+      // ★P17 R2: the base adds a tab only for an EMPTY list; the default daemon also needs an ordinary tab while one of its seat tabs remains.
+      const lostDefaultOwner = !socket && workspaces.some((w) => w.seat && !w.socket) && !workspaces.some((w) => !w.seat && !w.socket);
+      if (workspaces.length === 0 || lostDefaultOwner) {
         await addWorkspace(); // addWorkspace가 activeWs를 설정
       } else {
-        if (i < activeWs) activeWs -= 1; // 활성보다 앞 탭을 닫으면 인덱스가 한 칸 당겨진다
         activeWs = Math.min(activeWs, workspaces.length - 1);
       }
       render();
     } finally {
+      for (const t of seats) t.deleting = undefined;
       // ★I2: 모든 종료 경로(성공 splice · 종료 실패로 탭 유지 · 다른 경로가 먼저 지움 · rpc timeout ·
       //   예외)에서 **반드시** 해제한다 — 남으면 그 탭은 영구 입양 금지 + 영구 '…' 표식이 된다.
       //   저장본에는 실리지 않으므로(saveLayout 이 턴다) 다음 기동 오염은 없지만, 이 세션은 못 고친다.
@@ -6005,7 +6028,7 @@ async function confirmDeleteGroup(g: GroupMeta) {
     return;
   }
   groupDeleteArm = null;
-  const members = workspaces.filter((w) => w.groupId === g.id);
+  const members = workspaces.filter((w) => w.groupId === g.id && !w.seat); // ★P17: a seat tab is never a group member to delete
   const memberSockets = new Map(members.map((ws) => [ws, ws.socket]));
   // ★I2(2026-09-17 13라운드 · opus 11R minor m1): 탭 닫기와 **동형** — '삭제 중'은 확인 직후에
   //   멤버 전원에 선다. 종전에는 부서마다 stop 직전에야 섰는데, 그보다 앞의 묘비 기록 왕복
@@ -6013,6 +6036,8 @@ async function confirmDeleteGroup(g: GroupMeta) {
   //   놓는 동안 3초 입양 틱이 잔여 role surface 를 이 탭들에 붙일 수 있다 — 그 sid 는 collectSids
   //   스냅샷에 없어 destroyPaneRuntime 을 못 거치고 탭이 splice 될 때 런타임만 남는다.
   for (const ws of members) ws.deleting = true;
+  // ★P17: a member that is the last ordinary tab of its department takes that department's seat tabs with it.
+  const memberSeats = new Map(members.map((ws) => [ws, ws.socket && !workspaces.some((o) => !o.seat && !members.includes(o) && o.socket === ws.socket) ? takeSeatTabs(ws.socket) : []]));
   renderWsTabs(); // 표식을 지금 보여 준다(render() 는 pane 을 다시 세우므로 탭만 갱신한다)
   try {
     // ★삭제 의도 선기록(2026-09-16 성찰 1회 F5): 탭별 close 는 teardown **이전 제1행위**로 묘비를
@@ -6050,7 +6075,8 @@ async function confirmDeleteGroup(g: GroupMeta) {
     for (const ws of members) {
       const socket = memberSockets.get(ws);
       const closeFailures: string[] = [];
-      for (const sid of collectSids(ws.tree)) {
+      const seatsOfWs = memberSeats.get(ws) ?? [];
+      for (const sid of [...collectSids(ws.tree), ...seatsOfWs.flatMap((t) => collectSids(t.tree))]) {
         try {
           await closePane(sid, socket);
         } catch (e) {
@@ -6065,7 +6091,7 @@ async function confirmDeleteGroup(g: GroupMeta) {
       if (workspaces.indexOf(ws) < 0) continue;
       // 부서 데몬 teardown은 '그 socket을 쓰는 마지막 탭'일 때만(close 핸들러와 동일 정합).
       // ★F3: splice 를 종료 뒤로 미뤘으므로 자기 자신(`w !== ws`)을 빼고 센다.
-      const stillUsed = !!socket && workspaces.some((w) => w !== ws && w.socket === socket);
+      const stillUsed = !!socket && workspaces.some((w) => w !== ws && !w.seat && w.socket === socket); // ★P17: owner = ordinary tabs only
       // ★F3(2026-09-17 8라운드): 탭 닫기와 같은 계약 — **종료가 확인된 뒤에** 탭을 지운다(낙관적 splice 금지).
       //   실패하면 탭이 남아 다음 기동의 탭 기반 복원 정리가 같은 부서에 down 을 재시도한다(별도 reaper 불요).
       let stopped: DeptStopResult = "not-needed";
@@ -6092,6 +6118,7 @@ async function confirmDeleteGroup(g: GroupMeta) {
       if (i < 0) continue;
       workspaces.splice(i, 1);
       if (i < activeWs) activeWs -= 1; // 활성보다 앞 탭을 닫으면 인덱스가 한 칸 당겨진다
+      dropSeatTabs(seatsOfWs);
     }
     if (stopFailed.length) {
       toast(
@@ -6110,6 +6137,7 @@ async function confirmDeleteGroup(g: GroupMeta) {
     // ★I2: 모든 종료 경로(성공·종료 실패로 탭 유지·rpc timeout·예외)에서 해제한다. 지워진 탭에 남는
     //   것은 무해하지만, **남은 탭**에 플래그가 남으면 영구 입양 금지 + 영구 '…' 표식이 된다.
     for (const ws of members) ws.deleting = undefined;
+    for (const ts of memberSeats.values()) for (const t of ts) t.deleting = undefined;
     renderWsTabs(); // 남은 탭(종료 실패)의 표식을 실제로 걷는다(위 render() 는 이미 지나갔다)
   }
 }
@@ -6588,13 +6616,23 @@ async function actionNew() {
   // 고른 사용자가 + New·Split 를 눌러도 **토스트 하나 없이 무반응**이라 앱이 죽은 것처럼 보였다.
   if (daemonActionBlocked()) return;
   if (current()?.pending) return; // 부서 데몬 준비 중(빈 socket placeholder) — surface 생성 금지(기본 데몬 고아 차단)
-  const sid = await newSurface(null, current().socket);
-  const ws = current();
+  // ★P17: the new shell belongs to the tab the action STARTED in (a seat tab hands it to its department tab) and is placed there after the
+  //   await, whatever the owner selected meanwhile; the selection follows only if the owner did not move.
+  const from = current();
+  const home = shellHome(from);
+  if (!home) return; // a seat tab with no department tab: no second pane may enter it
+  const sid = await newSurface(null, home.socket);
+  const ws = workspaces.includes(home)
+    ? home
+    : workspaces.find((w) => !w.seat && !w.pending && (w.socket ?? undefined) === (home.socket ?? undefined));
+  if (!ws) return; // the initiating tab was closed during the await and its socket has no other ordinary tab: never place the pane on another daemon's tab
+  const stayed = current() === from;
+  if (stayed) activeWs = workspaces.indexOf(ws);
   // ★U3(0.14.41): 대표가 있는 탭이면 대표 칸 밖(오른쪽 2/3)에 균등 몫으로 — 대표 1/3 유지. 대표 없는 탭은 종전 규칙
   //   그대로(오른쪽 반반 · 반박 U3 D12). 새 셸은 역할 없음(null), 기존 칸은 역할 기억으로 대표를 알아본다.
   ws.tree = placeSeatSafe(ws.tree, sid, bareSeat(sid), !!ws.layoutManual);
   render();
-  setFocus(sid);
+  if (stayed) setFocus(sid);
 }
 
 async function actionSplit(dir: "row" | "col") {
@@ -6602,7 +6640,7 @@ async function actionSplit(dir: "row" | "col") {
   const ws = current();
   // stale focusedSid 검증 — 트리에 없는 대상을 분할하면 replaceNode가 무음 no-op 되어
   // 보이지 않는 고아 surface(살아있는 PTY)가 생긴다
-  if (focusedSid == null || !ws.tree || !collectSids(ws.tree).includes(focusedSid)) {
+  if (ws.seat || focusedSid == null || !ws.tree || !collectSids(ws.tree).includes(focusedSid)) { // ★P17: a seat tab is never split
     return actionNew();
   }
   const target = focusedSid;
@@ -6729,6 +6767,116 @@ function pruneHoleUntil(): void {
   const present = new Set<string>();
   for (const w of workspaces) for (const h of holeSidsOf(w.tree)) present.add(paneKey(h, w.socket));
   for (const k of [...holeUntil.keys()]) if (!present.has(k)) holeUntil.delete(k);
+}
+
+// ---------- ★P17 seat tab ----------
+// Owner's two sentences: a Codex seat is not in the shared split; it has a seat tab that is the whole terminal area. A department is owned by its
+// ORDINARY tabs only: a seat tab never keeps a daemon alive, never counts as the socket's tab, and goes down with its department.
+function isCodexRow(s: { agent?: string | null }): boolean {
+  return s.agent === "codex";
+}
+function seatTabsOf(socket: string | undefined): Workspace[] {
+  return workspaces.filter((w) => w.seat && (w.socket ?? undefined) === (socket ?? undefined));
+}
+/** A Codex row's tab: the same-role hole of a seat tab of this socket (its old place), else a new seat tab right after the socket's tabs.
+ *  The pane runtime exists already; no second pane ever enters a seat tab. The selection stays on the same tab. */
+function placeCodexSeat(sk: string | undefined, sid: number, role: string | null | undefined, title?: string): void {
+  const r = sanitizeRole(role);
+  const holeOf = (n: Node | null): number | undefined =>
+    !n ? undefined : n.type === "pane" ? (n.sid < 0 && n.role === r ? n.sid : undefined) : (holeOf(n.a) ?? holeOf(n.b));
+  if (r !== undefined) {
+    for (const w of seatTabsOf(sk)) {
+      const hole = w.deleting ? undefined : holeOf(w.tree);
+      const filled = hole === undefined ? null : fillHole(w.tree, hole, sid, r);
+      if (hole === undefined || !filled) continue;
+      w.tree = filled;
+      holeUntil.delete(paneKey(hole, sk));
+      return;
+    }
+  }
+  const home = workspaces.find((w) => !w.seat && !w.pending && (w.socket ?? undefined) === (sk ?? undefined));
+  const ws: Workspace = {
+    id: wsCounter++,
+    name: r ?? (title?.trim() || "Codex"),
+    tree: r === undefined ? { type: "pane", sid } : { type: "pane", sid, role: r },
+    seat: true,
+    layoutManual: false,
+    daemonEpoch: home?.daemonEpoch,
+  };
+  if (sk) ws.socket = sk;
+  let last = -1;
+  workspaces.forEach((w, i) => {
+    if ((w.socket ?? undefined) === (sk ?? undefined)) last = i;
+  });
+  workspaces.splice(last + 1, 0, ws);
+  if (last + 1 <= activeWs) activeWs += 1;
+}
+/** App start, after the merge and before any mount: a live Codex seat that sits in an ordinary tab's split moves to a seat tab. A pure tree edit:
+ *  no runtime function, no RPC, no render; the selection stays on the same tab. Runs again as a no-op (the sid is then in a seat tab). */
+function extractCodexToSeatTabs(
+  rowsBySock: Map<string | undefined, { surface_id: number; title?: string; role?: string | null; agent?: string | null; exited?: boolean }[]>,
+): number {
+  let moved = 0;
+  for (const [sk, rows] of rowsBySock) {
+    for (const s of rows) {
+      if (s.exited || !isCodexRow(s)) continue;
+      const src = workspaces.find(
+        (w) => !w.seat && (w.socket ?? undefined) === (sk ?? undefined) && w.tree != null && collectSids(w.tree).includes(s.surface_id),
+      );
+      if (!src || !src.tree) continue;
+      src.tree = replaceNode(src.tree, s.surface_id, () => null);
+      placeCodexSeat(sk, s.surface_id, s.role, s.title);
+      moved++;
+    }
+  }
+  return moved;
+}
+/** ★R1: an emptied seat tab (no pane, or only holes whose wait is over) leaves the list BEFORE render() decides what to mount, so the selection and
+ *  the mounted host are decided together. Called at the top of render() only; the tab-bar-only path never removes a tab. */
+function pruneEmptySeatTabs(): void {
+  const gone = workspaces.filter((w) => w.seat && !w.deleting && !nodeShown(w.tree, holeShownFor(w.socket)));
+  if (!gone.length || gone.length === workspaces.length) return;
+  const cur = workspaces[activeWs];
+  const curIdx = activeWs;
+  for (const w of gone) workspaces.splice(workspaces.indexOf(w), 1);
+  if (cur && !gone.includes(cur)) {
+    activeWs = workspaces.indexOf(cur);
+    return;
+  }
+  // the selected seat tab left: its department tab, else the tab now at its place
+  const homeIdx = cur ? workspaces.findIndex((w) => !w.seat && (w.socket ?? undefined) === (cur.socket ?? undefined)) : -1;
+  activeWs = homeIdx >= 0 ? homeIdx : Math.min(curIdx, workspaces.length - 1);
+}
+/** App start, after the ghost department drop: a seat tab whose socket has no ordinary tab belongs to no department any more. Never empties the list. */
+function dropOrphanSeatTabs(): number {
+  const orphans = workspaces.filter((w) => w.seat && !workspaces.some((o) => !o.seat && (o.socket ?? undefined) === (w.socket ?? undefined)));
+  if (!orphans.length || orphans.length === workspaces.length) return 0;
+  const cur = workspaces[activeWs];
+  for (const w of orphans) {
+    for (const sid of collectSids(w.tree)) detachPane(sid, w.socket);
+    workspaces.splice(workspaces.indexOf(w), 1);
+  }
+  activeWs = cur && !orphans.includes(cur) ? workspaces.indexOf(cur) : Math.min(activeWs, workspaces.length - 1);
+  return orphans.length;
+}
+/** New / Split: the tab a new shell goes to. A seat tab hands it to the department tab of its socket; none -> undefined. */
+function shellHome(w: Workspace): Workspace | undefined {
+  if (!w.seat) return w;
+  return workspaces.find((o) => !o.seat && !o.pending && !o.deleting && (o.socket ?? undefined) === (w.socket ?? undefined));
+}
+/** A department's ending takes its seat tabs: mark them (adoption guard, released by the caller), then remove them once the department is gone. */
+function takeSeatTabs(socket: string | undefined): Workspace[] {
+  const t = socket ? seatTabsOf(socket) : [];
+  for (const w of t) w.deleting = true;
+  return t;
+}
+function dropSeatTabs(tabs: Workspace[]): void {
+  for (const w of tabs) {
+    const i = workspaces.indexOf(w);
+    if (i < 0) continue;
+    workspaces.splice(i, 1);
+    if (i < activeWs) activeWs -= 1;
+  }
 }
 
 // ---------- 승인 Feed (Control Center 탭) ----------
@@ -9464,16 +9612,19 @@ async function purgeDept(ws: Workspace) {
     for (const sid of collectSids(ws.tree)) {
       detachPane(sid, socket);
     }
+    const seats = seatTabsOf(socket); // ★P17: the department's seat tabs end with it (its daemon is gone)
+    for (const t of seats) for (const sid of collectSids(t.tree)) detachPane(sid, socket);
     const i = workspaces.indexOf(ws);
     if (i < 0) {
       render();
       return;
     }
     workspaces.splice(i, 1);
+    if (i < activeWs) activeWs -= 1;
+    dropSeatTabs(seats);
     if (workspaces.length === 0) {
       await addWorkspace();
     } else {
-      if (i < activeWs) activeWs -= 1;
       activeWs = Math.min(activeWs, workspaces.length - 1);
     }
     render();
@@ -10799,7 +10950,7 @@ async function start() {
   let tombReapErrCount = 0; // ★G1: 묘비 부서 잔존 데몬 정리 실패 건수 — 토스트는 sticky id 하나로 **화면에 1개**
   let failedLaunch = 0; // ★C4-b: launch 자체가 실패(cys-dept 비0 · 타임아웃) — 탭은 보존, 사유는 아래 토스트 1회
   let firstLaunchErr: string | null = null; // 첫 실패 사유만(스팸 금지 · 같은 원인이면 한 줄로 충분하다)
-  const deptWsList = workspaces.filter((w) => w.socket);
+  const deptWsList = workspaces.filter((w) => w.socket && !w.seat); // ★P17: a seat tab never starts a second launch of its socket
   for (let di = 0; di < deptWsList.length; di++) {
     const ws = deptWsList[di];
     // ★예산 검사는 **가장 비싼 루프**인 여기에도 있어야 한다. daemon_status(최대 10s)와
@@ -10931,6 +11082,7 @@ async function start() {
     }
   }
   if (ghosts.size) workspaces = workspaces.filter((w) => !ghosts.has(w.id));
+  dropOrphanSeatTabs(); // ★P17: a seat tab whose department is gone has no owner and no close control
   // 무음 생략 금지 — 왜 그 탭이 비어 있는지 사용자가 알아야 한다.
   // ★사유를 합치지 않는다: '제품이 일부러 조절했다'와 '이 기계의 데몬이 느리다'는 사용자가 할
   // 일이 다르다. 한 문구로 뭉치면 후자를 영영 모른 채 지나간다.
@@ -10989,7 +11141,7 @@ async function start() {
     {
       ids: Set<number>;
       ok: boolean;
-      list: { surface_id: number; title: string; role?: string | null }[];
+      list: { surface_id: number; title: string; role?: string | null; agent?: string | null; exited?: boolean }[];
       // ★U2·U3: 산 좌석의 역할(데몬 surface.list 가 이미 보내는 필드 — 새 왕복 0)
       roles: Map<number, string | null>;
     }
@@ -11005,7 +11157,7 @@ async function start() {
       // ★F-01: 상한(T_LIST)이 이 원 호출을 포기해도 원 호출 자체는 계속 돈다 — 그 끝점의 소유를 3초 틱의 목록 운반에 넘겨, 첫 주기 디스패치가
       //   같은 끝점에 둘째 원 호출을 얹지 않게 한다(실제로 끝날 때 그 자신의 소유만 풀린다). 이 응답의 데이터는 종전대로 복원만 쓴다.
       const r = (await rpcT(invoke("list_surfaces", { socket: sk }), T_LIST, (original) => listTransport.adoptStartup(sk, original))) as {
-        surfaces: { surface_id: number; title: string; role?: string | null; exited: boolean }[];
+        surfaces: { surface_id: number; title: string; role?: string | null; agent?: string | null; exited: boolean }[];
       };
       const liveList = r.surfaces.filter((s) => !s.exited);
       liveBySock.set(sk, {
@@ -11114,8 +11266,8 @@ async function start() {
     for (const s of ordered) {
       if (startHaltedByReset(info)) return; // ★W-3-b(R3-M1): pane 을 붙이기 전마다 초기화 진행·완료를 다시 본다
       await makePane(s.surface_id, s.title, sk);
-      const cands = sockWs();
-      if (cands.some((w) => collectSids(w.tree).includes(s.surface_id))) continue;
+      if (sockWs().some((w) => collectSids(w.tree).includes(s.surface_id))) continue;
+      const cands = sockWs().filter((w) => !w.seat); // ★P17: an adopted row lands in an ordinary tab; a Codex row is then moved by extractCodexToSeatTabs
       const plan = adoptSeat(cands, sk, s.surface_id, s.role ?? null, roleOf);
       if (!plan) {
         destroyPaneRuntime(s.surface_id, sk); // 붙일 탭이 없다(전부 준비 중·삭제 중) — 고아 런타임을 남기지 않는다
@@ -11142,6 +11294,9 @@ async function start() {
     for (const w of sockWs()) w.daemonEpoch = ident?.epoch ?? undefined;
   }
   pruneHoleUntil();
+  // ★P17: a live Codex seat that already sits in a split (saved layout, or just adopted above) moves to its own seat tab - a tree edit before any
+  //   mount: no runtime function, no RPC. The S5 pass below then re-anchors the department tab that lost the pane.
+  extractCodexToSeatTabs(new Map([...liveBySock].map(([sk, lb]) => [sk, lb.ok ? lb.list : []] as const)));
   // ★U3 S5(0.14.41 · 반박 U3 D3·M5): 구버전 저장본(대표 1/4·1/8)을 **기동 즉시** 1/3 로 — 좌석이 늘지 않아도 약속이
   //   눈에 보인다(업데이트 뒤 앱만 재시작하면 좌석이 늘지 않는다). 수동 탭은 건드리지 않는다. 실패하면 원 트리
   //   (anchorHeadSafe) — 복원의 나머지 단계(빈 탭 충전·부서)를 막지 않는다.
@@ -11175,7 +11330,7 @@ async function start() {
     // ★대칭: 종전 `ws.socket == null` 제외 조항을 걷어냈다 — 본부 탭도 입양할 노드가 없으면
     // plain 셸로 채운다. 없으면 본부 탭이 빈 화면(tree:null)으로 남는다(신규 설치의 기본 모습과 동일).
     // ★U2: '빈 탭' = 산 칸이 0 개(구멍만 남은 탭 포함 — 반박 U2 major ⓑ: 보류가 셸을 막지 않는다).
-    if (collectSids(ws.tree).length || liveBySock.get(ws.socket)?.ok !== true) continue;
+    if (ws.seat || collectSids(ws.tree).length || liveBySock.get(ws.socket)?.ok !== true) continue; // ★P17: a seat tab never gets a plain shell
     // ★W-3-b(R3-M1): 매 newSurface 앞에서 다시 본다 — 루프 앞 한 번의 확인으로는 루프 도중 끝난 초기화를 못 보고,
     // 그 뒤의 newSurface 는 죽은 데몬에 surface 를 요청해 빈 화면을 남긴다.
     if (startHaltedByReset(info)) return;
@@ -11188,7 +11343,7 @@ async function start() {
       /* 다음 틱·다음 기동에서 재시도 */
     }
   }
-  if (!collectSids(current().tree).length) {
+  if (!current().seat && !collectSids(current().tree).length) { // ★P17: a seat tab never gets a plain shell
     // 복원 시 current()가 미응답(ok===false) 부서 ws일 수 있다(필터의 ok===false 절로 보존·activeWs가 선택,
     // 충전 루프는 ok!==true라 스킵) — 죽은 부서 socket에 newSurface하면 backend가 reject해 복원이 깨진다.
     // 기본 데몬(socket undefined·상시 가용)으로 폴백해 빈 화면/미처리 rejection을 막는다(정상 경로 불변).

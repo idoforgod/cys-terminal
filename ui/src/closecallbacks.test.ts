@@ -160,7 +160,8 @@ function harness(workspaces = [ws(1, SOURCE, [42])]) {
   };
   const names = ["collectSids", "replaceNode", "markClosing", "isClosingSid",
     "destroyPaneRuntime", "detachPane", "closePane", "actionClose", "transferCrossDept", "awaitHandoffAck",
-    "confirmDeleteGroup", "purgeDept"];
+    "confirmDeleteGroup", "purgeDept",
+    "seatTabsOf", "takeSeatTabs", "dropSeatTabs"]; // P17: the department cascade helpers, real code (seattab.test.ts pins what they do)
   const prelude = ["paneKey", "closingSids", "transfersInFlight", "groupDeleteArm",
     "TRANSFER_ACK_WAIT_SECS", "bareSeat"].map(declaration).join("\n");
   const transpiler = new Bun.Transpiler({ loader: "ts" });
