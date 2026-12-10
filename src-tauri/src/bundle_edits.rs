@@ -2421,6 +2421,57 @@ mod tests {
         assert_eq!(notice_ko(&outcome), None);
     }
 
+    const ROW21_NODE_SIZE: u64 = 16 * 1024 * 1024 + 1;
+    // SHA-256 of ROW21_NODE_SIZE zero bytes, calculated independently of the scanner.
+    const ROW21_SHIPPED_HASH: &str = "1003b1b5dc078189799a1216ce0f9fbcebb94e8b6b83c58c4b03345f07f94ced";
+
+    fn row21_runtime_fixture(t: &Tmp, changed: bool) -> CaptureInput {
+        use std::io::Write;
+        let res = t.path().join("cys.app/Contents/Resources");
+        let exe = t.path().join("cys.app/Contents/MacOS/cys-app");
+        let node = res.join("runtime/node/bin/node");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, b"app").unwrap();
+        std::fs::create_dir_all(node.parent().unwrap()).unwrap();
+        let mut file = std::fs::File::create(node).unwrap();
+        file.set_len(ROW21_NODE_SIZE).unwrap();
+        if changed {
+            file.write_all(&[1]).unwrap();
+        }
+        drop(file);
+        let manifest = serde_json::json!({
+            "schema": 1,
+            "entries": { "node/bin/node": {"t": "f", "sha256": ROW21_SHIPPED_HASH, "x": false} }
+        });
+        std::fs::write(res.join(MANIFEST_BASENAME), serde_json::to_vec(&manifest).unwrap()).unwrap();
+        input_for(&exe, &t.path().join("store"))
+    }
+
+    #[test]
+    fn row21_unchanged_large_runtime_file_is_clean() {
+        let t = Tmp::new("row21-clean-large");
+        let input = row21_runtime_fixture(&t, false);
+        let outcome = capture(&input, &AtomicBool::new(false));
+        assert!(matches!(&outcome, CaptureOutcome::Clean { stats } if
+            stats.files_hashed == 1 && stats.bytes_hashed == ROW21_NODE_SIZE), "{outcome:?}");
+        assert_eq!(notice_ko(&outcome), None);
+        assert!(!input.store_parent.exists());
+    }
+
+    #[test]
+    fn row21_changed_large_runtime_file_is_preserved() {
+        use std::io::Read;
+        let t = Tmp::new("row21-changed-large");
+        let input = row21_runtime_fixture(&t, true);
+        let outcome = capture(&input, &AtomicBool::new(false));
+        let CaptureOutcome::Captured { dir, edits: 1, .. } = outcome else { panic!("{outcome:?}"); };
+        let mut copy = std::fs::File::open(dir.join("runtime/node/bin/node")).unwrap();
+        let mut first = [0];
+        copy.read_exact(&mut first).unwrap();
+        assert_eq!(first, [1]);
+        assert_eq!(copy.metadata().unwrap().len(), ROW21_NODE_SIZE);
+    }
+
     // ───────── the bounds (never stall the update) ─────────
 
     #[test]
