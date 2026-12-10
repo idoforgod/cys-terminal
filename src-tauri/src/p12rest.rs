@@ -269,9 +269,15 @@ mod mac {
                 let listener = tokio::net::UnixListener::bind(&socket).unwrap();
                 let link = dir.join("link.sock");
                 std::os::unix::fs::symlink(&socket, &link).unwrap();
+                let linked_dir = dir.join("linked-dir");
+                std::os::unix::fs::symlink(&dir, &linked_dir).unwrap();
+                let stale = dir.join("stale.sock");
+                drop(tokio::net::UnixListener::bind(&stale).unwrap());
                 std::fs::write(dir.join("file"), b"not a socket").unwrap();
                 assert_eq!(probe_with(&link, |_| panic!("symlink rejected before connect")).await, Probe::Absent);
+                assert_eq!(probe_with(&linked_dir.join("lane.sock"), |_| panic!("symlinked parent rejected before connect")).await, Probe::Absent);
                 assert_eq!(probe_with(&dir.join("file"), |_| panic!("non-socket rejected before connect")).await, Probe::Absent);
+                assert_eq!(probe_with(&stale, |_| panic!("stale socket has no peer")).await, Probe::Unknown);
                 let receive = tokio::spawn(async move {
                     for _ in 0..2 {
                         let (mut peer, _) = listener.accept().await.unwrap();
