@@ -38,6 +38,7 @@ function fixture(open = true) {
   const missing: string[] = [];
   let member = true;
   let unknown = false;
+  let denyRepair = false;
   let requests = [card];
   let feedRead: (() => Promise<unknown>) | undefined;
   let repairRead: (() => Promise<unknown>) | undefined;
@@ -65,7 +66,7 @@ function fixture(open = true) {
       case "org_status": return org;
       case "repair_approval_list": {
         if (args?.socket !== lane) return { lane: "base", requests: [] };
-        if (unknown) throw Error("registry_unavailable: registry read failed");
+        if (unknown || denyRepair) throw Error("registry_unavailable: registry read failed");
         const blocked = repairRead;
         repairRead = undefined;
         return blocked ? blocked() : { lane: "cys-dept-dept-1", requests };
@@ -80,6 +81,7 @@ function fixture(open = true) {
     ccOpen: open, ccTab: "feed", workspaces: [{}],
     feedRefreshGen: 0, feedDrawnGen: 0, feedPendingExpanded: false, feedDeptExpanded: new Set(),
     repairBaseSocket: undefined, lastKnownRegDepts: null,
+    approvalScope: undefined, approvalRoster: [], confirmedApprovals: new Map(), approvalFlights: new Map(),
     pendingBySocket: new Map(), repairPendingBySocket: new Map(), pendingApprovals: 0,
     DEFAULT_SOCKET_KEY: "", T_LIST: 5_000, T_REG: 5_000, T_REPAIR_LIST: 5_000, PENDING_RENDER_CAP: 50,
     document: { createElement: () => new Element(), getElementById: (id: string) => id === "cc-feed-items" ? board : badge },
@@ -94,7 +96,7 @@ function fixture(open = true) {
     daemonToast() {}, toast() {},
   };
   const required = ["refreshFeed", "refreshSidebarStatus", "onDaemonEvent", "updatePendingBadges", "decideRepair"];
-  const optional = ["runApprovalRefresh", "requestApprovalRefresh", "approvalRead", "finishApprovalReads"];
+  const optional = ["runApprovalRefresh", "requestApprovalRefresh", "approvalRead", "finishApprovalReads", "renderApprovalFeed"];
   const names = [...required, ...optional.filter((name) => new RegExp(`^(async )?function ${name}\\(`, "m").test(source))];
   const functions = names.map((name) => {
     const start = source.search(new RegExp(`^(async )?function ${name}\\(`, "m"));
@@ -123,6 +125,7 @@ function fixture(open = true) {
     setFeed: (read: () => Promise<unknown>) => { feedRead = read; },
     setRepair: (read: () => Promise<unknown>) => { repairRead = read; },
     setUnknown: () => { unknown = true; },
+    setGateUnreadable: () => { unknown = false; denyRepair = true; },
     removeLane: () => { member = false; },
     clearRequests: () => { requests = []; },
     count: () => Number(badge.textContent),
@@ -149,6 +152,13 @@ test("P12A registry unavailable preserves the last confirmed approval without of
   expect(w.ids()).toEqual(["rq-1"]);
   const retained = w.board.children.find((child) => child.dataset.requestId === "rq-1");
   expect(retained?.children.some((child) => child.className === "cc-feed-actions")).toBe(false);
+  expect(w.calls.filter((name) => name === "repair_approval_decide")).toHaveLength(0);
+  w.setGateUnreadable();
+  const reads = w.calls.filter((name) => name === "repair_approval_list").length;
+  await w.refreshSidebarStatus(true);
+  expect(w.calls.filter((name) => name === "repair_approval_list").length).toBeGreaterThan(reads);
+  expect(w.count()).toBe(1);
+  expect(w.ids()).toEqual(["rq-1"]);
   expect(w.calls.filter((name) => name === "repair_approval_decide")).toHaveLength(0);
 });
 

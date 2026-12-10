@@ -25,6 +25,8 @@ import {
 } from "./alertquiet";
 import { FEED_TOAST_APPROVAL_TITLE, feedCreatedToastTitle } from "./feedclass";
 import { bodyPrint, fingerprint, findAnchor, normLine } from "./siteprint";
+import { createApprovalRefresh, repairDeptLine, repairUnreadableLine } from "./repaircard";
+import { sameSocket } from "./wsreconcile";
 
 const SRC = readFileSync(new URL("./main.ts", import.meta.url), "utf8");
 const LINES = SRC.split("\n");
@@ -67,6 +69,11 @@ const FN_NAMES = [
   "onDaemonEvent",
   "renderAlerts",
   "refreshFeed",
+  "renderApprovalFeed",
+  "runApprovalRefresh",
+  "requestApprovalRefresh",
+  "approvalRead",
+  "finishApprovalReads",
   "renderBulkConfirm",
   "renderOtherWorkspacePending",
   "updatePendingBadges",
@@ -123,7 +130,7 @@ interface Sandbox {
 
 const transpiler = new (globalThis as unknown as { Bun: { Transpiler: new (o: { loader: string }) => { transformSync(s: string): string } } }).Bun.Transpiler({ loader: "ts" });
 
-const RENDERERS = ["renderAlerts", "refreshFeed", "renderBulkConfirm", "renderOtherWorkspacePending", "updatePendingBadges", "updateCcStale", "renderTasks", "refreshControlCenter"];
+const RENDERERS = ["renderAlerts", "refreshFeed", "renderApprovalFeed", "runApprovalRefresh", "requestApprovalRefresh", "approvalRead", "finishApprovalReads", "renderBulkConfirm", "renderOtherWorkspacePending", "updatePendingBadges", "updateCcStale", "renderTasks", "refreshControlCenter"];
 /** renderers=false 면 그리기 함수 4개는 스파이로 남는다(이벤트 시험이 "refreshFeed 가 불렸는가"를 세려면 실물이 아니라 스파이여야 한다). */
 function build(opts: { quiet: boolean; ccOpen?: boolean; slugs?: Record<string, string>; panes?: Map<string, unknown>; renderers?: boolean }): Sandbox {
   const names: string[] = FN_NAMES.filter((n) => opts.renderers || !RENDERERS.includes(n));
@@ -147,7 +154,10 @@ function build(opts: { quiet: boolean; ccOpen?: boolean; slugs?: Record<string, 
     ccFailStreak: 5,
     alertsView: null as unknown,
     HOLLOW_GRACE_UI: 0,
-    feedRefreshGen: 0,
+    createApprovalRefresh, repairDeptLine, repairUnreadableLine, sameSocket,
+    approvalScope: undefined, approvalRoster: [], approvalFlights: new Map(), confirmedApprovals: new Map(),
+    pendingBySocket: new Map(), pendingApprovals: 0, DEFAULT_SOCKET_KEY: "", feedDeptExpanded: new Set(),
+    T_LIST: 2_000, T_REG: 2_000, T_REPAIR_LIST: 2_000, rpcT: (p: Promise<unknown>) => p,
     TEAM_CREATE_KIND: "team-create-request",
     MOUSE_ALL_OFF: "\x1b[?1000l",
     BULK_CONFIRM_MAX: 20,
@@ -190,7 +200,10 @@ function build(opts: { quiet: boolean; ccOpen?: boolean; slugs?: Record<string, 
     taskSeatIsWorking: () => false,
     taskSeatView: () => ({}),
     taskRow: () => "<row/>",
-    invoke: getSpy("invoke", () => Promise.resolve({ items: [], groups: [], total: 0 })),
+    invoke: getSpy("invoke", (command) => Promise.resolve(
+      command === "approval_scope" ? { known: true, base_socket: "/fixture/cys.sock", lanes: [] } :
+      command === "feed_list_all" ? { sockets: [{ dept: null, ok: true, items: [] }] } :
+      command === "repair_approval_list" ? { lane: "base", requests: [] } : { items: [], groups: [], total: 0 })),
   };
   const out: Record<string, (...a: any[]) => any> = {};
   const proxy = new Proxy(store, {
@@ -210,6 +223,7 @@ function build(opts: { quiet: boolean; ccOpen?: boolean; slugs?: Record<string, 
   //   「sticky 맵 0」 단언이 sticky 토스트가 떠 있어도 초록이었다. 이제 선언하지 않는다 — 추출된 함수의 `stickyToasts` 는 프록시를 거쳐 store 의 **그 맵**에 닿는다.
   const src =
     names.map((n) => transpiler.transformSync(extractFn(n))).join("\n") +
+    (opts.renderers ? "\nconst approvalRefresh = createApprovalRefresh(runApprovalRefresh);" : "") +
     `\n__out(${JSON.stringify(names)}.reduce((o,n)=>{o[n]=eval(n);return o;},{}));`;
   const run = new Function("__sb", `with(__sb){ ${src} }`);
   // 샌드박스 안에서 선언된 함수를 밖으로 꺼낸다 — eval(n) 은 with 범위 안의 선언을 본다.
@@ -245,8 +259,8 @@ const EVENTS: { id: string; ev: Record<string, unknown>; expect: string[] }[] = 
   { id: "feed.created.wait", ev: { name: "feed.item.created", category: "feed", payload: { kind: "formation", title: "편성", request_id: "r2", wait: true } }, expect: ["refreshFeed", "refreshSidebarStatus"] },
   { id: "feed.other", ev: { name: "feed.item.resolved", category: "feed", payload: {} }, expect: ["refreshFeed", "refreshSidebarStatus"] },
   // T5b (「스스로 해결」 수리 최종 승인 카드 · C5 5.8): repair 사건은 목록만 다시 그린다 — 알림은 daemonToast(가드 래퍼) 한 번, 창·전환은 없다.
-  { id: "repair.approval.created", ev: { name: "repair.approval.created", category: "repair", payload: { request_id: "rq-01", repair: "R-1" } }, expect: ["refreshFeed"] },
-  { id: "repair.approval.resolved", ev: { name: "repair.approval.resolved", category: "repair", payload: { request_id: "rq-01", state: "approved" } }, expect: ["refreshFeed"] },
+  { id: "repair.approval.created", ev: { name: "repair.approval.created", category: "repair", payload: { request_id: "rq-01", repair: "R-1" } }, expect: ["refreshFeed", "refreshSidebarStatus"] },
+  { id: "repair.approval.resolved", ev: { name: "repair.approval.resolved", category: "repair", payload: { request_id: "rq-01", state: "approved" } }, expect: ["refreshFeed", "refreshSidebarStatus"] },
   { id: "surface.exited", ev: { name: "surface.exited", category: "surface", surface_id: 9, payload: {} }, expect: ["removeDeadPane"] },
   { id: "surface.closed", ev: { name: "surface.closed", category: "surface", surface_id: 9, payload: {} }, expect: ["removeDeadPane"] },
   { id: "surface.reaped", ev: { name: "surface.reaped", category: "surface", surface_id: 9, payload: {} }, expect: ["removeDeadPane"] },
