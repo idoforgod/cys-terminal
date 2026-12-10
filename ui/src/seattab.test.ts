@@ -325,7 +325,7 @@ describe("F1 group deletion with a seat tab (D major 1)", () => {
     const keep = dept(3, Y, pane(31, "master"));
     const h = chipHarness([owner, seatTab, keep], 0);
     const { close } = h.chip(owner);
-    expect(close).toBeDefined();
+    expect(close).not.toBeUndefined();
     await close!.fire("click");
     h.noSetupFaults();
     expect(h.count("dept_tombstone_by_socket", (a) => a.socket === X)).toBe(1);
@@ -355,7 +355,7 @@ describe("F1 group deletion with a seat tab (D major 1)", () => {
     const { tab, close } = h.chip(h.ws()[0]);
     await tab.fire("contextmenu", { preventDefault() {}, clientX: 1, clientY: 2 });
     h.noSetupFaults();
-    expect(close).toBeDefined();
+    expect(close).not.toBeUndefined();
     expect(h.menus[0].map((i) => i.label)).toContain("완전 삭제(부활 차단)");
   });
 });
@@ -556,7 +556,7 @@ describe("P the unit: a Codex seat is not in the split; it has its own seat tab"
     h.noSetupFaults();
     expect(sidsOf(d.tree).sort((a, b) => a - b)).toEqual([11, 12, 14]); // the split holds exactly the seats it held
     const st = h.ws().find((w) => w !== d);
-    expect(st).toBeDefined();
+    expect(st).not.toBeUndefined();
     expect(st.seat).toBe(true);
     expect(st.socket).toBe(X);
     expect(sidsOf(st.tree)).toEqual([13]);
@@ -570,7 +570,7 @@ describe("P the unit: a Codex seat is not in the split; it has its own seat tab"
     await h.api.refreshPaneTitles();
     h.noSetupFaults();
     const st = h.ws().find((w) => w !== d);
-    expect(st).toBeDefined();
+    expect(st).not.toBeUndefined();
     expect(st.seat).toBe(true);
     expect(sidsOf(st.tree)).toEqual([15]);
     expect(sidsOf(d.tree).includes(15)).toBe(false);
