@@ -3135,8 +3135,7 @@ async function refreshPaneTitles() {
   }
   if (refreshing) return; // 겹친 호출의 이중 입양 방지(입양·제목 소비는 직렬 하나)
   refreshing = true;
-  const activeAtStart = workspaces[activeWs]; // ★P17 M3: what is on screen when this tick starts (= current())
-  const activeTreeAtStart = activeAtStart?.tree;
+  const changedSeatTabs = new Set<number>();
   let adoptedWs = false; // 이번 틱에서 워크스페이스/트리를 고쳤는가(render 필요 판정)
   const blockedTick: CwdBlockedEntry[] = []; // 이번 틱에 모든 소켓에서 모은 cwd_blocked
   let roleMemoChanged = false; // ★U2: 칸의 역할 기억만 바뀌었는가(render 없이 저장만)
@@ -3273,7 +3272,9 @@ async function refreshPaneTitles() {
             cands[plan.idx].tree = plan.tree;
             ordinaryAdopted = true;
             if (plan.boundHole != null) holeUntil.delete(paneKey(plan.boundHole, sk));
-          } else placeCodexSeat(sk, s.surface_id, s.role, s.title);
+          } else {
+            changedSeatTabs.add(placeCodexSeat(sk, s.surface_id, s.role, s.title));
+          }
           adopted = true;
         }
         // ★U2 구멍 위생 — 역할 하나에 칸 하나(산 칸이 있으면 그 역할 구멍 제거 · 중복 · 상한). 실패해도 입양은 끝났다.
@@ -3312,19 +3313,22 @@ async function refreshPaneTitles() {
       adoptedWs = true;
     }
     if (adopted || adoptedWs) {
-      // ★P17 M3: a Codex seat that arrived in a seat tab while the tab on screen is unchanged draws nothing: tab bar and save only (a full render()
-      //   detaches the owner's terminal and can drop his typing). Every other reason to draw is the base's, unchanged.
-      const hiddenOnly = adopted && !ordinaryAdopted && !adoptedWs && current() === activeAtStart && current()?.tree === activeTreeAtStart;
+      // Selection can change while the tick awaits a list or terminal. Compare the changed
+      // seat tabs with the tab now on screen so a hidden arrival does not detach its terminal.
+      const active = workspaces[activeWs];
+      const hiddenOnly = adopted && !ordinaryAdopted && !adoptedWs && active && !changedSeatTabs.has(active.id);
       if (hiddenOnly) {
         renderWsTabs();
         saveLayout();
       } else render();
       // ★0.14.41(리뷰1 #6): 입양한 pane 의 신호를 다음 폴링까지 기다리지 않는다(회색 '?미확인' 깜빡임 차단 · in-flight 가드).
       if (adopted) void refreshSidebarStatus().catch(() => {});
-      // 자동입양으로 pane이 생긴 활성 ws에 유효 포커스가 없으면 그 첫 pane에 포커스(포커스 회수, 탈취 아님).
-      // 안 A: 부서 master 첫 등장 시 — 빈 셸이 없으므로 master pane으로 직행한다.
-      const aSids = collectSids(current()?.tree ?? null);
-      if (aSids.length && (focusedSid == null || !aSids.includes(focusedSid))) setFocus(aSids[0]);
+      if (!hiddenOnly) {
+        // 자동입양으로 pane이 생긴 활성 ws에 유효 포커스가 없으면 그 첫 pane에 포커스(포커스 회수, 탈취 아님).
+        // 안 A: 부서 master 첫 등장 시 — 빈 셸이 없으므로 master pane으로 직행한다.
+        const aSids = collectSids(current()?.tree ?? null);
+        if (aSids.length && (focusedSid == null || !aSids.includes(focusedSid))) setFocus(aSids[0]);
+      }
     } else if (roleMemoChanged) {
       saveLayout(); // ★U2: 역할 기억만 바뀐 틱 — 그리지 않고 저장만(layoutLoaded 게이트 통과)
     }
@@ -6786,9 +6790,9 @@ function isCodexRow(s: { agent?: string | null }): boolean {
 function seatTabsOf(socket: string | undefined): Workspace[] {
   return workspaces.filter((w) => w.seat && (w.socket ?? undefined) === (socket ?? undefined));
 }
-/** A Codex row's tab: the same-role hole of a seat tab of this socket (its old place), else a new seat tab right after the socket's tabs.
+/** Fill the same-role seat hole or insert a new seat tab, and return the changed tab's ID.
  *  The pane runtime exists already; no second pane ever enters a seat tab. The selection stays on the same tab. */
-function placeCodexSeat(sk: string | undefined, sid: number, role: string | null | undefined, title?: string): void {
+function placeCodexSeat(sk: string | undefined, sid: number, role: string | null | undefined, title?: string): number {
   const r = sanitizeRole(role);
   const holeOf = (n: Node | null): number | undefined =>
     !n ? undefined : n.type === "pane" ? (n.sid < 0 && n.role === r ? n.sid : undefined) : (holeOf(n.a) ?? holeOf(n.b));
@@ -6799,7 +6803,7 @@ function placeCodexSeat(sk: string | undefined, sid: number, role: string | null
       if (hole === undefined || !filled) continue;
       w.tree = filled;
       holeUntil.delete(paneKey(hole, sk));
-      return;
+      return w.id;
     }
   }
   const home = workspaces.find((w) => !w.seat && !w.pending && (w.socket ?? undefined) === (sk ?? undefined));
@@ -6818,6 +6822,7 @@ function placeCodexSeat(sk: string | undefined, sid: number, role: string | null
   });
   workspaces.splice(last + 1, 0, ws);
   if (last + 1 <= activeWs) activeWs += 1;
+  return ws.id;
 }
 /** App start, after the merge and before any mount: a live Codex seat that sits in an ordinary tab's split moves to a seat tab. A pure tree edit:
  *  no runtime function, no RPC, no render; the selection stays on the same tab. Runs again as a no-op (the sid is then in a seat tab). */
