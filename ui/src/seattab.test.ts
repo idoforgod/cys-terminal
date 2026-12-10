@@ -48,8 +48,17 @@ function declaration(name: string): string {
   return SRC.slice(m.index, end + 1);
 }
 
+/** The unit's own helper functions. At the base commit none exists, so every harness is unchanged there; once a helper exists
+ *  in main.ts it is cut out with the rest (a helper is real code under test, never a stub). Added in the second tests-only commit. */
+const SEAT_HELPERS = ["seatTabsOf", "isCodexRow", "placeCodexSeat", "extractCodexToSeatTabs", "pruneEmptySeatTabs", "dropOrphanSeatTabs",
+  "shellHome", "takeSeatTabs", "dropSeatTabs"];
+function hasFn(name: string): boolean {
+  return new RegExp(`^(?:async )?function ${name}\\(`, "m").test(SRC);
+}
+
 /** A scope in which an unknown name is a loud setup fault, not a silent undefined (product catch blocks swallow errors). */
-function build(defs: Record<string, unknown>, fns: string[], decls: string[] = [], extraReturn = "") {
+function build(defs: Record<string, unknown>, fns0: string[], decls: string[] = [], extraReturn = "") {
+  const fns = [...fns0, ...SEAT_HELPERS.filter((n) => hasFn(n) && !fns0.includes(n))];
   const target: Record<string, unknown> = Object.assign(Object.create(null), defs);
   const missing: string[] = [];
   const scope = new Proxy(target, {
@@ -165,7 +174,7 @@ function tickHarness(workspaces: Any[], activeWs: number, rowsBySock: Record<str
 }
 
 // ================================================================ harness 2: chips (buildTab), close, group delete, save
-function chipHarness(workspaces: Any[], activeWs = 0, groups: Any[] = []) {
+function chipHarness(workspaces: Any[], activeWs = 0, groups: Any[] = [], realFns: string[] = []) {
   const calls: { command: string; args: Any }[] = [];
   const toasts: string[] = [];
   const menus: { label: string }[][] = [];
@@ -182,6 +191,7 @@ function chipHarness(workspaces: Any[], activeWs = 0, groups: Any[] = []) {
     ...DL,
     workspaces, activeWs, groups, groupCounter: 1, wsCounter: 100, layoutLoaded: true, focusedSid: null, panes: runtimes,
     nodeSig: new Map(), seatAccts: new Map(), UNTITLED: "non title", T_REG: 8000, T_STOP: 8000, pendingApprovals: 0,
+    rotatingDaemon: false, purgingDept: false,
     WS_COLORS: ["#000"], SIG_STALE_MS_UI: 1000, wsAcctIdxForRender: null, winWheelNotice: { forget: () => {} },
     document: { createElement: (t: string) => new FakeEl(t), getElementById: () => null },
     localStorage: { getItem: (k: string) => storage.get(k) ?? null, setItem: (k: string, v: string) => { storage.set(k, v); }, removeItem: (k: string) => { storage.delete(k); } },
@@ -218,12 +228,13 @@ function chipHarness(workspaces: Any[], activeWs = 0, groups: Any[] = []) {
     if (o !== undefined) return await o;
     switch (command) {
       case "close_surface": case "dept_tombstone_by_socket": case "stop_dept_daemon_by_socket": case "purge_dept_daemon_by_socket": return null;
+      case "dept_purge_preview_by_socket": return { name: "dept-x", size_bytes: 1, mtime_secs: 1, is_last: false, exists: true };
       case "list_depts": return { depts: {} };
       default: throw new Error(`SETUP: unscripted invoke ${command}`);
     }
   };
   const fns = ["buildTab", "closePane", "confirmDeleteGroup", "markClosing", "isClosingSid", "detachPane", "destroyPaneRuntime",
-    "collectSids", "replaceNode", "normalizeWorkspaces", "normalizeGroups", "saveLayout"];
+    "collectSids", "replaceNode", "normalizeWorkspaces", "normalizeGroups", "saveLayout", ...realFns];
   const decls = ["paneKey", "closingSids", "groupDeleteArm", "LAYOUT_KEY", "csoSideDone", "current"];
   const { api, target, missing } = build(target0, fns, decls, "armGroup: (id) => { groupDeleteArm = id; }");
   return {
@@ -631,5 +642,217 @@ describe("P the unit: a Codex seat is not in the split; it has its own seat tab"
     expect(h.calls.find((c) => c.command === "newSurface")!.args.socket).toBe(X);
     expect(sidsOf(a.tree).includes(90)).toBe(true);
     expect(sidsOf(b.tree)).toEqual([31]);
+  });
+});
+
+// ================================================================ ADDENDUM 1 (second tests-only commit)
+// harness 4: the pure tree edits on the workspace list (startup move, orphan sweep). Every runtime function is a counted stub:
+// a call to one of them is a failure of the "no runtime function is called" rule, not a silent success.
+function listHarness(workspaces: Any[], activeWs: number, need: string[]) {
+  const calls: { command: string; args: Any }[] = [];
+  const rec = (command: string) => (...a: unknown[]) => { calls.push({ command, args: a }); };
+  const defs: Record<string, unknown> = {
+    ...SL, workspaces, activeWs, wsCounter: 100, focusedSid: null, holeUntil: new Map<string, number>(),
+    makePane: rec("makePane"), destroyPaneRuntime: rec("destroyPaneRuntime"), detachPane: rec("detachPane"), closePane: rec("closePane"),
+    invoke: rec("invoke"), setFocus: rec("setFocus"), render: rec("render"), saveLayout: rec("saveLayout"),
+  };
+  const { api, target, missing } = build(defs, ["collectSids", "replaceNode", ...need], ["paneKey", "current"]);
+  return { api, target, missing, calls, ws: () => target.workspaces as Any[], active: () => (target.workspaces as Any[])[target.activeWs as number] };
+}
+
+describe("S startup move of a Codex seat that already sits in a saved split (head ADDENDUM 1, answer 2)", () => {
+  const savedDept = () => dept(1, X, split(pane(11, "master"), split(pane(12, "worker"), pane(13, "reviewer-codex"))));
+  const liveRows = (agent13: string | null = "codex", extra: Partial<Row> = {}) =>
+    new Map<string | undefined, Row[]>([[X, [row(11, "master", "claude"), row(12, "worker", "claude"), row(13, "reviewer-codex", agent13, extra)]]]);
+
+  test("S1a [N] a saved split holding a live agent === 'codex' sid: after the start pass the sid is in a seat tab and the split keeps its other seats", () => {
+    const d = savedDept();
+    const h = listHarness([d], 0, ["extractCodexToSeatTabs"]);
+    const moved = h.api.extractCodexToSeatTabs(liveRows());
+    expect(h.missing).toEqual([]);
+    expect(moved).toBe(1);
+    expect(h.ws().length).toBe(2);
+    expect(h.ws()[0]).toBe(d);
+    const st = h.ws()[1];
+    expect(st.seat).toBe(true);
+    expect(st.socket).toBe(X);
+    expect(st.groupId).toBeUndefined();
+    expect(sidsOf(st.tree)).toEqual([13]);
+    expect(sidsOf(d.tree).sort((a, b) => a - b)).toEqual([11, 12]);
+  });
+
+  test("S1b [N] ... no runtime function is called (makePane / destroy / detach / close counted 0), no invoke is sent, the selection is unchanged", () => {
+    const d = savedDept(), other = dept(2, Y, pane(31, "master"));
+    const h = listHarness([d, other], 1, ["extractCodexToSeatTabs"]); // the owner had the OTHER department selected
+    h.api.extractCodexToSeatTabs(liveRows());
+    expect(h.missing).toEqual([]);
+    expect(h.calls).toEqual([]); // not one runtime function, not one invoke, not one render or focus change
+    expect(h.active()).toBe(other); // the new tab went in between; the selection followed the tab, not the index
+    expect(h.ws().map((w) => w.id)).toEqual([1, 100, 2]); // right after the department tab block
+  });
+
+  test("S2 [N] a second run changes nothing (the sid already sits in a seat tab)", () => {
+    const d = savedDept();
+    const h = listHarness([d], 0, ["extractCodexToSeatTabs"]);
+    h.api.extractCodexToSeatTabs(liveRows());
+    const after = JSON.stringify(h.ws());
+    const again = h.api.extractCodexToSeatTabs(liveRows());
+    expect(h.missing).toEqual([]);
+    expect(again).toBe(0);
+    expect(JSON.stringify(h.ws())).toBe(after);
+    expect(h.calls).toEqual([]);
+  });
+
+  test("S3a [N] a sid that is not exactly agent === 'codex' (claude, gemini, 'Codex', 'codex-cli', none) is not moved", () => {
+    for (const agent of ["claude", "gemini", "Codex", "codex-cli", null]) {
+      const d = savedDept();
+      const before = JSON.stringify([d]);
+      const h = listHarness([d], 0, ["extractCodexToSeatTabs"]);
+      const moved = h.api.extractCodexToSeatTabs(liveRows(agent));
+      expect(h.missing).toEqual([]);
+      expect(moved).toBe(0);
+      expect(JSON.stringify(h.ws())).toBe(before);
+    }
+  });
+
+  test("S3b [N] an exited Codex row is not moved", () => {
+    const d = savedDept();
+    const before = JSON.stringify([d]);
+    const h = listHarness([d], 0, ["extractCodexToSeatTabs"]);
+    const moved = h.api.extractCodexToSeatTabs(liveRows("codex", { exited: true }));
+    expect(h.missing).toEqual([]);
+    expect(moved).toBe(0);
+    expect(JSON.stringify(h.ws())).toBe(before);
+  });
+
+  test("S3c [N] a Codex row of ANOTHER socket never moves a pane of this department's split (pane keys are socket-bound)", () => {
+    const d = savedDept();
+    const before = JSON.stringify([d]);
+    const h = listHarness([d], 0, ["extractCodexToSeatTabs"]);
+    const moved = h.api.extractCodexToSeatTabs(new Map<string | undefined, Row[]>([[Y, [row(13, "reviewer-codex", "codex")]]]));
+    expect(h.missing).toEqual([]);
+    expect(moved).toBe(0);
+    expect(JSON.stringify(h.ws())).toBe(before);
+  });
+});
+
+describe("W start() wiring of the unit (source pins: start() is one 800-line function and cannot be cut out)", () => {
+  const startText = SRC.slice(SRC.indexOf("async function start() {"), SRC.indexOf("async function pullUpdateAttemptReport"));
+  test("W1 [N] the startup move runs after the merge loop and before the layout pass and the first render", () => {
+    const merge = startText.indexOf("for (const sk of sockets) {\n    const lb = liveBySock.get(sk);");
+    const call = startText.indexOf("extractCodexToSeatTabs(");
+    const cso = startText.indexOf("let csoSideLeft");
+    const render = startText.indexOf("  render();\n  const first = collectSids(current().tree)[0];");
+    expect(merge).toBeGreaterThan(0);
+    expect(call).toBeGreaterThan(merge);
+    expect(call).toBeLessThan(cso);
+    expect(cso).toBeLessThan(render);
+  });
+  test("W2 [N] the merge loop adopts only into ordinary tabs (a seat tab never receives an adopted row)", () => {
+    expect(/const cands = [^;\n]*\.filter\(\(w\) => !w\.seat\)[^;\n]*;/.test(startText)).toBe(true);
+  });
+  test("W3 [N] the empty-tab fill and the fallback shell skip a seat tab (a hole-only seat tab never gets a plain shell)", () => {
+    expect(startText.includes("if (ws.seat || collectSids(ws.tree).length")).toBe(true);
+    expect(startText.includes("if (!current().seat && !collectSids(current().tree).length)")).toBe(true);
+  });
+  test("W4 [N] the daemon-ensure loop walks ordinary department tabs only (a seat tab never starts a second launch of its socket)", () => {
+    expect(startText.includes("const deptWsList = workspaces.filter((w) => w.socket && !w.seat);")).toBe(true);
+  });
+  test("W5 [N] after the ghost department drop, seat tabs left without any ordinary tab of their socket are swept", () => {
+    const ghost = startText.indexOf("if (ghosts.size) workspaces = workspaces.filter((w) => !ghosts.has(w.id));");
+    const sweep = startText.indexOf("dropOrphanSeatTabs();");
+    expect(ghost).toBeGreaterThan(0);
+    expect(sweep).toBeGreaterThan(ghost);
+  });
+});
+
+describe("O seat tabs whose socket has no ordinary tab (item 3 of the addendum)", () => {
+  test("O1 [N] the sweep removes a seat tab of a socket with no ordinary tab, keeps every other tab, and keeps the selection on the same tab", () => {
+    const hq = { id: 1, name: "hq", socket: undefined, tree: pane(21) };
+    const seatDefault = { id: 2, name: "reviewer-codex", socket: undefined, seat: true, tree: pane(22, "reviewer-codex") };
+    const d = dept(3, X, pane(11, "master"));
+    const seatX = seat(4, X, 13);
+    const orphan = seat(5, Y, 41); // department Y has no ordinary tab
+    const h = listHarness([hq, seatDefault, d, seatX, orphan], 2, ["dropOrphanSeatTabs"]);
+    const n = h.api.dropOrphanSeatTabs();
+    expect(h.missing).toEqual([]);
+    expect(n).toBe(1);
+    expect(h.ws().map((w) => w.id)).toEqual([1, 2, 3, 4]);
+    expect(h.active()).toBe(d);
+    expect(h.calls.map((c) => c.command)).toEqual(["detachPane"]); // the runtime of the removed tab's pane goes through the one existing helper
+    expect(h.calls[0].args).toEqual([41, Y]);
+  });
+  test("O2 [N] ... and when the selected tab is the orphan, the selection falls to a tab that exists", () => {
+    const d = dept(3, X, pane(11, "master"));
+    const orphan = seat(5, Y, 41);
+    const h = listHarness([d, orphan], 1, ["dropOrphanSeatTabs"]);
+    h.api.dropOrphanSeatTabs();
+    expect(h.missing).toEqual([]);
+    expect(h.ws()).toEqual([d]);
+    expect(h.target.activeWs).toBe(0);
+  });
+  test("O3 [N] the sweep never removes an ordinary tab, even an empty one", () => {
+    const d = dept(3, X, null);
+    const e = { id: 6, name: "non title", socket: Y, tree: null };
+    const h = listHarness([d, e], 0, ["dropOrphanSeatTabs"]);
+    const n = h.api.dropOrphanSeatTabs();
+    expect(h.missing).toEqual([]);
+    expect(n).toBe(0);
+    expect(h.ws()).toEqual([d, e]);
+  });
+});
+
+describe("X cascade and guards added with the second tests-only commit", () => {
+  test("X1 [R] purging a department takes its seat tab with it (the base removes the department tab only and leaves the seat tab on a stopped daemon)", async () => {
+    const owner = dept(1, X, split(pane(11, "master"), pane(12, "worker")));
+    const seatTab = seat(2, X, 13);
+    const keep = dept(3, Y, pane(31, "master"));
+    const h = chipHarness([owner, seatTab, keep], 0, [], ["purgeDept"]);
+    await h.api.purgeDept(owner);
+    expect(h.missing).toEqual([]);
+    expect(h.count("purge_dept_daemon_by_socket", (a) => a.socket === X)).toBe(1);
+    expect(h.ws().some((w) => w.socket === X)).toBe(false);
+    expect(h.runtimes.has(key(13, X))).toBe(false);
+    expect(h.ws().includes(keep)).toBe(true);
+    expect(h.count("close_surface")).toBe(0); // purge itself ends the daemon: no close RPC to a stopped daemon
+  });
+  test("X2 [G] closing the head tab while a department tab and NO seat tab remain adds nothing (the base adds a tab only for an empty list)", async () => {
+    const hq = { id: 1, name: "hq", socket: undefined, tree: pane(21) };
+    const d = dept(2, X, pane(11, "master"));
+    const h = chipHarness([hq, d], 0);
+    const { close } = h.chip(hq);
+    await close!.fire("click");
+    expect(h.missing).toEqual([]);
+    expect(h.count("addWorkspace")).toBe(0);
+    expect(h.ws()).toEqual([d]);
+  });
+  test("X3 [R] a failed stop keeps the department tab AND its seat tab out of 'deleting' afterwards, and no seat tab is removed while the daemon still runs", async () => {
+    const owner = dept(1, X, pane(11, "master"));
+    const seatTab = seat(2, X, 13);
+    const h = chipHarness([owner, seatTab], 0);
+    h.script((c) => (c === "stop_dept_daemon_by_socket" ? new Error("stop refused") : undefined));
+    const { close } = h.chip(owner);
+    await close!.fire("click");
+    expect(h.missing).toEqual([]);
+    expect(h.count("stop_dept_daemon_by_socket", (a) => a.socket === X)).toBe(1); // the base never tries: the seat tab counts as a user of the daemon
+    expect(h.ws().includes(owner)).toBe(true); // the tab stays as the retry handle
+    expect(h.ws().includes(seatTab)).toBe(true); // its seat tab is not removed before the daemon is confirmed stopped
+    expect(owner.deleting).toBeUndefined();
+    expect(seatTab.deleting).toBeUndefined(); // the guard flag the cascade sets is released on every exit
+  });
+  test("P8b [R] the owner moved to another department during the await: the new shell is in the INITIATING tab, and the owner's selection is not pulled back", async () => {
+    const a = dept(1, X, pane(11, "master"));
+    const b = dept(2, Y, pane(31, "master"));
+    const h = actionHarness([a, b], 0, 11);
+    h.holdNewSurface();
+    const pending = h.api.actionNew();
+    await Promise.resolve();
+    h.target.activeWs = 1;
+    h.gates[0].resolve(90);
+    await pending;
+    expect(h.missing).toEqual([]);
+    expect(sidsOf(a.tree).includes(90)).toBe(true);
+    expect(sidsOf(b.tree)).toEqual([31]);
+    expect(h.target.activeWs).toBe(1);
   });
 });
