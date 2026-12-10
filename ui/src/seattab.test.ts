@@ -54,8 +54,8 @@ function declaration(name: string): string {
  *  in main.ts it is cut out with the rest (a helper is real code under test, never a stub). Added in the second tests-only commit. */
 const SEAT_HELPERS = ["seatTabsOf", "isCodexRow", "placeCodexSeat", "extractCodexToSeatTabs", "pruneEmptySeatTabs", "dropOrphanSeatTabs",
   "shellHome", "takeSeatTabs", "dropSeatTabs",
-  // Owner repair, the old automatic cleanup present on the RED base, and visible-only render.
-  "defaultOwnerLost", "restoreDefaultOwner", "releaseNewShell", "showNewShell"];
+  // Owner repair for both close paths and the visible-only render of New/Split.
+  "defaultOwnerLost", "restoreDefaultOwner", "showNewShell"];
 function hasFn(name: string): boolean {
   return new RegExp(`^(?:async )?function ${name}\\(`, "m").test(SRC);
 }

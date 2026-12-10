@@ -4837,11 +4837,7 @@ function renderRoleSlot(node: { sid: number; role?: string }): HTMLElement {
     shellBtn.textContent = "여는 중…";
     try {
       const sid = await newSurface(null, ws.socket, T_NEW);
-      // ★P17: the tab this click started in may be gone or going down meanwhile: the shell THIS click made is closed, never attached anywhere else.
-      if (!workspaces.includes(ws) || ws.deleting) {
-        await releaseNewShell(sid, ws.socket);
-        return;
-      }
+      if (!workspaces.includes(ws) || ws.deleting) return;
       // 그 칸이 아직 구멍이면 그 자리에, 그새 역할이 돌아와 결속됐으면 대표 1/3 규칙으로 — 어느 쪽이든 셸은 화면에 붙는다.
       ws.tree = fillHole(ws.tree, holeSid, sid) ?? placeSeatSafe(ws.tree, sid, bareSeat(sid), !!ws.layoutManual);
       holeUntil.delete(paneKey(holeSid, ws.socket));
@@ -6632,16 +6628,13 @@ async function actionNew() {
   const home = shellHome(from);
   if (!home) return; // a seat tab with no department tab: no second pane may enter it
   const sid = await newSurface(null, home.socket);
-  // the destination is checked again after the await: a tab closed or being deleted gets nothing; another live ordinary tab of the same socket takes
-  // the shell; with none, the shell THIS request made is closed (never attached to another daemon's tab)
+  // Recheck the destination after the await. With no live destination on its socket the shell
+  // may remain unplaced: the returned SID cannot prove which daemon incarnation created it.
   const ws =
     workspaces.includes(home) && !home.deleting
       ? home
       : workspaces.find((w) => !w.seat && !w.pending && !w.deleting && (w.socket ?? undefined) === (home.socket ?? undefined));
-  if (!ws) {
-    await releaseNewShell(sid, home.socket);
-    return;
-  }
+  if (!ws) return;
   const stayed = current() === from;
   if (stayed) activeWs = workspaces.indexOf(ws);
   // ★U3(0.14.41): 대표가 있는 탭이면 대표 칸 밖(오른쪽 2/3)에 균등 몫으로 — 대표 1/3 유지. 대표 없는 탭은 종전 규칙
@@ -6660,11 +6653,7 @@ async function actionSplit(dir: "row" | "col") {
   }
   const target = focusedSid;
   const sid = await newSurface(null, ws.socket);
-  if (!workspaces.includes(ws) || ws.deleting) {
-    // ★P17: the tab was closed or is being deleted during the await: the shell THIS request made is closed, nothing is written to the dying tab
-    await releaseNewShell(sid, ws.socket);
-    return;
-  }
+  if (!workspaces.includes(ws) || ws.deleting) return;
   if (!ws.tree || !collectSids(ws.tree).includes(target)) {
     // await 사이에 대상이 닫힌 경우 — 루트에 덧붙여 고아를 만들지 않는다
     ws.tree = ws.tree
@@ -6910,15 +6899,6 @@ async function restoreDefaultOwner(): Promise<void> {
   }
   activeWs = Math.min(activeWs, workspaces.length - 1);
   if (defaultOwnerLost()) await addWorkspace(false);
-}
-/** A shell this request made could not be placed (its tab is gone or going down): close THAT surface and drop its runtime. If the daemon does not
- *  confirm the close, no tab can show the pane any more, so its runtime goes and the plain shell stays on the daemon (the base's by-key limitation). */
-async function releaseNewShell(sid: number, socket?: string): Promise<void> {
-  try {
-    await closePane(sid, socket);
-  } catch {
-    destroyPaneRuntime(sid, socket);
-  }
 }
 /** New / Split placed a shell in `ws`: draw it only when `ws` is the tab on screen. With another tab on screen a full render() would detach the owner's
  *  terminal and can drop his typing - the tab bar and the saved layout learn of the new pane, nothing else. */
