@@ -4603,9 +4603,30 @@ mod apply_verbs {
         Ok(reply)
     }
 
+    // Unlike the legacy picker, the palette may only show "empty" after a checked read.
+    // An unreadable selected-lane row could contain the most recent application.
+    fn latest_applied_checked(ctx: &Ctx<'_>) -> Result<Option<RepairId>, RepairError> {
+        let mut best: Option<(f64, RepairId)> = None;
+        for id in ledger::list_ids_checked_in(&ctx.root)? {
+            let Some(row) = ledger::read_lane_in(&ctx.root, &id, &ctx.lane)? else {
+                continue;
+            };
+            let rec = ledger::read_record_in(&ctx.root, &id)?
+                .ok_or_else(|| RepairError::Corrupt(format!("{}: repair record is missing", id.as_str())))?;
+            if cys::repair::apply::revertible_here(&rec, &row, &ctx.lane) {
+                let at = row.probation.as_ref().map(|p| p.applied_at).unwrap_or(row.updated_at);
+                if best.as_ref().is_none_or(|(t, _)| at > *t) {
+                    best = Some((at, id));
+                }
+            }
+        }
+        Ok(best.map(|(_, id)| id))
+    }
+
     pub(crate) fn revert_preview(ctx: &Ctx<'_>) -> Result<Value, VerbError> {
-        let Some(id) = latest_applied_here(ctx) else {
-            return Ok(json!({"kind": "empty"}));
+        let unavailable = |error: RepairError| VerbError::new("revert_preview_unavailable", error.to_string());
+        let Some(id) = latest_applied_checked(ctx).map_err(unavailable)? else {
+            return Ok(json!({"kind": "empty", "lane": &ctx.lane.0, "incarnation": &ctx.incarnation}));
         };
         ctx.locked(id.as_str(), || -> Result<Value, RepairError> {
             let rec = ledger::read_record_in(&ctx.root, &id)?
@@ -4618,7 +4639,7 @@ mod apply_verbs {
             let stamp = cys::repair::apply::revert_application_stamp(&rec, &row)?;
             Ok(json!({"kind": "ready", "repair": id.as_str(), "stamp": stamp,
                 "lane": &ctx.lane.0, "incarnation": &ctx.incarnation}))
-        }).map_err(VerbError::from)
+        }).map_err(unavailable)
     }
 
     /// CT11 / DX1: the repair whose apply in THIS lane is the most recent (its row's `applied_at`)

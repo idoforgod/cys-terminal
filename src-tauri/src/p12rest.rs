@@ -255,26 +255,31 @@ mod mac {
         let Some(response) = roundtrip(&mut stream, &frame("repair.list", json!({"revert_preview":true}))).await else {
             return json!({"kind":"refused"});
         };
-        if response["ok"] != true { return json!({"kind":"refused"}); }
         if peer_audit_token(stream.get_ref()) != Some(audit)
             || check_approval_socket(&path) != ApprovalSocket::Allowed
         {
             return json!({"kind":"refused"});
         }
+        if response["ok"] == false && response["error"]["code"] == "revert_preview_unavailable" {
+            return json!({"kind":"unavailable"});
+        }
+        if response["ok"] != true { return json!({"kind":"refused"}); }
         let result = &response["result"];
-        if result["kind"] == "empty" { return json!({"kind":"empty"}); }
-        let (Some(repair), Some(stamp), Some(lane), Some(incarnation)) = (
-            result["repair"].as_str(), result["stamp"].as_str(), result["lane"].as_str(), result["incarnation"].as_str()
-        ) else { return json!({"kind":"refused"}); };
-        if result["kind"] != "ready" || lane != cys::lane::lane_key(&path)
-            || incarnation != identified_incarnation
+        let expected_lane = cys::lane::lane_key(&path);
+        if result["lane"].as_str() != Some(expected_lane.as_str())
+            || result["incarnation"].as_str() != Some(identified_incarnation.as_str())
         {
             return json!({"kind":"refused"});
         }
+        if result["kind"] == "empty" { return json!({"kind":"empty"}); }
+        let (Some(repair), Some(stamp)) = (result["repair"].as_str(), result["stamp"].as_str()) else {
+            return json!({"kind":"refused"});
+        };
+        if result["kind"] != "ready" { return json!({"kind":"refused"}); }
         let handle = cys::repair::replay::random_hex(16);
         *REVERT.lock().unwrap() = Some(RevertPreview {
             handle: handle.clone(), expires: Instant::now() + PREVIEW_TTL, socket: path, audit,
-            repair: repair.to_owned(), proof: json!({"stamp": stamp, "lane": lane, "incarnation": incarnation}),
+            repair: repair.to_owned(), proof: json!({"stamp": stamp, "lane": expected_lane, "incarnation": identified_incarnation}),
         });
         json!({"kind":"ready", "handle":handle, "lane":lane_name, "repair":repair})
     }

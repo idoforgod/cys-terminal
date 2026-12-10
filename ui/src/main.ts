@@ -9015,9 +9015,13 @@ async function runMacRepairRevert() {
   }
   const socket = home.socket ?? null;
   const preview = await invoke("repair_revert_preview", { socket }).catch(() => undefined) as
-    { kind: "ready"; handle: string; lane: string; repair: string } | { kind: "empty" } | undefined;
+    { kind: "ready"; handle: string; lane: string; repair: string } | { kind: "empty" | "unavailable" } | undefined;
   if (preview?.kind === "empty") {
     toast("health", "되돌릴 수 있는 수리가 없습니다.", "");
+    return;
+  }
+  if (preview?.kind === "unavailable") {
+    toast("health", "수리 기록을 확인할 수 없어 되돌리기를 미리 볼 수 없습니다.", "");
     return;
   }
   if (preview?.kind !== "ready") {
