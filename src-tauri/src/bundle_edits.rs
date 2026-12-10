@@ -232,16 +232,29 @@ fn other_mode(meta: &std::fs::Metadata, name: &str) -> String {
     }
 }
 
+/// Hash exactly the size observed by the inventory. The copy budget applies to every chunk,
+/// while the repair record cap is irrelevant to a streaming inventory.
+fn hash_scan_entry(path: &Path, expected: u64, budget: &Budget) -> Result<String, ScanError> {
+    budget.check().map_err(ScanError::Halted)?;
+    let mut file = open_no_follow(path).map_err(|e| unreadable(path, e))?;
+    let (read, hashed) = copy_stream(&mut file, &mut std::io::sink(), expected, budget);
+    match hashed {
+        Ok(sha256) if read == expected => Ok(sha256),
+        Ok(_) => Err(unreadable(path, format!("읽는 동안 짧아짐({expected} → {read}바이트)"))),
+        Err(CopyStop::Grew) => Err(unreadable(path, "읽는 동안 파일이 커짐")),
+        Err(CopyStop::Io(error)) => Err(unreadable(path, error)),
+        Err(CopyStop::Halted(halt)) => Err(ScanError::Halted(halt)),
+    }
+}
+
 /// `javis_runtime_seal.walk_entries(root, exclude={MANIFEST_BASENAME})`: relative paths with `/`,
-/// links recorded and never followed, regular files hashed (sha256 through
-/// `cys::repair::types::TargetState::read`, which opens without following links), everything
-/// else an `o` entry. Any I/O error fails the whole scan, as the Python walk raises.
+/// links recorded and never followed, regular files hashed under the scan budget, everything else
+/// an `o` entry. Any I/O error fails the whole scan, as the Python walk raises.
 pub(crate) fn walk_entries(
     root: &Path,
     budget: &Budget,
     stats: &mut Stats,
 ) -> Result<BTreeMap<String, Found>, ScanError> {
-    use cys::repair::types::TargetState;
     let mut out = BTreeMap::new();
     let mut stack: Vec<(PathBuf, String)> = vec![(root.to_path_buf(), String::new())];
     while let Some((dir, prefix)) = stack.pop() {
@@ -266,12 +279,7 @@ pub(crate) fn walk_entries(
                 let target = target.to_string_lossy().into_owned();
                 out.insert(rel, Found { entry: Entry::Link { target }, path, len: 0 });
             } else if kind.is_file() {
-                budget.check().map_err(ScanError::Halted)?;
-                let sha256 = match TargetState::read(&path) {
-                    Ok(TargetState::File { sha256, .. }) => sha256,
-                    Ok(_) => return Err(unreadable(&path, "바뀌는 중이라 읽지 못함(검사 도중 종류가 바뀜)")),
-                    Err(e) => return Err(unreadable(&path, format!("{e:?}"))),
-                };
+                let sha256 = hash_scan_entry(&path, meta.len(), budget)?;
                 stats.files_hashed += 1;
                 stats.bytes_hashed += meta.len();
                 let x = exec_bit(&meta, &name);
@@ -2470,6 +2478,23 @@ mod tests {
         copy.read_exact(&mut first).unwrap();
         assert_eq!(first, [1]);
         assert_eq!(copy.metadata().unwrap().len(), ROW21_NODE_SIZE);
+    }
+
+    #[test]
+    fn row21_hash_stops_for_a_short_read_growth_or_abandon() {
+        let t = Tmp::new("row21-hash-bounds");
+        let file = t.path().join("file");
+        std::fs::write(&file, b"1234").unwrap();
+        let abandon = AtomicBool::new(false);
+        let budget = Budget {
+            deadline: Instant::now() + Duration::from_secs(30),
+            abandon: &abandon,
+            now: Instant::now,
+        };
+        assert!(matches!(hash_scan_entry(&file, 5, &budget), Err(ScanError::Unreadable(_))));
+        assert!(matches!(hash_scan_entry(&file, 3, &budget), Err(ScanError::Unreadable(_))));
+        abandon.store(true, Ordering::SeqCst);
+        assert_eq!(hash_scan_entry(&file, 4, &budget), Err(ScanError::Halted(Halt::Abandoned)));
     }
 
     // ───────── the bounds (never stall the update) ─────────
