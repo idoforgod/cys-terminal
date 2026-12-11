@@ -615,6 +615,25 @@ check("G7 CLI 여섯 플래그 → 여섯 줄만 늘어난다",
       and added_lines(c_base.stdout, c_fwd.stdout, printed=True) == want_all,
       "rc=%s se=%r" % (c_fwd.returncode, c_fwd.stderr[-200:]))
 check("G7 CLI 플래그 순서를 바꿔도 stdout 바이트 동일", c_rev.returncode == 0 and c_rev.stdout == c_fwd.stdout)
+
+base_output, optional_output = c_base.stdout, c_fwd.stdout
+check("G7 CLI baseline and optional output have a final LF",
+      base_output.endswith("\n") and optional_output.endswith("\n"))
+bad_signature = re.sub(r"(?<=\[Task delegation )[0-9a-f]",
+                       lambda match: "1" if match[0] == "0" else "0", optional_output, count=1)
+optional_body = optional_output.partition("\n")[2].removesuffix("\n")
+changed_body = re.sub(r"^Task: T$", "Task: changed", optional_body, count=1, flags=re.MULTILINE)
+for label, before, after in (
+    ("baseline missing final LF", base_output.removesuffix("\n"), optional_output),
+    ("optional output missing final LF", base_output, optional_output.removesuffix("\n")),
+    ("both outputs missing final LF", base_output.removesuffix("\n"), optional_output.removesuffix("\n")),
+    ("an extra final LF on the optional output", base_output, optional_output + "\n"),
+    ("a bad signature on the optional output", base_output, bad_signature),
+    ("a changed existing body line with a valid signature", base_output, expected_signed_task(changed_body) + "\n"),
+):
+    observed = added_lines(before, after, printed=True)
+    check("G7 CLI rejects " + label, observed is None, repr(observed))
+
 for key, flag, label in GUIDE:
     one = run_cli(flag, "V-" + key)
     check("G7 CLI %s 하나 → 그 줄 하나만" % flag,
