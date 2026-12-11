@@ -1918,7 +1918,7 @@ class _PollDone(Exception):
 
 # ── 「스스로 해결」(0.15.0 · 설계 §4-4 · §6-4 (3) · RULINGS S2 · T3) — 열린 결함 한 줄 ─────────────────
 #   접수는 장부의 한 줄이고 마스터 큐로 가지 않는다. 마스터에게 가는 것은 **5분 보고 관문 한 차례에
-#   많아야 한 줄**: "열린 결함 N건 — 워커에게 맡길 것". 장부는 `cys repair list --json`(데몬 읽기 ·
+#   많아야 한 줄**: "이 레인의 열린 결함 접수 기록 N건 확인 — 분류 필요". 장부는 `cys repair list --json`(데몬 읽기 ·
 #   CYS_NO_AUTOSTART=1 · 시간 상한)으로만 읽는다(O-C1-8 — 파이썬은 장부 파일을 직접 해석하지 않는다).
 #   ★RULINGS AD5: 한 줄은 열린 집합이 **바뀔 때만** 간다(실행마다가 아님). 멱등 키 = 이 부서의 열린 결함
 #   서명 집합의 지문이고, 마지막으로 배달한 키를 게이트 상태(`open_defects.json`)에 남겨 같은 집합이면
@@ -2002,7 +2002,7 @@ def open_defect_wake(sigs):
         return None
     import hashlib
     fp = hashlib.sha256("\n".join(sorted(sigs)).encode("utf-8")).hexdigest()[:16]
-    return ("열린 결함 %d건 — 워커에게 맡길 것" % len(sigs), "repair-open-defects-%s" % fp)
+    return ("이 레인의 열린 결함 접수 기록 %d건 확인 — 분류 필요" % len(sigs), "repair-open-defects-%s" % fp)
 
 
 # ── 「스스로 해결」(0.15.0 · 설계 §4-7 8단계 · C5 5.6 · 승인 통로 17번째 자리 · T5b) — 승인 대기 한 줄 ─────────────────
