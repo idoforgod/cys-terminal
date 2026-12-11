@@ -326,6 +326,70 @@ class CensusTests(unittest.TestCase):
         self.assertFalse((destination / "report.json").exists())
         self.assertEqual((retired / "report.json").read_bytes(), b"fixed body")
 
+    @unittest.skipUnless(sys.platform == "darwin", "macOS exclusive namespace publication")
+    def test_w8_preflight_then_private_checkout(self):
+        source = self.root / "source"
+        source.mkdir()
+        self.git("init", "-q", "--template=", cwd=source)
+        self.git("config", "user.name", "S6 fixture", cwd=source)
+        self.git("config", "user.email", "fixture@example.invalid", cwd=source)
+        (source / "anchor.txt").write_text("checked input\n")
+        self.git("add", ".", cwd=source)
+        self.git("commit", "-qm", "W8 fixture", cwd=source)
+        commit = self.git("rev-parse", "HEAD", cwd=source)
+        tree = self.git("rev-parse", "HEAD^{tree}", cwd=source)
+        destination = self.root / "private-checkout"
+        args = ("javis_unit_worktree", "--source", source, "--commit", commit,
+                "--destination", destination)
+        preflight = self.tool(*args)
+        self.assertEqual(preflight["outcome"], "PREFLIGHT")
+        self.assertFalse(destination.exists())
+        made = self.tool(*args, "--create-scratch")
+        self.assertEqual((made["outcome"], made["commit"], made["tree"]), ("CREATED", commit, tree))
+        self.assertTrue((destination / ".git").is_dir())
+        self.assertEqual((destination / "anchor.txt").read_text(), "checked input\n")
+        self.assertFalse((destination / ".git/objects/info/alternates").exists())
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=source), commit)
+        self.assertEqual(self.git("status", "--porcelain", cwd=source), "")
+        duplicate = self.tool(*args, "--create-scratch", rc=2)
+        self.assertEqual(duplicate["outcome"], "UNCONFIRMED")
+        bad = self.tool("javis_unit_worktree", "--source", source, "--commit", commit,
+                        "--destination", source / "inside", "--create-scratch", rc=2)
+        self.assertEqual(bad["outcome"], "UNCONFIRMED")
+        self.assertFalse((source / "inside").exists())
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS exclusive namespace publication")
+    def test_w8_destination_moved_after_publishing_is_not_confirmed(self):
+        import importlib
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        self.init_repo()
+        (self.root / "source.txt").write_bytes(b"source")
+        commit = self.commit()
+        source = self.root / "source"
+        self.root.rename(self.root.with_name(self.root.name + "-source-hold"))
+        source_root = self.root.with_name(self.root.name + "-source-hold")
+        self.root.mkdir()
+        source_root.rename(source)
+        target = self.root / "requested"
+        sys.path.insert(0, str(BIN))
+        self.addCleanup(sys.path.remove, str(BIN))
+        module = importlib.import_module("javis_unit_worktree")
+        native = module.publish_stage
+
+        def publish_then_move(parent, staged, wanted):
+            native(parent, staged, wanted)
+            target.rename(self.root / "moved")
+            target.mkdir()
+
+        args = SimpleNamespace(source=source, commit=commit, destination=target, create_scratch=True)
+        with patch.object(module, "publish_stage", side_effect=publish_then_move):
+            with self.assertRaisesRegex(module.EvidenceError, "identity changed"):
+                module.execute(args)
+        self.assertFalse((target / ".git").exists())
+        self.assertTrue((self.root / "moved/.git").is_dir())
+
 
 if __name__ == "__main__":
     unittest.main()
