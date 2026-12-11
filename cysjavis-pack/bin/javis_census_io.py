@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import stat
 import subprocess
 import sys
@@ -230,8 +231,14 @@ def python_sandbox(directory, code, arguments, timeout, writable=False):
         raise EvidenceError("native macOS scratch boundary unavailable")
     directory = Path(directory)
     scratch = json.dumps(str(directory))
-    executable = json.dumps(str(Path(sys.executable).resolve()))
-    library = json.dumps(str(Path(sys.base_prefix).resolve()))
+    runtime = Path(sys.base_prefix).resolve()
+    interpreter = Path(sys.executable).resolve()
+    framework = runtime / "Resources/Python.app/Contents/MacOS/Python"
+    if framework.is_file() and runtime in framework.resolve().parents:
+        # Apple's framework launcher would spawn the actual interpreter, which this profile forbids.
+        interpreter = framework.resolve()
+    executable = json.dumps(str(interpreter))
+    library = json.dumps(str(runtime))
     write_scope = f"(subpath {scratch})" if writable else ""
     profile = f"""(version 1)
 (allow default)
@@ -250,8 +257,10 @@ def python_sandbox(directory, code, arguments, timeout, writable=False):
 (deny mach-lookup (global-name "com.apple.securityd") (global-name "com.apple.SecurityServer"))
 """
     # The trusted bootstrap bounds stdout/stderr files before running any specimen.
-    bootstrap = ("import resource\nresource.setrlimit(resource.RLIMIT_FSIZE, (1048576, 1048576))\n"
-                 + code)
+    marker = "javis-scratch-started " + secrets.token_hex(16) + "\n"
+    bootstrap = ("import resource, sys\n"
+                 "resource.setrlimit(resource.RLIMIT_FSIZE, (1048576, 1048576))\n"
+                 f"sys.stderr.write({marker!r}); sys.stderr.flush()\n" + code)
     command = ["/usr/bin/sandbox-exec", "-p", profile, json.loads(executable),
                "-I", "-B", "-c", bootstrap, *arguments]
     env = {"HOME": str(directory), "TMPDIR": str(directory), "PATH": "/usr/bin:/bin", "LANG": "C"}
@@ -266,5 +275,8 @@ def python_sandbox(directory, code, arguments, timeout, writable=False):
             state, rc = "ABORTED", None
         stdout.seek(0)
         stderr.seek(0)
-        return {"state": state, "rc": rc, "stdout": stdout.read(1048576).decode(errors="replace"),
-                "stderr": stderr.read(1048576).decode(errors="replace")}
+        diagnostic = stderr.read(1048576).decode(errors="replace")
+        started = diagnostic.startswith(marker)
+        return {"state": state if started else "STARTUP_UNVERIFIED", "rc": rc,
+                "profile_started": started, "stdout": stdout.read(1048576).decode(errors="replace"),
+                "stderr": diagnostic[len(marker):] if started else diagnostic}

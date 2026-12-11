@@ -25,8 +25,9 @@ def run(args):
             scratch = Path(temporary).resolve()
             (scratch / "specimen.py").write_bytes(raw)
             observed = python_sandbox(scratch, RUN, [], args.timeout, writable=True)
+        cleanup = "REAPED_NO_FORK_PROFILE" if observed["profile_started"] else "REAPED_PROFILE_UNVERIFIED"
         result = {"outcome": observed.pop("state"), **observed,
-                  "script_sha256": digest(raw), "cleanup": "REAPED_NO_FORK_PROFILE"}
+                  "script_sha256": digest(raw), "cleanup": cleanup}
         if evidence:
             try:
                 result["evidence_sha256"] = evidence.publish(
@@ -42,11 +43,13 @@ def run(args):
 def inspect(args):
     raw, _ = read_file(args.evidence)
     record = parse_json(raw)
-    if not isinstance(record, dict) or record.get("outcome") not in ("EXITED", "TIMEOUT", "ABORTED"):
+    if not isinstance(record, dict) or record.get("outcome") not in (
+            "EXITED", "TIMEOUT", "ABORTED", "STARTUP_UNVERIFIED"):
         raise EvidenceError("invalid saved run format")
     observed_rc = record.get("rc")
     if (record["outcome"] == "EXITED" and type(observed_rc) is not int
-            or record["outcome"] != "EXITED" and observed_rc is not None):
+            or record["outcome"] in ("TIMEOUT", "ABORTED") and observed_rc is not None
+            or record["outcome"] == "STARTUP_UNVERIFIED" and type(observed_rc) not in (int, type(None))):
         raise EvidenceError("saved rc conflicts with outcome")
     report("SAVED_OBSERVATION", recorded_outcome=record["outcome"], recorded_rc=observed_rc,
            cleanup="UNVERIFIED_SAVED", source_sha256=digest(raw))
