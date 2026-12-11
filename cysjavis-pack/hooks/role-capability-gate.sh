@@ -3480,8 +3480,15 @@ def _cso_verdict(tool, tool_input, ctx, role="cso"):
                           "`~/.cys/state/cso/logs/` 로 이관하고 다시 시도하라" % detail), False
         essential = is_cso_state_file(path, ctx.home)
     elif tool == "Bash":
-        deny, why, essential = cso_bash_verdict(ti.get("command"), ti, ctx, role=role)
+        command = ti.get("command")
+        deny, why, essential = cso_bash_verdict(command, ti, ctx, role=role)
         if deny:
+            if why == "`cys-dept` 는 CSO 허용 접두 목록 밖이다" and re.fullmatch(
+                r"""[ \t]*cys-dept[ \t]+rotate[ \t]+(["']?)[A-Za-z0-9][A-Za-z0-9_-]{0,39}\1[ \t]*""",
+                command,
+            ):
+                return True, ("작업을 저장하고 대기 중인 메시지가 모두 전달된 뒤, 앱 상단의 [↻ 재시작]을 눌러 "
+                              "메인 데몬과 연결 가능한 등록 부서 데몬을 순서대로 다시 시작하세요."), False
             return True, ("%s — 게이트 deny 는 고장이 아니라 **승인 요청 신호**다: 보류하고 "
                           "master 에 사유 1줄을 상신하라(§1-1)" % why), False
     else:
