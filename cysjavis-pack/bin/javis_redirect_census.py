@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import os
+from pathlib import Path
 import posixpath
 import re
 import sys
@@ -350,7 +351,9 @@ def census(lane, paths, start, end, counts_only):
     files = 0
     for file_number, path in enumerate(paths, 1):
         try:
-            fd = javis_safe_io.open_regular(path)
+            absolute = Path(os.path.abspath(path))
+            # Walk from the filesystem anchor, not an unchecked transcript parent.
+            fd = javis_safe_io.open_regular(absolute, owned_dir=absolute.anchor)
         except OSError:
             exclusions["unreadable_file"] += 1
             continue
