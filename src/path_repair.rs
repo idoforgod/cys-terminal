@@ -2,7 +2,7 @@
 //!
 //! The product's own start line uses the full path (see `claude_launch`), so "command not found" cannot come from it.
 //! 0.15.3 WRITES NOTHING into a shell profile or the Windows user Path (CEO ruling A1718, 2026-12-03, option A; FIX6).
-//! The notice shows the installer-recorded paths and can suggest using them if a terminal cannot find a CLI by name.
+//! The notice shows the installer-recorded paths as reference text.
 //! It never reads a startup file or generates a shell command.
 
 /// FIX6 (CEO A1718, ticket bar 2-3): the text shown to the user when a consented, installed CLI's folder is not on the
@@ -39,7 +39,7 @@ pub fn path_notice(clis: &[(String, String, String)], env_path: &str, windows: b
         }
     }
     if has_full_path {
-        parts.push("If a terminal cannot find one of these commands by name, use its full path shown above. cys skipped automatic terminal PATH setup.".into());
+        parts.push("These are the recorded install locations, shown for reference. cys skipped automatic terminal PATH setup.".into());
     } else {
         parts.push("cys skipped automatic terminal PATH setup.".into());
     }
