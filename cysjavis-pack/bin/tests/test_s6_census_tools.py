@@ -1,0 +1,105 @@
+"""Public CLI controls for the optional S6 evidence tools."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+BIN = Path(__file__).resolve().parents[1]
+ENV = {"PATH": "/usr/bin:/bin", "LANG": "C", "GIT_CONFIG_NOSYSTEM": "1",
+       "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0"}
+
+
+class CensusTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(dir=Path(tempfile.gettempdir()).resolve())
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+
+    def tool(self, name, *arguments, rc=0):
+        answer = subprocess.run([sys.executable, "-B", str(BIN / (name + ".py")),
+                                 *map(str, arguments)], cwd=self.root, env=ENV,
+                                capture_output=True, text=True)
+        self.assertEqual(answer.returncode, rc, answer.stdout + answer.stderr)
+        return json.loads(answer.stdout)
+
+    def git(self, *arguments, cwd=None):
+        return subprocess.check_output(["/usr/bin/git", *arguments],
+                                       cwd=cwd or self.root, env=ENV, text=True).strip()
+
+    def init_repo(self):
+        self.git("init", "-q", "--template=")
+        self.git("config", "user.name", "S6 synthetic fixture")
+        self.git("config", "user.email", "fixture@example.invalid")
+
+    def commit(self):
+        self.git("add", ".")
+        self.git("commit", "-qm", "scratch fixture")
+        return self.git("rev-parse", "HEAD")
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS no-fork sandbox")
+    def test_w4_actual_target_restore_and_controls(self):
+        self.init_repo()
+        target = self.root / "value.txt"
+        target.write_text("baseline")
+        (self.root / "check.py").write_text(
+            "from pathlib import Path\n"
+            "import unittest\n\n"
+            "class Checks(unittest.TestCase):\n"
+            "    def test_target(self):\n"
+            "        value = Path('value.txt').read_text()\n"
+            "        if value == 'broken':\n"
+            "            raise RuntimeError('unrelated')\n"
+            "        self.assertNotEqual(value, 'mutant', 'selected assertion')\n"
+        )
+        head = self.commit()
+        alternate = self.root / "scratch-mutation"
+        expected = {
+            "mutant": ("TARGET_FAILURE", 0),
+            "compatible": ("SURVIVED", 2),
+            "broken": ("UNRELATED_FAILURE", 2),
+        }
+        for body, (outcome, rc) in expected.items():
+            with self.subTest(body=body):
+                alternate.write_text(body)
+                observation = self.tool(
+                    "javis_mutant_run", "run", "--repo", self.root,
+                    "--anchor", head, "--target", "value.txt", "--replace-from", alternate,
+                    "--test-file", "check.py", "--test", "Checks.test_target",
+                    "--assertion", "selected assertion", rc=rc,
+                )
+                self.assertEqual(observation["outcome"], outcome)
+                self.assertTrue(observation["restore_verified"])
+                self.assertEqual(observation["anchor"], head)
+                self.assertEqual(target.read_text(), "baseline")
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS no-fork sandbox")
+    def test_w4_missing_actual_test_is_not_a_kill(self):
+        self.init_repo()
+        (self.root / "value.txt").write_text("base")
+        (self.root / "check.py").write_text("import unittest\n")
+        head = self.commit()
+        alt = self.root / "alternate"
+        alt.write_text("mutant")
+        observed = self.tool(
+            "javis_mutant_run", "run", "--repo", self.root, "--anchor", head,
+            "--target", "value.txt", "--replace-from", alt,
+            "--test-file", "check.py", "--test", "Absent.test_target",
+            "--assertion", "selected assertion", rc=2,
+        )
+        self.assertEqual(observed["outcome"], "TARGET_ABSENT")
+
+    def test_w4_unsigned_saved_claim_has_no_kill_authority(self):
+        row = self.root / "saved.json"
+        row.write_text('{"outcome":"TARGET_FAILURE","restore_verified":true}')
+        observed = self.tool("javis_mutant_run", "inspect", row, rc=2)
+        self.assertEqual(observed["outcome"], "UNVERIFIED_SAVED_RUN")
+
+
+if __name__ == "__main__":
+    unittest.main()
