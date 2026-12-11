@@ -2,9 +2,8 @@
 //!
 //! The product's own start line uses the full path (see `claude_launch`), so "command not found" cannot come from it.
 //! 0.15.3 WRITES NOTHING into a shell profile or the Windows user Path (CEO ruling A1718, 2026-12-03, option A; FIX6).
-//! FIX9 (codex r9, head ruling): the notice ([`path_notice`]) only informs - where the CLI is, the condition, that the
-//! automatic start is not affected, that nothing was changed. It offers no line, names no startup file and touches no
-//! file; the offered line and the shell-flavor logic were deleted.
+//! The notice shows the installer-recorded paths as reference text.
+//! It never reads a startup file or generates a shell command.
 
 /// FIX6 (CEO A1718, ticket bar 2-3): the text shown to the user when a consented, installed CLI's folder is not on the
 /// PATH the app process was started with (`env_path`; the only PATH this code reads - no profile text is read). `clis` =
@@ -25,26 +24,50 @@ pub fn path_notice(clis: &[(String, String, String)], env_path: &str, windows: b
     if missing.is_empty() {
         return None;
     }
-    // FIX9 (codex r9): inform, instruct nothing. FIX10 (codex r10, the reviewer's remedy): the paths are labelled as the
-    // install record's values, and nothing is asserted about a terminal ("may be missing"). Same text for every shell
-    // and for Windows. CEO A1725: each full path as the record has it - not wrapped in a command, no flags; no line
-    // when the record has no path.
-    let mut parts: Vec<String> = vec!["cys recorded these CLIs at install:".to_string()];
-    let mut dirs: Vec<&str> = Vec::new();
-    for (dir, mut entries) in missing {
+    let mut parts = vec!["cys recorded these CLIs at install:".to_string()];
+    let mut has_full_path = false;
+    for (_, mut entries) in missing {
         entries.sort_unstable();
         entries.dedup_by(|a, b| a.0 == b.0);
-        for (name, path) in entries.iter().filter(|(_, p)| !p.is_empty()) {
-            parts.push(format!("{name}: {path}"));
+        for (name, path) in entries {
+            if usable_recorded_path(path, windows) {
+                parts.push(format!("{name}: {path}"));
+                has_full_path = true;
+            } else {
+                parts.push(format!("The installer did not record a usable full path for {name}."));
+            }
         }
-        dirs.push(dir);
     }
-    parts.push(format!(
-        "If a new terminal does not find one by name, its folder ({}) may be missing from that terminal's PATH.",
-        dirs.join(" or ")
-    ));
-    parts.push("cys starts these CLIs by their full path, so the automatic start is not affected. cys changed no file for this.".into());
+    if has_full_path {
+        parts.push("These are the recorded install locations, shown for reference. cys skipped automatic terminal PATH setup.".into());
+    } else {
+        parts.push("cys skipped automatic terminal PATH setup.".into());
+    }
     Some(parts.join("\n"))
+}
+
+fn usable_recorded_path(path: &str, windows: bool) -> bool {
+    if path != path.trim() || path.chars().any(char::is_control) {
+        return false;
+    }
+    if !windows {
+        return path.starts_with('/') && !path.trim_matches('/').is_empty();
+    }
+    if !crate::windows_path_is_fully_qualified(path) {
+        return false;
+    }
+
+    let separators = ['\\', '/'];
+    let mut parts = path.split(separators).filter(|part| !part.is_empty());
+    if !path.starts_with(separators) {
+        return parts.nth(1).is_some(); // Drive, then a component beyond its root.
+    }
+    // A share root uses server + share. A device UNC prefix adds two components ahead of those.
+    match (parts.next(), parts.next()) {
+        (Some("?" | "."), Some(kind)) if kind.eq_ignore_ascii_case("UNC") => parts.nth(2).is_some(),
+        (Some(_), Some(_)) => parts.next().is_some(),
+        _ => false,
+    }
 }
 
 /// `dir` is one entry of `env_path` (Unix: ':' separated, exact, a trailing '/' ignored; Windows: ';' separated, case
@@ -76,45 +99,20 @@ mod tests {
             .collect()
     }
 
-    const REASON: &str = "the automatic start is not affected";
+    const HELP: &str = "These are the recorded install locations, shown for reference.";
+    const SKIPPED: &str = "cys skipped automatic terminal PATH setup.";
 
-    const WHY: &str = "cys starts these CLIs by their full path, so the automatic start is not affected. cys changed no file for this.";
-    /// FIX9 (codex r9, head ruling): the notice informs and instructs nothing - no line, no command, no file name.
-    const FORBIDDEN: [&str; 11] = [
-        "add this", "case ", "esac", "export PATH", "startup file", ".zshrc", ".bashrc", ".bash_profile", ".profile",
-        ".bash_login", "# cys PATH repair",
-    ];
-
-    fn no_instruction(n: &str) {
-        for f in FORBIDDEN {
-            assert!(!n.contains(f), "FIX9: contains {f:?}: {n}");
-        }
-        // FIX10 (codex r10): values are labelled as recorded; nothing is asserted about a terminal.
-        assert!(n.starts_with("cys recorded these CLIs at install:\n") && n.contains(" may be missing from that terminal's PATH."), "{n}");
-        for f in ["is not on its PATH", " are in ", " is in "] {
-            assert!(!n.contains(f), "FIX10: asserts {f:?}: {n}");
-        }
-    }
-
-    /// FIX9: one text for every shell (zsh, bash, fish, unknown) and for a folder the old line could not quote: where
-    /// the CLI is, the condition, that the automatic start is not affected, that nothing was changed.
+    /// The recorded path is shown verbatim, without a command wrapper, flags or a terminal lookup claim.
     #[test]
-    fn the_notice_states_where_and_the_condition_and_instructs_nothing() {
-        // FIX9 deletion: the login shell is no input any more, so the text cannot differ by shell.
-        for dir in ["/Users/user/.local/bin", "/Users/user/a$b/bin"] {
+    fn missing_folder_shows_the_recorded_path_and_conditional_help() {
+        for dir in ["/Users/user/.local/bin", "/Users/user/my tools'$bin/bin"] {
             let n = path_notice(&clis(&[("claude", dir)]), "/usr/bin:/bin", false).expect("a notice");
-            assert_eq!(
-                n,
-                format!("cys recorded these CLIs at install:\nclaude: {dir}/claude\nIf a new terminal does not find one by name, its folder ({dir}) may be missing from that terminal's PATH.\n{WHY}")
-            );
-            no_instruction(&n);
-            assert!(n.contains(REASON) && !n.to_lowercase().contains("error"), "{n}");
+            assert_eq!(n, format!("cys recorded these CLIs at install:\nclaude: {dir}/claude\n{HELP} {SKIPPED}"));
         }
     }
 
-    /// FIX9 G-WIN: the same text on Windows (no PowerShell / user Path instruction).
     #[test]
-    fn windows_gets_the_same_text() {
+    fn windows_gets_the_same_notice() {
         let n = path_notice(
             &clis(&[("claude", "C:\\Users\\user\\.local\\bin")]),
             "C:\\Windows\\system32;C:\\Windows",
@@ -123,13 +121,10 @@ mod tests {
         .expect("a notice");
         assert_eq!(
             n,
-            format!("cys recorded these CLIs at install:\nclaude: C:\\Users\\user\\.local\\bin\\claude.exe\nIf a new terminal does not find one by name, its folder (C:\\Users\\user\\.local\\bin) may be missing from that terminal's PATH.\n{WHY}")
+            format!("cys recorded these CLIs at install:\nclaude: C:\\Users\\user\\.local\\bin\\claude.exe\n{HELP} {SKIPPED}")
         );
-        no_instruction(&n);
-        assert!(!n.contains("user Path"), "{n}");
     }
 
-    /// FIX6 bar 3: a folder already on the app's PATH gets nothing (trailing slash and, on Windows, case and backslash ignored).
     #[test]
     fn a_folder_already_on_the_app_path_gets_no_notice() {
         let c = clis(&[("claude", "/Users/user/.local/bin")]);
@@ -138,44 +133,106 @@ mod tests {
         assert_eq!(path_notice(&[], "/usr/bin", false), None);
         let w = clis(&[("claude", "C:\\Users\\user\\.local\\bin")]);
         assert_eq!(path_notice(&w, "C:\\Windows;c:\\users\\USER\\.local\\bin\\", true), None);
-        // On Unix a ';' is no separator and case matters.
         assert!(path_notice(&c, "/usr/bin;/Users/user/.local/bin", false).is_some());
         assert!(path_notice(&c, "/USERS/user/.local/bin", false).is_some());
     }
 
-    /// FIX9 G-R1: two CLIs in one folder, a third in a folder with a space - one sentence pair per folder, names joined;
-    /// a folder on the app PATH is left out.
     #[test]
-    fn one_entry_per_missing_folder_naming_its_clis() {
-        let c = clis(&[("claude", "/Users/user/.local/bin"), ("codex", "/Users/user/.local/bin"), ("agy", "/Users/user/my tools/agy/bin")]);
+    fn lists_the_clis_in_missing_folders_only() {
+        let c = clis(&[
+            ("claude", "/Users/user/.local/bin"),
+            ("codex", "/Users/user/.local/bin"),
+            ("agy", "/Users/user/my tools/agy/bin"),
+        ]);
         let n = path_notice(&c, "/usr/bin", false).unwrap();
         assert_eq!(
             n,
             format!(
                 "cys recorded these CLIs at install:\n\
-                 claude: /Users/user/.local/bin/claude\ncodex: /Users/user/.local/bin/codex\nagy: /Users/user/my tools/agy/bin/agy\n\
-                 If a new terminal does not find one by name, its folder (/Users/user/.local/bin or /Users/user/my tools/agy/bin) may be missing from that terminal's PATH.\n{WHY}"
+                 claude: /Users/user/.local/bin/claude\n\
+                 codex: /Users/user/.local/bin/codex\n\
+                 agy: /Users/user/my tools/agy/bin/agy\n\
+                 {HELP} {SKIPPED}"
             )
         );
-        no_instruction(&n);
         let n = path_notice(&c, "/usr/bin:/Users/user/my tools/agy/bin", false).unwrap();
-        assert!(!n.contains("agy") && n.contains("its folder (/Users/user/.local/bin) may be missing"), "{n}");
+        assert!(!n.contains("agy"), "{n}");
     }
 
-    /// FIX9 + CEO A1725: the full path is shown as it is (no quotes, no command wrapper, no flags); a CLI whose record
-    /// has no path gets no path line, the folder sentence stays.
     #[test]
-    fn the_full_path_is_shown_as_it_is_and_only_when_known() {
-        let c = vec![
-            ("claude".to_string(), "/Users/user/a b/bin".to_string(), "/Users/user/a b/bin/claude".to_string()),
-            ("codex".to_string(), "/Users/user/a b/bin".to_string(), String::new()),
-        ];
+    fn a_missing_path_is_named_even_when_another_path_is_known() {
+        let mut c = clis(&[("claude", "/Users/user/a b/bin"), ("codex", "/Users/user/a b/bin")]);
+        c[1].2.clear();
         let n = path_notice(&c, "/usr/bin", false).unwrap();
-        assert!(n.contains("\nclaude: /Users/user/a b/bin/claude\n"), "{n}");
-        assert!(!n.contains("codex:") && n.contains("its folder (/Users/user/a b/bin) may be missing"), "{n}");
-        // (FIX10: the required text has an apostrophe in "terminal's", so the check names the quote shapes around a path.)
-        assert!(!n.contains("'/") && !n.contains("\"") && !n.contains("--"), "no quoting, no flags: {n}");
-        no_instruction(&n);
+        assert_eq!(
+            n,
+            format!("cys recorded these CLIs at install:\n\
+                     claude: /Users/user/a b/bin/claude\n\
+                     The installer did not record a usable full path for codex.\n\
+                     {HELP} {SKIPPED}")
+        );
+    }
+
+    #[test]
+    fn no_usable_recorded_path_omits_the_pointer_to_a_path() {
+        let mut c = clis(&[
+            ("claude", "/Users/user/a b/bin"),
+            ("codex", "/Users/user/a b/bin"),
+            ("agy", "/Users/user/a b/bin"),
+        ]);
+        c[0].2.clear();
+        c[1].2 = "relative/codex".into();
+        c[2].2 = "/record/agy\nunexpected line".into();
+        let n = path_notice(&c, "/usr/bin", false).unwrap();
+        assert_eq!(
+            n,
+            format!("cys recorded these CLIs at install:\n\
+                     The installer did not record a usable full path for agy.\n\
+                     The installer did not record a usable full path for claude.\n\
+                     The installer did not record a usable full path for codex.\n\
+                     {SKIPPED}")
+        );
+    }
+
+    #[test]
+    fn unusable_recorded_paths_get_no_full_path_help() {
+        for (windows, recorded) in [
+            (false, "/"),
+            (false, "//"),
+            (false, " /record/claude"),
+            (false, "/record/claude "),
+            (false, "/record/claude\x1b[31m"),
+            (true, "C:\\"),
+            (true, "C:/"),
+            (true, r"\\server\share"),
+            (true, r"\\?\C:\"),
+            (true, r"\\?\UNC\server\share\"),
+            (true, r"C:codex.exe"),
+            (true, r"\codex.exe"),
+            (true, r" C:\record\codex.exe"),
+            (true, r"C:\record\codex.exe "),
+        ] {
+            let c = [("codex".into(), "unused".into(), recorded.into())];
+            let n = path_notice(&c, "", windows).expect("a notice");
+            assert_eq!(
+                n,
+                format!("cys recorded these CLIs at install:\nThe installer did not record a usable full path for codex.\n{SKIPPED}"),
+                "recorded path {recorded:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_share_and_device_paths_with_a_file_are_shown() {
+        for recorded in [
+            r"\\server\share\codex.exe",
+            r"\\?\C:\codex.exe",
+            r"\\?\UNC\server\share\codex.exe",
+        ] {
+            let c = [("codex".into(), "unused".into(), recorded.into())];
+            let n = path_notice(&c, "", true).expect("a notice");
+            assert_eq!(n, format!("cys recorded these CLIs at install:\ncodex: {recorded}\n{HELP} {SKIPPED}"));
+        }
     }
 
     /// FIX6 + FIX7 SOURCE PIN (ticket CHECKS): the production part of this file writes nothing and touches no file at
@@ -187,7 +244,7 @@ mod tests {
         assert!(prod.contains("pub fn path_notice("), "the cut found the production part");
         for bad in [
             "OpenOptions", "File::create", "fs::", "rename", "set_len", "write_atomic", "create_dir", "remove_file",
-            "exists", "metadata", "pick_profile", "guard_line", "flavor_from_shell", "Flavor", "LINE_TAG", "export PATH",
+            "exists", "metadata", "std::process", "Command::", "pick_profile", "guard_line", "flavor_from_shell", "Flavor", "LINE_TAG", "export PATH",
         ] {
             assert!(!prod.contains(bad), "path_repair.rs production code contains {bad:?}");
         }

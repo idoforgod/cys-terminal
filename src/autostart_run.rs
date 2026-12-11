@@ -79,8 +79,7 @@ pub struct RunReport {
     pub waiting_for_terminal: bool,
     /// One plain sentence for the user (shown by the app, never typed): Claude was not started and how to start it.
     pub notice: Option<String>,
-    /// FIX6: shown once per install run when a consented, installed CLI's folder is not on the app's PATH: the line to
-    /// paste, the file, and why (nothing is written).
+    /// Once-per-run notice with recorded CLI paths when a selected folder is missing from the app's PATH.
     pub path_notice: Option<String>,
 }
 
@@ -130,7 +129,7 @@ fn read_opt(file: &std::path::Path) -> Result<Option<String>, String> {
     }
 }
 
-/// (CLI name, folder) for every CLI the engine reports usable and the user said yes to.
+/// (CLI name, folder, recorded path) for each usable CLI the user selected.
 fn usable_clis(install: &InstallFile, consent: &ConsentFile) -> Vec<(String, String, String)> {
     let mut out: Vec<(String, String, String)> = Vec::new();
     for (name, c) in &install.clis {
@@ -149,7 +148,7 @@ fn usable_clis(install: &InstallFile, consent: &ConsentFile) -> Vec<(String, Str
 
 /// The PATH step for this install run, once (the run id is kept in [`PATH_MARKER`] whatever the outcome). FIX6 (CEO
 /// A1718): it writes NO shell profile and NO Windows user Path; when a folder is not on the app's PATH it only fills
-/// [`RunReport::path_notice`] (line, file, reason), so the notice is not repeated within the same run.
+/// [`RunReport::path_notice`] with a recorded-path notice. The marker suppresses another notice within the same run.
 fn path_notice_once(host: &dyn Host, install: &InstallFile, consent: &ConsentFile, r: &mut RunReport) {
     let marker = host.home().join(PATH_MARKER);
     if crate::claude_launch::failure_run_recorded(&marker).as_deref() == Some(install.run_id.as_str()) {
@@ -162,8 +161,8 @@ fn path_notice_once(host: &dyn Host, install: &InstallFile, consent: &ConsentFil
     r.path_notice = crate::path_repair::path_notice(&clis, &host.env_path(), host.is_windows());
     let shown = r.path_notice.is_some();
     let body = serde_json::json!({"schema": 1, "state": "path-notice", "shown": shown, "run_id": install.run_id, "at": host.now_stamp()});
-    if let Err(e) = crate::pack::write_atomic(&marker, format!("{body}\n").as_bytes()) {
-        r.lines.push(format!("cannot write {}: {e}", marker.display()));
+    if crate::pack::write_atomic(&marker, format!("{body}\n").as_bytes()).is_err() {
+        r.lines.push("cys could not record that the PATH notice was prepared for this install run.".into());
     }
 }
 
@@ -834,8 +833,8 @@ mod tests {
         }
     }
 
-    /// FIX6 bar 2 + CHECKS: the folder missing from the app's PATH gives ONE notice (line, file, reason) per install run,
-    /// and the profile fixture stays byte-identical (nothing is written to it, also on the second start and a new run).
+    /// The missing folder gives one recorded-path notice per install run.
+    /// Startup files stay byte-identical on the second call and a new run.
     #[test]
     fn a_missing_folder_gives_one_notice_per_run_and_the_profile_stays_byte_identical() {
         let mut h = fake("notice", vec![]);
@@ -849,9 +848,14 @@ mod tests {
         let n = r.path_notice.expect("one notice");
         let home = h.home.display().to_string();
         let dir = format!("{home}/.local/bin");
-        assert!(n.starts_with("cys recorded these CLIs at install:\n") && n.contains(&format!("its folder ({dir}) may be missing")), "{n}");
-        assert!(!n.contains("add this") && !n.contains(".zshrc") && !n.contains("export PATH"), "FIX9: no instruction: {n}");
-        assert!(n.contains(&format!("\nclaude: {dir}/claude\ncodex: {dir}/codex\n")), "CEO A1725: full paths from the record: {n}");
+        assert_eq!(
+            n,
+            format!("cys recorded these CLIs at install:\n\
+                     claude: {dir}/claude\ncodex: {dir}/codex\n\
+                     These are the recorded install locations, shown for reference. \
+                     cys skipped automatic terminal PATH setup.")
+        );
+        assert!(!r.typed && h.sent.borrow().is_empty());
         assert_eq!(std::fs::read(&zshrc).unwrap(), fixture, "profile byte-identical");
         let r2 = run(&h);
         assert!(r2.path_notice.is_none(), "same run: no repeat");
@@ -877,6 +881,96 @@ mod tests {
         assert!(run(&h).path_notice.is_none());
     }
 
+    #[test]
+    fn path_notice_survives_a_marker_write_error_without_starting_anything() {
+        let h = fake("path-notice-unwritable", vec![plain(1)]);
+        write_install(&h, "done", "installed", true, "run-1");
+        write_consent(&h, "install_selected", &["codex"]);
+        // A directory at the marker name cannot be atomically replaced by a file.
+        let marker = h.home.join(PATH_MARKER);
+        std::fs::create_dir(&marker).unwrap();
+        let r = run(&h);
+        let dir = h.home.join(".local/bin");
+        assert_eq!(
+            r.path_notice,
+            Some(format!(
+                "cys recorded these CLIs at install:\ncodex: {}/codex\n\
+                 These are the recorded install locations, shown for reference. \
+                 cys skipped automatic terminal PATH setup.",
+                dir.display()
+            ))
+        );
+        assert!(r.lines.iter().any(|line| line == "cys could not record that the PATH notice was prepared for this install run."));
+        assert!(marker.is_dir() && h.sent.borrow().is_empty() && !r.typed && !r.waiting_for_terminal);
+        assert!(settings_text(&h).is_none(), "the notice is independent of Claude autostart");
+    }
+
+    #[test]
+    fn an_absent_recorded_path_reaches_the_autostart_notice() {
+        let h = fake("path-notice-missing-record", vec![]);
+        let install = serde_json::json!({
+            "schema": 1, "state": "done", "run_id": "run-1",
+            "clis": {
+                "codex": {"selected": true, "verdict": "present", "bin_dir": h.home.join(".local/bin")},
+                "agy": {"selected": true, "verdict": "installed", "bin_dir": h.home.join(".local/bin"),
+                        "path": h.home.join(".local/bin/agy")},
+            }
+        });
+        std::fs::write(h.home.join(INSTALL_FILE), install.to_string()).unwrap();
+        write_consent(&h, "install_selected", &["codex"]);
+        assert_eq!(
+            run(&h).path_notice.as_deref(),
+            Some("cys recorded these CLIs at install:\n\
+                  The installer did not record a usable full path for codex.\n\
+                  cys skipped automatic terminal PATH setup.")
+        );
+        assert!(h.sent.borrow().is_empty() && settings_text(&h).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_notice_preserves_startup_inodes_links_and_modes() {
+        use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+        let h = fake("path-notice-profiles", vec![]);
+        write_install(&h, "done", "installed", true, "run-1");
+        let consent_file = h.home.join(CONSENT_FILE);
+
+        let target = h.home.join("linked-profile");
+        std::fs::write(&target, b"profile contents").unwrap();
+        symlink(&target, h.home.join(".zshrc")).unwrap();
+        let compiled = h.home.join(".zlogin.zwc");
+        std::fs::write(&compiled, b"compiled fixture bytes").unwrap();
+        std::fs::set_permissions(&compiled, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let bin_dir = h.home.join(".local/bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let command = bin_dir.join("codex");
+        std::fs::write(&command, b"recorded CLI fixture").unwrap();
+        let file_identity = |path: &std::path::Path| {
+            let meta = std::fs::symlink_metadata(path).unwrap();
+            (meta.dev(), meta.ino(), meta.mode())
+        };
+        let paths = [&target, &compiled, &h.home.join(".zshrc"), &command];
+        let before = paths.map(|path| file_identity(path));
+
+        // An absent or malformed consent record cannot consume the first notice.
+        assert!(run(&h).path_notice.is_none());
+        std::fs::write(consent_file, b"{ invalid json").unwrap();
+        assert!(run(&h).path_notice.is_none());
+        assert!(!h.home.join(PATH_MARKER).exists());
+        write_consent(&h, "install_selected", &["codex"]);
+        assert!(run(&h).path_notice.is_some());
+        assert!(run(&h).path_notice.is_none());
+
+        assert_eq!(before, paths.map(|path| file_identity(path)));
+        assert_eq!(std::fs::read_link(h.home.join(".zshrc")).unwrap(), target);
+        assert_eq!(std::fs::read(&target).unwrap(), b"profile contents");
+        assert_eq!(std::fs::read(&compiled).unwrap(), b"compiled fixture bytes");
+        assert_eq!(std::fs::read(&command).unwrap(), b"recorded CLI fixture");
+        assert_eq!(std::fs::read_dir(&bin_dir).unwrap().count(), 1);
+        assert!(!h.home.join(".zlogin").exists());
+        assert!(h.sent.borrow().is_empty());
+    }
+
     /// FIX6 SOURCE PIN: this file's production code reaches path_repair only through the pure helpers, and no caller
     /// names a profile writer.
     #[test]
@@ -895,7 +989,10 @@ mod tests {
         // FIX7: the notice step probes no startup file - its only file call is the PATH marker (read, then write).
         let start = prod.find("fn path_notice_once(").expect("notice step");
         let body = &prod[start..start + prod[start..].find("\npub fn run(").expect("end of the notice step")];
-        for bad in [".exists()", "metadata", "fs::read", "symlink_metadata"] {
+        for bad in [
+            ".exists()", "metadata", "fs::read", "symlink_metadata", "Command::", ".send_text(", ".check_binary(",
+            ".login_shell(", ".pane_shell(", ".surfaces(",
+        ] {
             assert!(!body.contains(bad), "path_notice_once contains {bad:?}");
         }
     }
