@@ -45,24 +45,26 @@ def inspect(args):
         elif (origin == "queue" and not timestamp(row.get("ts_epoch"))
               or origin == "queue_receipt" and (
                   not timestamp(row.get("recorded_at")) or not timestamp(row.get("delivered_at"))
-                  or not timestamp(row.get("ts_epoch")))):
+                  or not timestamp(row.get("ts_epoch"))
+                  or row["ts_epoch"] != row["delivered_at"])):
             malformed += 1
         elif (origin == "queue" and row.get(body_key) == args.body_sha256
               and timestamp(row.get("ts_epoch")) and row.get("delivered_at") is None):
             intents.append(row["queue_seq"])
         elif (origin == "queue_receipt" and row.get("kind") == "receipt"
               and row.get(body_key) == args.body_sha256):
-            receipts.append(row["queue_seq"])
+            receipts.append((line, row["queue_seq"]))
         elif origin == "queue_tombstone":
             tombstones.append(row["queue_seq"])
         else:
             conflicts += 1
     intent = len(set(intents)) == 1
-    transport = len(set(receipts)) == 1
-    # The producer samples the pre-record and receipt clocks separately. Queue ID,
-    # destination, digest and sequence are the shared identity; clocks are only
-    # validated as evidence fields.
-    paired = intent and transport and intents[0] == receipts[0]
+    distinct_receipts = set(receipts)
+    if len(distinct_receipts) > 1:
+        conflicts += len(distinct_receipts) - 1
+    # Only the producer identity joins records sampled on separate clocks.
+    # Keep full settlement rows to reject non-identical receipts for that identity.
+    paired = intent and len(distinct_receipts) == 1 and intents[0] == receipts[0][1]
     if partial or malformed or conflicts or (receipts and not paired) or tombstones:
         outcome = "UNKNOWN"
     elif paired:

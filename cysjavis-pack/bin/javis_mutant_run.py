@@ -54,9 +54,14 @@ raise SystemExit(0 if result.wasSuccessful() else 1)
 """
 
 
-def assertion_line(raw, subject, expected, requested):
+def assertion_line(raw, source, subject, expected, requested):
     class_name, function_name = subject.split(".")
-    syntax = ast.parse(raw)
+    try:
+        syntax = ast.parse(raw, filename=source)
+    except SyntaxError as error:
+        raise EvidenceError(
+            f"invalid pinned test source syntax at {source}:{error.lineno}: {error.msg}"
+        ) from error
     methods = [node for cls in syntax.body if isinstance(cls, ast.ClassDef) and cls.name == class_name
                for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == function_name]
     if not methods:
@@ -155,7 +160,7 @@ def run(args):
             raise EvidenceError("repository HEAD does not match anchor")
         original = pinned_file(source, head, args.target)
         test_body = pinned_file(source, head, args.test_file)
-        line = assertion_line(test_body, args.test, args.assertion, args.assertion_line)
+        line = assertion_line(test_body, args.test_file, args.test, args.assertion, args.assertion_line)
         alternate, _ = read_file(args.replace_from)
         if original == alternate:
             raise EvidenceError("replacement bytes are identical")

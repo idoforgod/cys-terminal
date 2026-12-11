@@ -354,7 +354,7 @@ def wait_sandbox(child, timeout):
         child.wait(timeout=CLEANUP_TIMEOUT)
     except (OSError, subprocess.TimeoutExpired, KeyboardInterrupt) as error:
         details = "; ".join(filter(None, (state, kill_error, f"wait: {type(error).__name__}")))
-        return "ABORTED", None, "UNKNOWN", details
+        return state, None, "UNKNOWN", details
     return state, None, "REAPED", kill_error
 
 
@@ -411,7 +411,7 @@ def python_sandbox(directory, code, arguments, timeout, writable=False):
             image_unchanged = False
         marked = diagnostic.startswith(marker)
         started = marked and image_unchanged
-        return {"state": state if started or state == "ABORTED" else "STARTUP_UNVERIFIED",
+        return {"state": state if started or state != "EXITED" else "STARTUP_UNVERIFIED",
                 "rc": rc, "profile_started": started, "cleanup": cleanup,
                 "cleanup_error": cleanup_error, "child_pid": child.pid,
                 "stdout": stdout.read(1048576).decode(errors="replace"),
