@@ -47,10 +47,10 @@ class TicketSnapshotTest(unittest.TestCase):
     # ── 5) 하위호환 ──
     def test_optional_blocks_absent_by_default(self):
         t = self.ticket()
-        self.assertNotIn("필수 probe", t)
-        self.assertNotIn("무접촉", t)
-        self.assertIn("필수 probe", self.ticket(probes=["submit"]))
-        self.assertNotIn("성공 기준", O.build_task_ticket("T", "S", None, "worker",
+        self.assertNotIn("Required probe", t)
+        self.assertNotIn("Do not touch", t)
+        self.assertIn("Required probe", self.ticket(probes=["submit"]))
+        self.assertNotIn("Success criteria", O.build_task_ticket("T", "S", None, "worker",
                                                         rules=O.FALLBACK_RULES))
 
     # ── 6) todo 선언 블록(설계 §4-1) ──
@@ -170,8 +170,8 @@ class TicketSnapshotTest(unittest.TestCase):
 
     def test_e1_p3_evidence_gates_still_present(self):
         t = self.ticket()
-        self.assertIn("완료 증거(E1 evidence-artifact 게이트", t)
-        self.assertIn("done 증거 게이트(P3)", t)
+        self.assertIn("Completion evidence (E1 evidence-artifact gate", t)
+        self.assertIn("Done evidence gate (P3)", t)
 
 
 if __name__ == "__main__":

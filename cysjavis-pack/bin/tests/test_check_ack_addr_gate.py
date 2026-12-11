@@ -246,7 +246,8 @@ try:
     write_status(st, {"boot_v2_enabled": True, "surfaces": surfaces(ack=True)})
     r = run(["review-prompt", "--task", "T", "--scope", "bin/x.py"], base)
     check("7g ACK 확인되면 review-prompt 통과(게이트가 영구 차단이 아니다)",
-          r.returncode == 0 and "리뷰 의뢰" in r.stdout, repr((r.returncode, r.stdout[:120])))
+          r.returncode == 0 and ("Review-request" in r.stdout or "Review request" in r.stdout or "리뷰 의뢰" in r.stdout),
+          repr((r.returncode, r.stdout[:120])))
     # 데몬 소실(측정 불가)은 차단하지 않는다
     r = run(["review-prompt", "--task", "T", "--scope", "bin/x.py"], env_nostatus)
     check("7h 측정 불가는 차단하지 않는다(새 정지 사유 금지)",

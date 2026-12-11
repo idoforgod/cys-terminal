@@ -766,7 +766,7 @@ class Wiring(_WiringBase):
         self.graph("node A seat=w1 files=f ruled=same-file-two-seats~B:rows-needed-at-integration\nnode B seat=w2 files=f")
         rc, out, err = self.run_tp(graph="w1", node="A")
         self.assertEqual(rc, 0, err)
-        self.assertIn("[작업 위임", out)
+        self.assertTrue(("[작업 위임" in out or "[Task delegation" in out))
         for word in ("NEEDS: none", "NEEDED BY: none", "SEAT ORDER (w1)"):
             self.assertIn(word, out)
 

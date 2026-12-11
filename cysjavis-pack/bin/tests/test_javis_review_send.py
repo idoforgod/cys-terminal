@@ -216,7 +216,10 @@ class ReviewPromptWording(unittest.TestCase):
         self.assertIn("javis_review_send.py", text)
         self.assertIn("--to reviewer-codex", text)
         self.assertIn("[review-request <id>]", text)
-        self.assertIn("확인(ack) 파일을 먼저", text)
+        self.assertTrue(
+            "acknowledgement (ack) file first" in text or "확인(ack) 파일을 먼저" in text,
+            text,
+        )
 
     def test_reviewer_directive_says_the_ack_comes_first(self):
         with open(os.path.join(BIN, "..", "directives", "REVIEWER_DIRECTIVE.md"), encoding="utf-8") as f:
