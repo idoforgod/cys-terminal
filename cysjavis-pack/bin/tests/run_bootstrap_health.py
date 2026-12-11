@@ -154,6 +154,9 @@ _REAL_FOLDER_ENV_VARS = tuple(dict.fromkeys((
 _REAL_FOLDER_ENV_VARS_UPPER = frozenset(k.upper() for k in _REAL_FOLDER_ENV_VARS)
 _WIN_PROFILE_ENV_VARS = ("USERPROFILE", "APPDATA", "LOCALAPPDATA")
 _WIN_PROFILE_ENV_VARS_UPPER = frozenset(k.upper() for k in _WIN_PROFILE_ENV_VARS)
+_WIN_FALLBACK_KEYS = frozenset(("HOMEDRIVE", "HOMEPATH"))
+_WIN_SCRATCH_PROFILE_KEYS = _WIN_PROFILE_ENV_VARS_UPPER | _WIN_FALLBACK_KEYS
+_ACTIVE_WINDOWS_SCRATCH_HOME = None
 _INHERITED_REAL_FOLDER_ENV = {}
 
 
@@ -187,8 +190,75 @@ def _probe_save_restore_env(env, probe_keys, td, *, case_fold=None, on_populated
                 env[orig_k] = orig_v
 
 
+def _fold_windows_env(env):
+    folded = {}
+    for key, value in env.items():
+        name = key.upper()
+        if name in folded and folded[name] != value:
+            raise Fail("test-fence: conflicting Windows environment aliases for %s" % name)
+        folded[name] = value
+    return folded
+
+
+def _validate_windows_profile(env, home):
+    import ntpath
+
+    def canonical(value):
+        drive, tail = ntpath.splitdrive(value or "")
+        if not drive or not tail.startswith(("\\", "/")):
+            raise Fail("test-fence: Windows scratch profile paths must be absolute")
+        return ntpath.normcase(ntpath.realpath(value))
+
+    root = canonical(tempfile.gettempdir())
+    scratch = canonical(home)
+    if scratch == root or not _path_within(scratch, root):
+        raise Fail("test-fence: Windows scratch HOME is outside its test temporary directory")
+    if canonical(env.get("HOME")) != scratch:
+        raise Fail("test-fence: Windows child HOME differs from the selected scratch HOME")
+
+    profile = env.get("USERPROFILE")
+    if profile and canonical(profile) != scratch:
+        raise Fail("test-fence: Windows USERPROFILE is outside scratch HOME")
+    if _WIN_FALLBACK_KEYS & env.keys():
+        drive, tail = env.get("HOMEDRIVE") or "", env.get("HOMEPATH") or ""
+        if (not re.fullmatch(r"[a-zA-Z]:", drive) or not tail.startswith(("\\", "/"))
+                or tail.startswith(("\\\\", "//")) or canonical(drive + tail) != scratch):
+            raise Fail("test-fence: Windows HOMEDRIVE/HOMEPATH do not name scratch HOME")
+    elif not profile:
+        raise Fail("test-fence: Windows child has no scratch profile")
+
+    for key in ("APPDATA", "LOCALAPPDATA"):
+        value = env.get(key)
+        if value and not _path_within(canonical(value), scratch):
+            raise Fail("test-fence: Windows %s is outside scratch HOME" % key)
+
+
+class _WindowsScratchEnv(dict):
+    def __init__(self, values, home):
+        super().__init__(values)
+        self.scratch_home = home
+
+
+def _windows_scratch_env(inherited, extra):
+    env = _WindowsScratchEnv(
+        {key: val for key, val in _fold_windows_env(inherited).items() if key not in _WIN_SCRATCH_PROFILE_KEYS},
+        extra["HOME"],
+    )
+    if not (_WIN_FALLBACK_KEYS & extra.keys()) and "USERPROFILE" not in extra:
+        env["USERPROFILE"] = extra["HOME"]
+    for key, value in extra.items():
+        if value is None:
+            env.pop(key, None)
+        else:
+            env[key] = value
+    return env
+
+
 def _assert_test_env_fenced(env, *, temp_home=None, allowed=()):
     """Refuse to run when a real-folder env variable survives into a test env."""
+    windows_scratch = os.name == "nt" and temp_home
+    if windows_scratch:
+        _validate_windows_profile(_fold_windows_env(env), temp_home)
     allow_upper = {k.upper() for k in (allowed or ())}
     repo_pack_real = os.path.realpath(PACK_DIR)
     for k, val in env.items():
@@ -213,7 +283,7 @@ def _assert_test_env_fenced(env, *, temp_home=None, allowed=()):
                         "test-fence: env var %s=%r targets inherited real folder %s=%r"
                         % (k, val, inh_k, inh_v)
                     )
-        elif temp_home and ku in _WIN_PROFILE_ENV_VARS_UPPER and ku not in allow_upper:
+        elif temp_home and not windows_scratch and ku in _WIN_PROFILE_ENV_VARS_UPPER and ku not in allow_upper:
             raise Fail(
                 "test-fence: Windows profile env var %s=%r survived alongside temp HOME=%r"
                 % (k, val, temp_home)
@@ -426,6 +496,14 @@ def _w(path, body, mode=0o755):
 
 
 def _run(cmd, **kw):
+    supplied = kw.get("env")
+    if os.name == "nt" and (supplied is not None or _ACTIVE_WINDOWS_SCRATCH_HOME):
+        child_env = _fold_windows_env(os.environ if supplied is None else supplied)
+        home = getattr(supplied, "scratch_home", None) or _ACTIVE_WINDOWS_SCRATCH_HOME
+        if home is None and child_env.get("HOME") != os.environ.get("HOME"):
+            home = child_env.get("HOME")
+        if home:
+            _validate_windows_profile(child_env, home)
     kw.setdefault("capture_output", True)
     kw.setdefault("text", True)
     kw.setdefault("encoding", "utf-8")
@@ -573,13 +651,20 @@ def _base_env(extra=None, drop=()):
     for k in list(env):
         if k.upper() in extra_strip_upper:
             env.pop(k, None)
-    if extra and extra.get("HOME"):
+    if os.name == "nt" and extra:
+        extra = _fold_windows_env(extra)
+    windows_scratch = os.name == "nt" and extra and extra.get("HOME")
+    if extra and extra.get("HOME") and not windows_scratch:
         for k in list(env):
             if k.upper() in _WIN_PROFILE_ENV_VARS_UPPER:
                 env.pop(k, None)
-    for k in drop:
-        env.pop(k, None)
-    if extra:
+    drop_keys = set(drop) if os.name != "nt" else {key.upper() for key in drop}
+    for key in list(env):
+        if (key.upper() if os.name == "nt" else key) in drop_keys:
+            env.pop(key)
+    if windows_scratch:
+        env = _windows_scratch_env(env, extra)
+    elif extra:
         env.update(extra)
     _assert_test_env_fenced(
         env,
@@ -10755,41 +10840,54 @@ class _env_patch:
     def __init__(self, **kw):
         self.kw = kw
         self.saved = {}
+        self.scratch_applied = False
 
     def __enter__(self):
-        kw_upper = {k.upper() for k in self.kw}
-        strip_keys = [k for k in list(os.environ) if k.upper() in _REAL_FOLDER_ENV_VARS_UPPER and k.upper() not in kw_upper]
-        if self.kw.get("HOME"):
-            strip_keys.extend(
-                k for k in list(os.environ)
-                if k.upper() in _WIN_PROFILE_ENV_VARS_UPPER and k.upper() not in kw_upper
-            )
-        for k in strip_keys:
-            self.saved[k] = os.environ.get(k)
-            os.environ.pop(k, None)
-        for k, v in self.kw.items():
-            self.saved[k] = os.environ.get(k)
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
+        global _ACTIVE_WINDOWS_SCRATCH_HOME
+        windows = os.name == "nt"
+        extra = _fold_windows_env(self.kw) if windows else self.kw
+        home = extra.get("HOME")
+        allowed = {k for k, value in extra.items() if value is not None}
+        named = {k.upper() for k in extra}
+        before = dict(os.environ)
+        inherited = {k: value for k, value in before.items()
+                     if k.upper() not in _REAL_FOLDER_ENV_VARS_UPPER or k.upper() in named}
+        if windows and home:
+            env = _windows_scratch_env(inherited, extra)
+        else:
+            env = {k: value for k, value in inherited.items()
+                   if not home or k.upper() not in _WIN_PROFILE_ENV_VARS_UPPER or k.upper() in named}
+            env.update({k: value for k, value in extra.items() if value is not None})
+            for key in extra.keys() - allowed:
+                env.pop(key, None)
+        _assert_test_env_fenced(env, temp_home=home, allowed=allowed)
+        scoped = _WIN_SCRATCH_PROFILE_KEYS | {"HOME"} if windows and home else set()
+        self.saved = {key: before.get(key) for key in before.keys() | env.keys() | extra.keys() | scoped
+                      if before.get(key) != env.get(key) or key in extra or key in scoped}
         try:
-            _assert_test_env_fenced(
-                os.environ,
-                temp_home=self.kw.get("HOME"),
-                allowed={k for k, v in self.kw.items() if v is not None},
-            )
+            for key in self.saved:
+                os.environ.pop(key, None)
+            for key in self.saved.keys() & env.keys():
+                os.environ[key] = env[key]
         except Exception:
             self.__exit__(None, None, None)
             raise
+        if windows and home:
+            self.previous_scratch = _ACTIVE_WINDOWS_SCRATCH_HOME
+            _ACTIVE_WINDOWS_SCRATCH_HOME = home
+            self.scratch_applied = True
         return self
 
     def __exit__(self, *a):
-        for k, v in self.saved.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
+        global _ACTIVE_WINDOWS_SCRATCH_HOME
+        for key in self.saved:
+            os.environ.pop(key, None)
+        for key, value in self.saved.items():
+            if value is not None:
+                os.environ[key] = value
+        if self.scratch_applied:
+            _ACTIVE_WINDOWS_SCRATCH_HOME = self.previous_scratch
+            self.scratch_applied = False
         return False
 
 
@@ -11456,15 +11554,29 @@ def h_test_fence():
             return
         failures.append(label)
 
-    with patch.object(os, "name", "nt"), patch.object(os, "path", ntpath), patch.object(os, "environ", inherited):
+    with (patch.object(os, "name", "nt"), patch.object(os, "path", ntpath), patch.object(os, "environ", inherited),
+          patch.object(tempfile, "gettempdir", return_value="C:\\Scratch Space")):
         env = _base_env({"HOME": home})
         if observed_home(env) != home or {key.upper() for key in env} & {"HOMEDRIVE", "HOMEPATH"}:
             failures.append("base env inherited Windows fallback escaped scratch")
+        appdata = ntpath.join(home, "AppData", "Roaming")
+        env = _base_env({"HOME": home, "appdata": appdata})
+        if env.get("APPDATA") != appdata:
+            failures.append("scratch AppData override was discarded")
 
         try:
             with _env_patch(home=home, userprofile=home):
                 if observed_home(os.environ) != home or {key.upper() for key in os.environ} & {"HOMEDRIVE", "HOMEPATH"}:
                     failures.append("environment patch carried a real-profile fallback")
+                with patch.object(subprocess, "run") as spawn:
+                    _run([PY, "-V"])
+                    if spawn.call_count != 1:
+                        failures.append("valid scratch profile did not reach child boundary")
+                    os.environ["USERPROFILE"] = "D:\\watched"
+                    os.environ["APPDATA"] = "D:\\watched"
+                    must_refuse("implicit child spawn accepted a changed profile", lambda: _run([PY, "-V"]))
+                    if spawn.call_count != 1:
+                        failures.append("a changed patch profile started another child")
                 raise RuntimeError("restore test")
         except RuntimeError:
             pass
@@ -11479,6 +11591,7 @@ def h_test_fence():
             ("outside user profile", {"USERPROFILE": "D:\\watched"}),
             ("outside app data", {"APPDATA": "D:\\watched"}),
             ("outside local app data", {"LOCALAPPDATA": "D:\\watched"}),
+            ("absolute outside scratch HOME", {"HOME": "D:\\watched"}),
             ("drive-relative home", {"HOME": "C:relative"}),
             ("partial fallback", {"HOMEDRIVE": "C:"}),
             ("wrong fallback drive", {"HOMEDRIVE": "D:", "HOMEPATH": "\\Scratch Space\\검체"}),
@@ -11495,6 +11608,16 @@ def h_test_fence():
             must_refuse("explicit child spawn accepted outside profile", lambda: _run([PY, "-V"], env=outside))
             if spawn.call_count:
                 failures.append("a rejected explicit profile started a child")
+            with patch.dict(os.environ, {"HOME": "D:\\watched", "USERPROFILE": "D:\\watched"}):
+                _run([PY, "-V"], env=_base_env())
+                if spawn.call_count != 1:
+                    failures.append("the normal child path refused an ambient HOME")
+                scratch_env = _base_env({"HOME": home})
+                scratch_env.update({"HOME": "D:\\watched", "USERPROFILE": "D:\\watched"})
+                must_refuse("scratch child replaced its selected HOME with the ambient profile",
+                            lambda: _run([PY, "-V"], env=scratch_env))
+                if spawn.call_count != 1:
+                    failures.append("a scratch child started after replacing its HOME")
         def patch_outside():
             with _env_patch(**outside):
                 pass
