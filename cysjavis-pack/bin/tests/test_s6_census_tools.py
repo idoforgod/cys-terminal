@@ -174,6 +174,41 @@ class CensusTests(unittest.TestCase):
         reversed_order = self.tool(*common, "--base", tip, "--tip", base, rc=2)
         self.assertEqual(reversed_order["relation"], "NOT_ANCESTOR")
 
+    def test_i4_marker_and_independent_registration(self):
+        source = self.root / "session.jsonl"
+        raw = b'{"sessionId":"untrusted-claim","text":"marker alpha"}\n'
+        source.write_bytes(raw)
+        command = ("javis_transcript_find", "--source", source, "--marker", "marker alpha")
+        result = self.tool(*command)
+        self.assertEqual(result["matches"], [1])
+        self.assertEqual(result["attribution"], "UNATTRIBUTED")
+        registration = self.root / "registration.json"
+        info = source.stat()
+        recorded = {"session": "authoritative-id", "generation": 3,
+                    "identity": [info.st_dev, info.st_ino], "sha256": hashlib.sha256(raw).hexdigest()}
+        registration.write_text(json.dumps([recorded]))
+        trust = hashlib.sha256(registration.read_bytes()).hexdigest()
+        observed = self.tool(*command, "--registration", registration, "--registration-sha256", trust)
+        self.assertEqual(observed["attribution"], "CALLER_PINNED_REGISTRATION")
+        self.assertEqual(observed["session"], "authoritative-id")
+        conflict = dict(recorded, session="other")
+        registration.write_text(json.dumps([recorded, conflict]))
+        trust = hashlib.sha256(registration.read_bytes()).hexdigest()
+        result = self.tool(*command, "--registration", registration, "--registration-sha256", trust, rc=2)
+        self.assertEqual(result["attribution"], "CONFLICT")
+
+    def test_i4_partial_row_and_link_are_visible(self):
+        source = self.root / "session.jsonl"
+        source.write_bytes(b'{"text":"marker"}\n{"text":"marker"')
+        result = self.tool("javis_transcript_find", "--source", source, "--marker", "marker", rc=2)
+        self.assertEqual(result["outcome"], "PARTIAL")
+        self.assertEqual(result["matches"], [1])
+        self.assertEqual(result["incomplete_rows"], 1)
+        alias = self.root / "alias.jsonl"
+        alias.symlink_to(source)
+        result = self.tool("javis_transcript_find", "--source", alias, "--marker", "marker", rc=2)
+        self.assertEqual(result["outcome"], "UNCONFIRMED")
+
 
 if __name__ == "__main__":
     unittest.main()
