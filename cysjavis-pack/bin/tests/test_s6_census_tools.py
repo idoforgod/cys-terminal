@@ -153,7 +153,8 @@ class CensusTests(unittest.TestCase):
         self.assertEqual(result["outcome"], "OBSERVED")
         self.assertEqual((result["tip"], result["tree"]), (tip, tree))
         self.assertEqual(result["diff_sha256"], hashlib.sha256(chosen).hexdigest())
-        self.assertEqual(result["cleanliness"], "OBSERVED_CLEAN")
+        self.assertEqual(result["cleanliness"], "INDIVIDUAL_PATHS_MATCH")
+        self.assertEqual(result["collective_cleanliness"], "UNPROVEN")
         data.write_text("different\n")
         dirty = self.tool(*arguments, rc=2)
         self.assertEqual(dirty["cleanliness"], "DIRTY")
@@ -240,6 +241,136 @@ class CensusTests(unittest.TestCase):
         self.assertEqual(result["outcome"], "PARTIAL")
         self.assertEqual(result["incomplete_attempts"], [1])
         self.assertEqual(result["unknown_attempt_rows"], 1)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS no-fork sandbox")
+    def test_fix_w4_same_message_requires_the_expected_site(self):
+        self.init_repo()
+        original = self.root / "value.txt"
+        original.write_text("baseline")
+        (self.root / "check.py").write_text(
+            "from pathlib import Path\nimport unittest\n"
+            "class Checks(unittest.TestCase):\n"
+            "    def test_target(self):\n"
+            "        value = Path('value.txt').read_text()\n"
+            "        self.assertNotEqual(value, 'target', 'selected assertion')\n"
+            "        self.assertNotEqual(value, 'other', 'selected assertion')\n"
+        )
+        anchor = self.commit()
+        alternate = self.root / "replacement"
+        alternate.write_text("other")
+        command = ("javis_mutant_run", "run", "--repo", self.root, "--anchor", anchor,
+                   "--target", "value.txt", "--replace-from", alternate, "--test-file", "check.py",
+                   "--test", "Checks.test_target", "--assertion", "selected assertion")
+        ambiguous = self.tool(*command, rc=2)
+        self.assertEqual(ambiguous["outcome"], "UNCONFIRMED")
+        different = self.tool(*command, "--assertion-line", "6", rc=2)
+        self.assertEqual(different["outcome"], "UNRELATED_FAILURE")
+        self.assertTrue(different["restore_verified"])
+        alternate.write_text("target")
+        confirmed = self.tool(*command, "--assertion-line", "6")
+        self.assertEqual(confirmed["outcome"], "TARGET_FAILURE")
+        self.assertEqual(confirmed["assertion_site"], {"file": "check.py", "line": 6})
+        self.assertEqual(original.read_text(), "baseline")
+
+    def test_fix_end_dirt_moves_between_paths_or_into_the_index(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        import importlib
+        from unittest.mock import patch
+
+        sys.path.insert(0, str(BIN))
+        self.addCleanup(sys.path.remove, str(BIN))
+        tool = importlib.import_module("javis_end_line")
+        self.init_repo()
+        a, b = self.root / "a.txt", self.root / "b.txt"
+        a.write_text("base A")
+        b.write_text("base B")
+        base = self.commit()
+        a.write_text("live A")
+        b.write_text("live B")
+        tip = self.commit()
+        args = ["javis_end_line", "--repo", str(self.root), "--base", base, "--tip", tip]
+        read = tool.read_file
+        def observed_switch(path):
+            result = read(path)
+            if Path(path) == a:
+                self.assertEqual(b.read_text(), "dirty B")
+                a.write_text("dirty A")
+                b.write_text("live B")
+            return result
+        b.write_text("dirty B")
+        buffer = StringIO()
+        with patch.object(tool, "read_file", side_effect=observed_switch):
+            with patch.object(sys, "argv", args), redirect_stdout(buffer):
+                rc = tool.main()
+        self.assertEqual(rc, 2, buffer.getvalue())
+        self.assertEqual(json.loads(buffer.getvalue())["cleanliness"], "CHANGED_DURING_SCAN")
+
+        self.git("checkout-index", "--force", "--", "a.txt", "b.txt")
+        staged = False
+        def index_switch(path):
+            nonlocal staged
+            result = read(path)
+            if not staged and Path(path) == b:
+                staged = True
+                b.write_text("dirty index B")
+                self.git("add", "b.txt")
+                b.write_text("live B")
+            return result
+        buffer = StringIO()
+        with patch.object(tool, "read_file", side_effect=index_switch):
+            with patch.object(sys, "argv", args), redirect_stdout(buffer):
+                rc = tool.main()
+        self.assertEqual(rc, 2, buffer.getvalue())
+        self.assertEqual(json.loads(buffer.getvalue())["cleanliness"], "CHANGED_DURING_SCAN")
+
+    def test_fix_m3_completed_without_conclusion_and_running(self):
+        page = self.root / "jobs.json"
+        job = {"id": 12, "run_id": 71, "run_attempt": 1, "status": "completed"}
+        record = {"run_id": 71, "attempt": 1, "page": 1, "has_next": False,
+                  "total_count": 1, "jobs": [job]}
+        command = ("javis_ci_jobs", "--run-id", "71", "--through-attempt", "1", "--page", page)
+        page.write_text(json.dumps(record))
+        result = self.tool(*command, rc=2)
+        self.assertEqual(result["incomplete_attempts"], [])
+        self.assertEqual(result["unknown_terminal_jobs"], [{"attempt": 1, "id": 12}])
+        job.update(status="in_progress", conclusion=None)
+        page.write_text(json.dumps(record))
+        result = self.tool(*command)
+        self.assertEqual(result["nonterminal_jobs"], [{"attempt": 1, "id": 12, "status": "in_progress"}])
+        job.update(run_attempt=1.0)
+        page.write_text(json.dumps(record))
+        result = self.tool(*command, rc=2)
+        self.assertEqual(result["unknown_attempt_rows"], 1)
+
+    def test_fix_e3_huge_integer_is_typed_malformed(self):
+        ledger = self.root / "delivery-dept-5.jsonl"
+        body = "a" * 64
+        ledger.write_text(json.dumps(dict(v=1, origin="queue", queue_entry_id="q",
+                                         queue_seq=1, surface="17", sha256=body,
+                                         ts_epoch=10**350)) + "\n")
+        observed = self.tool(
+            "javis_send_log", "--ledger", ledger, "--lane", "dept-5", "--queue-id", "q",
+            "--surface", "17", "--body-sha256", body, rc=2,
+        )
+        self.assertEqual(observed["outcome"], "UNKNOWN")
+        self.assertEqual(observed["malformed"], 1)
+
+    def test_fix_shared_git_capture_refuses_over_cap_with_diagnostic(self):
+        import importlib
+        sys.path.insert(0, str(BIN))
+        self.addCleanup(sys.path.remove, str(BIN))
+        shared = importlib.import_module("javis_census_io")
+        self.init_repo()
+        specimen = self.root / "large.txt"
+        specimen.write_bytes(b"x" * (shared.MAX_INPUT + 1))
+        oid = self.git("hash-object", "-w", "large.txt")
+        with self.assertRaisesRegex(shared.EvidenceError, "Git capture exceeds") as caught:
+            shared.git(self.root, "cat-file", "blob", oid)
+        detail = caught.exception.diagnostics
+        self.assertEqual(detail["stdout_limit_bytes"], shared.MAX_INPUT)
+        self.assertGreater(detail["stdout_observed_bytes"], shared.MAX_INPUT)
+        self.assertIn("stderr", detail)
 
 
 if __name__ == "__main__":
