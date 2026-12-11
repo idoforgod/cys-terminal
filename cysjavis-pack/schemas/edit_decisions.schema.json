@@ -40,7 +40,7 @@
         "properties": {
           "kind": {
             "enum": ["avatar", "broll", "graphic", "caption", "audio", "music"],
-            "description": "트랙 종류(닫힌 enum). graphic=HyperFrames 모션그래픽."
+            "description": "트랙 종류(닫힌 enum). graphic은 모션그래픽을 담는 트랙이다."
           },
           "elements": {
             "type": "array",
