@@ -134,6 +134,46 @@ class CensusTests(unittest.TestCase):
         self.assertEqual(result["outcome"], "UNKNOWN")
         self.assertEqual(result["partial"], 1)
 
+    def test_end_line_real_objects_diff_and_dirty_control(self):
+        self.init_repo()
+        data = self.root / "prose"
+        data.write_text("before\n")
+        base = self.commit()
+        data.write_text("after\n")
+        tip = self.commit()
+        chosen = subprocess.check_output(
+            ["/usr/bin/git", "diff", "--no-ext-diff", "--no-textconv", "--no-renames",
+             "--no-relative", "--color=never", "--full-index", "--binary", "-U3",
+             "--src-prefix=a/", "--dst-prefix=b/", "--diff-algorithm=myers", "--no-indent-heuristic",
+             base, tip, "--"], cwd=self.root, env=ENV,
+        )
+        tree = self.git("rev-parse", "HEAD^{tree}")
+        arguments = ("javis_end_line", "--repo", self.root, "--base", base, "--tip", tip)
+        result = self.tool(*arguments)
+        self.assertEqual(result["outcome"], "OBSERVED")
+        self.assertEqual((result["tip"], result["tree"]), (tip, tree))
+        self.assertEqual(result["diff_sha256"], hashlib.sha256(chosen).hexdigest())
+        self.assertEqual(result["cleanliness"], "OBSERVED_CLEAN")
+        data.write_text("different\n")
+        dirty = self.tool(*arguments, rc=2)
+        self.assertEqual(dirty["cleanliness"], "DIRTY")
+
+    def test_end_line_full_commit_type_and_ancestry_are_independent(self):
+        self.init_repo()
+        data = self.root / "prose"
+        data.write_text("one")
+        base = self.commit()
+        data.write_text("two")
+        tip = self.commit()
+        tree = self.git("rev-parse", "HEAD^{tree}")
+        common = ("javis_end_line", "--repo", self.root)
+        for invalid_base in (base[:16], tree, "HEAD"):
+            with self.subTest(invalid_base=invalid_base):
+                result = self.tool(*common, "--base", invalid_base, "--tip", tip, rc=2)
+                self.assertEqual(result["outcome"], "UNCONFIRMED")
+        reversed_order = self.tool(*common, "--base", tip, "--tip", base, rc=2)
+        self.assertEqual(reversed_order["relation"], "NOT_ANCESTOR")
+
 
 if __name__ == "__main__":
     unittest.main()
