@@ -30,8 +30,7 @@ pub fn path_notice(clis: &[(String, String, String)], env_path: &str, windows: b
         entries.sort_unstable();
         entries.dedup_by(|a, b| a.0 == b.0);
         for (name, path) in entries {
-            let absolute = if windows { crate::windows_path_is_fully_qualified(path) } else { path.starts_with('/') };
-            if absolute && !path.chars().any(char::is_control) {
+            if usable_recorded_path(path, windows) {
                 parts.push(format!("{name}: {path}"));
                 has_full_path = true;
             } else {
@@ -45,6 +44,30 @@ pub fn path_notice(clis: &[(String, String, String)], env_path: &str, windows: b
         parts.push("cys skipped automatic terminal PATH setup.".into());
     }
     Some(parts.join("\n"))
+}
+
+fn usable_recorded_path(path: &str, windows: bool) -> bool {
+    if path != path.trim() || path.chars().any(char::is_control) {
+        return false;
+    }
+    if !windows {
+        return path.starts_with('/') && !path.trim_matches('/').is_empty();
+    }
+    if !crate::windows_path_is_fully_qualified(path) {
+        return false;
+    }
+
+    let separators = ['\\', '/'];
+    let mut parts = path.split(separators).filter(|part| !part.is_empty());
+    if !path.starts_with(separators) {
+        return parts.nth(1).is_some(); // Drive, then a component beyond its root.
+    }
+    // A share root uses server + share. A device UNC prefix adds two components ahead of those.
+    match (parts.next(), parts.next()) {
+        (Some("?" | "."), Some(kind)) if kind.eq_ignore_ascii_case("UNC") => parts.nth(2).is_some(),
+        (Some(_), Some(_)) => parts.next().is_some(),
+        _ => false,
+    }
 }
 
 /// `dir` is one entry of `env_path` (Unix: ':' separated, exact, a trailing '/' ignored; Windows: ';' separated, case
@@ -169,6 +192,47 @@ mod tests {
                      The installer did not record a usable full path for codex.\n\
                      {SKIPPED}")
         );
+    }
+
+    #[test]
+    fn unusable_recorded_paths_get_no_full_path_help() {
+        for (windows, recorded) in [
+            (false, "/"),
+            (false, "//"),
+            (false, " /record/claude"),
+            (false, "/record/claude "),
+            (false, "/record/claude\x1b[31m"),
+            (true, "C:\\"),
+            (true, "C:/"),
+            (true, r"\\server\share"),
+            (true, r"\\?\C:\"),
+            (true, r"\\?\UNC\server\share\"),
+            (true, r"C:codex.exe"),
+            (true, r"\codex.exe"),
+            (true, r" C:\record\codex.exe"),
+            (true, r"C:\record\codex.exe "),
+        ] {
+            let c = [("codex".into(), "unused".into(), recorded.into())];
+            let n = path_notice(&c, "", windows).expect("a notice");
+            assert_eq!(
+                n,
+                format!("cys recorded these CLIs at install:\nThe installer did not record a usable full path for codex.\n{SKIPPED}"),
+                "recorded path {recorded:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_share_and_device_paths_with_a_file_are_shown() {
+        for recorded in [
+            r"\\server\share\codex.exe",
+            r"\\?\C:\codex.exe",
+            r"\\?\UNC\server\share\codex.exe",
+        ] {
+            let c = [("codex".into(), "unused".into(), recorded.into())];
+            let n = path_notice(&c, "", true).expect("a notice");
+            assert_eq!(n, format!("cys recorded these CLIs at install:\ncodex: {recorded}\n{HELP} {SKIPPED}"));
+        }
     }
 
     /// FIX6 + FIX7 SOURCE PIN (ticket CHECKS): the production part of this file writes nothing and touches no file at
