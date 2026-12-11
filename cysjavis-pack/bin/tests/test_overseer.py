@@ -2031,6 +2031,38 @@ def p7_row29_exact_scope():
         L.close()
 
 
+def p7_row29_scope_binding():
+    from pathlib import Path
+
+    L = Lane()
+    try:
+        m = load_twin(L.thresh)
+        sent = T("10:05")
+        a, b, c = (Path(L.root) / f"{name}.md" for name in "abc")
+        for path, content in ((a, b"A1\nA2\nA3\n"), (b, b"B1\nB2\nB3\n"), (c, b"C1\nC2\nC3\n")):
+            path.write_bytes(content)
+            os.utime(path, (sent - 1, sent - 1))
+        span = hashlib.sha256(b"A2\nA3\n").hexdigest()
+        single = hashlib.sha256(b"A2\n").hexdigest()
+        whole = hashlib.sha256(a.read_bytes()).hexdigest()
+        for label, body, digest in (
+            ("hash before path", f"lines 2-3 sha256 {span} of {a}", span),
+            ("standalone L2", f"{a} L2 sha256 {single}", single),
+            ("standalone L0", f"{a} L0 sha256 {whole}", whole),
+            ("scope follows comma", f"{a}, lines 2-3 sha256 {span} of {b}", span),
+            ("different paths around hash", f"{a} lines 2-3 sha256 {span} of {b}", span),
+            ("three-path comma list", f"{c}, {a}, lines 2-3 sha256 {span} of {b}", span),
+        ):
+            verdict = m.claim_verdicts(body, sent)[digest]
+            check(f"P7 delta holds unsupported or ambiguous scope: {label}",
+                  verdict[0] == "NO_VERDICT" and verdict[2] == "scope", verdict)
+        body = f"{b}, {a} lines 2-3 sha256 {span}, {c} sha256 {hashlib.sha256(c.read_bytes()).hexdigest()}"
+        verdict = m.claim_verdicts(body, sent)[span]
+        check("P7 delta verifies a directly attached scope inside a comma list", verdict[0] == "VERIFIED", verdict)
+    finally:
+        L.close()
+
+
 def p7_claimcheck():
     # P7 (0.15.5, CEO request A2437): check_claims binds each quoted hash by item5/claimcheck.py's verdicts instead of pairing
     # a sha16 with the nearest path before it. One verdict per hash: VERIFIED / FOUND_ELSEWHERE / ALARM / NO_VERDICT; only an
@@ -2905,6 +2937,7 @@ def main():
     p7_fix1_m1_part_scope()
     p7_fix1_m2_post_send_mtime()
     p7_row29_exact_scope()
+    p7_row29_scope_binding()
 
     if FAILS:
         print("FAILED %d: %s" % (len(FAILS), ", ".join(FAILS)))
