@@ -876,21 +876,24 @@ def verify_chain(pack):
             return _read_bytes(path, limit=limit)[0]
         except FileNotFoundError:
             return None
+        except OSError as exc:
+            raise OSError("%s unavailable: %s" % (os.path.basename(path), exc)) from exc
 
-    path = events_path
+    def events_changed(events):
+        # One extra byte detects growth without reading a newly enlarged ledger in full.
+        return read_optional(events_path, limit=len(events or b"") + 1) != events
+
+    def boundary_changed(events, head):
+        return events_changed(events) or read_optional(head_path) != head
+
+    retry = "ledger boundary changed during verify; retry"
     try:
-        raw_all = read_optional(path)
+        raw_all = read_optional(events_path)
         if raw_all is None or not raw_all.strip(b"\n"):
-            path = head_path
-            raw_head = read_optional(path)
+            raw_head = read_optional(head_path)
             # The first append writes events.jsonl before publishing events.head.
-            # Detect movement without reading a newly populated ledger in full.
-            path = events_path
-            if read_optional(path, limit=len(raw_all or b"") + 1) != raw_all:
-                return False, "ledger boundary changed during verify; retry"
-            path = head_path
-            if read_optional(path) != raw_head:
-                return False, "ledger boundary changed during verify; retry"
+            if boundary_changed(raw_all, raw_head):
+                return False, retry
             if raw_head is not None:
                 head = raw_head.strip()
                 if not re.fullmatch(rb"[0-9a-f]{64}", head):
@@ -898,32 +901,35 @@ def verify_chain(pack):
                 if head != GENESIS.encode("ascii"):
                     return False, "LOSS: events.head records history but events.jsonl has no events"
             return True, "no events" if raw_all is None else "0 events, chain intact"
-    except OSError as exc:
-        return False, "%s unavailable: %s" % (os.path.basename(path), exc)
+        if not raw_all.endswith(b"\n"):
+            if events_changed(raw_all):
+                return False, retry
+            return False, "events.jsonl damaged: final record is missing terminating LF"
 
-    prev = GENESIS
-    n = 0
-    if True:
-        for raw in raw_all.split(b"\n"):
-            if True:
-                line = raw.rstrip(b"\n")
-                if not line:
-                    continue
-                n += 1
-                try:
-                    ev = json.loads(line)
-                except ValueError:
-                    return False, "event %d is not JSON" % n
-                if ev.get("prev") != prev:
-                    return False, "event %d does not follow event %d (chain broken)" % (n, n - 1)
-                prev = hashlib.sha256(line).hexdigest()
-    try:
+        prev = GENESIS
+        n = 0
+        for line in raw_all.split(b"\n"):
+            if not line:
+                continue
+            n += 1
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                return False, "event %d is not JSON" % n
+            if not isinstance(ev, dict):
+                return False, "event %d is not a JSON object" % n
+            if ev.get("prev") != prev:
+                return False, "event %d does not follow event %d (chain broken)" % (n, n - 1)
+            prev = hashlib.sha256(line).hexdigest()
+
         raw_head = read_optional(head_path)
+        if raw_head is None or raw_head.decode("ascii", "replace").strip() != prev:
+            if boundary_changed(raw_all, raw_head):
+                return False, retry
+            return False, "the last event does not match events.head (rewritten or cut)"
+        return True, "%d events, chain intact" % n
     except OSError as exc:
-        return False, "events.head unavailable: %s" % exc
-    if raw_head is None or raw_head.decode("ascii", "replace").strip() != prev:
-        return False, "the last event does not match events.head (rewritten or cut)"
-    return True, "%d events, chain intact" % n
+        return False, str(exc)
 
 
 # ------------------------------------------------------------------------------------------------ state
@@ -2054,7 +2060,9 @@ def main(argv=None):
     r.add_argument("--reason", required=True)
     k = sub.add_parser("check", help="ruling Q2: every open order has a checklist naming each section (rc 1 when not)")
     k.add_argument("oids", nargs="*")
-    sub.add_parser("verify", help="the event chain")
+    sub.add_parser("verify", help="check the event chain without writing",
+                   description="Check the event chain without writing. A head mismatch can persist across both "
+                               "samples if an append is waiting to publish its head. Retry after the writer finishes.")
     a = p.parse_args(argv)
     pack = a.pack or default_pack()
     if a.cmd == "capture":
