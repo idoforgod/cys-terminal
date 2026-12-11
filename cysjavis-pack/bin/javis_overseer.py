@@ -291,7 +291,7 @@ def read_msg(path, n=65536):
         return fh.read(n * 4).decode("utf-8", "replace")[:n], None
 
 
-def read_tail(path, n):
+def read_tail(path, n, *, expected=None):
     """The last n bytes of a REGULAR file, or None (refused or unreadable): never under a cloud-managed root, never an
     evicted file (stat, then the flag again from the opened descriptor), never a FIFO / device / directory.
     19b I/O site (head 605): becomes javis_safe_io.read_regular (branch s1-safeio) in one line when that helper lands.
@@ -308,8 +308,13 @@ def read_tail(path, n):
         st_ = os.fstat(fd)
         if getattr(st_, "st_flags", 0) & SF_DATALESS or not stat.S_ISREG(st_.st_mode):
             return None
+        if expected is not None and _claim_stamp(st_) != expected:
+            return None
         fh.seek(max(0, st_.st_size - n))
-        return fh.read(n)
+        data = fh.read(n)
+        if expected is not None and _claim_stamp(os.fstat(fd)) != expected:
+            return None
+        return data
 
 
 def seat_model(session_file, tail=262144):
@@ -333,7 +338,7 @@ def seat_model(session_file, tail=262144):
     return model
 
 
-def h16_file(path, full=False):
+def h16_file(path, full=False, *, expected=None):
     """sha16 of a file's bytes (full=True: the whole SHA-256, for the claim check), or None: a path under a cloud-managed
     root, an evicted (SF_DATALESS) file, an open that fails. The dataless flag is read again from the OPENED descriptor (fstat) before the first read, so a file evicted
     between the stat and the open is still never read (codex-2 r2 race model)."""
@@ -345,11 +350,22 @@ def h16_file(path, full=False):
     except OSError:
         return None
     with os.fdopen(fd, "rb") as fh:
-        if getattr(os.fstat(fd), "st_flags", 0) & SF_DATALESS:
+        st = os.fstat(fd)
+        if getattr(st, "st_flags", 0) & SF_DATALESS:
+            return None
+        if expected is not None and (not stat.S_ISREG(st.st_mode) or _claim_stamp(st) != expected):
             return None
         d = hashlib.sha256()
-        for b in iter(lambda: fh.read(1 << 20), b""):
+        left = st.st_size if expected is not None else None
+        while left is None or left > 0:
+            b = fh.read(1 << 20 if left is None else min(left, 1 << 20))
+            if not b:
+                break
             d.update(b)
+            if left is not None:
+                left -= len(b)
+        if expected is not None and (left != 0 or _claim_stamp(os.fstat(fd)) != expected):
+            return None
     return d.hexdigest() if full else d.hexdigest()[:16]
 
 
@@ -1018,6 +1034,10 @@ CLAIM_TOK = re.compile(r"[~/A-Za-z0-9_.\-][A-Za-z0-9_.\-~/+@%=]*")
 CLAIM_HASH_WORD = re.compile(r"(?i)(?:sha(?:-?256)?(?:-?16)?|sha16|hash|checksum|digest)\W{0,4}$")
 CLAIM_NOT_CURRENT = re.compile(r"(?i)\b(?:was|old|before|previous(?:ly)?|prior|pre-\w+|not|expected|superseded|stale|baseline|from|instead of|no longer)\W{0,12}(?:sha\w*\W{0,3})?$")
 CLAIM_PART_WORD = re.compile(r"(?i)\b(?:body|text|table|receipt|field|slice|diff|listing|output|message|line|row|screen|tree|commit|signature|id)\W{0,3}(?:sha\w*\W{0,3})?$")
+CLAIM_FIRST_LINES = re.compile(r"first\s+([0-9]{1,9}|[a-z]+)\s+lines?", re.I)
+CLAIM_LINE_RANGE = re.compile(r"(?:lines\s+([0-9]{1,9})\s*[-–]\s*([0-9]{1,9})|L([0-9]{1,9})\s*[-–]\s*L([0-9]{1,9}))", re.I)
+CLAIM_LINE_HINT = re.compile(r"\bfirst\b.*\bline(?:s)?\b|\blines?\s+[0-9]|(?<![#\w])L[0-9]+\b", re.I)
+CLAIM_LINE_WORDS = dict(zip("two three four five six seven eight nine ten".split(), range(2, 11)))
 CLAIM_TIGHT = re.compile(r"(?i)^[\s`'\"(\[:=,\-]*(?:(?:is|has|at|now)\s+)?(?:sha(?:-?256)?(?:-?16)?|sha16|hash|checksum|digest)?[\s`'\"(\[:=]*$")
 CLAIM_MAX_FILE = 64 << 20       # a file above this is never hashed (as before)
 CLAIM_PART_CAP = 8 << 20        # part hashes read at most this much of a file
@@ -1027,8 +1047,12 @@ CLAIM_RECORD_MAX = 64 << 20     # a session record larger than this is not scann
 _claim_sha_cache = {}
 
 
+def _claim_stamp(st):
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
 def sha256_file(path, budget=None):
-    """(sha256 hex, mtime, size) of a regular local file, or None: under a cloud-managed root, evicted (SF_DATALESS, by stat
+    """(sha256 hex, mtime, size, mtime_ns) of a regular local file, or None: under a cloud-managed root, evicted (SF_DATALESS, by stat
     and again on the opened descriptor), not a regular file, larger than CLAIM_MAX_FILE, an open that fails, or beyond the
     per-line byte budget (a one-element list, decremented)."""
     if cloud_managed(path) or _dataless(path):
@@ -1039,19 +1063,25 @@ def sha256_file(path, budget=None):
         return None
     if not stat.S_ISREG(st.st_mode) or st.st_size > CLAIM_MAX_FILE:
         return None
-    key = (path, st.st_mtime_ns, st.st_size)
+    expected = _claim_stamp(st)
+    key = (path, expected)
     if key in _claim_sha_cache:
         return _claim_sha_cache[key]
     if budget is not None:
         if budget[0] < st.st_size:
             return None
         budget[0] -= st.st_size
-    digest = h16_file(path, full=True)
+    try:
+        digest = h16_file(os.path.realpath(path), full=True, expected=expected)
+        if _claim_stamp(os.stat(path)) != expected:
+            return None
+    except OSError:
+        return None
     if digest is None:
         return None
     if len(_claim_sha_cache) > 4096:
         _claim_sha_cache.clear()
-    _claim_sha_cache[key] = (digest, st.st_mtime, st.st_size)
+    _claim_sha_cache[key] = (digest, st.st_mtime, st.st_size, st.st_mtime_ns)
     return _claim_sha_cache[key]
 
 
@@ -1066,8 +1096,52 @@ def _claim_read(path, cap):
         return None
     if not stat.S_ISREG(st.st_mode) or st.st_size > cap:
         return None
-    data = read_tail(os.path.realpath(path), cap + 1)      # more than cap = it grew: its end is not its beginning
-    return None if data is None or len(data) > cap else data
+    expected = _claim_stamp(st)
+    try:
+        data = read_tail(os.path.realpath(path), cap + 1, expected=expected)
+        if _claim_stamp(os.stat(path)) != expected:
+            return None
+    except OSError:
+        return None
+    return data if data is not None and len(data) == st.st_size else None
+
+
+def _claim_scope(qualifier):
+    """A whole file (None), body section, one-based inclusive range, or unsupported scope."""
+    qualifier = qualifier.strip(" \t`'\"*()[]:=").lower()
+    if qualifier == "body":
+        return "body"
+    if qualifier == "first line":
+        return (1, 1)
+    first = CLAIM_FIRST_LINES.fullmatch(qualifier)
+    if first:
+        word = first.group(1)
+        count = int(word) if word.isascii() and word.isdecimal() else CLAIM_LINE_WORDS.get(word, 0)
+        return (1, count) if count else "unsupported"
+    span = CLAIM_LINE_RANGE.fullmatch(qualifier)
+    if span:
+        return tuple(int(n) for n in span.groups() if n is not None)
+    if CLAIM_LINE_HINT.search(qualifier) or CLAIM_PART_WORD.search(qualifier + " sha"):
+        return "unsupported"
+    return None
+
+
+def _claim_scoped_digest(data, scope):
+    if scope == "body":
+        marker = re.search(rb"(?m)^## ", data)
+        if marker:
+            return hashlib.sha256(data[marker.start():]).hexdigest(), "from the first '## ' to the end"
+    elif isinstance(scope, tuple):
+        start, stop = scope
+        lines = data.split(b"\n")
+        if lines[-1] == b"":
+            lines.pop()
+        if 1 <= start <= stop <= len(lines):
+            payload = b"\n".join(lines[start - 1:stop])
+            if stop < len(lines) or data.endswith(b"\n"):
+                payload += b"\n"
+            return hashlib.sha256(payload).hexdigest(), f"lines {start}–{stop}"
+    return None
 
 
 def claim_part_hashes(path, want):
@@ -1275,6 +1349,9 @@ def claim_verdicts(body, t, record=None, roots=None, variables=None):
     """{token: (verdict, why, kind)} for every hash the line quotes; t = when the line was sent (epoch). kind names the
     reason of a NO_VERDICT: cloud, changed, unbound, unreadable, missing, unresolved (a relative name the twin cannot see),
     ambiguous, undecided. Read-only; nothing here is written or sent."""
+    from decimal import Decimal
+
+    send_ns = Decimal(str(t)) * 1_000_000_000
     toks, seen_tok = [], set()
     for m in CLAIM_HEX.finditer(body):
         if m.group(1) not in seen_tok:
@@ -1376,18 +1453,46 @@ def claim_verdicts(body, t, record=None, roots=None, variables=None):
         c0, c1 = clause_of(pos)
         tight = bool(before) and bound is before[-1] and pos - bound[1] <= 24 and bool(CLAIM_TIGHT.match(body[bound[1]:pos]))
         fh = sha256_file(f, budget) if f else None
-        as_it_was = fh is not None and fh[1] <= t   # P7-FIX1 M2: no post-send allowance (matches base f470ade4)
+        as_it_was = fh is not None and fh[3] < send_ns
         nh = named_hit.get(tok, [])
         ph = part_hit.get(tok, [])
-        if bound is not None and bound[4]:
-            out[tok] = ("NO_VERDICT", "not checked: cloud-managed path", "cloud")
-            continue
         pre = body[max(0, pos - 48):pos]
         stripped = pre.rstrip("`'\"([ :=")
         hw = CLAIM_HASH_WORD.search(stripped)
         qual = stripped[:hw.start()] if hw else stripped
-        part_named = bool(CLAIM_PART_WORD.search(qual + " sha"))
-        other = bool(CLAIM_NOT_CURRENT.search(qual + " sha")) or part_named
+        # Keep comma-separated items independent. A present scope must never fall through to a whole-file verdict.
+        item_start = max(c0, body.rfind(",", c0, pos) + 1)
+        token_end = pos + len(tok)
+        comma = body.find(",", token_end, c1)
+        item_end = c1 if comma == -1 else comma
+        scoped_ent = before[-1] if before and before[-1][0] >= item_start else None
+        scope_start = scoped_ent[1] if scoped_ent else max(item_start, pos - 120)
+        scoped_text = body[scope_start:pos].rstrip("`'\"([ :=")
+        hash_word = CLAIM_HASH_WORD.search(scoped_text)
+        scope = _claim_scope(scoped_text[:hash_word.start()] if hash_word else scoped_text)
+        if scope is not None:
+            item_paths = [path for path in named if item_start <= path[0] < item_end]
+            if scoped_ent is None or len(item_paths) != 1 or scope == "unsupported":
+                out[tok] = ("NO_VERDICT", "the scope is unsupported or lacks an unambiguous preceding path", "scope")
+                continue
+            if scoped_ent[4]:
+                out[tok] = ("NO_VERDICT", "not checked: cloud-managed path", "cloud")
+                continue
+            if len(scoped_ent[3]) == 1:
+                scoped_file = scoped_ent[3][0]
+                data = _claim_read(scoped_file, min(CLAIM_PART_CAP, budget[0]))
+                if data is not None:
+                    budget[0] -= len(data)
+                    scoped = _claim_scoped_digest(data, scope)
+                    if scoped is not None and scoped[0].startswith(tok):
+                        out[tok] = ("VERIFIED", "%s has this SHA-256 for %s" % (scoped_file, scoped[1]), "match")
+            if tok not in out:
+                out[tok] = ("NO_VERDICT", "the stated scope of %s could not be verified" % scoped_ent[2], "scope")
+            continue
+        if bound is not None and bound[4]:
+            out[tok] = ("NO_VERDICT", "not checked: cloud-managed path", "cloud")
+            continue
+        other = bool(CLAIM_NOT_CURRENT.search(qual + " sha") or CLAIM_PART_WORD.search(qual + " sha"))
         own = carries(tok, bound)
         if own and rd != "?":
             out[tok] = ("VERIFIED", next(how for p, how in nh if p in fs), "match")
@@ -1395,10 +1500,7 @@ def claim_verdicts(body, t, record=None, roots=None, variables=None):
         own_part = carries_part(tok, bound)
         if own_part and rd != "?":
             how_part = next(how for p, how in ph if p in fs)
-            if part_named:
-                out[tok] = ("VERIFIED", how_part, "match")
-            else:
-                out[tok] = ("NO_VERDICT", "only a part of %s matches (%s); whole-file claim is not verified" % (f, how_part), "undecided")
+            out[tok] = ("NO_VERDICT", "only a part of %s matches (%s); whole-file claim is not verified" % (f, how_part), "undecided")
             continue
         single = len(fs) == 1                                   # (c) a name that resolves to two copies is never alarmed
         firm = single and tight and as_it_was and not other     # written right after the file, and the file is as it was at the send
@@ -1454,7 +1556,7 @@ def claim_verdicts(body, t, record=None, roots=None, variables=None):
             out[tok] = ("NO_VERDICT", "%s could not be read" % f, "unreadable")
             continue
         if not as_it_was:
-            out[tok] = ("NO_VERDICT", "%s was changed after the line was sent; its state then cannot be read" % f, "changed")
+            out[tok] = ("NO_VERDICT", "%s has a timestamp at or after the send; its state at send time is unproven" % f, "changed")
             continue
         seen = record.last_seen(tok) if record is not None else None
         if seen is not None and record.ok and seen >= fh[1] - 2 and not tight:

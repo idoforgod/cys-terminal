@@ -1966,6 +1966,103 @@ def p7_fix1_m2_post_send_mtime():
         L.close()
 
 
+def p7_row29_exact_scope():
+    from pathlib import Path
+
+    L = Lane()
+    try:
+        m = load_twin(L.thresh)
+        sent = T("10:05")
+        for eol in (b"\n", b"\r\n"):
+            fp = os.path.join(L.root, "span.md")
+            parts = [b"alpha" + eol, b"bravo" + eol, b"charlie" + eol, b"delta"]
+            Path(fp).write_bytes(b"".join(parts))
+            os.utime(fp, (sent - 1, sent - 1))
+
+            def digest(data):
+                return hashlib.sha256(data).hexdigest()
+
+            whole_digest = digest(b"".join(parts))
+            for scope, data in (("first line", parts[0]), ("first two lines", b"".join(parts[:2])),
+                                ("first 2 lines", b"".join(parts[:2])), ("lines 2–3", b"".join(parts[1:3])),
+                                ("lines 2-3", b"".join(parts[1:3])), ("L3-L4", b"".join(parts[2:]))):
+                value = digest(data)
+                verdict = m.claim_verdicts(f"{fp} {scope} sha256 {value}", sent)[value]
+                check(f"P7 row29 exact {scope}, EOL {eol!r}", verdict[0] == "VERIFIED" and "line" in verdict[1], verdict)
+            for scope, value in (("lines 2–3", whole_digest), ("first line", whole_digest), ("lines 3-2", whole_digest),
+                                 ("lines 2-8", whole_digest), ("first eleven lines", whole_digest),
+                                 ("lines 0-1", whole_digest), ("lines 2-", whole_digest),
+                                 ("first two lines lines 2-3", whole_digest),
+                                 ("lines 2-3", digest(b"".join(parts[:2]))), ("slice", digest(parts[0]))):
+                verdict = m.claim_verdicts(f"{fp} {scope} sha256 {value}", sent)[value]
+                check(f"P7 row29 rejects mismatched or unsupported {scope}, EOL {eol!r}",
+                      verdict[0] == "NO_VERDICT" and verdict[2] == "scope", verdict)
+            verdict = m.claim_verdicts(f"{fp} sha256 {whole_digest}", sent)[whole_digest]
+            check(f"P7 row29 whole-file control, EOL {eol!r}", verdict[0] == "VERIFIED", verdict)
+
+        other = os.path.join(L.root, "other.md")
+        Path(other).write_bytes(b"other head\nother body\n")
+        span = digest(b"bravo\r\ncharlie\r\n")
+        wrong = digest(b"other head\n")
+        both = m.claim_verdicts(f"{fp} lines 2-3 sha256 {span}, {other} first line sha256 {wrong}", sent)
+        check("P7 row29 two paths and exact spans stay bound to their own hashes",
+              all(both[token][0] == "VERIFIED" for token in (span, wrong)), both)
+        swapped = m.claim_verdicts(f"{fp} first line sha256 {wrong}, {other} lines 2-3 sha256 {span}", sent)
+        check("P7 row29 swap cannot verify either other file's span",
+              all(swapped[token][0] == "NO_VERDICT" for token in (span, wrong)), swapped)
+
+        cap = m.CLAIM_PART_CAP
+        try:
+            m.CLAIM_PART_CAP = 16
+            verdict = m.claim_verdicts(f"{fp} first two lines sha256 {whole_digest}", sent)[whole_digest]
+            check("P7 row29 oversized named span cannot fall back to whole-file match", verdict[0] == "NO_VERDICT", verdict)
+        finally:
+            m.CLAIM_PART_CAP = cap
+
+        sent_ns = int(sent) * 1_000_000_000
+        for elapsed in (0, 10_000_000, 1_000_000_000, -1_000_000_000):
+            obs = sent_ns + elapsed
+            os.utime(fp, ns=(obs, obs))
+            stats = new_stats()
+            verdict = m.check_claims(f"{fp} sha256 {digest(b'pre-edit bytes')}", sent, True, stats)
+            check(f"P7 row29 at-send decision, mtime-minus-send ns {os.stat(fp).st_mtime_ns - sent_ns}",
+                  (bool(verdict) and verdict[0][0] == "F1") if elapsed < 0 else not verdict, verdict)
+    finally:
+        L.close()
+
+
+def p7_row29_scope_binding():
+    from pathlib import Path
+
+    L = Lane()
+    try:
+        m = load_twin(L.thresh)
+        sent = T("10:05")
+        a, b, c = (Path(L.root) / f"{name}.md" for name in "abc")
+        for path, content in ((a, b"A1\nA2\nA3\n"), (b, b"B1\nB2\nB3\n"), (c, b"C1\nC2\nC3\n")):
+            path.write_bytes(content)
+            os.utime(path, (sent - 1, sent - 1))
+        span = hashlib.sha256(b"A2\nA3\n").hexdigest()
+        single = hashlib.sha256(b"A2\n").hexdigest()
+        whole = hashlib.sha256(a.read_bytes()).hexdigest()
+        for label, body, digest in (
+            ("hash before path", f"lines 2-3 sha256 {span} of {a}", span),
+            ("standalone L2", f"{a} L2 sha256 {single}", single),
+            ("standalone L0", f"{a} L0 sha256 {whole}", whole),
+            ("scope follows comma", f"{a}, lines 2-3 sha256 {span} of {b}", span),
+            ("different paths around hash", f"{a} lines 2-3 sha256 {span} of {b}", span),
+            ("three-path comma list", f"{c}, {a}, lines 2-3 sha256 {span} of {b}", span),
+        ):
+            verdict = m.claim_verdicts(body, sent)[digest]
+            check(f"P7 delta holds unsupported or ambiguous scope: {label}",
+                  verdict[0] == "NO_VERDICT" and verdict[2] == "scope", verdict)
+        body = f"{b}, {a} lines 2-3 sha256 {span}, {c} sha256 {hashlib.sha256(c.read_bytes()).hexdigest()}"
+        verdict = m.claim_verdicts(body, sent)[span]
+        check("P7 delta verifies a directly attached scope inside a comma list", verdict[0] == "VERIFIED", verdict)
+    finally:
+        L.close()
+
+
 def p7_claimcheck():
     # P7 (0.15.5, CEO request A2437): check_claims binds each quoted hash by item5/claimcheck.py's verdicts instead of pairing
     # a sha16 with the nearest path before it. One verdict per hash: VERIFIED / FOUND_ELSEWHERE / ALARM / NO_VERDICT; only an
@@ -2839,6 +2936,8 @@ def main():
     p7_claim_readers()
     p7_fix1_m1_part_scope()
     p7_fix1_m2_post_send_mtime()
+    p7_row29_exact_scope()
+    p7_row29_scope_binding()
 
     if FAILS:
         print("FAILED %d: %s" % (len(FAILS), ", ".join(FAILS)))
