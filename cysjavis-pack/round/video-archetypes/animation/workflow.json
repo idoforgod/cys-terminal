@@ -1,7 +1,7 @@
 {
   "name": "animation",
   "version": "1.0",
-  "description": "모션그래픽·키네틱 타이포·math 비주얼을 만드는 애니메이션 파이프라인. research→proposal→script→scene-plan→assets→edit→compose→publish. 능력=math-animate·diagram·tts·music. provider는 하드코딩 없이 javis_select로 선택, render_runtime(remotion/hyperframes/ffmpeg)은 proposal에 고정되고 무음 swap은 CRITICAL 위반.",
+  "description": "모션그래픽·키네틱 타이포·수학 시각화를 만드는 애니메이션 파이프라인. research→proposal→script→scene-plan→assets→edit→compose→publish. 카탈로그에 등록된 자산 제공자는 javis_select로 고른다. 애니메이션 렌더러는 카탈로그에 없으므로 프로젝트에서 사용할 수 있는 런타임을 제안 단계에서 확인해 render_runtime으로 고정한다. 알리지 않고 바꾸면 CRITICAL 위반이다.",
   "phases": [
     {
       "id": "research",
@@ -25,7 +25,7 @@
       "skill": "script-writer",
       "produces": ["proposal.md"],
       "success_criteria": {
-        "statement": "스타일·길이·render_runtime(remotion/hyperframes/ffmpeg 중 javis_select 위임 선택) 고정안을 제안한다(접근·런타임 섹션 포함). 이후 무음 swap은 위반.",
+        "statement": "접근·런타임 섹션에 스타일과 길이를 제안하고 프로젝트에서 사용할 수 있음을 확인한 렌더 런타임을 render_runtime으로 고정한다. 이후 알리지 않고 바꾸면 위반이다.",
         "checks": [
           {"kind": "section_present", "value": "접근", "statement": "접근/스타일 섹션 존재"},
           {"kind": "section_present", "value": "런타임", "statement": "render_runtime 고정 섹션 존재"}
@@ -75,7 +75,7 @@
       "skill": "media-gen",
       "produces": ["asset_manifest.json"],
       "success_criteria": {
-        "statement": "다이어그램·math 비주얼 그래픽·나레이션 tts·배경 music 자산을 준비한다(생성 자산은 javis_select로 provider 선택, 무키 로컬 바닥). 모든 계획 씬에 자산 존재.",
+        "statement": "다이어그램·수학 시각화 그래픽·TTS 나레이션·배경음악을 준비한다. 생성 자산은 카탈로그에 등록된 제공자를 javis_select로 고르고, 배경음악은 사용 권한을 확인한 트랙을 선택한다. 계획한 모든 씬에 자산을 준비한다.",
         "checks": [
           {"kind": "json_valid", "statement": "asset_manifest.json 파싱"},
           {"kind": "field_present", "value": "assets", "statement": "자산 목록 필드 존재"},
