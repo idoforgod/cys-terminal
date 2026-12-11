@@ -1,7 +1,7 @@
 {
   "name": "animation",
   "version": "1.0",
-  "description": "모션그래픽·키네틱 타이포·수학 시각화를 만드는 애니메이션 파이프라인. research→proposal→script→scene-plan→assets→edit→compose→publish. 카탈로그에 등록된 자산 제공자는 javis_select로 고른다. 애니메이션 렌더러는 카탈로그에 없으므로 프로젝트에서 사용할 수 있는 런타임을 제안 단계에서 확인해 render_runtime으로 고정한다. 알리지 않고 바꾸면 CRITICAL 위반이다.",
+  "description": "모션그래픽·키네틱 타이포·수학 시각화를 만드는 애니메이션 파이프라인. research→proposal→script→scene-plan→assets→edit→compose→publish. 카탈로그에 등록된 자산 제공자는 javis_select로 고른다. 애니메이션 렌더러는 카탈로그에 없으므로 프로젝트에서 사용할 수 있는 런타임을 제안 단계에서 확인해 render_runtime으로 고정한다. 무음 swap은 CRITICAL 위반이다(SF-RENDER-RUNTIME-SWAP).",
   "phases": [
     {
       "id": "research",
@@ -25,7 +25,7 @@
       "skill": "script-writer",
       "produces": ["proposal.md"],
       "success_criteria": {
-        "statement": "접근·런타임 섹션에 스타일과 길이를 제안하고 프로젝트에서 사용할 수 있음을 확인한 렌더 런타임을 render_runtime으로 고정한다. 이후 알리지 않고 바꾸면 위반이다.",
+        "statement": "접근·런타임 섹션에 스타일과 길이를 제안하고 프로젝트에서 사용할 수 있음을 확인한 렌더 런타임을 render_runtime으로 고정한다. 이후 무음 swap은 위반이다.",
         "checks": [
           {"kind": "section_present", "value": "접근", "statement": "접근/스타일 섹션 존재"},
           {"kind": "section_present", "value": "런타임", "statement": "render_runtime 고정 섹션 존재"}

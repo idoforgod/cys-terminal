@@ -29,8 +29,8 @@ description: 영상 파이프라인 공통 규약 — 외부 서비스 API 키(f
 
 ## 적용 대상
 
-- `[[media-gen]]` (및 하위) — `FAL_KEY`
-- `[[audio-post-music]]` — 생성 음악 사용 시 `FAL_KEY`
+- `[[media-gen]]` (및 하위) — fal 제공자를 호출할 때 `FAL_KEY`
+- `[[audio-post-music]]` — `music-search`의 Freesound는 `FREESOUND_API_KEY`가 필요하다. Pixabay는 카탈로그에서 키 없이 선택할 수 있고, 사용자 제공 트랙에는 서비스 키가 필요 없다. `music-gen`에는 등록된 제공자가 없다.
 - `[[video-stitch]]`·`[[video-verify]]`·`[[voice-local]]`(나레이션) — 키 불필요(로컬 처리).
 
 이 규약은 cysjavis가 NotebookLM 인증·법제처 OC 키를 다룬 방식(설치·등록은 기계,
