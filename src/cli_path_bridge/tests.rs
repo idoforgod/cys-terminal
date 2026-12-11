@@ -1,4 +1,6 @@
-use crate::cli_path_bridge::{plan, Entry, Refusal, Request, Tier, VerifiedExecutable};
+use crate::cli_path_bridge::{
+    candidate_tier, plan, Entry, Refusal, Request, Tier, VerifiedExecutable,
+};
 use std::ffi::OsStr;
 use std::fs::{self, File, Permissions};
 use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
@@ -17,7 +19,10 @@ struct Rig {
 
 impl Rig {
     fn new() -> Self {
-        let root = std::env::temp_dir()
+        let scratch = std::env::var_os("CYS_ROW5_TEST_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let root = scratch
             .canonicalize()
             .expect("canonical scratch root")
             .join(format!(
@@ -37,24 +42,43 @@ impl Rig {
         fs::write(&current, b"synthetic installer executable").unwrap();
         fs::set_permissions(&current, Permissions::from_mode(0o755)).unwrap();
         let previous = root.join("previous-cys");
-        Self { root, first, second, current, previous }
+        Self {
+            root,
+            first,
+            second,
+            current,
+            previous,
+        }
     }
 
-    fn run(&self, dirs: &[&Path], exclusive: bool, protection: bool) -> Result<crate::cli_path_bridge::Plan, Refusal> {
+    fn run(
+        &self,
+        dirs: &[&Path],
+        exclusive: bool,
+        protection: bool,
+    ) -> Result<crate::cli_path_bridge::Plan, Refusal> {
         let search = std::env::join_paths(dirs).unwrap();
         self.run_path(&search, exclusive, protection)
     }
 
-    fn run_path(&self, search: &OsStr, exclusive: bool, protection: bool) -> Result<crate::cli_path_bridge::Plan, Refusal> {
-        let executable = VerifiedExecutable::from_open_file(
-            &self.current, &File::open(&self.current).unwrap(),
-        ).expect("bind verified fixture");
-        plan(Request {
-            search,
-            executable: &executable,
-            prior_installer_targets: std::slice::from_ref(&self.previous),
-            protected_authorized: protection,
-        }, |_| exclusive)
+    fn run_path(
+        &self,
+        search: &OsStr,
+        exclusive: bool,
+        protection: bool,
+    ) -> Result<crate::cli_path_bridge::Plan, Refusal> {
+        let executable =
+            VerifiedExecutable::from_open_file(&self.current, &File::open(&self.current).unwrap())
+                .expect("bind verified fixture");
+        plan(
+            Request {
+                search,
+                executable: &executable,
+                prior_installer_targets: std::slice::from_ref(&self.previous),
+                protected_authorized: protection,
+            },
+            |_| exclusive,
+        )
     }
 }
 
@@ -136,7 +160,10 @@ fn only_a_recorded_prior_target_can_be_planned_for_replacement() {
     fs::remove_file(&entry).unwrap();
     let lookalike = rig.root.join("Other.app/Contents/MacOS/cys");
     symlink(&lookalike, &entry).unwrap();
-    assert!(matches!(rig.run(&[&rig.first], true, false), Err(Refusal::ConflictingEntry)));
+    assert!(matches!(
+        rig.run(&[&rig.first], true, false),
+        Err(Refusal::ConflictingEntry)
+    ));
     assert_eq!(fs::read_link(&entry).unwrap(), lookalike);
 }
 
@@ -145,7 +172,10 @@ fn an_earlier_regular_file_is_neither_adopted_nor_shadowed() {
     let rig = Rig::new();
     let entry = rig.first.join("cys");
     fs::write(&entry, b"user executable").unwrap();
-    assert!(matches!(rig.run(&[&rig.first, &rig.second], true, false), Err(Refusal::ConflictingEntry)));
+    assert!(matches!(
+        rig.run(&[&rig.first, &rig.second], true, false),
+        Err(Refusal::ConflictingEntry)
+    ));
     assert_eq!(fs::read(&entry).unwrap(), b"user executable");
     assert_eq!(fs::read_dir(&rig.second).unwrap().count(), 0);
 }
@@ -159,13 +189,68 @@ fn a_replaced_or_writable_executable_cannot_be_enrolled() {
     fs::write(&rig.current, b"changed executable").unwrap();
     fs::set_permissions(&rig.current, Permissions::from_mode(0o755)).unwrap();
     let search = rig.first.as_os_str();
-    assert!(matches!(plan(Request {
-        search,
-        executable: &verified,
-        prior_installer_targets: &[],
-        protected_authorized: false,
-    }, |_| true), Err(Refusal::UnverifiedExecutable)));
+    assert!(matches!(
+        plan(
+            Request {
+                search,
+                executable: &verified,
+                prior_installer_targets: &[],
+                protected_authorized: false,
+            },
+            |_| true
+        ),
+        Err(Refusal::UnverifiedExecutable)
+    ));
 
     fs::set_permissions(&rig.current, Permissions::from_mode(0o775)).unwrap();
-    assert!(VerifiedExecutable::from_open_file(&rig.current, &File::open(&rig.current).unwrap()).is_err());
+    assert!(
+        VerifiedExecutable::from_open_file(&rig.current, &File::open(&rig.current).unwrap())
+            .is_err()
+    );
+}
+
+#[test]
+fn protected_tier_requires_a_root_owned_fixed_location_and_authority() {
+    assert_eq!(candidate_tier(501, 501, false, false), Some(Tier::User));
+    assert_eq!(candidate_tier(501, 502, false, true), None);
+    assert_eq!(candidate_tier(501, 0, false, true), None);
+    assert_eq!(candidate_tier(501, 501, true, true), None);
+    assert_eq!(candidate_tier(501, 0, true, false), None);
+    assert_eq!(candidate_tier(501, 0, true, true), Some(Tier::Protected));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn an_extended_acl_disqualifies_a_mode_safe_user_directory() {
+    let rig = Rig::new();
+    let result = std::process::Command::new("/bin/chmod")
+        .args(["+a", "everyone allow add_file"])
+        .arg(&rig.first)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{:?}", result);
+    assert_eq!(fs::metadata(&rig.first).unwrap().mode() & 0o022, 0);
+    let found = rig.run(&[&rig.first, &rig.second], true, false).unwrap();
+    assert_eq!(found.directory_path(), rig.second);
+}
+
+#[test]
+fn a_prior_command_that_cannot_be_replaced_prevents_a_shadowed_plan() {
+    let rig = Rig::new();
+    symlink(&rig.previous, rig.first.join("cys")).unwrap();
+    let second_inode = fs::metadata(&rig.second).unwrap().ino();
+    let executable =
+        VerifiedExecutable::from_open_file(&rig.current, &File::open(&rig.current).unwrap())
+            .unwrap();
+    let search = std::env::join_paths([&rig.first, &rig.second]).unwrap();
+    let result = plan(
+        Request {
+            search: &search,
+            executable: &executable,
+            prior_installer_targets: std::slice::from_ref(&rig.previous),
+            protected_authorized: false,
+        },
+        |dir| dir.metadata().unwrap().ino() == second_inode,
+    );
+    assert!(matches!(result, Err(Refusal::NoEligibleDirectory)));
 }
