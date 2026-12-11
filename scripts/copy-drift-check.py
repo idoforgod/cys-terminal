@@ -308,6 +308,27 @@ def here_blob_sha(repo, ref, path, ref_source, cwd=None):
     raise ValueError("알 수 없는 --ref-source: %r (허용 %s)" % (ref_source, REF_SOURCES))
 
 
+def compare_paths(paths, read_here, read_baseline, subject="tag"):
+    tally = {"OK": 0, "DRIFT": 0, "UNMEASURED": 0}
+    rows = []
+    for index, path in enumerate(paths, 1):
+        here, here_why = read_here(path)
+        there, there_why = read_baseline(path)
+        verdict, why = classify(here, here_why, there, there_why)
+        tally[verdict] += 1
+        rows.append({"path": path, "verdict": verdict, "here": here, "baseline": there, "why": why})
+        mark = {"OK": "일치", "DRIFT": "⛔드리프트", "UNMEASURED": "⛔측정 불능"}[verdict]
+        print("  [%d/%d] %-52s %s" % (index, len(paths), path, mark))
+        print("          이쪽=%s 저쪽=%s%s"
+              % (here[:12] if here else "(없음)", there[:12] if there else "(없음)",
+                 "  — " + why if why else ""))
+        if verdict == "DRIFT":
+            print("::error::사본 드리프트 — %s: %s=%s main=%s" % (path, subject, here, there))
+        elif verdict == "UNMEASURED":
+            print("::error::측정 불능은 통과가 아니다 — %s: %s" % (path, why))
+    return tally, rows
+
+
 def run(repo, ref, baseline, paths, check_policy, cwd=None, ref_source="git",
         policy_mode="fatal", environment=ENVIRONMENT_NAME):
     print("=== 사본 드리프트 게이트 (copy-drift-check) ===")
@@ -324,23 +345,11 @@ def run(repo, ref, baseline, paths, check_policy, cwd=None, ref_source="git",
         print("발화 ref        : ref_type=%s ref_name=%s"
               % (os.environ.get("GITHUB_REF_TYPE"), os.environ.get("GITHUB_REF_NAME")))
 
-    tally = {"OK": 0, "DRIFT": 0, "UNMEASURED": 0}
-    rows = []
-    for index, path in enumerate(paths, 1):
-        here, here_why = here_blob_sha(repo, ref, path, ref_source, cwd=cwd)
-        there, there_why = remote_blob_sha(repo, path, baseline)
-        verdict, why = classify(here, here_why, there, there_why)
-        tally[verdict] += 1
-        rows.append({"path": path, "verdict": verdict, "here": here, "baseline": there, "why": why})
-        mark = {"OK": "일치", "DRIFT": "⛔드리프트", "UNMEASURED": "⛔측정 불능"}[verdict]
-        print("  [%d/%d] %-52s %s" % (index, len(paths), path, mark))
-        print("          이쪽=%s 저쪽=%s%s"
-              % (here[:12] if here else "(없음)", there[:12] if there else "(없음)",
-                 "  — " + why if why else ""))
-        if verdict == "DRIFT":
-            print("::error::사본 드리프트 — %s: tag=%s main=%s" % (path, here, there))
-        elif verdict == "UNMEASURED":
-            print("::error::측정 불능은 통과가 아니다 — %s: %s" % (path, why))
+    tally, rows = compare_paths(
+        paths,
+        lambda path: here_blob_sha(repo, ref, path, ref_source, cwd=cwd),
+        lambda path: remote_blob_sha(repo, path, baseline),
+    )
 
     policy_verdict = "SKIPPED"
     policy_why = ""
@@ -388,6 +397,113 @@ def run(repo, ref, baseline, paths, check_policy, cwd=None, ref_source="git",
     print("✅ 사본 일치 %d 중 %d · 허용 ref 단언 %s(%s)"
           % (len(paths), tally["OK"], policy_verdict, policy_mode if check_policy else "skipped"))
     return 0, rows
+
+
+def full_sha(value):
+    return isinstance(value, str) and SHA_RE.fullmatch(value) is not None
+
+
+def candidate_entries(ref):
+    """Read locally present candidate objects without replacements or promisor downloads."""
+    env = dict(os.environ, GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="")
+
+    def git(*args, stdin=None):
+        proc = subprocess.run(
+            ["git", "--no-replace-objects", *args], input=stdin,
+            capture_output=True, text=True, timeout=30, env=env,
+        )
+        if proc.returncode:
+            raise ValueError("candidate UNMEASURED: git %s failed (rc=%d): %s"
+                             % (args[0], proc.returncode, proc.stderr.strip()))
+        return proc.stdout
+
+    if git("rev-parse", "--verify", ref + "^{commit}").strip() != ref:
+        raise ValueError("candidate must name a commit directly: %s" % ref)
+    entries = {}
+    for row in git("ls-tree", "-z", ref, "--", *WATCHED_PATHS).split("\0"):
+        if row:
+            fields, path = row.split("\t", 1)
+            entries[path] = tuple(fields.split())
+    blobs = sorted({sha for mode, kind, sha in entries.values()
+                    if mode in ("100644", "100755") and kind == "blob" and full_sha(sha)})
+    if blobs:
+        observed = git("cat-file", "--batch-check=%(objectname) %(objecttype)",
+                       stdin="".join(sha + "\n" for sha in blobs)).splitlines()
+        if observed != [sha + " blob" for sha in blobs]:
+            raise ValueError("candidate UNMEASURED: a watched blob is missing locally or is not a blob")
+    return entries
+
+
+def main_snapshot(repo):
+    status, payload, detail = api_get("/repos/%s/branches/main" % repo)
+    if status != 200:
+        raise ValueError("remote main lookup failed (HTTP %s): %s" % (status, detail))
+    try:
+        commit = payload["commit"]
+        commit_sha, tree_sha = commit["sha"], commit["commit"]["tree"]["sha"]
+    except (KeyError, TypeError):
+        raise ValueError("remote main response is missing its commit or tree SHA") from None
+    if payload.get("name") != "main" or not full_sha(commit_sha) or not full_sha(tree_sha):
+        raise ValueError("remote main response has invalid branch or SHA data")
+    return commit_sha, tree_sha
+
+
+def main_entries(repo, tree_sha):
+    status, payload, detail = api_get("/repos/%s/git/trees/%s?recursive=1" % (repo, tree_sha))
+    if status != 200:
+        raise ValueError("remote main tree lookup failed (HTTP %s): %s" % (status, detail))
+    if (not isinstance(payload, dict) or payload.get("sha") != tree_sha
+            or payload.get("truncated") is not False or not isinstance(payload.get("tree"), list)):
+        raise ValueError("remote main tree is mismatched, incomplete or malformed")
+    entries = {}
+    for entry in payload["tree"]:
+        if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
+            raise ValueError("remote main tree contains an invalid entry")
+        path = entry["path"]
+        if path in WATCHED_PATHS:
+            if path in entries:
+                raise ValueError("duplicate entry in remote main tree: %s" % path)
+            entries[path] = entry.get("mode"), entry.get("type"), entry.get("sha")
+    return entries
+
+
+def regular_blob(entries, path):
+    if path not in entries:
+        return None, "path is missing"
+    mode, kind, sha = entries[path]
+    if mode not in ("100644", "100755") or kind != "blob" or not full_sha(sha):
+        return None, "expected a regular Git blob with a valid SHA"
+    return sha, ""
+
+
+def pre_tag(repo, ref):
+    report = {"exit": 1, "candidate": ref, "main": None, "tree": None, "main_after": None, "rows": []}
+    print("=== pre-tag release sync: %s ===" % repo)
+    print("candidate commit: %s" % ref)
+    try:
+        if not WATCHED_PATHS:
+            raise ValueError("no watched paths configured")
+        local = candidate_entries(ref)
+        commit, tree = main_snapshot(repo)
+        report.update(main=commit, tree=tree)
+        print("main commit: %s (tree %s)" % (commit, tree))
+        remote = main_entries(repo, tree)
+        tally, report["rows"] = compare_paths(
+            WATCHED_PATHS, lambda path: regular_blob(local, path), lambda path: regular_blob(remote, path),
+            subject="candidate",
+        )
+        # A second branch read can invalidate the result. It never supplies comparison inputs.
+        after_commit, after_tree = main_snapshot(repo)
+        report["main_after"] = after_commit
+        if (after_commit, after_tree) != (commit, tree):
+            raise ValueError("remote main changed during the check: %s (%s) -> %s (%s)"
+                             % (commit, tree, after_commit, after_tree))
+        report["exit"] = int(tally["OK"] != len(WATCHED_PATHS))
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        report["error"] = str(exc)
+        print("::error::pre-tag release sync: %s" % exc)
+    print("pre-tag release sync: %s (exit %d)" % ("FAIL" if report["exit"] else "PASS", report["exit"]))
+    return report
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -544,6 +660,7 @@ def main():
     parser = argparse.ArgumentParser(
         description="main 사본과 발행 가능한 ref 의 사본이 같은지 본다(내용주소 비교 · fail-closed)")
     parser.add_argument("--repo", default=REPO_DEFAULT, help="owner/name (기본 %s)" % REPO_DEFAULT)
+    parser.add_argument("--pre-tag", action="store_true", help="compare --ref <full commit SHA> to a pinned main tree")
     parser.add_argument("--ref", default="HEAD", help="이쪽 ref — 비교 대상(기본 HEAD)")
     parser.add_argument("--baseline", default=BASELINE_DEFAULT,
                         help="저쪽 ref — 기준선(기본 %s)" % BASELINE_DEFAULT)
@@ -564,17 +681,26 @@ def main():
                         help="합성 픽스처로 게이트 자신을 시험한다(네트워크 불요)")
     args = parser.parse_args()
 
-    if args.self_test:
+    if args.pre_tag:
+        if not full_sha(args.ref):
+            parser.error("--pre-tag requires --ref <full commit SHA>")
+        if (args.path is not None or args.baseline != BASELINE_DEFAULT or args.ref_source != "git"
+                or args.no_policy or args.policy_mode != "fatal" or args.environment != ENVIRONMENT_NAME
+                or args.self_test):
+            parser.error("--pre-tag uses all watched paths, local candidate and remote main, without policy options")
+        report = pre_tag(args.repo, args.ref)
+    elif args.self_test:
         return self_test()
-
-    paths = args.path if args.path else WATCHED_PATHS
-    code, rows = run(args.repo, args.ref, args.baseline, paths, not args.no_policy,
-                     ref_source=args.ref_source, policy_mode=args.policy_mode,
-                     environment=args.environment)
+    else:
+        paths = args.path if args.path else WATCHED_PATHS
+        code, rows = run(args.repo, args.ref, args.baseline, paths, not args.no_policy,
+                         ref_source=args.ref_source, policy_mode=args.policy_mode,
+                         environment=args.environment)
+        report = {"exit": code, "rows": rows}
     if args.json_out:
         with open(args.json_out, "w", encoding="utf-8") as handle:
-            json.dump({"exit": code, "rows": rows}, handle, ensure_ascii=False, indent=2)
-    return code
+            json.dump(report, handle, ensure_ascii=False, indent=2)
+    return report["exit"]
 
 
 if __name__ == "__main__":
