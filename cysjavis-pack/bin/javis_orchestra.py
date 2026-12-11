@@ -1481,12 +1481,13 @@ def ack_gate_precheck(cmd_label):
     ]
 
 
-def _request_signature(task, scope):
-    """Hash the task and scope using the same text representation as the printed frame."""
+def _signed_request(header, body, *address):
+    """Sign the complete request with the effective stdout encoding policy."""
     encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
     errors = getattr(sys.stdout, "errors", None) or "replace"
-    payload = ("%s\0%s" % (task, scope)).encode(encoding, errors)
-    return hashlib.sha256(payload).hexdigest()[:8]
+    payload = "\0".join((header, *address, body)).encode(encoding, errors)
+    signature = hashlib.sha256(payload).hexdigest()[:8]
+    return (header % signature) + "\n" + body
 
 
 def cmd_review_prompt(args):
@@ -1515,8 +1516,6 @@ def cmd_review_prompt(args):
     if success is None:
         success, mfocus = resolve_manifest_phase(getattr(args, "manifest", None), getattr(args, "phase", None))
     lines = []
-    req_sig = _request_signature(args.task, args.scope)
-    lines.append("[Review-request %s — strict constraints, specified scope only]" % req_sig)
     lines.append("Review scope (this file/scope only; no wandering into unrelated files or any repo): %s" % args.scope)
     lines.append("Task: %s" % args.task)
     # 평가 기준 양방향(영상 N3 — "구현할 때도 먹이고 리뷰할 때도 똑같이 먹임"): success가 있으면
@@ -1621,7 +1620,7 @@ def cmd_review_prompt(args):
                  % (os.path.join(pack_dir(), "bin", "javis_review_send.py"), _to))
     lines.append("Receiver side: on a one-line pointer (`[review-request <id>] …`), read that file, write the **acknowledgement (ack) file first**, "
                  "then review.")
-    print("\n".join(lines))
+    print(_signed_request("[Review-request %s — strict constraints, specified scope only]", "\n".join(lines)))
     return 0
 
 
@@ -2012,7 +2011,7 @@ def _todo_lines_recipient(lines, recipient):
                      "추측하지 말고 파일을 만들지 말고 master 에 보고하라 — 이 티켓은 경로 없이 진행하는 것을 "
                      "허락하지 않는다." % (ref, why))
 
-def build_task_ticket(task, scope, success, to_role, rules, output_format=None, prereq_block="", dont=None, tier_hint=None, probes=None, task_id=None, liveness_note=None, recipient=None, inputs=None, check=None, evidence=None, stops_at=None, result_to=None, waits_for_owner=None):
+def build_task_ticket(task, scope, success, to_role, rules, output_format=None, prereq_block="", dont=None, tier_hint=None, probes=None, task_id=None, liveness_note=None, recipient=None, inputs=None, check=None, evidence=None, stops_at=None, result_to=None, waits_for_owner=None, *, trailing_lines=()):
     """위임 티켓 본문 생성. rules는 필수 — 호출자가 추출 성패를 알고 명시 주입한다
     (기본값 경유의 무경고 폴백 경로 제거 · self-test는 rules 주입으로 밀폐 검증).
     tier_hint(R2 1단계): 권장 실행 등급 정보 1줄(강제 아님·None이면 라인 부재 → byte-identical).
@@ -2032,8 +2031,6 @@ def build_task_ticket(task, scope, success, to_role, rules, output_format=None, 
     값이 있을 때만 한 줄씩 싣고 끝 개행·공백은 뗀다. None·빈 값·공백뿐인 값이면 라인 부재 → byte-identical."""
     bullets = rules
     lines = []
-    req_sig = _request_signature(task, scope)
-    lines.append("[Task delegation %s — includes the four absolute-emphasis rules · work management anchor]" % req_sig)
     if liveness_note:
         lines.append("⚠ %s" % liveness_note)
     lines.append("Task: %s" % task)
@@ -2112,7 +2109,12 @@ def build_task_ticket(task, scope, success, to_role, rules, output_format=None, 
     if prereq_block:
         lines.append("")
         lines.append(prereq_block)
-    return "\n".join(lines)
+    lines.extend(trailing_lines)
+    addressed = recipient or {}
+    return _signed_request(
+        "[Task delegation %s — includes the four absolute-emphasis rules · work management anchor]",
+        "\n".join(lines), str(to_role), str(addressed.get("surface") or ""), str(addressed.get("role") or ""),
+    )
 
 
 # ── 0.15.0 「스스로 해결」 track T7b — 작업 배정 관문(RULINGS I1 · I7 · I8 · Q4 · K6 · HH7) ──
@@ -2612,9 +2614,10 @@ def cmd_task_prompt(args):
                                tier_hint=getattr(args, "tier", None),
                                probes=_split_csv(getattr(args, "probes", None)),
                                task_id=task_id, liveness_note=liveness_note, recipient=recipient,
+                               trailing_lines=extra,
                                **{k: getattr(args, k, None) for k in ("inputs", "check", "evidence", "stops_at",
                                                                      "result_to", "waits_for_owner")})
-    print(ticket if not extra else ticket + "\n" + "\n".join(extra))
+    print(ticket)
     return 0
 
 
@@ -5542,7 +5545,7 @@ def cmd_self_test(args):
         for mark in RULE_MARKERS:
             assert mark in fb, "FALLBACK_RULES에 마커 '%s' 누락" % mark
         # --success 생략 시 성공 기준 라인이 사라진다(빈 값 주입 금지)
-        assert "성공 기준" not in build_task_ticket("T", "S", None, "worker",
+        assert "Success criteria" not in build_task_ticket("T", "S", None, "worker",
                                                   rules=FALLBACK_RULES), \
             "success 미지정인데 성공 기준 라인 존재"
         # todo 파일명은 역할명 대문자 변환(reviewer-gemini → REVIEWER_GEMINI_TODO.md)
@@ -5590,7 +5593,7 @@ def cmd_self_test(args):
                                     recipient={"surface": 7, "role": _role})
             _tl = _tk.splitlines()
             _s = [k for k, ln in enumerate(_tl) if ln.startswith("todo 영속:")]
-            _e = [k for k, ln in enumerate(_tl) if ln.startswith(("보고 채널:", "Reporting channel:"))]
+            _e = [k for k, ln in enumerate(_tl) if ln.startswith("Reporting channel:")]
             assert len(_s) == 1 and len(_e) == 1 and _e[0] > _s[0], "todo 블록 경계 오류(%s)" % _role
             _blk = "\n".join(_tl[_s[0]:_e[0]])
             _main = "\n".join(ln for ln in _tl[_s[0]:_e[0]] if not ln.startswith("todo 우회"))
@@ -6041,7 +6044,7 @@ def cmd_self_test(args):
         # do/don't 무접촉 필드(C3) — dont=None byte-identical 회귀 + 주입·위치 실증
         _tn = build_task_ticket("T", "S", "C", "worker", FALLBACK_RULES)
         assert _tn == _t1, "dont 기본값(None)이 기존 티켓을 변형(byte-identical 깨짐)"
-        assert "무접촉" not in _tn, "dont 미지정 시 무접촉 라인 누출"
+        assert "Do not touch" not in _tn, "dont 미지정 시 무접촉 라인 누출"
         _td = build_task_ticket("T", "S", "C", "worker", FALLBACK_RULES, dont="ZZZ-DONT-MARK")
         assert "Do not touch" in _td and "ZZZ-DONT-MARK" in _td, "--dont 무접촉 라인 미주입"
         assert _td.index("Do not touch (never") > _td.index("Scope (this file"), "무접촉 라인이 범위 앞에 옴"
