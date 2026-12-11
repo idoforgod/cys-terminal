@@ -8597,3 +8597,7 @@ mod job_name_binding_tests;
 // ★0.15.3 ROTATE-STALE-ROLE — seat identity scrub pins (test-only module).
 #[cfg(test)]
 mod seat_identity_scrub_tests;
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[path = "cli_path_bridge/tests.rs"]
+mod cli_path_bridge_tests;
