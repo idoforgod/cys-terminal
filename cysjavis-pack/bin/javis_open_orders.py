@@ -902,9 +902,15 @@ def verify_chain(pack):
                     return False, "LOSS: events.head records history but events.jsonl has no events"
             return True, "no events" if raw_all is None else "0 events, chain intact"
         if not raw_all.endswith(b"\n"):
-            if events_changed(raw_all):
+            raw_head = read_optional(head_path)
+            if boundary_changed(raw_all, raw_head):
                 return False, retry
-            return False, "events.jsonl damaged: final record is missing terminating LF"
+            if raw_head is not None:
+                tail = raw_all[raw_all.rfind(b"\n") + 1:]
+                if raw_head.strip() == hashlib.sha256(tail).hexdigest().encode("ascii"):
+                    return False, "events.jsonl damaged: final record is missing terminating LF"
+            return False, ("events.jsonl unconfirmed: final record is missing terminating LF. "
+                           "Please retry after the writer finishes.")
 
         prev = GENESIS
         n = 0
