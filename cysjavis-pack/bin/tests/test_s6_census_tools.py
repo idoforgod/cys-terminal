@@ -241,6 +241,25 @@ class CensusTests(unittest.TestCase):
         self.assertEqual(result["incomplete_attempts"], [1])
         self.assertEqual(result["unknown_attempt_rows"], 1)
 
+    def test_w2_held_volume_sample_is_never_a_grant(self):
+        stat = os.stat(self.root)
+        command = ("cargo_floor_gate", "--directory", self.root)
+        observed = self.tool(*command, "--minimum-bytes", "0")
+        self.assertEqual(observed["outcome"], "MEASURED")
+        self.assertEqual(observed["device"], stat.st_dev)
+        self.assertEqual(observed["comparison"], "AT_OR_ABOVE")
+        self.assertGreaterEqual(observed["available_bytes"], 0)
+        self.assertFalse(observed["admission"])
+        below = self.tool(*command, "--minimum-bytes", str(2**63 - 1))
+        self.assertEqual(below["comparison"], "BELOW")
+        self.assertFalse(below["admission"])
+
+    def test_w2_linked_path_is_unconfirmed(self):
+        link = self.root / "alias"
+        link.symlink_to(self.root)
+        result = self.tool("cargo_floor_gate", "--directory", link, "--minimum-bytes", "0", rc=2)
+        self.assertEqual(result["outcome"], "UNCONFIRMED")
+
 
 if __name__ == "__main__":
     unittest.main()
