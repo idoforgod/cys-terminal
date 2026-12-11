@@ -88,13 +88,15 @@ class CensusCLI(unittest.TestCase):
         for name, expected in LIMITS.items():
             self.assertEqual(output["limits"][name], expected, output)
 
-    def run_census(self, *paths, export=False):
+    def run_census(self, *paths, export=False, counts_only=False):
         self.assertTrue(CLI.is_file(), "standalone redirect census command has not been added")
         before = {path: digest(path.read_bytes()) for path in paths}
         argv = [sys.executable, "-I", "-B", "-c", NO_EXEC, str(CLI),
                 "--lane", LANE, "--from", START, "--until", END]
         for path in paths:
             argv += ["--transcript", str(path)]
+        if counts_only:
+            argv.append("--counts-only")
         if export:
             argv += ["--export", str(self.output)]
         process = subprocess.run(argv, cwd=self.root, env=self.env, capture_output=True,
@@ -107,7 +109,10 @@ class CensusCLI(unittest.TestCase):
         if export:
             exported = json.loads(self.output.read_bytes())
             self.limits(exported)
-            for section in ("limits", "counts", "observations", "unknown", "exclusions"):
+            sections = ("limits", "counts", "exclusions") if counts_only else (
+                "limits", "counts", "observations", "unknown", "exclusions",
+            )
+            for section in sections:
                 self.assertEqual(exported[section], result[section], section)
         return result
 
@@ -247,6 +252,68 @@ class CensusCLI(unittest.TestCase):
         result = self.run_census(path)
         self.counters(result)
         self.assertEqual(result["exclusions"], {"oversized_command": 1})
+
+    def test_directory_qualified_null_spellings_are_unknown_before_normalization(self):
+        path = self.transcript(
+            "directory-targets.jsonl",
+            entry("trailing-slash", "printf sample >/dev/null/"),
+            entry("terminal-dot", "printf sample >/dev/null/."),
+            entry("interior-dot", "printf sample >/dev/./null"),
+        )
+        result = self.run_census(path)
+        self.counters(result, observations=1, unknown=2)
+        self.assertEqual([item["tool_use_id"] for item in result["observations"]], ["interior-dot"])
+        self.assertEqual({item["tool_use_id"] for item in result["unknown"]},
+                         {"trailing-slash", "terminal-dot"})
+
+    def test_unknown_share_uses_calls_not_redirect_nodes_in_every_output(self):
+        path = self.transcript(
+            "coverage.jsonl",
+            entry("two-nodes", "printf sample >/dev/null 2>/dev/null"),
+            entry("no-node", "printf sample"),
+            entry("unknown", 'printf sample >"$target"'),
+        )
+        for counts_only in (False, True):
+            with self.subTest(counts_only=counts_only):
+                self.output = self.root / f"coverage-{counts_only}.json"
+                result = self.run_census(path, export=True, counts_only=counts_only)
+                self.assertEqual(result["counts"]["candidate_redirects"], 2)
+                self.assertEqual(result["counts"].get("observed_calls"), 1)
+                self.assertEqual(result["counts"]["no_candidate_calls"], 1)
+                self.assertEqual(result["counts"]["unknown_calls"], 1)
+                coverage = {"eligible_calls": 3, "unknown_calls": 1, "unknown_share": 1 / 3}
+                self.assertEqual(result.get("coverage"), coverage)
+                self.assertEqual(json.loads(self.output.read_bytes()).get("coverage"), coverage)
+                if counts_only:
+                    self.assertFalse({"observations", "unknown", "conflicts"} & result.keys())
+
+    def test_zero_observation_and_empty_populations_publish_coverage(self):
+        mixed = self.transcript("zero.jsonl", entry("none", "printf sample"),
+                                entry("unknown", 'printf "%s" "$value"'))
+        empty = self.transcript("empty.jsonl")
+        for label, path, expected in (
+            ("zero-observations", mixed, {"eligible_calls": 2, "unknown_calls": 1, "unknown_share": 0.5}),
+            ("empty", empty, {"eligible_calls": 0, "unknown_calls": 0, "unknown_share": None}),
+        ):
+            with self.subTest(label=label):
+                self.output = self.root / (label + ".json")
+                result = self.run_census(path, export=True, counts_only=True)
+                self.assertEqual(result["counts"]["candidate_redirects"], 0)
+                self.assertEqual(result["counts"].get("observed_calls"), 0)
+                self.assertEqual(result.get("coverage"), expected)
+                self.assertEqual(json.loads(self.output.read_bytes()).get("coverage"), expected)
+
+    def test_probe_label_requires_the_approved_redirect_configuration(self):
+        path = self.transcript(
+            "probe-redirection.jsonl",
+            entry("single-stdout", "git rev-parse --verify -q HEAD >/dev/null"),
+            entry("additional-file", "git rev-parse --verify -q HEAD >/dev/null 2>scratch.txt"),
+            entry("extra-descriptor", "git rev-parse --verify -q HEAD 4>/dev/null"),
+        )
+        result = self.run_census(path)
+        self.counters(result, observations=3)
+        self.assertEqual([row["allow_entry_candidate"] for row in result["observations"]],
+                         [True, False, False])
 
     def test_input_commands_are_data_even_if_they_could_create_a_file(self):
         marker = self.root / "must-not-be-created"
