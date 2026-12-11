@@ -142,6 +142,12 @@ def signed_task_header(text):
     return bool(re.match(r"^\[Task delegation [0-9a-f]{8} — includes the four absolute-emphasis rules · work management anchor\]\n", text))
 
 
+def expected_signed_task(body, role="worker", surface="", recipient_role=""):
+    header = "[Task delegation %s — includes the four absolute-emphasis rules · work management anchor]"
+    payload = "\0".join((header, role, surface, recipient_role, body)).encode("utf-8")
+    return (header % hashlib.sha256(payload).hexdigest()[:8]) + "\n" + body
+
+
 def golden_mismatch(actual, expected):
     """첫 불일치 바이트 오프셋 — 같으면 None. 길이만 다르면 짧은 쪽 길이."""
     if actual == expected:
@@ -166,12 +172,11 @@ else:
             # U9 영문 골든(새 이름 · 구 픽스처는 이력으로 남는다): 헤더·라벨·보고·증거 줄은 영문, todo 세 줄은 구 바이트 그대로.
             with open(os.path.join(SELF, "fixtures", NEW_GOLDEN[role]), "rb") as f:
                 new_exp = f.read()
-            # The historical English fixture pins the body; the new header signs that body.
-            body, expected_body = cur.partition(b"\n")[2], new_exp.partition(b"\n")[2]
-            off = golden_mismatch(body, expected_body)
+            # The historical English fixture pins the body; derive its current signature independently.
+            expected = expected_signed_task(new_exp.decode("utf-8").partition("\n")[2], role).encode("utf-8")
+            off = golden_mismatch(cur, expected)
             check("N2 signed English ticket keeps the golden body (%s)" % role,
-                  off is None and signed_task_header(cur.decode("utf-8")),
-                  "body offset=%s header=%r" % (off, cur.splitlines()[0]))
+                  off is None, "offset=%s header=%r" % (off, cur.splitlines()[0]))
             for pos in (0, len(exp) // 2, len(exp) - 1):
                 bad = bytearray(exp)
                 bad[pos] ^= 0x01
@@ -512,9 +517,14 @@ OLD_PARAMS = ["task", "scope", "success", "to_role", "rules", "output_format", "
 NEW_PARAMS = [k for k, _f, _h in GUIDE]
 
 
-def added_lines(base, new):
-    """new 가 base 에 줄을 끼워 넣기만 한 것이면 끼운 줄 목록, 아니면 None(바뀌거나 사라진 줄이 있다)."""
-    b, n = base.split("\n"), new.split("\n")
+def added_lines(base, new, *, address=("worker", "", ""), printed=False):
+    """Validate both signatures and return added body lines, or reject altered/removed lines."""
+    if printed:
+        base, new = base.removesuffix("\n"), new.removesuffix("\n")
+    base_body, new_body = base.partition("\n")[2], new.partition("\n")[2]
+    if base != expected_signed_task(base_body, *address) or new != expected_signed_task(new_body, *address):
+        return None
+    b, n = base_body.split("\n"), new_body.split("\n")
     out, i = [], 0
     for ln in n:
         if i < len(b) and ln == b[i]:
@@ -536,7 +546,8 @@ for key, _flag, label in GUIDE:
     check("G1 %s 줄은 4규칙 블록보다 앞(작업 설명 부)" % key, 0 < at < rules_at - 1, "at=%s rules=%s" % (at, rules_at))
     rcp = {"surface": 7, "role": "worker"}
     check("G1 %s — --surface 형식 티켓에서도 그 줄 하나만" % key,
-          added_lines(ticket("worker", recipient=rcp), ticket("worker", recipient=rcp, **{key: value}))
+          added_lines(ticket("worker", recipient=rcp), ticket("worker", recipient=rcp, **{key: value}),
+                      address=("worker", "7", "worker"))
           == [label + value])
 
 all_kw = {k: "V-" + k for k in NEW_PARAMS}
@@ -563,20 +574,22 @@ check("G4 플래그 없는 티켓은 개행으로 끝나지 않는다(종전 그
 
 # G5 — 인자 순서: 새 인자는 맨 뒤에만 붙는다(종전 위치 인자 호출이 같은 티켓을 낸다)
 import inspect  # noqa: E402
-params = list(inspect.signature(orch.build_task_ticket).parameters)
-check("G5 종전 인자 13개의 순서 그대로 · 새 인자는 그 뒤", params == OLD_PARAMS + NEW_PARAMS, repr(params))
+params = inspect.signature(orch.build_task_ticket).parameters
+check("G5 종전 인자 순서 그대로 · extra lines는 keyword-only",
+      list(params) == OLD_PARAMS + NEW_PARAMS + ["trailing_lines"]
+      and params["trailing_lines"].kind == inspect.Parameter.KEYWORD_ONLY, repr(params))
 old_values = ["T", "S", "C", "worker", orch.FALLBACK_RULES, "F", "P-BLOCK", "D", "heavy", ["submit"], "t-1", "L",
               {"surface": 7, "role": "worker"}]
 check("G5 종전 위치 인자 전부 = 이름 인자 호출과 같은 티켓(새 줄 0)",
       orch.build_task_ticket(*old_values) == orch.build_task_ticket(**dict(zip(OLD_PARAMS, old_values)))
       and not any(h in orch.build_task_ticket(*old_values) for _k, _f, h in GUIDE))
 
-# G6 — 새 인자를 None·빈 값으로 넘겨도 0.14.55 골든 바이트 그대로
+# G6 — blank optional fields keep the complete signed frame from the historical body.
 if os.sep == "/":
     with pack_env(GOLDEN_PACK), mock.patch("time.strftime", side_effect=_fixed_date):
         for role, fname in NEW_GOLDEN.items():
             with open(os.path.join(SELF, "fixtures", fname), "rb") as f:
-                exp = f.read()
+                exp = expected_signed_task(f.read().decode("utf-8").partition("\n")[2], role).encode("utf-8")
             for blank in (None, ""):
                 try:
                     cur = orch.build_task_ticket("T-PIN", "S-PIN", "C-PIN", role, rules=orch.FALLBACK_RULES,
@@ -598,13 +611,14 @@ pairs = [[flag, "V-" + key] for key, flag, _h in GUIDE]
 c_fwd = run_cli(*[a for p in pairs for a in p])
 c_rev = run_cli(*[a for p in reversed(pairs) for a in p])
 check("G7 CLI 여섯 플래그 → 여섯 줄만 늘어난다",
-      c_base.returncode == 0 and c_fwd.returncode == 0 and added_lines(c_base.stdout, c_fwd.stdout) == want_all,
+      c_base.returncode == 0 and c_fwd.returncode == 0
+      and added_lines(c_base.stdout, c_fwd.stdout, printed=True) == want_all,
       "rc=%s se=%r" % (c_fwd.returncode, c_fwd.stderr[-200:]))
 check("G7 CLI 플래그 순서를 바꿔도 stdout 바이트 동일", c_rev.returncode == 0 and c_rev.stdout == c_fwd.stdout)
 for key, flag, label in GUIDE:
     one = run_cli(flag, "V-" + key)
     check("G7 CLI %s 하나 → 그 줄 하나만" % flag,
-          one.returncode == 0 and added_lines(c_base.stdout, one.stdout) == [label + "V-" + key],
+          one.returncode == 0 and added_lines(c_base.stdout, one.stdout, printed=True) == [label + "V-" + key],
           "rc=%s se=%r" % (one.returncode, one.stderr[-160:]))
     for blank in ("", "  ", "\n"):
         empty = run_cli(flag, blank)
