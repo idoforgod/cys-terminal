@@ -1430,19 +1430,19 @@ def ensure_verdict_dir(vp, create=True):
     돌리므로 쓰기를 하지 않는다)."""
     d = os.path.dirname(vp)
     if os.path.isdir(d):
-        return "exists", "폴더가 이미 있다"
+        return "exists", "the folder already exists"
     if not create:
-        return "absent", "폴더가 아직 없다(%s)" % d
+        return "absent", "the folder does not exist yet (%s)" % d
     pack = os.path.dirname(os.path.dirname(d))
     if not os.path.isdir(pack):
-        return "failed", "팩 디렉터리가 없다(%s) — 만들지 않았다" % pack
+        return "failed", "the pack directory does not exist (%s) — not created" % pack
     try:
         os.makedirs(d, exist_ok=True)
     except OSError as e:
         return "failed", "%s: %s" % (type(e).__name__, e)
     if not os.path.isdir(d):
-        return "failed", "만든 뒤에도 폴더가 아니다(%s)" % d
-    return "created", "폴더를 만들었다"
+        return "failed", "still not a folder after creation (%s)" % d
+    return "created", "the folder was created"
 
 
 def ack_gate_precheck(cmd_label):
@@ -1481,6 +1481,14 @@ def ack_gate_precheck(cmd_label):
     ]
 
 
+def _request_signature(task, scope):
+    """Hash the task and scope using the same text representation as the printed frame."""
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    errors = getattr(sys.stdout, "errors", None) or "replace"
+    payload = ("%s\0%s" % (task, scope)).encode(encoding, errors)
+    return hashlib.sha256(payload).hexdigest()[:8]
+
+
 def cmd_review_prompt(args):
     # ★(부트 v2 §2-9 · A1-5) ACK 사전검사 — **의뢰문을 내기 전에** 막는다. stdout 은 리뷰어에게
     #   그대로 먹이는 프롬프트라 진단 한 줄도 섞으면 안 된다(고지는 stderr).
@@ -1507,18 +1515,19 @@ def cmd_review_prompt(args):
     if success is None:
         success, mfocus = resolve_manifest_phase(getattr(args, "manifest", None), getattr(args, "phase", None))
     lines = []
-    lines.append("[리뷰 의뢰 — 엄격 제약 준수 · 지정 범위만]")
-    lines.append("검토 범위(이 파일/범위만, 무관 파일·repo 배회 금지): %s" % args.scope)
-    lines.append("과업: %s" % args.task)
+    req_sig = _request_signature(args.task, args.scope)
+    lines.append("[Review-request %s — strict constraints, specified scope only]" % req_sig)
+    lines.append("Review scope (this file/scope only; no wandering into unrelated files or any repo): %s" % args.scope)
+    lines.append("Task: %s" % args.task)
     # 평가 기준 양방향(영상 N3 — "구현할 때도 먹이고 리뷰할 때도 똑같이 먹임"): success가 있으면
     # 구현 위임(task-prompt --success)과 동일한 기준을 리뷰어에게도 투입한다. 없으면 라인 생략
     # (회귀 0 — 기존 출력 바이트 동일).
     if success:
-        lines.append("평가 기준(구현 위임과 동일 기준 — 이 기준 대비 채점하라): %s" % success)
+        lines.append("Evaluation criteria (same as the implementation delegation — grade against these): %s" % success)
     if mfocus:
-        lines.append("리뷰 초점(매니페스트 review_focus): %s" % ", ".join(mfocus))
+        lines.append("Review focus (manifest review_focus): %s" % ", ".join(mfocus))
     lines.append("")
-    lines.append("엄격 제약 (REVIEWER_DIRECTIVE §2 — 위반 금지):")
+    lines.append("Strict constraints (REVIEWER_DIRECTIVE §2 — no violation):")
     lines.extend("  " + b for b in bullets)
     # T1(attention-p0 · 2026-07-13): 기각 재주입(P0-1) + 불변식 주입(P0-3).
     # 소스 부재 시 아무것도 덧붙이지 않는다(기존 출력 바이트 동일 = 회귀 0 관례).
@@ -1530,38 +1539,34 @@ def cmd_review_prompt(args):
     if _rej:
         lines.append("")
         if _role == "reviewer2":
-            lines.append("과거 기각 이력 (면역 아님 — 감사 자료: 기각 자체의 정당성까지 감사하라):")
+            lines.append("Past rejections (not immunity — audit material: audit the justification of each rejection itself):")
         else:
-            lines.append("이미 기각된 지적 (master 확정 기각만 면역 — 재제기하려면 당시 기각 근거를 반박하라):")
+            lines.append("Already rejected points (only a master-confirmed rejection is immune — to raise one again, rebut the basis of that rejection):")
         for _it in _rej:
-            _tag = "면역후보" if _it["immune"] else "참고(비면역 — 워커 자기기각은 면역 없음)"
+            _tag = "immunity candidate" if _it["immune"] else "reference (not immune — a worker's self-rejection is not immune)"
             lines.append("  - [%s · %s · %s] %s" % (_it["src"], _it["recorder"], _tag, _it["text"]))
-        lines.append("  (커버리지: handoff %d건 · 기각기록 %d건 · 주입 %d · 상한제외 %d)"
+        lines.append("  (coverage: handoffs %d · rejection records %d · injected %d · excluded by cap %d)"
                      % (_cov["files"], _cov["with_rejected"], _cov["kept"], _cov["dropped"]))
     _inv = load_invariants(os.path.join(_root, "_round", "INVARIANTS.md"))
     if _inv:
         lines.append("")
-        lines.append("프로젝트 불변식 (_round/INVARIANTS.md — 이와 충돌하는 지적은 불변식 반박 근거 필수. "
-                     "불변식 뒤에 숨는 무지적도 금지):")
+        lines.append("Project invariants (_round/INVARIANTS.md — a point that conflicts with one needs a rebuttal of the invariant; no silent no-point reply hiding behind an invariant):")
         lines.extend("  " + b for b in _inv)
     lines.append("")
-    lines.append("리뷰 형식: [문제점] [논쟁점] [다음 단계 조언] — 각 지적에 파일:라인 또는 구체 근거.")
+    lines.append("Review format: [problems] [points of contention] [next-step advice] — each point needs file:line or a concrete basis.")
     # 작업 지침 R5·R8: 요구마다 답하고, 정확성 빈틈만 보고하고, 같은 종류가 되풀이되면 방법을 바꾸게 한다.
-    lines.append("요구사항마다 '충족' 또는 '미충족'으로 답하고 근거를 붙인다. 요구사항은 위의 평가 기준이고, "
-                 "평가 기준이 없으면 과업에 적힌 내용이다.")
-    lines.append("지적은 정확성에 영향을 주는 빈틈(요구 미충족·틀린 결과·데이터 손실·보안 구멍·크래시)만 보고하고, "
-                 "문체·표현 지적은 하지 않는다.")
-    lines.append("빈틈이 없으면 없다고 답한다. 근거 없는 인상 평가나 칭찬만 적은 답은 리뷰가 아니다.")
-    lines.append("같은 종류의 지적이 라운드마다 되풀이되면 그 사실을 말하고, 패치를 하나 더 얹는 대신 접근 방식을 "
-                 "바꾸는 안을 낸다.")
+    lines.append("Answer each requirement with 'met' or 'unmet' and attach the basis. The requirements are the evaluation criteria above; if there are none, they are what the task states.")
+    lines.append("Report only gaps that affect correctness (unmet requirement, wrong result, data loss, security hole, crash); do not report style or wording points.")
+    lines.append("If there is no gap, say so. An answer that gives only impressions or praise without a basis is not a review.")
+    lines.append("If the same kind of point recurs every round, say so, and propose changing the approach instead of stacking one more patch.")
     # ★전환 게이트 §9-7-2 부수 2: 라운드 목표는 고정 향상률이 아니라 "잠근 합격 기준"이다
     # (운영계약 §7-1 통과 조건 · §7-6 고정 향상률 문구 전면 금지). 점수(0-100)는 §6-4가
     # 금지한다 — 평균·다수결 affordance 차단. 이 줄은 라운드 무관하게 항상 주입된다.
-    lines.append("통과 조건: **잠근 합격 기준의 미달 항목 0** — 점수(0-100)·고정 향상률 목표는 금지. "
-                 "판정은 verdict enum(ACCEPT|REVISE|BLOCK|ESCALATE) + evidence(file:line)로만 한다.")
+    lines.append("Pass condition: **zero items below the locked pass criteria** — no score (0-100) and no fixed improvement target. "
+                 "The verdict is only the verdict enum (ACCEPT|REVISE|BLOCK|ESCALATE) + evidence (file:line).")
     if rnd and rnd > 1:
-        lines.append("라운드 %d: 직전 지적이 해결됐는지 확인하고, 수정에서 새로 생긴 정확성 문제를 본다. "
-                     "이 라운드의 종결 조건도 위 통과 조건과 같다." % rnd)
+        lines.append("Round %d: check whether the previous points are resolved, and look for correctness problems the fix introduced. "
+                     "This round's closing condition is the same pass condition as above." % rnd)
     # ★A8(2026-09-04 CEO 지시 · dept-1 상신): verdict 의 **파일 정본화**를 의뢰문이 강제한다.
     #   round-log 가 리뷰어 행에 `--verdict-json <파일>` 을 요구하는 것과 짝이며, 좌석 큐·화면
     #   캡처만 남아 판정 근거가 휘발되는 경로를 닫는다. 평가자 표기는 `--reviewer`(gemini|codex)를
@@ -1570,52 +1575,52 @@ def cmd_review_prompt(args):
     _ev = getattr(args, "reviewer", None) or getattr(args, "reviewer_role", None) or "reviewer1"
     _vp = verdict_json_path(args.task, rnd, _ev)
     lines.append("")
-    lines.append("verdict 정본 저장(필수 — 이 경로에 JSON 파일로 저장하라):")
+    lines.append("Verdict file (required — save a JSON file at this path):")
     lines.append("  %s" % _vp)
     # ★0.15.0 T10: 폴더는 **이 도구가** 만든다(리뷰어 관문은 mkdir 을 거부한다 — H-12-N1-01).
     _vd_state, _vd_note = ensure_verdict_dir(_vp, getattr(args, "prepare_verdict_dir", False))
     if _vd_state in ("exists", "created"):
-        lines.append("  · 폴더는 준비돼 있다(이 의뢰문 도구가 만든다) — mkdir 하지 마라(리뷰어 관문은 "
-                     "mkdir 을 쓰기 명령으로 거부한다). 파일 쓰기 도구로 위 경로에 바로 저장하라.")
+        lines.append("  · The folder is ready (this request tool created it) — do not mkdir (the reviewer gate refuses mkdir as a write command). "
+                     "Save directly to the path above with the file-write tool.")
     else:
         if _vd_state == "failed":         # 관찰만 한 경우(absent · in-process)는 소음을 내지 않는다
             print("[review-prompt] 주의: verdict 폴더를 미리 준비하지 못했다 — %s. 리뷰어는 mkdir "
                   "을 할 수 없다: 이 폴더를 만든 뒤 의뢰하라(%s)" % (_vd_note, os.path.dirname(_vp)),
                   file=sys.stderr)
-        lines.append("  · ⚠ 폴더를 미리 준비하지 못했다(%s) — mkdir 하지 마라(리뷰어 관문이 거부한다). "
-                     "저장이 막히면 master 에게 이 사실을 회신하라(master 가 폴더를 만든다)." % _vd_note)
+        lines.append("  · ⚠ The folder could not be prepared in advance (%s) — do not mkdir (the reviewer gate refuses it). "
+                     "If saving is blocked, reply this fact to master (master creates the folder)." % _vd_note)
     _contract_path = os.path.join(pack_dir(), "round", "REVIEWER_VERDICT_CONTRACT.md")
     try:
         import javis_verdict as _jv
     except ImportError:
-        lines.append("  · 스키마 = %s (javis_verdict 미적재 — 계약 문서를 열어라)" % _contract_path)
+        lines.append("  · Schema = %s (javis_verdict not loaded — open the contract document)" % _contract_path)
     else:
-        lines.append("  · 스키마 = %s "
-                     "(verdict enum + evidence file:line · score(0-100) 금지)." % _contract_path)
-        lines.append("  · 최상위 키: %s (필수: %s) · verdict enum: %s · severity: %s · "
+        lines.append("  · Schema = %s "
+                     "(verdict enum + evidence file:line · score (0-100) forbidden)." % _contract_path)
+        lines.append("  · top-level keys: %s (required: %s) · verdict enum: %s · severity: %s · "
                      "evidence[]: {%s} · issues[]: {%s} · "
-                     "revision: 대상 커밋 해시(선택·리비전 바인딩)"
+                     "revision: target commit hash (optional · revision binding)"
                      % (" ".join(_jv.TOP_KEYS), " ".join(_jv.REQUIRED_TOP),
                         "|".join(_jv.REVIEWER_ENUM), "|".join(_jv.SEVERITY_ENUM),
                         " ".join(_jv.EVIDENCE_KEYS), " ".join(_jv.ISSUE_CONTRACT)))
-        lines.append("  · 빈 골격(이 형태 그대로 채워라):")
+        lines.append("  · Empty skeleton (fill in this exact shape):")
         lines.append(json.dumps(_jv.skeleton(), ensure_ascii=False))
-    lines.append("  · master 의 `javis_orchestra.py round-log --verdict-json <파일>` 은 **이 파일만** "
-                 "받는다 — 산문 전사는 거부된다.")
-    lines.append("  · 화면 출력·push 본문은 사본이다(pane 폭에서 잘리고 좌석이 정리되면 사라진다). "
-                 "**파일이 정본**이다.")
-    lines.append("완료 기준(파일 실재): 위 경로에 verdict JSON 이 **실재**할 때 이 라운드가 제출된 "
-                 "것으로 본다 — 파일이 없으면 미제출이며 라운드는 종결되지 않는다.")
-    lines.append("회신: `cys send --queued --to master \"[리뷰] ...\"` (자동 Return 배달 — "
-                 "타이핑 가드 안전·send-key 불필요).")
+    lines.append("  · Master's `javis_orchestra.py round-log --verdict-json <file>` accepts **this file only** — "
+                 "prose transcripts are refused.")
+    lines.append("  · Screen output and the push body are copies (they are cut at the pane width and vanish when the seat is cleaned up). "
+                 "**The file is the master copy.**")
+    lines.append("Completion criterion (file exists): this round counts as submitted when the verdict JSON **exists** at the path above; "
+                 "without the file it is not submitted and the round does not close.")
+    lines.append("Reply: `cys send --queued --to master \"[리뷰] ...\"` (automatic Return delivery — "
+                 "safe under the typing guard; send-key not needed).")
     # ADD-REVIEWSEND(2026-11-30 오너 지시 · R-10): 긴 의뢰문을 입력창에 넣으면 codex 가 붙여넣기의 Enter 를 삼킨다 —
     #   본문은 파일, 좌석에는 한 줄만(javis_review_send.py), 배달 확인은 리뷰어의 ack 파일만.
-    _to = "reviewer-%s" % args.reviewer if getattr(args, "reviewer", None) else "<리뷰어 역할>"
-    lines.append("전달(보내는 쪽): 이 의뢰문은 파일로 저장해 `python3 \"%s\" --to %s --body <파일>` 로 보낸다 — "
-                 "긴 글을 `cys send` + Return 으로 리뷰어 입력창에 넣지 마라(codex 는 붙여넣기의 Enter 를 삼킨다)."
+    _to = "reviewer-%s" % args.reviewer if getattr(args, "reviewer", None) else "<reviewer role>"
+    lines.append("Delivery (sender side): save this request as a file and send it with `python3 \"%s\" --to %s --body <file>` — "
+                 "do not paste a long text into the reviewer's input box with `cys send` + Return (codex swallows the Enter of a paste)."
                  % (os.path.join(pack_dir(), "bin", "javis_review_send.py"), _to))
-    lines.append("받는 쪽: 포인터 한 줄(`[review-request <id>] …`)을 받으면 그 파일을 읽고 **확인(ack) 파일을 먼저** "
-                 "쓴 뒤 리뷰하라.")
+    lines.append("Receiver side: on a one-line pointer (`[review-request <id>] …`), read that file, write the **acknowledgement (ack) file first**, "
+                 "then review.")
     print("\n".join(lines))
     return 0
 
@@ -2027,29 +2032,30 @@ def build_task_ticket(task, scope, success, to_role, rules, output_format=None, 
     값이 있을 때만 한 줄씩 싣고 끝 개행·공백은 뗀다. None·빈 값·공백뿐인 값이면 라인 부재 → byte-identical."""
     bullets = rules
     lines = []
-    lines.append("[작업 위임 — 절대 강조 4규칙 포함 · work management 앵커]")
+    req_sig = _request_signature(task, scope)
+    lines.append("[Task delegation %s — includes the four absolute-emphasis rules · work management anchor]" % req_sig)
     if liveness_note:
         lines.append("⚠ %s" % liveness_note)
-    lines.append("작업: %s" % task)
-    lines.append("범위(이 파일/범위만 — 무관 파일·repo 배회 금지): %s" % scope)
+    lines.append("Task: %s" % task)
+    lines.append("Scope (this file/area only — no unrelated files, no wandering the repo): %s" % scope)
     # do/don't 쌍: scope=손댈 것(양) · dont=절대 손대지 말 것(음의 경계). 4대 행동지침③ 외과적
     # 변경을 위임 티켓에 기계적으로 주입한다. dont=None이면 라인 부재 → 기존 티켓 byte-identical.
     if dont:
-        lines.append("무접촉(절대 건드리지 마라 — 아래 대상은 수정·삭제·리팩터·포맷 금지): %s" % dont)
+        lines.append("Do not touch (never modify this — the items below may not be edited, deleted, refactored or reformatted): %s" % dont)
     if success:
-        lines.append("성공 기준(완료 보고는 이 기준 대비 검증 결과를 포함하라): %s" % success)
+        lines.append("Success criteria (the completion report must include the verification result against these criteria): %s" % success)
     if output_format:
-        lines.append("산출 형식(이 형식·구조로 산출하라 — W8 4-part output-format): %s" % output_format)
+        lines.append("Output format (produce the output in this format and structure — W8 4-part output-format): %s" % output_format)
     if tier_hint:
-        lines.append("권장 실행 등급(정보·강제 아님 — 작업 난이도 참고용): %s" % tier_hint)
-    for label, value in (("넘겨받은 입력", inputs), ("확인 검사(명령과 기대 결과)", check),
-                         ("완료 보고에 담을 증거", evidence), ("무인 실행에서 멈추는 조건", stops_at),
-                         ("무인 실행의 결과를 보낼 곳", result_to),
-                         ("무인 실행에서 오너 확인을 기다릴 일", waits_for_owner)):
+        lines.append("Suggested execution tier (information only, not binding — for task difficulty reference): %s" % tier_hint)
+    for label, value in (("Inputs received", inputs), ("Check (commands and expected results)", check),
+                         ("Evidence for the completion report", evidence), ("Stop conditions for unattended execution", stops_at),
+                         ("Where to send unattended results", result_to),
+                         ("Items awaiting owner confirmation in unattended execution", waits_for_owner)):
         if value and value.strip():
             lines.append("%s: %s" % (label, value.rstrip()))
     lines.append("")
-    lines.append("절대 강조 4규칙 (WORKER_DIRECTIVE §3 — 모든 작업에 적용·위반 금지):")
+    lines.append("Four absolute-emphasis rules (WORKER_DIRECTIVE §3 — apply to every task; do not violate):")
     lines.extend("  " + b for b in bullets)
     lines.append("")
     # ★0.14.56 #6 — todo 블록의 두 형식(위 `_todo_lines_issuer`·`_todo_lines_recipient` 머리 주석).
@@ -2060,17 +2066,19 @@ def build_task_ticket(task, scope, success, to_role, rules, output_format=None, 
     # ★D-14(2026-09-21 결정 · 코드 변경 0): `--queued` 회신 지시는 배포본 REVIEWER_DIRECTIVE:18-22 ·
     #   WORKER_DIRECTIVE:136-139 와 정합한다 — 회신 소실의 실제 의존성은 D-04 가 아니라 D-01(master
     #   좌석 큐 기아)이며, D-01 해소 후 무조치(설계 정본 §5 D-14). soul.md 5항(오너 로컬본)은 별도 규범 결정.
-    lines.append("보고 채널: 완료·질문·충돌·막힘은 `cys send --queued --to master \"[보고] ...\"` "
-                 "로 직접 push하라(--queued는 자동 Return 배달 — send-key 불필요·타이핑 가드 "
-                 "안전). 즉시 끼어들어야 할 긴급 보고만 직접 send 후 `cys send-key --to master "
-                 "Return`(가드 차단 시 --queued로 전환).")
+    lines.append("Reporting channel: push completion, questions, conflicts and blocks directly with "
+                 "`cys send --queued --to master \"[보고] ...\"` (--queued delivers with an automatic Return "
+                 "— no send-key needed; safe against the typing guard). Only an urgent report that must "
+                 "interrupt at once is sent directly, followed by `cys send-key --to master Return` "
+                 "(if the guard blocks it, switch to --queued).")
     # done 증거 게이트(P3 · 설계 §2.2·§4 컴포넌트 C) — E1 산출물 파일 게이트와 나란히 공존하는
     # 별개·보완 채널: E1=검증 산출물 **파일**(--evidence-artifact), 여기=`--evidence` **텍스트**의
     # 증거 범주(negative-case/실데이터)와 probe 영수증 대조. 문구 중복·모순 없이 둘 다 명시한다.
-    lines.append("done 증거 게이트(P3): `--evidence` 텍스트는 ①negative-case(고장 입력 검증) 또는 "
-                 "②실데이터(합성 픽스처 아님) 검증 결과를 담을 것. probe를 실행했으면 `probe:<name>` "
-                 "토큰을 `--evidence`에 명시하라(done 전이 시 probe 영수증 자동 대조). "
-                 "※아래 E1은 검증 산출물 **파일**(`--evidence-artifact`) 채널 — 둘은 별개·보완이다.")
+    lines.append("Done evidence gate (P3): the `--evidence` text must contain either ① a negative-case "
+                 "(fault-input verification) or ② a real-data (not synthetic fixture) verification result. "
+                 "If you ran a probe, state the token `probe:<name>` in `--evidence` (the probe receipt is "
+                 "checked automatically at the done transition). "
+                 "※E1 below is the verification-artifact **file** (`--evidence-artifact`) channel — the two are separate and complementary.")
     # 필수 probe 블록은 probes 지정 시에만 삽입 — 미지정이면 라인 부재(하위호환·byte-identical).
     # ★--task 동반 필수(R1 major-a): 영수증 대조는 (probe명∧exit0∧최근성∧target 일치)이고
     #   relaxed probe(submit·ctx-compare·kill-preflight)의 target은 --task로만 바인딩된다 —
@@ -2078,30 +2086,29 @@ def build_task_ticket(task, scope, success, to_role, rules, output_format=None, 
     #   서술만 알고 장부 task-id를 모르므로 `<task-id>` 플레이스홀더로 출력하고 워커가 치환한다.
     if probes:
         if task_id:
-            lines.append("필수 probe: 이 작업은 done 전 %s 각각 PASS 영수증 필수 "
-                         "(`python3 ${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_actprobe.py <name> "
-                         "--task %s …` 실행 후 `--evidence`에 `probe:<name>` 토큰 포함). "
-                         "미실행·FAIL 시 done 거부." % (", ".join(probes), task_id))
+            lines.append("Required probe: this task needs a PASS receipt for each of %s before done "
+                         "(run `python3 ${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_actprobe.py <name> "
+                         "--task %s …`, then include the token `probe:<name>` in `--evidence`). "
+                         "Not run or FAIL → done is rejected." % (", ".join(probes), task_id))
         else:
-            lines.append("필수 probe: 이 작업은 done 전 %s 각각 PASS 영수증 필수 "
-                         "(`python3 ${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_actprobe.py <name> "
-                         "--task <task-id> …` 실행 후 `--evidence`에 `probe:<name>` 토큰 포함). "
-                         "<task-id>는 네 장부 태스크 id로 치환하라 — task-prompt는 작업 서술만 알고 "
-                         "장부 id를 모른다. 미실행·FAIL 시 done 거부." % ", ".join(probes))
-        lines.append("  ⚠ relaxed probe(submit·ctx-compare·kill-preflight)는 `--task` 없이 "
-                     "실행하면 무-task 영수증이 되어 done 대조에서 대상 불일치로 거부된다 — "
-                     "반드시 --task를 동반하라.")
+            lines.append("Required probe: this task needs a PASS receipt for each of %s before done "
+                         "(run `python3 ${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_actprobe.py <name> "
+                         "--task <task-id> …`, then include the token `probe:<name>` in `--evidence`). "
+                         "Replace <task-id> with your ledger task id — task-prompt knows the task "
+                         "description only, not the ledger id. Not run or FAIL → done is rejected." % ", ".join(probes))
+        lines.append("  ⚠ relaxed probes (submit · ctx-compare · kill-preflight) run without `--task` become "
+                     "task-less receipts, which the done check rejects as a target mismatch — always pass --task.")
     # E1 증거의 기계화(설계 §E1): 태스크 done 전이는 실제 검증 산출물 파일을 제출해야 통과(strict).
     # ★#10(PREP #10): 장부 id 를 알면 플레이스홀더를 남기지 않는다 — 워커가 `<id>` 를 그대로 두고
     #   done 을 치면 게이트가 대상 불일치로 거부하고, 그 실패는 티켓을 읽은 시점이 아니라 **완료
     #   보고 직전**에 드러나 재작업이 된다. 발부자가 아는 값을 발부 시점에 박는 것이 정위치다.
     _tid = task_id or "<id>"
     _ev_dir = "_round/evidence/%s/" % (task_id or "<task-id>")
-    lines.append("완료 증거(E1 evidence-artifact 게이트 · strict): 태스크를 done 처리할 때 검증 산출물"
-                 " 파일(테스트 로그·빌드 출력 등, 권장 위치 `%s`)을 만들고 "
-                 "`javis_task.py set-status %s done --evidence-artifact <경로>`로 제출하라 — "
-                 "파일은 실존·비어있지않음·태스크 착수 이후 신선도를 기계 검사한다(검증 불가 시 "
-                 "--skip-reason, skip_audit.jsonl 감사 기록)." % (_ev_dir, _tid))
+    lines.append("Completion evidence (E1 evidence-artifact gate · strict): when you mark the task done, create a "
+                 "verification artifact file (test log, build output, etc.; recommended location `%s`) and submit it "
+                 "with `javis_task.py set-status %s done --evidence-artifact <path>`. The file is machine-checked for "
+                 "existence, non-emptiness and freshness after task start (if verification is impossible, use "
+                 "--skip-reason, recorded in skip_audit.jsonl)." % (_ev_dir, _tid))
     if prereq_block:
         lines.append("")
         lines.append(prereq_block)
@@ -5412,11 +5419,11 @@ def cmd_self_test(args):
             cmd_review_prompt(_A())
         out = buf.getvalue()
         # ★전환 게이트 §9-7-2: 고정 향상률 리터럴의 "존재 필수" 검사를 새 기준으로 교체.
-        for must in ("엄격 제약", "배회 금지", "문제점", "회신",
-                     "잠근 합격 기준의 미달 항목 0"):
+        for must in ("Strict constraints", "wandering into unrelated", "[problems]", "Reply:",
+                     "zero items below the locked pass criteria"):
             assert must in out, "review-prompt에 '%s' 누락" % must
         # ★A8: verdict 파일 정본화 — 저장 지시·경로·파일 실재 성공기준이 항상 주입된다.
-        for must in ("verdict 정본 저장", "REVIEWER_VERDICT_CONTRACT", "빈 골격", "완료 기준(파일 실재)",
+        for must in ("Verdict file (required", "REVIEWER_VERDICT_CONTRACT", "Empty skeleton", "Completion criterion (file exists)",
                      "round/_reviews/"):
             assert must in out, "review-prompt에 A8 '%s' 누락" % must
         assert verdict_json_path("T", 2, "reviewer1") in out, "A8 저장 경로 불일치"
@@ -5460,7 +5467,7 @@ def cmd_self_test(args):
                 _b1 = io.StringIO()
                 with contextlib.redirect_stdout(_b1):
                     cmd_review_prompt(_A())
-                assert "이미 기각된 지적" in _b1.getvalue() and "커버리지" in _b1.getvalue(), \
+                assert "Already rejected points" in _b1.getvalue() and "coverage" in _b1.getvalue(), \
                     "reviewer1 주입 누락"
 
                 class _A2(_A):
@@ -5468,7 +5475,7 @@ def cmd_self_test(args):
                 _b2 = io.StringIO()
                 with contextlib.redirect_stdout(_b2):
                     cmd_review_prompt(_A2())
-                assert "감사 자료" in _b2.getvalue(), "reviewer2 차등 주입 누락"
+                assert "audit material" in _b2.getvalue(), "reviewer2 차등 주입 누락"
                 # (d) 불변식 로드·주입 + 부재 시 None
                 assert load_invariants(os.path.join(_td, "없음.md")) is None
                 open(os.path.join(_td, "_round", "INVARIANTS.md"), "w", encoding="utf-8").write(
@@ -5476,7 +5483,7 @@ def cmd_self_test(args):
                 _b3 = io.StringIO()
                 with contextlib.redirect_stdout(_b3):
                     cmd_review_prompt(_A())
-                assert "프로젝트 불변식" in _b3.getvalue(), "불변식 주입 누락"
+                assert "Project invariants" in _b3.getvalue(), "불변식 주입 누락"
         finally:
             if _prev_root is None:
                 os.environ.pop("JAVIS_ROOT", None)
@@ -5495,23 +5502,23 @@ def cmd_self_test(args):
         # ebe80812 §1): `--surface` 없음 = 0.14.55 발부자 절대경로(WORKER_TODO.md · 아래 S14 블록이 핀한다) ·
         # `--surface` = 수신 좌석 `cys todo-path`(그 아래 #6 블록이 핀한다).
         ticket = build_task_ticket("T", "S", "C", "worker", rules=FALLBACK_RULES)
-        for must in ("절대 강조 4규칙", "품질 절대우선", "할루시네이션 방지",
+        for must in ("Four absolute-emphasis rules", "품질 절대우선", "할루시네이션 방지",
                      "hallucination-guard", "grill-me", "요약·압축 절대 금지", "게이트",
-                     "성공 기준", "WORKER_TODO.md", "보고 채널",
-                     "--queued", "완료 증거(E1 evidence-artifact 게이트", "--evidence-artifact",
-                     "done 증거 게이트(P3)"):
+                     "Success criteria", "WORKER_TODO.md", "Reporting channel",
+                     "--queued", "Completion evidence (E1 evidence-artifact gate", "--evidence-artifact",
+                     "Done evidence gate (P3)"):
             assert must in ticket, "task-prompt 티켓에 '%s' 누락" % must
         # P3 필수 probe 블록: probes 미지정이면 부재(하위호환·E1 블록은 그대로), 지정 시 목록·actprobe 명령
-        assert "필수 probe" not in ticket, "probes 미지정인데 필수 probe 블록 존재(하위호환 위반)"
+        assert "Required probe" not in ticket, "probes 미지정인데 필수 probe 블록 존재(하위호환 위반)"
         tp_probe = build_task_ticket("T", "S", "C", "worker", rules=FALLBACK_RULES,
                                      probes=["submit", "artifact"])
-        assert "필수 probe" in tp_probe and "submit, artifact" in tp_probe \
+        assert "Required probe" in tp_probe and "submit, artifact" in tp_probe \
             and "javis_actprobe.py" in tp_probe, "probes 지정인데 필수 probe 블록 누락"
         # ★--task 동반(R1 major-a) + relaxed 경고(무-task 영수증 거부 회귀 배선)
         assert "--task <task-id>" in tp_probe, "probe 예시에 '--task <task-id>' 동반 누락(무-task 영수증 거부 회귀)"
         assert "relaxed probe" in tp_probe, "relaxed probe --task 경고 누락"
         # E1·P3 공존: probes 지정 시에도 E1 블록이 함께 존재(둘 다 명시)
-        assert "완료 증거(E1 evidence-artifact 게이트" in tp_probe and "done 증거 게이트(P3)" in tp_probe, \
+        assert "Completion evidence (E1 evidence-artifact gate" in tp_probe and "Done evidence gate (P3)" in tp_probe, \
             "E1·P3 evidence 게이트 공존 실패"
         # ★#10(PREP #10) --task-id: 지정 시 플레이스홀더가 실 id 로 확정되고, 미지정 시 종전
         #   문안이 **byte-동일**로 남는다(하위호환). 두 방향을 함께 못박는다 — 한쪽만 보면
@@ -5583,7 +5590,7 @@ def cmd_self_test(args):
                                     recipient={"surface": 7, "role": _role})
             _tl = _tk.splitlines()
             _s = [k for k, ln in enumerate(_tl) if ln.startswith("todo 영속:")]
-            _e = [k for k, ln in enumerate(_tl) if ln.startswith("보고 채널:")]
+            _e = [k for k, ln in enumerate(_tl) if ln.startswith(("보고 채널:", "Reporting channel:"))]
             assert len(_s) == 1 and len(_e) == 1 and _e[0] > _s[0], "todo 블록 경계 오류(%s)" % _role
             _blk = "\n".join(_tl[_s[0]:_e[0]])
             _main = "\n".join(ln for ln in _tl[_s[0]:_e[0]] if not ln.startswith("todo 우회"))
@@ -6036,16 +6043,16 @@ def cmd_self_test(args):
         assert _tn == _t1, "dont 기본값(None)이 기존 티켓을 변형(byte-identical 깨짐)"
         assert "무접촉" not in _tn, "dont 미지정 시 무접촉 라인 누출"
         _td = build_task_ticket("T", "S", "C", "worker", FALLBACK_RULES, dont="ZZZ-DONT-MARK")
-        assert "무접촉" in _td and "ZZZ-DONT-MARK" in _td, "--dont 무접촉 라인 미주입"
-        assert _td.index("무접촉(절대") > _td.index("범위(이 파일"), "무접촉 라인이 범위 앞에 옴"
-        assert _td.index("무접촉(절대") < _td.index("절대 강조 4규칙 (WORKER"), \
+        assert "Do not touch" in _td and "ZZZ-DONT-MARK" in _td, "--dont 무접촉 라인 미주입"
+        assert _td.index("Do not touch (never") > _td.index("Scope (this file"), "무접촉 라인이 범위 앞에 옴"
+        assert _td.index("Do not touch (never") < _td.index("Four absolute-emphasis rules (WORKER"), \
             "무접촉 라인 위치 오류(범위 직후·4규칙 섹션 앞이어야 — do/don't 인접)"
         # tier_hint 무접촉(R2 1단계) — tier_hint=None byte-identical 회귀 + 주입·비강제 실증
         _tt = build_task_ticket("T", "S", "C", "worker", FALLBACK_RULES, tier_hint=None)
         assert _tt == _t1, "tier_hint 기본값(None)이 기존 티켓을 변형(byte-identical 깨짐)"
-        assert "권장 실행 등급" not in _tt, "tier_hint 미지정 시 등급 라인 누출"
+        assert "Suggested execution tier" not in _tt, "tier_hint 미지정 시 등급 라인 누출"
         _th = build_task_ticket("T", "S", "C", "worker", FALLBACK_RULES, tier_hint="heavy")
-        assert "권장 실행 등급" in _th and "heavy" in _th, "--tier 등급 라인 미주입"
+        assert "Suggested execution tier" in _th and "heavy" in _th, "--tier 등급 라인 미주입"
         # resolver 해소/미해소/주석제외 (격리 tempdir 색인)
         import tempfile as _tf2
         with _tf2.TemporaryDirectory(prefix="javis-orch-d6-") as _td2:
