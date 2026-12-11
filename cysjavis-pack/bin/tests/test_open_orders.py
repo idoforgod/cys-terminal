@@ -684,10 +684,113 @@ def test_p1_verify_head_publication():
     check("P1-head: settled two-record chain verifies", M.verify_chain(pack) == (True, "2 events, chain intact"))
 
 
+def test_p1_verify_short_append():
+    env = sub_env(HOME)
+    real_write = os.write
+
+    def snapshot(store):
+        return {path.name: (path.lstat().st_mode, path.read_bytes()) for path in store.iterdir()}
+
+    for existing in (0, 1):
+        pack = new_pack(TMP, "p1-short-append-%d" % existing)
+        store = Path(M.store_dir(pack))
+        store.mkdir()
+        if existing:
+            M._append_event(str(store), {"kind": "order", "oid": "earlier"})
+        prior = snapshot(store)
+        prefix = prior.get("events.jsonl", (None, b""))[1]
+        writes, observations = [], []
+
+        def leave_lf_for_second_write(fd, data):
+            if not writes and len(data) > 1 and data[-1] == 10:
+                writes.append((fd, bytes(data[:-1])))
+                return real_write(fd, data[:-1])
+            if writes and fd == writes[0][0] and bytes(data) == b"\n":
+                # The actual append loop has received the short return. Pause before it writes the remaining LF.
+                before = snapshot(store)
+                result = run(["--pack", pack, "verify"], env)
+                observations.append((before, result, snapshot(store)))
+            return real_write(fd, data)
+
+        with patch.object(M.os, "write", leave_lf_for_second_write):
+            M._append_event(str(store), {"kind": "order", "oid": "new"})
+
+        label = "P1-short-write: append %d " % (existing + 1)
+        before, result, after = observations[0] if len(observations) == 1 else ({}, (None, "", ""), {})
+        rc, out, err = result
+        check(label + "paused with old head and missing LF",
+              len(observations) == 1 and len(writes) == 1
+              and before["events.jsonl"][1] == prefix + writes[0][1]
+              and not before["events.jsonl"][1].endswith(b"\n")
+              and before.get("events.head") == prior.get("events.head"))
+        check(label + "asks for retry without damage", rc == 1 and "retry" in out and "damaged" not in out and not err,
+              result)
+        check(label + "preserves names, bytes and modes", bool(before) and before == after)
+        check(label + "verifies after LF and head publish",
+              run(["--pack", pack, "verify"], env) == (0, "%d events, chain intact\n" % (existing + 1), ""))
+
+
+def test_p1_verify_incomplete_tail_head():
+    pack = new_pack(TMP, "p1-incomplete-tail-head")
+    store = Path(M.store_dir(pack))
+    store.mkdir()
+    events, head = store / "events.jsonl", store / "events.head"
+    env = sub_env(HOME)
+    M._append_event(str(store), {"kind": "order", "oid": "prior"})
+    first_row = events.read_bytes()
+    M._append_event(str(store), {"kind": "order", "oid": "new"})
+    crlf_tail = events.read_bytes()[len(first_row):-1] + b"\r"
+
+    for label, tail, terminator, expected_rc, diagnostic in (
+        ("complete CRLF", crlf_tail, b"\n", 0, "chain intact"),
+        ("head-covered CRLF missing LF", crlf_tail, b"", 1, "damaged"),
+        ("head-covered truncated UTF-8", b'{"oid":"\xe2\x82', b"", 1, "damaged"),
+    ):
+        events.write_bytes(first_row + tail + terminator)
+        head.write_bytes(hashlib.sha256(tail).hexdigest().encode("ascii"))
+        rc, out, err = run(["--pack", pack, "verify"], env)
+        check("P1-incomplete-head: " + label, rc == expected_rc and diagnostic in out and not err, (rc, out, err))
+
+    events.write_bytes(first_row + crlf_tail)
+    matching_head = hashlib.sha256(crlf_tail).hexdigest().encode("ascii")
+    unrelated_head = b"a" * 64
+    head.write_bytes(unrelated_head)
+    rc, out, err = run(["--pack", pack, "verify"], env)
+    check("P1-incomplete-head: stable unrelated digest leaves tail unconfirmed",
+          rc == 1 and "missing terminating LF" in out and "retry" in out and "damaged" not in out and not err,
+          (rc, out, err))
+
+    head.write_bytes(matching_head)
+    real_read = M._read_bytes
+
+    def move_head_after_sample(path, *args, **kwargs):
+        sampled = real_read(path, *args, **kwargs)
+        if Path(path) == head and sampled[0] == matching_head:
+            head.write_bytes(unrelated_head)
+        return sampled
+
+    with patch.object(M, "_read_bytes", move_head_after_sample):
+        observed = M.verify_chain(pack)
+    check("P1-incomplete-head: head moves while events are unchanged",
+          observed == (False, "ledger boundary changed during verify; retry"), observed)
+
+    def refuse_head_read(path, *args, **kwargs):
+        if Path(path) == head:
+            raise PermissionError("fixture read denied")
+        return real_read(path, *args, **kwargs)
+
+    with patch.object(M, "_read_bytes", refuse_head_read):
+        observed = M.verify_chain(pack)
+    check("P1-incomplete-head: unreadable head stays unavailable",
+          observed[0] is False and "events.head unavailable" in observed[1], observed)
+
+
 test_p1_verify_empty_boundary()
 test_p1_verify_empty_boundary_read_only()
 test_p1_verify_event_tail()
 test_p1_verify_head_publication()
+test_p1_verify_short_append()
+test_p1_verify_incomplete_tail_head()
 
 # ---------------------------------------------------------------------------------------------------------- G check (Q2)
 P6 = new_pack(TMP, "pack-dept-dept-4")
