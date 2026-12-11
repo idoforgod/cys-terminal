@@ -214,7 +214,7 @@ fn protected_tier_requires_a_root_owned_fixed_location_and_authority() {
     assert_eq!(candidate_tier(501, 501, false, false), Some(Tier::User));
     assert_eq!(candidate_tier(501, 502, false, true), None);
     assert_eq!(candidate_tier(501, 0, false, true), None);
-    assert_eq!(candidate_tier(501, 501, true, true), None);
+    assert_eq!(candidate_tier(501, 501, true, true), Some(Tier::User));
     assert_eq!(candidate_tier(501, 0, true, false), None);
     assert_eq!(candidate_tier(501, 0, true, true), Some(Tier::Protected));
 }
@@ -253,4 +253,33 @@ fn a_prior_command_that_cannot_be_replaced_prevents_a_shadowed_plan() {
         |dir| dir.metadata().unwrap().ino() == second_inode,
     );
     assert!(matches!(result, Err(Refusal::NoEligibleDirectory)));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn deny_only_ancestor_acl_preserves_the_user_tier() {
+    let rig = Rig::new();
+    let child = rig.first.join("command-bin");
+    fs::create_dir(&child).unwrap();
+    let install = |acl: &str| {
+        let output = std::process::Command::new("/bin/chmod")
+            .args(["+a", acl])
+            .arg(&rig.first)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+    install("everyone deny delete");
+    let restricted = rig.run(&[&child], true, false);
+    install("everyone allow add_file");
+    let grants = rig.run(&[&child], true, false);
+    assert!(std::process::Command::new("/bin/chmod")
+        .arg("-N")
+        .arg(&rig.first)
+        .status()
+        .unwrap()
+        .success());
+
+    assert_eq!(restricted.unwrap().directory_path(), child);
+    assert!(matches!(grants, Err(Refusal::NoEligibleDirectory)));
 }
