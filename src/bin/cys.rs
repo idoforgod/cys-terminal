@@ -3239,7 +3239,13 @@ enum ChannelAction {
     /// 브리지 정지 + enabled=0(desired-state).
     Stop { channel: String },
     /// 채널 상태 스냅샷(alive·enabled·registered·outcome 분포·inbox 카운트·allowlist 수).
-    Status,
+    Status {
+        /// Read one retained receipt using the key issued to the sender.
+        receipt_key: Option<String>,
+        /// Canonical state directory for an offline retained read.
+        #[arg(long, requires = "receipt_key")]
+        state_dir: Option<std::path::PathBuf>,
+    },
     /// 브리지 자기등록(토큰+pid 이중검증). 응답에 pending outbound 전량 동봉.
     /// 토큰은 --token 대신 **env `CYS_CHANNEL_TOKEN`**(스폰 시 이미 주입됨)에서 읽는 것을 권장한다
     /// (M10: argv 노출=ps 유출 위험). --token 없으면 env로 폴백(argv는 하위호환).
@@ -8160,9 +8166,41 @@ fn chrono_fmt(epoch: i64) -> String {
     }
 }
 
-/// C0 채널 서브명령 디스패처 — 전부 channel.* RPC의 thin wrapper. 결과 JSON을 한 줄로 출력
+fn channel_receipt_state_dir() -> std::path::PathBuf {
+    let socket = socket_path();
+    #[cfg(unix)]
+    {
+        socket.parent().unwrap_or_else(|| std::path::Path::new(".")).to_path_buf()
+    }
+    #[cfg(windows)]
+    {
+        let base = std::env::var_os("LOCALAPPDATA").unwrap_or_else(|| ".".into());
+        let root = std::path::PathBuf::from(base).join("cys");
+        let slug = cys::pipe_slug(&socket);
+        if slug.is_empty() || slug == "cys" { root } else { root.join(slug) }
+    }
+}
+
+/// C0 채널 서브명령 디스패처 — channel.* RPC와 보존된 로컬 영수증. 결과 JSON을 한 줄로 출력
 /// (브리지가 파싱해 소비). 에러도 JSON({"ok":false,...})으로 stdout에 내보내되 exit는 비0.
 fn run_channel(action: ChannelAction) -> i32 {
+    if let ChannelAction::Status { receipt_key: Some(key), state_dir } = &action {
+        let root = state_dir.clone().unwrap_or_else(channel_receipt_state_dir);
+        return match cys::cys_channel_receipt::read_status(&root, key) {
+            Ok(Some(status)) => {
+                println!("{}", json!({"ok": true, "receipt": status, "current_seat": "unknown"}));
+                0
+            }
+            Ok(None) => {
+                println!("{}", json!({"ok": false, "error": "receipt not found"}));
+                1
+            }
+            Err(_) => {
+                println!("{}", json!({"ok": false, "error": "retained status is unavailable"}));
+                1
+            }
+        };
+    }
     // Tier C opt-in은 duration 파싱 실패를 깔끔히 보고해야 하므로 조기 처리.
     if let ChannelAction::AllowRemoteApprove { duration, off } = &action {
         let secs = if *off {
@@ -8219,7 +8257,7 @@ fn run_channel(action: ChannelAction) -> i32 {
             json!({"channel": channel, "cmd": cmd}),
         ),
         ChannelAction::Stop { channel } => ("channel.stop", json!({"channel": channel})),
-        ChannelAction::Status => ("channel.status", json!({})),
+        ChannelAction::Status { .. } => ("channel.status", json!({})),
         // 위에서 조기 return으로 처리됨(env 토큰 폴백 경로).
         ChannelAction::Register { .. } => unreachable!(),
         ChannelAction::Inbound {

@@ -35,6 +35,9 @@ mod approval_risk;
 mod boot_supervisor;
 mod caps;
 mod channels;
+// Slice A lays down the private state. The stock transport is wired in a later slice.
+#[allow(dead_code)]
+mod channel_mailbox;
 mod classifier;
 // A-ID S1 (0.14.52) close authorization: original-child probe + pure owner evaluator (not wired yet — S3/S11).
 mod close_auth;

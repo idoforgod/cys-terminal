@@ -1312,6 +1312,11 @@ impl PersistedWriteHold {
 
 pub const WRITE_HOLDS_FILE: &str = "queue-write-holds.json";
 
+struct UnreadableWriteHolds {
+    entry_ids: std::collections::HashSet<String>,
+    since: f64,
+}
+
 /// ★(0.14.52 · S-a C7e) An untokened body held untyped awaiting its caller's Return (`submit_assoc`), as persisted across a
 /// daemon restart - ids, seat, age, length and digest only, never the text. The next daemon disposes each one explicitly
 /// (undelivered, never typed): caller keys and agent epochs do not survive a restart, so no Return can bind it again.
@@ -1343,19 +1348,31 @@ pub(crate) fn load_held_bodies(dir: &std::path::Path) -> Vec<PersistedHeldBody> 
     std::fs::read_to_string(dir.join(HELD_BODIES_FILE)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
 }
 
-/// Load `queue-write-holds.json` (missing or unreadable -> empty: nothing to adopt).
+#[cfg(test)]
 pub(crate) fn load_write_holds(dir: &std::path::Path) -> HashMap<String, PersistedWriteHold> {
-    let holds: Vec<PersistedWriteHold> = std::fs::read_to_string(dir.join(WRITE_HOLDS_FILE))
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default();
+    read_write_holds(dir).unwrap()
+}
+
+fn read_write_holds(dir: &std::path::Path) -> io::Result<HashMap<String, PersistedWriteHold>> {
+    let path = dir.join(WRITE_HOLDS_FILE);
+    let (file, len) = match open_feed(&path, false) {
+        Ok(open) => open,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return match std::fs::symlink_metadata(&path) {
+                Err(missing) if missing.kind() == io::ErrorKind::NotFound => Ok(HashMap::new()),
+                _ => Err(error),
+            };
+        }
+        Err(error) => return Err(error),
+    };
+    let holds: Vec<PersistedWriteHold> = serde_json::from_reader(BufReader::new(file.take(len)))?;
     let mut map = HashMap::new();
     for h in holds {
         for id in &h.entry_ids {
             map.insert(id.clone(), h.clone());
         }
     }
-    map
+    Ok(map)
 }
 
 /// Refused-hold retry backoff (design 4.6): 1, 2, 4, 8, then 30 seconds.
@@ -4468,6 +4485,7 @@ pub struct Daemon {
     /// ★(0.14.52 · S-a C7a) Partial-write holds by queue entry id, mirrored to `queue-write-holds.json` (see
     /// [`PersistedWriteHold`]); loaded at start so a restored held entry is adopted as held, never handed off again.
     pub write_holds: Mutex<HashMap<String, PersistedWriteHold>>,
+    unreadable_write_holds: Option<UnreadableWriteHolds>,
     write_holds_persist_lock: Mutex<()>,
     pub(crate) codex_handover_work: Mutex<std::collections::BTreeMap<String, crate::codex_channel::OwnedHandover>>,
     handover_wal_conflicts: std::collections::BTreeSet<String>,
@@ -5718,15 +5736,8 @@ pub fn is_self_approval(
 /// 부서 데몬 `\\.\pipe\cys-dept-<n>` → `"cys-dept-<n>"`(루트 하위 부서 고유 디렉토리).
 /// 순수 문자열 함수(전 OS 컴파일·mac서 테스트 가능). 역슬래시·슬래시 모두에서 마지막 컴포넌트를 취하고
 /// 파일시스템 안전 문자(영숫자·`-`·`_`)만 남긴다(부서명은 dept-N·카탈로그 키라 이미 안전 — 방어적 sanitize).
-// windows state_dir 전용 — mac에선 테스트만 사용(비-windows 비-test 빌드 dead_code 허용).
-#[cfg_attr(not(windows), allow(dead_code))]
-pub fn pipe_slug(socket_path: &std::path::Path) -> String {
-    let s = socket_path.to_string_lossy();
-    let last = s.rsplit(|c| c == '\\' || c == '/').next().unwrap_or("");
-    last.chars()
-        .filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_')
-        .collect()
-}
+#[cfg(any(windows, test))]
+use cys::pipe_slug;
 
 /// ★(R2F-DM · 윈도우 시험 격리) 이 소켓 경로가 **이름 있는 파이프**(`\\.\pipe\<이름>`)를 가리키는가 — 순수 문자열 판정(전 OS 컴파일 · 맥에서 검체로 잰다).
 /// 구분자는 `/`·`\` 를 같게 보고 대소문자를 가리지 않는다. `\\` 로 시작하고 장치·서버 이름(`.`·`?`·호스트) **바로 다음 성분이 `pipe`** 일 때만 파이프다 —
@@ -6799,6 +6810,7 @@ impl Daemon {
         // (미배달 큐 재기동 생존·P7). ★G1(W2-A): queue_seq 시드 계산이 이 복원분을 근거로
         // 하므로 struct init 전에 먼저 로드한다 — 시드 = max(seq)+1(WAL 부재 시 1)로
         // 재기동 후 발급 seq가 살아있는 복원 항목과 절대 겹치지 않는다.
+        let holds = read_write_holds(&dir);
         let active_wal = load_queue_state(&dir);
         // ★(0.14.31 · WP-5 M) 만료 복원분은 별 파일(queue-expired.json · 구 데몬 비가시). 시드는
         //   두 집합의 max(seq)+1 — 만료 항목 id 와도 겹치지 않아야 revive 후 pop-by-id 가 안전하다.
@@ -6806,22 +6818,31 @@ impl Daemon {
         // ★(triage X4) 판독 불완전은 **하나의 사실**로 모아 데몬 수명 내내 남긴다. "마지막 쓰기가
         //   성공했는가"(`queue_wal_durable`)와 다른 축이다 — 뒤이은 성공적인 쓰기가 "부팅이 전
         //   내용을 복원하지 못했다" 는 사실을 지우면 안 된다.
-        let queue_restore_incomplete = active_wal.incomplete || expired_wal.incomplete;
+        let queue_restore_incomplete = active_wal.incomplete || expired_wal.incomplete || holds.is_err();
         // 보존(옆으로 치우기)은 **한 줄도 해석하지 못한** 파일에만 한다 — 파싱에 성공한 파일은
         // 해석 가능한 내용이 전부 메모리에 있고 다음 영속이 그것을 되쓴다.
         let mut queue_wal_unpreserved: std::collections::BTreeSet<&'static str> =
             std::collections::BTreeSet::new();
-        if active_wal.unreadable && !preserve_unreadable_queue_wal(&dir, "queue-state.json") {
+        if holds.is_ok() && active_wal.unreadable && !preserve_unreadable_queue_wal(&dir, "queue-state.json") {
             queue_wal_unpreserved.insert("queue-state.json");
         }
-        if expired_wal.unreadable && !preserve_unreadable_queue_wal(&dir, "queue-expired.json") {
+        if holds.is_ok() && expired_wal.unreadable && !preserve_unreadable_queue_wal(&dir, "queue-expired.json") {
             queue_wal_unpreserved.insert("queue-expired.json");
         }
         let mut restored_qentries = active_wal.rows;
         let mut restored_expired = expired_wal.rows;
         let wal_sequence = restored_qentries.iter().chain(&restored_expired)
             .filter_map(|row| row["seq"].as_u64()).max();
-        let write_holds = load_write_holds(&dir);
+        let (write_holds, unreadable_write_holds) = match holds {
+            Ok(holds) => (holds, None),
+            Err(error) => {
+                eprintln!("[cysd] {WRITE_HOLDS_FILE} unavailable ({error}); restored work held until repair and restart");
+                let entry_ids = restored_qentries.iter().chain(&restored_expired)
+                    .filter_map(|row| row["id"].as_str().or_else(|| row["mid"].as_str()).map(str::to_owned))
+                    .collect();
+                (HashMap::new(), Some(UnreadableWriteHolds { entry_ids, since: now_epoch() }))
+            }
+        };
         let handover_wal_conflicts = crate::codex_channel::boot_wal_conflicts(
             &write_holds, &restored_qentries, &restored_expired,
         );
@@ -6848,7 +6869,7 @@ impl Daemon {
             .iter()
             .filter_map(|it| it.get("id").and_then(|v| v.as_str()).map(str::to_string))
             .collect();
-        {
+        if unreadable_write_holds.is_none() {
             let live: std::collections::HashMap<&str, f64> = restored_qentries
                 .iter()
                 .filter_map(|it| {
@@ -6959,6 +6980,7 @@ impl Daemon {
             feed_persist_lock: Mutex::new(()),
             restored_queue: Mutex::new(restored_qentries),
             write_holds: Mutex::new(write_holds),
+            unreadable_write_holds,
             write_holds_persist_lock: Mutex::new(()),
             codex_handover_work: Mutex::new(handover_work),
             handover_wal_conflicts,
@@ -7249,6 +7271,9 @@ impl Daemon {
     /// ★(0.14.52 · S-a C7a) Mirror `write_holds` to `queue-write-holds.json` (atomic replace). A failure is an event; the
     /// in-memory hold still blocks this run (only a restart would lose it).
     pub fn persist_write_holds(&self) {
+        if self.unreadable_write_holds.is_some() {
+            return;
+        }
         let _serial = self.write_holds_persist_lock.lock().unwrap_or_else(|e| e.into_inner());
         let holds: Vec<PersistedWriteHold> = {
             let g = self.write_holds.lock().unwrap_or_else(|e| e.into_inner());
@@ -7266,7 +7291,22 @@ impl Daemon {
         }
     }
 
+    pub(crate) fn unreadable_hold_since(&self, entry_id: &str) -> Option<f64> {
+        self.unreadable_write_holds.as_ref()
+            .filter(|holds| holds.entry_ids.contains(entry_id))
+            .map(|holds| holds.since)
+    }
+
+    fn check_write_holds_readable(&self) -> io::Result<()> {
+        if self.unreadable_write_holds.is_some() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData,
+                "queue-write-holds.json was unreadable at startup; original queue files are retained"));
+        }
+        Ok(())
+    }
+
     pub(crate) fn try_persist_write_holds_durable(&self) -> std::io::Result<()> {
+        self.check_write_holds_readable()?;
         let _serial = self.write_holds_persist_lock.lock().unwrap_or_else(|e| e.into_inner());
         let holds: Vec<PersistedWriteHold> = {
             let g = self.write_holds.lock().unwrap_or_else(|e| e.into_inner());
@@ -7287,6 +7327,7 @@ impl Daemon {
     /// Publish a snapshot without this channel request before removing its
     /// in-memory protection. A failed sync leaves the entire map unchanged.
     pub(crate) fn try_clear_handover_intent_durable(&self, request_id: &str) -> std::io::Result<()> {
+        self.check_write_holds_readable()?;
         let _serial = self.write_holds_persist_lock.lock().unwrap_or_else(|e| e.into_inner());
         let belongs_to_request = |h: &PersistedWriteHold| h.kind == "handover" && h.request_id == request_id;
         let holds: Vec<_> = {
@@ -7408,6 +7449,9 @@ impl Daemon {
     /// 에서 뜬다 — 가드를 나눠 잡으면 그 사이의 `queue revive`·`rehome_restored_queue` 가 항목을 두
     /// 스냅샷 어디에도 남기지 않는다(그 파일 치환 + 크래시 = 영속된 메시지 유실).
     pub fn persist_queue_state(&self) {
+        if self.unreadable_write_holds.is_some() {
+            return;
+        }
         // ★G1(W2-A): 전용 직렬화 락(feed_persist_lock 관례 동형) — watchdog 스레드·tokio
         // 핸들러 동시 호출 시 고정 tmp명(.queue-state.json.tmp) 공유로 인한 파손 차단.
         // 이 락은 여기서만 잡히므로 pending_queue·surfaces 락과의 역순 획득자가 없다(데드락 무관).
@@ -7593,7 +7637,7 @@ impl Daemon {
     /// 큐 WAL 이 **디스크에 반영됐는가**(마지막 `persist_queue_state` 가 끝까지 성공했는가).
     /// enqueue 응답의 `durable` 과 watchdog 재시도 판정이 같은 사실을 읽는다.
     pub fn queue_wal_durable(&self) -> bool {
-        !self.queue_persist_dirty.load(Ordering::Acquire)
+        self.unreadable_write_holds.is_none() && !self.queue_persist_dirty.load(Ordering::Acquire)
     }
 
     /// Confirm the on-disk WAL under the existing writer lock. The channel's

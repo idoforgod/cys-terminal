@@ -1004,7 +1004,8 @@ pub(crate) fn retry_settlements(daemon: &Arc<Daemon>) {
 }
 
 pub(crate) fn persisted_id(daemon: &Daemon, id: &str) -> bool {
-    daemon.write_holds.lock().unwrap_or_else(|e| e.into_inner()).get(id)
+    daemon.unreadable_hold_since(id).is_some()
+        || daemon.write_holds.lock().unwrap_or_else(|e| e.into_inner()).get(id)
         .is_some_and(|record| record.kind == "handover")
 }
 

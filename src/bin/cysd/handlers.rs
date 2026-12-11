@@ -12894,6 +12894,8 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             //   opt-in 으로 두는 이유: 큐에는 수천 자 본문이 쌓일 수 있고, 목록 조회가 그것을
             //   기본으로 실어 나르면 관측이 부하가 된다.
             let full = params.get("full").and_then(|v| v.as_bool()).unwrap_or(false);
+            let entry_id = params.get("entry_id").and_then(Value::as_str);
+            let matches_id = |id: Option<&str>| entry_id.is_none() || entry_id == id;
             // ★(0.14.31 · WP-5 M) 만료 항목은 **opt-in**(`include_expired`) — 기본 응답은 활성 큐만
             //   이라 행 계약·depth 해석·팩 파서(javis_boot_node 의 preview 잔존 판정)가 불변이다.
             let include_expired = params
@@ -12948,6 +12950,9 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 };
                 let q = s.pending_queue.lock().unwrap();
                 for (i, e) in q.iter().enumerate() {
+                    if !matches_id(Some(e.id.as_str())) {
+                        continue;
+                    }
                     // ★G1(W2-B): 기존 키 불변 + additive — 운영자가 강제 배달(queue.deliver)
                     // 조준 id 와 기아 나이(age_secs)를 여기서 얻는다. age 는 음수 클램프 0
                     // (시계 스큐 방어 — wait_secs 계약과 동형).
@@ -12978,6 +12983,9 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 if include_expired {
                     let x = s.expired_queue.lock().unwrap();
                     for e in x.iter() {
+                        if !matches_id(Some(e.id.as_str())) {
+                            continue;
+                        }
                         let mut row = json!({
                             "surface_id": s.id, "surface_ref": surface_ref(s.id),
                             "index": Value::Null, "expired": true, "bytes": e.text.len(),
@@ -13010,7 +13018,18 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             // 기존 키(surface_id/restored/mid/bytes/preview)는 불변. 결손 필드는 null —
             // CLI 행 렌더(queue_list_row)가 "-" 자리표시로 열 개수를 지킨다.
             let now = crate::state::now_epoch();
+            let mark_restored_hold = |row: &mut Value, entry_id: Option<&str>| {
+                if let Some(since) = entry_id.and_then(|id| daemon.unreadable_hold_since(id)) {
+                    row["blocked_by"] = json!("write_holds_unreadable");
+                    row["blocked_since"] = json!(since);
+                    row["remedy"] = json!("Queue write holds could not be read at startup. The original queue files are retained. Repair the hold file before restarting.");
+                }
+            };
             for it in daemon.restored_queue.lock().unwrap().iter() {
+                let id = it["id"].as_str().or_else(|| it["mid"].as_str());
+                if !matches_id(id) {
+                    continue;
+                }
                 let sid_v = it.get("surface_id").cloned().unwrap_or(Value::Null);
                 if let Some(f) = filter_sid {
                     if sid_v.as_u64() != Some(f) {
@@ -13040,12 +13059,17 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 if full {
                     row["text"] = json!(text);
                 }
+                mark_restored_hold(&mut row, id);
                 out.push(row);
             }
             // ★(0.14.31 · WP-5 M) 만료 복원분(queue-expired.json · 살아있는 surface 없음) — opt-in.
             if include_expired {
                 let now = crate::state::now_epoch();
                 for it in daemon.restored_expired.lock().unwrap().iter() {
+                    let id = it["id"].as_str().or_else(|| it["mid"].as_str());
+                    if !matches_id(id) {
+                        continue;
+                    }
                     let sid_v = it.get("surface_id").cloned().unwrap_or(Value::Null);
                     if let Some(f) = filter_sid {
                         if sid_v.as_u64() != Some(f) {
@@ -13077,6 +13101,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     if full {
                         row["text"] = json!(text);
                     }
+                    mark_restored_hold(&mut row, id);
                     out.push(row);
                 }
             }
