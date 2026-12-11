@@ -600,8 +600,94 @@ def test_p1_verify_empty_boundary_read_only():
               snapshot(Path(pack)) == before)
 
 
+def test_p1_verify_event_tail():
+    pack = new_pack(TMP, "p1-event-tail")
+    store = Path(M.store_dir(pack))
+    events, head = store / "events.jsonl", store / "events.head"
+    env = sub_env(HOME)
+    M.capture(pack, payload("Keep the first order."), env_for(), now=T0)
+    M.ingest(pack, now=T0 + 1, ledger_paths=[], seats=[])
+    original = events.read_bytes()
+    witness = head.read_bytes()
+    initial_orders = set(M.orders(pack))
+    rc, out, err = run(["--pack", pack, "verify"], env)
+    check("P1-tail: healthy emitted row verifies", len(initial_orders) == 1 and original.endswith(b"\n")
+          and (rc, out, err) == (0, "1 events, chain intact\n", ""), (rc, out, err))
+
+    incomplete = original[:-1]
+    events.write_bytes(incomplete)
+    rc, out, err = run(["--pack", pack, "verify"], env)
+    check("P1-tail: stable missing LF is damaged", rc == 1 and "missing terminating LF" in out and not err, (rc, out, err))
+    check("P1-tail: verifier did not repair either file", events.read_bytes() == incomplete and head.read_bytes() == witness)
+
+    real_read = M._read_bytes
+
+    def finish_after_sample(path, *args, **kwargs):
+        sampled = real_read(path, *args, **kwargs)
+        if Path(path) == events and sampled[0] == incomplete:
+            with events.open("ab") as writer:
+                writer.write(b"\n")
+        return sampled
+
+    with patch.object(M, "_read_bytes", finish_after_sample):
+        ok, why = M.verify_chain(pack)
+    check("P1-tail: LF arrives between samples", not ok and "retry" in why and "damaged" not in why, (ok, why))
+    check("P1-tail: completed row verifies on retry", M.verify_chain(pack) == (True, "1 events, chain intact"))
+
+    # A separate writer acts on the torn fixture, never the verifier.
+    events.write_bytes(incomplete)
+    M.capture(pack, payload("Keep a second separate order."), env_for(), now=T0 + 2)
+    result = M.ingest(pack, now=T0 + 3, ledger_paths=[], seats=[])
+    joined = events.read_bytes()
+    check("P1-tail: next real append joins both records and hides both orders",
+          result["state"] == "ok" and result["orders"] == 1 and joined.startswith(incomplete + b"{")
+          and len(joined.splitlines()) == 1 and len(list((store / "orders").glob("*.json"))) == 2
+          and not M.orders(pack), result)
+
+    for value in ([], None, "text", True, 7):
+        events.write_bytes(json.dumps(value).encode("ascii") + b"\n")
+        rc, out, err = run(["--pack", pack, "verify"], env)
+        check("P1-tail: non-object event " + type(value).__name__,
+              rc == 1 and "event 1" in out and "not a JSON object" in out and not err, (rc, out, err))
+
+
+def test_p1_verify_head_publication():
+    pack = new_pack(TMP, "p1-head-publication")
+    store = Path(M.store_dir(pack))
+    store.mkdir()
+    M._append_event(str(store), {"kind": "order", "oid": "first"})
+    head = store / "events.head"
+    prior_head = head.read_bytes()
+    real_read, real_replace = M._read_bytes, M._write_atomic
+    observations = []
+
+    def check_before_head_replace(path, new_head):
+        # An unchanged mismatch has no positive proof of a concurrent writer.
+        observations.append(M.verify_chain(pack))
+
+        def publish_after_head_sample(read_path, *args, **kwargs):
+            sampled = real_read(read_path, *args, **kwargs)
+            if Path(read_path) == head and sampled[0] == prior_head:
+                real_replace(path, new_head)
+            return sampled
+
+        with patch.object(M, "_read_bytes", publish_after_head_sample):
+            observations.append(M.verify_chain(pack))
+
+    with patch.object(M, "_write_atomic", check_before_head_replace):
+        M._append_event(str(store), {"kind": "order", "oid": "second"})
+    stable, moving = observations
+    check("P1-head: unchanged mismatch retains the mismatch result",
+          stable[0] is False and "rewritten or cut" in stable[1], stable)
+    check("P1-head: head replacement between samples asks for retry",
+          moving[0] is False and "retry" in moving[1] and "rewritten or cut" not in moving[1], moving)
+    check("P1-head: settled two-record chain verifies", M.verify_chain(pack) == (True, "2 events, chain intact"))
+
+
 test_p1_verify_empty_boundary()
 test_p1_verify_empty_boundary_read_only()
+test_p1_verify_event_tail()
+test_p1_verify_head_publication()
 
 # ---------------------------------------------------------------------------------------------------------- G check (Q2)
 P6 = new_pack(TMP, "pack-dept-dept-4")
