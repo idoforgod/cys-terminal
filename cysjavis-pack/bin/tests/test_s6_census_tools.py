@@ -423,6 +423,18 @@ class CensusTests(unittest.TestCase):
         self.assertEqual(beyond["missing_extents"], 1)
         self.assertFalse(beyond["whole_lane"])
 
+    @unittest.skipUnless(sys.platform == "darwin" and Path("/usr/bin/python3").exists(),
+                         "macOS framework interpreter")
+    def test_w3_framework_python_boots_inside_same_no_fork_profile(self):
+        script = self.root / "version_fixture.py"
+        script.write_text("print('interpreter fixture ran')\n")
+        answer = subprocess.run(
+            ["/usr/bin/python3", "-B", str(BIN / "javis_unit_runner.py"), "run", "--script", str(script)],
+            cwd=self.root, env=ENV, capture_output=True, text=True,
+        )
+        self.assertEqual(answer.returncode, 0, answer.stdout + answer.stderr)
+        self.assertIn("interpreter fixture ran", json.loads(answer.stdout)["stdout"])
+
 
 if __name__ == "__main__":
     unittest.main()
