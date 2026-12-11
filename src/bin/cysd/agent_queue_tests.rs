@@ -921,6 +921,7 @@ fn reconciliation_pages_100_rows_with_a_cursor() {
                 entry_ids: vec![format!("W-{i:03}")],
                 body_offset: 7,
                 held_at: crate::state::now_epoch() - 60.0,
+                handover: None,
             };
             w.insert(format!("W-{i:03}"), h);
         }

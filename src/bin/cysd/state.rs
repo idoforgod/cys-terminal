@@ -1260,6 +1260,8 @@ pub enum QueueHoldKind {
     PartialExact,
     /// Stopped at an unknown point: never retyped; reconciliation owns it. Reservation kept.
     PartialUnknown,
+    /// The Codex CLI handover owns the reserved IDs until settlement.
+    Handover,
 }
 
 /// ★(0.14.52 · S-a) One hold episode of a seat's queue. Leaf lock; one coalesced notice per episode.
@@ -1298,6 +1300,14 @@ pub struct PersistedWriteHold {
     pub body_offset: usize,
     /// Wall-clock epoch seconds when the hold was set (the age survives the restart).
     pub held_at: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handover: Option<crate::codex_channel::HandoverCheckpoint>,
+}
+
+impl PersistedWriteHold {
+    fn visible_in_hold_file(&self) -> bool {
+        self.handover.as_ref().is_none_or(|h| !h.is_preparing())
+    }
 }
 
 pub const WRITE_HOLDS_FILE: &str = "queue-write-holds.json";
@@ -2345,6 +2355,7 @@ pub struct Surface {
     /// 인플라이트 큐: --queued 전송분 — 대상이 조용해질 때(followup) 순서대로 배달.
     /// ★G1(W2-A): 원소 = QueueEntry(id·seq·enqueued_at 관통) — String에서 승격.
     pub pending_queue: Mutex<std::collections::VecDeque<QueueEntry>>,
+    pub(crate) codex_channel: Mutex<crate::codex_channel::Seat>,
     /// T1-1 자기보고 상태 (`status.set` RPC)
     pub agent_status: Mutex<Option<AgentStatus>>,
     /// ★(0.14.42 · R2NC-F3 · R3SH-4) quiescing 을 세운 호출자 `(peer pid, 그때의 updated_at, 그때의 데몬 단조 초)` — cycle-agent 가
@@ -4457,6 +4468,9 @@ pub struct Daemon {
     /// ★(0.14.52 · S-a C7a) Partial-write holds by queue entry id, mirrored to `queue-write-holds.json` (see
     /// [`PersistedWriteHold`]); loaded at start so a restored held entry is adopted as held, never handed off again.
     pub write_holds: Mutex<HashMap<String, PersistedWriteHold>>,
+    write_holds_persist_lock: Mutex<()>,
+    pub(crate) codex_handover_work: Mutex<std::collections::BTreeMap<String, crate::codex_channel::OwnedHandover>>,
+    handover_wal_conflicts: std::collections::BTreeSet<String>,
     /// ★(0.14.56 · PKG1-M1 m1) Boot-supervisor pane notices refused at their master/CEO claim (a foreign write or input after the
     /// hand-off): the writer-thread settlement puts them here and the supervisor moves them into its deferred list at its next
     /// retry, within the existing bounds (16 notices, 600 s). Leaf lock.
@@ -6805,6 +6819,12 @@ impl Daemon {
         }
         let mut restored_qentries = active_wal.rows;
         let mut restored_expired = expired_wal.rows;
+        let wal_sequence = restored_qentries.iter().chain(&restored_expired)
+            .filter_map(|row| row["seq"].as_u64()).max();
+        let write_holds = load_write_holds(&dir);
+        let handover_wal_conflicts = crate::codex_channel::boot_wal_conflicts(
+            &write_holds, &restored_qentries, &restored_expired,
+        );
         // ★(0.14.31 · 성찰 Q3) **파일 간 dedup 은 파일이 아니라 '영속된 전이 시각' 으로 푼다.**
         //
         // 【무엇이 틀렸었나】 종전 규칙은 "활성이 이긴다" 였고, 그 근거는 "활성→만료 창의 중복도
@@ -6845,6 +6865,9 @@ impl Daemon {
                 let Some(id) = it.get("id").and_then(|v| v.as_str()) else {
                     return true; // id 없는 행은 dedup 대상이 아니다(그대로 둔다)
                 };
+                if handover_wal_conflicts.contains(id) {
+                    return true;
+                }
                 let Some(&live_at) = live.get(id) else {
                     return true; // 활성 사본이 없다 — 충돌이 아니다
                 };
@@ -6863,10 +6886,8 @@ impl Daemon {
                 });
             }
         }
-        let queue_seq_seed = restored_qentries
-            .iter()
-            .chain(restored_expired.iter())
-            .filter_map(|it| it.get("seq").and_then(|v| v.as_u64()))
+        let queue_seq_seed = wal_sequence.into_iter()
+            .chain(crate::codex_channel::protected_sequences(&write_holds))
             .max()
             .map(|m| m.saturating_add(1))
             .unwrap_or(1);
@@ -6876,6 +6897,9 @@ impl Daemon {
         let channels_conn = crate::channels::open(&socket_path);
         let started_at = now_epoch();
         let incarnation = seat_token_generation(started_at);
+        let handover_work = crate::codex_channel::recover_work(
+            &write_holds, &restored_qentries, &restored_expired, &handover_wal_conflicts, queue_seq_seed,
+        );
         let daemon = Arc::new(Daemon {
             receipt_registry: Arc::new(crate::rpc_receipt::ReceiptRegistry::default()),
             surfaces: Mutex::new(HashMap::new()),
@@ -6934,7 +6958,10 @@ impl Daemon {
             operator_token,
             feed_persist_lock: Mutex::new(()),
             restored_queue: Mutex::new(restored_qentries),
-            write_holds: Mutex::new(load_write_holds(&dir)),
+            write_holds: Mutex::new(write_holds),
+            write_holds_persist_lock: Mutex::new(()),
+            codex_handover_work: Mutex::new(handover_work),
+            handover_wal_conflicts,
             pane_notice_requeue: Mutex::new(Vec::new()),
             held_bodies_restart: Mutex::new(load_held_bodies(&dir)),
             held_bodies_written: Mutex::new(None),
@@ -7222,10 +7249,11 @@ impl Daemon {
     /// ★(0.14.52 · S-a C7a) Mirror `write_holds` to `queue-write-holds.json` (atomic replace). A failure is an event; the
     /// in-memory hold still blocks this run (only a restart would lose it).
     pub fn persist_write_holds(&self) {
+        let _serial = self.write_holds_persist_lock.lock().unwrap_or_else(|e| e.into_inner());
         let holds: Vec<PersistedWriteHold> = {
             let g = self.write_holds.lock().unwrap_or_else(|e| e.into_inner());
             let mut seen = std::collections::BTreeSet::new();
-            g.values().filter(|h| seen.insert(h.request_id.clone())).cloned().collect()
+            g.values().filter(|h| h.visible_in_hold_file() && seen.insert(h.request_id.clone())).cloned().collect()
         };
         let body = serde_json::to_string(&holds).unwrap_or_else(|_| "[]".into());
         if let Err(e) = crate::governance::write_json_atomic(&state_dir(&self.socket_path), WRITE_HOLDS_FILE, &body) {
@@ -7236,6 +7264,42 @@ impl Daemon {
                 serde_json::json!({"error": e.to_string(), "holds": holds.len()}),
             );
         }
+    }
+
+    pub(crate) fn try_persist_write_holds_durable(&self) -> std::io::Result<()> {
+        let _serial = self.write_holds_persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let holds: Vec<PersistedWriteHold> = {
+            let g = self.write_holds.lock().unwrap_or_else(|e| e.into_inner());
+            let mut seen = std::collections::BTreeSet::new();
+            g.values().filter(|h| h.visible_in_hold_file() && seen.insert(h.request_id.clone())).cloned().collect()
+        };
+        let dir = state_dir(&self.socket_path);
+        let result = cys::pack::write_atomic_durable(&dir.join(WRITE_HOLDS_FILE), &serde_json::to_vec(&holds)?)
+            .and_then(|()| std::fs::File::open(&dir)?.sync_all());
+        drop(_serial);
+        if let Err(error) = &result {
+            self.bus.publish("queue.write_holds_persist_failed", "queue", None,
+                serde_json::json!({"error": error.to_string(), "holds": holds.len()}));
+        }
+        result
+    }
+
+    /// Publish a snapshot without this channel request before removing its
+    /// in-memory protection. A failed sync leaves the entire map unchanged.
+    pub(crate) fn try_clear_handover_intent_durable(&self, request_id: &str) -> std::io::Result<()> {
+        let _serial = self.write_holds_persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let belongs_to_request = |h: &PersistedWriteHold| h.kind == "handover" && h.request_id == request_id;
+        let holds: Vec<_> = {
+            let map = self.write_holds.lock().unwrap_or_else(|e| e.into_inner());
+            let mut seen = std::collections::BTreeSet::new();
+            map.values().filter(|h| h.visible_in_hold_file() && !belongs_to_request(h)
+                && seen.insert(h.request_id.clone())).cloned().collect()
+        };
+        let dir = state_dir(&self.socket_path);
+        cys::pack::write_atomic_durable(&dir.join(WRITE_HOLDS_FILE), &serde_json::to_vec(&holds)?)?;
+        std::fs::File::open(dir)?.sync_all()?;
+        self.write_holds.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, h| !belongs_to_request(h));
+        Ok(())
     }
 
     pub fn agent_journal(&self) -> Arc<dyn crate::agent_write::Journal> {
@@ -7307,9 +7371,9 @@ impl Daemon {
 
     /// ★G1(W2-A): QueueEntry 발급 단일 지점 — seq는 boot 내 단조(fetch_add), id는
     /// boot 식별자(started_at)+seq 조합이라 재기동 간에도 충돌하지 않는다.
-    pub fn next_queue_entry(&self, text: String, from: Option<String>, origin: &str) -> QueueEntry {
-        let seq = self.queue_seq.fetch_add(1, Ordering::SeqCst);
-        QueueEntry {
+    pub(crate) fn try_next_queue_entry(&self, text: String, from: Option<String>, origin: &str) -> Option<QueueEntry> {
+        let seq = self.queue_seq.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |seq| seq.checked_add(1)).ok()?;
+        Some(QueueEntry {
             id: format!("q{:x}.{}", self.started_at as u64, seq),
             seq,
             text,
@@ -7324,7 +7388,12 @@ impl Daemon {
             expired_notified: false,
             expired_event_sent: false,
             authoritative: false,
-        }
+        })
+    }
+
+    #[cfg(all(test))]
+    pub fn next_queue_entry(&self, text: String, from: Option<String>, origin: &str) -> QueueEntry {
+        self.try_next_queue_entry(text, from, origin).expect("fixture queue sequence")
     }
 
     /// 큐 WAL 스냅샷을 원자적으로 영속(P7·§9.1-1). enqueue/pop/clear 뒤 호출한다.
@@ -7383,7 +7452,9 @@ impl Daemon {
                 }
             }
             drop(surfaces);
-            Self::snapshot_restored(&restored, &restored_expired, &mut entries, &mut expired_entries, &mut seen);
+            Self::snapshot_restored(&restored, &restored_expired, &mut entries, &mut expired_entries, &mut seen,
+                &self.handover_wal_conflicts);
+            crate::codex_channel::append_outstanding_wal(self, &mut entries, &mut seen);
         }
         // (아래 주석은 위 `snapshot_restored` 호출의 근거다 — 함수 정의는 이 파일 하단.)
         // ★(0.14.31 · 리뷰 R1(R6회차) · codex major) 두 복원 컬렉션은 **한 스냅샷**이어야 한다.
@@ -7525,6 +7596,36 @@ impl Daemon {
         !self.queue_persist_dirty.load(Ordering::Acquire)
     }
 
+    /// Confirm the on-disk WAL under the existing writer lock. The channel's
+    /// reservation keeps these IDs stable while other seats may update theirs.
+    pub(crate) fn try_persist_queue_state(&self, ids: &[String], present: bool) -> std::io::Result<()> {
+        self.persist_queue_state();
+        let _serial = self.queue_persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.queue_wal_durable() {
+            return Err(std::io::Error::other("queue WAL write failed"));
+        }
+        let dir = state_dir(&self.socket_path);
+        let mut union = std::collections::HashSet::new();
+        let mut active = std::collections::HashSet::new();
+        for name in ["queue-state.json", "queue-expired.json"] {
+            let file = std::fs::File::open(dir.join(name))?;
+            let rows: Vec<serde_json::Value> = serde_json::from_reader(&file)?;
+            for row in rows {
+                if let Some(id) = row.get("id").or_else(|| row.get("mid")).and_then(|v| v.as_str()) {
+                    if name == "queue-state.json" {
+                        active.insert(id.to_owned());
+                    }
+                    union.insert(id.to_owned());
+                }
+            }
+            file.sync_all()?;
+        }
+        if !ids.iter().all(|id| if present { active.contains(id) } else { !union.contains(id) }) {
+            return Err(std::io::Error::other("queue WAL lacks the requested handover state"));
+        }
+        std::fs::File::open(dir)?.sync_all()
+    }
+
     /// 복원 두 컬렉션의 스냅샷을 한 임계영역 안에서 뜬다(가드는 호출부가 쥐고 있다 — 이 함수는
     /// 순수 복사만 한다). ★비타입 감사 지점 ②(§restored_queue): 잔존 복원분은 Value **통짜 복제**라
     /// 신 필드가 자동 보존된다 — 필드별 재조립으로 바꾸면 결손 위험이 생기니 통짜 복제를 유지하라.
@@ -7535,6 +7636,7 @@ impl Daemon {
         entries: &mut Vec<serde_json::Value>,
         expired_entries: &mut Vec<serde_json::Value>,
         seen: &mut std::collections::HashSet<String>,
+        handover_conflicts: &std::collections::BTreeSet<String>,
     ) {
         let key = |it: &serde_json::Value| -> Option<String> {
             it.get("id")
@@ -7544,14 +7646,14 @@ impl Daemon {
         };
         for it in restored {
             if let Some(k) = key(it) {
-                if seen.insert(k) {
+                if seen.insert(k.clone()) || handover_conflicts.contains(&k) {
                     entries.push(it.clone());
                 }
             }
         }
         for it in restored_expired {
             if let Some(k) = key(it) {
-                if seen.insert(k) {
+                if seen.insert(k.clone()) || handover_conflicts.contains(&k) {
                     expired_entries.push(it.clone());
                 }
             }
@@ -7621,6 +7723,9 @@ impl Daemon {
                 //   였다(값 산식의 갈림은 컴파일러가 잡지 못한다). 지금은 공용 함수 하나다 —
                 //   감사 지점 ③은 소멸했다(현재 값 동일 → 동작 무변경).
                 let mut entry = queue_entry_from_row(it);
+                if crate::codex_channel::persisted_id(self, &entry.id) {
+                    return true;
+                }
                 let expired_now = entry.expired_at.is_none()
                     && queue_entry_expired(&entry, now, default_ttl);
                 if force_expired || entry.expired_at.is_some() || expired_now {
@@ -8075,6 +8180,7 @@ impl Daemon {
             // ★(0.14.31 · WP-5) 만료 큐·배달 간격 시계·stale 입력 관측 — 전부 빈 채로 출발.
             expired_queue: Mutex::new(std::collections::VecDeque::new()),
             inject_reservation: Mutex::new(None),
+            codex_channel: Mutex::new(crate::codex_channel::Seat::default()),
             queue_hold: Mutex::new(None),
             receiver_proof: Mutex::new(None),
             submit_assoc: Mutex::new(crate::submit_assoc::AssociationTable::default()),
@@ -8421,7 +8527,7 @@ impl Daemon {
                 }
                 None => {
                     let dropped: Vec<QueueEntry> =
-                        crate::governance::drain_active_except_inflight(&surf);
+                        crate::governance::drain_departing_active(&surf);
                     if !dropped.is_empty() {
                         // ★(0.14.31 · 리뷰 R2 · claude minor) 원장 묘비 먼저(최선 노력 · 배치).
                         crate::governance::record_active_drain(
@@ -8777,14 +8883,14 @@ impl Daemon {
             .cloned()
             .collect();
         let mut still_writing = 0usize;
-        for s in surfaces {
+        for s in &surfaces {
             // 예약 생성이 `pending_queue` 안이므로 같은 락 아래에서 취소해야 창이 없다.
             let _q = s.pending_queue.lock().unwrap_or_else(|e| e.into_inner());
             if !s.cancel_inject_reservation().is_empty() {
                 still_writing += 1;
             }
         }
-        still_writing
+        still_writing + crate::codex_channel::detached_launches(self, &surfaces)
     }
 
     /// T4-15 pause 상태 영속 — 데몬 재시작 후에도 kill-switch가 유지된다.

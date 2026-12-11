@@ -999,6 +999,7 @@ fn d9_order_a3_never_ahead_of_a_held_head() {
                     entry_ids: vec![head.clone()],
                     body_offset: 3,
                     held_at: crate::state::now_epoch(),
+                    handover: None,
                 },
             );
         } else {

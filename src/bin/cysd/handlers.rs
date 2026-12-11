@@ -509,7 +509,7 @@ fn migrate_seat_queue(
     //   승계만 그 규약 밖이었다. 지금은 같은 헬퍼를 쓴다: 인계를 **취소**하고, 취소에 실패한
     //   (=이미 쓰기로 확정된) 항목만 구 좌석에 남긴다. 대기 항목은 종전대로 전부 이관된다.
     let drained: Vec<crate::state::QueueEntry> =
-        governance::drain_active_except_inflight(prev);
+        governance::drain_departing_active(prev);
     if drained.is_empty() {
         return; // 이관 0건 — 이벤트도 없다(발행은 사실의 파생)
     }
@@ -525,6 +525,16 @@ fn migrate_seat_queue(
         Some(next.id),
         crate::state::queue_migrated_payload(prev.id, next.id, role, &drained),
     );
+}
+
+#[cfg(test)]
+pub(crate) fn test_migrate_seat_queue(
+    daemon: &Arc<Daemon>,
+    prev: &Arc<crate::state::Surface>,
+    next: &Arc<crate::state::Surface>,
+    role: &str,
+) {
+    migrate_seat_queue(daemon, prev, next, role);
 }
 
 /// ★SEAT 승계 고지 — **무음 승계 금지**.
@@ -4385,16 +4395,20 @@ fn enqueue_bound_body(
     let pushed = {
         let mut q = surface.pending_queue.lock().unwrap();
         if q.len() >= 100 {
-            None
-        } else {
-            let entry = daemon.next_queue_entry(body.text.clone(), entry_from, "send");
+            Err("pending queue cap (100) reached")
+        } else if let Some(entry) = daemon.try_next_queue_entry(body.text.clone(), entry_from, "send") {
             q.push_back(entry.clone());
-            Some((entry, q.len()))
+            Ok((entry, q.len()))
+        } else {
+            Err("queue ID sequence exhausted")
         }
     };
-    let Some((entry, depth)) = pushed else {
-        restore_held_body(daemon, surface, body);
-        return err_response(id, "queue_full", "pending queue cap (100) reached");
+    let (entry, depth) = match pushed {
+        Ok(pushed) => pushed,
+        Err(reason) => {
+            restore_held_body(daemon, surface, body);
+            return err_response(id, "queue_full", reason);
+        }
     };
     daemon.bus.publish(
         "queue.enqueued",
@@ -7517,7 +7531,9 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                         };
                         return Reply::Single(err_response(&id, "queue_full", msg));
                     }
-                    let mut entry = daemon.next_queue_entry(text.clone(), entry_from, "send");
+                    let Some(mut entry) = daemon.try_next_queue_entry(text.clone(), entry_from, "send") else {
+                        return Reply::Single(err_response(&id, "queue_full", "queue ID sequence exhausted"));
+                    };
                     entry.authoritative = authoritative;
                     // Head placement (§2): behind the pinned prefix and earlier authoritative jobs; every other send keeps the tail.
                     let at = if authoritative {
@@ -8422,7 +8438,9 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                             "pending queue cap (100) reached",
                         ));
                     }
-                    let entry = daemon.next_queue_entry(String::new(), entry_from, "send-key");
+                    let Some(entry) = daemon.try_next_queue_entry(String::new(), entry_from, "send-key") else {
+                        return Reply::Single(err_response(&id, "queue_full", "queue ID sequence exhausted"));
+                    };
                     q.push_back(entry.clone());
                     (entry, q.len())
                 };
@@ -12856,6 +12874,15 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
         }
         "queue.list" => {
             let filter_sid = resolve_surface_id(&params);
+            if params.get("handed_over").and_then(Value::as_bool).unwrap_or(false) {
+                let mut snapshot: Vec<_> = daemon.surfaces.lock().unwrap().values().cloned().collect();
+                snapshot.sort_by_key(|s| s.id);
+                let entries: Vec<_> = snapshot.iter()
+                    .filter(|s| filter_sid.is_none_or(|id| id == s.id))
+                    .flat_map(|s| crate::codex_channel::history(s))
+                    .collect();
+                return Reply::Single(ok_response(&id, json!({"entries": entries})));
+            }
             // ★(0153 SEND-HELD) the held-body view: waiting bodies and the kept record (`held:true` in the reply tells a
             //   new CLI that this daemon answered it).
             if params.get("held").and_then(Value::as_bool).unwrap_or(false) {
@@ -12939,6 +12966,9 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                         "remedy_code": remedy_code, "remedy": remedy,
                         "draft_visible": draft_visible, "ghost_after_cursor": ghost_after_cursor,
                     });
+                    if let Some(reason) = crate::codex_channel::off_for(s, &e.id) {
+                        row["codex_channel"] = json!(reason);
+                    }
                     if full {
                         row["text"] = json!(e.text);
                     }

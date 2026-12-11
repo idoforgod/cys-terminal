@@ -4178,12 +4178,12 @@ mod defect_intake_tests {
         let governance = include_str!("governance.rs");
         let handlers = include_str!("handlers.rs");
         let sites: [(&str, &str, &str); 6] = [
-            ("governance.rs enqueue_master_wakeup (approval wake)", governance, "daemon.next_queue_entry(text.to_string(), None, \"governance-approval\")"),
-            ("governance.rs queue_expiry_pass (expired-entry notice)", governance, "daemon.next_queue_entry(text, None, QUEUE_NOTICE_ORIGIN)"),
+            ("governance.rs enqueue_master_wakeup (approval wake)", governance, "daemon.try_next_queue_entry(text.to_string(), None, \"governance-approval\")"),
+            ("governance.rs queue_expiry_pass (expired-entry notice)", governance, "daemon.try_next_queue_entry(text, None, QUEUE_NOTICE_ORIGIN)"),
             ("governance.rs revive_queue_entry", governance, "return Err(QueueOpDenied::QueueFull);"),
-            ("handlers.rs enqueue_bound_body (send)", handlers, "daemon.next_queue_entry(body.text.clone(), entry_from, \"send\")"),
-            ("handlers.rs dispatch_method send --queued / converted send", handlers, "daemon.next_queue_entry(text.clone(), entry_from, \"send\")"),
-            ("handlers.rs dispatch_method send-key --queued", handlers, "daemon.next_queue_entry(String::new(), entry_from, \"send-key\")"),
+            ("handlers.rs enqueue_bound_body (send)", handlers, "daemon.try_next_queue_entry(body.text.clone(), entry_from, \"send\")"),
+            ("handlers.rs dispatch_method send --queued / converted send", handlers, "daemon.try_next_queue_entry(text.clone(), entry_from, \"send\")"),
+            ("handlers.rs dispatch_method send-key --queued", handlers, "daemon.try_next_queue_entry(String::new(), entry_from, \"send-key\")"),
         ];
         let probe = "q.len() >= ";
         for (site, src, guarded) in sites {

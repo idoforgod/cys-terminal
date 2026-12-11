@@ -945,6 +945,102 @@ fn append_line(p: &Path, rec: &Value) -> Outcome {
     append_lines_opt(p, std::slice::from_ref(rec), false)
 }
 
+/// A channel terminal is a sender-visible result, not a typed-receipt record.
+pub(crate) fn record_handover_terminal(daemon: &crate::state::Daemon, surface: u64, row: &Value, check_existing: bool) -> bool {
+    let path = ledger_path(&daemon.socket_path);
+    let Some(dir) = path.parent() else { return false };
+    let Some(request) = row["request_id"].as_str() else { return false };
+    let origin = if row["state"] == "handed_over" { "queue_handover" } else { "queue_handover_unknown" };
+    let recorded = (|| -> std::io::Result<()> {
+        std::fs::create_dir_all(dir)?;
+        let _guard = ledger_lock();
+        if check_existing {
+            if let Some((existing, saved_path)) = find_handover_terminal(&path, request, &row["entry_ids"])? {
+                if handover_payload(&existing) != handover_payload(row) {
+                    return Err(std::io::Error::other("different terminal outcome for handover request"));
+                }
+                return sync_handover_ledger(&saved_path);
+            }
+        }
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() > LEDGER_MAX_BYTES) && !rotate_if_needed(&path) {
+            return Err(std::io::Error::other("ledger rotation refused"));
+        }
+        let mut entry = row.clone();
+        entry["v"] = json!(LEDGER_SCHEMA);
+        entry["origin"] = json!(origin);
+        entry["surface"] = json!(surface.to_string());
+        entry["ts_epoch"] = json!(crate::state::now_epoch());
+        entry["queue_entry_id"] = row["entry_ids"][0].clone();
+        entry["sha256"] = json!(digest_text(&format!("{origin}:{request}")));
+        entry["chars"] = json!(0);
+        match append_lines_opt(&path, &[entry], true) {
+            Outcome::Recorded => sync_handover_ledger(&path),
+            Outcome::Failed(error) => Err(std::io::Error::other(error)),
+            Outcome::Blank => Err(std::io::Error::other("empty handover terminal")),
+        }
+    })();
+    if let Err(error) = &recorded {
+        daemon.bus.publish("delivery.record_failed", "system", Some(surface),
+            json!({"origin": origin, "error": error.to_string()}));
+    }
+    recorded.is_ok()
+}
+
+fn sync_handover_ledger(path: &Path) -> std::io::Result<()> {
+    open_ledger_regular(path, false)?.sync_data()?;
+    let dir = path.parent().ok_or_else(|| std::io::Error::other("handover ledger has no parent"))?;
+    std::fs::File::open(dir)?.sync_all()
+}
+
+fn handover_payload(row: &Value) -> Value {
+    json!({"entry_ids": row["entry_ids"], "request_id": row["request_id"], "state": row["state"],
+        "thread": row["thread"], "via": row["via"], "confirmed": false,
+        "body_sha256": row["body_sha256"], "reason": row["reason"]})
+}
+
+/// A full readable scan with no terminal is absence. Unreadable files or
+/// malformed matching lines are inconclusive; discordant matching rows conflict.
+fn find_handover_terminal(path: &Path, request: &str, members: &Value) -> std::io::Result<Option<(Value, PathBuf)>> {
+    use std::io::{BufRead, BufReader, Error, ErrorKind};
+    let mut found: Option<(Value, PathBuf)> = None;
+    for candidate in [path.to_path_buf(), path.with_extension("jsonl.1")] {
+        let file = match open_ledger_regular(&candidate, false) {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        for line in BufReader::new(file).lines() {
+            let line = line?;
+            if !line.contains(request) { continue }
+            let row: Value = serde_json::from_str(&line)?;
+            if row["request_id"] != request { continue }
+            let state = match row["origin"].as_str() {
+                Some("queue_handover") => "handed_over",
+                Some("queue_handover_unknown") => "unknown",
+                _ => continue,
+            };
+            if row["entry_ids"] != *members || row["state"] != state
+                || found.as_ref().is_some_and(|(prior, _)| handover_payload(prior) != handover_payload(&row))
+            {
+                return Err(Error::new(ErrorKind::InvalidData, "conflicting terminal for handover request"));
+            }
+            if found.is_none() {
+                found = Some((row, candidate.clone()));
+            }
+        }
+    }
+    Ok(found)
+}
+
+pub(crate) fn handover_terminal(
+    daemon: &crate::state::Daemon, record: &crate::state::PersistedWriteHold,
+) -> std::io::Result<Option<(Option<u64>, Value)>> {
+    let _guard = ledger_lock();
+    let path = ledger_path(&daemon.socket_path);
+    Ok(find_handover_terminal(&path, &record.request_id, &json!(record.entry_ids))?
+        .map(|(row, _)| (row["surface"].as_str().and_then(|s| s.parse().ok()), handover_payload(&row))))
+}
+
 /// 여러 레코드를 **한 번 열어** append 한다(R6 조각 기록용). 파일 열기는 1회지만 write 는
 /// `APPEND_CHUNK_BYTES` 이하로 끊는다 — 한 번에 수십 KB 를 쓰면 O_APPEND 원자성이 깨져
 /// 동시 기록자와 줄이 섞일 수 있기 때문이다(섞인 줄은 판독자에서 `ledger_bad_lines`).

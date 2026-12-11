@@ -2660,14 +2660,15 @@ fn enqueue_master_wakeup(daemon: &Arc<Daemon>, detected_sid: u64, text: &str) {
             None
         } else if q.len() >= 100 {
             None // 큐 포화 — 종전대로 조용히 무시
-        } else {
+        } else if let Some(entry) = daemon.try_next_queue_entry(text.to_string(), None, "governance-approval") {
             // ★G1(W2-A): enqueue 3경로 중 governance 경로 — origin 태그로 관통 추적.
             // ★G1(W2-B): 이벤트에 항목 조준점(queue_entry_id/seq/enqueued_at)을 동봉하려
             // entry를 밖으로 넘긴다(발급-적재-발행의 항목 동일성 보장).
-            let entry = daemon.next_queue_entry(text.to_string(), None, "governance-approval");
             q.push_back(entry.clone());
             recent.insert(approval_wakeup_hash(text), now);
             Some((entry, q.len()))
+        } else {
+            None
         }
     };
     if suppressed {
@@ -5298,7 +5299,7 @@ fn close_surface_effect(daemon: &Arc<Daemon>, operation: CloseOperation<'_>, cau
     );
     // 미배달 큐 폐기 통지 — queued:true 응답을 받은 발신자의 무음 메시지 유실 차단
     // (★G1(W2-B): payload는 폐기 3발행처 공용 빌더 — 스키마 단일 소유).
-    let dropped: Vec<crate::state::QueueEntry> = drain_active_except_inflight(&surface);
+    let dropped: Vec<crate::state::QueueEntry> = drain_departing_active(&surface);
     if !dropped.is_empty() {
         // ★(0.14.31 · 리뷰 R2 · claude minor) 원장 묘비 먼저(최선 노력 · 배치) — 좌석이 사라지는
         //   경로라 항목을 보존할 자리가 없다. 기록 실패는 `delivery.record_failed` 로 드러난다.
@@ -9802,7 +9803,7 @@ fn queue_blocked_sig(seats: &[BlockedSeat], daemon_paused: bool, restored_entrie
 /// 사유 파일의 한 행(본문·미리보기는 싣지 않는다 — 사유·수치·id 만).
 fn queue_blocked_row(r: &BlockedSeat, d: &QueueBlockDiag) -> Value {
     let (code, _) = queue_remedy(&r.blocked_by, d);
-    json!({
+    let mut row = json!({
         "surface_id": r.s.id,
         "surface_ref": cys::surface_ref(r.s.id),
         "role": r.s.role.lock().unwrap_or_else(|e| e.into_inner()).clone(),
@@ -9819,7 +9820,11 @@ fn queue_blocked_row(r: &BlockedSeat, d: &QueueBlockDiag) -> Value {
         "input_model": d.input_model,
         "remedy_code": code,
         "screen_diag": screen_diag_json(d),
-    })
+    });
+    if let Some(reason) = crate::codex_channel::off_for(&r.s, &r.head.id) {
+        row["codex_channel"] = json!(reason);
+    }
+    row
 }
 
 /// ★(0.14.43 · RQFIX2 m-6) 사유 파일 본문에 **사후 분석할 정보가 있는가**(순수) — `.prev` 회전 판정용. 정보 없음 = `surfaces` 가 **빈 배열** ∧ `restored_entries` 가 0 또는 없음 ∧
@@ -10145,7 +10150,7 @@ fn queue_digest_max_chars() -> usize {
 /// WP17: lexical classification only; preserve the original body, including whitespace and
 /// subsequent lines. A command word is ASCII letter + ASCII alphanumeric / '_' / '-', then
 /// Unicode whitespace or end. Paths such as /tmp/file are not command words; /tmp alone is.
-fn queued_slash_command(text: &str) -> bool {
+pub(crate) fn queued_slash_command(text: &str) -> bool {
     let Some(rest) = text.trim_start().strip_prefix('/') else { return false };
     let mut chars = rest.chars();
     if !chars.next().is_some_and(|c| c.is_ascii_alphabetic()) { return false; }
@@ -10237,6 +10242,51 @@ pub(crate) fn render_queue_digest(from: Option<&str>, texts: &[String]) -> Strin
         out.push_str(&format!("[{}/{}] {}\n", i + 1, texts.len(), t));
     }
     out
+}
+
+pub(crate) fn codex_handover_body(
+    daemon: &Daemon, q: &std::collections::VecDeque<crate::state::QueueEntry>,
+) -> (Vec<String>, String) {
+    let prefix = queue_digest_prefix(q.iter().map(|e| e.text.as_str()));
+    let from = q.front().and_then(|e| e.from.as_deref());
+    let froms: Vec<_> = q.iter().take(prefix).map(|e| e.from.clone()).collect();
+    let origins: Vec<_> = q.iter().take(prefix).map(merge_origin_key).collect();
+    let lengths: Vec<_> = q.iter().take(prefix).map(|e| e.text.chars().count()).collect();
+    let now = now_epoch();
+    let ttl = crate::state::queue_ttl_default_secs();
+    let (ids, parts): (Vec<_>, Vec<_>) = plan_queue_merge(
+        &froms, &origins, &lengths, queue_digest_max_items(), queue_digest_max_chars(),
+    ).into_iter().filter_map(|i| q.get(i))
+        .filter(|e| !crate::state::queue_entry_expired(e, now, ttl))
+        .filter(|e| !crate::codex_channel::persisted_id(daemon, &e.id))
+        .map(|e| (e.id.clone(), e.text.clone())).unzip();
+    (ids, cys::paste_fence::sanitize_owned(render_queue_digest(from, &parts)))
+}
+
+pub(crate) fn codex_handover_quiet(s: &crate::state::Surface) -> bool {
+    !s.last_human_input.lock().unwrap_or_else(|e| e.into_inner())
+        .is_some_and(|t| t.elapsed().as_secs() < queue_human_quiet_secs())
+}
+
+pub(crate) fn codex_handover_eligible(
+    daemon: &Arc<Daemon>, s: &Arc<crate::state::Surface>, epoch: u64,
+) -> bool {
+    use crate::codex_channel::candidate_reason as eligible_reason;
+    if s.exited.load(Ordering::Acquire)
+        || daemon.paused.load(Ordering::Acquire)
+        || !daemon.get_surface(s.id).is_some_and(|current| Arc::ptr_eq(&current, s))
+        || s.agent_epoch.load(Ordering::Acquire) != epoch
+        || !codex_handover_quiet(s)
+        || s.queue_paused_until.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| t > Instant::now())
+        || quiesce_hold_active(quiescing_since_and_age(daemon, s).map(|(_, age)| age), queue_quiesce_hold_secs())
+    {
+        return false;
+    }
+    let defs = load_adapter_defs();
+    let Some((markers, placeholder)) = surface_prompt_marker(s, &defs) else { return false };
+    let obs = observe_prompt(s, &markers);
+    matches!(prompt_gate_verdict(&prompt_gate_input(daemon, s, &obs.marker, placeholder.as_deref(), &obs)),
+        PromptGate::Blocked(reason) if eligible_reason(reason))
 }
 
 /// ★G1(W2-D): 배달 성과 — deliver_head_locked 의 반환값. queue.deliver RPC(W2-E)가
@@ -11145,6 +11195,7 @@ fn hold_partial_write(
             entry_ids: d.merged_ids.clone(),
             body_offset: envelope.body_offset,
             held_at,
+            handover: None,
         };
         for id in &d.merged_ids {
             w.insert(id.clone(), rec.clone());
@@ -11173,6 +11224,7 @@ fn publish_write_held(
         crate::state::QueueHoldKind::Refused => "refused",
         crate::state::QueueHoldKind::PartialExact => "partial_exact",
         crate::state::QueueHoldKind::PartialUnknown => "partial_unknown",
+        crate::state::QueueHoldKind::Handover => "handover",
     };
     daemon.bus.publish(
         "queue.write_held",
@@ -11218,6 +11270,7 @@ pub(crate) fn queue_write_hold_block_at(
         let mut h = s.queue_hold.lock().unwrap();
         let hold = h.as_mut()?;
         match hold.kind {
+            K::Handover => Some(crate::codex_channel::IN_FLIGHT),
             K::Refused => hold.next_retry.filter(|t| now < *t).map(|_| BLOCKED_RECEIVER_HELD),
             // A resumed run of this request is in the writer: its terminal settles the hold (no notice, no release).
             K::PartialExact | K::PartialUnknown if hold.resuming => Some(BLOCKED_PARTIAL_WRITE),
@@ -11446,7 +11499,7 @@ pub(crate) fn reconciliation_rows(daemon: &Arc<Daemon>, filter_sid: Option<u64>)
         let kind = match h.kind {
             K::PartialExact => "partial_exact",
             K::PartialUnknown => "partial_unknown",
-            K::Refused => continue,
+            K::Refused | K::Handover => continue,
         };
         listed.insert(h.request_id.clone());
         if filter_sid.is_some_and(|f| f != s.id) {
@@ -11535,7 +11588,7 @@ fn queue_write_admission_held(s: &crate::state::Surface, now: std::time::Instant
     s.queue_hold.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|hold| {
         match hold.kind {
             crate::state::QueueHoldKind::Refused => hold.next_retry.is_some_and(|due| now < due),
-            crate::state::QueueHoldKind::PartialExact | crate::state::QueueHoldKind::PartialUnknown => true,
+            crate::state::QueueHoldKind::PartialExact | crate::state::QueueHoldKind::PartialUnknown | crate::state::QueueHoldKind::Handover => true,
         }
     })
 }
@@ -11550,9 +11603,14 @@ fn adopt_persisted_write_hold(daemon: &Arc<Daemon>, s: &Arc<crate::state::Surfac
     if s.queue_hold.lock().unwrap().is_some() {
         return;
     }
-    let head = s.pending_queue.lock().unwrap().front().map(|e| e.id.clone());
-    let Some(head) = head else { return };
-    let Some(h) = daemon.write_holds.lock().unwrap_or_else(|e| e.into_inner()).get(&head).cloned() else { return };
+    let h = {
+        let q = s.pending_queue.lock().unwrap();
+        let holds = daemon.write_holds.lock().unwrap_or_else(|e| e.into_inner());
+        q.front().and_then(|head| holds.get(&head.id))
+            .filter(|hold| hold.kind != "handover")
+            .cloned()
+    };
+    let Some(h) = h else { return };
     let reason = format!("daemon_restart:{}", h.reason);
     let envelope = crate::agent_write::Envelope { body_offset: h.body_offset, ..Default::default() };
     {
@@ -11630,6 +11688,7 @@ fn release_partial_write_hold(
         crate::state::QueueHoldKind::PartialExact => "partial_exact",
         crate::state::QueueHoldKind::PartialUnknown => "partial_unknown",
         crate::state::QueueHoldKind::Refused => "refused",
+        crate::state::QueueHoldKind::Handover => "handover",
     };
     daemon.bus.publish(
         "queue.write_released",
@@ -11931,7 +11990,11 @@ pub(crate) fn deliver_head_locked(
                     .is_some_and(|e| !crate::state::queue_entry_expired(e, now, default_ttl))
         });
         let merged: Vec<crate::state::QueueEntry> =
-            picked.iter().filter_map(|&i| q.get(i).cloned()).collect();
+            picked.iter().filter_map(|&i| q.get(i))
+                .filter(|e| !crate::codex_channel::persisted_id(daemon, &e.id)).cloned().collect();
+        if merged.first().is_none_or(|e| e.id != entry.id) {
+            break 'tx None;
+        }
         let texts: Vec<String> = merged.iter().map(|e| e.text.clone()).collect();
         // ★(0.14.42 · 설계 C D3) 원장 선기록 **앞**에서 살균 — 원장·Inject·`Delivered.body` 가 같은 값이다.
         //   머리의 발신 라벨(클라이언트 자기신고 from)까지 덮는다. 병합 판정(항목 수·글자 수)은 위에서 원문으로
@@ -12531,6 +12594,9 @@ fn enforce_restored_expired_cap(daemon: &Arc<Daemon>, now: f64, budget: &mut usi
         let mut by_sid: HashMap<Option<u64>, Vec<(f64, usize)>> = HashMap::new();
         for (i, it) in rx.iter().enumerate() {
             let e = crate::state::queue_entry_from_row(it);
+            if crate::codex_channel::persisted_id(daemon, &e.id) {
+                continue;
+            }
             by_sid.entry(it.get("surface_id").and_then(|v| v.as_u64())).or_default()
                 .push((e.order_at(), i));
         }
@@ -12588,6 +12654,8 @@ fn enforce_restored_expired_global_cap(daemon: &Arc<Daemon>, now: f64, budget: &
         let mut keys: Vec<(bool, f64, usize)> = rx
             .iter()
             .enumerate()
+            .filter(|(_, row)| !row["id"].as_str().is_some_and(|id|
+                crate::codex_channel::persisted_id(daemon, id)))
             .map(|(i, it)| {
                 let active = it
                     .get("role")
@@ -12735,7 +12803,7 @@ fn park_active_into(
     s: &Arc<crate::state::Surface>,
     role: &str,
 ) -> Vec<crate::state::QueueEntry> {
-    let taken = drain_active_except_inflight(s);
+    let taken = drain_departing_active(s);
     let role_opt = Some(role.to_string());
     for e in &taken {
         if rq.iter().any(|it| it.get("id").and_then(|v| v.as_str()) == Some(e.id.as_str())) {
@@ -12772,8 +12840,28 @@ fn publish_parked(
 pub(crate) fn drain_active_except_inflight(
     s: &Arc<crate::state::Surface>,
 ) -> Vec<crate::state::QueueEntry> {
+    drain_active(s, false)
+}
+
+pub(crate) fn drain_departing_active(s: &Arc<crate::state::Surface>) -> Vec<crate::state::QueueEntry> {
+    drain_active(s, true)
+}
+
+fn drain_active(s: &crate::state::Surface, departing: bool) -> Vec<crate::state::QueueEntry> {
     let mut q = s.pending_queue.lock().unwrap();
-    let keep = s.cancel_inject_reservation();
+    let channel_members = s.queue_hold.lock().unwrap().as_ref()
+        .filter(|h| h.kind == crate::state::QueueHoldKind::Handover)
+        .map(|h| h.entry_ids.clone());
+    let keep = if let Some(members) = channel_members {
+        if departing {
+            // A winning pre-launch abort hands rollback to the channel
+            // owner. The departing queue must not dispose of its batch.
+            s.cancel_inject_reservation();
+        }
+        members
+    } else {
+        s.cancel_inject_reservation()
+    };
     let mut out: Vec<crate::state::QueueEntry> = Vec::new();
     q.retain(|e| {
         if keep.iter().any(|k| k == &e.id) {
@@ -12817,8 +12905,9 @@ pub(crate) fn discard_expired_queue(
     let now = now_epoch();
     // ★(0.14.31 · 리뷰 R1 · minor) 원장 append(+fsync)는 **락 밖**에서 한다 — 종전에는 만료 큐
     //   락을 쥔 채 최대 100회 append 를 돌아 그 동안 `queue.list`·persist·revive/drop 이 막혔다.
-    let all: Vec<crate::state::QueueEntry> =
-        { s.expired_queue.lock().unwrap().iter().cloned().collect() };
+    let all: Vec<crate::state::QueueEntry> = s.expired_queue.lock().unwrap().iter()
+        .filter(|entry| !crate::codex_channel::persisted_id(daemon, &entry.id))
+        .cloned().collect();
     if all.is_empty() {
         return 0;
     }
@@ -13007,6 +13096,7 @@ pub(crate) fn queue_expiry_pass(daemon: &Arc<Daemon>) -> bool {
             //   무조건 끊어, 무관한 항목 X 의 진행 중 인계가 매 틱 중단됐다(영수증 없는 원장 선기록).
             let expiring: Vec<String> = q
                 .iter()
+                .filter(|e| !crate::codex_channel::persisted_id(daemon, &e.id))
                 .filter(|e| crate::state::queue_entry_expired(e, now, default_ttl))
                 .map(|e| e.id.clone())
                 .collect();
@@ -13018,6 +13108,10 @@ pub(crate) fn queue_expiry_pass(daemon: &Arc<Daemon>) -> bool {
             let mut i = 0;
             while i < q.len() {
                 if inflight.iter().any(|k| *k == q[i].id) {
+                    i += 1;
+                    continue;
+                }
+                if crate::codex_channel::persisted_id(daemon, &q[i].id) {
                     i += 1;
                     continue;
                 }
@@ -13134,11 +13228,12 @@ pub(crate) fn queue_expiry_pass(daemon: &Arc<Daemon>) -> bool {
                 true // 이미 이 통지가 큐에 있다(크래시 뒤 재시도) — 표식만 세우면 된다
             } else if q.len() >= 100 {
                 false // 발신 큐 가득 — 표식 없이 다음 틱 재시도(유계 · 무부작용)
-            } else {
-                let mut entry = daemon.next_queue_entry(text, None, QUEUE_NOTICE_ORIGIN);
+            } else if let Some(mut entry) = daemon.try_next_queue_entry(text, None, QUEUE_NOTICE_ORIGIN) {
                 entry.id = notice_id;
                 q.push_back(entry);
                 true
+            } else {
+                false
             }
         };
         if enqueued {
@@ -13205,7 +13300,7 @@ fn restored_queue_lifecycle_pass(
             e.paused_total_secs += delta.min(alive_for);
             changed = true;
         }
-        if crate::state::queue_entry_expired(&e, now, default_ttl) {
+        if !crate::codex_channel::persisted_id(daemon, &e.id) && crate::state::queue_entry_expired(&e, now, default_ttl) {
             e.expired_at = Some(now);
             moved.push(crate::state::queue_entry_row(sid, &role, &e));
             return false;
@@ -13235,6 +13330,9 @@ fn restored_queue_lifecycle_pass(
         let sid = sid_of(it);
         let role = role_of(it);
         let e = crate::state::queue_entry_from_row(it);
+        if crate::codex_channel::persisted_id(daemon, &e.id) {
+            continue;
+        }
         let target_ref = cys::surface_ref(sid);
         if !e.expired_event_sent {
             let mut payload =
@@ -13451,6 +13549,9 @@ pub(crate) fn revive_queue_entry(
     if let Some(s) = &home.surface {
         // 한 임계영역(pending → expired)에서 재탐색·이동 — 만료 스윕·배달과의 경합 차단.
         let mut q = s.pending_queue.lock().unwrap();
+        if crate::codex_channel::persisted_id(daemon, entry_id) {
+            return Err(QueueOpDenied::Inflight);
+        }
         if let Some(e) = q.iter().find(|e| e.id == entry_id) {
             return Ok((e.clone(), q.len(), true, Some(s.id)));
         }
@@ -13477,6 +13578,9 @@ pub(crate) fn revive_queue_entry(
     // 락 순서 계약: restored_queue → restored_expired(rehome_restored_queue 와 동일 · AB-BA 차단).
     let mut ra = daemon.restored_queue.lock().unwrap();
     let mut rx = daemon.restored_expired.lock().unwrap();
+    if crate::codex_channel::persisted_id(daemon, entry_id) {
+        return Err(QueueOpDenied::Inflight);
+    }
     let row_id = |it: &Value| {
         it.get("id")
             .and_then(|v| v.as_str())
@@ -13516,6 +13620,9 @@ pub(crate) fn drop_queue_entry(
     if let Some(s) = &home.surface {
         let mut q = s.pending_queue.lock().unwrap();
         let mut x = s.expired_queue.lock().unwrap();
+        if crate::codex_channel::persisted_id(daemon, entry_id) {
+            return Err(QueueOpDenied::Inflight);
+        }
         // ★(0.14.31 · 리뷰 R2 · codex blocking) 인계 중이면 먼저 취소한다 — 취소하지 못한(이미
         //   쓰기로 확정된) 항목은 폐기하지 않는다(폐기 보고 뒤 실제 주입 금지).
         // ★(0.14.31 · 성찰 Q13) 이 항목을 **겨눈** 예약만 끊는다 — 무관한 항목 X 의 인계는 계속된다.
@@ -13562,6 +13669,9 @@ pub(crate) fn drop_queue_entry(
     for (vec, active) in [(&daemon.restored_queue, true), (&daemon.restored_expired, false)] {
         let mut rows = vec.lock().unwrap();
         if let Some(pos) = rows.iter().position(|it| row_id(it).as_deref() == Some(entry_id)) {
+            if crate::codex_channel::persisted_id(daemon, entry_id) {
+                return Err(QueueOpDenied::Inflight);
+            }
             let e = crate::state::queue_entry_from_row(&rows[pos]);
             let sid = home.surface_id.unwrap_or(0);
             if !crate::delivery::record_queue_tombstone(daemon, sid, &e, "dropped", now) {
@@ -13881,6 +13991,9 @@ pub(crate) fn force_deliver_entry(
         if q.is_empty() {
             return Err(ForceDeliverDenied::QueueEmpty);
         }
+        if crate::codex_channel::persisted_id(daemon, entry_id.unwrap_or(&q[0].id)) {
+            return Err(ForceDeliverDenied::Raced);
+        }
         match entry_id {
             None => (q.front().expect("non-empty").clone(), None),
             Some(tid) => {
@@ -14019,6 +14132,7 @@ fn deliver_queued(
     //   수명)에서는 데몬 pause 중 TTL 경계의 복원 행이 이번 틱 크레딧을 받기 **전에** rehome 의 폴백
     //   분류로 만료됐다. 지금은 보존소가 먼저 크레딧·스윕을 받고, 그 뒤 rehome 이 목적지만 배정한다
     //   (같은 틱 델타의 이중 적립도 없다 — rehome 된 행은 이 틱의 좌석 순회에 아직 없었다).
+    crate::codex_channel::retry_settlements(daemon);
     let mut persist = queue_expiry_pass(daemon);
     persist |= daemon.rehome_restored_queue() > 0;
     // ★(0.14.31 · 리뷰 R1 · codex blocking) **미영속 재시도** — 직전 persist 가 어느 단계에서든
@@ -14272,6 +14386,11 @@ fn deliver_queued(
                     // 사유를 갈라 기록한다 — 손잡이가 다르다(입력줄 점유는 사람이 비워야 풀리고,
                     // 경계 미도달은 화면이 바뀌면 저절로 풀린다).
                     block(why);
+                    // ★(0156 · codex-channel slice 1) The two pane-size holds of a Codex seat may be taken over by `codex queue`
+                    //   (the row keeps its `blocked_by`; the hand-over runs off this thread). Every other reason is untouched.
+                    if crate::codex_channel::candidate_reason(why) {
+                        crate::codex_channel::try_handover(daemon, &s, why);
+                    }
                     continue;
                 }
                 // 프롬프트 경계 배달은 quiet 대기를 거치지 않는다 — overdue(제한 배달) 표식도 아니다.
@@ -14626,6 +14745,2049 @@ impl Drop for ReapEnvGuard {
 
 #[cfg(test)]
 mod tests {
+    // ═════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════
+    // 0156 codex-channel slice 1 — integration tests, written FIRST (commit 1). They drive the real `deliver_queued` through `tick`,
+    // the real queue/ledger/event/RPC surfaces and the boot adoption; only the machine (process lookup, lsof, `codex --version`,
+    // the `codex queue` child, the clock) is a fake behind `crate::codex_channel::Env`.
+    // Why inside `governance::tests`: `wp5_seat`, `paint_screen`, `tick`, `quiet_since`, `blocked_reason`, `QUEUE_ENV_LOCK` are private to
+    // this module; a sibling file would need ten existing lines widened (deviation from the scope page's `codex_channel_tests.rs`).
+    // Label per test: R = red at commit 1 (the stub answers "old path"), G = guard (green by design; non-vacuous because an R test
+    // runs the same frame with the one differing condition and expects the hand-over).
+    // ═════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════
+    mod codex_channel_tests {
+        use super::{blocked_reason, c5_read_blocked_file, paint_screen, quiet_since, tick, wp5_env, wp5_seat, QUEUE_ENV_LOCK};
+        use crate::codex_channel::fixtures::*;
+        use crate::codex_channel::{self as cc, AgentProc, CliRun, Env, HomeFacts};
+        use crate::state::{Daemon, Surface};
+        use serde_json::{json, Value};
+        use std::collections::VecDeque;
+        use std::path::{Path, PathBuf};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{mpsc, Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        fn hold_record(id: &str, kind: &str) -> crate::state::PersistedWriteHold {
+            crate::state::PersistedWriteHold {
+                kind: kind.into(), reason: "fixture".into(), request_id: id.into(),
+                entry_ids: vec![id.into()], body_offset: 0, held_at: crate::state::now_epoch(),
+                handover: None,
+            }
+        }
+
+        #[test]
+        fn cc_dark_default_is_off_without_a_fixture_override() {
+            let _lock = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-dark-default");
+            let daemon = super::drill_daemon("cc-dark-default");
+            assert!(!cc::handover_enabled(&daemon), "release default admits Codex handover");
+        }
+
+        #[test]
+        fn cc_dark_release_switch_rejects_user_activation() {
+            let _lock = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (pack, _env) = wp5_env("cc-dark-user-inputs");
+            let codex_home = pack.join("codex-home");
+            std::fs::create_dir_all(&codex_home).unwrap();
+            std::fs::write(codex_home.join("config.toml"),
+                "[features]\ncodex_handover = true\ncodex_channel = true\n").unwrap();
+            let _on = super::QueueEnvGuard::set(&[
+                ("CODEX_HOME", codex_home.to_str().unwrap()),
+                ("CYS_CODEX_HANDOVER", "on"),
+                ("CYS_CODEX_HANDOVER_ENABLED", "1"),
+                ("CYS_CODEX_CHANNEL", "on"),
+                ("CYS_CODEX_CHANNEL_ENABLED", "1"),
+            ]);
+            let (_, builtin) = cys::pack::PACK_ALL.iter().find(|(name, _)| *name == "agents.json").unwrap();
+            let mut agents: Value = serde_json::from_str(builtin).unwrap();
+            agents["codex"]["handover_enabled"] = json!(true);
+            agents["codex"]["channel_enabled"] = json!(true);
+            std::fs::write(pack.join("agents.json"), serde_json::to_vec(&agents).unwrap()).unwrap();
+
+            for flag in ["--codex-handover", "--codex-channel", "--enable-codex-handover"] {
+                for args in [vec![flag.into()], vec![format!("{flag}=on")], vec![flag.into(), "on".into()]] {
+                    let first = args[0].clone();
+                    assert_eq!(crate::parse_cysd_args(args), crate::CysdCli::Unknown(first));
+                }
+            }
+
+            let (daemon, seat) = wp5_seat("cc-dark-user-inputs", "codex");
+            let _seat_cleanup = SeatCleanup(seat.clone());
+            let state = crate::state::state_dir(&daemon.socket_path);
+            let hold_path = state.join(crate::state::WRITE_HOLDS_FILE);
+            std::fs::write(state.join("autopilot.json"), serde_json::to_vec(&json!({
+                "paused": false, "codex_handover_enabled": true, "codex_channel_enabled": true
+            })).unwrap()).unwrap();
+            for method in ["queue.handover.enable", "queue.codex_channel.enable"] {
+                let request = cys::Request { id: json!(1), method: method.into(), params: json!({"enabled": true}) };
+                let crate::handlers::Reply::Single(response) =
+                    crate::handlers::dispatch(&daemon, request, Some(std::process::id())) else {
+                        panic!("expected one response for {method}");
+                    };
+                assert_eq!(response["error"]["code"], "method_not_found", "{method}: {response}");
+            }
+            // No install_env: this is the same constant the release build uses.
+            assert!(!cc::handover_enabled(&daemon), "release gate admitted handover with user inputs set to ON");
+            arm_held(&seat);
+            let sent = dark_rpc(&daemon, "surface.send_text", json!({
+                "surface_id": seat.id, "text": "ordinary message with activation candidates",
+                "queued": true, "quiet": true, "codex_handover": true, "codex_channel": true,
+            }));
+            assert_eq!(sent["queued"], true);
+            let id = sent["queue_entry_id"].as_str().unwrap();
+            let role = "worker-dark-inputs";
+            *seat.role.lock().unwrap() = Some(role.into());
+            daemon.roles.lock().unwrap().insert(role.into(), seat.id);
+            tick(&daemon);
+            assert!(blocked_reason(&seat).starts_with("alt_screen"), "ordinary queue hit the eligible pane verdict");
+            assert!(!cc::test_seat_busy(&seat), "handover worker started");
+            assert!(!hold_path.try_exists().unwrap(), "queued send created a hold file");
+            daemon.persist_queue_state();
+            assert!(daemon.queue_wal_durable());
+
+            let reboot = Daemon::new(daemon.socket_path.clone());
+            assert!(!cc::handover_enabled(&reboot), "restart admitted a user switch");
+            assert!(reboot.restored_queue.lock().unwrap().iter().any(|row| row["id"] == id));
+            let target = reboot.create_surface(None, Some("sleep 30".into()), None, Some(role.into()), 24, 80).unwrap();
+            let _target_cleanup = SeatCleanup(target.clone());
+            reboot.surfaces.lock().unwrap().insert(target.id, target.clone());
+            *target.agent_meta.lock().unwrap() = Some(("codex".into(), "worker".into()));
+            arm_held(&target);
+            tick(&reboot);
+            assert!(blocked_reason(&target).starts_with("alt_screen"), "restored row hit the eligible pane verdict");
+            assert!(target.pending_queue.lock().unwrap().iter().any(|entry| entry.id == id));
+            assert!(!cc::test_seat_busy(&target), "restart started a handover worker");
+            assert!(!hold_path.try_exists().unwrap(), "restart created a hold file");
+
+            // Separate positive premise for settlement: supply a readable old
+            // hold after the clean restart checks, then leave it unchanged on boot.
+            let hold = hold_record(id, "handover");
+            reboot.persist_queue_state();
+            let bytes = serde_json::to_vec(&[&hold]).unwrap();
+            std::fs::write(&hold_path, &bytes).unwrap();
+            let recovery = Daemon::new(reboot.socket_path.clone());
+            assert!(cc::test_recovery_waiting(&recovery, &hold.request_id), "boot loaded eligible settlement work");
+            tick(&recovery);
+            assert!(cc::test_recovery_waiting(&recovery, &hold.request_id), "settlement worker started");
+            assert_eq!(std::fs::read(&hold_path).unwrap(), bytes);
+            for d in [&daemon, &reboot, &recovery] {
+                for name in ["queue.handed_over", "queue.handover_unknown", "queue.codex_channel_skipped", "queue.handover_settlement_failed"] {
+                    assert!(events(d, name).is_empty(), "user inputs caused channel event {name}");
+                }
+            }
+        }
+
+        fn dark_rpc(daemon: &Arc<Daemon>, method: &str, params: Value) -> Value {
+            let req = cys::Request { id: json!(1), method: method.into(), params };
+            let crate::handlers::Reply::Single(response) = crate::handlers::dispatch(daemon, req, Some(std::process::id())) else {
+                panic!("expected one {method} response");
+            };
+            assert_eq!(response["ok"], true, "{method}: {response}");
+            response["result"].clone()
+        }
+
+        fn assert_dark_no_records(daemon: &Arc<Daemon>, fake: &Fake, phase: &str) {
+            let dir = crate::state::state_dir(&daemon.socket_path);
+            assert!(!daemon.write_holds.lock().unwrap().values().any(|hold| hold.kind == "handover"), "{phase}: RAM hold");
+            assert!(!crate::state::load_write_holds(&dir).values().any(|hold| hold.kind == "handover"), "{phase}: saved hold");
+            assert!(!ledger_recs(daemon).iter().any(|row| {
+                row["origin"].as_str().is_some_and(|origin| origin.starts_with("queue_handover"))
+            }), "{phase}: terminal record");
+            for name in ["queue.handed_over", "queue.handover_unknown", "queue.codex_channel_skipped", "queue.handover_settlement_failed"] {
+                assert!(events(daemon, name).is_empty(), "{phase}: {name}");
+            }
+            assert!(fake.calls().is_empty(), "{phase}: no channel machine call");
+        }
+
+        #[test]
+        fn cc_dark_lifecycle_creates_no_handover_and_preserves_typed_delivery() {
+            let _lock = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-dark-lifecycle");
+            let (daemon, seat) = wp5_seat("cc-dark-lifecycle", "codex");
+            let _seat_cleanup = SeatCleanup(seat.clone());
+            let fake = Fake::new();
+            fake.handover_enabled.store(false, Ordering::Relaxed);
+            let installed = cc::install_env(&daemon, fake.clone());
+            arm_held(&seat);
+            let send = dark_rpc(&daemon, "surface.send_text", json!({
+                "surface_id": seat.id, "text": "ordinary dark queue send", "queued": true, "quiet": true,
+            }));
+            assert_eq!(send["queued"], true);
+            tick(&daemon);
+            assert!(blocked_reason(&seat).starts_with("alt_screen"), "prove the pane reached the handover candidate branch");
+            assert!(!cc::test_seat_busy(&seat), "OFF did not admit a worker");
+            assert_dark_no_records(&daemon, &fake, "send and blocked tick");
+
+            assert_eq!(daemon.set_paused(true), 0);
+            let cleared = dark_rpc(&daemon, "queue.clear", json!({"surface_id": seat.id}));
+            assert_eq!(cleared["cleared"], 1, "cancel removed the ordinary queued request");
+            daemon.set_paused(false);
+            assert_dark_no_records(&daemon, &fake, "cancel");
+
+            let body = enqueue(&daemon, &seat, "ordinary body to rehome", None);
+            let role = "worker-dark";
+            let successor = daemon.create_surface(None, Some("sleep 30".into()), None, Some(role.into()), 24, 80).unwrap();
+            let _successor_cleanup = SeatCleanup(successor.clone());
+            daemon.surfaces.lock().unwrap().insert(successor.id, successor.clone());
+            daemon.roles.lock().unwrap().insert(role.into(), successor.id);
+            crate::handlers::test_migrate_seat_queue(&daemon, &seat, &successor, role);
+            assert_eq!(successor.pending_queue.lock().unwrap().front().map(|entry| entry.id.as_str()), Some(body.as_str()));
+            assert_dark_no_records(&daemon, &fake, "takeover queue migration");
+
+            successor.child.lock().unwrap().kill().expect("stop the fixture seat before production reap");
+            wait_for("fixture successor EOF", 6, || successor.exited.load(Ordering::Acquire));
+            super::super::close_surface(&daemon, successor.id, super::super::CloseCause::Reap).unwrap();
+            assert!(daemon.restored_queue.lock().unwrap().iter().any(|row| row["id"] == body));
+            assert_dark_no_records(&daemon, &fake, "reap");
+            drop(installed);
+
+            let reboot = Daemon::new(daemon.socket_path.clone());
+            let _installed = cc::install_env(&reboot, fake.clone());
+            assert!(reboot.restored_queue.lock().unwrap().iter().any(|row| row["id"] == body));
+            let ready = reboot.create_surface(None, Some("sleep 30".into()), None, Some(role.into()), 24, 80).unwrap();
+            let _ready_cleanup = SeatCleanup(ready.clone());
+            reboot.surfaces.lock().unwrap().insert(ready.id, ready.clone());
+            *ready.agent_meta.lock().unwrap() = Some(("codex".into(), "worker".into()));
+            arm_ready(&ready);
+            wait_for("ordinary typed receipt after restart", 8, || {
+                tick(&reboot);
+                ledger_recs(&reboot).iter().any(|row| row["origin"] == "queue_receipt" && row["queue_entry_id"] == body)
+            });
+            assert_dark_no_records(&reboot, &fake, "restart and ready-pane delivery");
+        }
+
+        #[test]
+        fn cc_dark_existing_recovery_remains_held_without_new_records() {
+            let _lock = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-dark-recovery");
+            let (daemon, seat) = wp5_seat("cc-dark-recovery", "codex");
+            let _cleanup = SeatCleanup(seat.clone());
+            let id = enqueue(&daemon, &seat, "preexisting handover fixture", None);
+            let hold = hold_record(&id, "handover");
+            daemon.write_holds.lock().unwrap().insert(id.clone(), hold.clone());
+            cc::test_persist_holds(&daemon).unwrap();
+            daemon.persist_queue_state();
+            let reboot = Daemon::new(daemon.socket_path.clone());
+            let fake = Fake::new();
+            fake.handover_enabled.store(false, Ordering::Relaxed);
+            let _installed = cc::install_env(&reboot, fake.clone());
+            assert!(cc::test_recovery_waiting(&reboot, &hold.request_id), "prior pending work exists on boot");
+            tick(&reboot);
+            assert!(cc::test_recovery_waiting(&reboot, &hold.request_id), "OFF must not schedule boot settlement");
+            let dir = crate::state::state_dir(&reboot.socket_path);
+            let holds = crate::state::load_write_holds(&dir);
+            assert_eq!(holds.len(), 1);
+            assert_eq!(holds.get(&id), Some(&hold));
+            assert!(ledger_recs(&reboot).is_empty());
+            assert!(fake.calls().is_empty());
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn cc_reordered_wal_keeps_non_head_handover_out_of_both_selectors() {
+            let _lock = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-reordered-wal");
+            let control = super::drill_daemon("cc-reordered-control");
+            let received = crate::state::state_dir(&control.socket_path).join("typed-wire.bin");
+            let command = format!("stty raw -echo; exec cat > '{}'", received.display());
+            let control_seat = control.create_surface(None, Some(command), None, None, 24, 110).unwrap();
+            let _control_cleanup = SeatCleanup(control_seat.clone());
+            control.surfaces.lock().unwrap().insert(control_seat.id, control_seat.clone());
+            *control_seat.agent_meta.lock().unwrap() = Some(("codex".into(), "worker".into()));
+            crate::agent_queue_tests::recorder_file_ready(&received);
+            enqueue(&control, &control_seat, "ordinary control", Some("surface:9"));
+            enqueue(&control, &control_seat, "second control", Some("surface:9"));
+            arm_ready(&control_seat);
+            let baseline = "[큐 다이제스트 2건 · 발신 surface:9]\n[1/2] ordinary control\n[2/2] second control\n";
+            let expected = crate::agent_write::Plan::paste(baseline).with_submit(400, 0).planned_bytes();
+            wait_for("ordinary typed digest reaches its PTY", 6, || {
+                tick(&control);
+                std::fs::metadata(&received).is_ok_and(|m| m.len() >= expected.len() as u64)
+            });
+            assert_eq!(std::fs::read(&received).unwrap(), expected, "ordinary typed wire bytes");
+
+            let mut repeated = Vec::new();
+            for held in [false, true] {
+                let tag = if held { "cc-reordered-channel" } else { "cc-reordered-typed" };
+                let (before, old) = wp5_seat(tag, "codex");
+                let _old_cleanup = SeatCleanup(old.clone());
+                let role = format!("{tag}-seat");
+                *old.role.lock().unwrap() = Some(role.clone());
+                let earlier = crate::state::now_epoch() - 20.0;
+                let owned = enqueue(&before, &old, "previously handed over", Some("surface:9"));
+                let ordinary = enqueue(&before, &old, "send this once", Some("surface:9"));
+                old.pending_queue.lock().unwrap().back_mut().unwrap().enqueued_at = earlier;
+                before.write_holds.lock().unwrap().insert(owned.clone(), hold_record(&owned, "handover"));
+                before.persist_write_holds();
+                before.persist_queue_state();
+                assert!(before.queue_wal_durable(), "fixture WAL write");
+
+                let restarted = Daemon::new(before.socket_path.clone());
+                assert_eq!(restarted.write_holds.lock().unwrap().get(&owned).unwrap().request_id, owned);
+                let state = restarted.create_surface(None, Some("sleep 30".into()), None, Some(role),
+                    24, 80).expect("fresh restart surface");
+                let _new_cleanup = SeatCleanup(state.clone());
+                restarted.surfaces.lock().unwrap().insert(state.id, state.clone());
+                *state.agent_meta.lock().unwrap() = Some(("codex".into(), "worker".into()));
+                assert_eq!(restarted.rehome_restored_queue(), 1, "daemon-owned row does not rehome");
+                let protected = restarted.restored_queue.lock().unwrap().iter()
+                    .find(|row| row["id"] == owned).cloned().expect("owned WAL row");
+                // Also exercise the selector against a live queue projection
+                // of the exact same protected member behind the ordinary head.
+                state.pending_queue.lock().unwrap().push_back(crate::state::queue_entry_from_row(&protected));
+                assert_eq!(state.pending_queue.lock().unwrap().iter().map(|entry| entry.id.clone())
+                    .collect::<Vec<_>>(), [ordinary.clone(), owned.clone()], "WAL rehome must put the earlier ordinary row first");
+
+                let fake = Fake::new();
+                let _fake = cc::install_env(&restarted, fake.clone());
+                if held { arm_held(&state); } else { arm_ready(&state); }
+                let combined_sha = crate::delivery::digest_text(
+                    "[큐 다이제스트 2건 · 발신 surface:9]\n[1/2] send this once\n[2/2] previously handed over\n",
+                );
+                let mut duplicate = false;
+                wait_for("the two restored rows resolve separately or the old request is repeated", 8, || {
+                    tick(&restarted);
+                    let ledger = ledger_recs(&restarted);
+                    duplicate = ledger.iter().any(|row| row["origin"] == "queue"
+                        && row["queue_entry_id"] == ordinary
+                        && (row["sha256"] == combined_sha || row["digest_parts"].as_array().is_some_and(|parts|
+                            parts.iter().any(|part| part["queue_entry_id"] == owned))))
+                        || fake.cli_calls().iter().any(|call| matches!(call, Call::Cli { argv, .. }
+                            if argv.iter().any(|arg| arg.contains("previously handed over"))));
+                    let ordinary_done = if held {
+                        sender_events(&restarted, "queue.handed_over").iter().any(|event|
+                            event["payload"]["entry_ids"] == json!([ordinary]))
+                    } else {
+                        ledger.iter().any(|row| row["origin"] == "queue_receipt"
+                            && row["queue_entry_id"] == ordinary)
+                    };
+                    let old_done = sender_events(&restarted, "queue.handover_unknown").iter().any(|event|
+                        event["payload"]["entry_ids"] == json!([owned]) && event["payload"]["request_id"] == owned);
+                    duplicate || (ordinary_done && old_done)
+                });
+                if duplicate { repeated.push(tag); }
+            }
+            assert!(repeated.is_empty(), "protected non-head row was selected again by {repeated:?}");
+        }
+
+        #[test]
+        fn cc_reaped_seat_leaves_failed_terminal_settlement_reachable() {
+            let _lock = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-reaped-settlement");
+            let (control, ordinary) = wp5_seat("cc-ordinary-wal-bytes", "codex");
+            let _ordinary_cleanup = SeatCleanup(ordinary.clone());
+            let role = Some("cc-ordinary-wal".to_string());
+            *ordinary.role.lock().unwrap() = role.clone();
+            enqueue(&control, &ordinary, "ordinary queued body", Some("surface:9"));
+            let row = crate::state::queue_entry_row(ordinary.id, &role, ordinary.pending_queue.lock().unwrap().front().unwrap());
+            let control_dir = crate::state::state_dir(&control.socket_path);
+            control.persist_queue_state();
+            assert_eq!(std::fs::read(control_dir.join("queue-state.json")).unwrap(), serde_json::to_vec(&[row]).unwrap(),
+                "the ordinary active WAL is byte-for-byte the existing row format");
+            assert_eq!(std::fs::read(control_dir.join("queue-expired.json")).unwrap(), b"[]");
+
+            let (d, s) = wp5_seat("cc-reaped-settlement", "codex");
+            let _cleanup = SeatCleanup(s.clone());
+            *s.role.lock().unwrap() = Some("cc-reap-fixture".into());
+            let fake = Fake::new();
+            let _fake = cc::install_env(&d, fake.clone());
+            let ledger = crate::delivery::ledger_path(&d.socket_path);
+            let saved = ledger.with_extension("fixture-before-terminal");
+            let (blocked_path, prior) = (ledger.clone(), saved.clone());
+            *fake.on_cli.lock().unwrap() = Some(Box::new(move || {
+                std::fs::rename(&blocked_path, &prior).expect("pre-record must already exist");
+                std::fs::create_dir(&blocked_path).expect("a directory refuses the terminal append");
+                json!({"terminal_append_blocked": true})
+            }));
+            fake.set_cli(vec![CliRun { timed_out: true, ..CliRun::default() }]);
+            let id = enqueue(&d, &s, "handover outcome after reap", Some("surface:9"));
+            arm_held(&s);
+            tick(&d);
+            wait_for("terminal append refused", 6, || !events(&d, "delivery.record_failed").is_empty());
+            assert_eq!(fake.cli_calls().len(), 1, "claimed child ran once");
+            assert!(sender_events(&d, "queue.handover_unknown").is_empty());
+            assert!(saved.is_file() && ledger.is_dir(), "fixture must refuse terminal append without a row");
+            s.child.lock().unwrap().kill().expect("stop only the fixture seat");
+            wait_for("fixture seat EOF", 6, || s.exited.load(Ordering::Acquire));
+            super::super::close_surface(&d, s.id, super::super::CloseCause::Reap).expect("actual fixture reap path");
+            assert!(d.get_surface(s.id).is_none(), "reap removed the original seat");
+            d.persist_queue_state();
+            let wal = crate::state::state_dir(&d.socket_path).join("queue-state.json");
+            let before: Vec<Value> = serde_json::from_slice(&std::fs::read(&wal).unwrap()).unwrap();
+            let retained_during_failure = before.iter().any(|entry| entry["id"] == id);
+            std::fs::rename(&ledger, ledger.with_extension("fixture-block-disabled")).expect("preserve blocked destination fixture");
+            std::fs::rename(&saved, &ledger).expect("restore the usable ledger");
+            wait_for("daemon settles UNKNOWN after seat removal", 8, || {
+                tick(&d);
+                sender_events(&d, "queue.handover_unknown").iter().any(|event| event["payload"]["entry_ids"] == json!([id]))
+            });
+            assert!(retained_during_failure, "a failed terminal record must leave the claimed row in the WAL through reap");
+            d.persist_queue_state();
+            let after: Vec<Value> = serde_json::from_slice(&std::fs::read(&wal).unwrap()).unwrap();
+            assert!(!after.iter().any(|entry| entry["id"] == id));
+            assert_eq!(sender_events(&d, "queue.handover_unknown").len(), 1);
+            assert_eq!(ledger_recs(&d).iter().filter(|row| row["origin"] == "queue_handover_unknown"
+                && row["queue_entry_id"] == id).count(), 1);
+            assert_eq!(fake.cli_calls().len(), 1, "reconciliation must never re-hand the row");
+        }
+
+        fn writer_body<'a>(source: &'a str, name: &str) -> &'a str {
+            let start = source.find(&format!("fn {name}(")).expect("writer declaration");
+            let body = &source[start..];
+            &body[..body.find("\n    }").expect("writer end")]
+        }
+
+        #[test]
+        fn cc_red_r2_stale_live_snapshot_cannot_adopt_after_rollback() {
+            let _lock = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-r2-stale");
+            let (d, s) = wp5_seat("cc-r2-stale", "codex");
+            let _cleanup = SeatCleanup(s.clone());
+            let fake = Fake::new();
+            let _fake = cc::install_env(&d, fake.clone());
+            fake.set_cli(vec![norollout_for(LSOF_THREAD)]);
+            let resume_cli = fake.hold_next_cli();
+            let id = enqueue(&d, &s, "original row survives exact refusal", None);
+            arm_held(&s);
+            tick(&d);
+            wait_for("live attempt waiting for its exact no-rollout result", 6, || fake.cli_calls().len() == 1);
+            // The delayed caller carries exactly the value that tick adoption clones under pending_queue.
+            let snapshot = d.write_holds.lock().unwrap().get(&id).cloned().expect("live intent");
+            let state = crate::state::state_dir(&d.socket_path);
+            assert_eq!(crate::state::load_write_holds(&state).get(&id), Some(&snapshot));
+            resume_cli.send(()).unwrap();
+            wait_for("live rollback released the exact intent", 6, || !cc::test_seat_busy(&s));
+            assert!(!crate::state::load_write_holds(&state).contains_key(&id));
+            assert_eq!(s.pending_queue.lock().unwrap().front().unwrap().id, id);
+
+            cc::adopt_handover(&d, &s, snapshot);
+            wait_for("stale snapshot handling ends", 6, || !cc::test_seat_busy(&s));
+            let queued = list_rows(&d, &s).iter().any(|row| row["id"] == id);
+            let unknown = sender_events(&d, "queue.handover_unknown").len();
+            assert_eq!((queued, unknown, fake.cli_calls().len()), (true, 0, 1),
+                "R2-M1: stale live intent discarded the rolled-back row or invented UNKNOWN");
+        }
+
+        #[test]
+        fn cc_red_r2_reaped_timeout_settles_after_boot_without_a_role() {
+            let _lock = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-r2-no-role");
+            let (d, s) = wp5_seat("cc-r2-no-role", "codex");
+            let _cleanup = SeatCleanup(s.clone());
+            assert_eq!(*s.role.lock().unwrap(), None);
+            let fake = Fake::new();
+            let _fake = cc::install_env(&d, fake.clone());
+            let ledger = crate::delivery::ledger_path(&d.socket_path);
+            let saved = ledger.with_extension("pre-terminal");
+            let (blocked, previous) = (ledger.clone(), saved.clone());
+            *fake.on_cli.lock().unwrap() = Some(Box::new(move || {
+                std::fs::rename(&blocked, &previous).expect("pre-record exists before child invocation");
+                std::fs::create_dir(&blocked).expect("refuse terminal append");
+                json!(true)
+            }));
+            fake.set_cli(vec![CliRun { timed_out: true, ..CliRun::default() }]);
+            let id = enqueue(&d, &s, "roleless row retained after timeout", None);
+            arm_held(&s);
+            tick(&d);
+            wait_for("settlement parked on terminal append refusal", 6, || {
+                !events(&d, "delivery.record_failed").is_empty() && !cc::test_seat_busy(&s)
+            });
+            assert_eq!(fake.cli_calls().len(), 1);
+            assert!(ledger.is_dir() && saved.is_file());
+            assert!(events(&d, "queue.handover_unknown").is_empty());
+            let state = crate::state::state_dir(&d.socket_path);
+            let intent = crate::state::load_write_holds(&state)[&id].clone();
+            s.child.lock().unwrap().kill().expect("stop only the fixture seat");
+            wait_for("fixture seat EOF", 6, || s.exited.load(Ordering::Acquire));
+            super::super::close_surface(&d, s.id, super::super::CloseCause::Reap).unwrap();
+            assert!(d.get_surface(s.id).is_none());
+            d.try_persist_queue_state(std::slice::from_ref(&id), true).unwrap();
+            std::fs::rename(&ledger, ledger.with_extension("terminal-block-removed")).unwrap();
+            std::fs::rename(&saved, &ledger).unwrap();
+
+            drop(_fake);
+            let restarted = Daemon::new(d.socket_path.clone());
+            let new_fake = Fake::new();
+            let _new_fake = cc::install_env(&restarted, new_fake.clone());
+            assert!(!Arc::ptr_eq(&restarted, &d));
+            assert!(restarted.surfaces.lock().unwrap().is_empty());
+            assert_eq!(restarted.write_holds.lock().unwrap().get(&id), Some(&intent));
+            assert!(restarted.restored_queue.lock().unwrap().iter()
+                .any(|row| row["id"] == id && row["role"].is_null()));
+            assert!(!ledger_recs(&restarted).iter().any(|row| row["request_id"] == intent.request_id));
+            wait_for("R2-M2: writable ledger settles the original request without any replacement seat", 5, || {
+                tick(&restarted);
+                ledger_recs(&restarted).iter().any(|row| row["request_id"] == intent.request_id
+                    && row["origin"] == "queue_handover_unknown")
+                    && !restarted.write_holds.lock().unwrap().contains_key(&id)
+            });
+            let rows = ledger_recs(&restarted);
+            let terminals: Vec<_> = rows.iter().filter(|row| row["request_id"] == intent.request_id).collect();
+            assert_eq!(terminals.len(), 1);
+            assert_eq!(terminals[0]["entry_ids"], json!([id]));
+            assert!(!rpc_entries(&restarted, json!({"include_expired": true})).iter().any(|row| row["id"] == id));
+            for name in ["queue-state.json", "queue-expired.json"] {
+                let rows: Vec<Value> = serde_json::from_slice(&std::fs::read(state.join(name)).unwrap()).unwrap();
+                assert!(!rows.iter().any(|row| row["id"] == id), "{name} retained the settled row");
+            }
+            assert!(new_fake.cli_calls().is_empty(), "recovery must never start a channel child");
+        }
+
+        #[test]
+        fn cc_red_d1_pause_and_mutations_respect_the_launch_boundary() {
+            let _lock = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-d1-launch");
+            let (before, pre) = wp5_seat("cc-d1-pre-claim", "codex");
+            let _pre_cleanup = SeatCleanup(pre.clone());
+            let pre_fake = Fake::new();
+            let _pre_fake = cc::install_env(&before, pre_fake.clone());
+            let (at_probe, probing) = mpsc::channel();
+            let (release_probe, wait_probe) = mpsc::channel();
+            *pre_fake.final_lsof_latch.lock().unwrap() = Some((at_probe, wait_probe));
+            let pre_id = enqueue(&before, &pre, "pause wins before claim", None);
+            arm_held(&pre);
+            tick(&before);
+            probing.recv_timeout(Duration::from_secs(6)).expect("before final launch claim");
+            let pre_state = crate::state::state_dir(&before.socket_path);
+            assert!(crate::state::load_write_holds(&pre_state).contains_key(&pre_id));
+            assert_eq!(before.set_paused(true), 0, "pending claim is cancellable");
+            release_probe.send(()).unwrap();
+            wait_for("pre-claim cancellation rolls back", 6, || !cc::test_seat_busy(&pre));
+            assert!(pre_fake.cli_calls().is_empty(), "no native boundary call after cancellation wins");
+            assert!(!crate::state::load_write_holds(&pre_state).contains_key(&pre_id));
+            assert_eq!(pre.pending_queue.lock().unwrap().front().unwrap().id, pre_id);
+
+            let (after, post) = wp5_seat("cc-d1-post-claim", "codex");
+            let _post_cleanup = SeatCleanup(post.clone());
+            let post_fake = Fake::new();
+            let _post_fake = cc::install_env(&after, post_fake.clone());
+            let (at_cli, at_spawn_boundary) = mpsc::channel();
+            *post_fake.on_cli.lock().unwrap() = Some(Box::new(move || {
+                at_cli.send(()).unwrap();
+                Value::Null
+            }));
+            let release_cli = post_fake.hold_next_cli();
+            let first = enqueue(&after, &post, "committed head", Some("surface:9"));
+            let second = enqueue(&after, &post, "committed second member", Some("surface:9"));
+            let members = [first.clone(), second.clone()];
+            for row in post.pending_queue.lock().unwrap().iter_mut() {
+                row.enqueued_at -= 60.0;
+            }
+            arm_held(&post);
+            tick(&after);
+            at_spawn_boundary.recv_timeout(Duration::from_secs(6)).expect("after claim, at fake native-call boundary");
+            let post_state = crate::state::state_dir(&after.socket_path);
+            assert_eq!(crate::state::load_write_holds(&post_state)[&first].entry_ids, members);
+            let wrote = post.inject_track.wrote();
+            arm_ready(&post);
+            let forced = super::super::force_deliver_entry(&after, &post, Some(&second), true);
+            assert!(forced.is_err(), "force cannot type the claimed member");
+            let reordered = !events(&after, "queue.reordered").is_empty();
+            let order: Vec<_> = post.pending_queue.lock().unwrap().iter().map(|row| row.id.clone()).collect();
+            let dropped = super::super::drop_queue_entry(&after, &second, Some(post.id), crate::state::now_epoch(), false);
+            assert!(matches!(dropped, Err(super::super::QueueOpDenied::Inflight)));
+            let clear = cys::Request { id: json!(1), method: "queue.clear".into(), params: json!({"surface_id": post.id}) };
+            let crate::handlers::Reply::Single(cleared) = crate::handlers::dispatch(&after, clear, None) else {
+                panic!("expected queue.clear response");
+            };
+            assert_eq!(cleared["ok"], true, "{cleared}");
+            assert_eq!(cleared["result"]["cleared"], 0, "{cleared}");
+            for row in post.pending_queue.lock().unwrap().iter_mut() {
+                row.ttl_secs = Some(1);
+            }
+            super::super::queue_expiry_pass(&after);
+            assert!(post.expired_queue.lock().unwrap().is_empty());
+            let next = after.create_surface(None, Some("sleep 30".into()), None, None, 24, 80).unwrap();
+            let _next_cleanup = SeatCleanup(next.clone());
+            crate::handlers::test_migrate_seat_queue(&after, &post, &next, "worker");
+            assert!(next.pending_queue.lock().unwrap().is_empty(), "migration left the claimed batch with its owner");
+            assert_eq!(after.set_paused(true), 1, "pause reports a committed seat as uncancellable");
+            post.child.lock().unwrap().kill().expect("stop only the fixture seat");
+            wait_for("committed fixture EOF", 6, || post.exited.load(Ordering::Acquire));
+            super::super::close_surface(&after, post.id, super::super::CloseCause::Reap).unwrap();
+            assert!(after.get_surface(post.id).is_none());
+            let detached_uncancellable = after.set_paused(true);
+            assert!(sender_events(&after, "queue.handed_over").is_empty());
+            assert!(crate::state::load_write_holds(&post_state).contains_key(&first));
+            release_cli.send(()).unwrap();
+            wait_for("committed runner completes after reap", 6, || !cc::test_seat_busy(&post));
+            let results = sender_events(&after, "queue.handed_over");
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0]["payload"]["entry_ids"], json!(members));
+            assert_eq!(post_fake.cli_calls().len(), 1);
+            assert_eq!(post.inject_track.wrote(), wrote);
+            assert_eq!((reordered, order, detached_uncancellable), (false, members.to_vec(), 1),
+                "D1: a committed non-head was reordered or a detached launch went unreported");
+        }
+
+        #[test]
+        fn cc_red_d2_same_second_restart_does_not_reuse_a_cleanup_member_id() {
+            let _lock = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-d2-boot-seed");
+            let old = super::drill_daemon("cc-d2-boot-seed");
+            let state = crate::state::state_dir(&old.socket_path);
+            old.persist_queue_state();
+            for name in ["queue-state.json", "queue-expired.json"] {
+                assert_eq!(std::fs::read(state.join(name)).unwrap(), b"[]");
+            }
+            let previous = old.next_queue_entry("prior body already handed over".into(), None, "test");
+            assert_eq!(previous.seq, 1, "the prior request uses the next empty-WAL ID");
+            let intent = hold_record(&previous.id, "handover");
+            old.write_holds.lock().unwrap().insert(previous.id.clone(), intent.clone());
+            cc::test_persist_holds(&old).unwrap();
+            assert!(crate::delivery::record_handover_terminal(&old, 1, &json!({
+                "request_id": intent.request_id, "entry_ids": intent.entry_ids,
+                "state": "handed_over", "confirmed": false, "via": "codex-queue",
+            }), false));
+
+            let mut restarted = Daemon::new(old.socket_path.clone());
+            // Pin the allocator's start second only. The constructor has already read the real WALs and intent.
+            Arc::get_mut(&mut restarted).expect("private, fresh daemon").started_at = old.started_at;
+            let _channel = cc::install_env(&restarted, Fake::new());
+            assert!(!Arc::ptr_eq(&restarted, &old));
+            assert_eq!(crate::state::load_write_holds(&state)[&previous.id], intent);
+            let s = restarted.create_surface(None, Some("sleep 30".into()), None, None, 24, 80).unwrap();
+            let _cleanup = SeatCleanup(s.clone());
+            restarted.surfaces.lock().unwrap().insert(s.id, s.clone());
+            *s.agent_meta.lock().unwrap() = Some(("codex".into(), "worker".into()));
+            let id = enqueue(&restarted, &s, "new ordinary body", None);
+            restarted.persist_queue_state();
+            let entry = rpc_entries(&restarted, json!({"full": true})).into_iter()
+                .find(|row| row["id"] == id).expect("fresh row independently addressable before cleanup");
+            assert_eq!(entry["text"], "new ordinary body");
+            arm_ready(&s);
+            wait_for("cleanup finishes so the new row can take the ordinary path", 6, || {
+                tick(&restarted);
+                !restarted.write_holds.lock().unwrap().contains_key(&previous.id) && !cc::test_seat_busy(&s)
+                    && (id == previous.id || ledger_recs(&restarted).iter()
+                        .any(|row| row["origin"] == "queue_receipt" && row["queue_entry_id"] == id))
+            });
+            let records = ledger_recs(&restarted);
+            let delivered = records.iter().filter(|row| row["origin"] == "queue_receipt" && row["queue_entry_id"] == id).count();
+            assert_ne!(id, previous.id,
+                "D2: same-second boot reused the old cleanup member ID, new-body delivery receipts={delivered}");
+            assert_eq!(delivered, 1, "the freshly allocated body was delivered once");
+        }
+
+        #[test]
+        fn cc_red_d2_cleanup_does_not_remove_a_conflicting_live_body() {
+            let _lock = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-d2-member-conflict");
+            let old = super::drill_daemon("cc-d2-member-conflict");
+            let previous = old.next_queue_entry("old cleanup member".into(), None, "test");
+            let intent = hold_record(&previous.id, "handover");
+            old.write_holds.lock().unwrap().insert(previous.id.clone(), intent.clone());
+            cc::test_persist_holds(&old).unwrap();
+            old.persist_queue_state();
+            assert!(crate::delivery::record_handover_terminal(&old, 1, &json!({
+                "request_id": intent.request_id, "entry_ids": intent.entry_ids,
+                "state": "handed_over", "confirmed": false, "via": "codex-queue",
+            }), false));
+
+            let restarted = Daemon::new(old.socket_path.clone());
+            let _channel = cc::install_env(&restarted, Fake::new());
+            let s = restarted.create_surface(None, Some("sleep 30".into()), None, None, 24, 80).unwrap();
+            let _cleanup = SeatCleanup(s.clone());
+            restarted.surfaces.lock().unwrap().insert(s.id, s.clone());
+            *s.agent_meta.lock().unwrap() = Some(("codex".into(), "worker".into()));
+            let _ = restarted.next_queue_entry("use the first suffix in the fixture".into(), None, "test");
+            let mut new = restarted.next_queue_entry("different body with conflicting member ID".into(), None, "test");
+            assert_ne!(new.seq, previous.seq, "immutable sequence witnesses the conflicting member");
+            new.id.clone_from(&previous.id);
+            s.pending_queue.lock().unwrap().push_back(new.clone());
+            restarted.try_persist_queue_state(std::slice::from_ref(&new.id), true).unwrap();
+            arm_ready(&s);
+            tick(&restarted);
+            wait_for("cleanup or conflict decision finishes", 6, || !cc::test_seat_busy(&s));
+            let state = crate::state::state_dir(&restarted.socket_path);
+            let rows: Vec<Value> = serde_json::from_slice(&std::fs::read(state.join("queue-state.json")).unwrap()).unwrap();
+            assert!(rows.iter().any(|row| row["id"] == new.id && row["text"] == new.text && row["seq"] == new.seq),
+                "D2: old cleanup removed a different live-born body from the WAL");
+        }
+
+        #[test]
+        fn cc_option_b_checkpoints_outcome_in_a_legacy_readable_active_hold() {
+            // v0.15.5 deserializes the whole array into records with these six required fields.
+            #[derive(Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+            struct LegacyHold {
+                kind: String,
+                reason: String,
+                request_id: String,
+                entry_ids: Vec<String>,
+                body_offset: usize,
+                held_at: f64,
+            }
+
+            let _lock = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-b-legacy");
+            let (d, s) = wp5_seat("cc-b-legacy", "codex");
+            let _seat = SeatCleanup(s.clone());
+            let fake = Fake::new();
+            let env = cc::install_env(&d, fake.clone());
+            let dir = crate::state::state_dir(&d.socket_path);
+            let holds_path = dir.join(crate::state::WRITE_HOLDS_FILE);
+            let mut typed = hold_record("typed-control", "partial_unknown");
+            typed.held_at = 1.25;
+            d.write_holds.lock().unwrap().insert(typed.entry_ids[0].clone(), typed);
+            d.persist_write_holds();
+            let typed_bytes = std::fs::read(&holds_path).unwrap();
+            let typed_only: Vec<LegacyHold> = serde_json::from_slice(&typed_bytes).unwrap();
+            assert_eq!(typed_only.len(), 1);
+            assert_eq!(typed_bytes, serde_json::to_vec(&typed_only).unwrap(), "typed-only wire remains byte-identical");
+
+            let ledger = crate::delivery::ledger_path(&d.socket_path);
+            let saved_ledger = ledger.with_extension("b-before-terminal");
+            let (path, prior) = (ledger.clone(), saved_ledger.clone());
+            *fake.on_cli.lock().unwrap() = Some(Box::new(move || {
+                std::fs::rename(&path, &prior).unwrap();
+                std::fs::create_dir(&path).unwrap();
+                Value::Null
+            }));
+            let id = enqueue(&d, &s, "accepted before a terminal ledger refusal", None);
+            arm_held(&s);
+            tick(&d);
+            wait_for("terminal append refused with saved transport result", 6, || {
+                !events(&d, "delivery.record_failed").is_empty() && !cc::test_seat_busy(&s)
+            });
+            assert!(ledger.is_dir() && saved_ledger.is_file());
+            let active_bytes = std::fs::read(&holds_path).unwrap();
+            let old_reader: Vec<LegacyHold> = serde_json::from_slice(&active_bytes).expect("v0.15.5 whole-array decoder");
+            assert!(old_reader.contains(&typed_only[0]), "active channel record must preserve typed protection in the old reader");
+            let active = old_reader.iter().find(|row| row.kind == "handover").unwrap();
+            assert_eq!(active.entry_ids, [id.clone()]);
+            let rows: Vec<Value> = serde_json::from_slice(&active_bytes).unwrap();
+            let new = rows.iter().find(|row| row["request_id"] == active.request_id).unwrap();
+            assert_eq!(new["handover"]["phase"], "outcome", "B: accepted transport must be durable before terminal ledger append");
+            assert_eq!(new["handover"]["terminal"]["state"], "handed_over");
+
+            std::fs::rename(&ledger, ledger.with_extension("b-disabled-block")).unwrap();
+            std::fs::rename(&saved_ledger, &ledger).unwrap();
+            drop(env);
+            let reboot = Daemon::new(d.socket_path.clone());
+            let _channel = cc::install_env(&reboot, Fake::new());
+            assert!(reboot.surfaces.lock().unwrap().is_empty());
+            wait_for("accepted outcome settles after restart without a seat", 6, || {
+                tick(&reboot);
+                sender_events(&reboot, "queue.handed_over").len() == 1
+            });
+            assert!(sender_events(&reboot, "queue.handover_unknown").is_empty());
+            let rows: Vec<LegacyHold> = serde_json::from_slice(&std::fs::read(holds_path).unwrap()).unwrap();
+            assert_eq!(rows, typed_only, "retirement clears only the active channel record");
+        }
+
+        #[test]
+        fn cc_option_b_wal_failure_retains_the_audited_outcome_until_retirement() {
+            let _lock = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-b-wal-cut");
+            let (d, s) = wp5_seat("cc-b-wal-cut", "codex");
+            let _seat = SeatCleanup(s.clone());
+            let fake = Fake::new();
+            let env = cc::install_env(&d, fake.clone());
+            let dir = crate::state::state_dir(&d.socket_path);
+            let active = dir.join("queue-state.json");
+            let saved = active.with_extension("b-before-cleanup");
+            let (path, prior) = (active.clone(), saved.clone());
+            *fake.on_cli.lock().unwrap() = Some(Box::new(move || {
+                std::fs::rename(&path, &prior).unwrap();
+                std::fs::create_dir(&path).unwrap();
+                Value::Null
+            }));
+            let id = enqueue(&d, &s, "accepted before queue WAL removal failed", None);
+            arm_held(&s);
+            tick(&d);
+            wait_for("audited terminal followed by failed WAL removal", 6, || {
+                !cc::test_seat_busy(&s) && ledger_recs(&d).iter().any(|row| row["origin"] == "queue_handover")
+            });
+            assert!(active.is_dir() && saved.is_file());
+            assert!(sender_events(&d, "queue.handed_over").is_empty());
+            let holds_path = dir.join(crate::state::WRITE_HOLDS_FILE);
+            let rows: Vec<Value> = serde_json::from_slice(&std::fs::read(&holds_path).unwrap()).unwrap();
+            let protected = rows.iter().find(|row| row["entry_ids"] == json!([id])).expect("active guard retained");
+            assert_eq!(protected["handover"]["phase"], "terminal_recorded", "B: WAL failure must preserve the audited-result checkpoint");
+            std::fs::rename(&active, active.with_extension("b-disabled-block")).unwrap();
+            std::fs::rename(&saved, &active).unwrap();
+            let ledger = crate::delivery::ledger_path(&d.socket_path);
+            std::fs::rename(&ledger, ledger.with_extension("b-aged-out")).unwrap();
+            drop(env);
+
+            let reboot = Daemon::new(d.socket_path.clone());
+            let reboot_fake = Fake::new();
+            let _env = cc::install_env(&reboot, reboot_fake.clone());
+            assert!(reboot.restored_queue.lock().unwrap().iter().any(|row| row["id"] == id));
+            wait_for("boot protects the old WAL member until it can retire", 6, || {
+                tick(&reboot);
+                sender_events(&reboot, "queue.handed_over").len() == 1
+            });
+            assert!(reboot_fake.calls().is_empty(), "startup must not replay the accepted body");
+            assert!(sender_events(&reboot, "queue.handover_unknown").is_empty());
+            assert!(ledger_recs(&reboot).is_empty(), "audited checkpoint skips repeat ledger append");
+            assert!(crate::state::load_write_holds(&dir).is_empty());
+            assert_eq!(std::fs::read(active).unwrap(), b"[]");
+        }
+
+        #[test]
+        fn cc_off_reason_refreshes_blocked_file_without_prompt_change() {
+            let _lock = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-off-dirty");
+            let (daemon, s) = wp5_seat("cc-off-dirty", "codex");
+            let _cleanup = SeatCleanup(s.clone());
+            let fake = Fake::new();
+            fake.set_lsof(vec![Err("fixture lookup refusal".into())]);
+            let _env = cc::install_env(&daemon, fake);
+            let id = enqueue(&daemon, &s, "off reason fixture", Some("surface:9"));
+            arm_held(&s);
+            super::super::mark_queue_blocked(&s, super::super::BLOCKED_ALT_SCREEN);
+            super::super::persist_queue_blocked_at(&daemon, Instant::now());
+            let before = c5_read_blocked_file(&daemon);
+            let before = &before["surfaces"][0];
+            assert_eq!(before["head_entry_id"], id);
+            assert!(before["codex_channel"].is_null());
+
+            tick(&daemon);
+            wait_for("live lookup refusal", 5, || cc::off_for(&s, &id).as_deref() == Some("off:codex_lookup_failed"));
+            super::super::persist_queue_blocked_at(&daemon, Instant::now());
+            let after = c5_read_blocked_file(&daemon);
+            let after = &after["surfaces"][0];
+            assert_eq!(after["head_entry_id"], before["head_entry_id"]);
+            assert_eq!(after["blocked_by"], before["blocked_by"]);
+            assert_eq!(after["blocked_since"], before["blocked_since"]);
+            assert_eq!(after["codex_channel"], "off:codex_lookup_failed");
+        }
+
+        /// Wiring witness for signatures and the two sync policies; no injected directory-sync failure.
+        #[test]
+        fn cc_typed_persistence_still_uses_best_effort_directory_sync() {
+            let _typed_holds: fn(&Daemon) = Daemon::persist_write_holds;
+            let _typed_queue: fn(&Daemon) = Daemon::persist_queue_state;
+            let state = include_str!("state.rs");
+            let holds = writer_body(state, "persist_write_holds");
+            assert!(holds.contains("write_json_atomic(&state_dir"), "typed writer changed");
+            assert!(include_str!("governance.rs").contains("let _ = d.sync_all();"), "typed directory sync must stay best effort");
+            let checked = "try_persist_write_holds_durable";
+            let implementation = writer_body(state, checked);
+            assert!(implementation.contains("write_atomic_durable"), "the checked writer must have its own strict call");
+        }
+
+        /// Concurrent round trip and lock-shape pin; it does not park a stale snapshot after capture.
+        #[test]
+        fn cc_typed_and_channel_writers_share_one_snapshot_lock() {
+            let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-concurrent-hold-write");
+            let d = super::drill_daemon("cc-concurrent-hold-write");
+            let dir = crate::state::state_dir(&d.socket_path);
+            std::fs::create_dir_all(&dir).unwrap();
+            let barrier = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    d.write_holds.lock().unwrap().insert("typed".into(), hold_record("typed", "partial_unknown"));
+                    barrier.wait();
+                    d.persist_write_holds();
+                });
+                d.write_holds.lock().unwrap().insert("channel".into(), hold_record("channel", "handover"));
+                barrier.wait();
+                assert!(cc::test_persist_holds(&d).is_ok(), "checked writer must persist concurrently with the typed writer");
+            });
+            let saved = crate::state::load_write_holds(&dir);
+            assert_eq!(saved.len(), 2);
+            assert_eq!(saved["typed"].kind, "partial_unknown");
+            assert_eq!(saved["channel"].kind, "handover");
+            let state = include_str!("state.rs");
+            for method in ["persist_write_holds", "try_persist_write_holds_durable"] {
+                let writer = writer_body(state, method);
+                let serial = writer.find("write_holds_persist_lock").expect("shared serialization before the snapshot");
+                assert!(serial < writer.find("self.write_holds.lock").expect("snapshot"));
+            }
+        }
+
+        /// Source wiring witness for direct calls to these two checked APIs.
+        #[test]
+        fn cc_checked_writers_have_only_channel_callers() {
+            fn uses_outside_channel(path: &Path, needle: &str) -> usize {
+                if path.is_dir() {
+                    return std::fs::read_dir(path).unwrap().map(|p| uses_outside_channel(&p.unwrap().path(), needle)).sum();
+                }
+                if path.extension().and_then(|ext| ext.to_str()) != Some("rs")
+                    || path.file_name().and_then(|name| name.to_str()) == Some("codex_channel.rs") {
+                    return 0;
+                }
+                let source = std::fs::read_to_string(path).unwrap();
+                let production = source.split("\n#[cfg(test)]\nmod tests {").next().unwrap();
+                production.matches(needle).count()
+            }
+            let channel = include_str!("codex_channel.rs");
+            let runtime = channel.split("\n#[cfg(test)]\nmod tests {").next().unwrap();
+            for writer in ["try_persist_write_holds_durable", "try_persist_queue_state"] {
+                let needle = format!(".{writer}(");
+                assert!(runtime.lines().any(|line| line.contains(&needle) && !line.contains("_daemon.")), "{writer} needs a real channel caller");
+                assert_eq!(uses_outside_channel(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &needle), 0, "{writer}");
+            }
+        }
+
+        #[test]
+        fn cc_corrupt_hold_file_retains_the_existing_empty_map_loader() {
+            let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-corrupt-hold-load");
+            let d = super::drill_daemon("cc-corrupt-hold-load");
+            let dir = crate::state::state_dir(&d.socket_path);
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join(crate::state::WRITE_HOLDS_FILE);
+            std::fs::write(&path, serde_json::to_vec(&[hold_record("valid", "handover")]).unwrap()).unwrap();
+            assert_eq!(crate::state::load_write_holds(&dir).len(), 1, "valid input control");
+            std::fs::write(path, b"{broken json").unwrap();
+            assert!(Daemon::new(d.socket_path.clone()).write_holds.lock().unwrap().is_empty());
+        }
+
+        // ── the fake machine ─────────────────────────────────────────────────────────────────────────────────────────────
+
+        #[derive(Clone, Debug, PartialEq)]
+        enum Call {
+            Agent,
+            Lsof(u32),
+            Version(PathBuf),
+            Cli { exe: PathBuf, home: PathBuf, argv: Vec<String>, timeout: Duration },
+        }
+
+        struct Fake {
+            handover_enabled: AtomicBool,
+            macos: AtomicBool,
+            agent: Mutex<Option<AgentProc>>,
+            lsof: Mutex<VecDeque<Result<String, String>>>,
+            facts: Mutex<HomeFacts>,
+            version: Mutex<Result<String, String>>,
+            /// Scripted `codex queue` runs, one per call, the last one repeating. EMPTY = every call is accepted for its own thread.
+            cli: Mutex<VecDeque<CliRun>>,
+            calls: Mutex<Vec<(Call, std::thread::ThreadId)>>,
+            now: Mutex<Instant>,
+            /// When set, the next `run_cli` blocks until the sender fires (or 20 s pass).
+            gate: Mutex<Option<mpsc::Receiver<()>>>,
+            /// Test-only latch before returning the second process-lock sample, before launch can be claimed.
+            final_lsof_latch: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+            active: AtomicUsize,
+            max_active: AtomicUsize,
+            /// Runs inside `run_cli` before the run is answered; its value is kept in `observed`.
+            on_cli: Mutex<Option<Box<dyn Fn() -> Value + Send + Sync>>>,
+            observed: Mutex<Vec<Value>>,
+        }
+
+        fn pop_repeat<T: Clone>(m: &Mutex<VecDeque<T>>) -> T {
+            let mut q = m.lock().unwrap_or_else(|e| e.into_inner());
+            if q.len() > 1 {
+                q.pop_front().expect("len > 1")
+            } else {
+                q.front().cloned().expect("a scripted value")
+            }
+        }
+
+        fn accepted(argv: &[String]) -> CliRun {
+            let thread = argv.iter().position(|a| a == "--thread").and_then(|i| argv.get(i + 1)).cloned().unwrap_or_default();
+            CliRun {
+                rc: Some(0),
+                stdout: format!("Queued message 01a25adf-c749-7b50-aa2b-afb56e3abbf5 for thread {thread}.\n"),
+                ..CliRun::default()
+            }
+        }
+
+        impl Fake {
+            fn new() -> Arc<Fake> {
+                Arc::new(Fake {
+                    handover_enabled: AtomicBool::new(true),
+                    macos: AtomicBool::new(true),
+                    agent: Mutex::new(Some(AgentProc { pid: 4242, exe: PathBuf::from(SEAT_EXE) })),
+                    lsof: Mutex::new(VecDeque::from(vec![Ok(LSOF_1_LOCK.to_string())])),
+                    facts: Mutex::new(HomeFacts::default()),
+                    version: Mutex::new(Ok(VERSION_STDOUT.to_string())),
+                    cli: Mutex::new(VecDeque::new()),
+                    calls: Mutex::new(Vec::new()),
+                    now: Mutex::new(Instant::now()),
+                    gate: Mutex::new(None),
+                    final_lsof_latch: Mutex::new(None),
+                    active: AtomicUsize::new(0),
+                    max_active: AtomicUsize::new(0),
+                    on_cli: Mutex::new(None),
+                    observed: Mutex::new(Vec::new()),
+                })
+            }
+            fn rec(&self, c: Call) {
+                self.calls.lock().unwrap_or_else(|e| e.into_inner()).push((c, std::thread::current().id()));
+            }
+            fn calls(&self) -> Vec<Call> {
+                self.calls.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(c, _)| c.clone()).collect()
+            }
+            fn call_threads(&self) -> Vec<std::thread::ThreadId> {
+                self.calls.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(_, t)| *t).collect()
+            }
+            fn cli_calls(&self) -> Vec<Call> {
+                self.calls().into_iter().filter(|c| matches!(c, Call::Cli { .. })).collect()
+            }
+            fn set_lsof(&self, v: Vec<Result<String, String>>) {
+                *self.lsof.lock().unwrap_or_else(|e| e.into_inner()) = VecDeque::from(v);
+            }
+            fn set_cli(&self, v: Vec<CliRun>) {
+                *self.cli.lock().unwrap_or_else(|e| e.into_inner()) = VecDeque::from(v);
+            }
+            fn advance(&self, d: Duration) {
+                *self.now.lock().unwrap_or_else(|e| e.into_inner()) += d;
+            }
+            fn hold_next_cli(&self) -> mpsc::Sender<()> {
+                let (tx, rx) = mpsc::channel();
+                *self.gate.lock().unwrap_or_else(|e| e.into_inner()) = Some(rx);
+                tx
+            }
+            fn observed(&self) -> Vec<Value> {
+                self.observed.lock().unwrap_or_else(|e| e.into_inner()).clone()
+            }
+        }
+
+        impl Env for Fake {
+            fn handover_enabled(&self) -> bool {
+                self.handover_enabled.load(Ordering::Relaxed)
+            }
+
+            fn is_macos(&self) -> bool {
+                self.macos.load(Ordering::SeqCst)
+            }
+            fn now(&self) -> Instant {
+                *self.now.lock().unwrap_or_else(|e| e.into_inner())
+            }
+            fn agent_proc(&self, _s: &Surface) -> Option<AgentProc> {
+                self.rec(Call::Agent);
+                self.agent.lock().unwrap_or_else(|e| e.into_inner()).clone()
+            }
+            fn lsof(&self, pid: u32) -> Result<String, String> {
+                self.rec(Call::Lsof(pid));
+                let latch = {
+                    let mut latch = self.final_lsof_latch.lock().unwrap();
+                    if latch.is_some() && self.calls().iter().filter(|call| matches!(call, Call::Lsof(_))).count() == 2 {
+                        latch.take()
+                    } else {
+                        None
+                    }
+                };
+                if let Some((reached, resume)) = latch {
+                    reached.send(()).expect("probe boundary observer");
+                    resume.recv_timeout(Duration::from_secs(20)).expect("release final probe");
+                }
+                pop_repeat(&self.lsof)
+            }
+            fn home_facts(&self, _home: &Path) -> HomeFacts {
+                self.facts.lock().unwrap_or_else(|e| e.into_inner()).clone()
+            }
+            fn version(&self, exe: &Path) -> Result<String, String> {
+                self.rec(Call::Version(exe.to_path_buf()));
+                self.version.lock().unwrap_or_else(|e| e.into_inner()).clone()
+            }
+            fn run_cli(&self, exe: &Path, codex_home: &Path, argv: &[String], timeout: Duration) -> CliRun {
+                self.rec(Call::Cli { exe: exe.to_path_buf(), home: codex_home.to_path_buf(), argv: argv.to_vec(), timeout });
+                let now_active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_active.fetch_max(now_active, Ordering::SeqCst);
+                let seen = self.on_cli.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|f| f());
+                if let Some(v) = seen {
+                    self.observed.lock().unwrap_or_else(|e| e.into_inner()).push(v);
+                }
+                let rx = self.gate.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some(rx) = rx {
+                    let _ = rx.recv_timeout(Duration::from_secs(20));
+                }
+                let scripted_empty = self.cli.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+                let run = if scripted_empty { accepted(argv) } else { pop_repeat(&self.cli) };
+                self.active.fetch_sub(1, Ordering::SeqCst);
+                run
+            }
+        }
+
+        // ── the fixtures: a Codex seat on the rig's screens (u1 frame) ───────────────────────────────────────────────────
+
+        fn frame(composer: &'static str, busy: &[&'static str]) -> Vec<&'static str> {
+            let mut v: Vec<&'static str> = vec![
+                "  'DIRECTIVE-ACK-' 그", "  리고 '84947704'", " ", " ", "• DIRECTIVE-ACK-", "  84947704", " ",
+                "  Worked for 2s • 7:44 ", "  AM                   ", " ",
+            ];
+            v.extend_from_slice(busy);
+            v.extend_from_slice(&[" ", composer, " ", "  GPT-6-Luna medium ·", "  ~/dev · 검토 지침 확", "  인", "  ← for agents     ⚠ 2"]);
+            v
+        }
+
+        fn arm(s: &Arc<Surface>, cols: u16, lines: &[&str]) {
+            *s.last_queue_delivery_at.lock().unwrap() = None;
+            s.set_pending_input(0);
+            *s.queue_blocked.lock().unwrap() = None;
+            s.parser.lock().unwrap().set_size(24, cols);
+            let row = lines.iter().position(|l| l.starts_with('›')).expect("composer row") as u16;
+            paint_screen(s, lines, row, 2, true);
+            quiet_since(s, 5);
+        }
+
+        /// 23 columns, the user's own text at the edge: the typed path is held by `alt_screen` (u1 fixture, same assertion there).
+        fn arm_held(s: &Arc<Surface>) {
+            arm(s, 23, &frame("› fix the failing test", &[]));
+        }
+
+        /// 110 columns, the whole placeholder: the typed path delivers (u1 control).
+        fn arm_ready(s: &Arc<Surface>) {
+            arm(s, 110, &frame("› Ask Codex to do anything", &[]));
+        }
+
+        fn enqueue(daemon: &Arc<Daemon>, s: &Arc<Surface>, body: &str, from: Option<&str>) -> String {
+            let e = daemon.next_queue_entry(body.to_string(), from.map(str::to_string), "test");
+            let id = e.id.clone();
+            s.pending_queue.lock().unwrap().push_back(e);
+            id
+        }
+
+        fn events(d: &Arc<Daemon>, name: &str) -> Vec<Value> {
+            d.bus.replay_after(0).into_iter().filter(|e| e["name"] == name).collect()
+        }
+
+        fn wait_for(what: &str, secs: u64, mut f: impl FnMut() -> bool) {
+            let dl = Instant::now() + Duration::from_secs(secs);
+            while Instant::now() < dl {
+                if f() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(f(), "timed out after {secs} s waiting for: {what}");
+        }
+
+        fn rpc_entries(daemon: &Arc<Daemon>, params: Value) -> Vec<Value> {
+            let req = cys::Request { id: json!(7), method: "queue.list".into(), params };
+            let crate::handlers::Reply::Single(resp) = crate::handlers::dispatch(daemon, req, Some(std::process::id())) else {
+                panic!("queue.list: a single reply was expected");
+            };
+            assert_eq!(resp["ok"], json!(true), "{resp}");
+            resp["result"]["entries"].as_array().cloned().unwrap_or_default()
+        }
+
+        /// The default `queue.list` rows (what a sender sees of rows still waiting).
+        fn list_rows(daemon: &Arc<Daemon>, s: &Surface) -> Vec<Value> {
+            rpc_entries(daemon, json!({"surface_id": s.id, "full": false, "include_expired": false}))
+        }
+
+        /// The terminal event path used by the existing cys events command.
+        fn sender_events(daemon: &Arc<Daemon>, name: &str) -> Vec<Value> {
+            let req = cys::Request { id: json!(1), method: "events.stream".into(),
+                params: json!({"after_seq": 0, "names": [name], "categories": ["queue"]}) };
+            let crate::handlers::Reply::EventStream { ack, after_seq, names, categories } =
+                crate::handlers::dispatch(daemon, req, Some(std::process::id())) else {
+                    panic!("events.stream did not accept a CLI-shaped request");
+                };
+            assert_eq!(ack["ok"], true);
+            daemon.bus.replay_after(after_seq.unwrap_or(0)).into_iter()
+                .filter(|row| names.iter().any(|name| row["name"].as_str() == Some(name.as_str()))
+                    && categories.iter().any(|cat| row["category"].as_str() == Some(cat.as_str())))
+                .collect()
+        }
+
+        fn force_rpc(daemon: &Arc<Daemon>, s: &Arc<Surface>, id: &str) -> Value {
+            let req = cys::Request { id: json!(9), method: "queue.deliver".into(),
+                params: json!({"surface_id": s.id, "entry_id": id}) };
+            let crate::handlers::Reply::Single(resp) =
+                crate::handlers::dispatch(daemon, req, Some(std::process::id())) else {
+                    panic!("queue.deliver did not return a single response");
+                };
+            resp
+        }
+
+        fn ledger_recs(daemon: &Arc<Daemon>) -> Vec<Value> {
+            let body = std::fs::read_to_string(crate::delivery::ledger_path(&daemon.socket_path)).unwrap_or_default();
+            body.lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
+        }
+
+        fn lsof_for(home: &str, uuid: &str) -> String {
+            format!("p5555\nn{home}/thread-writer-locks/{uuid}.lock\nn{home}/sessions/2026/12/10/rollout-2026-12-10T19-04-39-{uuid}.jsonl\n")
+        }
+
+        struct SeatCleanup(Arc<Surface>);
+
+        impl Drop for SeatCleanup {
+            fn drop(&mut self) {
+                let _ = self.0.child.lock().unwrap_or_else(|e| e.into_inner()).kill();
+            }
+        }
+
+        fn norollout_for(thread: &str) -> CliRun {
+            CliRun { rc: Some(1), stderr: CLI_NOROLLOUT_STDERR.replace(CLI_QUEUED_THREAD, thread), ..CliRun::default() }
+        }
+
+        // ── 1 · which reasons may be taken over ──────────────────────────────────────────────────────────────────────────
+
+        /// R · SCOPE-SLICE1 test 1: the channel branch exists for `alt_screen` and `prompt_unknown` only; the table is complete
+        /// against the `const BLOCKED_*` declarations of this file, so a new reason has to be classified here.
+        #[test]
+        fn cc_branch_only_for_alt_screen_and_prompt_unknown() {
+            use crate::governance as g;
+            let table: Vec<(&str, &str, bool)> = vec![
+                ("BLOCKED_ALT_SCREEN", g::BLOCKED_ALT_SCREEN, true),
+                ("BLOCKED_PROMPT_UNKNOWN", g::BLOCKED_PROMPT_UNKNOWN, true),
+                ("BLOCKED_APPROVAL", g::BLOCKED_APPROVAL, false),
+                ("BLOCKED_MODAL", g::BLOCKED_MODAL, false),
+                ("BLOCKED_BUSY", g::BLOCKED_BUSY, false),
+                ("BLOCKED_INPUT_PENDING", g::BLOCKED_INPUT_PENDING, false),
+                ("BLOCKED_PROMPT_NOT_READY", g::BLOCKED_PROMPT_NOT_READY, false),
+                ("BLOCKED_INTERVAL", g::BLOCKED_INTERVAL, false),
+                ("BLOCKED_QUIESCING", g::BLOCKED_QUIESCING, false),
+                ("BLOCKED_SETTLE_BUDGET", g::BLOCKED_SETTLE_BUDGET, false),
+                ("BLOCKED_RECEIVER_HELD", g::BLOCKED_RECEIVER_HELD, false),
+                ("BLOCKED_WRITER_ACTIVE", super::super::BLOCKED_WRITER_ACTIVE, false),
+                ("BLOCKED_PARTIAL_WRITE", g::BLOCKED_PARTIAL_WRITE, false),
+                ("BLOCKED_PAUSED_KILL_SWITCH", g::BLOCKED_PAUSED_KILL_SWITCH, false),
+                ("BLOCKED_QUEUE_PAUSED", g::BLOCKED_QUEUE_PAUSED, false),
+            ];
+            for (name, text, want) in &table {
+                assert_eq!(cc::candidate_reason(text), *want, "{name} = {text:?}");
+            }
+            for other in ["human_typing(사람 입력 직후)", "empty_seat", "", "handover_in_flight(x)"] {
+                assert!(!cc::candidate_reason(other), "{other:?}");
+            }
+            let src = include_str!("governance.rs");
+            let prod = &src[..src.find("\n#[cfg(test)]\nmod tests {").expect("test module anchor")];
+            for (i, _) in prod.match_indices("const BLOCKED_") {
+                let name: String = prod[i + 6..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                assert!(table.iter().any(|(n, _, _)| *n == name), "{name} is not classified for the codex channel; add it to this table");
+            }
+        }
+
+        // ── 2 · the hand-over, end to end ────────────────────────────────────────────────────────────────────────────────
+
+        /// R · SCOPE-SLICE1 tests 7 + 13 + the R9 argv contract: one row on an `alt_screen`-held Codex seat goes to `codex queue`
+        /// from the seat's own exe and CODEX_HOME, in the `--message=` form, with a 20 s timeout, all off the tick thread; the row
+        /// is popped, `queue.handed_over` (confirmed:false) is published, NO `queue.delivered`, a `queue_handover` ledger line
+        /// follows the pre-record, no `queue_receipt`; composer bytes, pending count and cursor are untouched; the sender sees it.
+        #[test]
+        fn cc_handover_end_to_end_alt_screen() {
+            let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-e2e");
+            let fake = Fake::new();
+            *fake.agent.lock().unwrap() = Some(AgentProc { pid: 57297, exe: EXE_0175.into() });
+            *fake.version.lock().unwrap() = Ok(VERSION_0175.into());
+            fake.set_lsof(vec![Ok(LSOF_0175.into())]);
+            fake.set_cli(vec![CliRun { rc: Some(0), stdout: QUEUED_0175.into(), ..CliRun::default() }]);
+            let (daemon, s) = wp5_seat("cc-e2e", "codex");
+            let _cleanup_s = SeatCleanup(s.clone());
+            let _ev = cc::install_env(&daemon, fake.clone());
+            let body = "[보고] cc end-to-end 한글 /slash !bang";
+            let id = enqueue(&daemon, &s, body, Some("surface:9"));
+            arm_held(&s);
+            let (wrote0, pend0) = (s.inject_track.wrote(), s.pending_input_bytes.load(Ordering::Relaxed));
+            let cursor0 = s.parser.lock().unwrap().screen().cursor_position();
+            tick(&daemon);
+            assert!(blocked_reason(&s).starts_with("alt_screen"), "PREMISE: the fixture frame must hold the typed path: {}", blocked_reason(&s));
+            wait_for("queue.handed_over", 3, || !events(&daemon, "queue.handed_over").is_empty());
+
+            let exe = PathBuf::from(EXE_0175);
+            let calls = fake.calls();
+            assert!(calls.contains(&Call::Version(exe.clone())), "{calls:?}");
+            assert_eq!(calls.iter().filter(|c| **c == Call::Lsof(57297)).count(), 2, "{calls:?}");
+            assert_eq!(calls.last(), Some(&Call::Cli {
+                exe,
+                home: PathBuf::from(HOME_0175),
+                argv: vec!["queue".into(), "--thread".into(), THREAD_0175.into(), format!("--message={body}")],
+                timeout: Duration::from_secs(20),
+            }), "R9: spawn uses the measured 0.175.0 thread");
+            let me = std::thread::current().id();
+            assert!(fake.call_threads().iter().all(|t| *t != me), "process lookup, lsof, --version and the child run off the tick thread");
+
+            // the row's fate
+            assert!(s.pending_queue.lock().unwrap().is_empty(), "handed-over row is popped");
+            assert!(list_rows(&daemon, &s).is_empty(), "depth excludes it");
+            let ev = events(&daemon, "queue.handed_over");
+            assert_eq!(ev.len(), 1, "{ev:?}");
+            let p = &ev[0]["payload"];
+            assert_eq!(p["entry_ids"], json!([id]));
+            assert_eq!(p["thread"], json!(THREAD_0175));
+            assert_eq!(p["via"], json!("codex-queue"));
+            assert_eq!(p["confirmed"], json!(false), "handed over is not arrival");
+            assert!(events(&daemon, "queue.delivered").is_empty(), "never `delivered`");
+
+            // the ledger: the pre-record stays, a queue_handover line follows it, no receipt
+            let recs = ledger_recs(&daemon);
+            let pre = recs.iter().find(|r| r["origin"] == "queue" && r["queue_entry_id"] == json!(id)).expect("pre-record of the body");
+            let ho = recs.iter().find(|r| r["origin"] == "queue_handover" && r["queue_entry_id"] == json!(id)).expect("queue_handover line");
+            assert_eq!(ho["body_sha256"], pre["sha256"], "the handover line names the recorded body");
+            assert!(!recs.iter().any(|r| r["origin"] == "queue_receipt"), "a receipt would claim a typed delivery");
+
+            // the composer was never touched
+            assert_eq!(s.inject_track.wrote(), wrote0, "nothing typed");
+            assert_eq!(s.pending_input_bytes.load(Ordering::Relaxed), pend0);
+            assert_eq!(s.parser.lock().unwrap().screen().cursor_position(), cursor0);
+
+            let sender = sender_events(&daemon, "queue.handed_over");
+            assert_eq!(sender, ev, "the existing event stream can replay the terminal outcome");
+        }
+
+        /// R · the body that goes out is the body that was recorded: a leading `-` passes, and a paste-fence marker is stripped the
+        /// way the typed path strips it (`sanitize_owned`), so the mission gate's sha of the later user turn matches the ledger.
+        #[test]
+        fn cc_body_sent_is_the_sanitised_recorded_body() {
+            let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-sanitise");
+            let fake = Fake::new();
+            let (daemon, s) = wp5_seat("cc-sanitise", "codex");
+            let _cleanup_s = SeatCleanup(s.clone());
+            let _ev = cc::install_env(&daemon, fake.clone());
+            let raw = "-x a\u{1b}[201~b";
+            let want = cys::paste_fence::sanitize_owned(raw.to_string());
+            assert_ne!(want, raw, "PREMISE: the marker must be stripped by the typed path's sanitiser");
+            let id = enqueue(&daemon, &s, raw, None);
+            arm_held(&s);
+            tick(&daemon);
+            wait_for("queue.handed_over", 3, || !events(&daemon, "queue.handed_over").is_empty());
+            match &fake.cli_calls()[0] {
+                Call::Cli { argv, .. } => assert_eq!(argv[3], format!("--message={want}")),
+                other => panic!("{other:?}"),
+            }
+            let recs = ledger_recs(&daemon);
+            let pre = recs.iter().find(|r| r["origin"] == "queue" && r["queue_entry_id"] == json!(id)).expect("pre-record");
+            assert_eq!(pre["sha256"], json!(crate::delivery::digest_text(&want)), "the ledger holds the body that Codex receives");
+        }
+
+        /// R · SCOPE-SLICE1 test 12 (merge half): rows of ONE sender are one hand-over whose body is byte-equal (by ledger sha) to
+        /// the body the typed path records for the same rows on a ready pane.
+        #[test]
+        fn cc_same_sender_rows_go_as_one_digest_equal_to_the_typed_body() {
+            let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-digest");
+            let fake = Fake::new();
+            // typed reference: the same two rows on a ready pane
+            let (d1, s1) = wp5_seat("cc-digest-typed", "codex");
+            let _cleanup_s1 = SeatCleanup(s1.clone());
+            let a1 = enqueue(&d1, &s1, "first row", Some("surface:9"));
+            let _b1 = enqueue(&d1, &s1, "second row", Some("surface:9"));
+            arm_ready(&s1);
+            tick(&d1);
+            assert!(s1.pending_queue.lock().unwrap().is_empty(), "PREMISE: the ready pane types both rows as one digest");
+            let typed_sha = ledger_recs(&d1)
+                .iter()
+                .find(|r| r["origin"] == "queue" && r["queue_entry_id"] == json!(a1))
+                .map(|r| r["sha256"].clone())
+                .expect("typed pre-record");
+            assert!(fake.calls().is_empty(), "a ready pane never consults the channel");
+            // the channel: same rows on a held pane
+            let (d2, s2) = wp5_seat("cc-digest-chan", "codex");
+            let _cleanup_s2 = SeatCleanup(s2.clone());
+            let _ev = cc::install_env(&d2, fake.clone());
+            let a2 = enqueue(&d2, &s2, "first row", Some("surface:9"));
+            let b2 = enqueue(&d2, &s2, "second row", Some("surface:9"));
+            arm_held(&s2);
+            tick(&d2);
+            wait_for("queue.handed_over", 3, || !events(&d2, "queue.handed_over").is_empty());
+            assert_eq!(fake.cli_calls().len(), 1, "one hand-over for the merged rows");
+            let body = match &fake.cli_calls()[0] {
+                Call::Cli { argv, .. } => argv[3].strip_prefix("--message=").expect("= form").to_string(),
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(json!(crate::delivery::digest_text(&body)), typed_sha, "the digest body equals the typed path's body");
+            assert_eq!(events(&d2, "queue.handed_over")[0]["payload"]["entry_ids"], json!([a2, b2]));
+            assert!(s2.pending_queue.lock().unwrap().is_empty());
+        }
+
+        // ── 3 · when the channel stays off, and what the sender sees ─────────────────────────────────────────────────────
+
+        fn off_case(label: &str, body: &str, setup: &dyn Fn(&Fake), want: &str, want_total_calls: Option<usize>) {
+            let fake = Fake::new();
+            setup(&*fake);
+            let (daemon, s) = wp5_seat(&format!("cc-off-{label}"), "codex");
+            let _cleanup_s = SeatCleanup(s.clone());
+            let _ev = cc::install_env(&daemon, fake.clone());
+            let id = enqueue(&daemon, &s, body, Some("surface:9"));
+            arm_held(&s);
+            let wrote0 = s.inject_track.wrote();
+            tick(&daemon);
+            assert!(blocked_reason(&s).starts_with("alt_screen"), "PREMISE [{label}]: the frame must hold the typed path: {}", blocked_reason(&s));
+            let want_v = json!(format!("off:{want}"));
+            wait_for(label, 3, || list_rows(&daemon, &s).iter().any(|r| r["id"] == json!(id) && r["codex_channel"] == want_v));
+            let rows = list_rows(&daemon, &s);
+            let row = rows.iter().find(|r| r["id"] == json!(id)).expect("row still queued");
+            assert!(row["blocked_by"].as_str().unwrap_or("").starts_with("alt_screen"), "[{label}] the row keeps its own reason: {row}");
+            assert_eq!(fake.cli_calls().len(), 0, "[{label}] no child");
+            if let Some(n) = want_total_calls {
+                assert_eq!(fake.calls().len(), n, "[{label}] {:?}", fake.calls());
+            }
+            assert_eq!(s.pending_queue.lock().unwrap().len(), 1, "[{label}] the row stays");
+            assert!(events(&daemon, "queue.handed_over").is_empty() && events(&daemon, "queue.handover_unknown").is_empty());
+            assert_eq!(s.inject_track.wrote(), wrote0, "[{label}] nothing typed");
+            // the same reason in the queue-blocked file
+            super::super::persist_queue_blocked_at(&daemon, Instant::now());
+            let v = c5_read_blocked_file(&daemon);
+            let seat = v["surfaces"].as_array().expect("surfaces").iter().find(|r| r["surface_id"] == json!(s.id)).cloned();
+            let seat = seat.unwrap_or_else(|| panic!("[{label}] no row for the seat in {v}"));
+            assert_eq!(seat["codex_channel"], want_v, "[{label}] blocked file");
+        }
+
+        /// R · SCOPE-SLICE1 tests 2 + 4 + 6 + 14 and ruling R7: every refusal keeps the old path AND is visible on the sender side
+        /// (`queue.list` row key `codex_channel: "off:<code>"` and the same key in the blocked-file row), with the row's own
+        /// `blocked_by` unchanged. The cheap gates (OS, body) decide before ANY environment call.
+        #[test]
+        fn cc_every_off_reason_keeps_the_old_path_and_is_visible_to_the_sender() {
+            let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-off");
+            let ok = "[보고] off case";
+            off_case("not_macos", ok, &|f: &Fake| f.macos.store(false, Ordering::SeqCst), "not_macos", Some(0));
+            off_case("body_nul", "a\0b", &|_: &Fake| {}, "body_has_nul", Some(0));
+            off_case("body_big", &"x".repeat(cc::MAX_BODY_BYTES + 1), &|_: &Fake| {}, "body_too_large", Some(0));
+            off_case("body_empty", "", &|_: &Fake| {}, "body_empty", Some(0));
+            off_case("no_agent", ok, &|f: &Fake| *f.agent.lock().unwrap() = None, "no_agent_process", None);
+            off_case("version_err", ok, &|f: &Fake| *f.version.lock().unwrap() = Err("boom".into()), "codex_version_unreadable", None);
+            off_case("version_junk", ok, &|f: &Fake| *f.version.lock().unwrap() = Ok("hello\n".into()), "codex_version_unreadable", None);
+            off_case(
+                "version_old",
+                ok,
+                &|f: &Fake| *f.version.lock().unwrap() = Ok("codex-cli 0.170.0\n".into()),
+                "codex_version_not_allowed(0.170.0)",
+                None,
+            );
+            off_case("lsof_err", ok, &|f: &Fake| f.set_lsof(vec![Err("lsof failed".into())]), "codex_lookup_failed", None);
+            off_case("no_lock", ok, &|f: &Fake| f.set_lsof(vec![Ok("p4242\nn/x/work\n".into())]), "codex_no_thread", None);
+            off_case("two_locks", ok, &|f: &Fake| f.set_lsof(vec![Ok(LSOF_2_LOCKS.into())]), "codex_thread_ambiguous(2)", None);
+            off_case(
+                "foreign_home",
+                ok,
+                &|f: &Fake| {
+                    f.set_lsof(vec![Ok(format!(
+                        "p1\nn/RIG/a/thread-writer-locks/{LSOF_THREAD}.lock\nn/RIG/b/sessions/2026/12/10/rollout-2026-12-10T19-04-39-{LSOF_THREAD}.jsonl\n"
+                    ))])
+                },
+                "codex_home_foreign",
+                None,
+            );
+            off_case(
+                "home_not_ours",
+                ok,
+                &|f: &Fake| *f.facts.lock().unwrap() = HomeFacts { sessions_dir: true, owned_by_daemon: false },
+                "codex_home_foreign",
+                None,
+            );
+        }
+
+        /// G · SCOPE-SLICE1 test 3: a seat that is not a Codex seat (no agent meta, claude, gemini) never touches the environment,
+        /// whatever its pane says. (Non-vacuous at GREEN: `cc_handover_end_to_end_alt_screen` hands over on the same frame.)
+        #[test]
+        fn cc_not_a_codex_seat_never_touches_the_environment() {
+            let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-notcodex");
+            for (tag, agent) in [("none", None), ("claude", Some("claude")), ("gemini", Some("gemini"))] {
+                let fake = Fake::new();
+                let (daemon, s) = wp5_seat(&format!("cc-notcodex-{tag}"), "codex");
+                let _cleanup_s = SeatCleanup(s.clone());
+                let _ev = cc::install_env(&daemon, fake.clone());
+                *s.agent_meta.lock().unwrap() = agent.map(|a| (a.to_string(), "worker".to_string()));
+                let id = enqueue(&daemon, &s, "[보고] not codex", Some("surface:9"));
+                arm_held(&s);
+                tick(&daemon);
+                std::thread::sleep(Duration::from_millis(300));
+                assert!(fake.calls().is_empty(), "[{tag}] {:?}", fake.calls());
+                assert_eq!(s.pending_queue.lock().unwrap().len(), 1, "[{tag}] the row stays");
+                let rows = list_rows(&daemon, &s);
+                let row = rows.iter().find(|r| r["id"] == json!(id)).expect("row");
+                assert!(row["codex_channel"].is_null(), "[{tag}] a non-Codex seat shows nothing: {row}");
+            }
+        }
+
+        /// G · SCOPE-SLICE1 ruling "every other reason stays": a busy Codex seat is held by `busy`, not by the pane size; the
+        /// environment is never consulted.
+        #[test]
+        fn cc_busy_seat_keeps_the_old_path() {
+            let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-busy");
+            let fake = Fake::new();
+            let (daemon, s) = wp5_seat("cc-busy", "codex");
+            let _cleanup_s = SeatCleanup(s.clone());
+            let _ev = cc::install_env(&daemon, fake.clone());
+            enqueue(&daemon, &s, "[보고] busy", Some("surface:9"));
+            arm(&s, 23, &frame("› Ask Codex to do anyt", &["• Working (1s •", "  esc to interrupt)"]));
+            tick(&daemon);
+            assert!(blocked_reason(&s).starts_with("busy"), "PREMISE: busy frame: {}", blocked_reason(&s));
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+            assert_eq!(s.pending_queue.lock().unwrap().len(), 1);
+        }
+
+        /// G · a ready Codex pane is typed as today and the channel is never consulted.
+        #[test]
+        fn cc_ready_pane_still_types_and_never_consults_the_channel() {
+            let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-ready");
+            let fake = Fake::new();
+            let (daemon, s) = wp5_seat("cc-ready", "codex");
+            let _cleanup_s = SeatCleanup(s.clone());
+            let _ev = cc::install_env(&daemon, fake.clone());
+            enqueue(&daemon, &s, "[보고] ready", Some("surface:9"));
+            arm_ready(&s);
+            tick(&daemon);
+            assert!(s.pending_queue.lock().unwrap().is_empty(), "PREMISE: the ready pane delivers typed: {}", blocked_reason(&s));
+            assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+            assert!(events(&daemon, "queue.handed_over").is_empty());
+        }
+
+        /// R · ruling R7: the skip event is published once per (seat, reason) episode, not every tick; a new reason is a new episode.
+        #[test]
+        fn cc_skip_event_is_debounced_per_seat_and_reason() {
+            let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-skip");
+            let fake = Fake::new();
+            fake.macos.store(false, Ordering::SeqCst);
+            let (daemon, s) = wp5_seat("cc-skip", "codex");
+            let _cleanup_s = SeatCleanup(s.clone());
+            let _ev = cc::install_env(&daemon, fake.clone());
+            enqueue(&daemon, &s, "[보고] skip", Some("surface:9"));
+            arm_held(&s);
+            for _ in 0..4 {
+                tick(&daemon);
+            }
+            let ev = events(&daemon, "queue.codex_channel_skipped");
+            assert_eq!(ev.len(), 1, "one event for four ticks: {ev:?}");
+            assert_eq!(ev[0]["payload"]["reason"], json!("not_macos"));
+            assert_eq!(ev[0]["payload"]["surface_ref"], json!(cys::surface_ref(s.id)));
+            fake.macos.store(true, Ordering::SeqCst);
+            fake.set_lsof(vec![Ok("p4242\nn/x/work\n".into())]);
+            fake.advance(Duration::from_secs(3600));
+            tick(&daemon);
+            wait_for("second episode", 3, || events(&daemon, "queue.codex_channel_skipped").len() == 2);
+            let reasons: Vec<Value> = events(&daemon, "queue.codex_channel_skipped").iter().map(|e| e["payload"]["reason"].clone()).collect();
+            assert_eq!(reasons, vec![json!("not_macos"), json!("codex_no_thread")]);
+        }
+
+        /// R · ruling D4: `human_recent` holds the hand-over like it holds the typed path (a draft would be overtaken by the hand-over's
+        /// own user turn); after the window the hand-over goes.
+        #[test]
+        fn cc_human_typing_window_holds_the_handover() {
+            let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-human");
+            let fake = Fake::new();
+            let (daemon, s) = wp5_seat("cc-human", "codex");
+            let _cleanup_s = SeatCleanup(s.clone());
+            let _ev = cc::install_env(&daemon, fake.clone());
+            enqueue(&daemon, &s, "[보고] human", Some("surface:9"));
+            arm_held(&s);
+            *s.last_human_input.lock().unwrap() = Some(Instant::now());
+            for _ in 0..3 {
+                tick(&daemon);
+            }
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(fake.calls().is_empty(), "no hand-over inside the typing window: {:?}", fake.calls());
+            assert_eq!(s.pending_queue.lock().unwrap().len(), 1);
+            *s.last_human_input.lock().unwrap() = None;
+            tick(&daemon);
+            wait_for("queue.handed_over after the window", 3, || !events(&daemon, "queue.handed_over").is_empty());
+        }
+
+        // ── 4 · the outcomes of the child, and no double delivery ────────────────────────────────────────────────────────
+
+        /// R · SCOPE-SLICE1 tests 8 + 9 + R6: rc 0 alone, a timeout, a spawn error, any other rc / text = UNKNOWN: the row leaves the
+        /// active queue with `queue.handover_unknown`, is shown to the sender as state `unknown` (never `handed_over`, never
+        /// `delivered`), nothing is typed, nothing is re-handed even with the clock far ahead; the seat is not wedged (the next row goes).
+        #[test]
+        fn cc_unknown_outcomes_never_type_never_rehand_and_are_visible() {
+            let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-unknown");
+            let other_thread = "01a25aaa-0000-7000-8000-000000000001";
+            let cases: Vec<(&str, CliRun)> = vec![
+                ("rc0_empty_stdout", CliRun { rc: Some(0), ..CliRun::default() }),
+                (
+                    "rc0_other_thread",
+                    CliRun { rc: Some(0), stdout: format!("Queued message 01a25adf-c749-7b50-aa2b-afb56e3abbf5 for thread {other_thread}.\n"), ..CliRun::default() },
+                ),
+                ("timeout", CliRun { rc: None, timed_out: true, ..CliRun::default() }),
+                ("spawn_error", CliRun { spawn_error: Some("No such file or directory".into()), ..CliRun::default() }),
+                ("rc2_clap", CliRun { rc: Some(2), stderr: "error: unexpected argument '-x' found\n".into(), ..CliRun::default() }),
+                ("rc1_other_text", CliRun { rc: Some(1), stderr: "Error: database is locked\n".into(), ..CliRun::default() }),
+            ];
+            for (label, run) in cases {
+                let fake = Fake::new();
+                fake.set_cli(vec![run]);
+                let (daemon, s) = wp5_seat(&format!("cc-unknown-{label}"), "codex");
+                let _cleanup_s = SeatCleanup(s.clone());
+                let _ev = cc::install_env(&daemon, fake.clone());
+                let id = enqueue(&daemon, &s, "[보고] unknown outcome", Some("surface:9"));
+                arm_held(&s);
+                let wrote0 = s.inject_track.wrote();
+                tick(&daemon);
+                assert!(blocked_reason(&s).starts_with("alt_screen"), "PREMISE [{label}]: {}", blocked_reason(&s));
+                wait_for(label, 3, || !events(&daemon, "queue.handover_unknown").is_empty());
+                assert!(s.pending_queue.lock().unwrap().is_empty(), "[{label}] the row leaves the active queue");
+                assert_eq!(events(&daemon, "queue.handover_unknown")[0]["payload"]["entry_ids"], json!([id]), "[{label}]");
+                assert!(events(&daemon, "queue.handed_over").is_empty(), "[{label}] not claimed as handed over");
+                assert!(events(&daemon, "queue.delivered").is_empty(), "[{label}] not claimed as delivered");
+                let sender = sender_events(&daemon, "queue.handover_unknown");
+                assert_eq!(sender.len(), 1, "[{label}] {sender:?}");
+                assert_eq!(sender[0]["payload"]["entry_ids"], json!([id]), "[{label}]");
+                assert_eq!(sender[0]["payload"]["confirmed"], json!(false), "[{label}]");
+                let ledger = ledger_recs(&daemon);
+                assert!(ledger.iter().any(|r| r["queue_entry_id"] == json!(id) && r["origin"] == "queue_handover_unknown"),
+                    "[{label}] UNKNOWN needs a sender-visible terminal ledger record");
+                // far ahead, pane grown: still nothing re-handed or typed for that row
+                fake.advance(Duration::from_secs(7200));
+                arm_ready(&s);
+                for _ in 0..3 {
+                    tick(&daemon);
+                }
+                assert_eq!(fake.cli_calls().len(), 1, "[{label}] never re-handed");
+                assert_eq!(s.inject_track.wrote(), wrote0, "[{label}] never typed");
+                assert!(events(&daemon, "queue.delivered").is_empty(), "[{label}]");
+                // the seat is not wedged: the next row, on a held pane again, is handed over normally
+                fake.set_cli(vec![]);
+                let id2 = enqueue(&daemon, &s, "[보고] next row", Some("surface:9"));
+                arm_held(&s);
+                tick(&daemon);
+                wait_for(label, 3, || !events(&daemon, "queue.handed_over").is_empty());
+                assert_eq!(events(&daemon, "queue.handed_over")[0]["payload"]["entry_ids"], json!([id2]), "[{label}]");
+            }
+        }
+
+        /// R · SCOPE-SLICE1 test 5 + ruling R9: rc 1 with Codex's own no-rollout text = proven not queued: the row stays, the sender
+        /// sees `off:codex_not_queued`, nothing is typed. The next attempt re-reads EVERYTHING (process, exe, version, lock set): the
+        /// seat now lives under another pid, binary, home and thread, and the child gets exactly those; nothing of attempt 1 is reused.
+        #[test]
+        fn cc_identity_is_read_fresh_for_every_attempt() {
+            let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-fresh");
+            let fake = Fake::new();
+            fake.set_cli(vec![norollout_for(LSOF_THREAD)]);
+            let (daemon, s) = wp5_seat("cc-fresh", "codex");
+            let _cleanup_s = SeatCleanup(s.clone());
+            let _ev = cc::install_env(&daemon, fake.clone());
+            let id = enqueue(&daemon, &s, "[보고] fresh", Some("surface:9"));
+            arm_held(&s);
+            let wrote0 = s.inject_track.wrote();
+            tick(&daemon);
+            wait_for("attempt 1 shown as not queued", 3, || {
+                list_rows(&daemon, &s).iter().any(|r| r["id"] == json!(id) && r["codex_channel"] == json!("off:codex_not_queued"))
+            });
+            assert_eq!(s.pending_queue.lock().unwrap().len(), 1, "proven not queued: the row stays");
+            assert!(events(&daemon, "queue.handover_unknown").is_empty() && events(&daemon, "queue.handed_over").is_empty());
+            assert_eq!(s.inject_track.wrote(), wrote0, "nothing typed");
+
+            let b = "01a25f70-0000-7000-8000-0000000000b2";
+            let exe2 = PathBuf::from("/RIG/other/bin/codex");
+            fake.set_lsof(vec![Ok(lsof_for("/RIG/hb", b))]);
+            *fake.agent.lock().unwrap() = Some(AgentProc { pid: 5555, exe: exe2.clone() });
+            fake.set_cli(vec![]);
+            fake.advance(Duration::from_secs(3600));
+            tick(&daemon);
+            wait_for("attempt 2 handed over", 3, || !events(&daemon, "queue.handed_over").is_empty());
+            let cli = fake.cli_calls();
+            assert_eq!(cli.len(), 2, "{cli:?}");
+            match &cli[1] {
+                Call::Cli { exe, home, argv, .. } => {
+                    assert_eq!(exe, &exe2, "the child is the pid's own exe as read now");
+                    assert_eq!(home, &PathBuf::from("/RIG/hb"), "CODEX_HOME is the home of the lock read now");
+                    assert_eq!(argv[2], b, "the thread is the lock read now; the first attempt's id is never reused");
+                }
+                other => panic!("{other:?}"),
+            }
+            let calls = fake.calls();
+            let count = |f: &dyn Fn(&Call) -> bool| calls.iter().filter(|c| f(*c)).count();
+            assert!(count(&|c| *c == Call::Agent) >= 2, "process looked up per attempt: {calls:?}");
+            assert_eq!(count(&|c| matches!(c, Call::Version(_))), 2, "version run per attempt: {calls:?}");
+            assert_eq!(count(&|c| matches!(c, Call::Lsof(_))), 4, "initial and final lock set read per attempt: {calls:?}");
+            assert!(calls.contains(&Call::Version(exe2)) && calls.contains(&Call::Lsof(5555)), "{calls:?}");
+        }
+
+        /// R · SCOPE-SLICE1 test 10 (first half) + R8: the intent is on disk, in the map and on the seat BEFORE the child is spawned,
+        /// with the ledger pre-record already written and the row still queued; after the outcome the intent is gone.
+        #[test]
+        fn cc_intent_is_persisted_before_the_spawn() {
+            let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-intent");
+            let fake = Fake::new();
+            let (daemon, s) = wp5_seat("cc-intent", "codex");
+            let _cleanup_s = SeatCleanup(s.clone());
+            let _ev = cc::install_env(&daemon, fake.clone());
+            let id = enqueue(&daemon, &s, "[보고] intent", Some("surface:9"));
+            let (d2, s2, id2) = (daemon.clone(), s.clone(), id.clone());
+            *fake.on_cli.lock().unwrap() = Some(Box::new(move || {
+                let intent = d2.write_holds.lock().unwrap_or_else(|e| e.into_inner()).get(&id2).cloned();
+                let file = std::fs::read_to_string(crate::state::state_dir(&d2.socket_path).join(crate::state::WRITE_HOLDS_FILE)).unwrap_or_default();
+                let pre = std::fs::read_to_string(crate::delivery::ledger_path(&d2.socket_path))
+                    .unwrap_or_default()
+                    .lines()
+                    .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                    .any(|r| r["origin"] == "queue" && r["queue_entry_id"] == json!(id2));
+                json!({
+                    "intent_kind": intent.as_ref().map(|h| h.kind.clone()),
+                    "intent_ids": intent.as_ref().map(|h| h.entry_ids.clone()),
+                    "file_has_intent": file.contains(&id2) && file.contains("handover"),
+                    "seat_hold": s2.queue_hold.lock().unwrap_or_else(|e| e.into_inner()).is_some(),
+                    "row_still_queued": s2.pending_queue.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|e| e.id == id2),
+                    "pre_record": pre,
+                })
+            }));
+            arm_held(&s);
+            tick(&daemon);
+            wait_for("queue.handed_over", 3, || !events(&daemon, "queue.handed_over").is_empty());
+            let seen = fake.observed();
+            assert_eq!(seen.len(), 1, "{seen:?}");
+            let o = &seen[0];
+            assert_eq!(o["intent_kind"], json!("handover"), "{o}");
+            assert_eq!(o["intent_ids"], json!([id]), "{o}");
+            assert_eq!(o["file_has_intent"], json!(true), "{o}");
+            assert_eq!(o["seat_hold"], json!(true), "{o}");
+            assert_eq!(o["row_still_queued"], json!(true), "the row leaves the queue only at the outcome: {o}");
+            assert_eq!(o["pre_record"], json!(true), "{o}");
+            // the outcome ends the intent
+            wait_for("intent cleared", 3, || daemon.write_holds.lock().unwrap().get(&id).is_none() && s.queue_hold.lock().unwrap().is_none());
+            let file = std::fs::read_to_string(crate::state::state_dir(&daemon.socket_path).join(crate::state::WRITE_HOLDS_FILE)).unwrap_or_default();
+            assert!(!file.contains(&id), "the file no longer lists it: {file}");
+        }
+
+        /// R · SCOPE-SLICE1 test 10 + R8 (the typed path never runs for a row with a hand-over intent): a restart left an intent
+        /// with no outcome. At the next tick the restored head row is adopted as `handover_unknown` on a held AND on a ready pane:
+        /// never typed, never handed again, the row leaves the active queue, the sender sees `unknown`, the intent is resolved.
+        #[test]
+        fn cc_restart_adopts_an_intent_as_unknown_and_neither_types_nor_rehands() {
+            let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-restart");
+            for (label, ready) in [("held_pane", false), ("ready_pane", true)] {
+                let fake = Fake::new();
+                let (daemon, s) = wp5_seat(&format!("cc-restart-{label}"), "codex");
+                let _cleanup_s = SeatCleanup(s.clone());
+                let id = enqueue(&daemon, &s, "[보고] restart", Some("surface:9"));
+                let intent = crate::state::PersistedWriteHold {
+                    kind: "handover".into(),
+                    reason: "handover:in_flight".into(),
+                    request_id: "req-ho-1".into(),
+                    entry_ids: vec![id.clone()],
+                    body_offset: 0,
+                    held_at: crate::state::now_epoch() - 30.0,
+                    handover: None,
+                };
+                let dir = crate::state::state_dir(&daemon.socket_path);
+                std::fs::create_dir_all(&dir).expect("fixture state directory");
+                super::super::write_json_atomic(
+                    &dir, crate::state::WRITE_HOLDS_FILE,
+                    &serde_json::to_string(&[intent.clone()]).expect("serialize intent"),
+                ).expect("persist intent");
+                daemon.persist_queue_state();
+                let restarted = Daemon::new(daemon.socket_path.clone());
+                assert_eq!(restarted.write_holds.lock().unwrap().get(&id), Some(&intent));
+                restarted.surfaces.lock().unwrap().insert(s.id, s.clone());
+                let daemon = restarted;
+                let _ev = cc::install_env(&daemon, fake.clone());
+                if ready {
+                    arm_ready(&s);
+                } else {
+                    arm_held(&s);
+                }
+                let wrote0 = s.inject_track.wrote();
+                for _ in 0..3 {
+                    tick(&daemon);
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                let ev = events(&daemon, "queue.handover_unknown");
+                assert_eq!(ev.len(), 1, "[{label}] {ev:?}");
+                assert_eq!(ev[0]["payload"]["entry_ids"], json!([id]), "[{label}]");
+                assert!(s.pending_queue.lock().unwrap().is_empty(), "[{label}] the row left the active queue");
+                assert!(fake.calls().is_empty(), "[{label}] never handed again: {:?}", fake.calls());
+                assert_eq!(s.inject_track.wrote(), wrote0, "[{label}] never typed");
+                assert!(events(&daemon, "queue.delivered").is_empty() && events(&daemon, "queue.handed_over").is_empty(), "[{label}]");
+                assert!(daemon.write_holds.lock().unwrap().get(&id).is_none(), "[{label}] the intent is resolved");
+                assert_eq!(sender_events(&daemon, "queue.handover_unknown").len(), 1, "[{label}]");
+            }
+        }
+
+        /// G · R8 other direction: a partial typed write (`partial_unknown` hold present) is never followed by a hand-over of that
+        /// row, even on a held pane. (Non-vacuous at GREEN: `cc_handover_end_to_end_alt_screen` hands over on the same frame.)
+        #[test]
+        fn cc_partial_write_hold_blocks_the_handover() {
+            let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-partial");
+            let fake = Fake::new();
+            let (daemon, s) = wp5_seat("cc-partial", "codex");
+            let _cleanup_s = SeatCleanup(s.clone());
+            let _ev = cc::install_env(&daemon, fake.clone());
+            let id = enqueue(&daemon, &s, "[보고] partial", Some("surface:9"));
+            daemon.write_holds.lock().unwrap().insert(
+                id.clone(),
+                crate::state::PersistedWriteHold {
+                    kind: "partial_unknown".into(),
+                    reason: "unknown:test".into(),
+                    request_id: "req-partial-1".into(),
+                    entry_ids: vec![id.clone()],
+                    body_offset: 7,
+                    held_at: crate::state::now_epoch() - 30.0,
+                    handover: None,
+                },
+            );
+            arm_held(&s);
+            for _ in 0..3 {
+                tick(&daemon);
+            }
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(blocked_reason(&s).starts_with("partial_write"), "PREMISE: {}", blocked_reason(&s));
+            assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+            assert_eq!(s.pending_queue.lock().unwrap().len(), 1);
+        }
+
+        /// R · SCOPE-SLICE1 test 11: after a hand-over the row is gone; when the pane later grows nothing is typed for it, and a
+        /// NEW row on the ready pane is typed as always (the control that shows the ready pane would have typed the old one).
+        #[test]
+        fn cc_no_double_delivery_after_the_pane_grows() {
+            let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-grow");
+            let fake = Fake::new();
+            let (daemon, s) = wp5_seat("cc-grow", "codex");
+            let _cleanup_s = SeatCleanup(s.clone());
+            let _ev = cc::install_env(&daemon, fake.clone());
+            enqueue(&daemon, &s, "[보고] grow A", Some("surface:9"));
+            arm_held(&s);
+            tick(&daemon);
+            wait_for("queue.handed_over", 3, || !events(&daemon, "queue.handed_over").is_empty());
+            let wrote0 = s.inject_track.wrote();
+            arm_ready(&s);
+            for _ in 0..3 {
+                tick(&daemon);
+            }
+            assert_eq!(s.inject_track.wrote(), wrote0, "nothing typed for the handed-over row");
+            assert!(events(&daemon, "queue.delivered").is_empty());
+            assert_eq!(fake.cli_calls().len(), 1);
+            // control
+            enqueue(&daemon, &s, "[보고] grow C", Some("surface:9"));
+            arm_ready(&s);
+            tick(&daemon);
+            assert!(s.pending_queue.lock().unwrap().is_empty(), "CONTROL: a new row on the ready pane is typed: {}", blocked_reason(&s));
+            assert!(s.inject_track.wrote() > wrote0, "the control row was typed");
+            assert_eq!(fake.cli_calls().len(), 1, "and not handed over");
+        }
+
+        /// R · ruling D2 (the part that holds): two rows of different senders held by the same reason go through the channel IN ORDER
+        /// and ONE AT A TIME. While the first child runs the seat reports `handover_in_flight`, no second child starts, nothing is typed.
+        /// (Order BETWEEN the typed and the channel path is NOT guaranteed in slice 1 and is not asserted: ruling D2.)
+        #[test]
+        fn cc_two_rows_go_through_the_channel_in_order_one_in_flight() {
+            let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-order");
+            let fake = Fake::new();
+            let release = fake.hold_next_cli();
+            let (daemon, s) = wp5_seat("cc-order", "codex");
+            let _cleanup_s = SeatCleanup(s.clone());
+            let _ev = cc::install_env(&daemon, fake.clone());
+            let a = enqueue(&daemon, &s, "[보고] order A", Some("surface:9"));
+            let b = enqueue(&daemon, &s, "[보고] order B", Some("surface:10"));
+            arm_held(&s);
+            let wrote0 = s.inject_track.wrote();
+            let (tick_done, returned) = mpsc::channel();
+            let tick_daemon = daemon.clone();
+            let tick_thread = std::thread::spawn(move || {
+                tick(&tick_daemon);
+                let _ = tick_done.send(());
+            });
+            if returned.recv_timeout(Duration::from_secs(8)).is_err() {
+                drop(release);
+                tick_thread.join().expect("tick thread");
+                panic!("tick did not return while child A was parked");
+            }
+            tick_thread.join().expect("tick thread");
+            wait_for("child A started", 3, || fake.cli_calls().len() == 1);
+            for _ in 0..3 {
+                tick(&daemon);
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert_eq!(fake.cli_calls().len(), 1, "no second child while the first runs");
+            assert!(blocked_reason(&s).starts_with("handover_in_flight"), "{}", blocked_reason(&s));
+            assert_eq!(s.pending_queue.lock().unwrap().len(), 2, "both rows wait until A's outcome");
+            assert_eq!(s.inject_track.wrote(), wrote0, "nothing typed");
+            release.send(()).expect("release the first child");
+            wait_for("A handed over", 3, || events(&daemon, "queue.handed_over").len() == 1);
+            wait_for("seat free again", 3, || s.queue_hold.lock().unwrap().is_none());
+            tick(&daemon);
+            wait_for("B handed over", 3, || events(&daemon, "queue.handed_over").len() == 2);
+            let ids: Vec<Value> = events(&daemon, "queue.handed_over").iter().map(|e| e["payload"]["entry_ids"].clone()).collect();
+            assert_eq!(ids, vec![json!([a]), json!([b])], "in order");
+            let bodies: Vec<String> = fake
+                .cli_calls()
+                .iter()
+                .map(|c| match c {
+                    Call::Cli { argv, .. } => argv[3].clone(),
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            assert_eq!(bodies, vec!["--message=[보고] order A".to_string(), "--message=[보고] order B".to_string()]);
+            assert_eq!(fake.max_active.load(Ordering::SeqCst), 1, "never two children at once");
+        }
+
+        /// R · SCOPE-SLICE1 section 3: the per-seat handed-over list is bounded to the last 20, oldest dropped, newest last.
+        #[test]
+        fn cc_handed_over_list_keeps_the_last_twenty() {
+            let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-list20");
+            let fake = Fake::new();
+            let (daemon, s) = wp5_seat("cc-list20", "codex");
+            let _cleanup_s = SeatCleanup(s.clone());
+            let _ev = cc::install_env(&daemon, fake.clone());
+            arm_held(&s);
+            let mut ids: Vec<String> = Vec::new();
+            for i in 0..22usize {
+                let from = format!("surface:{}", 100 + i);
+                ids.push(enqueue(&daemon, &s, &format!("[보고] list {i}"), Some(&from)));
+                tick(&daemon);
+                wait_for("handed over", 3, || events(&daemon, "queue.handed_over").len() == i + 1);
+                wait_for("seat free", 3, || s.queue_hold.lock().unwrap().is_none());
+            }
+            let view = rpc_entries(&daemon, json!({"handed_over": true}));
+            assert_eq!(view.len(), cc::HANDED_LIST_MAX, "{}", view.len());
+            let got: Vec<Value> = view.iter().map(|r| r["entry_ids"][0].clone()).collect();
+            let want: Vec<Value> = ids[2..].iter().map(|i| json!(i)).collect();
+            assert_eq!(got, want, "the 20 newest, oldest first");
+        }
+
+        /// R · the operator's `queue.deliver` meets a hand-over in flight: it must not type the row the child is carrying (no
+        /// second delivery of the same row by the typed path), and the row is handed over exactly once.
+        #[test]
+        fn cc_operator_deliver_cannot_type_a_row_in_flight() {
+            let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-operator");
+            let (control, ready) = wp5_seat("cc-operator-no-intent", "codex");
+            let _cleanup_ready = SeatCleanup(ready.clone());
+            let control_id = enqueue(&control, &ready, "[보고] operator", Some("surface:9"));
+            arm_ready(&ready);
+            let control_resp = force_rpc(&control, &ready, &control_id);
+            assert_eq!(control_resp["result"]["delivered"], json!(true), "matched ready control: {control_resp}");
+            let fake = Fake::new();
+            let release = fake.hold_next_cli();
+            let (daemon, s) = wp5_seat("cc-operator", "codex");
+            let _cleanup_s = SeatCleanup(s.clone());
+            let _ev = cc::install_env(&daemon, fake.clone());
+            let id = enqueue(&daemon, &s, "[보고] operator", Some("surface:9"));
+            arm_held(&s);
+            tick(&daemon);
+            wait_for("child started", 3, || fake.cli_calls().len() == 1);
+            let wrote0 = s.inject_track.wrote();
+            arm_ready(&s);
+            let resp = force_rpc(&daemon, &s, &id);
+            assert_eq!(resp["error"]["code"], json!("delivery_failed"), "must reach the existing writer reservation gate: {resp}");
+            assert_eq!(s.pending_queue.lock().unwrap().front().map(|e| e.id.as_str()), Some(id.as_str()));
+            assert_eq!(s.inject_track.wrote(), wrote0, "nothing typed while the child runs: {resp}");
+            release.send(()).expect("release the child");
+            wait_for("handed over", 3, || events(&daemon, "queue.handed_over").len() == 1);
+            assert_eq!(fake.cli_calls().len(), 1);
+            assert_eq!(s.inject_track.wrote(), wrote0, "nothing typed after it either");
+            assert!(events(&daemon, "queue.delivered").is_empty());
+        }
+
+        /// G: only the owning daemon sees its installed test double.
+        #[test]
+        fn cc_test_env_is_scoped_to_fixture_daemon() {
+            let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-env-scope");
+            let owner = super::drill_daemon("cc-env-owner");
+            let other = super::drill_daemon("cc-env-other");
+            let fake: Arc<dyn Env> = Fake::new();
+            let guard = cc::install_env(&owner, fake.clone());
+            assert!(Arc::ptr_eq(&cc::env_for(&owner), &fake));
+            assert!(!Arc::ptr_eq(&cc::env_for(&other), &fake));
+            drop(guard);
+            assert!(!Arc::ptr_eq(&cc::env_for(&owner), &fake));
+        }
+
+        /// R: the plain-screen frame has a prompt marker away from its cursor.
+        #[test]
+        fn cc_prompt_unknown_uses_the_real_tick() {
+            let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-unknown-prompt");
+            let fake = Fake::new();
+            let (daemon, s) = wp5_seat("cc-unknown-prompt", "codex");
+            let _cleanup = SeatCleanup(s.clone());
+            let _ev = cc::install_env(&daemon, fake.clone());
+            let id = enqueue(&daemon, &s, "[report] unknown-prompt fixture", Some("surface:9"));
+            paint_screen(&s, &["previous output", "› Ask Codex to do anything"], 0, 0, false);
+            quiet_since(&s, 5);
+            tick(&daemon);
+            assert_eq!(blocked_reason(&s), super::super::BLOCKED_PROMPT_UNKNOWN, "fixture premise");
+            wait_for("unknown prompt handed over", 3, || !events(&daemon, "queue.handed_over").is_empty());
+            assert_eq!(fake.cli_calls().len(), 1);
+            assert_eq!(sender_events(&daemon, "queue.handed_over")[0]["payload"]["entry_ids"], json!([id]));
+        }
+
+        /// R: a valid preliminary identity becomes ambiguous before this attempt can spawn.
+        #[test]
+        fn cc_same_attempt_identity_change_prevents_spawn() {
+            let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-change-before-spawn");
+            let fake = Fake::new();
+            fake.set_lsof(vec![Ok(LSOF_1_LOCK.into()), Ok(LSOF_2_LOCKS.into())]);
+            let (daemon, s) = wp5_seat("cc-change-before-spawn", "codex");
+            let _cleanup = SeatCleanup(s.clone());
+            let _ev = cc::install_env(&daemon, fake.clone());
+            let id = enqueue(&daemon, &s, "[report] changing seat identity", Some("surface:9"));
+            arm_held(&s);
+            let wrote = s.inject_track.wrote();
+            tick(&daemon);
+            wait_for("final identity refused", 3, || list_rows(&daemon, &s).iter().any(|row|
+                row["id"] == json!(id) && row["codex_channel"] == "off:codex_thread_ambiguous(2)"));
+            assert_eq!(fake.calls().iter().filter(|call| matches!(call, Call::Lsof(_))).count(), 2);
+            assert!(fake.cli_calls().is_empty());
+            assert_eq!(s.inject_track.wrote(), wrote);
+            assert_eq!(s.pending_queue.lock().unwrap().front().map(|e| e.id.as_str()), Some(id.as_str()));
+        }
+
+        /// R: fail the real intent write before any invocation can reach the CLI.
+        #[test]
+        fn cc_intent_write_failure_leaves_row_and_never_spawns() {
+            let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-intent-refused");
+            let fake = Fake::new();
+            let (daemon, s) = wp5_seat("cc-intent-refused", "codex");
+            let _cleanup = SeatCleanup(s.clone());
+            let _ev = cc::install_env(&daemon, fake.clone());
+            let id = enqueue(&daemon, &s, "[report] intent write failure", Some("surface:9"));
+            let intent_path = crate::state::state_dir(&daemon.socket_path).join(crate::state::WRITE_HOLDS_FILE);
+            std::fs::create_dir_all(&intent_path).expect("fixture directory that rejects file replacement");
+            arm_held(&s);
+            let wrote = s.inject_track.wrote();
+            tick(&daemon);
+            wait_for("durability refusal visible in queue.list", 3, || {
+                !events(&daemon, "queue.write_holds_persist_failed").is_empty()
+                    && list_rows(&daemon, &s).iter().any(|row|
+                        row["id"] == json!(id) && row["codex_channel"].as_str().is_some_and(|reason| reason.starts_with("off:")))
+            });
+            assert!(fake.cli_calls().is_empty());
+            assert_eq!(s.inject_track.wrote(), wrote);
+            assert_eq!(s.pending_queue.lock().unwrap().front().map(|e| e.id.as_str()), Some(id.as_str()));
+        }
+
+        /// R: exercise a plain path body, the slash barrier behind it, and a slash head.
+        #[test]
+        fn cc_command_stays_on_typed_path_and_preserves_fifo_barrier() {
+            assert!(super::super::queued_slash_command("/clear"));
+            assert!(!super::super::queued_slash_command("/tmp/file"));
+            let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-slash-barrier");
+            let fake = Fake::new();
+            let (daemon, s) = wp5_seat("cc-slash-barrier", "codex");
+            let _cleanup = SeatCleanup(s.clone());
+            let _ev = cc::install_env(&daemon, fake.clone());
+            let path = enqueue(&daemon, &s, "/tmp/file", Some("surface:9"));
+            let slash = enqueue(&daemon, &s, "/clear", Some("surface:9"));
+            let later = enqueue(&daemon, &s, "ordinary message after slash", Some("surface:9"));
+            arm_held(&s);
+            tick(&daemon);
+            wait_for("ordinary path handed over", 3, || events(&daemon, "queue.handed_over").len() == 1);
+            assert_eq!(sender_events(&daemon, "queue.handed_over")[0]["payload"]["entry_ids"], json!([path]));
+            assert!(matches!(&fake.cli_calls()[0], Call::Cli { argv, .. } if argv[3] == "--message=/tmp/file"));
+            wait_for("first handover settled", 3, || s.queue_hold.lock().unwrap().is_none());
+            arm_held(&s);
+            tick(&daemon);
+            let remaining: Vec<_> = s.pending_queue.lock().unwrap().iter().map(|e| e.id.clone()).collect();
+            assert_eq!(remaining, [slash, later]);
+            assert_eq!(fake.cli_calls().len(), 1, "slash head and following row never reach the channel");
+        }
+
+        // ── 5 · guards on the shape of the change ────────────────────────────────────────────────────────────────────────
+
+        /// G · ruling D3 + R10: the operator path `queue.deliver` (`force_deliver_entry`) is untouched, the tick has ONE hook, the
+        /// hook is the one call under `candidate_reason`, and the `codex queue` argv is built only in codex_channel.rs.
+        #[test]
+        fn cc_source_pins_hook_is_one_call_and_the_forced_path_is_untouched() {
+            let src = include_str!("governance.rs");
+            let prod = &src[..src.find("\n#[cfg(test)]\nmod tests {").expect("test module anchor")];
+            assert_eq!(prod.matches("crate::codex_channel::try_handover(").count(), 1, "one hook");
+            assert_eq!(prod.matches("crate::codex_channel::candidate_reason(").count(), 1, "one candidate test");
+            let force = &prod[prod.find("pub(crate) fn force_deliver_entry(").expect("force_deliver_entry")..];
+            let force = &force[..force.find("\n}\n").expect("end")];
+            assert!(!force.contains("try_handover"), "the operator path still cannot start a channel handover");
+            assert!(!prod.contains("\"--thread\""), "the `codex queue` argv is built in codex_channel.rs only");
+        }
+    }
+
     #[test]
     fn c8pp_old_cleanup_cannot_change_a_new_reservation_or_its_marks() {
         let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -36301,6 +38463,7 @@ mod r3_1_lineage_tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+
 }
 
 /// ★(0.14.45 · F3) 화면 동기 진단(순수)과 화면 판독 불가 처방 문장.

@@ -38,6 +38,8 @@ mod channels;
 mod classifier;
 // A-ID S1 (0.14.52) close authorization: original-child probe + pure owner evaluator (not wired yet — S3/S11).
 mod close_auth;
+// 0156 codex-channel slice 1 (hand a held Codex seat's queued body to `codex queue`).
+mod codex_channel;
 mod cost;
 mod cwd_probe;
 mod cycle_jobs;
