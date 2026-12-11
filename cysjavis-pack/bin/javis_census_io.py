@@ -6,19 +6,31 @@ import json
 import os
 from pathlib import Path
 import re
+import selectors
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 
 
 MAX_INPUT = 8 * 1024 * 1024
 OBJECT_ID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 GIT = "/usr/bin/git"
+GIT_STDERR_LIMIT = 32768
+GIT_TIMEOUT = 20
 
 
 class EvidenceError(ValueError):
     """An observation cannot authorize the requested result."""
+
+
+class GitEvidenceError(EvidenceError):
+    """A bounded Git observation with retained diagnostic extent."""
+
+    def __init__(self, message, diagnostics):
+        super().__init__(message)
+        self.diagnostics = diagnostics
 
 
 def digest(data):
@@ -145,7 +157,8 @@ def report(status, **fields):
 
 
 def observe_error(error):
-    report("UNCONFIRMED", reason=str(error))
+    details = {"diagnostics": error.diagnostics} if isinstance(error, GitEvidenceError) else {}
+    report("UNCONFIRMED", reason=str(error), **details)
     return 2
 
 
@@ -157,12 +170,62 @@ def git_environment():
 
 
 def git(repo, *args, allow_missing=False):
-    command = [GIT, "--no-pager", "-c", "core.fsmonitor=false", "-C", os.fspath(repo), *args]
-    process = subprocess.run(command, capture_output=True, env=git_environment(), timeout=20)
-    if process.returncode and not (allow_missing and process.returncode == 1):
-        raise EvidenceError(f"local Git operation failed ({process.returncode}): "
-                            f"{process.stderr[:500].decode(errors='replace').strip()}")
-    return process
+    if not isinstance(repo, HeldDirectory):
+        with HeldDirectory(repo) as opened:
+            return git(opened, *args, allow_missing=allow_missing)
+    repo.check_named()
+
+    def enter_selected_directory():
+        os.fchdir(repo.fd)
+
+    command = [GIT, "--no-pager", "-c", "core.fsmonitor=false", *args]
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          env=git_environment(), pass_fds=(repo.fd,),
+                          preexec_fn=enter_selected_directory) as proc:
+        limits = {"stdout": MAX_INPUT, "stderr": GIT_STDERR_LIMIT}
+        buffers = {name: bytearray() for name in limits}
+        sizes = dict.fromkeys(limits, 0)
+        reason = None
+        deadline = time.monotonic() + GIT_TIMEOUT
+        with selectors.DefaultSelector() as ready:
+            ready.register(proc.stdout, selectors.EVENT_READ, "stdout")
+            ready.register(proc.stderr, selectors.EVENT_READ, "stderr")
+            while ready.get_map() and reason is None:
+                left = deadline - time.monotonic()
+                events = ready.select(max(0, left))
+                if left <= 0 or not events:
+                    reason = "Git capture timed out"
+                    break
+                for event, _ in events:
+                    name = event.data
+                    block = os.read(event.fileobj.fileno(), 65536)
+                    if not block:
+                        ready.unregister(event.fileobj)
+                        continue
+                    sizes[name] += len(block)
+                    space = limits[name] - len(buffers[name])
+                    buffers[name].extend(block[:space])
+                    if sizes[name] > limits[name]:
+                        reason = "Git capture exceeds " + name + " byte cap"
+                        break
+        if reason:
+            proc.kill()
+        try:
+            rc = proc.wait(timeout=max(0.01, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            rc = proc.wait()
+            reason = "Git capture timed out"
+        diagnostic = {
+            "operation": args[0], "rc": rc, "stderr": bytes(buffers["stderr"]).decode(errors="replace"),
+            "stdout_limit_bytes": MAX_INPUT, "stdout_observed_bytes": sizes["stdout"],
+            "stdout_prefix_sha256": digest(buffers["stdout"]),
+            "stderr_limit_bytes": GIT_STDERR_LIMIT, "stderr_observed_bytes": sizes["stderr"],
+        }
+        if reason or buffers["stderr"] or (rc and not (allow_missing and rc == 1)):
+            raise GitEvidenceError(reason or "Git observation returned diagnostics or failed", diagnostic)
+        repo.check_named()
+        return subprocess.CompletedProcess(command, rc, bytes(buffers["stdout"]), bytes(buffers["stderr"]))
 
 
 def commit_id(repo, value):
