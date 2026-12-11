@@ -1,7 +1,7 @@
 {
   "name": "hybrid",
   "version": "1.0",
-  "description": "앵커 footage(인터뷰 등)에 다이어그램·오버레이·배경음악을 합성하는 하이브리드 파이프라인. transcription→앵커 footage·삽입점 계획→다이어그램/오버레이 준비·음악 선택→오버레이 합성. 음악은 music-search에서 찾거나 사용 권한을 확인한 사용자 제공 트랙을 쓴다. 카탈로그의 provider 선택은 javis_select에 위임하고 render_runtime은 edit에 명시 고정한다. 무음 swap은 위반(SF-RENDER-RUNTIME-SWAP).",
+  "description": "앵커 footage(인터뷰 등)에 다이어그램·오버레이·배경음악을 합성하는 하이브리드 파이프라인. transcription→앵커 footage·삽입점 계획→다이어그램/오버레이 준비·음악 선택→오버레이 합성. 음악은 music-search 검색 결과나 사용자 제공 트랙에서 고른다. 두 경우 모두 해당 영상에 쓸 권한을 확인한다. 카탈로그의 provider 선택은 javis_select에 위임하고 render_runtime은 edit에 명시 고정한다. 무음 swap은 위반(SF-RENDER-RUNTIME-SWAP).",
   "phases": [
     {
       "id": "idea",
@@ -58,7 +58,7 @@
       "skill": "media-gen",
       "produces": ["asset_manifest.json"],
       "success_criteria": {
-        "statement": "다이어그램·오버레이 그래픽과 배경음악을 준비한다. 생성 자산은 javis_select로 provider를 선택한다(무료·로컬 바닥부터). 배경음악은 music-search에서 찾거나 사용 권한을 확인한 사용자 제공 트랙을 선택한다.",
+        "statement": "다이어그램·오버레이 그래픽과 배경음악을 준비한다. 생성 자산은 javis_select로 provider를 선택한다(무료·로컬 바닥부터). 배경음악은 music-search 검색 결과나 사용자 제공 트랙에서 고른다. 두 경우 모두 해당 영상에 쓸 권한을 확인한다.",
         "checks": [
           {"kind": "json_valid", "statement": "asset_manifest.json 파싱"}
         ]
