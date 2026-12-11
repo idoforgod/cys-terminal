@@ -260,6 +260,72 @@ class CensusTests(unittest.TestCase):
         result = self.tool("cargo_floor_gate", "--directory", link, "--minimum-bytes", "0", rc=2)
         self.assertEqual(result["outcome"], "UNCONFIRMED")
 
+    @unittest.skipUnless(sys.platform == "darwin", "macOS no-fork sandbox")
+    def test_w3_exec_refuses_external_write_and_descendants_and_records_exit(self):
+        external = self.root / "outside"
+        specimen = self.root / "scratch.py"
+        specimen.write_text(
+            "import os\n"
+            "from pathlib import Path\n"
+            f"outside = Path({str(external)!r})\n"
+            "try:\n outside.write_text('never')\n"
+            "except PermissionError:\n print('outside refused')\n"
+            "else:\n raise RuntimeError('external write accepted')\n"
+            "try:\n child = os.fork()\n"
+            "except PermissionError:\n print('fork refused')\n"
+            "else:\n"
+            " if child == 0: os._exit(0)\n"
+            " os.waitpid(child, 0)\n"
+            " raise RuntimeError('unexpected descendant start')\n"
+            "print('fixture result')\n"
+        )
+        log = self.root / "result.json"
+        result = self.tool("javis_unit_runner", "run", "--script", specimen, "--evidence", log)
+        self.assertEqual(result["outcome"], "EXITED")
+        self.assertEqual(result["rc"], 0)
+        self.assertEqual(result["cleanup"], "REAPED_NO_FORK_PROFILE")
+        self.assertFalse(external.exists())
+        transcript = json.loads(log.read_bytes())
+        self.assertIn("outside refused", transcript["stdout"])
+        self.assertIn("fork refused", transcript["stdout"])
+        self.assertIn("fixture result", transcript["stdout"])
+        saved = self.tool("javis_unit_runner", "inspect", log)
+        self.assertEqual(saved["outcome"], "SAVED_OBSERVATION")
+        self.assertEqual(saved["cleanup"], "UNVERIFIED_SAVED")
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS no-fork sandbox")
+    def test_w3_timeout_is_reaped_without_success(self):
+        script = self.root / "short_sleep.py"
+        script.write_text("import time; time.sleep(2)\n")
+        result = self.tool("javis_unit_runner", "run", "--script", script, "--timeout", "0.15", rc=2)
+        self.assertIsNone(result["rc"])
+        self.assertEqual(result["outcome"], "TIMEOUT")
+        self.assertEqual(result["cleanup"], "REAPED_NO_FORK_PROFILE")
+
+    def test_w3_requested_name_replaced_after_output_write(self):
+        import importlib
+        from unittest.mock import patch
+
+        sys.path.insert(0, str(BIN))
+        self.addCleanup(sys.path.remove, str(BIN))
+        primitives = importlib.import_module("javis_census_io")
+        destination = self.root / "selected"
+        destination.mkdir()
+        retired = self.root / "retired"
+        sync = os.fsync
+
+        def swap_after_sync(fd):
+            sync(fd)
+            destination.rename(retired)
+            destination.mkdir()
+
+        with primitives.EvidenceOutput(destination / "report.json") as owned:
+            with patch.object(primitives.os, "fsync", side_effect=swap_after_sync):
+                with self.assertRaisesRegex(primitives.EvidenceError, "identity changed"):
+                    owned.publish(b"fixed body")
+        self.assertFalse((destination / "report.json").exists())
+        self.assertEqual((retired / "report.json").read_bytes(), b"fixed body")
+
 
 if __name__ == "__main__":
     unittest.main()
