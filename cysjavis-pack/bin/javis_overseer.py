@@ -1036,7 +1036,7 @@ CLAIM_NOT_CURRENT = re.compile(r"(?i)\b(?:was|old|before|previous(?:ly)?|prior|p
 CLAIM_PART_WORD = re.compile(r"(?i)\b(?:body|text|table|receipt|field|slice|diff|listing|output|message|line|row|screen|tree|commit|signature|id)\W{0,3}(?:sha\w*\W{0,3})?$")
 CLAIM_FIRST_LINES = re.compile(r"first\s+([0-9]{1,9}|[a-z]+)\s+lines?", re.I)
 CLAIM_LINE_RANGE = re.compile(r"(?:lines\s+([0-9]{1,9})\s*[-–]\s*([0-9]{1,9})|L([0-9]{1,9})\s*[-–]\s*L([0-9]{1,9}))", re.I)
-CLAIM_LINE_HINT = re.compile(r"\bfirst\b.*\bline(?:s)?\b|\blines?\s+[0-9]|(?<![#\w])L[0-9]+\s*[-–]", re.I)
+CLAIM_LINE_HINT = re.compile(r"\bfirst\b.*\bline(?:s)?\b|\blines?\s+[0-9]|(?<![#\w])L[0-9]+\b", re.I)
 CLAIM_LINE_WORDS = dict(zip("two three four five six seven eight nine ten".split(), range(2, 11)))
 CLAIM_TIGHT = re.compile(r"(?i)^[\s`'\"(\[:=,\-]*(?:(?:is|has|at|now)\s+)?(?:sha(?:-?256)?(?:-?16)?|sha16|hash|checksum|digest)?[\s`'\"(\[:=]*$")
 CLAIM_MAX_FILE = 64 << 20       # a file above this is never hashed (as before)
@@ -1108,7 +1108,7 @@ def _claim_read(path, cap):
 
 def _claim_scope(qualifier):
     """A whole file (None), body section, one-based inclusive range, or unsupported scope."""
-    qualifier = qualifier.strip(" \t`'\"*()[]:=,").lower()
+    qualifier = qualifier.strip(" \t`'\"*()[]:=").lower()
     if qualifier == "body":
         return "body"
     if qualifier == "first line":
@@ -1130,7 +1130,7 @@ def _claim_scoped_digest(data, scope):
     if scope == "body":
         marker = re.search(rb"(?m)^## ", data)
         if marker:
-            return hashlib.sha256(data[marker.start():]).hexdigest(), "the first '## ' section"
+            return hashlib.sha256(data[marker.start():]).hexdigest(), "from the first '## ' to the end"
     elif isinstance(scope, tuple):
         start, stop = scope
         lines = data.split(b"\n")
@@ -1456,34 +1456,41 @@ def claim_verdicts(body, t, record=None, roots=None, variables=None):
         as_it_was = fh is not None and fh[3] < send_ns
         nh = named_hit.get(tok, [])
         ph = part_hit.get(tok, [])
-        if bound is not None and bound[4]:
-            out[tok] = ("NO_VERDICT", "not checked: cloud-managed path", "cloud")
-            continue
         pre = body[max(0, pos - 48):pos]
         stripped = pre.rstrip("`'\"([ :=")
         hw = CLAIM_HASH_WORD.search(stripped)
         qual = stripped[:hw.start()] if hw else stripped
-        scoped_ent = before[-1] if before else None
-        scope = None
-        if scoped_ent is not None:
-            scoped_text = body[scoped_ent[1]:pos].rstrip("`'\"([ :=")
-            hash_word = CLAIM_HASH_WORD.search(scoped_text)
-            scope = _claim_scope(scoped_text[:hash_word.start()] if hash_word else scoped_text)
+        # Keep comma-separated items independent. A present scope must never fall through to a whole-file verdict.
+        item_start = max(c0, body.rfind(",", c0, pos) + 1)
+        token_end = pos + len(tok)
+        comma = body.find(",", token_end, c1)
+        item_end = c1 if comma == -1 else comma
+        scoped_ent = before[-1] if before and before[-1][0] >= item_start else None
+        scope_start = scoped_ent[1] if scoped_ent else max(item_start, pos - 120)
+        scoped_text = body[scope_start:pos].rstrip("`'\"([ :=")
+        hash_word = CLAIM_HASH_WORD.search(scoped_text)
+        scope = _claim_scope(scoped_text[:hash_word.start()] if hash_word else scoped_text)
         if scope is not None:
+            item_paths = [path for path in named if item_start <= path[0] < item_end]
+            if scoped_ent is None or len(item_paths) != 1 or scope == "unsupported":
+                out[tok] = ("NO_VERDICT", "the scope is unsupported or lacks an unambiguous preceding path", "scope")
+                continue
             if scoped_ent[4]:
                 out[tok] = ("NO_VERDICT", "not checked: cloud-managed path", "cloud")
                 continue
-            for scoped_file in scoped_ent[3] if scope != "unsupported" else ():
+            if len(scoped_ent[3]) == 1:
+                scoped_file = scoped_ent[3][0]
                 data = _claim_read(scoped_file, min(CLAIM_PART_CAP, budget[0]))
-                if data is None:
-                    continue
-                budget[0] -= len(data)
-                scoped = _claim_scoped_digest(data, scope)
-                if scoped is not None and scoped[0].startswith(tok):
-                    out[tok] = ("VERIFIED", "%s of %s has this SHA-256" % (scoped[1], scoped_file), "match")
-                    break
+                if data is not None:
+                    budget[0] -= len(data)
+                    scoped = _claim_scoped_digest(data, scope)
+                    if scoped is not None and scoped[0].startswith(tok):
+                        out[tok] = ("VERIFIED", "%s has this SHA-256 for %s" % (scoped_file, scoped[1]), "match")
             if tok not in out:
                 out[tok] = ("NO_VERDICT", "the stated scope of %s could not be verified" % scoped_ent[2], "scope")
+            continue
+        if bound is not None and bound[4]:
+            out[tok] = ("NO_VERDICT", "not checked: cloud-managed path", "cloud")
             continue
         other = bool(CLAIM_NOT_CURRENT.search(qual + " sha") or CLAIM_PART_WORD.search(qual + " sha"))
         own = carries(tok, bound)
