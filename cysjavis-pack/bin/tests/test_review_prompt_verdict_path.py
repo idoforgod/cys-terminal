@@ -85,13 +85,13 @@ try:
     check("1 저장 경로 실재(레인 팩 파생)", expect in out, repr(expect))
     # ★0.15.0 T10 재핀: 종전 핀은 `mkdir -p` 안내의 **존재**를 요구했다 — 그 지시는 리뷰어 관문이
     #   거부하는 명령이었다(설계 §4-12). 새 계약: 폴더는 도구가 만들고 의뢰문은 mkdir 을 시키지 않는다.
-    for tok, label in (("verdict 정본 저장", "정본 저장 지시"),
+    for tok, label in (("Verdict file (required", "정본 저장 지시"),
                        ("REVIEWER_VERDICT_CONTRACT", "스키마 계약"),
                        ("--verdict-json", "round-log 짝"),
-                       ("폴더는 준비돼 있다", "폴더 준비 안내(T10)")):
+                       ("The folder is ready", "폴더 준비 안내(T10)")):
         check("2 저장 지시 토큰: %s" % label, tok in out, tok)
     check("2b 리뷰어에게 mkdir 을 시키지 않는다(T10 · H-12-N1-01)",
-          "mkdir -p" not in out and "mkdir 하지 마라" in out, repr(out[-500:]))
+          "mkdir -p" not in out and "do not mkdir" in out, repr(out[-500:]))
     # ⑯ T10: 폴더는 의뢰문 도구가 만든다 — 그리고 **그 폴더 말고는** 아무것도 쓰지 않는다.
     _written = sorted(os.path.relpath(os.path.join(d, n), pack_a)
                       for d, ds, fs in os.walk(pack_a) for n in ds + fs)
@@ -101,7 +101,7 @@ try:
           _written == sorted([os.path.join("round"), os.path.join("round", "_reviews")]),
           repr(_written))
     check("3 성공 기준에 파일 실재",
-          "완료 기준(파일 실재)" in out and "미제출" in out, repr(out[-400:]))
+          "Completion criterion (file exists)" in out and "not submitted" in out, repr(out[-400:]))
 
     rb = run_rp(pack_b)
     expect_b = os.path.join(pack_b, "round", "_reviews", "R3_게이트-r3-codex.json")
@@ -142,7 +142,7 @@ try:
     lines = src.split("\n")
     try:
         i0 = next(i for i, l in enumerate(lines) if l.strip().startswith("# ★A8("))
-        i1 = next(i for i, l in enumerate(lines) if i > i0 and 'lines.append("회신:' in l)
+        i1 = next(i for i, l in enumerate(lines) if i > i0 and 'lines.append("Reply:' in l)
     except StopIteration:
         check("9 변조 앵커 실재", False, "A8 블록 앵커를 못 찾았다(핀 무효)")
     else:
@@ -151,7 +151,7 @@ try:
             f.write("\n".join(lines[:i0] + lines[i1:]))
         rm = run_rp(pack_a, script=mut)
         check("9 변조본은 저장 지시·경로 0(계측 타당성)",
-              rm.returncode == 0 and "verdict 정본 저장" not in rm.stdout
+              rm.returncode == 0 and "Verdict file (required" not in rm.stdout
               and "_reviews" not in rm.stdout,
               repr((rm.returncode, rm.stdout[-200:], rm.stderr[-200:])))
 
@@ -257,7 +257,7 @@ try:
     rg2 = run_rp(ghost)
     check("17 팩이 없으면 만들지 않는다(exit 0 · 경고 · 의뢰문은 나간다)",
           rg2.returncode == 0 and not os.path.exists(ghost) and "주의" in rg2.stderr
-          and "폴더를 미리 준비하지 못했다" in rg2.stdout and "mkdir -p" not in rg2.stdout,
+          and "could not be prepared in advance" in rg2.stdout and "mkdir -p" not in rg2.stdout,
           repr((rg2.returncode, os.path.exists(ghost), rg2.stderr[-300:])))
     # ⑱ 이미 있는 폴더는 건드리지 않는다(안의 파일 보존 · 멱등).
     keep = os.path.join(os.path.dirname(expect), "keep.json")
@@ -265,7 +265,7 @@ try:
         f.write("{}")
     rk = run_rp(pack_a)
     check("18 이미 있는 폴더는 그대로(멱등 · 안의 파일 보존)",
-          rk.returncode == 0 and os.path.isfile(keep) and "폴더는 준비돼 있다" in rk.stdout,
+          rk.returncode == 0 and os.path.isfile(keep) and "The folder is ready" in rk.stdout,
           repr(rk.stderr[-200:]))
     os.unlink(keep)
 
@@ -332,9 +332,9 @@ try:
         return subprocess.run([PY, ORC, "review-prompt", "--task", "G21", "--scope", "bin/x.py"] + extra,
                               capture_output=True, text=True, encoding="utf-8", timeout=90, env=env)
 
-    NEW_POINTS = (("충족·미충족", "'충족' 또는 '미충족'"), ("정확성만", "정확성에 영향을 주는"),
-                  ("문체 제외", "문체·표현 지적은 하지 않는다"), ("되풀이", "같은 종류의 지적"),
-                  ("접근 변경", "접근 방식을 바꾸는"))
+    NEW_POINTS = (("충족·미충족", "'met' or 'unmet'"), ("정확성만", "gaps that affect correctness"),
+                  ("문체 제외", "do not report style or wording points"), ("되풀이", "If the same kind of point recurs"),
+                  ("접근 변경", "propose changing the approach"))
     OLD_LINES = ("결함을 찾는 것이 직무다", "칭찬만 하는 리뷰 금지", "최고 전문가", "재귀적 개선")
     for label, extra in (("r1", ["--reviewer", "codex"]),
                          ("r3", ["--reviewer", "gemini", "--round", "3"]),
@@ -347,17 +347,17 @@ try:
                   "rc=%s n=%d" % (rr.returncode, rr.stdout.count(tok)))
         check("21 %s: 밀어붙이는 옛 문장 0" % label, not [t for t in OLD_LINES if t in rr.stdout],
               repr([t for t in OLD_LINES if t in rr.stdout]))
-        fmt = next((i for i, ln in enumerate(rows) if ln.startswith("리뷰 형식:")), -1)
-        gate = next((i for i, ln in enumerate(rows) if ln.startswith("통과 조건:")), -1)
+        fmt = next((i for i, ln in enumerate(rows) if ln.startswith("Review format:")), -1)
+        gate = next((i for i, ln in enumerate(rows) if ln.startswith("Pass condition:")), -1)
         block = rows[fmt + 1:gate] if 0 <= fmt < gate else []
         check("21 %s: 세 가지는 '리뷰 형식'과 '통과 조건' 사이" % label,
               all(any(tok in ln for ln in block) for _n, tok in NEW_POINTS), repr(block))
-        later = [ln for ln in rows if ln.startswith("라운드 ")]
+        later = [ln for ln in rows if ln.startswith("Round ")]
         if "--round" in extra and extra[extra.index("--round") + 1] != "1":
             n = extra[extra.index("--round") + 1]
             check("21 %s: 라운드 %s 줄 1개 · 평문 · 종결 조건 유지" % (label, n),
-                  len(later) == 1 and later[0].startswith("라운드 %s: 직전 지적이 해결됐는지" % n)
-                  and "종결 조건도 위 통과 조건과 같다" in later[0], repr(later))
+                  len(later) == 1 and later[0].startswith("Round %s: check whether the previous points are resolved" % n)
+                  and "closing condition is the same pass condition as above" in later[0], repr(later))
         else:
             check("21 %s: 1라운드에는 라운드 줄 없음" % label, later == [], repr(later))
         plain = block + later

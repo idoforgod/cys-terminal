@@ -155,7 +155,7 @@ class TicketGate(unittest.TestCase):
         with path_with(self.stub(GATE_HELD, 95)):
             rc, out, err = run_tp(repair="R-3")
         self.assertEqual(rc, 0, err)
-        self.assertIn("[작업 위임", out)
+        self.assertRegex(out, r"^\[Task delegation [0-9a-f]{8} — includes the four absolute-emphasis rules · work management anchor\]\n")
         self.assertIn("수리 티켓이라 낸다", err)
 
     # T-4 · I1 (5): the local read cannot run → ordinary tickets held, saying why; a repair ticket goes out
@@ -177,7 +177,7 @@ class TicketGate(unittest.TestCase):
             self.assertEqual(out, "", name)
             self.assertIn("확인할 수 없어", err, name)
             self.assertEqual(rc2, 0, name)
-            self.assertIn("[작업 위임", out2, name)
+            self.assertRegex(out2, r"^\[Task delegation [0-9a-f]{8} — includes the four absolute-emphasis rules · work management anchor\]\n", name)
 
     # T-5 · Q4: HQ building a ticket for a department asks THAT department's gate
     def test_a_ticket_for_a_department_asks_the_departments_gate(self):
@@ -416,7 +416,7 @@ class TicketGate(unittest.TestCase):
                     self.assertEqual(v["lane"], key)
                     rc, out, err = run_tp(surface="sales/surface:5")
                 self.assertEqual(rc, 0, err)
-                self.assertIn("[작업 위임", out)
+                self.assertRegex(out, r"^\[Task delegation [0-9a-f]{8} — includes the four absolute-emphasis rules · work management anchor\]\n")
         finally:
             for k, v in saved.items():
                 if v is None:
