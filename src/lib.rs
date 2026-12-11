@@ -4,14 +4,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
-/// Filesystem-safe final component of a Windows pipe address.
-pub fn pipe_slug(path: &Path) -> String {
-    let address = path.to_string_lossy();
-    address.rsplit(['\\', '/']).next().unwrap_or("").chars()
-        .filter(|ch| ch.is_alphanumeric() || *ch == '-' || *ch == '_')
-        .collect()
-}
-
 pub mod action_catalog;
 /// AUTOINSTALL-A(0.15.3) — 첫 설치 뒤 Claude Code·Codex·agy 를 동의 받아 앱이 설치하는 엔진·동의 기록.
 pub mod agent_install;
@@ -24,7 +16,6 @@ pub mod settings_surgery;
 pub mod claude_tui;
 pub mod claude_autostart;
 pub mod claude_launch;
-pub mod cys_channel_receipt;
 pub mod path_repair;
 pub mod autostart_run;
 pub mod factory_reset;
