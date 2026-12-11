@@ -150,6 +150,9 @@ _REAL_FOLDER_ENV_VARS = tuple(dict.fromkeys((
     "PHOENIX_DEPT_STATE_ROOT",
     "MGRLOOP_FROZEN_DIR",
     "XDG_STATE_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
 )))
 _REAL_FOLDER_ENV_VARS_UPPER = frozenset(k.upper() for k in _REAL_FOLDER_ENV_VARS)
 _WIN_PROFILE_ENV_VARS = ("USERPROFILE", "APPDATA", "LOCALAPPDATA")
@@ -209,9 +212,15 @@ def _validate_windows_profile(env, home):
             raise Fail("test-fence: Windows scratch profile paths must be absolute")
         return ntpath.normcase(ntpath.realpath(value))
 
+    def within(value, directory):
+        try:
+            return ntpath.commonpath((value, directory)) == directory
+        except ValueError:
+            return False
+
     root = canonical(tempfile.gettempdir())
     scratch = canonical(home)
-    if scratch == root or not _path_within(scratch, root):
+    if scratch == root or not within(scratch, root):
         raise Fail("test-fence: Windows scratch HOME is outside its test temporary directory")
     if canonical(env.get("HOME")) != scratch:
         raise Fail("test-fence: Windows child HOME differs from the selected scratch HOME")
@@ -229,7 +238,7 @@ def _validate_windows_profile(env, home):
 
     for key in ("APPDATA", "LOCALAPPDATA"):
         value = env.get(key)
-        if value and not _path_within(canonical(value), scratch):
+        if value and not within(canonical(value), scratch):
             raise Fail("test-fence: Windows %s is outside scratch HOME" % key)
 
 
@@ -237,6 +246,9 @@ class _WindowsScratchEnv(dict):
     def __init__(self, values, home):
         super().__init__(values)
         self.scratch_home = home
+
+    def copy(self):
+        return _WindowsScratchEnv(self, self.scratch_home)
 
 
 def _windows_scratch_env(inherited, extra):
@@ -11618,6 +11630,14 @@ def h_test_fence():
                             lambda: _run([PY, "-V"], env=scratch_env))
                 if spawn.call_count != 1:
                     failures.append("a scratch child started after replacing its HOME")
+                copied = _base_env({"HOME": home}).copy()
+                if getattr(copied, "scratch_home", None) != home:
+                    failures.append("scratch environment copy lost its selected HOME")
+                copied.update({"HOME": "D:\\watched", "USERPROFILE": "D:\\watched"})
+                must_refuse("copied scratch environment allowed the ambient profile",
+                            lambda: _run([PY, "-V"], env=copied))
+                if spawn.call_count != 1:
+                    failures.append("a copied scratch environment started outside scratch")
         def patch_outside():
             with _env_patch(**outside):
                 pass
@@ -11625,8 +11645,25 @@ def h_test_fence():
         must_refuse("environment patch accepted outside profile", patch_outside)
         if inherited != expected:
             failures.append("a rejected patch modified inherited profile variables")
+        import posixpath
+
+        with patch.object(os, "path", posixpath):
+            try:
+                _validate_windows_profile({"HOME": home, "USERPROFILE": home}, home)
+            except Fail:
+                failures.append("Windows root comparison depends on the host path implementation")
+        xdg_roots = dict.fromkeys(("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"), "D:\\watched")
+        with patch.dict(os.environ, xdg_roots):
+            if xdg_roots.keys() & _base_env({"HOME": home}).keys():
+                failures.append("child environment leaked inherited XDG roots")
+            with _env_patch(HOME=home):
+                if xdg_roots.keys() & os.environ.keys():
+                    failures.append("environment patch leaked inherited XDG roots")
+            if any(os.environ.get(key) != value for key, value in xdg_roots.items()):
+                failures.append("environment patch failed to restore the XDG roots")
     need(not failures, "Windows scratch-profile cases: " + "; ".join(failures))
     notes.append("Windows scratch builders, guard, spawn and rollback (ntpath simulation)")
+    notes.append("XDG config/data/cache fenced; Windows commonpath and scratch copy verified")
     # (a) _base_env drops all S0 real-folder vars (including mixed-case)
     with tempfile.TemporaryDirectory(prefix="q8-fence-a-") as td:
         probe_keys = list(_REAL_FOLDER_ENV_VARS) + ["cys_account_dir"]
