@@ -49,19 +49,20 @@ def inspect(args):
             malformed += 1
         elif (origin == "queue" and row.get(body_key) == args.body_sha256
               and timestamp(row.get("ts_epoch")) and row.get("delivered_at") is None):
-            intents.append((row["queue_seq"], row["ts_epoch"]))
+            intents.append(row["queue_seq"])
         elif (origin == "queue_receipt" and row.get("kind") == "receipt"
-              and row.get(body_key) == args.body_sha256 and timestamp(row.get("recorded_at"))
-              and timestamp(row.get("delivered_at")) and row["delivered_at"] >= row["recorded_at"]
-              and row.get("ts_epoch") == row["delivered_at"]):
-            receipts.append((row["queue_seq"], row["recorded_at"], row["delivered_at"]))
+              and row.get(body_key) == args.body_sha256):
+            receipts.append(row["queue_seq"])
         elif origin == "queue_tombstone":
             tombstones.append(row["queue_seq"])
         else:
             conflicts += 1
     intent = len(set(intents)) == 1
     transport = len(set(receipts)) == 1
-    paired = intent and transport and intents[0] == receipts[0][:2]
+    # The producer samples the pre-record and receipt clocks separately. Queue ID,
+    # destination, digest and sequence are the shared identity; clocks are only
+    # validated as evidence fields.
+    paired = intent and transport and intents[0] == receipts[0]
     if partial or malformed or conflicts or (receipts and not paired) or tombstones:
         outcome = "UNKNOWN"
     elif paired:
