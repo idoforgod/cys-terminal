@@ -11435,6 +11435,75 @@ def h_test_fence():
         return out
 
     notes = []
+    # Exercise the real builders and spawn guard with Windows lookup semantics on any host.
+    import ntpath
+    from unittest.mock import patch
+
+    home = "C:\\Scratch Space\\검체"
+    inherited = {"hoMedRivE": "D:", "HOMEPATH": "\\watched"}
+    expected = dict(inherited)
+    failures = []
+
+    def observed_home(env):
+        folded = {key.upper(): value for key, value in env.items() if value is not None}
+        with patch.object(os, "environ", folded):
+            return ntpath.expanduser("~")
+
+    def must_refuse(label, call):
+        try:
+            call()
+        except Fail:
+            return
+        failures.append(label)
+
+    with patch.object(os, "name", "nt"), patch.object(os, "path", ntpath), patch.object(os, "environ", inherited):
+        env = _base_env({"HOME": home})
+        if observed_home(env) != home or {key.upper() for key in env} & {"HOMEDRIVE", "HOMEPATH"}:
+            failures.append("base env inherited Windows fallback escaped scratch")
+
+        try:
+            with _env_patch(home=home, userprofile=home):
+                if observed_home(os.environ) != home or {key.upper() for key in os.environ} & {"HOMEDRIVE", "HOMEPATH"}:
+                    failures.append("environment patch carried a real-profile fallback")
+                raise RuntimeError("restore test")
+        except RuntimeError:
+            pass
+        if inherited != expected:
+            failures.append("environment patch failed to restore original mapping")
+
+        fallback = {"HOME": home, "USERPROFILE": None, "HOMEDRIVE": "C:", "HOMEPATH": "\\Scratch Space\\검체"}
+        env = _base_env(fallback)
+        if observed_home(env) != home or "USERPROFILE" in env:
+            failures.append("explicit scratch fallback did not resolve by the drive/path pair")
+        for label, invalid in (
+            ("outside user profile", {"USERPROFILE": "D:\\watched"}),
+            ("outside app data", {"APPDATA": "D:\\watched"}),
+            ("outside local app data", {"LOCALAPPDATA": "D:\\watched"}),
+            ("drive-relative home", {"HOME": "C:relative"}),
+            ("partial fallback", {"HOMEDRIVE": "C:"}),
+            ("wrong fallback drive", {"HOMEDRIVE": "D:", "HOMEPATH": "\\Scratch Space\\검체"}),
+            ("drive-relative fallback path", {"HOMEDRIVE": "C:", "HOMEPATH": "Scratch Space\\검체"}),
+            ("conflicting case aliases", {"USERPROFILE": home, "userprofile": "D:\\watched"}),
+        ):
+            settings = {"HOME": home, **invalid}
+            must_refuse(label + " (base env)", lambda: _base_env(settings))
+
+        outside = {"HOME": home, "USERPROFILE": "D:\\watched"}
+        must_refuse("last guard accepted outside profile", lambda: _assert_test_env_fenced(
+            outside, temp_home=home, allowed=outside))
+        with patch.object(subprocess, "run") as spawn:
+            must_refuse("explicit child spawn accepted outside profile", lambda: _run([PY, "-V"], env=outside))
+            if spawn.call_count:
+                failures.append("a rejected explicit profile started a child")
+        def patch_outside():
+            with _env_patch(**outside):
+                pass
+
+        must_refuse("environment patch accepted outside profile", patch_outside)
+        if inherited != expected:
+            failures.append("a rejected patch modified inherited profile variables")
+    need(not failures, "Windows scratch-profile cases: " + "; ".join(failures))
+    notes.append("Windows scratch builders, guard, spawn and rollback (ntpath simulation)")
     # (a) _base_env drops all S0 real-folder vars (including mixed-case)
     with tempfile.TemporaryDirectory(prefix="q8-fence-a-") as td:
         probe_keys = list(_REAL_FOLDER_ENV_VARS) + ["cys_account_dir"]
