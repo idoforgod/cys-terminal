@@ -13,6 +13,7 @@ import tempfile
 
 
 MAX_INPUT = 8 * 1024 * 1024
+SF_DATALESS = 0x40000000
 OBJECT_ID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 GIT = "/usr/bin/git"
 
@@ -92,10 +93,20 @@ class HeldDirectory:
     def open_file(self, name, flags=os.O_RDONLY, mode=0o600):
         if name in ("", ".", "..") or "/" in name or "\\" in name:
             raise EvidenceError("expected one file name")
+        before = None
+        if not flags & os.O_EXCL:
+            before = os.stat(name, dir_fd=self.fd, follow_symlinks=False)
+            if getattr(before, "st_flags", 0) & SF_DATALESS:
+                raise EvidenceError("dataless input refused before open")
+            if not stat.S_ISREG(before.st_mode):
+                raise EvidenceError("expected a regular file")
         fd = os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, mode, dir_fd=self.fd)
         try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
+            opened = os.fstat(fd)
+            if not stat.S_ISREG(opened.st_mode):
                 raise EvidenceError("expected a regular file")
+            if before is not None and identity(before) != identity(opened):
+                raise EvidenceError("selected file identity changed before open")
             yield fd
         finally:
             os.close(fd)
