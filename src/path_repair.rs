@@ -99,7 +99,7 @@ mod tests {
             .collect()
     }
 
-    const HELP: &str = "If a terminal cannot find one of these commands by name, use its full path shown above.";
+    const HELP: &str = "These are the recorded install locations, shown for reference.";
     const SKIPPED: &str = "cys skipped automatic terminal PATH setup.";
 
     /// The recorded path is shown verbatim, without a command wrapper, flags or a terminal lookup claim.

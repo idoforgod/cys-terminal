@@ -852,7 +852,7 @@ mod tests {
             n,
             format!("cys recorded these CLIs at install:\n\
                      claude: {dir}/claude\ncodex: {dir}/codex\n\
-                     If a terminal cannot find one of these commands by name, use its full path shown above. \
+                     These are the recorded install locations, shown for reference. \
                      cys skipped automatic terminal PATH setup.")
         );
         assert!(!r.typed && h.sent.borrow().is_empty());
@@ -895,7 +895,7 @@ mod tests {
             r.path_notice,
             Some(format!(
                 "cys recorded these CLIs at install:\ncodex: {}/codex\n\
-                 If a terminal cannot find one of these commands by name, use its full path shown above. \
+                 These are the recorded install locations, shown for reference. \
                  cys skipped automatic terminal PATH setup.",
                 dir.display()
             ))
