@@ -565,6 +565,25 @@ class CensusTests(unittest.TestCase):
         self.assertGreater(detail["stdout_observed_bytes"], shared.MAX_INPUT)
         self.assertIn("stderr", detail)
 
+    def test_fix_e3_settlement_joins_identity_across_separate_clock_samples(self):
+        ledger = self.root / "delivery-dept-5.jsonl"
+        body = "a" * 64
+        binding = dict(v=1, queue_entry_id="q11", queue_seq=42, surface="17")
+        intent = dict(binding, origin="queue", sha256=body, delivered_at=None, ts_epoch=10.001)
+        receipt = dict(binding, origin="queue_receipt", kind="receipt", body_sha256=body,
+                       sha256="b" * 64, recorded_at=10.0, delivered_at=11.0, ts_epoch=11.0)
+        command = ("javis_send_log", "--ledger", ledger, "--lane", "dept-5",
+                   "--queue-id", "q11", "--surface", "17", "--body-sha256", body)
+        ledger.write_text("".join(json.dumps(row) + "\n" for row in (intent, receipt)))
+        observed = self.tool(*command)
+        self.assertEqual(observed["outcome"], "TRANSPORT_RECORDED")
+        self.assertEqual(observed["application"], "UNPROVEN")
+        for bad in (dict(receipt, queue_seq=43), dict(receipt, surface="18"),
+                    dict(receipt, body_sha256="c" * 64)):
+            with self.subTest(bad=bad):
+                ledger.write_text("".join(json.dumps(row) + "\n" for row in (intent, bad)))
+                self.assertEqual(self.tool(*command, rc=2)["outcome"], "UNKNOWN")
+
 
 if __name__ == "__main__":
     unittest.main()
