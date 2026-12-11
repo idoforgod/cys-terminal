@@ -246,6 +246,20 @@ class CensusCLI(unittest.TestCase):
             "other_tool": 1, "malformed_json": 1, "partial_row": 1,
         })
 
+    @unittest.skipIf(sys.platform == "win32", "requires creating a directory symlink")
+    def test_transcript_read_refuses_a_link_above_the_parent(self):
+        parent = self.root / "actual" / "sessions"
+        parent.mkdir(parents=True)
+        source = self.transcript("actual/sessions/session.jsonl", entry("real", "pwd"))
+        alias = self.root / "alias"
+        alias.symlink_to(self.root / "actual", target_is_directory=True)
+
+        result = self.run_census(source, alias / "sessions" / source.name)
+
+        self.counters(result, no_candidate=1)
+        self.assertEqual(result["files"], 1)
+        self.assertEqual(result["exclusions"], {"unreadable_file": 1})
+
     def test_large_bash_row_is_excluded_without_creating_a_partial_observation(self):
         command = "printf " + ("x" * (64 * 1024)) + " >/dev/null"
         path = self.transcript("large.jsonl", entry("large", command))
