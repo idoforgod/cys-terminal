@@ -1,5 +1,6 @@
 """Row 26: public English ticket frames and their owner-order intake."""
 
+import argparse
 import contextlib
 import hashlib
 import io
@@ -11,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 BIN = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BIN))
@@ -19,7 +21,10 @@ import javis_orchestra as orchestra
 
 SURFACE = "7"
 STAMP = 1700000000.0
-HEADERS = {"review-prompt": b"Review-request", "task-prompt": b"Task delegation"}
+FRAMES = {
+    "review-prompt": "[Review-request %s — strict constraints, specified scope only]",
+    "task-prompt": "[Task delegation %s — includes the four absolute-emphasis rules · work management anchor]",
+}
 
 
 def digest(data):
@@ -43,32 +48,33 @@ class TicketFrames(unittest.TestCase):
             "PYTHONIOENCODING": "cp1252:strict",
         }
 
-    def emit(self, verb, task="한글 task", scope="scope.py", success="pass"):
+    def emit(self, verb, task="한글 task", scope="scope.py", success="pass", options=()):
         args = [verb, "--task", task, "--scope", scope, "--success", success]
         if verb == "task-prompt":
             args += ["--to", "worker", "--repair", "R-3", "--no-survival-gate"]
-        result = subprocess.run([sys.executable, "-B", str(BIN / "javis_orchestra.py"), *args],
+        result = subprocess.run([sys.executable, "-B", str(BIN / "javis_orchestra.py"), *args, *options],
                                 env=self.env, cwd=self.root, capture_output=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace")[-900:])
         self.assertTrue(result.stdout, "passed gate but emitted no ticket")
         return result.stdout
 
-    def assert_signature(self, output, verb, payload):
-        header = output.splitlines()[0]
-        sig = digest(payload)[:8].encode("ascii")
-        self.assertTrue(header.startswith(b"[" + HEADERS[verb] + b" " + sig + b" "),
-                        header.decode("utf-8", "replace"))
+    def assert_signature(self, output, verb, encoding="utf-8"):
+        header, body = output.decode(encoding).split("\n", 1)
+        identity = ("worker", "", "") if verb == "task-prompt" else ()
+        payload = "\0".join((FRAMES[verb], *identity, body))
+        sig = digest(payload.encode(encoding, "replace"))[:8]
+        self.assertEqual(header, (FRAMES[verb] % sig).encode(encoding, "replace").decode(encoding))
 
     def test_r26_1_valid_utf8_with_legacy_console_environment(self):
-        for verb in HEADERS:
+        for verb in FRAMES:
             with self.subTest(verb=verb):
                 out = self.emit(verb)
                 self.assertIn("한글 task".encode(), out)
-                self.assert_signature(out, verb, "한글 task\0scope.py".encode())
+                self.assert_signature(out.removesuffix(b"\n"), verb)
 
     @unittest.skipUnless(os.name == "posix", "raw argv bytes require POSIX")
     def test_r26_1_raw_posix_argv_replacement(self):
-        for verb in HEADERS:
+        for verb in FRAMES:
             for task, scope in ((b"task-\xff", b"scope.py"), (b"task", b"scope-\xff.py")):
                 with self.subTest(verb=verb, task=task, scope=scope):
                     out = self.emit(verb, task, scope)
@@ -76,13 +82,13 @@ class TicketFrames(unittest.TestCase):
                                 for x in (task, scope)]
                     self.assertIn(rendered[0], out)
                     self.assertIn(rendered[1], out)
-                    self.assert_signature(out, verb, b"\0".join(rendered))
+                    self.assert_signature(out.removesuffix(b"\n"), verb)
 
     def test_r26_1_in_process_effective_stdout_policy(self):
         with io.TextIOWrapper(io.BytesIO(), encoding="cp1252", errors="replace") as stdout:
             with contextlib.redirect_stdout(stdout):
                 body = orchestra.build_task_ticket("한글", "scope-é", None, "worker", orchestra.FALLBACK_RULES)
-            self.assert_signature(body.encode("cp1252", "replace"), "task-prompt", b"??\0scope-\xe9")
+            self.assert_signature(body.encode("cp1252", "replace"), "task-prompt", "cp1252")
 
     def ingest_case(self, prompt, delivery_rows, expected):
         with tempfile.TemporaryDirectory(dir=self.root) as tmp:
@@ -100,7 +106,7 @@ class TicketFrames(unittest.TestCase):
             return json.loads(audit.read_text(encoding="utf-8"))
 
     def test_r26_2_distinct_owner_pastes_and_delivery_controls(self):
-        for verb in HEADERS:
+        for verb in FRAMES:
             earlier = self.emit(verb, "한글 task", "same_scope.py").decode()
             norm = orders._delivery_normalize(earlier)
             row = {"v": 1, "origin": "queue", "surface": SURFACE, "ts_epoch": STAMP - 1,
@@ -114,17 +120,35 @@ class TicketFrames(unittest.TestCase):
                 ("task only", self.emit(verb, "한글 other", "same_scope.py").decode(), [row], "O"),
                 ("scope only", self.emit(verb, "한글 task", "other_scope.py").decode(), [row], "O"),
                 ("task and scope", self.emit(verb, "other task", "other_scope.py").decode(), [row], "O"),
-                ("success only", self.emit(verb, "한글 task", "same_scope.py", "revised").decode(), [row], "D"),
+                ("success only", self.emit(verb, "한글 task", "same_scope.py", "revised").decode(), [row], "O"),
             )
+            if verb == "review-prompt":
+                changes = (("round", ("--round", "2")), ("target", ("--reviewer", "codex")))
+            else:
+                changes = (("exclusion", ("--dont", "keep src/a.py")),
+                           ("role", ("--to", "worker-2")), ("surface", ("--surface", "42")))
+            paths += tuple((label, self.emit(verb, "한글 task", "same_scope.py", options=opts).decode(),
+                            [row], "O") for label, opts in changes)
             for label, prompt, rows, cls in paths:
                 with self.subTest(verb=verb, case=label):
                     audit = self.ingest_case(prompt, rows, cls)
                     if label == "full delivery":
                         self.assertEqual(audit["rule"], "ledger-sha")
-                    if label in ("task only", "scope only", "task and scope"):
+                    if rows == [row]:
                         self.assertNotEqual(norm[:64], orders._delivery_normalize(prompt)[:64])
-                    if label == "success only":
-                        self.assertEqual(audit["rule"], "ledger-label-preview")
+
+    def test_r26_2_appended_gate_warning_is_signed(self):
+        args = argparse.Namespace(task="task", scope="scope", success=None, to="worker", no_survival_gate=True)
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            for warning in ("Unmerged conflict R-3", "Unmerged conflict R-4"):
+                out = io.StringIO()
+                with mock.patch.object(orchestra, "_ticket_gate", return_value=(None, [warning])):
+                    with contextlib.redirect_stdout(out):
+                        self.assertEqual(orchestra.cmd_task_prompt(args), 0)
+                body = out.getvalue().removesuffix("\n")
+                self.assertTrue(body.endswith(warning))
+                with self.subTest(warning=warning):
+                    self.assert_signature(body.encode(), "task-prompt")
 
     def test_r26_3_review_keeps_recorded_directive_and_pointer_contract(self):
         out = self.emit("review-prompt", "T-U9", "S-U9", "C-U9").decode()

@@ -76,7 +76,14 @@ class TaskFrameEnglishU9(unittest.TestCase):
         for key, (name, pin) in NEW.items():
             exp = _read(name)
             self.assertEqual(hashlib.sha256(exp).hexdigest(), pin, name)
-            self.assertEqual(_build(key), exp, "builder drifted from %s" % name)
+            _, _, body = exp.partition(b"\n")
+            header = "[Task delegation %s — includes the four absolute-emphasis rules · work management anchor]"
+            role = "worker-2" if key == "noflag-worker-2" else "worker"
+            recipient = ("surface:7", "worker") if key == "surface-worker" else ("", "")
+            payload = "\0".join((header, role, *recipient, body.decode("utf-8")))
+            signature = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:8]
+            signed = (header % signature).encode("utf-8") + b"\n" + body
+            self.assertEqual(_build(key), signed, "builder drifted from %s" % name)
 
     def test_T3_old_todo_lines_are_byte_identical(self):
         old = _read("task-prompt-noflag-worker.txt").decode("utf-8").split("\n")

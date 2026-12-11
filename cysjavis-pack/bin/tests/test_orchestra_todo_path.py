@@ -66,6 +66,7 @@ import contextlib
 import hashlib
 import io
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -104,7 +105,7 @@ def todo_block(t):
     """`todo 영속:` 줄부터 `보고 채널:` 직전까지 — 티켓의 todo 지시 전체."""
     lines = t.splitlines()
     starts = [i for i, ln in enumerate(lines) if ln.startswith("todo 영속:")]
-    ends = [i for i, ln in enumerate(lines) if ln.startswith(("보고 채널:", "Reporting channel:"))]
+    ends = [i for i, ln in enumerate(lines) if ln.startswith("Reporting channel:")]
     if len(starts) != 1 or len(ends) != 1 or ends[0] <= starts[0]:
         return None
     return "\n".join(lines[starts[0]:ends[0]])
@@ -137,6 +138,10 @@ def _fixed_date(fmt, *a):
     return "2026-10-28" if fmt == "%Y-%m-%d" else _real_strftime(fmt, *a)
 
 
+def signed_task_header(text):
+    return bool(re.match(r"^\[Task delegation [0-9a-f]{8} — includes the four absolute-emphasis rules · work management anchor\]\n", text))
+
+
 def golden_mismatch(actual, expected):
     """첫 불일치 바이트 오프셋 — 같으면 None. 길이만 다르면 짧은 쪽 길이."""
     if actual == expected:
@@ -161,10 +166,12 @@ else:
             # U9 영문 골든(새 이름 · 구 픽스처는 이력으로 남는다): 헤더·라벨·보고·증거 줄은 영문, todo 세 줄은 구 바이트 그대로.
             with open(os.path.join(SELF, "fixtures", NEW_GOLDEN[role]), "rb") as f:
                 new_exp = f.read()
-            off = golden_mismatch(cur, new_exp)
-            check("N2 --surface 없는 티켓이 U9 영문 골든과 바이트 동일(%s)" % role, off is None,
-                  "첫 불일치 바이트 %s: 현재=%r 골든=%r" % (off, cur[off:off + 60] if off is not None else b"",
-                                                   new_exp[off:off + 60] if off is not None else b""))
+            # The historical English fixture pins the body; the new header signs that body.
+            body, expected_body = cur.partition(b"\n")[2], new_exp.partition(b"\n")[2]
+            off = golden_mismatch(body, expected_body)
+            check("N2 signed English ticket keeps the golden body (%s)" % role,
+                  off is None and signed_task_header(cur.decode("utf-8")),
+                  "body offset=%s header=%r" % (off, cur.splitlines()[0]))
             for pos in (0, len(exp) // 2, len(exp) - 1):
                 bad = bytearray(exp)
                 bad[pos] ^= 0x01
@@ -365,18 +372,18 @@ check("C1 죽은 수신 surface 는 같은 역할의 산 좌석이 있어도 거
 # C2 — 수신 surface 가 살아 있고 역할이 worker 가 아니다(역할 worker 는 아예 없다)
 rc, so, se, _ = run_x([row(133, "worker-7")], "dept-T/surface:133")
 check("C2 산 수신 surface(역할 worker-7)는 역할 worker 부재여도 발부",
-      rc == 0 and ("[작업 위임" in so or "[Task delegation" in so) and LANE_UNV not in so, "rc=%s se=%r" % (rc, se[-200:]))
+      rc == 0 and signed_task_header(so) and LANE_UNV not in so, "rc=%s se=%r" % (rc, se[-200:]))
 
 # C3 — ★`--surface` 없이 역할 worker 의 산 좌석 둘: 0.14.55 게이트 그대로 발부(CEO ruling ebe80812 §1 · 실패 방향:
 #   헌장이 부르는 경로는 rc 1 로 답하지 않는다 — 막히면 헌장을 그대로 따른 좌석이 값을 치른다)
 rc, so, se, _ = run_tp([row(126, "worker"), row(150, "worker")], to="worker")
 check("C3 --surface 없음 · 역할 worker 의 산 좌석 둘 → 발부(exit 0 · 0.14.55 형식 · 거부 문구 없음)",
-      rc == 0 and ("[작업 위임" in so or "[Task delegation" in so) and "WORKER_TODO.md" in so and "산 좌석이" not in se,
+      rc == 0 and signed_task_header(so) and "WORKER_TODO.md" in so and "산 좌석이" not in se,
       "rc=%s se=%r" % (rc, se[-240:]))
 
 # C4 — 역할의 산 좌석이 하나면 종전대로
 rc, so, se, _ = run_tp([row(126, "worker"), row(150, "worker", alive=False, exited=True)], to="worker")
-check("C4 역할의 산 좌석 하나 → 발부(exit 0)", rc == 0 and ("[작업 위임" in so or "[Task delegation" in so), "rc=%s se=%r" % (rc, se[-200:]))
+check("C4 역할의 산 좌석 하나 → 발부(exit 0)", rc == 0 and signed_task_header(so), "rc=%s se=%r" % (rc, se[-200:]))
 
 # C5 — 이 데몬에 없는 surface: 거부하지 않고 UNVERIFIED 를 stderr 와 티켓 머리에
 rc, so, se, _ = run_tp([row(126, "worker")], to="worker", surface="999")
@@ -399,7 +406,7 @@ check("C6 idle 경고가 수신 surface:133 의 idle 을 읽는다",
 
 # C7 — --no-survival-gate 는 status 를 읽지 않는다(Control Center 일회용 경로 · 종전 그대로)
 rc, so, se, calls = run_tp(None, to="worker", surface=None, no_gate=True)
-check("C7 --no-survival-gate → status 미호출·발부", rc == 0 and calls == 0 and ("[작업 위임" in so or "[Task delegation" in so),
+check("C7 --no-survival-gate → status 미호출·발부", rc == 0 and calls == 0 and signed_task_header(so),
       "rc=%s calls=%s" % (rc, calls))
 
 # C8 — --surface 값 위생
@@ -410,7 +417,7 @@ check("C8 --surface 위생 위반 → exit 2", rc == 2 and so == "", "rc=%s" % r
 r_sf = subprocess.run([PY, ORCH, "task-prompt", "--task", "T", "--scope", "S", "--surface", "surface:12",
                        "--no-survival-gate"],
                       capture_output=True, text=True, encoding="utf-8", env=env, timeout=60)
-check("C9 CLI --surface 인자 수용", r_sf.returncode == 0 and ("[작업 위임" in r_sf.stdout or "[Task delegation" in r_sf.stdout),
+check("C9 CLI --surface 인자 수용", r_sf.returncode == 0 and signed_task_header(r_sf.stdout),
       "rc=%s se=%r" % (r_sf.returncode, r_sf.stderr[-200:]))
 
 # C10 — live_roles 술어(cmd_check·self-test 의 소비)는 종전 그대로
@@ -525,7 +532,7 @@ for key, _flag, label in GUIDE:
     check("G1 %s → 그 줄 하나만 늘어난다" % key, extra == [label + value], repr(extra if extra is not None else t[:300]))
     rows = t.split("\n")
     at = rows.index(label + value) if label + value in rows else -1
-    rules_at = next((i for i, ln in enumerate(rows) if ln.startswith(("절대 강조 4규칙 (", "Four absolute-emphasis rules ("))), -1)
+    rules_at = next((i for i, ln in enumerate(rows) if ln.startswith("Four absolute-emphasis rules (")), -1)
     check("G1 %s 줄은 4규칙 블록보다 앞(작업 설명 부)" % key, 0 < at < rules_at - 1, "at=%s rules=%s" % (at, rules_at))
     rcp = {"surface": 7, "role": "worker"}
     check("G1 %s — --surface 형식 티켓에서도 그 줄 하나만" % key,
@@ -556,7 +563,6 @@ check("G4 플래그 없는 티켓은 개행으로 끝나지 않는다(종전 그
 
 # G5 — 인자 순서: 새 인자는 맨 뒤에만 붙는다(종전 위치 인자 호출이 같은 티켓을 낸다)
 import inspect  # noqa: E402
-import re  # noqa: E402
 params = list(inspect.signature(orch.build_task_ticket).parameters)
 check("G5 종전 인자 13개의 순서 그대로 · 새 인자는 그 뒤", params == OLD_PARAMS + NEW_PARAMS, repr(params))
 old_values = ["T", "S", "C", "worker", orch.FALLBACK_RULES, "F", "P-BLOCK", "D", "heavy", ["submit"], "t-1", "L",
