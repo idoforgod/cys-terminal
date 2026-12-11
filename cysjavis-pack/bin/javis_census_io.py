@@ -140,6 +140,44 @@ def write_all(fd, body):
         data = data[written:]
 
 
+
+class EvidenceOutput:
+    """An exclusive output held from selection to post-write path read-back."""
+
+    def __init__(self, path):
+        path = Path(path).absolute()
+        self.parent = HeldDirectory(path.parent)
+        self.name = path.name
+
+    def __enter__(self):
+        self.parent.__enter__()
+        try:
+            if os.path.lexists(self.parent.path / self.name):
+                raise EvidenceError("requested output already exists")
+        except BaseException:
+            self.parent.__exit__()
+            raise
+        return self
+
+    def __exit__(self, *args):
+        self.parent.__exit__(*args)
+
+    def publish(self, body):
+        self.parent.check_named()
+        with self.parent.open_file(self.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL) as output:
+            write_all(output, body)
+            os.fsync(output)
+            saved = os.fstat(output)
+            self.parent.check_named()
+            with self.parent.open_file(self.name) as observed:
+                if identity(saved) != identity(os.fstat(observed)):
+                    raise EvidenceError("requested output identity changed")
+                if read_fd(observed, len(body))[0] != body:
+                    raise EvidenceError("requested output bytes changed")
+            self.parent.check_named()
+        return digest(body)
+
+
 def report(status, **fields):
     print(json.dumps({"outcome": status, **fields}, ensure_ascii=True, sort_keys=True))
 
@@ -213,6 +251,8 @@ def python_sandbox(directory, code, arguments, timeout, writable=False):
             state, rc = "EXITED", proc.returncode
         except subprocess.TimeoutExpired:
             state, rc = "TIMEOUT", None
+        except KeyboardInterrupt:
+            state, rc = "ABORTED", None
         stdout.seek(0)
         stderr.seek(0)
         return {"state": state, "rc": rc, "stdout": stdout.read(1048576).decode(errors="replace"),
