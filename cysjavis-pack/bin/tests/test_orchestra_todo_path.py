@@ -520,7 +520,9 @@ NEW_PARAMS = [k for k, _f, _h in GUIDE]
 def added_lines(base, new, *, address=("worker", "", ""), printed=False):
     """Validate both signatures and return added body lines, or reject altered/removed lines."""
     if printed:
-        base, new = base.removesuffix("\n"), new.removesuffix("\n")
+        if not (base.endswith("\n") and new.endswith("\n")):
+            return None
+        base, new = base[:-1], new[:-1]
     base_body, new_body = base.partition("\n")[2], new.partition("\n")[2]
     if base != expected_signed_task(base_body, *address) or new != expected_signed_task(new_body, *address):
         return None
