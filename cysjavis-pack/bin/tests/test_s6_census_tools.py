@@ -812,6 +812,71 @@ class CensusTests(unittest.TestCase):
         info = path.stat()
         self.assertEqual(scratch["identity"], [info.st_dev, info.st_ino])
 
+    def test_close_c1_e3_rejects_conflicting_receipts_and_inconsistent_envelope(self):
+        ledger = self.root / "delivery-dept-5.jsonl"
+        body = "a" * 64
+        binding = dict(v=1, queue_entry_id="q11", queue_seq=42, surface="17")
+        intent = dict(binding, origin="queue", sha256=body, delivered_at=None, ts_epoch=10.001)
+        receipt = dict(binding, origin="queue_receipt", kind="receipt", body_sha256=body,
+                       sha256="b" * 64, recorded_at=10.0, delivered_at=11.0, ts_epoch=11.0)
+        command = ("javis_send_log", "--ledger", ledger, "--lane", "dept-5",
+                   "--queue-id", "q11", "--surface", "17", "--body-sha256", body)
+        cases = (
+            ("byte-equivalent repeat", [receipt, receipt], "TRANSPORT_RECORDED", 0),
+            ("different settlement", [receipt, dict(receipt, delivered_at=12.0, ts_epoch=12.0)],
+             "UNKNOWN", 2),
+            ("different envelope observation", [receipt, dict(receipt, **{"from": "27"})],
+             "UNKNOWN", 2),
+            ("inconsistent receipt clock", [dict(receipt, ts_epoch=12.0)], "UNKNOWN", 2),
+        )
+        for name, rows, outcome, rc in cases:
+            with self.subTest(name=name):
+                ledger.write_text("".join(json.dumps(row) + "\n" for row in [intent, *rows]))
+                seen = self.tool(*command, rc=rc)
+                self.assertEqual(seen["outcome"], outcome)
+                self.assertEqual(seen["application"], "UNPROVEN")
+
+    def test_close_c2_w4_reports_invalid_pinned_syntax_without_execution(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from unittest.mock import patch
+
+        tool = self.module_for_control("javis_mutant_run")
+        self.init_repo()
+        (self.root / "target.txt").write_text("original")
+        (self.root / "check.py").write_text("class Checks(\n")
+        anchor = self.commit()
+        replacement = self.root / "replacement.txt"
+        replacement.write_text("different")
+        command = ["javis_mutant_run", "run", "--repo", str(self.root), "--anchor", anchor,
+                   "--target", "target.txt", "--replace-from", str(replacement),
+                   "--test-file", "check.py", "--test", "Checks.test_selected",
+                   "--assertion", "selected assertion"]
+        observed = StringIO()
+        with patch.object(tool, "python_sandbox") as sandbox:
+            with patch.object(sys, "argv", command), redirect_stdout(observed):
+                self.assertEqual(tool.main(), 2)
+        sandbox.assert_not_called()
+        result = json.loads(observed.getvalue())
+        self.assertEqual(result["outcome"], "UNCONFIRMED")
+        self.assertIn("check.py:1", result["reason"])
+        self.assertIn("syntax", result["reason"])
+
+    def test_close_c3_primary_state_survives_unverified_cleanup(self):
+        from unittest.mock import Mock
+
+        shared = self.module_for_control("javis_census_io")
+        for outcome, primary in (("TIMEOUT", subprocess.TimeoutExpired("scratch", 0.1)),
+                                 ("ABORTED", KeyboardInterrupt())):
+            with self.subTest(outcome=outcome):
+                child = Mock()
+                child.wait.side_effect = [primary, subprocess.TimeoutExpired("scratch cleanup", 2)]
+                result = shared.wait_sandbox(child, 0.1)
+                self.assertEqual(result[:3], (outcome, None, "UNKNOWN"))
+                self.assertIn("wait: TimeoutExpired", result[3])
+                child.kill.assert_called_once()
+                self.assertEqual(child.wait.call_count, 2)
+
 
 if __name__ == "__main__":
     unittest.main()
