@@ -265,7 +265,7 @@ interface FakeRt {
   termHost: { scrollTop: number };
   el: Record<string, never>;
 }
-const FNS = ["collectSids", "setRoleDot", "paintRoleDot", "paintUnknownSafely", "sweepRoleDots", "projectListArrival", "pumpRoleActivity", "onVisibilityReturn", "refreshPaneTitles"];
+const FNS = ["collectSids", "setRoleDot", "paintRoleDot", "paintUnknownSafely", "sweepRoleDots", "projectListArrival", "pumpRoleActivity", "onVisibilityReturn", "refreshPaneTitles", "isCodexRow"]; // P17: isCodexRow is real code the adoption loop now calls
 
 function harness() {
   const mono = { t: 50_000 };

@@ -89,6 +89,7 @@ function harness(workspaces = [ws(1, SOURCE, [42])]) {
   const scope: Any = {
     workspaces, activeWs: 0, focusedSid: 42, panes: runtimes,
     purgingDept: false, rotatingDaemon: false, UNTITLED: "untitled", TRASH_SVG: "trash",
+    ccOpen: false, ccTab: "feed", requestApprovalRefresh: () => ({ done: Promise.resolve() }),
     T_REG: 8000, T_STOP: 8000, nodeSig: new Map(), seatAccts: new Map(),
     destinationCanReceive, destinationGone, handoffAckPath, handoffInstruction,
     originCloseVerdict, parseEnqueueReceipt, pickLaunchedAgentSid, transferRetryAction,
@@ -160,7 +161,8 @@ function harness(workspaces = [ws(1, SOURCE, [42])]) {
   };
   const names = ["collectSids", "replaceNode", "markClosing", "isClosingSid",
     "destroyPaneRuntime", "detachPane", "closePane", "actionClose", "transferCrossDept", "awaitHandoffAck",
-    "confirmDeleteGroup", "purgeDept"];
+    "confirmDeleteGroup", "purgeDept",
+    "seatTabsOf", "takeSeatTabs", "dropSeatTabs", "restoreDefaultOwner", "defaultOwnerLost"]; // P17: the department cascade and owner-repair helpers, real code (seattab.test.ts pins what they do)
   const prelude = ["paneKey", "closingSids", "transfersInFlight", "groupDeleteArm",
     "TRANSFER_ACK_WAIT_SECS", "bareSeat"].map(declaration).join("\n");
   const transpiler = new Bun.Transpiler({ loader: "ts" });

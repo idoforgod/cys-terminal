@@ -135,6 +135,7 @@ describe("B-230 ① render() — 다시 붙인 뒤 보이는 pane 마다 resyncV
       requestAnimationFrame: () => log.push("rAF-scheduled"),
       fitPane: () => log.push("fitPane"),
       saveLayout: () => log.push("saveLayout"),
+      pruneEmptySeatTabs: () => {}, // P17: render() now starts with it; this test is not about seat tabs (seattab.test.ts runs the real one)
     };
     return { log, scope };
   }

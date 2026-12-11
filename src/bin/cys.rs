@@ -32089,6 +32089,12 @@ fn run_pack_update(
                     &cys::pack::pack_update_uptodate_line(&outcome.pack_version))?);
                 // Legacy reinjection details follow, never precede, the terminal compatibility record.
                 println!("{}", pack_update_result_line(&outcome.pack_version, &rep));
+                // The records are already emitted. A diagnostic write must not change the exit code.
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "[pack-update] 디스크 반영 완료: 팩 {}. 라이브 노드 재주입 {} · 건너뜀 {} · 보류 {} · 실패 {} · 결과 미확인 {}.",
+                    outcome.pack_version, rep.injected, rep.skipped, rep.deferred, rep.failed, rep.unknown,
+                );
                 Ok(code)
             }
             // 데몬 미가동 등으로 reinject 자체를 못 함 — 디스크 반영은 성공(무중단 정책상 0).
@@ -32101,6 +32107,11 @@ fn run_pack_update(
                 println!(
                     "{}",
                     pack_update_reinject_skipped_line(&outcome.pack_version, REINJECT_SKIP_REASON_RPC)
+                );
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "[pack-update] 디스크 반영 완료: 팩 {}. 라이브 노드 재주입은 하지 못했습니다.",
+                    outcome.pack_version,
                 );
                 if accepted_degraded {
                     return Ok(cys::pack::EXIT_ACCEPTED_DEGRADED);
@@ -34943,6 +34954,37 @@ mod tests {
         test_keyring("TESTKEY", pk)
     }
 
+    #[cfg(unix)]
+    struct Po1CloseStderrAfterRecords<'a> {
+        output: &'a mut dyn Write,
+        records: &'a mut usize,
+    }
+
+    #[cfg(unix)]
+    impl Write for Po1CloseStderrAfterRecords<'_> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.output.write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            use std::os::{fd::AsRawFd, unix::net::UnixStream};
+
+            self.output.flush()?;
+            *self.records += 1;
+            if *self.records == 2 {
+                // Both terminal records are now visible. Disconnect stderr inside the isolated child.
+                let (writer, reader) = UnixStream::pair().unwrap();
+                drop(reader);
+                // SAFETY: writer owns a valid descriptor. Only this fixture child replaces its stderr.
+                let fd = unsafe { libc::dup2(writer.as_raw_fd(), libc::STDERR_FILENO) };
+                assert_eq!(fd, libc::STDERR_FILENO, "could not replace fixture stderr");
+                let error = std::io::stderr().write_all(b"stderr failure control\n").unwrap_err();
+                assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+            }
+            Ok(())
+        }
+    }
+
     /// ★PO1 (RULINGS LH36) — the child of the PO1 real-process specimens, the b428-U9 pattern: THIS test binary runs the
     /// real `run_pack_update` (signature, digest, version gate, journal, install core, the real pending consumer, terminal
     /// record) with its stdout on the process's own fd 1, on a fixture signed by a TEST key, in an empty folder of its own
@@ -34982,7 +35024,7 @@ mod tests {
         match mode.as_str() {
             // (a) the disk version (1.0.0) differs from the target (2.0.0), an install record exists and one vendor file's
             //     bytes change → the update snapshot is taken (src/pack.rs take_update_snapshot) and its line printed
-            "snapshot" => {
+            "snapshot" | "snapshot-closed-stderr" => {
                 put("bin/po1.sh", PO1_OLD.as_bytes());
                 record(&[("bin/po1.sh", PO1_OLD)]);
                 fixture.push(("bin/po1.sh", PO1_NEW));
@@ -35057,15 +35099,33 @@ mod tests {
         let pk = po1_sign_fixture(&from, &fixture);
         println!("PO1-OUTPUT");
         std::io::stdout().flush().unwrap();
+        let mut stdout = std::io::stdout().lock();
+        let output: &mut dyn Write = &mut stdout;
+        #[cfg(unix)]
+        let mut records = 0;
+        #[cfg(unix)]
+        let mut closed_stderr;
+        #[cfg(unix)]
+        let output: &mut dyn Write = if mode == "snapshot-closed-stderr" {
+            closed_stderr = Po1CloseStderrAfterRecords { output, records: &mut records };
+            &mut closed_stderr
+        } else {
+            output
+        };
         let rc = if mode == "init-pack" {
             run_init_pack(false, true, None)
         } else if mode.starts_with("remote") {
             run_pack_update(None, Some(po1_file_url(&from.join("pack-manifest.json"))), mode == "remote-dry",
-                &|| Ok(test_keyring("TESTKEY", &pk)), &consume_reinject_pending, &mut std::io::stdout().lock())
+                &|| Ok(test_keyring("TESTKEY", &pk)), &consume_reinject_pending, output)
         } else {
             run_pack_update(Some(from.to_string_lossy().into_owned()), None, false,
-                &|| Ok(test_keyring("TESTKEY", &pk)), &consume_reinject_pending, &mut std::io::stdout().lock())
+                &|| Ok(test_keyring("TESTKEY", &pk)), &consume_reinject_pending, output)
         };
+        #[cfg(unix)]
+        if mode == "snapshot-closed-stderr" {
+            assert_eq!(records, 2, "fixture must disconnect stderr after both applied records");
+            assert_eq!(std::fs::read_to_string(pack.join(".pack-version")).unwrap().trim(), "2.0.0");
+        }
         std::io::stdout().flush().unwrap();
         std::io::stderr().flush().unwrap();
         // the parent asserts on this process's stdout, stderr and exit code only — nothing it checks lives in `base`
@@ -35133,6 +35193,35 @@ mod tests {
         let (rc, out, err) = po1_command_output(case);
         let f = po1_failures(case, rc, &out, &err, human);
         assert!(f.is_empty(), "{}\n--- stdout (exit {rc}) ---\n{out}--- stderr ---\n{err}", f.join("\n"));
+    }
+
+    // The PO1 snapshot fixture has a real disk apply and an absent daemon. Older GUI consumers
+    // depend on the exact first record and the following detail line.
+    const ROW21_SNAPSHOT_STDOUT: &str = concat!(
+        "PACK_UPDATE_OUTCOME gate=up-to-date schema=2 terminal=applied pack_action=applied ",
+        "compat=unknown exit=0 observed_remote=2.0.0 observed_disk=2.0.0 ",
+        "failed=0 deferred=0 unknown=0 new_unknown=0 node_unknown=0 node_new_unknown=0 ",
+        "pending_kept=0 intent_refused=0 pending_persist=0 reinject_skipped=1 accepted_degraded=0\n",
+        "PACK_UPDATE_RESULT pack_version=2.0.0 reinject=skipped reason=daemon_rpc_failed\n",
+    );
+
+    #[test]
+    fn row21_pack_apply_clearly_reports_disk_result_on_stderr() {
+        let (rc, stdout, stderr) = po1_command_output("snapshot");
+        assert_eq!(rc, 0, "{stderr}");
+        assert_eq!(stdout.as_bytes(), ROW21_SNAPSHOT_STDOUT.as_bytes(), "stdout={stdout:?}; stderr={stderr}");
+        assert!(stderr.lines().any(|line| line ==
+            "[pack-update] 디스크 반영 완료: 팩 2.0.0. 라이브 노드 재주입은 하지 못했습니다."),
+            "missing applied disk result on stderr after the follow-up outcome: {stderr}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn row21_pack_apply_preserves_stdout_and_exit_when_final_stderr_is_closed() {
+        let (rc, stdout, stderr) = po1_command_output("snapshot-closed-stderr");
+        assert!(stderr.contains("[pack-update] reinject 스킵"), "earlier stderr must still work: {stderr}");
+        assert_eq!(stdout.as_bytes(), ROW21_SNAPSHOT_STDOUT.as_bytes(), "stdout={stdout:?}; stderr={stderr}");
+        assert_eq!(rc, 0, "stderr failure after both applied records changed the exit code: {stderr}");
     }
 
     /// PO1 (a) — RED on b821759c: line 0 of stdout is `[init-pack] 업데이트 전 스냅샷 …` (src/pack.rs 6575, `println!`),

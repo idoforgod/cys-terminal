@@ -232,16 +232,29 @@ fn other_mode(meta: &std::fs::Metadata, name: &str) -> String {
     }
 }
 
+/// Hash exactly the size observed by the inventory. The copy budget applies to every chunk,
+/// while the repair record cap is irrelevant to a streaming inventory.
+fn hash_scan_entry(path: &Path, expected: u64, budget: &Budget) -> Result<String, ScanError> {
+    budget.check().map_err(ScanError::Halted)?;
+    let mut file = open_no_follow(path).map_err(|e| unreadable(path, e))?;
+    let (read, hashed) = copy_stream(&mut file, &mut std::io::sink(), expected, budget);
+    match hashed {
+        Ok(sha256) if read == expected => Ok(sha256),
+        Ok(_) => Err(unreadable(path, format!("읽는 동안 짧아짐({expected} → {read}바이트)"))),
+        Err(CopyStop::Grew) => Err(unreadable(path, "읽는 동안 파일이 커짐")),
+        Err(CopyStop::Io(error)) => Err(unreadable(path, error)),
+        Err(CopyStop::Halted(halt)) => Err(ScanError::Halted(halt)),
+    }
+}
+
 /// `javis_runtime_seal.walk_entries(root, exclude={MANIFEST_BASENAME})`: relative paths with `/`,
-/// links recorded and never followed, regular files hashed (sha256 through
-/// `cys::repair::types::TargetState::read`, which opens without following links), everything
-/// else an `o` entry. Any I/O error fails the whole scan, as the Python walk raises.
+/// links recorded and never followed, regular files hashed under the scan budget, everything else
+/// an `o` entry. Any I/O error fails the whole scan, as the Python walk raises.
 pub(crate) fn walk_entries(
     root: &Path,
     budget: &Budget,
     stats: &mut Stats,
 ) -> Result<BTreeMap<String, Found>, ScanError> {
-    use cys::repair::types::TargetState;
     let mut out = BTreeMap::new();
     let mut stack: Vec<(PathBuf, String)> = vec![(root.to_path_buf(), String::new())];
     while let Some((dir, prefix)) = stack.pop() {
@@ -266,12 +279,7 @@ pub(crate) fn walk_entries(
                 let target = target.to_string_lossy().into_owned();
                 out.insert(rel, Found { entry: Entry::Link { target }, path, len: 0 });
             } else if kind.is_file() {
-                budget.check().map_err(ScanError::Halted)?;
-                let sha256 = match TargetState::read(&path) {
-                    Ok(TargetState::File { sha256, .. }) => sha256,
-                    Ok(_) => return Err(unreadable(&path, "바뀌는 중이라 읽지 못함(검사 도중 종류가 바뀜)")),
-                    Err(e) => return Err(unreadable(&path, format!("{e:?}"))),
-                };
+                let sha256 = hash_scan_entry(&path, meta.len(), budget)?;
                 stats.files_hashed += 1;
                 stats.bytes_hashed += meta.len();
                 let x = exec_bit(&meta, &name);
@@ -2419,6 +2427,74 @@ mod tests {
         assert!(matches!(outcome, CaptureOutcome::Clean { .. }), "{outcome:?}");
         assert!(!store.exists(), "a clean bundle must not create the store");
         assert_eq!(notice_ko(&outcome), None);
+    }
+
+    const ROW21_NODE_SIZE: u64 = 16 * 1024 * 1024 + 1;
+    // SHA-256 of ROW21_NODE_SIZE zero bytes, calculated independently of the scanner.
+    const ROW21_SHIPPED_HASH: &str = "1003b1b5dc078189799a1216ce0f9fbcebb94e8b6b83c58c4b03345f07f94ced";
+
+    fn row21_runtime_fixture(t: &Tmp, changed: bool) -> CaptureInput {
+        use std::io::Write;
+        let res = t.path().join("cys.app/Contents/Resources");
+        let exe = t.path().join("cys.app/Contents/MacOS/cys-app");
+        let node = res.join("runtime/node/bin/node");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, b"app").unwrap();
+        std::fs::create_dir_all(node.parent().unwrap()).unwrap();
+        let mut file = std::fs::File::create(node).unwrap();
+        file.set_len(ROW21_NODE_SIZE).unwrap();
+        if changed {
+            file.write_all(&[1]).unwrap();
+        }
+        drop(file);
+        let manifest = serde_json::json!({
+            "schema": 1,
+            "entries": { "node/bin/node": {"t": "f", "sha256": ROW21_SHIPPED_HASH, "x": false} }
+        });
+        std::fs::write(res.join(MANIFEST_BASENAME), serde_json::to_vec(&manifest).unwrap()).unwrap();
+        input_for(&exe, &t.path().join("store"))
+    }
+
+    #[test]
+    fn row21_unchanged_large_runtime_file_is_clean() {
+        let t = Tmp::new("row21-clean-large");
+        let input = row21_runtime_fixture(&t, false);
+        let outcome = capture(&input, &AtomicBool::new(false));
+        assert!(matches!(&outcome, CaptureOutcome::Clean { stats } if
+            stats.files_hashed == 1 && stats.bytes_hashed == ROW21_NODE_SIZE), "{outcome:?}");
+        assert_eq!(notice_ko(&outcome), None);
+        assert!(!input.store_parent.exists());
+    }
+
+    #[test]
+    fn row21_changed_large_runtime_file_is_preserved() {
+        use std::io::Read;
+        let t = Tmp::new("row21-changed-large");
+        let input = row21_runtime_fixture(&t, true);
+        let outcome = capture(&input, &AtomicBool::new(false));
+        let CaptureOutcome::Captured { dir, edits: 1, .. } = outcome else { panic!("{outcome:?}"); };
+        let mut copy = std::fs::File::open(dir.join("runtime/node/bin/node")).unwrap();
+        let mut first = [0];
+        copy.read_exact(&mut first).unwrap();
+        assert_eq!(first, [1]);
+        assert_eq!(copy.metadata().unwrap().len(), ROW21_NODE_SIZE);
+    }
+
+    #[test]
+    fn row21_hash_stops_for_a_short_read_growth_or_abandon() {
+        let t = Tmp::new("row21-hash-bounds");
+        let file = t.path().join("file");
+        std::fs::write(&file, b"1234").unwrap();
+        let abandon = AtomicBool::new(false);
+        let budget = Budget {
+            deadline: Instant::now() + Duration::from_secs(30),
+            abandon: &abandon,
+            now: Instant::now,
+        };
+        assert!(matches!(hash_scan_entry(&file, 5, &budget), Err(ScanError::Unreadable(_))));
+        assert!(matches!(hash_scan_entry(&file, 3, &budget), Err(ScanError::Unreadable(_))));
+        abandon.store(true, Ordering::SeqCst);
+        assert_eq!(hash_scan_entry(&file, 4, &budget), Err(ScanError::Halted(Halt::Abandoned)));
     }
 
     // ───────── the bounds (never stall the update) ─────────

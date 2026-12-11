@@ -81,6 +81,7 @@ export interface RepairShown {
   socket?: string;
   name?: string;
   dept?: RepairDept;
+  readOnly?: boolean;
 }
 export interface RepairUnreadable {
   label: string;
@@ -228,6 +229,80 @@ export function repairUnreadableLine(doc: Document, f: RepairUnreadable): HTMLEl
   return line(doc, "cc-empty repair-unreadable", `${f.label} 의 수리 승인 요청을 읽지 못했습니다: ${f.error}`);
 }
 
+interface ApprovalRefreshJob {
+  generation: number;
+  includeBoard: boolean;
+  followUp: boolean;
+  started: boolean;
+  done: Promise<void>;
+  finish: () => void;
+}
+
+// Only admitted jobs take a generation. Routine triggers merge into one trailing
+// request; view/lane changes can invalidate a job while its bounded reads drain.
+export function createApprovalRefresh(run: (job: ApprovalRefreshJob) => Promise<void>) {
+  let nextGeneration = 0;
+  let writable = 0;
+  let active: ApprovalRefreshJob | undefined;
+  let trailing: ApprovalRefreshJob | undefined;
+  let running = 0;
+
+  function makeJob(includeBoard: boolean, followUp: boolean): ApprovalRefreshJob {
+    let finish!: () => void;
+    const done = new Promise<void>((resolve) => { finish = resolve; });
+    return { generation: 0, includeBoard, followUp, started: false, done, finish };
+  }
+
+  function start(job: ApprovalRefreshJob): ApprovalRefreshJob {
+    job.generation = ++nextGeneration;
+    writable = job.generation;
+    active = job;
+    running++;
+    void Promise.resolve().then(async () => {
+      job.started = true;
+      try {
+        if (job.generation === writable) await run(job);
+      } finally {
+        running--;
+        if (active === job) active = undefined;
+        job.finish();
+        if (trailing && !active && running < 2) {
+          const queued = trailing;
+          trailing = undefined;
+          start(queued);
+        }
+      }
+    }).catch((error) => console.error("Approval refresh failed", error));
+    return job;
+  }
+
+  function request(includeBoard: boolean, supersede: boolean, followUp: boolean): ApprovalRefreshJob {
+    if (active && !active.started && !supersede) {
+      active.includeBoard ||= includeBoard;
+      active.followUp &&= followUp;
+      return active;
+    }
+    if (supersede && active) {
+      writable = 0;
+      active = undefined;
+    }
+    const queued = trailing ?? makeJob(includeBoard, followUp);
+    queued.includeBoard ||= includeBoard;
+    queued.followUp &&= followUp;
+    if (active || running >= 2) {
+      trailing = queued;
+      return queued;
+    }
+    trailing = undefined;
+    return start(queued);
+  }
+
+  return {
+    request,
+    current: (generation: number) => generation !== 0 && generation === writable,
+  };
+}
+
 /**
  * 카드 하나. `decide(request_id, "approve"|"reject")` 는 확인을 마친 뒤에만 불린다.
  * 대기(pending) 카드만 단추를 갖고, 본인 확인 중(verifying)이면 단추 없이 그 상태만 적는다.
@@ -238,7 +313,7 @@ export function buildRepairCard(
   nowMs: number,
   decide: (requestId: string, decision: "approve" | "reject") => void,
   // `stillPending` 이 거짓이면(그 사이 온 답에 이 요청이 없다) 시간이 지난 것과 같이: 보내지 않고 `onExpired` 로 다시 그린다.
-  opts: { dept?: RepairDept; clock?: () => number; onExpired?: () => void; stillPending?: () => boolean } = {},
+  opts: { dept?: RepairDept; clock?: () => number; onExpired?: () => void; stillPending?: () => boolean; readOnly?: boolean } = {},
 ): HTMLElement {
   const box = doc.createElement("div");
   box.className = "cc-feed-item repair-card";
@@ -265,7 +340,7 @@ export function buildRepairCard(
   worker.appendChild(line(doc, "repair-card-heading", REPAIR_WORKER_TEXT_HEADING));
   worker.appendChild(line(doc, "repair-card-worker-text", card.worker_text ?? ""));
   box.appendChild(worker);
-  if (card.state !== "pending") return box;
+  if (card.state !== "pending" || opts.readOnly) return box;
   // 시간이 지난 요청은 데몬이 받지 않는다 — 결정을 내놓지 않는다. 화면에 있는 동안 지날 수 있으니 누를 때마다 다시 본다.
   const endMs = typeof card.expires_at === "number" ? card.expires_at * 1000 : undefined;
   if (endMs !== undefined && nowMs >= endMs) {

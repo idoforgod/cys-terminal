@@ -13,6 +13,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWrite
 
 // ★S1 수정2: 걷어낸 기능이 사용자 홈에 남긴 폴더의 정리(그 폴더 하나 · 정확한 경로). 계약은 모듈 머리말.
 mod retired_feedback;
+mod p12rest;
 
 type Stream = Box<dyn AsyncReadWrite>;
 trait AsyncReadWrite: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -4378,14 +4379,42 @@ fn maybe_apply_pending_update(app: &AppHandle) {
     spawn_org_restore(app.clone());
 }
 
-/// (T2) `cys restore --include-master`를 사이드카로 1회 실행한다. socket=Some이면 그 부서 소켓
-/// 대상(CYS_SOCKET), None이면 기본(본부) 소켓. CYS_NO_AUTOSTART=1로 죽은 소켓에 빈 cysd가
-/// autostart되는 것을 막는다(살아있는 대상에만 호출하므로 평시 무영향인 심층방어). 반환=성공 여부.
-async fn run_sidecar_restore(socket: Option<std::path::PathBuf>) -> bool {
-    run_sidecar_restore_using(socket, resolve_sidecar(if cfg!(windows) { "cys.exe" } else { "cys" })).await
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RestoreAttempt {
+    CommandCompleted,
+    Failed,
+    Unverified,
+}
+
+impl RestoreAttempt {
+    fn from_exit(code: Option<i32>) -> Self {
+        match code {
+            Some(0) => Self::CommandCompleted,
+            // cys restore's exit contract distinguishes an unknown write (91) from failure.
+            Some(91) | None => Self::Unverified,
+            Some(_) => Self::Failed,
+        }
+    }
+
+    fn event_value(self) -> &'static str {
+        match self {
+            Self::CommandCompleted => "command-completed",
+            Self::Failed => "failed",
+            Self::Unverified => "unverified",
+        }
+    }
+}
+
+/// Run the same restore command while retaining its result for the organization progress event.
+async fn run_sidecar_restore(socket: Option<std::path::PathBuf>) -> RestoreAttempt {
+    restore_sidecar_attempt(socket, resolve_sidecar(if cfg!(windows) { "cys.exe" } else { "cys" })).await
 }
 
 async fn run_sidecar_restore_using(socket: Option<std::path::PathBuf>, cys: std::path::PathBuf) -> bool {
+    restore_sidecar_attempt(socket, cys).await == RestoreAttempt::CommandCompleted
+}
+
+async fn restore_sidecar_attempt(socket: Option<std::path::PathBuf>, cys: std::path::PathBuf) -> RestoreAttempt {
     tokio::task::spawn_blocking(move || {
         let mut cmd = std::process::Command::new(cys);
         cmd.arg("restore").arg("--include-master");
@@ -4394,10 +4423,13 @@ async fn run_sidecar_restore_using(socket: Option<std::path::PathBuf>, cys: std:
             cmd.env(cys::ENV_SOCKET, sock);
         }
         no_console(&mut cmd);
-        cmd.status().map(|s| s.success()).unwrap_or(false)
+        let Ok(mut child) = cmd.spawn() else {
+            return RestoreAttempt::Failed;
+        };
+        RestoreAttempt::from_exit(child.wait().ok().and_then(|status| status.code()))
     })
     .await
-    .unwrap_or(false)
+    .unwrap_or(RestoreAttempt::Unverified)
 }
 
 /// ★TCC 처방(오너 2026-07-15 — EPERM 실사고 구조 수리): 서명이 바뀌는 업그레이드마다 macOS가
@@ -4440,7 +4472,7 @@ fn spawn_org_restore(app: AppHandle) {
         let _boot_guard = boot_guard;
         let _ = app.emit("restore-progress", json!({"phase": "start"}));
         // 본부(기본 소켓) — setup의 ensure_daemon으로 이미 가동 확정.
-        let hq_ok = run_sidecar_restore(None).await;
+        let hq_result = run_sidecar_restore(None).await;
         // ★WP-3 리바이버 게이트: base 데몬 dept 묘비 — 삭제-의도 부서는 재기동에서 제외(+생존 시 reap).
         //
         // ★fail-closed 전환(2026-09-17 · v0.14.37 성찰 3회). 종전 주석은 "RPC 실패=빈 집합(보수적
@@ -4471,7 +4503,7 @@ fn spawn_org_restore(app: AppHandle) {
         }
         let tombs = tombs.unwrap_or_default();
         // 부서 순회 — 등록 부서(depts.json)만 대상(유령 부서 재-launch 차단).
-        let mut ok = 0usize;
+        let mut unverified = 0usize;
         let mut fail = 0usize;
         // ★D5-b(2026-09-17 4라운드): 레지스트리 판독 실패(cp949·손상 JSON — C2 정책으로 Err)는 종전 `if let Ok` 로
         // 부서 0개를 **무음** 순회했다. 데이터 손실은 없으나 '왜 부서가 하나도 복원되지 않았는지'가 어디에도 남지
@@ -4546,21 +4578,22 @@ fn spawn_org_restore(app: AppHandle) {
                         );
                         continue;
                     }
-                    let dept_ok = if alive {
+                    let attempt = if alive {
                         run_sidecar_restore(Some(sock.clone())).await
+                    } else if launch_dept_daemon(app.clone(), name.clone()).await.is_ok() {
+                        // Daemon identification is available before cold-boot seat restore completes.
+                        RestoreAttempt::Unverified
                     } else {
-                        // 죽은 부서 → 기존 launch 경로 재사용(콜드부트 auto-restore가 노드 부활).
-                        launch_dept_daemon(app.clone(), name.clone()).await.is_ok()
+                        RestoreAttempt::Failed
                     };
-                    if dept_ok {
-                        ok += 1;
-                    } else {
-                        fail += 1;
+                    match attempt {
+                        RestoreAttempt::Failed => fail += 1,
+                        RestoreAttempt::CommandCompleted | RestoreAttempt::Unverified => unverified += 1,
                     }
                 }
             }
         }
-        if !hq_ok && ok == 0 && fail == 0 {
+        if hq_result == RestoreAttempt::Failed && unverified == 0 && fail == 0 {
             // 본부 복원조차 못 돌고 부서도 없음 = 복원 경로 자체 실패 → 가시화(UI health 토스트).
             let _ = app.emit(
                 "restore-progress",
@@ -4568,11 +4601,11 @@ fn spawn_org_restore(app: AppHandle) {
             );
             return;
         }
-        // hq_ok를 done에 실어 부서가 있을 때도 본부(HQ) 복원 실패가 묻히지 않게 한다(침묵 실패 차단 —
-        // 이 작업의 목적). error 페이즈는 '본부 실패 + 부서 없음' 전면 실패만 담당(위).
+        // This event reports attempts. A command exit or daemon startup never establishes
+        // a department's restored seats.
         let _ = app.emit(
             "restore-progress",
-            json!({"phase": "done", "hq_ok": hq_ok, "ok": ok, "fail": fail}),
+            json!({"phase": "done", "hq_result": hq_result.event_value(), "fail": fail, "unverified": unverified}),
         );
     });
 }
@@ -5066,24 +5099,62 @@ fn feed_reply_socket_allowed_with(
     }
 }
 
-/// 부서 등록부(depts.json)의 소켓 목록 — `(이름, 소켓 경로, 표시명)`. 소켓이 비어 있는 등재는 canonical 경로로 채워져 있다(list_depts).
-fn registered_dept_sockets() -> Vec<(String, std::path::PathBuf, Option<String>)> {
-    let mut out = Vec::new();
-    if let Ok(reg) = list_depts() {
-        if let Some(depts) = reg.get("depts").and_then(|d| d.as_object()) {
-            for (name, meta) in depts {
-                let sock = meta
-                    .get("socket")
-                    .and_then(|s| s.as_str())
-                    .map(std::path::PathBuf::from)
-                    .unwrap_or_else(|| dept_socket_path(name));
-                let display = meta.get("display_name").and_then(|d| d.as_str()).map(|s| s.to_string());
-                out.push((name.clone(), sock, display));
-            }
-        }
+type ApprovalDept = (String, std::path::PathBuf, Option<String>);
+
+// The approval view distinguishes a known empty roster from any failed or malformed read.
+// Other list_depts consumers intentionally keep their existing startup semantics.
+fn read_approval_registry(path: &std::path::Path) -> Result<Vec<ApprovalDept>, String> {
+    let mut registry = read_json_or_empty("depts.json", path, Value::Null)?;
+    let valid = registry.get("depts").and_then(Value::as_object).is_some_and(|depts| {
+        depts.iter().all(|(name, row)| !name.is_empty() && row.is_object() &&
+            row.get("socket").is_none_or(|value| value.is_string() || value.is_null()))
+    });
+    if !valid {
+        return Err("department registry unavailable".into());
     }
+    fill_canonical_dept_sockets(&mut registry);
+    let depts = registry["depts"].as_object().ok_or("department registry unavailable")?;
+    let mut out = depts.iter().map(|(name, row)| {
+        let socket = row["socket"].as_str().map(std::path::PathBuf::from).ok_or("department socket unavailable")?;
+        let label = row["display_name"].as_str().map(str::to_owned);
+        Ok((name.clone(), socket, label))
+    }).collect::<Result<Vec<_>, &str>>()?;
     out.sort_by(|a, b| a.0.cmp(&b.0));
-    out
+    Ok(out)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ApprovalSocket { Allowed, NotAllowed, RegistryUnknown }
+
+fn approval_socket_with(
+    sock: &std::path::Path,
+    head: &std::path::Path,
+    registered: Option<&[std::path::PathBuf]>,
+    dir_of: &dyn Fn(&std::path::Path) -> Option<std::path::PathBuf>,
+) -> ApprovalSocket {
+    if sock == head { return ApprovalSocket::Allowed; }
+    let Some(registered) = registered else { return ApprovalSocket::RegistryUnknown; };
+    if feed_reply_socket_allowed_with(sock, head, registered, dir_of) {
+        ApprovalSocket::Allowed
+    } else {
+        ApprovalSocket::NotAllowed
+    }
+}
+
+fn approval_scope_rows(depts: &[ApprovalDept], head: &std::path::Path) -> Vec<Value> {
+    let registered: Vec<_> = depts.iter().map(|(_, path, _)| path.clone()).collect();
+    depts.iter().filter(|(_, socket, _)| socket != head).map(|(dept, socket, label)| {
+        let replyable = feed_reply_socket_allowed_with(socket, head, &registered, &|p| canonical_dir(operator_token_dir_for(p)));
+        json!({"socket": socket.to_string_lossy(), "dept": dept, "display_name": label, "replyable": replyable})
+    }).collect()
+}
+
+#[tauri::command]
+fn approval_scope() -> Value {
+    let head = default_socket();
+    let registry = read_approval_registry(&depts_registry_path());
+    let lanes = registry.as_ref().map(|depts| approval_scope_rows(depts, &head)).unwrap_or_default();
+    json!({"base_socket": head.to_string_lossy(), "known": registry.is_ok(), "lanes": lanes})
 }
 
 /// 파이프 이름의 마지막 요소가 슬러그 허용 글자(영숫자 · `-` · `_`)로만 이루어졌는가(순수).
@@ -5097,9 +5168,17 @@ fn canonical_dir(dir: Option<std::path::PathBuf>) -> Option<std::path::PathBuf> 
     dir?.canonicalize().ok()
 }
 
+fn check_approval_socket(sock: &std::path::Path) -> ApprovalSocket {
+    let head = default_socket();
+    if sock == head { return ApprovalSocket::Allowed; }
+    let registered = read_approval_registry(&depts_registry_path()).ok().map(|depts| {
+        depts.into_iter().map(|(_, path, _)| path).collect::<Vec<_>>()
+    });
+    approval_socket_with(sock, &head, registered.as_deref(), &|p| canonical_dir(operator_token_dir_for(p)))
+}
+
 fn feed_reply_socket_allowed(sock: &std::path::Path) -> bool {
-    let registered: Vec<std::path::PathBuf> = registered_dept_sockets().into_iter().map(|(_, p, _)| p).collect();
-    feed_reply_socket_allowed_with(sock, &default_socket(), &registered, &|p| canonical_dir(operator_token_dir_for(p)))
+    check_approval_socket(sock) == ApprovalSocket::Allowed
 }
 
 /// ★0.14.44 C2 — 본부와 등록된 부서의 승인 Feed 를 한꺼번에 묻는다(소켓당 2초 · 동시 · 응답 없는 부서는 빼지 않고 오류 행으로).
@@ -5111,7 +5190,7 @@ async fn feed_list_all(status: Option<String>) -> Result<Value, String> {
     use std::time::Duration;
     let head = default_socket();
     let mut targets: Vec<(Option<String>, std::path::PathBuf, Option<String>)> = vec![(None, head.clone(), None)];
-    let depts = registered_dept_sockets();
+    let depts = read_approval_registry(&depts_registry_path()).unwrap_or_default();
     let registered: Vec<std::path::PathBuf> = depts.iter().map(|(_, p, _)| p.clone()).collect();
     for (name, sock, display) in depts {
         targets.push((Some(name), sock, display));
@@ -5336,14 +5415,26 @@ async fn repair_approval_list_read(sock: &std::path::Path, params: Value) -> Res
 }
 
 /// 수리 최종 승인 요청 RPC 하나 — 소켓 관문 → 그 소켓의 조작자 토큰(매번 새로) → 호출.
-async fn repair_approval_rpc(socket: &Option<String>, method: &str, mut params: Value) -> Result<Value, String> {
+fn repair_approval_params(
+    access: ApprovalSocket,
+    mut params: Value,
+    token: impl FnOnce() -> Option<String>,
+) -> Result<Value, String> {
+    match access {
+        ApprovalSocket::Allowed => {},
+        ApprovalSocket::NotAllowed => return Err("socket_not_allowed: 이 소켓의 수리 승인 요청은 앱에서 처리할 수 없습니다".into()),
+        ApprovalSocket::RegistryUnknown => return Err("registry_unavailable: 부서 등록부를 확인할 수 없습니다".into()),
+    }
+    if let Some(token) = token() {
+        params["operator_token"] = json!(token);
+    }
+    Ok(params)
+}
+
+async fn repair_approval_rpc(socket: &Option<String>, method: &str, params: Value) -> Result<Value, String> {
     let sock = resolve_socket(socket);
-    if socket.is_some() && !feed_reply_socket_allowed(&sock) {
-        return Err("socket_not_allowed: 이 소켓의 수리 승인 요청은 앱에서 처리할 수 없습니다(부서 등록부에 없거나 토큰 폴더가 본부와 같습니다)".to_string());
-    }
-    if let Some(tok) = read_operator_token_for(&sock) {
-        params["operator_token"] = json!(tok);
-    }
+    let access = if socket.is_some() { check_approval_socket(&sock) } else { ApprovalSocket::Allowed };
+    let params = repair_approval_params(access, params, || read_operator_token_for(&sock))?;
     if method == "repair.approval_list" {
         return repair_approval_list_read(&sock, params).await;
     }
@@ -9475,6 +9566,7 @@ fn main() {
             start_surface_stream,
             feed_list,
             feed_list_all,
+            approval_scope,
             feed_reply,
             office_health,
             repair_office_assets,
@@ -9543,6 +9635,7 @@ fn main() {
             repair_approval_list,
             repair_approval_decide,
             repair_revert_last,
+            p12rest::repair_registration_notice,
         ])
         .setup(|app| {
             let handle = app.handle().clone();
@@ -9766,6 +9859,26 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn row21_restore_sidecar_spawn_failure_is_failed() {
+        // The current executable is a file, so a path beneath it cannot start a child.
+        let missing = std::env::current_exe().unwrap().join("missing-restore-sidecar");
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        assert_eq!(
+            runtime.block_on(restore_sidecar_attempt(None, missing)),
+            RestoreAttempt::Failed,
+        );
+    }
+
+    #[test]
+    fn row21_restore_attempt_exit_classifies_unknown_separately() {
+        assert_eq!(RestoreAttempt::from_exit(Some(0)), RestoreAttempt::CommandCompleted);
+        assert_eq!(RestoreAttempt::from_exit(Some(1)), RestoreAttempt::Failed);
+        assert_eq!(RestoreAttempt::from_exit(Some(90)), RestoreAttempt::Failed);
+        assert_eq!(RestoreAttempt::from_exit(Some(91)), RestoreAttempt::Unverified);
+        assert_eq!(RestoreAttempt::from_exit(None), RestoreAttempt::Unverified);
+    }
 
     /// ★(0.14.53 WP12 · P1 · BAR B14) `--cys-probe` takes the probe path only with exactly one file argument.
     #[test]
@@ -19095,6 +19208,39 @@ osascript 를 실행할 수 없어 건너뜁니다({e}) — macOS 가 아닌 환
     }
 
     // ═════════ 0.14.44 WC — C2 부서 항목 응답(feed_list_all · feed_reply 의 socket 인자) ═════════
+    #[test]
+    fn p12a_approval_registry_preserves_unknown_and_refuses_before_token_or_rpc() {
+        let root = std::env::temp_dir().join(format!("p12a-registry-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&root).unwrap();
+        let registry = root.join("depts.json");
+        let head = std::path::PathBuf::from("/fixture/base/cys.sock");
+        let lane = std::path::PathBuf::from("/fixture/cys-dept-example/cys.sock");
+        let dir_of = |path: &std::path::Path| path.parent().map(std::path::Path::to_path_buf);
+        let classify = |registry: &std::path::Path| {
+            let paths = read_approval_registry(registry).ok().map(|rows| rows.into_iter().map(|(_, path, _)| path).collect::<Vec<_>>());
+            approval_socket_with(&lane, &head, paths.as_deref(), &dir_of)
+        };
+        assert_eq!(classify(&registry), ApprovalSocket::RegistryUnknown);
+        assert_eq!(classify(&root), ApprovalSocket::RegistryUnknown, "a directory cannot be read as a registry");
+        std::fs::write(&registry, b"{").unwrap();
+        assert_eq!(classify(&registry), ApprovalSocket::RegistryUnknown);
+        std::fs::write(&registry, br#"{"depts":[]}"#).unwrap();
+        assert_eq!(classify(&registry), ApprovalSocket::RegistryUnknown);
+        std::fs::write(&registry, br#"{"depts":{}}"#).unwrap();
+        assert_eq!(classify(&registry), ApprovalSocket::NotAllowed);
+        std::fs::write(&registry, serde_json::to_vec(&json!({"depts":{"dept-example":{"socket":lane}}})).unwrap()).unwrap();
+        assert_eq!(classify(&registry), ApprovalSocket::Allowed);
+        assert_eq!(approval_socket_with(&head, &head, None, &dir_of), ApprovalSocket::Allowed);
+        for (access, code) in [
+            (ApprovalSocket::NotAllowed, "socket_not_allowed:"),
+            (ApprovalSocket::RegistryUnknown, "registry_unavailable:"),
+        ] {
+            let blocked = repair_approval_params(access, json!({}), || panic!("refused route read token"))
+                .map(|_| -> Value { panic!("refused route reached the RPC boundary") });
+            assert!(blocked.unwrap_err().starts_with(code));
+        }
+    }
 
     fn pb(s: &str) -> std::path::PathBuf {
         std::path::PathBuf::from(s)
@@ -19499,9 +19645,9 @@ mod repair_stub_tests {
             // token read; an unknown decision word is refused before any request. No call here reaches
             // a daemon (none of these sockets exists).
             let gate = repair_approval_list(Some("/x.sock".into())).await.unwrap_err();
-            assert!(gate.starts_with("socket_not_allowed:"), "{gate}");
+            assert!(gate.starts_with("socket_not_allowed:") || gate.starts_with("registry_unavailable:"), "{gate}");
             let gate = repair_approval_decide("rq-1".into(), "approve".into(), Some("/x.sock".into())).await.unwrap_err();
-            assert!(gate.starts_with("socket_not_allowed:"), "{gate}");
+            assert!(gate.starts_with("socket_not_allowed:") || gate.starts_with("registry_unavailable:"), "{gate}");
             let bad = repair_approval_decide("rq-1".into(), "allow".into(), Some("/x.sock".into())).await.unwrap_err();
             assert!(bad.starts_with("invalid_decision:"), "{bad}");
             // T6 (rewrite — old expectation `Err(nyi)`): the body exists; with no daemon at the given
@@ -19574,7 +19720,7 @@ mod repair_stub_tests {
         let prod = &src[..src.find("#[cfg(test)]\nmod tests {").expect("테스트 모듈 경계 소실")];
         let body = &prod[prod.find("async fn repair_approval_rpc(").expect("repair_approval_rpc")..];
         let body = &body[..body.find("\n}\n").expect("end")];
-        let gate = body.find("feed_reply_socket_allowed(&sock)").expect("lane-socket gate");
+        let gate = body.find("check_approval_socket(&sock)").expect("lane-socket gate");
         let token = body.find("read_operator_token_for(&sock)").expect("fresh token read");
         let call = body.find("rpc_full(&sock, method, params)").expect("the request");
         assert!(gate < token && token < call, "gate → token → request order");
