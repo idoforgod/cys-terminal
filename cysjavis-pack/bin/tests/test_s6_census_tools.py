@@ -584,6 +584,234 @@ class CensusTests(unittest.TestCase):
                 ledger.write_text("".join(json.dumps(row) + "\n" for row in (intent, bad)))
                 self.assertEqual(self.tool(*command, rc=2)["outcome"], "UNKNOWN")
 
+    def module_for_control(self, name):
+        import importlib
+
+        sys.path.insert(0, str(BIN))
+        self.addCleanup(sys.path.remove, str(BIN))
+        return importlib.import_module(name)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS scratch execution")
+    def test_fix_b1_interrupt_kills_and_confirmed_wait_is_separate(self):
+        from unittest.mock import patch
+
+        shared = self.module_for_control("javis_census_io")
+        fixed_tag = "sandbox-fixture"
+
+        class Child:
+            pid = 747
+            returncode = None
+            kills = 0
+
+            def __init__(self, observe_exit):
+                self.observe_exit = observe_exit
+                self.wait_terms = []
+
+            def kill(self):
+                self.kills += 1
+
+            def wait(self, timeout):
+                self.wait_terms.append(timeout)
+                if len(self.wait_terms) == 1:
+                    raise KeyboardInterrupt
+                if not self.observe_exit:
+                    raise subprocess.TimeoutExpired("scratch", timeout)
+                self.returncode = -9
+                return self.returncode
+
+        for observe_exit, outcome in ((True, "REAPED"), (False, "UNKNOWN")):
+            with self.subTest(observe_exit=observe_exit):
+                child = Child(observe_exit)
+
+                def startup(command, *, stdout, stderr, **kwargs):
+                    stderr.write(("javis-scratch-started " + fixed_tag + "\nretained error\n").encode())
+                    stdout.write(b"retained output\n")
+                    return child
+
+                def legacy_run(command, *args, **kwargs):
+                    if command[0] == "/usr/bin/codesign":
+                        return subprocess.CompletedProcess(command, 0, b"", b"")
+                    startup(command, stdout=kwargs["stdout"], stderr=kwargs["stderr"])
+                    raise KeyboardInterrupt
+
+                with patch.object(shared.secrets, "token_hex", return_value=fixed_tag), patch.object(
+                        shared.subprocess, "Popen", side_effect=startup), patch.object(
+                        shared.subprocess, "run", side_effect=legacy_run):
+                    result = shared.python_sandbox(self.root, "print('fixture')", [], 0.25)
+                self.assertEqual(result["state"], "ABORTED")
+                self.assertEqual(result.get("cleanup"), outcome)
+                self.assertEqual(child.kills, 1)
+                self.assertEqual(len(child.wait_terms), 2)
+                self.assertGreater(child.wait_terms[1], 0)
+                self.assertLessEqual(child.wait_terms[1], 2)
+                self.assertEqual(result["stderr"], "retained error\n")
+                self.assertEqual(result["stdout"], "retained output\n")
+
+    def checkout_control_args(self):
+        from types import SimpleNamespace
+
+        source = self.root / "source"
+        source.mkdir()
+        self.git("init", "-q", "--template=", cwd=source)
+        self.git("config", "user.name", "native checkout fixture", cwd=source)
+        self.git("config", "user.email", "fixture@example.invalid", cwd=source)
+        (source / "first.txt").write_bytes(b"expected file\n")
+        self.git("add", ".", cwd=source)
+        self.git("commit", "-qm", "batch B control", cwd=source)
+        return SimpleNamespace(source=source, commit=self.git("rev-parse", "HEAD", cwd=source),
+                               destination=self.root / "requested", create_scratch=True)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS native publication")
+    def test_fix_b2_checkout_file_replaced_or_missing_after_publish(self):
+        from unittest.mock import patch
+
+        checkout = self.module_for_control("javis_unit_worktree")
+        args = self.checkout_control_args()
+        native = checkout.publish_stage
+        for replace in (False, True):
+            with self.subTest(replace=replace):
+                args.destination = self.root / f"requested-{replace}"
+
+                def published(parent, staged, wanted):
+                    native(parent, staged, wanted)
+                    expected = args.destination / "first.txt"
+                    expected.rename(self.root / f"removed-{replace}")
+                    if replace:
+                        expected.write_bytes(b"replacement file\n")
+
+                with patch.object(checkout, "publish_stage", side_effect=published):
+                    with self.assertRaisesRegex(checkout.EvidenceError, "checkout (file|contents)"):
+                        checkout.execute(args)
+                self.assertTrue((args.destination / ".git").is_dir())
+
+    def test_fix_b3_disjoint_ranges_cannot_mix_same_inode_revisions(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        ledger = self.module_for_control("javis_ledger_rows")
+        path = self.root / "events.jsonl"
+        a, other = b'{"tag":"x"}\n', b'{"tag":"y"}\n'
+        path.write_bytes(a + other)
+        original = ledger.read_extent
+
+        def swap(p, start, stop):
+            observed = original(p, start, stop)
+            if start == 0:
+                path.write_bytes(other + a)
+                # Force deterministic nanosecond mtime even on fast scratch writes.
+                os.utime(path, ns=(observed[0].st_atime_ns, observed[0].st_mtime_ns + 10**9))
+            return observed
+
+        args = SimpleNamespace(extent=[[str(path), "g", "0", str(len(a))],
+                                       [str(path), "g", str(len(a)), str(len(a + other))]],
+                               select=[["x", "tag=x"]])
+        capture = StringIO()
+        with patch.object(ledger, "read_extent", side_effect=swap), redirect_stdout(capture):
+            rc = ledger.census(args)
+        self.assertEqual(rc, 2, capture.getvalue())
+        result = json.loads(capture.getvalue())
+        self.assertEqual(result["inconsistent_generations"], ["g"])
+        self.assertEqual(result["matches"]["x"], 0)
+        self.assertEqual([row["sha256"] for row in result["sources"]],
+                         [hashlib.sha256(a).hexdigest()] * 2)
+
+    def test_fix_b4_all_three_mutation_phases_require_verified_exit(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        mutant = self.module_for_control("javis_mutant_run")
+        self.init_repo()
+        (self.root / "value.txt").write_text("baseline")
+        (self.root / "check.py").write_text(
+            "import unittest\nclass Checks(unittest.TestCase):\n"
+            "    def test_target(self):\n"
+            "        self.assertTrue(False, 'selected assertion')\n"
+        )
+        head = self.commit()
+        replacement = self.root / "replacement"
+        replacement.write_text("different")
+        args = SimpleNamespace(repo=self.root, anchor=head, target="value.txt",
+                               replace_from=replacement, test_file="check.py",
+                               test="Checks.test_target", assertion="selected assertion",
+                               assertion_line=4, timeout=1)
+        success = ({"state": "EXITED", "profile_started": True, "rc": 0},
+                   dict(selected=True, ran=1, failures=[], errors=0, skipped=0))
+        assertion = ({"state": "EXITED", "profile_started": True, "rc": 1},
+                     dict(selected=True, ran=1, failures=["AssertionError: selected assertion"],
+                          errors=0, skipped=0, sites=[4]))
+        for index, phase in enumerate(("baseline", "mutant", "restored")):
+            for state, started in (("STARTUP_UNVERIFIED", False), ("ABORTED", True), ("EXITED", False)):
+                with self.subTest(phase=phase, state=state):
+                    phases = [success, assertion, success]
+                    process, detail = phases[index]
+                    phases[index] = ({**process, "state": state, "profile_started": started,
+                                      "stderr": "phase diagnostic"}, detail)
+                    capture = StringIO()
+                    with patch.object(mutant, "run_case", side_effect=phases), redirect_stdout(capture):
+                        rc = mutant.run(args)
+                    self.assertEqual(rc, 2, capture.getvalue())
+                    observed = json.loads(capture.getvalue())
+                    self.assertNotEqual(observed["outcome"], "TARGET_FAILURE")
+                    self.assertEqual(observed[phase]["stderr"], "phase diagnostic")
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS framework dispatch")
+    def test_fix_bm1_similar_framework_layout_does_not_switch_interpreter(self):
+        from unittest.mock import patch
+
+        shared = self.module_for_control("javis_census_io")
+        version = f"{sys.version_info.major}.{sys.version_info.minor}"
+        prefix = self.root / "Python3.framework/Versions" / version
+        launcher = prefix / "bin" / ("python" + version)
+        nested = prefix / "Resources/Python.app/Contents/MacOS/Python"
+        for path in (launcher, nested):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("fixture, never executes")
+        launched = []
+
+        class FakeProcess:
+            pid = 748
+            returncode = 0
+
+            def wait(self, timeout):
+                return self.returncode
+
+        def intercept(command, **kwargs):
+            launched.append(command[3])
+            return FakeProcess()
+
+        with patch.object(shared.sys, "base_prefix", str(prefix)), patch.object(
+                shared.sys, "executable", str(launcher)), patch.object(
+                shared.subprocess, "Popen", side_effect=intercept), patch.object(
+                shared.subprocess, "run", side_effect=intercept):
+            result = shared.python_sandbox(self.root, "print('fixture')", [], 0.25)
+        self.assertEqual(launched, [str(launcher)])
+        self.assertEqual(result["state"], "STARTUP_UNVERIFIED")
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS private scratch checkout")
+    def test_fix_bm2_pack_cap_preserves_owned_stage_identity(self):
+        from unittest.mock import patch
+
+        checkout = self.module_for_control("javis_unit_worktree")
+        args = self.checkout_control_args()
+        with patch.object(checkout, "PACK_LIMIT", 64):
+            with self.assertRaises(checkout.EvidenceError) as caught:
+                checkout.execute(args)
+        error = caught.exception
+        diagnostics = getattr(error, "diagnostics", {})
+        self.assertEqual(diagnostics.get("stdout_limit_bytes"), 64)
+        self.assertGreater(diagnostics["stdout_observed_bytes"], 64)
+        self.assertFalse(args.destination.exists())
+        scratch = diagnostics["scratch_stage"]
+        path = Path(scratch["path"])
+        self.assertEqual(path.parent, self.root)
+        self.assertTrue(path.is_dir())
+        info = path.stat()
+        self.assertEqual(scratch["identity"], [info.st_dev, info.st_ino])
+
 
 if __name__ == "__main__":
     unittest.main()
