@@ -209,6 +209,38 @@ class CensusTests(unittest.TestCase):
         result = self.tool("javis_transcript_find", "--source", alias, "--marker", "marker", rc=2)
         self.assertEqual(result["outcome"], "UNCONFIRMED")
 
+    def test_m3_saved_attempts_keep_earlier_failure(self):
+        common = ("javis_ci_jobs", "--run-id", "71", "--through-attempt", "2")
+        first, second = self.root / "one.json", self.root / "two.json"
+        for page, attempt, job, conclusion in (
+            (first, 1, 11, "failure"), (second, 2, 22, "success"),
+        ):
+            page.write_text(json.dumps({
+                "run_id": 71, "attempt": attempt, "page": 1, "has_next": False, "total_count": 1,
+                "jobs": [{"id": job, "run_id": 71, "run_attempt": attempt, "status": "completed",
+                          "conclusion": conclusion}],
+            }))
+        result = self.tool(*common, "--page", first, "--page", second)
+        self.assertEqual(result["outcome"], "SUPPLIED_COMPLETE")
+        self.assertEqual(result["failed_jobs"], [{"attempt": 1, "id": 11, "conclusion": "failure"}])
+        only_later = self.tool(*common, "--page", second, rc=2)
+        self.assertEqual(only_later["missing_attempts"], [1])
+        repeated = self.tool(*common, "--page", first, "--page", first, "--page", second)
+        self.assertEqual(repeated["duplicate_pages"], 1)
+        self.assertEqual(repeated["jobs_seen"], 2)
+
+    def test_m3_paginated_gap_and_unbound_attempt(self):
+        page = self.root / "gap.json"
+        page.write_text(json.dumps({
+            "run_id": 71, "attempt": 1, "page": 1, "has_next": True, "total_count": 2,
+            "jobs": [{"id": 11, "run_id": 71, "status": "completed", "conclusion": "failure"}],
+        }))
+        result = self.tool("javis_ci_jobs", "--run-id", "71", "--through-attempt", "1",
+                           "--page", page, rc=2)
+        self.assertEqual(result["outcome"], "PARTIAL")
+        self.assertEqual(result["incomplete_attempts"], [1])
+        self.assertEqual(result["unknown_attempt_rows"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
