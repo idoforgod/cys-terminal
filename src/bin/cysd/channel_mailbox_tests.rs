@@ -43,6 +43,7 @@ fn row(daemon: &Arc<Daemon>, id: &str) -> Value {
 #[test]
 fn row1_a1_restore_distinguishes_missing_valid_unreadable_and_invalid_holds() {
     let fixture = fx("row1-a1");
+    let mut decisions = Vec::new();
     for shape in ["missing", "valid", "unreadable", "invalid"] {
         let root = fixture.dir.join(shape);
         std::fs::create_dir(&root).unwrap();
@@ -61,12 +62,18 @@ fn row1_a1_restore_distinguishes_missing_valid_unreadable_and_invalid_holds() {
         }
         let daemon = Daemon::new(root.join("cysd.sock"));
         assert_eq!(row(&daemon, ID)["text"], BODY);
-        let _receiver = p1_recorder(&daemon, &root, "row1-restore", Some("master"));
+        let receiver = p1_recorder(&daemon, &root, "row1-restore", Some("master"));
+        *receiver.surface.role.lock().unwrap() = Some("master".into());
         let moved = daemon.rehome_restored_queue();
         let visible = row(&daemon, ID);
-        assert_eq!(moved, usize::from(shape == "missing"), "{shape}: actual rehome decision");
-        assert_eq!(visible["restored"] == true, shape != "missing", "{shape}: queue visibility");
+        decisions.push((shape, moved, visible["restored"] == true));
     }
+    assert_eq!(decisions, [
+        ("missing", 1, false),
+        ("valid", 0, true),
+        ("unreadable", 0, true),
+        ("invalid", 0, true),
+    ], "actual rehome decisions and queue visibility");
 }
 
 #[test]
@@ -100,7 +107,8 @@ fn row1_a7_clean_legacy_rehome_never_needs_a_new_channel_store() {
     seed_row(&root);
     std::fs::create_dir(root.join("codex-channel-v1.sqlite")).unwrap();
     let daemon = Daemon::new(root.join("cysd.sock"));
-    let _receiver = p1_recorder(&daemon, &root, "row1-legacy", Some("master"));
+    let receiver = p1_recorder(&daemon, &root, "row1-legacy", Some("master"));
+    *receiver.surface.role.lock().unwrap() = Some("master".into());
     assert_eq!(daemon.rehome_restored_queue(), 1);
     assert_eq!(row(&daemon, ID)["text"], BODY);
 }
