@@ -100,6 +100,40 @@ class CensusTests(unittest.TestCase):
         observed = self.tool("javis_mutant_run", "inspect", row, rc=2)
         self.assertEqual(observed["outcome"], "UNVERIFIED_SAVED_RUN")
 
+    def test_e3_actual_queue_receipt_is_transport_only(self):
+        ledger = self.root / "delivery-dept-5.jsonl"
+        body = "e" * 64
+        intent = dict(v=1, origin="queue", queue_entry_id="q7", queue_seq=9,
+                      surface="17", sha256=body, delivered_at=None, ts_epoch=10)
+        receipt = dict(v=1, origin="queue_receipt", kind="receipt", queue_entry_id="q7",
+                       queue_seq=9, surface="17", body_sha256=body, sha256="f" * 64,
+                       recorded_at=10, delivered_at=11, ts_epoch=11)
+        for rows, state, rc in (
+            ([intent], "QUEUE_INTENT_RECORDED", 0),
+            ([intent, receipt], "TRANSPORT_RECORDED", 0),
+            ([intent, dict(receipt, surface="28")], "UNKNOWN", 2),
+            ([intent, receipt, dict(receipt, body_sha256="a" * 64)], "UNKNOWN", 2),
+        ):
+            with self.subTest(state=state, rows=len(rows)):
+                ledger.write_text("".join(json.dumps(row) + "\n" for row in rows))
+                result = self.tool(
+                    "javis_send_log", "--ledger", ledger, "--lane", "dept-5",
+                    "--queue-id", "q7", "--surface", "17", "--body-sha256", body, rc=rc,
+                )
+                self.assertEqual(result["outcome"], state)
+                self.assertEqual(result["application"], "UNPROVEN")
+                self.assertEqual(result["rows_seen"], len(rows))
+
+    def test_e3_torn_record_cannot_report_complete(self):
+        ledger = self.root / "delivery-dept-5.jsonl"
+        ledger.write_text('{"v":1')
+        result = self.tool(
+            "javis_send_log", "--ledger", ledger, "--lane", "dept-5",
+            "--queue-id", "q7", "--surface", "17", "--body-sha256", "e" * 64, rc=2,
+        )
+        self.assertEqual(result["outcome"], "UNKNOWN")
+        self.assertEqual(result["partial"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
