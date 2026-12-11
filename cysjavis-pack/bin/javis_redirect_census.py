@@ -157,6 +157,8 @@ def redirect_token(token, following, source):
 
 
 def literal_null(path):
+    if path.rsplit("/", 1)[-1] in ("", "."):
+        raise Unsupported("directory_required_target")
     if ".." in path.split("/") or (path.startswith("//") and not path.startswith("///")):
         raise Unsupported("ambiguous_target_path")
     return path.startswith("/") and posixpath.normpath(path) == "/dev/null"
@@ -182,6 +184,7 @@ def is_probe_shape(argv, assignments):
 def simple_command(source, tokens, index):
     argv, redirects = [], []
     assignments = False
+    redirect_count = 0
     while index < len(tokens):
         token = tokens[index]
         if token.kind == "operator" and token.value in SEPARATORS:
@@ -205,6 +208,7 @@ def simple_command(source, tokens, index):
             raise Unsupported("incomplete_redirection")
         if index + 2 < len(tokens) and redirect_token(operand, tokens[index + 2], source):
             raise Unsupported("ambiguous_redirection")
+        redirect_count += 1
         if token.value == ">&":
             descriptor_number(operand.value)
         elif literal_null(operand.value):
@@ -221,7 +225,9 @@ def simple_command(source, tokens, index):
             or (name == "command" and argv[1:2] != ["-v"])):
         raise Unsupported("indirect_or_reserved_command")
     for redirect in redirects:
-        redirect.update(argv=argv, allow_entry_candidate=probe, runtime_provenance="UNKNOWN")
+        candidate = (probe and redirect_count == 1 and redirect["operator"] == ">"
+                     and redirect["descriptor"] in (1, 2))
+        redirect.update(argv=argv, allow_entry_candidate=candidate, runtime_provenance="UNKNOWN")
     return index, redirects
 
 
@@ -378,6 +384,7 @@ def census(lane, paths, start, end, counts_only):
                 exclusions["read_error"] += 1
     result = {"lane": lane, "window": {"from": start.isoformat(), "until": end.isoformat()}, "files": files,
               "limits": LIMITS.copy(), "counts": {"candidate_redirects": 0, "no_candidate_calls": 0,
+                                                   "observed_calls": 0,
                                                    "unknown_calls": 0, "duplicate_rows": duplicate_rows,
                                                    "conflicting_identities": 0}, "exclusions": {}}
     unknown_reasons = Counter()
@@ -391,6 +398,7 @@ def census(lane, paths, start, end, counts_only):
             if not counts_only:
                 result["conflicts"].append(key)
         elif call.state == "observed":
+            counts["observed_calls"] += 1
             counts["candidate_redirects"] += call.redirect_count
             if not counts_only:
                 result["observations"].extend(
@@ -407,6 +415,10 @@ def census(lane, paths, start, end, counts_only):
             exclusions[call.state] += 1
     result["exclusions"] = dict(exclusions)
     result["unknown_reasons"] = dict(unknown_reasons)
+    unknown = counts["unknown_calls"]
+    eligible = counts["observed_calls"] + counts["no_candidate_calls"] + unknown
+    result["coverage"] = {"eligible_calls": eligible, "unknown_calls": unknown,
+                          "unknown_share": unknown / eligible if eligible else None}
     return result
 
 
