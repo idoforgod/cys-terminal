@@ -3,6 +3,12 @@
 
 import argparse
 from collections import defaultdict
+import os
+import sys
+
+_SELF_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SELF_DIR not in sys.path:
+    sys.path.append(_SELF_DIR)
 
 from javis_census_io import EvidenceError, digest, number, observe_error, parse_json, read_file, report
 
