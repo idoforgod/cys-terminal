@@ -8838,6 +8838,8 @@ mod pty_admission_tests;
 #[cfg(test)]
 mod agent_queue_tests;
 #[cfg(test)]
+mod channel_mailbox_tests;
+#[cfg(test)]
 mod direct_agent_tests;
 
 // P4 C-13: the POSIX half of the Ctrl+C / ETX measurement. The Windows half is UNMEASURED by
