@@ -2,9 +2,8 @@
 //!
 //! The product's own start line uses the full path (see `claude_launch`), so "command not found" cannot come from it.
 //! 0.15.3 WRITES NOTHING into a shell profile or the Windows user Path (CEO ruling A1718, 2026-12-03, option A; FIX6).
-//! FIX9 (codex r9, head ruling): the notice ([`path_notice`]) only informs - where the CLI is, the condition, that the
-//! automatic start is not affected, that nothing was changed. It offers no line, names no startup file and touches no
-//! file; the offered line and the shell-flavor logic were deleted.
+//! The notice shows the installer-recorded paths and can suggest using them if a terminal cannot find a CLI by name.
+//! It never reads a startup file or generates a shell command.
 
 /// FIX6 (CEO A1718, ticket bar 2-3): the text shown to the user when a consented, installed CLI's folder is not on the
 /// PATH the app process was started with (`env_path`; the only PATH this code reads - no profile text is read). `clis` =
@@ -25,25 +24,26 @@ pub fn path_notice(clis: &[(String, String, String)], env_path: &str, windows: b
     if missing.is_empty() {
         return None;
     }
-    // FIX9 (codex r9): inform, instruct nothing. FIX10 (codex r10, the reviewer's remedy): the paths are labelled as the
-    // install record's values, and nothing is asserted about a terminal ("may be missing"). Same text for every shell
-    // and for Windows. CEO A1725: each full path as the record has it - not wrapped in a command, no flags; no line
-    // when the record has no path.
-    let mut parts: Vec<String> = vec!["cys recorded these CLIs at install:".to_string()];
-    let mut dirs: Vec<&str> = Vec::new();
-    for (dir, mut entries) in missing {
+    let mut parts = vec!["cys recorded these CLIs at install:".to_string()];
+    let mut has_full_path = false;
+    for (_, mut entries) in missing {
         entries.sort_unstable();
         entries.dedup_by(|a, b| a.0 == b.0);
-        for (name, path) in entries.iter().filter(|(_, p)| !p.is_empty()) {
-            parts.push(format!("{name}: {path}"));
+        for (name, path) in entries {
+            let absolute = if windows { crate::windows_path_is_fully_qualified(path) } else { path.starts_with('/') };
+            if absolute && !path.chars().any(char::is_control) {
+                parts.push(format!("{name}: {path}"));
+                has_full_path = true;
+            } else {
+                parts.push(format!("The installer did not record a usable full path for {name}."));
+            }
         }
-        dirs.push(dir);
     }
-    parts.push(format!(
-        "If a new terminal does not find one by name, its folder ({}) may be missing from that terminal's PATH.",
-        dirs.join(" or ")
-    ));
-    parts.push("cys starts these CLIs by their full path, so the automatic start is not affected. cys changed no file for this.".into());
+    if has_full_path {
+        parts.push("If a terminal cannot find one of these commands by name, use its full path shown above. cys skipped automatic terminal PATH setup.".into());
+    } else {
+        parts.push("cys skipped automatic terminal PATH setup.".into());
+    }
     Some(parts.join("\n"))
 }
 

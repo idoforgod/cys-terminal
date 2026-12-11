@@ -11887,7 +11887,7 @@ async function claudeAutostartSoon(): Promise<void> {
       for (const l of res?.lines ?? []) console.info("[claude-autostart]", l);
       // FIX1 bar 2: Claude was not started (Windows, or the terminal was not free) - one plain notice, never typed.
       if (res?.notice) stickyToast("claude-autostart", "watchdog", "Claude", res.notice);
-      // FIX6 (CEO A1718): a CLI folder is not on PATH - show the line to paste, the file and why. Nothing is written.
+      // When the app PATH misses a selected CLI folder, show the recorded paths as text.
       if (res?.path_notice) {
         stickyToast("claude-path", "system", "PATH", res.path_notice);
         const d = stickyToasts.get("claude-path")?.el.querySelector(".toast-detail") as HTMLElement | null;

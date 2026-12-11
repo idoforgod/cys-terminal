@@ -79,8 +79,7 @@ pub struct RunReport {
     pub waiting_for_terminal: bool,
     /// One plain sentence for the user (shown by the app, never typed): Claude was not started and how to start it.
     pub notice: Option<String>,
-    /// FIX6: shown once per install run when a consented, installed CLI's folder is not on the app's PATH: the line to
-    /// paste, the file, and why (nothing is written).
+    /// Once-per-run notice with recorded CLI paths when a selected folder is missing from the app's PATH.
     pub path_notice: Option<String>,
 }
 
@@ -130,7 +129,7 @@ fn read_opt(file: &std::path::Path) -> Result<Option<String>, String> {
     }
 }
 
-/// (CLI name, folder) for every CLI the engine reports usable and the user said yes to.
+/// (CLI name, folder, recorded path) for each usable CLI the user selected.
 fn usable_clis(install: &InstallFile, consent: &ConsentFile) -> Vec<(String, String, String)> {
     let mut out: Vec<(String, String, String)> = Vec::new();
     for (name, c) in &install.clis {
@@ -149,7 +148,7 @@ fn usable_clis(install: &InstallFile, consent: &ConsentFile) -> Vec<(String, Str
 
 /// The PATH step for this install run, once (the run id is kept in [`PATH_MARKER`] whatever the outcome). FIX6 (CEO
 /// A1718): it writes NO shell profile and NO Windows user Path; when a folder is not on the app's PATH it only fills
-/// [`RunReport::path_notice`] (line, file, reason), so the notice is not repeated within the same run.
+/// [`RunReport::path_notice`] with a recorded-path notice. The marker suppresses another notice within the same run.
 fn path_notice_once(host: &dyn Host, install: &InstallFile, consent: &ConsentFile, r: &mut RunReport) {
     let marker = host.home().join(PATH_MARKER);
     if crate::claude_launch::failure_run_recorded(&marker).as_deref() == Some(install.run_id.as_str()) {
@@ -162,8 +161,8 @@ fn path_notice_once(host: &dyn Host, install: &InstallFile, consent: &ConsentFil
     r.path_notice = crate::path_repair::path_notice(&clis, &host.env_path(), host.is_windows());
     let shown = r.path_notice.is_some();
     let body = serde_json::json!({"schema": 1, "state": "path-notice", "shown": shown, "run_id": install.run_id, "at": host.now_stamp()});
-    if let Err(e) = crate::pack::write_atomic(&marker, format!("{body}\n").as_bytes()) {
-        r.lines.push(format!("cannot write {}: {e}", marker.display()));
+    if crate::pack::write_atomic(&marker, format!("{body}\n").as_bytes()).is_err() {
+        r.lines.push("cys could not record that the PATH notice was prepared for this install run.".into());
     }
 }
 
