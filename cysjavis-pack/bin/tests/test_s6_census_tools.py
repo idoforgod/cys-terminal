@@ -390,6 +390,39 @@ class CensusTests(unittest.TestCase):
         self.assertFalse((target / ".git").exists())
         self.assertTrue((self.root / "moved/.git").is_dir())
 
+    def test_m6_bounds_rotation_overlap_and_malformed_rows(self):
+        first, second = self.root / "events.jsonl.1", self.root / "events.jsonl"
+        first.write_bytes(b'{"kind":"capture","result":"ok"}\nBAD\n')
+        second.write_bytes(b'{"kind":"capture","result":"ok"}\n{"kind":"late"')
+        base = ("javis_ledger_rows", "--select", "capture", "kind=capture",
+                "--select", "ok", "result=ok",
+                "--extent", first, "old", "0", str(first.stat().st_size))
+        result = self.tool(*base, "--extent", second, "new", "0",
+                           str(second.stat().st_size), rc=2)
+        self.assertEqual((result["malformed_rows"], result["partial_rows"]), (1, 1))
+        self.assertEqual(result["matches"], {"capture": 2, "ok": 2})
+        self.assertEqual(result["selector_overlap_rows"], 2)
+        self.assertFalse(result["whole_lane"])
+        overlapped = self.tool(*base, "--extent", first, "old", "0",
+                               str(first.stat().st_size), rc=2)
+        self.assertEqual(overlapped["overlapping_extents"], 1)
+        self.assertEqual(overlapped["matches"]["capture"], 1)
+
+    def test_m6_slice_boundary_and_absent_extent_are_labelled(self):
+        stream = self.root / "events.jsonl"
+        stream.write_bytes(b'{"kind":"skipped"}\n{"kind":"capture"}\n')
+        size = stream.stat().st_size
+        common = ("javis_ledger_rows", "--select", "capture", "kind=capture")
+        exact = self.tool(*common, "--extent", stream, "g1", "19", str(size))
+        self.assertEqual(exact["outcome"], "SUPPLIED_EXTENTS")
+        self.assertEqual(exact["matches"]["capture"], 1)
+        partial = self.tool(*common, "--extent", stream, "g1", "2", str(size), rc=2)
+        self.assertEqual(partial["partial_rows"], 1)
+        self.assertEqual(partial["matches"]["capture"], 1)
+        beyond = self.tool(*common, "--extent", stream, "g1", "0", str(size + 2), rc=2)
+        self.assertEqual(beyond["missing_extents"], 1)
+        self.assertFalse(beyond["whole_lane"])
+
 
 if __name__ == "__main__":
     unittest.main()
