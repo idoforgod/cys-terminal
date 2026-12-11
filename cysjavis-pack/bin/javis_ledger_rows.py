@@ -2,7 +2,7 @@
 """Count selected JSONL rows in supplied file generations and bounded byte extents."""
 
 import argparse
-from collections import defaultdict
+from collections import Counter, defaultdict
 import json
 import os
 from pathlib import Path
@@ -66,14 +66,36 @@ def complete_lines(raw, prefix):
     return lines, partial
 
 
+def count_rows(lines, selectors):
+    counts = Counter()
+    outcomes = Counter()
+    for line in lines:
+        try:
+            row = parse_json(line)
+            if not isinstance(row, dict):
+                raise ValueError("expected JSON object")
+        except (ValueError, RecursionError):
+            outcomes["malformed"] += 1
+            continue
+        hits = 0
+        for label, conditions in selectors.items():
+            verdicts = [match_field(row, key, value) for key, value in conditions]
+            if any(result is None for result in verdicts):
+                outcomes["ambiguous"] += 1
+            elif all(verdicts):
+                counts[label] += 1
+                hits += 1
+        outcomes["selector_overlap"] += hits > 1
+    return counts, outcomes
+
+
 def census(args):
     selectors = parse_selectors(args.select)
     if len(args.extent) > 128:
         raise EvidenceError("too many requested extents")
-    counts = dict.fromkeys(selectors, 0)
-    rows_seen, bad_rows, partial_rows, selector_overlap, ambiguous = 0, 0, 0, 0, 0
+    counts_by_generation, outcomes_by_generation = defaultdict(Counter), defaultdict(Counter)
     ranges, generations, sources = defaultdict(list), {}, []
-    names, incomplete = {}, []
+    names, incomplete, inconsistent = {}, [], set()
     overlaps = 0
     for filename, generation, start_text, stop_text in args.extent:
         path = Path(filename).absolute()
@@ -82,44 +104,50 @@ def census(args):
             if not generation or not 0 <= start <= stop <= 2**63 - 1 or stop - start > MAX_INPUT:
                 raise EvidenceError("invalid bounded source extent")
             observed, prefix, raw = read_extent(path, start, stop)
-            key = identity(observed)
-            if generations.get(generation, key) != key or names.get(key, generation) != generation:
-                raise EvidenceError("conflicting generation/file binding")
         except (OSError, ValueError) as error:
-            incomplete.append({"generation": generation, "reason": str(error)})
+            incomplete.append({"generation": generation, "start": start_text, "end": stop_text,
+                               "reason": str(error)})
             continue
-        if any(start < high and low < stop for low, high in ranges[key]):
+
+        key, revision = identity(observed), stamp(observed)
+        first_revision = generations.setdefault(generation, revision)
+        first_name = names.setdefault(key, generation)
+        source = {"generation": generation, "start": start, "end": stop,
+                  "file_identity": key, "file_bytes": observed.st_size, "sha256": digest(raw),
+                  "mtime_ns": observed.st_mtime_ns, "ctime_ns": observed.st_ctime_ns,
+                  "starts_at_boundary": prefix == b"\n",
+                  "ends_at_boundary": raw.endswith(b"\n") or (not raw and prefix == b"\n")}
+        sources.append(source)
+        if first_revision != revision or first_name != generation:
+            inconsistent.update((generation, first_name))
+            source["extent_outcome"] = "REVISION_CONFLICT"
+            continue
+        if any(start < high and low < stop for low, high in ranges[(key, revision)]):
             overlaps += 1
+            source["extent_outcome"] = "OVERLAPPING"
             continue
-        ranges[key].append((start, stop))
-        generations[generation], names[key] = key, generation
-        sources.append({"generation": generation, "start": start, "end": stop,
-                        "file_identity": key, "file_bytes": observed.st_size, "sha256": digest(raw)})
-        lines, partial = complete_lines(raw, prefix)
-        rows_seen += len(lines) + partial
-        partial_rows += partial
-        for line in lines:
-            try:
-                row = parse_json(line)
-                if not isinstance(row, dict):
-                    raise ValueError("expected JSON object")
-            except (ValueError, RecursionError):
-                bad_rows += 1
-                continue
-            hits = 0
-            for label, conditions in selectors.items():
-                verdicts = [match_field(row, key, value) for key, value in conditions]
-                if any(result is None for result in verdicts):
-                    ambiguous += 1
-                elif all(verdicts):
-                    counts[label] += 1
-                    hits += 1
-            selector_overlap += hits > 1
-    partial = bool(incomplete or bad_rows or partial_rows or overlaps or ambiguous)
-    report("PARTIAL" if partial else "SUPPLIED_EXTENTS", whole_lane=False, rows_seen=rows_seen,
-           malformed_rows=bad_rows, partial_rows=partial_rows, missing_extents=len(incomplete),
-           incomplete=incomplete, overlapping_extents=overlaps, selector_overlap_rows=selector_overlap,
-           ambiguous_selectors=ambiguous, matches=counts, sources=sources)
+        ranges[(key, revision)].append((start, stop))
+        lines, partial_rows = complete_lines(raw, prefix)
+        observed_counts, outcomes = count_rows(lines, selectors)
+        counts_by_generation[generation].update(observed_counts)
+        outcomes_by_generation[generation].update(outcomes)
+        outcomes_by_generation[generation].update(seen=len(lines) + partial_rows, partial=partial_rows)
+        source["extent_outcome"] = "OBSERVED"
+        source["rows_seen"] = len(lines) + partial_rows
+        source["partial_rows"] = partial_rows
+        source["malformed_rows"] = outcomes["malformed"]
+
+    counts, outcomes = Counter(dict.fromkeys(selectors, 0)), Counter()
+    for generation in counts_by_generation.keys() - inconsistent:
+        counts.update(counts_by_generation[generation])
+        outcomes.update(outcomes_by_generation[generation])
+    partial = bool(incomplete or inconsistent or overlaps or outcomes["malformed"]
+                   or outcomes["partial"] or outcomes["ambiguous"])
+    report("PARTIAL" if partial else "SUPPLIED_EXTENTS", whole_lane=False, rows_seen=outcomes["seen"],
+           malformed_rows=outcomes["malformed"], partial_rows=outcomes["partial"],
+           missing_extents=len(incomplete), incomplete=incomplete, overlapping_extents=overlaps,
+           inconsistent_generations=sorted(inconsistent), selector_overlap_rows=outcomes["selector_overlap"],
+           ambiguous_selectors=outcomes["ambiguous"], matches=counts, sources=sources)
     return 2 if partial else 0
 
 

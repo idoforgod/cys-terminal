@@ -207,7 +207,8 @@ def report(status, **fields):
 
 
 def observe_error(error):
-    details = {"diagnostics": error.diagnostics} if isinstance(error, GitEvidenceError) else {}
+    diagnosis = getattr(error, "diagnostics", None)
+    details = {"diagnostics": diagnosis} if diagnosis is not None else {}
     report("UNCONFIRMED", reason=str(error), **details)
     return 2
 
@@ -225,14 +226,29 @@ def git(repo, *args, allow_missing=False):
             return git(opened, *args, allow_missing=allow_missing)
     repo.check_named()
 
+    result = capture_git(repo.fd, *args, allow_missing=allow_missing)
+    repo.check_named()
+    return result
+
+
+def capture_git(fd, *args, allow_missing=False, stdout_limit=MAX_INPUT, data=None):
+    """Capture Git output at a held cwd, with a bounded byte count before returning it."""
+    with tempfile.TemporaryFile() as stdin:
+        if data is not None:
+            stdin.write(data)
+            stdin.seek(0)
+        return _capture_git(fd, args, stdin, stdout_limit, allow_missing)
+
+
+def _capture_git(fd, args, stdin, stdout_limit, allow_missing):
     def enter_selected_directory():
-        os.fchdir(repo.fd)
+        os.fchdir(fd)
 
     command = [GIT, "--no-pager", "-c", "core.fsmonitor=false", *args]
-    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          env=git_environment(), pass_fds=(repo.fd,),
+    with subprocess.Popen(command, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          env=git_environment(), pass_fds=(fd,),
                           preexec_fn=enter_selected_directory) as proc:
-        limits = {"stdout": MAX_INPUT, "stderr": GIT_STDERR_LIMIT}
+        limits = {"stdout": stdout_limit, "stderr": GIT_STDERR_LIMIT}
         buffers = {name: bytearray() for name in limits}
         sizes = dict.fromkeys(limits, 0)
         reason = None
@@ -268,13 +284,12 @@ def git(repo, *args, allow_missing=False):
             reason = "Git capture timed out"
         diagnostic = {
             "operation": args[0], "rc": rc, "stderr": bytes(buffers["stderr"]).decode(errors="replace"),
-            "stdout_limit_bytes": MAX_INPUT, "stdout_observed_bytes": sizes["stdout"],
+            "stdout_limit_bytes": stdout_limit, "stdout_observed_bytes": sizes["stdout"],
             "stdout_prefix_sha256": digest(buffers["stdout"]),
             "stderr_limit_bytes": GIT_STDERR_LIMIT, "stderr_observed_bytes": sizes["stderr"],
         }
         if reason or buffers["stderr"] or (rc and not (allow_missing and rc == 1)):
             raise GitEvidenceError(reason or "Git observation returned diagnostics or failed", diagnostic)
-        repo.check_named()
         return subprocess.CompletedProcess(command, rc, bytes(buffers["stdout"]), bytes(buffers["stderr"]))
 
 
@@ -288,18 +303,68 @@ def git_text(repo, *args):
     return git(repo, *args).stdout.decode("utf-8").strip()
 
 
+CLEANUP_TIMEOUT = 2
+APPLE_FRAMEWORK_ROOTS = (
+    Path("/Applications/Xcode.app/Contents/Developer/Library/Frameworks/Python3.framework/Versions"),
+    Path("/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions"),
+)
+
+
+def sandbox_interpreter():
+    runtime = Path(sys.base_prefix).resolve()
+    launcher = Path(sys.executable).resolve()
+    expected = f"{sys.version_info.major}.{sys.version_info.minor}"
+    framework = runtime / "Resources/Python.app/Contents/MacOS/Python"
+    if (runtime.parent not in APPLE_FRAMEWORK_ROOTS or runtime.name != expected
+            or launcher != runtime / "bin" / ("python" + expected)):
+        return runtime, launcher, stamp(launcher.stat())
+    # The framework shim would spawn the real interpreter. Only the known Apple-signed
+    # pair may replace that shim, allowing the isolated child to keep its no-fork policy.
+    if not framework.is_file() or framework.resolve() != framework:
+        raise EvidenceError("Apple framework interpreter is missing or redirected")
+    for image in (launcher, framework):
+        before = stamp(image.stat())
+        proof = subprocess.run(
+            ["/usr/bin/codesign", "--verify", "--strict",
+             '-R=anchor apple and identifier "com.apple.python3"', str(image)],
+            capture_output=True, timeout=5,
+        )
+        if proof.returncode or stamp(image.stat()) != before:
+            raise EvidenceError("Apple framework executable identity could not be verified")
+    return runtime, framework, before
+
+
+def wait_sandbox(child, timeout):
+    try:
+        return "EXITED", child.wait(timeout=timeout), "REAPED", None
+    except subprocess.TimeoutExpired:
+        state = "TIMEOUT"
+    except KeyboardInterrupt:
+        state = "ABORTED"
+
+    kill_error = None
+    try:
+        child.kill()
+    except ProcessLookupError:
+        # The signal can race an exit; only wait can confirm it.
+        pass
+    except (OSError, KeyboardInterrupt) as error:
+        kill_error = f"kill: {type(error).__name__}"
+    try:
+        child.wait(timeout=CLEANUP_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired, KeyboardInterrupt) as error:
+        details = "; ".join(filter(None, (state, kill_error, f"wait: {type(error).__name__}")))
+        return "ABORTED", None, "UNKNOWN", details
+    return state, None, "REAPED", kill_error
+
+
 def python_sandbox(directory, code, arguments, timeout, writable=False):
     """Run one explicit macOS Python specimen with no network or descendant starts."""
     if sys.platform != "darwin" or not Path("/usr/bin/sandbox-exec").is_file():
         raise EvidenceError("native macOS scratch boundary unavailable")
     directory = Path(directory)
     scratch = json.dumps(str(directory))
-    runtime = Path(sys.base_prefix).resolve()
-    interpreter = Path(sys.executable).resolve()
-    framework = runtime / "Resources/Python.app/Contents/MacOS/Python"
-    if framework.is_file() and runtime in framework.resolve().parents:
-        # Apple's framework launcher would spawn the actual interpreter, which this profile forbids.
-        interpreter = framework.resolve()
+    runtime, interpreter, image = sandbox_interpreter()
     executable = json.dumps(str(interpreter))
     library = json.dumps(str(runtime))
     write_scope = f"(subpath {scratch})" if writable else ""
@@ -319,27 +384,35 @@ def python_sandbox(directory, code, arguments, timeout, writable=False):
 (allow file-read-data (subpath {scratch}) (subpath {library}) (literal {executable}))
 (deny mach-lookup (global-name "com.apple.securityd") (global-name "com.apple.SecurityServer"))
 """
-    # The trusted bootstrap bounds stdout/stderr files before running any specimen.
+    # Check the launched interpreter and cap diagnostics before running any specimen.
     marker = "javis-scratch-started " + secrets.token_hex(16) + "\n"
-    bootstrap = ("import resource, sys\n"
+    bootstrap = ("import os, resource, sys\n"
+                 "actual = os.path.realpath(sys.executable)\n"
+                 "info = os.stat(actual)\n"
+                 "image = ((info.st_dev, info.st_ino), info.st_size, info.st_mtime_ns, info.st_ctime_ns)\n"
+                 f"if actual != {str(interpreter)!r} or image != {image!r}:\n"
+                 "    raise SystemExit('interpreter identity changed')\n"
                  "resource.setrlimit(resource.RLIMIT_FSIZE, (1048576, 1048576))\n"
                  f"sys.stderr.write({marker!r}); sys.stderr.flush()\n" + code)
-    command = ["/usr/bin/sandbox-exec", "-p", profile, json.loads(executable),
+    command = ["/usr/bin/sandbox-exec", "-p", profile, str(interpreter),
                "-I", "-B", "-c", bootstrap, *arguments]
     env = {"HOME": str(directory), "TMPDIR": str(directory), "PATH": "/usr/bin:/bin", "LANG": "C"}
     with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
-        try:
-            proc = subprocess.run(command, cwd=directory, env=env, stdout=stdout,
-                                  stderr=stderr, timeout=timeout)
-            state, rc = "EXITED", proc.returncode
-        except subprocess.TimeoutExpired:
-            state, rc = "TIMEOUT", None
-        except KeyboardInterrupt:
-            state, rc = "ABORTED", None
+        if stamp(interpreter.stat()) != image:
+            raise EvidenceError("selected interpreter changed before launch")
+        child = subprocess.Popen(command, cwd=directory, env=env, stdout=stdout, stderr=stderr)
+        state, rc, cleanup, cleanup_error = wait_sandbox(child, timeout)
         stdout.seek(0)
         stderr.seek(0)
         diagnostic = stderr.read(1048576).decode(errors="replace")
-        started = diagnostic.startswith(marker)
-        return {"state": state if started else "STARTUP_UNVERIFIED", "rc": rc,
-                "profile_started": started, "stdout": stdout.read(1048576).decode(errors="replace"),
-                "stderr": diagnostic[len(marker):] if started else diagnostic}
+        try:
+            image_unchanged = stamp(interpreter.stat()) == image
+        except OSError:
+            image_unchanged = False
+        marked = diagnostic.startswith(marker)
+        started = marked and image_unchanged
+        return {"state": state if started or state == "ABORTED" else "STARTUP_UNVERIFIED",
+                "rc": rc, "profile_started": started, "cleanup": cleanup,
+                "cleanup_error": cleanup_error, "child_pid": child.pid,
+                "stdout": stdout.read(1048576).decode(errors="replace"),
+                "stderr": diagnostic[len(marker):] if marked else diagnostic}

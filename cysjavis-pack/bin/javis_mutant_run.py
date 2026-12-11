@@ -114,15 +114,19 @@ def run_case(directory, args):
     return executed, outcome
 
 
+def verified_exit(result):
+    return result["state"] == "EXITED" and result.get("profile_started") is True
+
+
 def passed(result, details):
-    return result["rc"] == 0 and details.get("selected") is True and details.get("ran") == 1 and (
+    return verified_exit(result) and result["rc"] == 0 and details.get("selected") is True and details.get("ran") == 1 and (
         details.get("failures") == [] and details.get("errors") == details.get("skipped") == 0
     )
 
 
 def classify(result, details, assertion, line):
-    if result["state"] == "TIMEOUT":
-        return "TIMEOUT"
+    if not verified_exit(result):
+        return result["state"] if result["state"] != "EXITED" else "STARTUP_UNVERIFIED"
     if details.get("selected") is False:
         return "TARGET_ABSENT"
     if passed(result, details):
@@ -182,7 +186,7 @@ def run(args):
             original_restored = (pinned_scratch(target, target_id) == original and
                                  pinned_scratch(test_file, test_id) == test_body)
             restore_verified = original_restored and (
-                restored_run is None or passed(restored_run, recovered))
+                restored_run is not None and passed(restored_run, recovered))
             if stage == "ASSERTION_OBSERVED":
                 stage = ("TARGET_FAILURE" if mutated is not None and restore_verified
                          else "RESTORE_UNVERIFIED" if mutated is not None else "BASELINE_FAILED")

@@ -25,7 +25,9 @@ def run(args):
             scratch = Path(temporary).resolve()
             (scratch / "specimen.py").write_bytes(raw)
             observed = python_sandbox(scratch, RUN, [], args.timeout, writable=True)
-        cleanup = "REAPED_NO_FORK_PROFILE" if observed["profile_started"] else "REAPED_PROFILE_UNVERIFIED"
+        cleanup = observed["cleanup"]
+        if cleanup == "REAPED":
+            cleanup = "REAPED_NO_FORK_PROFILE" if observed["profile_started"] else "REAPED_PROFILE_UNVERIFIED"
         result = {"outcome": observed.pop("state"), **observed,
                   "script_sha256": digest(raw), "cleanup": cleanup}
         if evidence:
