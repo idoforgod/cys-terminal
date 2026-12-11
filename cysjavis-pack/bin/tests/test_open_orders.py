@@ -36,6 +36,8 @@ import subprocess
 import sys
 import tempfile
 import time
+from pathlib import Path
+from unittest.mock import patch
 
 SELF = os.path.dirname(os.path.abspath(__file__))
 BIN = os.path.dirname(SELF)
@@ -493,6 +495,302 @@ raw = open(evp, encoding="utf-8").read() if os.path.isfile(evp) else ""
 wr(evp, raw.replace('"claim"', '"close"', 1))
 check("F14 a rewritten event breaks the chain", '"claim"' in raw and not M.verify_chain(P2)[0])
 wr(evp, raw)
+
+
+def test_p1_verify_empty_boundary():
+    env = sub_env(HOME)
+    for shape, events in (("missing", None), ("empty", ""), ("LF-only", "\n\n")):
+        for label, head, expected_rc, diagnostic in (
+            ("absent head", None, 0, "events"),
+            ("genesis", M.GENESIS, 0, "events"),
+            ("non-genesis head", "a" * 64, 1, "LOSS"),
+            ("malformed head", "not a digest", 1, "unavailable"),
+        ):
+            pack = new_pack(TMP, "p1-empty-" + shape + "-" + label.replace(" ", "-"))
+            store = Path(M.store_dir(pack))
+            store.mkdir()
+            if events is not None:
+                (store / "events.jsonl").write_bytes(events.encode("ascii"))
+            if head is not None:
+                (store / "events.head").write_text(head, encoding="ascii")
+            rc, out, err = run(["--pack", pack, "verify"], env)
+            check("test_p1_verify_empty_boundary: " + shape + " / " + label,
+                  rc == expected_rc and diagnostic in out and not err, (rc, out, err))
+
+    pack = new_pack(TMP, "p1-moving")
+    store = Path(M.store_dir(pack))
+    store.mkdir()
+    event_path = store / "events.jsonl"
+    event_path.write_bytes(b"")
+    real_read = M._read_bytes
+    first_read = True
+
+    def publish_after_empty_sample(path, *args, **kwargs):
+        nonlocal first_read
+        observed = real_read(path, *args, **kwargs)
+        if Path(path) == event_path and first_read:
+            first_read = False
+            # The shipped writer publishes E and then H. Pause verification at exactly this boundary.
+            M._append_event(str(store), {"kind": "order", "oid": "first"})
+        return observed
+
+    output = []
+    with patch.object(M, "_read_bytes", publish_after_empty_sample), patch.object(M, "_out", output.append):
+        rc = M.main(["--pack", pack, "verify"])
+    check("test_p1_verify_empty_boundary: first event arrives between samples",
+          rc == 1 and len(output) == 1 and "changed" in output[0] and "LOSS" not in output[0], (rc, output))
+    check("test_p1_verify_empty_boundary: retry sees the clean first event",
+          M.verify_chain(pack) == (True, "1 events, chain intact"))
+
+    for filename in ("events.jsonl", "events.head"):
+        pack = new_pack(TMP, "p1-permission-" + filename)
+        store = Path(M.store_dir(pack))
+        store.mkdir()
+        M._append_event(str(store), {"kind": "order", "oid": "permission-control"})
+        target = store / filename
+        original_mode = stat.S_IMODE(target.stat().st_mode)
+        target.chmod(0o000)
+        try:
+            try:
+                target.read_bytes()
+            except PermissionError:
+                rc, out, err = run(["--pack", pack, "verify"], env)
+                observed = (rc, out, err)
+                ok = rc == 1 and "unavailable" in out and filename in out and not err
+            else:
+                # Privileged and Windows runners may still read mode 000. Exercise their error path explicitly.
+                def read_with_denial(path, *args, **kwargs):
+                    if Path(path) == target:
+                        raise PermissionError("fixture read denied")
+                    return real_read(path, *args, **kwargs)
+
+                with patch.object(M, "_read_bytes", read_with_denial):
+                    try:
+                        observed = M.verify_chain(pack)
+                    except OSError as exc:
+                        observed = (None, str(exc))
+                ok = observed[0] is False and "unavailable" in observed[1] and filename in observed[1]
+        finally:
+            target.chmod(original_mode)
+        check("test_p1_verify_empty_boundary: unreadable " + filename, ok, observed)
+
+
+def test_p1_verify_empty_boundary_read_only():
+    def snapshot(root):
+        return {
+            str(path.relative_to(root)): (path.lstat().st_mode, path.read_bytes() if path.is_file() else None)
+            for path in root.rglob("*")
+        }
+
+    for shape in ("absent store", "stable loss", "healthy chain"):
+        pack = new_pack(TMP, "p1-read-only-" + shape.replace(" ", "-"))
+        store = Path(M.store_dir(pack))
+        if shape != "absent store":
+            store.mkdir()
+            (store / "spool.jsonl").write_bytes(b"retained input\n")
+        if shape == "stable loss":
+            (store / "events.head").write_text("a" * 64, encoding="ascii")
+        elif shape == "healthy chain":
+            M._append_event(str(store), {"kind": "order", "oid": "healthy-control"})
+        before = snapshot(Path(pack))
+        rc, out, err = run(["--pack", pack, "verify"], sub_env(HOME))
+        check("test_p1_verify_empty_boundary_read_only: " + shape + " result",
+              rc == (1 if shape == "stable loss" else 0) and not err, (rc, out, err))
+        check("test_p1_verify_empty_boundary_read_only: " + shape + " file names, bytes and modes",
+              snapshot(Path(pack)) == before)
+
+
+def test_p1_verify_event_tail():
+    pack = new_pack(TMP, "p1-event-tail")
+    store = Path(M.store_dir(pack))
+    events, head = store / "events.jsonl", store / "events.head"
+    env = sub_env(HOME)
+    M.capture(pack, payload("Keep the first order."), env_for(), now=T0)
+    M.ingest(pack, now=T0 + 1, ledger_paths=[], seats=[])
+    original = events.read_bytes()
+    witness = head.read_bytes()
+    initial_orders = set(M.orders(pack))
+    rc, out, err = run(["--pack", pack, "verify"], env)
+    check("P1-tail: healthy emitted row verifies", len(initial_orders) == 1 and original.endswith(b"\n")
+          and (rc, out, err) == (0, "1 events, chain intact\n", ""), (rc, out, err))
+
+    incomplete = original[:-1]
+    events.write_bytes(incomplete)
+    rc, out, err = run(["--pack", pack, "verify"], env)
+    check("P1-tail: stable missing LF is damaged", rc == 1 and "missing terminating LF" in out and not err, (rc, out, err))
+    check("P1-tail: verifier did not repair either file", events.read_bytes() == incomplete and head.read_bytes() == witness)
+
+    real_read = M._read_bytes
+
+    def finish_after_sample(path, *args, **kwargs):
+        sampled = real_read(path, *args, **kwargs)
+        if Path(path) == events and sampled[0] == incomplete:
+            with events.open("ab") as writer:
+                writer.write(b"\n")
+        return sampled
+
+    with patch.object(M, "_read_bytes", finish_after_sample):
+        ok, why = M.verify_chain(pack)
+    check("P1-tail: LF arrives between samples", not ok and "retry" in why and "damaged" not in why, (ok, why))
+    check("P1-tail: completed row verifies on retry", M.verify_chain(pack) == (True, "1 events, chain intact"))
+
+    # A separate writer acts on the torn fixture, never the verifier.
+    events.write_bytes(incomplete)
+    M.capture(pack, payload("Keep a second separate order."), env_for(), now=T0 + 2)
+    result = M.ingest(pack, now=T0 + 3, ledger_paths=[], seats=[])
+    joined = events.read_bytes()
+    check("P1-tail: next real append joins both records and hides both orders",
+          result["state"] == "ok" and result["orders"] == 1 and joined.startswith(incomplete + b"{")
+          and len(joined.splitlines()) == 1 and len(list((store / "orders").glob("*.json"))) == 2
+          and not M.orders(pack), result)
+
+    for value in ([], None, "text", True, 7):
+        events.write_bytes(json.dumps(value).encode("ascii") + b"\n")
+        rc, out, err = run(["--pack", pack, "verify"], env)
+        check("P1-tail: non-object event " + type(value).__name__,
+              rc == 1 and "event 1" in out and "not a JSON object" in out and not err, (rc, out, err))
+
+
+def test_p1_verify_head_publication():
+    pack = new_pack(TMP, "p1-head-publication")
+    store = Path(M.store_dir(pack))
+    store.mkdir()
+    M._append_event(str(store), {"kind": "order", "oid": "first"})
+    head = store / "events.head"
+    prior_head = head.read_bytes()
+    real_read, real_replace = M._read_bytes, M._write_atomic
+    observations = []
+
+    def check_before_head_replace(path, new_head):
+        # An unchanged mismatch has no positive proof of a concurrent writer.
+        observations.append(M.verify_chain(pack))
+
+        def publish_after_head_sample(read_path, *args, **kwargs):
+            sampled = real_read(read_path, *args, **kwargs)
+            if Path(read_path) == head and sampled[0] == prior_head:
+                real_replace(path, new_head)
+            return sampled
+
+        with patch.object(M, "_read_bytes", publish_after_head_sample):
+            observations.append(M.verify_chain(pack))
+
+    with patch.object(M, "_write_atomic", check_before_head_replace):
+        M._append_event(str(store), {"kind": "order", "oid": "second"})
+    stable, moving = observations
+    check("P1-head: unchanged mismatch retains the mismatch result",
+          stable[0] is False and "rewritten or cut" in stable[1], stable)
+    check("P1-head: head replacement between samples asks for retry",
+          moving[0] is False and "retry" in moving[1] and "rewritten or cut" not in moving[1], moving)
+    check("P1-head: settled two-record chain verifies", M.verify_chain(pack) == (True, "2 events, chain intact"))
+
+
+def test_p1_verify_short_append():
+    env = sub_env(HOME)
+    real_write = os.write
+
+    def snapshot(store):
+        return {path.name: (path.lstat().st_mode, path.read_bytes()) for path in store.iterdir()}
+
+    for existing in (0, 1):
+        pack = new_pack(TMP, "p1-short-append-%d" % existing)
+        store = Path(M.store_dir(pack))
+        store.mkdir()
+        if existing:
+            M._append_event(str(store), {"kind": "order", "oid": "earlier"})
+        prior = snapshot(store)
+        prefix = prior.get("events.jsonl", (None, b""))[1]
+        writes, observations = [], []
+
+        def leave_lf_for_second_write(fd, data):
+            if not writes and len(data) > 1 and data[-1] == 10:
+                writes.append((fd, bytes(data[:-1])))
+                return real_write(fd, data[:-1])
+            if writes and fd == writes[0][0] and bytes(data) == b"\n":
+                # The actual append loop has received the short return. Pause before it writes the remaining LF.
+                before = snapshot(store)
+                result = run(["--pack", pack, "verify"], env)
+                observations.append((before, result, snapshot(store)))
+            return real_write(fd, data)
+
+        with patch.object(M.os, "write", leave_lf_for_second_write):
+            M._append_event(str(store), {"kind": "order", "oid": "new"})
+
+        label = "P1-short-write: append %d " % (existing + 1)
+        before, result, after = observations[0] if len(observations) == 1 else ({}, (None, "", ""), {})
+        rc, out, err = result
+        check(label + "paused with old head and missing LF",
+              len(observations) == 1 and len(writes) == 1
+              and before["events.jsonl"][1] == prefix + writes[0][1]
+              and not before["events.jsonl"][1].endswith(b"\n")
+              and before.get("events.head") == prior.get("events.head"))
+        check(label + "asks for retry without damage", rc == 1 and "retry" in out and "damaged" not in out and not err,
+              result)
+        check(label + "preserves names, bytes and modes", bool(before) and before == after)
+        check(label + "verifies after LF and head publish",
+              run(["--pack", pack, "verify"], env) == (0, "%d events, chain intact\n" % (existing + 1), ""))
+
+
+def test_p1_verify_incomplete_tail_head():
+    pack = new_pack(TMP, "p1-incomplete-tail-head")
+    store = Path(M.store_dir(pack))
+    store.mkdir()
+    events, head = store / "events.jsonl", store / "events.head"
+    env = sub_env(HOME)
+    M._append_event(str(store), {"kind": "order", "oid": "prior"})
+    first_row = events.read_bytes()
+    M._append_event(str(store), {"kind": "order", "oid": "new"})
+    crlf_tail = events.read_bytes()[len(first_row):-1] + b"\r"
+
+    for label, tail, terminator, expected_rc, diagnostic in (
+        ("complete CRLF", crlf_tail, b"\n", 0, "chain intact"),
+        ("head-covered CRLF missing LF", crlf_tail, b"", 1, "damaged"),
+        ("head-covered truncated UTF-8", b'{"oid":"\xe2\x82', b"", 1, "damaged"),
+    ):
+        events.write_bytes(first_row + tail + terminator)
+        head.write_bytes(hashlib.sha256(tail).hexdigest().encode("ascii"))
+        rc, out, err = run(["--pack", pack, "verify"], env)
+        check("P1-incomplete-head: " + label, rc == expected_rc and diagnostic in out and not err, (rc, out, err))
+
+    events.write_bytes(first_row + crlf_tail)
+    matching_head = hashlib.sha256(crlf_tail).hexdigest().encode("ascii")
+    unrelated_head = b"a" * 64
+    head.write_bytes(unrelated_head)
+    rc, out, err = run(["--pack", pack, "verify"], env)
+    check("P1-incomplete-head: stable unrelated digest leaves tail unconfirmed",
+          rc == 1 and "missing terminating LF" in out and "retry" in out and "damaged" not in out and not err,
+          (rc, out, err))
+
+    head.write_bytes(matching_head)
+    real_read = M._read_bytes
+
+    def move_head_after_sample(path, *args, **kwargs):
+        sampled = real_read(path, *args, **kwargs)
+        if Path(path) == head and sampled[0] == matching_head:
+            head.write_bytes(unrelated_head)
+        return sampled
+
+    with patch.object(M, "_read_bytes", move_head_after_sample):
+        observed = M.verify_chain(pack)
+    check("P1-incomplete-head: head moves while events are unchanged",
+          observed == (False, "ledger boundary changed during verify; retry"), observed)
+
+    def refuse_head_read(path, *args, **kwargs):
+        if Path(path) == head:
+            raise PermissionError("fixture read denied")
+        return real_read(path, *args, **kwargs)
+
+    with patch.object(M, "_read_bytes", refuse_head_read):
+        observed = M.verify_chain(pack)
+    check("P1-incomplete-head: unreadable head stays unavailable",
+          observed[0] is False and "events.head unavailable" in observed[1], observed)
+
+
+test_p1_verify_empty_boundary()
+test_p1_verify_empty_boundary_read_only()
+test_p1_verify_event_tail()
+test_p1_verify_head_publication()
+test_p1_verify_short_append()
+test_p1_verify_incomplete_tail_head()
 
 # ---------------------------------------------------------------------------------------------------------- G check (Q2)
 P6 = new_pack(TMP, "pack-dept-dept-4")
