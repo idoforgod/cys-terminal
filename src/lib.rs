@@ -17,6 +17,8 @@ pub mod claude_tui;
 pub mod claude_autostart;
 pub mod claude_launch;
 pub mod path_repair;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod cli_path_bridge;
 pub mod autostart_run;
 pub mod factory_reset;
 /// 앱 번들 완본 검증 + 원자 교체 계약(ATOMIC-1) — 2026-08-01 "손상되었기 때문에 열 수 없습니다" 사고의
