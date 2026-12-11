@@ -7,6 +7,11 @@ import json
 import os
 from pathlib import Path
 import re
+import sys
+
+_SELF_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SELF_DIR not in sys.path:
+    sys.path.append(_SELF_DIR)
 
 from javis_census_io import (EvidenceError, HeldDirectory, MAX_INPUT, digest, identity,
                              observe_error, parse_json, report, stamp)

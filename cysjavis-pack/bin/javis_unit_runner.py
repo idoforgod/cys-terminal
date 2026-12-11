@@ -4,9 +4,15 @@
 import argparse
 from contextlib import nullcontext
 import json
+import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
+
+_SELF_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SELF_DIR not in sys.path:
+    sys.path.append(_SELF_DIR)
 
 from javis_census_io import (EvidenceError, EvidenceOutput, digest, observe_error, parse_json,
                              python_sandbox, read_file, report)

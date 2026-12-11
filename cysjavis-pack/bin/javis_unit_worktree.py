@@ -12,6 +12,10 @@ import stat
 import subprocess
 import sys
 
+_SELF_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SELF_DIR not in sys.path:
+    sys.path.append(_SELF_DIR)
+
 from javis_census_io import (EvidenceError, HeldDirectory, MAX_INPUT, capture_git, commit_id,
                              git_environment, git_text, identity, observe_error, path_parts,
                              read_fd, report, stamp)

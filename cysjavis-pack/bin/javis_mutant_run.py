@@ -8,7 +8,12 @@ from pathlib import Path
 import re
 import secrets
 import subprocess
+import sys
 import tempfile
+
+_SELF_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SELF_DIR not in sys.path:
+    sys.path.append(_SELF_DIR)
 
 from javis_census_io import (EvidenceError, HeldDirectory, commit_id, digest, git, git_text,
                              identity, observe_error, parse_json, path_parts, python_sandbox, read_file, report)

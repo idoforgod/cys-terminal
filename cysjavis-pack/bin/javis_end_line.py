@@ -8,6 +8,11 @@ import os
 from pathlib import Path
 import stat
 import subprocess
+import sys
+
+_SELF_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SELF_DIR not in sys.path:
+    sys.path.append(_SELF_DIR)
 
 from javis_census_io import EvidenceError, HeldDirectory, commit_id, digest, git, git_text, observe_error, stamp, read_file
 

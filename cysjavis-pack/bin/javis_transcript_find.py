@@ -2,7 +2,13 @@
 """Find marker rows in one supplied transcript extent and observe separately pinned attribution."""
 
 import argparse
+import os
 import re
+import sys
+
+_SELF_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SELF_DIR not in sys.path:
+    sys.path.append(_SELF_DIR)
 
 from javis_census_io import EvidenceError, digest, identity, number, observe_error, parse_json, read_file, report
 
