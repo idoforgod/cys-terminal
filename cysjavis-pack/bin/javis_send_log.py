@@ -9,7 +9,7 @@ from javis_census_io import EvidenceError, digest, number, observe_error, parse_
 
 
 def timestamp(value):
-    return type(value) in (int, float) and math.isfinite(value) and 0 < value < 10**11
+    return type(value) in (int, float) and 0 < value < 10**11 and math.isfinite(value)
 
 
 def inspect(args):
@@ -42,6 +42,11 @@ def inspect(args):
                 or type(row.get("v")) is not int or row["v"] != 1
                 or not number(row.get("queue_seq"), 0, 2**64 - 1)):
             conflicts += 1
+        elif (origin == "queue" and not timestamp(row.get("ts_epoch"))
+              or origin == "queue_receipt" and (
+                  not timestamp(row.get("recorded_at")) or not timestamp(row.get("delivered_at"))
+                  or not timestamp(row.get("ts_epoch")))):
+            malformed += 1
         elif (origin == "queue" and row.get(body_key) == args.body_sha256
               and timestamp(row.get("ts_epoch")) and row.get("delivered_at") is None):
             intents.append((row["queue_seq"], row["ts_epoch"]))
