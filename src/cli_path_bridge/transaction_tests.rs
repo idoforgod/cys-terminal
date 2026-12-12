@@ -121,6 +121,25 @@ fn adopting_the_current_link_never_unlinks_or_replaces_the_existing_inode() {
         Outcome::AdoptedUnchanged
     );
     assert_eq!(symlink_identity(&rig.link()), original);
+    assert_eq!(fs::read_dir(&rig.state).unwrap().count(), 0);
+}
+
+#[test]
+fn removing_the_live_link_keeps_its_inode_pinned_during_the_receipt_lifetime() {
+    let rig = Fixture::new();
+    let receipt = apply(&rig.plan(), &rig.state, "generation-1").unwrap();
+    let installed = symlink_identity(&rig.link());
+    fs::remove_file(rig.link()).unwrap();
+    let held = rig
+        .state
+        .join("generation-generation-1")
+        .join("installed-anchor");
+    assert_eq!(symlink_identity(&held), installed);
+    symlink(&rig.current, rig.link()).unwrap();
+    let later = symlink_identity(&rig.link());
+    assert_ne!(later.1, installed.1);
+    assert!(undo(&rig.state, &receipt).is_err());
+    assert_eq!(symlink_identity(&rig.link()), later);
 }
 
 #[test]
