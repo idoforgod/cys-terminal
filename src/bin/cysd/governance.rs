@@ -21540,13 +21540,14 @@ mod tests {
                 }
                 let marker = "›";
                 quiet_since(&s, 10);
-                let obs = observe_prompt(&s, &[marker.to_string()]);
+                let obs = super::observe_prompt(&s, &[marker.to_string()]);
                 assert_eq!(obs.after_cursor_dim, Some(true));
-                assert!(!maybe_reset_stale_pending_input(&daemon, &s, &obs, 1, marker, Some(A3821_PLACEHOLDER)));
+                assert!(!super::maybe_reset_stale_pending_input(&daemon, &s, &obs, 1, marker, Some(A3821_PLACEHOLDER)));
                 if let Some(stamp) = s.pending_input_stale.lock().unwrap().as_mut() {
                     stamp.2 -= std::time::Duration::from_secs(10);
                 }
-                let result = maybe_reset_stale_pending_input(&daemon, &s, &obs, 1, marker, Some(A3821_PLACEHOLDER));
+                let writes = s.inject_track.wrote();
+                let result = super::maybe_reset_stale_pending_input(&daemon, &s, &obs, 1, marker, Some(A3821_PLACEHOLDER));
                 let after = e0_read(&daemon, &s, true);
                 let expect_reset = cfg!(target_os = "macos");
                 assert_eq!(result, expect_reset, "{after}");
@@ -21555,9 +21556,16 @@ mod tests {
                 assert_eq!(after["composer"]["human_bytes"], json!(expected_bytes));
                 assert_eq!(after["text"], before["text"]);
                 assert_eq!(after["composer"]["output_gen"], before["composer"]["output_gen"]);
+                assert_eq!(s.inject_track.wrote(), writes, "reset issued a PTY injection");
                 assert_eq!(s.pending_queue.lock().unwrap().len(), usize::from(queued));
                 assert_eq!(emptydraft_resets(&daemon), usize::from(expect_reset));
             });
+            let expect_allow = cfg!(target_os = "macos");
+            assert_eq!(super::draft_gate(&daemon, &s, DirectSendKind::CancelKey).is_none(), expect_allow);
+            assert_eq!(super::draft_gate_cycle_clear(&daemon, &s).is_none(), expect_allow);
+            if queued {
+                assert_eq!(wp5_force(&daemon, &s, None, false).is_ok(), expect_allow);
+            }
         }
     }
 
@@ -21598,9 +21606,9 @@ mod tests {
                     DirectSendKind::ClearFirst,
                     DirectSendKind::CancelKey,
                 ] {
-                    assert!(matches!(draft_gate(&daemon, &s, kind), Some(DraftGateDenied::HumanDraft { .. })), "{label}");
+                    assert!(matches!(super::draft_gate(&daemon, &s, kind), Some(DraftGateDenied::HumanDraft { .. })), "{label}");
                 }
-                assert!(matches!(draft_gate_cycle_clear(&daemon, &s), Some(DraftGateDenied::HumanDraft { .. })), "{label}");
+                assert!(matches!(super::draft_gate_cycle_clear(&daemon, &s), Some(DraftGateDenied::HumanDraft { .. })), "{label}");
                 let after = e0_read(&daemon, &s, true);
                 assert_eq!(after["text"], before["text"]);
                 assert_eq!(after["composer"]["input_gen"], before["composer"]["input_gen"]);
@@ -21620,7 +21628,7 @@ mod tests {
         }
         let state = s.apply_pending_input(b"focus draft", InputOrigin::Human);
         assert_eq!((state.count, state.human), (11, 11));
-        assert!(matches!(draft_gate(&daemon, &s, DirectSendKind::CancelKey),
+        assert!(matches!(super::draft_gate(&daemon, &s, DirectSendKind::CancelKey),
                          Some(DraftGateDenied::HumanDraft { bytes: 11 })));
     }
 
