@@ -292,3 +292,58 @@ fn receipt_undo_chain_keeps_exact_earliest_preimage() {
     assert!(ledger.undo_change("again".into()).is_none());
     assert!(ledger.record(Event::Claim { run: "one".into() }).is_err());
 }
+
+#[test]
+fn legacy_receipt_prefix_cannot_hide_a_complete_invalid_record() {
+    let sid = "fixture-user";
+    let known = |event| {
+        serde_json::to_string(&Record {
+            schema: 1,
+            sid: sid.into(),
+            value: SUBJECT.into(),
+            event,
+        })
+        .unwrap()
+    };
+    let committed = known(Event::Applied);
+    for length in 0..committed.len() {
+        assert!(
+            receipt_event(&committed[..length], sid).unwrap().is_none(),
+            "truncated terminal receipt at byte {length}"
+        );
+    }
+    assert!(matches!(
+        receipt_event(&committed, sid).unwrap(),
+        Some(Event::Applied)
+    ));
+    assert!(receipt_event(&committed, "other-user").is_err());
+    assert!(receipt_event("{}", sid).is_err());
+    assert!(receipt_event(&format!("{committed}junk"), sid).is_err());
+}
+
+#[test]
+fn legacy_partial_completion_preserves_the_pending_preimage() {
+    let sid = "fixture-user";
+    let before = Some(raw(EXPAND_SZ, "; ; "));
+    let after = plan_append(&before, &[r"C:\Cys"]).unwrap();
+    let run = "install".to_owned();
+    let change = Change {
+        operation: Operation::Append,
+        run: run.clone(),
+        before: before.clone(),
+        after: after.clone(),
+    };
+    let mut ledger = Ledger::default();
+    ledger.record(Event::Claim { run }).unwrap();
+    ledger.record(Event::Intent { change }).unwrap();
+    assert!(receipt_event(r#"{"schema":1,"sid":"fixture-user","#, sid)
+        .unwrap()
+        .is_none());
+    assert_eq!(ledger.pending.as_ref().unwrap().after, after);
+
+    ledger.record(Event::Applied).unwrap();
+    assert!(receipt_event("", sid).unwrap().is_none());
+    let undo = ledger.undo_change("undo".into()).unwrap();
+    assert_eq!(undo.before, after);
+    assert_eq!(undo.after, before);
+}
