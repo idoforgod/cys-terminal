@@ -1,6 +1,7 @@
 use super::*;
+use std::collections::hash_map::RandomState;
 use std::fs::OpenOptions;
-use std::hash::{BuildHasher, Hasher, RandomState};
+use std::hash::{BuildHasher, Hasher};
 use std::io::{Read, Write};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 
@@ -236,7 +237,12 @@ impl StateStore {
             }
             // Temporary names confer no authority. Do not follow or read
             // them, even if they look like complete receipts.
-            if item.path().extension().is_some_and(|kind| kind == "tmp") {
+            if item
+                .path()
+                .extension()
+                .and_then(|kind| kind.to_str())
+                .is_some_and(|kind| kind.eq_ignore_ascii_case("tmp"))
+            {
                 staged_count += 1;
                 continue;
             }

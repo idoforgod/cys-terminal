@@ -321,11 +321,8 @@ fn native_receipt_restart_uses_intent_after_interrupted_applied() {
     for (tag, final_junk, temp) in [
         ("before-write", None, Some(&b""[..])),
         ("mid-write", None, Some(&b"{\"schema\":1,"[..])),
-        (
-            "after-sync",
-            None,
-            Some(&b"{\"schema\":1,\"event\":{\"event\":\"applied\"}}"[..]),
-        ),
+        ("after-sync", None, None),
+        ("foreign-stage", None, None),
         ("legacy-empty-final", Some(&b""[..]), None),
         ("legacy-truncated-final", Some(&b"{\"schema\":1,"[..]), None),
         ("complete-final", None, None),
@@ -365,6 +362,21 @@ fn native_receipt_restart_uses_intent_after_interrupted_applied() {
         if let Some(bytes) = temp {
             fs::write(folder.join(format!("{next:06}.0.tmp")), bytes).unwrap();
         }
+        if matches!(tag, "after-sync" | "foreign-stage") {
+            let (sid, suffix) = if tag == "foreign-stage" {
+                ("foreign", "TMP")
+            } else {
+                (user.sid.as_str(), "tmp")
+            };
+            let complete = serde_json::to_vec(&Record {
+                schema: 1,
+                sid: sid.into(),
+                value: SUBJECT.into(),
+                event: Event::Applied,
+            })
+            .unwrap();
+            fs::write(folder.join(format!("{next:06}.0.{suffix}")), complete).unwrap();
+        }
         if let Some(bytes) = final_junk {
             fs::write(folder.join(format!("{next:06}.json")), bytes).unwrap();
         }
@@ -393,26 +405,36 @@ fn native_receipt_restart_uses_intent_after_interrupted_applied() {
         );
         assert_eq!(txn.key.read().unwrap(), before);
         drop(txn);
-        // The old partial file remains in place. A new repair can follow
-        // the recovered and then-closed prior generation.
-        let mut later = StateStore::open(&user).unwrap();
-        assert!(later.ledger.active.is_empty());
-        later
-            .record(Event::Claim {
+
+        // Reopen again and run a second checked write with the old partial
+        // receipt still on disk. This reaches the actual registry setter.
+        let mut raw = null_mut();
+        win(unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                fixture.name.as_ptr(),
+                0,
+                KEY_QUERY_VALUE | KEY_SET_VALUE,
+                &mut raw,
+            )
+        })
+        .unwrap();
+        let mut later = Transaction {
+            key: Key(raw),
+            store: StateStore::open(&user).unwrap(),
+        };
+        assert!(later.store.ledger.active.is_empty());
+        assert!(later.claim("later").unwrap());
+        assert!(matches!(
+            later.change(Change {
+                operation: Operation::Append,
                 run: "later".into(),
-            })
-            .unwrap();
-        later
-            .record(Event::Intent {
-                change: Change {
-                    operation: Operation::Append,
-                    run: "later".into(),
-                    before: before.clone(),
-                    after,
-                },
-            })
-            .unwrap();
-        assert!(later.ledger.pending.is_some());
+                before: before.clone(),
+                after: after.clone(),
+            }),
+            WindowsPathResult::Changed { .. }
+        ));
+        assert_eq!(later.key.read().unwrap(), after);
         drop(later);
         fs::remove_dir_all(local).unwrap();
     }
