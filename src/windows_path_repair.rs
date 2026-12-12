@@ -314,6 +314,34 @@ impl Ledger {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Record {
+    schema: u32,
+    sid: String,
+    value: String,
+    event: Event,
+}
+
+const SUBJECT: &str = r"HKCU\Environment\Path";
+
+// A legitimate event can only enter the ledger after subject validation.
+// A syntactically incomplete legacy record has no effect on the replay.
+fn receipt_event(text: &str, sid: &str) -> io::Result<Option<Event>> {
+    let record: Record = match serde_json::from_str(text) {
+        Ok(record) => record,
+        Err(error) if error.is_eof() => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if record.schema != 1 || record.sid != sid || record.value != SUBJECT {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the Windows PATH receipt belongs to a different subject",
+        ));
+    }
+    Ok(Some(record.event))
+}
+
 #[cfg(windows)]
 mod native;
 #[cfg(windows)]

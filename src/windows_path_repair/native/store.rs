@@ -1,6 +1,6 @@
 use super::*;
-use serde::{Deserialize, Serialize};
 use std::fs::OpenOptions;
+use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io::{Read, Write};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 
@@ -163,17 +163,6 @@ fn check_security(file: &File, sid: &str) -> io::Result<()> {
     Ok(())
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Record {
-    schema: u32,
-    sid: String,
-    value: String,
-    event: Event,
-}
-
-const SUBJECT: &str = r"HKCU\Environment\Path";
-
 pub(super) struct StateStore {
     root: PathBuf,
     sid: String,
@@ -196,6 +185,7 @@ impl StateStore {
         let held = checked_kind(
             OpenOptions::new()
                 .read(true)
+                .write(true)
                 .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
                 .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
                 .open(&root)?,
@@ -237,9 +227,17 @@ impl StateStore {
 
     fn load(&mut self) -> io::Result<()> {
         let mut records = Vec::new();
+        let mut staged_count = 0;
+        let mut partial_count = 0;
         for item in fs::read_dir(&self.root)? {
             let item = item?;
             if item.file_name() == "lock" {
+                continue;
+            }
+            // Temporary names confer no authority. Do not follow or read
+            // them, even if they look like complete receipts.
+            if item.path().extension().is_some_and(|kind| kind == "tmp") {
+                staged_count += 1;
                 continue;
             }
             if records.len() == MAX_RECEIPTS {
@@ -256,17 +254,20 @@ impl StateStore {
             let file = input_file(&path)?;
             check_security(&file, &self.sid)?;
             let text = read_text(file, MAX_RECEIPT_BYTES)?;
-            let record: Record = serde_json::from_str(&text)?;
-            if record.schema != 1 || record.sid != self.sid || record.value != SUBJECT {
-                return Err(error(
-                    "the Windows PATH receipt belongs to a different subject",
-                ));
-            }
-            if matches!(&record.event, Event::Intent { .. }) {
+            // Reserve even a torn legacy filename. The intact intent
+            // stays pending and recovery appends its decision after that name.
+            self.sequence = sequence;
+            let Some(event) = receipt_event(&text, &self.sid)? else {
+                partial_count += 1;
+                continue;
+            };
+            if matches!(&event, Event::Intent { .. }) {
                 self.backup = Some(path);
             }
-            self.ledger.record(record.event)?;
-            self.sequence = sequence;
+            self.ledger.record(event)?;
+        }
+        if staged_count != 0 || partial_count != 0 {
+            eprintln!("Cys PATH recovery ignored {staged_count} staging file(s) and {partial_count} incomplete legacy receipt(s); the files were retained.");
         }
         Ok(())
     }
@@ -279,12 +280,34 @@ impl StateStore {
             .to_string()
     }
 
+    fn publish_receipt(&self, staged: &str, final_name: &str) -> io::Result<()> {
+        // The shared no-replace move uses MoveFileExW with WRITE_THROUGH
+        // on Windows. Both names are in the held private directory.
+        crate::pack::beneath_move_no_replace(&self.root, staged, final_name)?;
+        let parent = self
+            ._directories
+            .last()
+            .ok_or_else(|| error("missing held receipt directory"))?;
+        match parent.sync_all() {
+            // Directory flush is not supported on every Windows filesystem.
+            // Keep the write-through move mandatory and report that limit.
+            Err(err) if matches!(err.raw_os_error(), Some(1 | 5 | 6 | 50 | 87)) => {
+                eprintln!("Cys PATH receipt used a write-through move; the directory flush was unavailable.");
+                Ok(())
+            }
+            result => result,
+        }
+    }
+
     pub(super) fn record(&mut self, event: Event) -> io::Result<()> {
         let sequence = self.sequence + 1;
         if sequence > MAX_RECEIPTS {
             return Err(error("the Windows PATH receipt history is full"));
         }
-        let path = self.file(sequence);
+        let final_name = format!("{sequence:06}.json");
+        let nonce = RandomState::new().build_hasher().finish();
+        let staged_name = format!("{sequence:06}.{nonce:016x}.tmp");
+        let staged = self.root.join(&staged_name);
         let is_backup = matches!(event, Event::Intent { .. });
         let body = serde_json::to_string(&Record {
             schema: 1,
@@ -299,23 +322,24 @@ impl StateStore {
                 .create_new(true)
                 .share_mode(FILE_SHARE_READ)
                 .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-                .open(&path)?,
+                .open(&staged)?,
             false,
         )?;
         check_security(&file, &self.sid)?;
         file.write_all(body.as_bytes())?;
         file.sync_all()?;
         drop(file);
-        let verified = input_file(&path)?;
+        let verified = input_file(&staged)?;
         check_security(&verified, &self.sid)?;
         if read_text(verified, MAX_RECEIPT_BYTES)? != body {
             return Err(error("the Windows PATH receipt could not be verified"));
         }
-        self.ledger
-            .record(serde_json::from_str::<Record>(&body)?.event)?;
+        let event = serde_json::from_str::<Record>(&body)?.event;
+        self.publish_receipt(&staged_name, &final_name)?;
+        self.ledger.record(event)?;
         self.sequence = sequence;
         if is_backup {
-            self.backup = Some(path);
+            self.backup = Some(self.file(sequence));
         }
         Ok(())
     }
