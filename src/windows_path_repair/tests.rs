@@ -208,3 +208,87 @@ fn vendor_type_correction_preserves_raw_bytes() {
         Err(Problem::Malformed)
     );
 }
+
+fn bind(ledger: &mut Ledger, run: &str) {
+    ledger.record(Event::Claim { run: run.into() }).unwrap();
+}
+
+#[test]
+fn receipt_requires_claim_and_pending_receipt_blocks_new_claims() {
+    let mut ledger = Ledger::default();
+    let change = Change {
+        run: "install".into(),
+        operation: Operation::Append,
+        before: None,
+        after: Some(raw(SZ, r"C:\Cys")),
+    };
+    assert!(ledger
+        .record(Event::Intent {
+            change: change.clone()
+        })
+        .is_err());
+    bind(&mut ledger, "install");
+    ledger.record(Event::Intent { change }).unwrap();
+    assert!(ledger
+        .record(Event::Claim {
+            run: "second".into()
+        })
+        .is_err());
+    ledger.record(Event::Applied).unwrap();
+    assert!(ledger
+        .record(Event::Claim {
+            run: "install".into()
+        })
+        .is_err());
+}
+
+#[test]
+fn receipt_undo_chain_keeps_exact_earliest_preimage() {
+    let mut ledger = Ledger::default();
+    let original = Some(raw(EXPAND_SZ, "; ; "));
+    let first = plan_append(&original, &[r"C:\Cys"]).unwrap();
+    let second = plan_append(&first, &[r"C:\Agent"]).unwrap();
+
+    bind(&mut ledger, "one");
+    ledger
+        .record(Event::Intent {
+            change: Change {
+                run: "one".into(),
+                operation: Operation::Append,
+                before: original.clone(),
+                after: first.clone(),
+            },
+        })
+        .unwrap();
+    ledger.record(Event::Applied).unwrap();
+    bind(&mut ledger, "two");
+    let broken = Change {
+        run: "two".into(),
+        operation: Operation::Append,
+        before: original.clone(),
+        after: second.clone(),
+    };
+    assert!(ledger.record(Event::Intent { change: broken }).is_err());
+    ledger
+        .record(Event::Intent {
+            change: Change {
+                run: "two".into(),
+                operation: Operation::Append,
+                before: first,
+                after: second.clone(),
+            },
+        })
+        .unwrap();
+    ledger.record(Event::Applied).unwrap();
+
+    bind(&mut ledger, "undo");
+    let undo = ledger.undo_change("undo".into()).unwrap();
+    assert_eq!(
+        (undo.before.clone(), undo.after.clone()),
+        (second, original)
+    );
+    ledger.record(Event::Intent { change: undo }).unwrap();
+    ledger.record(Event::Applied).unwrap();
+    assert!(ledger.undo_change("again".into()).is_none());
+    assert!(ledger.record(Event::Claim { run: "one".into() }).is_err());
+}

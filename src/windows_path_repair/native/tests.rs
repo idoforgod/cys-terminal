@@ -134,3 +134,112 @@ fn native_query_only_handle_refuses_registry_write() {
     );
     assert_eq!(fixture.key.read().unwrap(), before);
 }
+
+const CHILD_KEY: &str = "CYS_TEST_WINDOWS_PATH_FIXTURE_KEY";
+
+#[test]
+fn windows_path_native_test_writer_child() {
+    let Ok(name) = std::env::var(CHILD_KEY) else {
+        return;
+    };
+    let token = name
+        .strip_prefix(r"Software\CysPathRepairFixture-")
+        .and_then(|suffix| suffix.strip_suffix("-interleave"))
+        .unwrap();
+    assert!(token.bytes().all(|byte| byte.is_ascii_digit()));
+    let mut raw = null_mut();
+    win(unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            wide(name).as_ptr(),
+            0,
+            KEY_SET_VALUE,
+            &mut raw,
+        )
+    })
+    .unwrap();
+    Key(raw).write(&fixture_path(SZ, "external")).unwrap();
+}
+
+fn competing_process(key: &[u16]) {
+    let name = String::from_utf16(&key[..key.len() - 1]).unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "windows_path_repair::native::tests::windows_path_native_test_writer_child",
+            "--nocapture",
+        ])
+        .env(CHILD_KEY, name)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "native second writer: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+}
+
+#[test]
+fn native_two_process_drift_barriers() {
+    struct Probe<'a> {
+        key: &'a mut Key,
+        name: &'a [u16],
+        during_set: bool,
+        after_set: bool,
+    }
+
+    impl Registry for Probe<'_> {
+        fn read(&mut self) -> io::Result<Image> {
+            self.key.read()
+        }
+        fn write(&mut self, desired: &Image) -> io::Result<()> {
+            if self.during_set {
+                competing_process(self.name);
+            }
+            let result = self.key.write(desired);
+            if self.after_set {
+                competing_process(self.name);
+            }
+            result
+        }
+    }
+
+    let mut fixture = RegistryFixture::new("interleave");
+    let original = fixture_path(SZ, "original");
+    let external = fixture_path(SZ, "external");
+    let chosen = fixture_path(SZ, "original;C:\\Cys");
+    fixture.key.write(&original).unwrap();
+    competing_process(&fixture.name);
+    assert_eq!(
+        compare_write(&mut fixture.key, &original, &chosen),
+        WriteResult::Drift
+    );
+    assert_eq!(fixture.key.read().unwrap(), external);
+
+    fixture.key.write(&original).unwrap();
+    let mut probe = Probe {
+        key: &mut fixture.key,
+        name: &fixture.name,
+        during_set: true,
+        after_set: false,
+    };
+    assert_eq!(
+        compare_write(&mut probe, &original, &chosen),
+        WriteResult::Verified
+    );
+    assert_eq!(
+        probe.key.read().unwrap(),
+        chosen,
+        "open last-query/set race"
+    );
+
+    probe.key.write(&original).unwrap();
+    probe.during_set = false;
+    probe.after_set = true;
+    assert_eq!(
+        compare_write(&mut probe, &original, &chosen),
+        WriteResult::Unknown
+    );
+    assert_eq!(probe.key.read().unwrap(), external);
+}
