@@ -101,9 +101,46 @@ on run
 		end if
 	end try
 
-	-- ── 완료 · 실행 ──
-	display dialog "설치가 완료되었습니다." & return & dest & return & return & "지금 실행하시겠습니까?" buttons {"닫기", "실행"} default button "실행"
-	if button returned of result is "실행" then
-		do shell script "open " & quoted form of dest
+	-- PATH setup runs after the verified app install. The user's unprivileged
+	-- route goes first. A conflict is not permission to try a protected name.
+	set installedCys to quoted form of (dest & "/Contents/MacOS/cys")
+	set repairNotice to {"", "", "터미널 명령 설정을 확인하지 못했습니다. 설치 위치는 참고용입니다."}
+	try
+		set repairNotice to my splitPathNotice(do shell script installedCys & " path-repair install --installer-notice")
+	end try
+	if item 1 of repairNotice is "no-eligible-directory" then
+		try
+			display dialog "터미널에서 cys 명령을 사용할 수 있게 시스템 경로에 연결할까요?" buttons {"건너뛰기", "연결"} default button "건너뛰기"
+			if button returned of result is "연결" then
+				set repairNotice to my splitPathNotice(do shell script (shcmd & " path-repair") with administrator privileges)
+			end if
+		end try
 	end if
+	set noticeId to item 2 of repairNotice
+	set noticeText to item 3 of repairNotice
+	if noticeId is not "" then
+		try
+			if (do shell script installedCys & " path-repair display-pending " & quoted form of noticeId) is not "true" then set noticeText to ""
+		end try
+	end if
+	set summaryText to "설치가 완료되었습니다." & return & dest
+	if noticeText is not "" then set summaryText to summaryText & return & return & noticeText
+	display dialog summaryText & return & return & "지금 실행하시겠습니까?" buttons {"닫기", "실행"} default button "실행"
+	set openApp to (button returned of result is "실행")
+	if noticeId is not "" and noticeText is not "" then
+		try
+			do shell script installedCys & " path-repair ack " & quoted form of noticeId
+		end try
+	end if
+	if openApp then do shell script "open " & quoted form of dest
 end run
+
+on splitPathNotice(rawText)
+	if rawText is "" then return {"", "", ""}
+	set oldDelimiters to AppleScript's text item delimiters
+	set AppleScript's text item delimiters to tab
+	set fields to text items of rawText
+	set AppleScript's text item delimiters to oldDelimiters
+	if (count of fields) is 3 then return fields
+	return {"", "", "터미널 명령 설정을 확인하지 못했습니다. 설치 위치는 참고용입니다."}
+end splitPathNotice

@@ -36,6 +36,14 @@ struct KeptPaneNoticeArgs {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Manage the Unix installer's reversible cys command link.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    PathRepair {
+        #[arg(long, hide = true)]
+        system: bool,
+        #[command(subcommand)]
+        action: PathRepairAction,
+    },
     /// Ping the daemon
     Ping,
     /// Identify daemon + caller (uses AITERM_SURFACE_ID env when inside a surface)
@@ -3648,6 +3656,86 @@ fn initialize_lane_identity(command: &Command) {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[derive(Subcommand)]
+enum PathRepairAction {
+    /// Try the reversible installer bridge for this installed cys executable.
+    Install {
+        #[arg(long)]
+        json: bool,
+        #[arg(long, hide = true)]
+        installer_notice: bool,
+    },
+    /// Show the pending installer notice as JSON.
+    Notice,
+    /// Acknowledge the displayed installer notice.
+    #[command(hide = true)]
+    Ack { id: String },
+    #[command(hide = true)]
+    DisplayPending { id: String },
+    /// Undo the installer-owned bridge without changing any shell profile.
+    Undo,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn run_path_repair(system: bool, action: PathRepairAction) -> i32 {
+    use cys::cli_path_bridge::installer::{Installer, SearchBasis};
+    use std::io::Write;
+
+    fn platform_executable(system: bool) -> std::io::Result<std::path::PathBuf> {
+        #[cfg(target_os = "macos")]
+        if system {
+            return Ok(std::path::PathBuf::from("/Applications/cys.app/Contents/MacOS/cys"));
+        }
+        let _ = system;
+        std::env::current_exe()?.canonicalize()
+    }
+
+    let result = (|| -> std::io::Result<()> {
+        let executable = platform_executable(system)?;
+        let installer = if system {
+            Installer::protected(&executable)?
+        } else {
+            Installer::user(&cys::home_dir(), &executable)?
+        };
+        match action {
+            PathRepairAction::Install { json, installer_notice } => {
+                let search = std::env::var_os("PATH").unwrap_or_default();
+                let basis = if system { SearchBasis::StandardSystem } else { SearchBasis::InvokingShell };
+                let notice = installer.install(&search, basis)?;
+                if json {
+                    println!("{}", serde_json::to_string(&notice).map_err(std::io::Error::other)?);
+                } else if let Some(notice) = notice {
+                    if installer_notice {
+                        let id = if system && !notice.id.is_empty() { format!("p-{}", notice.id) } else { notice.id };
+                        let kind = if notice.can_request_protected { "no-eligible-directory" } else { "completed" };
+                        println!("{kind}\t{id}\t{}", notice.message.replace(['\n', '\r', '\t'], " "));
+                    } else {
+                        writeln!(std::io::stdout().lock(), "{}", notice.message)?;
+                        if !notice.id.is_empty() { installer.acknowledge(&notice.id)?; }
+                    }
+                }
+            }
+            PathRepairAction::Notice => {
+                println!("{}", serde_json::to_string(&installer.notice()?).map_err(std::io::Error::other)?);
+            }
+            PathRepairAction::Ack { id } => installer.acknowledge(&id)?,
+            PathRepairAction::DisplayPending { id } => println!("{}", installer.display_pending(&id)?),
+            PathRepairAction::Undo => {
+                println!("{}", installer.undo_message()?);
+            }
+        }
+        Ok(())
+    })();
+    match result {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("PATH repair could not verify the operation: {error}");
+            1
+        }
+    }
+}
+
 fn main() {
     // ★SEAL-1 층3: 스레드 생성 전 프로세스 env 봉인 — 이 CLI 가 띄우는 **모든** 자손
     // (`cys run -- <임의명령>`·`launch-agent` 로 뜨는 pane·팩 python 헬퍼)이 상속으로 덮인다.
@@ -3669,6 +3757,10 @@ fn main() {
         if repair_cli::is_local(cmd) {
             std::process::exit(repair_cli::run_local(cmd));
         }
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if let Command::PathRepair { system, action } = cli.command {
+        std::process::exit(run_path_repair(system, action));
     }
     initialize_lane_identity(&cli.command);
     // 순수 프로브 명령은 자동 기동 금지 — "데몬이 떠 있는가"라는 질문의 답을 바꾸면 안 된다
@@ -6374,6 +6466,8 @@ fn request_before(
 
 fn run(command: Command) -> i32 {
     let result = match command {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        Command::PathRepair { system, action } => return run_path_repair(system, action),
         Command::Repair { cmd } => return repair_cli::run(cmd),
         Command::Lanes => cys::lane::delivery_inventory(&cys::lane::state_dir())
             .map(|rows| println!("{}", json!({"ledgers": rows})))

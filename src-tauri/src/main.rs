@@ -2471,6 +2471,21 @@ fn path_shadow_note(
     }
 }
 
+#[cfg(target_os = "macos")]
+fn managed_cli_bridge() -> Result<Option<(cys::cli_path_bridge::installer::Installer, std::path::PathBuf)>, String> {
+    use cys::cli_path_bridge::installer::{protected_install_record_present, Installer};
+    let home = cys::home_dir();
+    let path = match Installer::managed_user_command(&home).map_err(|error| error.to_string())? {
+        Some(path) => path,
+        None if protected_install_record_present().map_err(|error| error.to_string())?
+            && std::fs::symlink_metadata("/usr/local/bin/cys").is_ok() => "/usr/local/bin/cys".into(),
+        None => return Ok(None),
+    };
+    let executable = std::env::current_exe().map_err(|error| error.to_string())?.with_file_name("cys");
+    let installer = Installer::user(&home, &executable).map_err(|error| error.to_string())?;
+    Ok(Some((installer, path)))
+}
+
 #[derive(serde::Serialize)]
 struct InstallCliReport {
     /// status 파생값이다 — **두 개의 진실을 만들지 않는다**. 부분 성공(그림자·측정불능)은 false.
@@ -2505,6 +2520,9 @@ async fn install_cli_to_path() -> Result<InstallCliReport, String> {
     }
     #[cfg(target_os = "macos")]
     {
+        if managed_cli_bridge()?.is_some() {
+            return Err("Cys already has an installer-managed command. Use the shell command removal action to undo it.".into());
+        }
         let target_dir = "/usr/local/bin";
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let macos_dir = exe
@@ -3124,6 +3142,19 @@ async fn uninstall_cli_from_path() -> Result<UninstallCliReport, String> {
     }
     #[cfg(target_os = "macos")]
     {
+        if let Some((installer, path)) = managed_cli_bridge()? {
+            let message = installer.undo_message().map_err(|error| error.to_string())?;
+            return Ok(UninstallCliReport {
+                ok: true,
+                removed: if std::fs::symlink_metadata(&path).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) {
+                    vec![path.display().to_string()]
+                } else {
+                    vec![]
+                },
+                skipped: vec![], skipped_reasons: vec![], skipped_benign: true,
+                restored: vec![], warnings: vec![message],
+            });
+        }
         let target_dir = "/usr/local/bin";
         let probes: Vec<LinkProbe> = ["cys", "cysd"]
             .iter()
@@ -3311,6 +3342,14 @@ async fn cli_install_status() -> Result<CliInstallStatusReport, String> {
     }
     #[cfg(target_os = "macos")]
     {
+        if let Some((_, path)) = managed_cli_bridge()? {
+            return Ok(CliInstallStatusReport {
+                platform_supported: true, installed: true, state: "partial".into(),
+                cys_link: path.display().to_string(), cysd_link,
+                notes: vec!["Cys manages this command through its reversible installer. The removal action uses the installer record.".into()],
+                backups: vec![],
+            });
+        }
         let probes: Vec<LinkProbe> = vec![probe_link(&cys_link), probe_link(&cysd_link)];
         let state = classify_cli_links(&probes);
         let mut notes: Vec<String> = probes
