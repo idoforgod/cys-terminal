@@ -150,36 +150,25 @@ fn windows_path_repair_receipt_publishes_only_verified_complete_files() {
 }
 
 #[test]
-fn windows_path_repair_rejects_capacity_before_claim_or_binding() {
+fn windows_path_repair_upgrade_rebind_is_independent_of_new_mutation_admission() {
     let native = include_str!("../src/windows_path_repair/native.rs");
-    let installer = native
-        .split_once("fn repair(user:")
-        .unwrap()
-        .1
-        .split_once("fn installed_cys(")
-        .unwrap()
-        .0;
-    let guided = native
-        .split_once("pub fn finish_guided(")
-        .unwrap()
-        .1
-        .split_once("pub fn undo(")
-        .unwrap()
-        .0;
+    let undo = native.split_once("fn undo(&mut self").unwrap().1;
     assert!(
-        matches!(
-            (installer.find(".admit_repair(generation, false)"), installer.find(".bind(generation)")),
-            (Some(admit), Some(bind)) if admit < bind
-        ),
-        "the installer binds or claims without reserving a complete append and undo"
+        !native.contains("admit_repair("),
+        "ordinal 2042 still refuses the verified upgrade before rebinding"
     );
     assert!(
-        matches!(
-            (guided.find(".admit_repair(&generation, correction.is_some())"),
-             guided.find(".bind(&generation)"), guided.find(".claim(&kind_run)")),
-            (Some(admit), Some(bind), Some(claim)) if admit < bind && bind < claim
-        ),
-        "the guided install can consume the undo reserve in the type correction"
+        undo.contains("self.bind(generation)"),
+        "installed undo cannot finish a verified upgrade interrupted before its callback"
+    );
+}
+
+#[test]
+fn windows_path_repair_uses_a_checkpoint_before_a_new_write_on_a_full_legacy_tail() {
+    let store = include_str!("../src/windows_path_repair/native/store.rs");
+    assert!(
+        store.contains("Journal::open") && store.contains("self.journal.compact"),
+        "ordinal 2046 has no checkpoint path and no fresh write tail"
     );
 }
 
