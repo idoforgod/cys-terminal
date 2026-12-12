@@ -17,6 +17,8 @@ pub mod claude_tui;
 pub mod claude_autostart;
 pub mod claude_launch;
 pub mod path_repair;
+#[cfg(any(windows, test))]
+pub mod windows_path_repair;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod cli_path_bridge;
 pub mod autostart_run;
