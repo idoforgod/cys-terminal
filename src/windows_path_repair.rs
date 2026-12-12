@@ -151,6 +151,16 @@ trait Registry {
     fn write(&mut self, desired: &Image) -> io::Result<()>;
 }
 
+// Treat an exact restoration of the owned postimage as maintenance
+// of the active repair. A change to any other image would orphan undo.
+fn active_type_restoration(active: Option<&Change>, desired: &RawPath) -> Result<bool, ()> {
+    match active {
+        None => Ok(false),
+        Some(change) if change.after.as_ref() == Some(desired) => Ok(true),
+        Some(_) => Err(()),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WriteResult {
     Verified,

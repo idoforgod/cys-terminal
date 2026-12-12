@@ -265,6 +265,13 @@ fn decode_event(body: &str, identity: &Identity, id: ReceiptId) -> io::Result<Op
     Ok(Some(record.event))
 }
 
+fn receipt_location(id: ReceiptId) -> (String, String) {
+    (
+        id.epoch.map(tail).unwrap_or_default(),
+        filename(id.ordinal, id.epoch.is_some()),
+    )
+}
+
 fn read_event(
     files: &impl ReceiptFiles,
     identity: &Identity,
@@ -398,11 +405,11 @@ impl Journal {
     }
 
     pub(super) fn backup_location(&self) -> Option<(String, String)> {
-        let id = self.backup?;
-        Some((
-            id.epoch.map(tail).unwrap_or_default(),
-            filename(id.ordinal, id.epoch.is_some()),
-        ))
+        self.backup.map(receipt_location)
+    }
+
+    pub(super) fn active_postimage_location(&self) -> Option<(String, String)> {
+        self.active.map(|(_, latest)| receipt_location(latest))
     }
 
     fn archived(&self, files: &impl ReceiptFiles, key: &Seen) -> io::Result<bool> {

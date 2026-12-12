@@ -329,6 +329,7 @@ fn native_receipt_restart_uses_intent_after_interrupted_applied() {
     ] {
         let (user, local) = receipt_profile();
         let folder = local.join("cys-path-repair");
+        let installation = fixture_installation(&user, b"restart fixture command");
         let mut fixture = RegistryFixture::new(tag);
         let mut store = StateStore::open(&user).unwrap();
         let before = if tag == "legacy-empty-final" {
@@ -399,6 +400,7 @@ fn native_receipt_restart_uses_intent_after_interrupted_applied() {
         let mut txn = Transaction {
             key: Key(raw),
             store: StateStore::open(&user).unwrap(),
+            installation: installation.clone(),
         };
         assert_eq!(
             txn.key.read().unwrap(),
@@ -437,6 +439,7 @@ fn native_receipt_restart_uses_intent_after_interrupted_applied() {
         let mut later = Transaction {
             key: Key(raw),
             store: StateStore::open(&user).unwrap(),
+            installation: installation.clone(),
         };
         assert!(later.store.journal.ledger.active.is_empty());
         assert!(later.claim("later").unwrap());
@@ -475,7 +478,6 @@ fn fixture_event(user: &User, ordinal: usize, event: Event) {
 
 #[test]
 fn native_receipt_capacity_preserves_exact_undo_across_reopen() {
-    let generation = "a".repeat(64);
     for legacy in [false, true] {
         let tag = if legacy {
             "capacity-legacy"
@@ -484,6 +486,8 @@ fn native_receipt_capacity_preserves_exact_undo_across_reopen() {
         };
         let (user, local) = receipt_profile();
         let mut fixture = RegistryFixture::new(tag);
+        let initial_install = fixture_installation(&user, b"initial capacity fixture command");
+        let generation = initial_install.verified.generation.clone();
         drop(StateStore::open(&user).unwrap());
         fixture_event(
             &user,
@@ -546,7 +550,7 @@ fn native_receipt_capacity_preserves_exact_undo_across_reopen() {
                 WriteResult::Verified
             );
         }
-        let reopen = || {
+        let reopen = |installation| {
             let mut raw = null_mut();
             win(unsafe {
                 RegOpenKeyExW(
@@ -561,10 +565,11 @@ fn native_receipt_capacity_preserves_exact_undo_across_reopen() {
             Transaction {
                 key: Key(raw),
                 store: StateStore::open(&user).unwrap(),
+                installation,
             }
         };
         if !legacy {
-            let mut txn = reopen();
+            let mut txn = reopen(initial_install.clone());
             txn.prepare_new().unwrap();
             assert_eq!(txn.store.journal.tail_count(), 0);
             assert!(txn.claim(&change.run).unwrap());
@@ -573,26 +578,23 @@ fn native_receipt_capacity_preserves_exact_undo_across_reopen() {
                 WindowsPathResult::Changed { .. }
             ));
         }
-        let mut txn = reopen();
+        let installed_upgrade = fixture_installation(&user, b"upgraded capacity fixture command");
+        let mut txn = reopen(installed_upgrade.clone());
         assert!(txn.store.journal.ledger.pending.is_some() == legacy);
         txn.recover().unwrap();
         let sequence = txn.store.journal.sequence;
         assert_eq!(sequence, 2049);
         assert_eq!(txn.key.read().unwrap(), after);
-        let installed_upgrade = "b".repeat(64);
-        assert!(matches!(
-            txn.undo(&installed_upgrade),
-            WindowsPathResult::Undone(_)
-        ));
+        assert!(matches!(txn.undo(), WindowsPathResult::Undone(_)));
         assert_eq!(
             txn.store.journal.ledger.generation.as_deref(),
-            Some(installed_upgrade.as_str())
+            Some(installed_upgrade.verified.generation.as_str())
         );
         assert_eq!(txn.key.read().unwrap(), before);
         drop(txn);
-        let mut txn = reopen();
+        let mut txn = reopen(installed_upgrade);
         assert_eq!(txn.store.journal.sequence, sequence + 4);
-        assert!(matches!(txn.undo(&generation), WindowsPathResult::Quiet));
+        assert!(matches!(txn.undo(), WindowsPathResult::Quiet));
         assert_eq!(txn.key.read().unwrap(), before);
         drop(txn);
         fs::remove_dir_all(local).unwrap();

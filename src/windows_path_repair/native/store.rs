@@ -363,6 +363,13 @@ impl StateStore {
         self.disk.root.display().to_string()
     }
 
+    pub(super) fn active_receipt(&self) -> String {
+        if let Some((dir, file)) = self.journal.active_postimage_location() {
+            return self.disk.root.join(dir).join(file).display().to_string();
+        }
+        self.disk.root.display().to_string()
+    }
+
     pub(super) fn claimed(&self, run: &str) -> io::Result<bool> {
         self.journal.claimed(&self.disk, run)
     }

@@ -565,6 +565,49 @@ impl Transaction {
         }
     }
 
+    fn restore_kind(
+        &mut self,
+        run: &str,
+        observed: Image,
+        desired: RawPath,
+    ) -> Result<String, WindowsPathResult> {
+        let active = self.store.journal.ledger.active.last();
+        let restores_active = active_type_restoration(active, &desired).map_err(|()| {
+            refused(format!(
+                "The vendor changed the recorded PATH image. Keep your current PATH, or restore the value and type recorded for the active repair before trying undo. Saved receipt: {}.",
+                self.store.active_receipt()
+            ))
+        })?;
+        if restores_active {
+            // The vendor's type flip can temporarily hide the postimage.
+            // Verify the installation now and restore the exact image
+            // before the normal bind checks that image.
+            let Ok(_current) = self.installation.verify_locked() else {
+                return Err(installation_changed());
+            };
+        } else {
+            self.bind()?;
+            self.prepare_new()?;
+        }
+
+        let run = format!("{run}:kind");
+        if !self.claim(&run)? {
+            return Err(refused(
+                "The vendor PATH type repair was already attempted.",
+            ));
+        }
+        let result = self.change(Change {
+            operation: Operation::CorrectKind,
+            run,
+            before: observed,
+            after: Some(desired),
+        });
+        match result {
+            WindowsPathResult::Quiet => Ok(self.store.latest_backup()),
+            outcome => Err(outcome),
+        }
+    }
+
     fn undo(&mut self) -> WindowsPathResult {
         if let Err(outcome) = self.recover() {
             return outcome;
@@ -890,36 +933,18 @@ pub fn finish_guided(
             Ok(correction) => correction,
             Err(problem) => return problem.notice(),
         };
-        if let Err(outcome) = txn.bind() {
-            return outcome;
-        }
-        let mut corrected = None;
-        if let Some(fixed) = correction {
-            // A separate kind change would invalidate the active undo image.
-            if !txn.store.journal.ledger.active.is_empty() {
-                return refused("Undo the active PATH repair before correcting the registry type.");
+        let corrected = if let Some(fixed) = correction {
+            match txn.restore_kind(&run_id, after, fixed) {
+                Ok(backup) => Some(backup),
+                Err(outcome) => return outcome,
             }
-            if let Err(outcome) = txn.prepare_new() {
-                return outcome;
-            }
-            let kind_run = format!("{run_id}:kind");
-            match txn.claim(&kind_run) {
-                Ok(true) => {}
-                Ok(false) => return refused("The vendor PATH type repair was already attempted."),
-                Err(result) => return result,
-            }
-            let outcome = txn.change(Change {
-                operation: Operation::CorrectKind,
-                run: kind_run,
-                before: after,
-                after: Some(fixed),
-            });
-            if outcome.refused() {
-                return outcome;
-            }
-            corrected = Some(txn.store.latest_backup());
-        }
-        let result = txn.append(&user, &run_id, &targets);
+        } else {
+            None
+        };
+        let result = match txn.bind() {
+            Ok(()) => txn.append(&user, &run_id, &targets),
+            Err(outcome) => outcome,
+        };
         let result = txn.finish(result);
         match corrected {
             Some(backup) => WindowsPathResult::Corrected {
