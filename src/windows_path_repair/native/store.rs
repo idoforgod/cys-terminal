@@ -6,7 +6,9 @@ use std::hash::{BuildHasher, Hasher};
 use std::io::{Read, Write};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 
-use windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS;
+use windows_sys::Win32::Foundation::{
+    ERROR_ALREADY_EXISTS, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE,
+};
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
     SE_FILE_OBJECT,
@@ -16,8 +18,9 @@ use windows_sys::Win32::Security::{
     ACL, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, SECURITY_ATTRIBUTES,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateDirectoryW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    CreateDirectoryW, CreateFileW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_CREATION_DISPOSITION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_ALWAYS,
 };
 
 const MAX_RECEIPT_BYTES: u64 = 1 << 20;
@@ -86,9 +89,19 @@ impl Drop for LocalAllocation {
     }
 }
 
-fn private_directory(name: &Path, sid: &str) -> io::Result<()> {
+impl LocalAllocation {
+    fn security_attributes(&self) -> SECURITY_ATTRIBUTES {
+        SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: self.0,
+            bInheritHandle: 0,
+        }
+    }
+}
+
+fn private_descriptor(sid: &str, ace_flags: &str) -> io::Result<LocalAllocation> {
     let descriptor = wide(format!(
-        "O:{sid}D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+        "O:{sid}D:P(A;{ace_flags};FA;;;{sid})(A;{ace_flags};FA;;;SY)(A;{ace_flags};FA;;;BA)"
     ));
     let mut security = LocalAllocation(null_mut());
     if unsafe {
@@ -102,18 +115,47 @@ fn private_directory(name: &Path, sid: &str) -> io::Result<()> {
     {
         return Err(io::Error::last_os_error());
     }
-    let attributes = SECURITY_ATTRIBUTES {
-        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: security.0,
-        bInheritHandle: 0,
-    };
-    if unsafe { CreateDirectoryW(wide(name).as_ptr(), &attributes) } == 0 {
+    Ok(security)
+}
+
+fn private_directory(name: &Path, sid: &str) -> io::Result<()> {
+    let security = private_descriptor(sid, "OICI")?;
+    if unsafe { CreateDirectoryW(wide(name).as_ptr(), &security.security_attributes()) } == 0 {
         let failure = io::Error::last_os_error();
         if failure.raw_os_error() != Some(ERROR_ALREADY_EXISTS as i32) {
             return Err(failure);
         }
     }
     Ok(())
+}
+
+fn private_file(
+    name: &Path,
+    sid: &str,
+    share: FILE_SHARE_MODE,
+    disposition: FILE_CREATION_DISPOSITION,
+) -> io::Result<File> {
+    // A token can default new files to a group owner even under a user-owned
+    // directory. Set the user owner at creation and verify the actual handle
+    // on every open. Windows ignores the descriptor for an existing file.
+    let security = private_descriptor(sid, "")?;
+    let raw = unsafe {
+        CreateFileW(
+            wide(name).as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            share,
+            &security.security_attributes(),
+            disposition,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+            null_mut(),
+        )
+    };
+    if raw == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    let file = checked_kind(unsafe { File::from_raw_handle(raw) }, false)?;
+    check_security(&file, sid)?;
+    Ok(file)
 }
 
 fn check_security(file: &File, sid: &str) -> io::Result<()> {
@@ -276,17 +318,7 @@ impl ReceiptFiles for Disk {
         let nonce = self.nonce();
         let staged_name = format!("{name}.{nonce:016x}.tmp");
         let staged = path.join(&staged_name);
-        let mut file = checked_kind(
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .share_mode(FILE_SHARE_READ)
-                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-                .open(&staged)?,
-            false,
-        )?;
-        check_security(&file, &self.sid)?;
+        let mut file = private_file(&staged, &self.sid, FILE_SHARE_READ, CREATE_NEW)?;
         file.write_all(body.as_bytes())?;
         file.sync_all()?;
         drop(file);
@@ -324,18 +356,7 @@ impl StateStore {
         )?;
         check_security(&held, &user.sid)?;
         parents.push(held);
-        let lock = checked_kind(
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .share_mode(0)
-                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-                .open(root.join("lock"))?,
-            false,
-        )?;
-        check_security(&lock, &user.sid)?;
+        let lock = private_file(&root.join("lock"), &user.sid, 0, OPEN_ALWAYS)?;
         let disk = Disk {
             root,
             sid: user.sid.clone(),
