@@ -3238,6 +3238,15 @@ pub mod mousereport {
                         && ascii_at(u, from + 3) == Some(b';');
                     match ascii_at(u, i)? {
                         b'R' if n == 2 => Some(i + 1),
+                        // Codex 0.177.3 requests ANSI mode 8 (CSI 8 $ p).
+                        // The native xterm reply CSI 8 ; 0 $ y is DECRPM
+                        // without '?'. Only an exact mode/status reply is
+                        // exempt, and only on the measured Mac route.
+                        b'$' if cfg!(target_os = "macos")
+                            && n == 2
+                            && ascii_at(u, i - 2) == Some(b';')
+                            && matches!(ascii_at(u, i - 1), Some(b'0'..=b'4'))
+                            && ascii_at(u, i + 1) == Some(b'y') => Some(i + 2),
                         b't' if size_report => Some(i + 1),
                         _ => None,
                     }
@@ -3321,7 +3330,8 @@ pub mod mousereport {
     ///
     /// 인식 목록: 마우스 보고(기존 매처 위임) · 포커스 `ESC[I`/`ESC[O` · CPR `ESC[<n>;<n>R` ·
     /// DECXCPR `ESC[?<n>;<n>[;<n>]R` · DA1 `ESC[?<n>(;<n>)*c` · DA2 `ESC[><n>(;<n>)*c` ·
-    /// DA3 `ESC P!|<hex>ESC\` · XTVERSION `ESC P>|<텍스트>ESC\` · DECRPM `ESC[?<n>;<n>$y` ·
+    /// DA3 `ESC P!|<hex>ESC\` · XTVERSION `ESC P>|<텍스트>ESC\` · DEC DECRPM `ESC[?<n>;<n>$y` ·
+    /// macOS: ANSI DECRPM `ESC[<mode>;<0..4>$y` (Codex 0.177.3 startup, A3821) ·
     /// kitty 키보드 플래그 `ESC[?<n>u` · OSC 10/11/12 색 응답 `ESC]1[012];<본문>(BEL|ESC\)` ·
     /// ★ADD-EMPTYDRAFT: 색 구성 보고 `ESC[?997;<1|2>n` · DSR `ESC[0n` · 창 크기 보고 `ESC[<4|6|8>;<h>;<w>t` · DECRQSS `ESC P<0|1>$r…ESC\`.
     pub fn is_pure_terminal_autoreply(text: &str) -> bool {
@@ -3369,6 +3379,26 @@ mod tests {
         for on in [None, Some("1"), Some("on"), Some(""), Some("no")] {
             assert!(!super::send_settle_env_off(on), "{on:?}");
         }
+    }
+
+    #[test]
+    fn a3821_ansi_mode_report_exempts_only_the_exact_native_reply() {
+        use super::mousereport::is_pure_terminal_autoreply;
+
+        let measured_platform = cfg!(target_os = "macos");
+        for reply in ["\x1b[8;0$y", "\x1b[4;1$y", "\x1b[20;2$y", "\x1b[8;3$y", "\x1b[8;4$y"] {
+            assert_eq!(is_pure_terminal_autoreply(reply), measured_platform, "{reply:?}");
+        }
+        for chunk in [
+            "1234567", "\x1b[8$p", "\x1b[8;0$p", "\x1b[8;$y", "\x1b[;0$y",
+            "\x1b[8;0;0$y", "\x1b[8;5$y", "\x1b[8;00$y", "\x1b[8;0$",
+            "draft\x1b[8;0$y", "\x1b[8;0$ydraft",
+            "\x1b[200~\x1b[8;0$y\x1b[201~",
+        ] {
+            assert!(!is_pure_terminal_autoreply(chunk), "{chunk:?}");
+        }
+        assert!(is_pure_terminal_autoreply("\x1b[O\x1b[?1007;0$y\x1b[?1;2c\x1b[63;3R"));
+        assert_eq!(is_pure_terminal_autoreply("\x1b[O\x1b[8;0$y\x1b[63;3R"), measured_platform);
     }
 
     /// 소켓 환경변수 변경은 --test-threads=1 로 직렬 실행하며, 실패해도 원래 값을 복원한다.

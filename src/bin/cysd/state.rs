@@ -2913,6 +2913,10 @@ impl Surface {
     ) -> crate::governance::PendingInputState {
         // ★(R1F-IN ⓐ) 전경은 한 번만 읽는다 — 모델 판정에 쓴 값(`fg_used`)이 곧 아래 면제 표식에 적는 값이다. 시스템 콜은 `pending_input` leaf 를 잡기 **전**에 끝낸다.
         let (model, fg_used) = self.pending_input_model_with_fg();
+        let proof = crate::governance::CodexNavigationProof::current(self);
+        let navigation = origin == crate::governance::InputOrigin::Human
+            && crate::governance::codex_navigation_key(chunk)
+            && crate::governance::codex_navigation_anchor(self);
         let mut st = self.pending_input.lock().unwrap_or_else(|e| e.into_inner());
         st.count = self.pending_input_bytes.load(Ordering::Relaxed); // 미러가 count 의 SOT
         // count 만 바꾸는 경로(큐 Inject·롤백 `set_pending_input`)가 지나간 뒤 불변식 human ≤ count 를 복원 — 이 복원이 보호하는 쪽은
@@ -2944,6 +2948,17 @@ impl Surface {
         if next.esc_exempt_pgid == crate::governance::ESC_EXEMPT_PGID_PENDING {
             next.esc_exempt_pgid = fg_used;
         }
+        let previous_navigation = st.codex_navigation == Some(proof);
+        let terminal_reply = previous_navigation && next.count == st.count && next.human == st.human
+            && std::str::from_utf8(chunk).is_ok_and(cys::mousereport::is_pure_terminal_autoreply);
+        let navigation_only = navigation && (st.count == 0 || previous_navigation) && st.human == st.count
+            && next.count.checked_sub(st.count) == Some(chunk.len() as u64) && next.human == next.count;
+        next.codex_navigation = (!st.in_paste && st.tail.is_empty()
+            && (terminal_reply || navigation_only) && proof == crate::governance::CodexNavigationProof::current(self))
+            .then_some(crate::governance::CodexNavigationProof {
+                input_gen: proof.input_gen.wrapping_add(1),
+                ..proof
+            });
         *st = next.clone();
         // 원자 미러 — leaf 를 쥔 채 쓴다(진실 = leaf 상태).
         #[cfg(unix)]

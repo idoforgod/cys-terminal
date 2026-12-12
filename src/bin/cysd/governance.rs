@@ -7809,6 +7809,9 @@ pub(crate) struct PendingInputState {
     pub count: u64,
     /// 그중 **사람 경로**(surface.send_text human=true ∧ !machine_origin · GUI term.onData)로 들어온 바이트.
     pub human: u64,
+    /// The current count consists solely of measured Codex navigation events.
+    /// Other input and other input generations cannot inherit this proof.
+    pub codex_navigation: Option<CodexNavigationProof>,
     /// 괄호붙여넣기 봉투 안(ESC[200~ 뒤 · ESC[201~ 전).
     pub in_paste: bool,
     /// OPEN 을 본 시각(미종결 봉투 해제 TTL 의 기준).
@@ -7835,6 +7838,23 @@ pub(crate) struct PendingInputState {
     /// 틱은 이 표식이 서 있는 좌석의 지금 전경 그룹이 면제 당시 그룹이 아닌 것을 커널에 물어 보면 계수를 1 로 되돌린다(감산이 아니라 가산 정정 · [`esc_recount_due`]).
     /// 원자 미러는 `Surface::esc_exempt_pgid`(unix · 진실은 이 필드).
     pub esc_exempt_pgid: i32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CodexNavigationProof {
+    pub input_gen: u64,
+    pub agent_epoch: u64,
+    pub conversation_epoch: u64,
+}
+
+impl CodexNavigationProof {
+    pub(crate) fn current(s: &crate::state::Surface) -> Self {
+        Self {
+            input_gen: s.input_gen.load(Ordering::Acquire),
+            agent_epoch: s.agent_epoch.load(Ordering::Acquire),
+            conversation_epoch: s.conversation_epoch.load(Ordering::Acquire),
+        }
+    }
 }
 
 /// ★(0.14.43 · R1F-IN ⓐ) [`PendingInputState::esc_exempt_pgid`] 의 **임시 값** — 스텝 함수가 "이번 청크에서 사람의 단독 Esc 를 V3 로 면제했다"고 알리는 표지다(전경 그룹 번호는 호출자가 채운다).
@@ -9264,6 +9284,7 @@ pub(crate) fn input_line_visibility_for(
     }
     match composer_reads_empty(s, obs, placeholder) {
         Some(reading) => (reading.map(|empty| !empty), pin.1),
+        None if codex_placeholder_with_no_input(s, obs, placeholder) => (Some(false), pin.1),
         None => pin,
     }
 }
@@ -14531,6 +14552,124 @@ fn reset_stale_count_on_idle_seat(
     maybe_reset_stale_pending_input(daemon, s, &obs, quiet, &obs.marker, placeholder.as_deref());
 }
 
+const MEASURED_CODEX_PLACEHOLDER: &str = "Ask Codex to do anything";
+const MEASURED_CODEX_MARKER: &str = "›";
+
+/// Only whole navigation keys from the measured interactive Codex run.
+/// History/selection and mixed or split terminal input stay unclassified.
+pub(crate) fn codex_navigation_key(chunk: &[u8]) -> bool {
+    matches!(chunk, b"\x1b[D" | b"\x1b[C" | b"\x1b[H" | b"\x1b[F")
+}
+
+fn measured_codex_surface(s: &crate::state::Surface) -> bool {
+    cfg!(target_os = "macos")
+        && !s.exited.load(Ordering::Relaxed)
+        && !s.agent_exit_notified.load(Ordering::Relaxed)
+        && s.agent_meta.lock().ok().is_some_and(|meta| {
+            meta.as_ref().is_some_and(|(agent, _)| agent == "codex")
+        })
+}
+
+fn codex_placeholder_configured(s: &crate::state::Surface) -> bool {
+    if !measured_codex_surface(s) {
+        return false;
+    }
+    let (disk, embedded) = load_adapter_defs();
+    merged_composer_placeholder(&disk, &embedded, "codex").as_deref() == Some(MEASURED_CODEX_PLACEHOLDER)
+        && merged_prompt_marker(&disk, &embedded, "codex")
+            .is_some_and(|markers| markers.iter().any(|marker| marker == MEASURED_CODEX_MARKER))
+}
+
+/// Hold the actual boxed composer frame. Codex emits SGR 2 on the first
+/// placeholder glyph too; Claude's inverse-cursor exception cannot prove it.
+fn lock_codex_placeholder(
+    s: &crate::state::Surface,
+    output_gen: u64,
+) -> Option<std::sync::MutexGuard<'_, vt100::Parser>> {
+    if output_gen % 2 != 0 {
+        return None;
+    }
+    let parser = s.parser.lock().ok()?;
+    let screen = parser.screen();
+    let (row, col) = screen.cursor_position();
+    let (rows, cols) = screen.size();
+    let placeholder_width = u16::try_from(MEASURED_CODEX_PLACEHOLDER.chars().count()).ok()?;
+    let text_end = col.checked_add(placeholder_width)?;
+    if col != 2
+        || row == 0
+        || row + 1 >= rows
+        || text_end >= cols
+        || !screen.cell(row, 0).is_some_and(|cell| cell.contents() == MEASURED_CODEX_MARKER)
+        || !screen.cell(row, 1).is_some_and(|cell| cell.contents().trim().is_empty())
+        || !screen.contents_between(row, text_end, row, cols).trim().is_empty()
+    {
+        return None;
+    }
+    for border in [row - 1, row + 1] {
+        if !(0..cols).all(|column| screen.cell(border, column).is_some_and(|c| c.contents() == "─")) {
+            return None;
+        }
+    }
+    for (column, character) in (col..text_end).zip(MEASURED_CODEX_PLACEHOLDER.chars()) {
+        if !screen.cell(row, column)
+            .is_some_and(|c| c.dim() && c.contents().chars().eq([character]))
+        {
+            return None;
+        }
+    }
+    (s.output_gen.load(Ordering::Acquire) == output_gen).then_some(parser)
+}
+
+/// Only the already-unoccupied, measured Codex frame gets the diagnostic
+/// correction. This does not clear accounting or grant a delivery exception.
+fn codex_placeholder_with_no_input(
+    s: &crate::state::Surface,
+    obs: &PromptObs,
+    placeholder: Option<&str>,
+) -> bool {
+    if placeholder != Some(MEASURED_CODEX_PLACEHOLDER)
+        || obs.marker != MEASURED_CODEX_MARKER
+        || !obs.frame_consistent()
+        || obs.selector_row
+        || obs.busy_near_cursor
+        || obs_modal_foreground(obs)
+        || !measured_codex_surface(s)
+        || s.pending_input_bytes.load(Ordering::Acquire) != 0
+    {
+        return false;
+    }
+    let input_gen = s.input_gen.load(Ordering::Acquire);
+    let Some(_frame) = lock_codex_placeholder(s, obs.output_gen) else {
+        return false;
+    };
+    let Ok(input) = s.pending_input.lock() else {
+        return false;
+    };
+    input.count == 0
+        && input.human == 0
+        && !input.in_paste
+        && input.tail.is_empty()
+        && s.pending_input_bytes.load(Ordering::Acquire) == 0
+        && s.input_gen.load(Ordering::Acquire) == input_gen
+        && s.output_gen.load(Ordering::Acquire) == obs.output_gen
+}
+
+pub(crate) fn codex_navigation_anchor(s: &crate::state::Surface) -> bool {
+    codex_placeholder_configured(s)
+        && lock_codex_placeholder(s, s.output_gen.load(Ordering::Acquire)).is_some()
+}
+
+fn codex_navigation_proven(s: &crate::state::Surface, pending: u64) -> bool {
+    let Ok(state) = s.pending_input.lock() else {
+        return false;
+    };
+    state.count == pending
+        && state.human == pending
+        && !state.in_paste
+        && state.tail.is_empty()
+        && state.codex_navigation == Some(CodexNavigationProof::current(s))
+}
+
 /// ★(0.14.31 · WP-5 B-2②) stale `pending_input_bytes` 리셋 — 조건 전부 AND:
 ///   · 계수 > 0 ∧ 커서행에 마커가 있고 커서 앞이 공백뿐(화면상 빈 입력줄) ∧ 출력 정적 ≥ quiet
 ///     ∧ 선택기 행·작업 중 어휘·전경 모달 없음
@@ -14566,7 +14705,14 @@ fn maybe_reset_stale_pending_input(
     //   stale count now lets the count reset (it held delivery forever); a Home-moved or continuation draft still blocks the
     //   reset. Unmeasured seats keep the pin expression below. Fail direction: only the all-dim row qualifies; no dim reading
     //   is a draft.
-    let screen_empty = match composer_reads_empty(s, obs, placeholder) {
+    let codex_navigation = pending > 0
+        && placeholder == Some(MEASURED_CODEX_PLACEHOLDER)
+        && marker == MEASURED_CODEX_MARKER
+        && obs.frame_consistent()
+        && codex_navigation_proven(s, pending)
+        && codex_placeholder_configured(s)
+        && lock_codex_placeholder(s, obs.output_gen).is_some();
+    let screen_empty = codex_navigation || match composer_reads_empty(s, obs, placeholder) {
         Some(reading) => reading == Some(true),
         None => {
             obs.line
@@ -14609,6 +14755,24 @@ fn maybe_reset_stale_pending_input(
     drop(slot);
     {
         let _gate = s.input_gate.lock().unwrap();
+        let _codex_frame = if codex_navigation {
+            if !codex_navigation_proven(s, pending)
+                || !codex_placeholder_configured(s)
+                || approval_or_gate_pending(daemon, s.id)
+                || quiesce_hold_active(
+                    quiescing_since_and_age(daemon, s).map(|(_, age)| age),
+                    queue_quiesce_hold_secs(),
+                )
+            {
+                return false;
+            }
+            let Some(frame) = lock_codex_placeholder(s, obs.output_gen) else {
+                return false;
+            };
+            Some(frame)
+        } else {
+            None
+        };
         // ★(리뷰 R5 · codex major) **상태 변경 시점에도** 관측의 유효성을 재확인한다 — 입력 세대·
         //   바이트 수만 보면 "일관된 빈 화면을 본 뒤 reader 가 실제 초안·선택기를 그렸는데 입력
         //   세대는 그대로" 인 인터리빙에서 낡은 관측으로 계수를 0 으로 만든다.
@@ -21499,6 +21663,240 @@ mod tests {
 
     fn emptydraft_resets(daemon: &Arc<Daemon>) -> usize {
         daemon.bus.tail(80).into_iter().filter(|ev| ev["name"] == "queue.input_pending_reset").count()
+    }
+
+    const A3821_PLACEHOLDER: &str = "Ask Codex to do anything";
+
+    fn a3821_paint(s: &Arc<crate::state::Surface>, input: &str, continuation: &str) {
+        let row = format!("› {input}");
+        let mut lines = vec![RULE, row.as_str()];
+        if !continuation.is_empty() {
+            lines.push(continuation);
+        }
+        lines.extend([RULE, "  gpt-5 · ~"]);
+        paint_screen(s, &lines, 1, 2, false);
+    }
+
+    fn a3821_dim() -> String {
+        format!("\x1b[2m{A3821_PLACEHOLDER}\x1b[22m")
+    }
+
+    #[test]
+    fn a3821_empty_codex_reconciles_only_on_measured_platform() {
+        let _guard = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let pack = empty_pack_dir("a3821-empty");
+        let _env = QueueEnvGuard::set(&[("CYS_PACK_DIR", pack.to_str().unwrap()), ("CYS_QUEUE_QUIET_SECS", "1")]);
+        for queued in [false, true] {
+            let (daemon, s) = wp5_seat("a3821-empty", "codex");
+            crate::state::test_until_no_pty_output(&s, "A3821 phantom count", || {
+                s.clear_pending_input();
+                s.pending_queue.lock().unwrap().clear();
+                a3821_paint(&s, &a3821_dim(), "");
+                // Installed 0.15.4 scratch: two separate Left events leave 6/6 with the same dim line.
+                s.apply_pending_input(b"\x1b[D", InputOrigin::Human);
+                s.apply_pending_input(b"\x1b[D", InputOrigin::Human);
+                let before = e0_read(&daemon, &s, true);
+                assert_eq!(before["composer"]["pending_bytes"], json!(6), "{before}");
+                assert_eq!(before["composer"]["human_bytes"], json!(6), "{before}");
+                if queued {
+                    let entry = daemon.next_queue_entry("A3821 scratch marker".into(), None, "test");
+                    s.pending_queue.lock().unwrap().push_back(entry);
+                }
+                let marker = "›";
+                quiet_since(&s, 10);
+                let obs = super::observe_prompt(&s, &[marker.to_string()]);
+                assert_eq!(obs.after_cursor_dim, Some(true));
+                assert!(!super::maybe_reset_stale_pending_input(&daemon, &s, &obs, 1, marker, Some(A3821_PLACEHOLDER)));
+                if let Some(stamp) = s.pending_input_stale.lock().unwrap().as_mut() {
+                    stamp.2 -= std::time::Duration::from_secs(10);
+                }
+                let writes = s.inject_track.wrote();
+                let result = super::maybe_reset_stale_pending_input(&daemon, &s, &obs, 1, marker, Some(A3821_PLACEHOLDER));
+                let after = e0_read(&daemon, &s, true);
+                let expect_reset = cfg!(target_os = "macos");
+                assert_eq!(result, expect_reset, "{after}");
+                let expected_bytes = if expect_reset { 0 } else { 6 };
+                assert_eq!(after["composer"]["pending_bytes"], json!(expected_bytes));
+                assert_eq!(after["composer"]["human_bytes"], json!(expected_bytes));
+                assert_eq!(after["text"], before["text"]);
+                assert_eq!(after["composer"]["output_gen"], before["composer"]["output_gen"]);
+                assert_eq!(s.inject_track.wrote(), writes, "reset issued a PTY injection");
+                assert_eq!(s.pending_queue.lock().unwrap().len(), usize::from(queued));
+                assert_eq!(emptydraft_resets(&daemon), usize::from(expect_reset));
+            });
+            let expect_allow = cfg!(target_os = "macos");
+            assert_eq!(super::draft_gate(&daemon, &s, DirectSendKind::Text).is_none(), expect_allow);
+            assert_eq!(super::draft_gate(&daemon, &s, DirectSendKind::CancelKey).is_none(), expect_allow);
+            assert_eq!(super::draft_gate_cycle_clear(&daemon, &s).is_none(), expect_allow);
+            if queued {
+                assert_eq!(wp5_force(&daemon, &s, None, false).is_ok(), expect_allow);
+            }
+        }
+    }
+
+    #[test]
+    fn a3821_draft_and_unproved_placeholders_keep_their_count() {
+        let _guard = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let pack = empty_pack_dir("a3821-keep");
+        let _env = QueueEnvGuard::set(&[("CYS_PACK_DIR", pack.to_str().unwrap()), ("CYS_QUEUE_QUIET_SECS", "1")]);
+        let inverse = format!("\x1b[7mA\x1b[27m\x1b[2m{}\x1b[22m", &A3821_PLACEHOLDER[1..]);
+        let other_dim = "\x1b[2mRun the tests\x1b[22m";
+        let dim = a3821_dim();
+        for (label, input, frame, continuation) in [
+            ("typed", b"draft".as_slice(), "draft", ""),
+            ("paste", b"\x1b[200~line one\nline two\x1b[201~", "line one", "line two"),
+            ("home-moved", b"real draft\x1b[H", "real draft", ""),
+            ("literal placeholder", A3821_PLACEHOLDER.as_bytes(), A3821_PLACEHOLDER, ""),
+            ("inverse first glyph", b"\x1b[D", inverse.as_str(), ""),
+            ("different dim run", b"\x1b[D", other_dim, ""),
+            ("dim run above continuation", b"\x1b[D", dim.as_str(), "hidden draft"),
+            ("printable counted behind dim row", b"draft", dim.as_str(), ""),
+            ("history key", b"\x1b[A", dim.as_str(), ""),
+        ] {
+            let (daemon, s) = wp5_seat("a3821-keep", "codex");
+            crate::state::test_until_no_pty_output(&s, label, || {
+                s.clear_pending_input();
+                s.pending_queue.lock().unwrap().clear();
+                a3821_paint(&s, &a3821_dim(), "");
+                s.apply_pending_input(input, InputOrigin::Human);
+                a3821_paint(&s, frame, continuation);
+                let before = e0_read(&daemon, &s, true);
+                let count = before["composer"]["pending_bytes"].as_u64().unwrap();
+                assert!(count > 0, "{label}");
+                assert_eq!(emptydraft_two_ticks(&daemon, &s), count, "{label}");
+                assert_eq!(emptydraft_resets(&daemon), 0, "{label}");
+                assert!(matches!(super::draft_gate(&daemon, &s, DirectSendKind::Text),
+                                 Some(DraftGateDenied::PendingInput { bytes }) if bytes == count), "{label}");
+                for kind in [
+                    DirectSendKind::SubmitKey,
+                    DirectSendKind::ClearFirst,
+                    DirectSendKind::CancelKey,
+                ] {
+                    assert!(matches!(super::draft_gate(&daemon, &s, kind), Some(DraftGateDenied::HumanDraft { .. })), "{label}");
+                }
+                assert!(matches!(super::draft_gate_cycle_clear(&daemon, &s), Some(DraftGateDenied::HumanDraft { .. })), "{label}");
+                let after = e0_read(&daemon, &s, true);
+                assert_eq!(after["text"], before["text"]);
+                assert_eq!(after["composer"]["input_gen"], before["composer"]["input_gen"]);
+            });
+        }
+    }
+
+    #[test]
+    fn a3821_changed_frame_and_replaced_input_identity_never_reconcile() {
+        let _guard = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let pack = empty_pack_dir("a3821-race");
+        let _env = QueueEnvGuard::set(&[("CYS_PACK_DIR", pack.to_str().unwrap()), ("CYS_QUEUE_QUIET_SECS", "1")]);
+        for change in ["frame", "input generation", "agent epoch"] {
+            let (daemon, s) = wp5_seat("a3821-race", "codex");
+            let marker = "›";
+            let stale = crate::state::test_until_no_pty_output(&s, change, || {
+                s.clear_pending_input();
+                s.pending_queue.lock().unwrap().clear();
+                a3821_paint(&s, &a3821_dim(), "");
+                s.apply_pending_input(b"\x1b[D", InputOrigin::Human);
+                quiet_since(&s, 10);
+                let stale = super::observe_prompt(&s, &[marker.to_string()]);
+                assert!(!super::maybe_reset_stale_pending_input(
+                    &daemon, &s, &stale, 1, marker, Some(A3821_PLACEHOLDER)
+                ));
+                stale
+            });
+            if let Some(stamp) = s.pending_input_stale.lock().unwrap().as_mut() {
+                stamp.2 -= std::time::Duration::from_secs(10);
+            }
+            match change {
+                "frame" => { s.output_gen.fetch_add(2, AtomicOrdering::AcqRel); }
+                "input generation" => s.set_pending_input(3),
+                "agent epoch" => s.bump_agent_epoch(),
+                _ => unreachable!(),
+            }
+            let writes = s.inject_track.wrote();
+            assert!(!super::maybe_reset_stale_pending_input(
+                &daemon, &s, &stale, 1, marker, Some(A3821_PLACEHOLDER)
+            ));
+            assert_eq!(s.pending_input_bytes.load(AtomicOrdering::Relaxed), 3, "{change}");
+            assert_eq!(s.pending_input.lock().unwrap().human, 3, "{change}");
+            assert_eq!(s.inject_track.wrote(), writes, "{change}");
+        }
+    }
+
+    #[test]
+    fn a3821_negotiated_focus_reports_stay_unaccounted_and_draft_blocks() {
+        let _guard = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let pack = empty_pack_dir("a3821-focus");
+        let _env = QueueEnvGuard::set(&[("CYS_PACK_DIR", pack.to_str().unwrap())]);
+        let (daemon, s) = wp5_seat("a3821-focus", "codex");
+        for report in [b"\x1b[O", b"\x1b[I"] {
+            let state = s.apply_pending_input(report, InputOrigin::Human);
+            assert_eq!((state.count, state.human), (0, 0));
+        }
+        let state = s.apply_pending_input(b"focus draft", InputOrigin::Human);
+        assert_eq!((state.count, state.human), (11, 11));
+        assert!(matches!(super::draft_gate(&daemon, &s, DirectSendKind::CancelKey),
+                         Some(DraftGateDenied::HumanDraft { bytes: 11 })));
+    }
+
+    #[test]
+    fn a3821_native_01773_startup_replies_do_not_create_a_human_draft() {
+        let _guard = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let pack = empty_pack_dir("a3821-startup-01773");
+        let _env = QueueEnvGuard::set(&[("CYS_PACK_DIR", pack.to_str().unwrap())]);
+        let (daemon, s) = wp5_seat("a3821-startup-01773", "codex");
+        let measured_platform = cfg!(target_os = "macos");
+        crate::state::test_until_no_pty_output(&s, "A3821 native Codex startup", || {
+            s.clear_pending_input();
+            s.pending_queue.lock().unwrap().clear();
+            let writes = s.inject_track.wrote();
+            // Codex 0.177.3, the 64-row restart-shaped xterm 5.5 trace.
+            // CPR is a control; only the ANSI mode reply caused 0 -> 7.
+            for report in [
+                &b"\x1b[O"[..], b"\x1b[8;0$y", b"\x1b[?1007;0$y", b"\x1b[?1;2c", b"\x1b[63;3R",
+            ] {
+                s.apply_pending_input(report, InputOrigin::Human);
+            }
+            let placeholder = format!("› {}", a3821_dim());
+            paint_screen(
+                &s,
+                &[RULE, &placeholder, RULE, "  gpt-5 default · scratch", "  ← for agents · ? for shortcuts"],
+                1, 2, true,
+            );
+            quiet_since(&s, 10);
+            let state = e0_read(&daemon, &s, true);
+            let expected = if measured_platform { 0 } else { 7 };
+            assert_eq!(state["composer"]["human_bytes"], json!(expected), "{state}");
+            assert_eq!(state["composer"]["pending_bytes"], json!(expected), "{state}");
+            assert_eq!(state["composer"]["after_cursor_dim"], json!(true));
+            assert_eq!(state["composer"]["before_cursor_empty"], json!(true));
+            assert_eq!(s.inject_track.wrote(), writes, "accounting or frame observation wrote to the PTY");
+            assert_eq!(super::draft_gate(&daemon, &s, DirectSendKind::Text).is_none(), measured_platform);
+            let obs = super::observe_prompt(&s, &["›".to_string()]);
+            let (visible, ghost) = super::input_line_visibility_for(&s, &obs, Some(A3821_PLACEHOLDER));
+            assert_eq!(ghost, Some(true));
+            if measured_platform {
+                assert_eq!(visible, Some(false), "the exact dim placeholder is not a visible draft");
+            }
+            let delivery = super::prompt_gate_input_with_approval(
+                &s, "›", Some(A3821_PLACEHOLDER), &obs, false,
+            );
+            let expected_gate = if measured_platform {
+                super::PromptGate::Ready
+            } else {
+                super::PromptGate::Blocked(super::BLOCKED_INPUT_PENDING)
+            };
+            assert_eq!(super::prompt_gate_verdict(&delivery), expected_gate);
+
+            // A report arriving after real text must never clear or submit it.
+            let typed = s.apply_pending_input(A3821_PLACEHOLDER.as_bytes(), InputOrigin::Human);
+            let report = s.apply_pending_input(b"\x1b[8;0$y", InputOrigin::Human);
+            assert_eq!(report.human, typed.human + if measured_platform { 0 } else { 7 });
+            a3821_paint(&s, A3821_PLACEHOLDER, "");
+            assert!(matches!(super::draft_gate(&daemon, &s, DirectSendKind::SubmitKey),
+                             Some(DraftGateDenied::HumanDraft { .. })));
+            assert!(matches!(super::draft_gate_cycle_clear(&daemon, &s),
+                             Some(DraftGateDenied::HumanDraft { .. })));
+            assert_eq!(s.inject_track.wrote(), writes, "observing the real draft wrote to the PTY");
+        });
     }
 
     /// Paint an empty composer and run the two ticks inside a window without PTY output; returns (count, human share,
