@@ -1,0 +1,565 @@
+use super::*;
+use std::ffi::c_void;
+use std::fs::{self, File};
+use std::mem::{size_of, MaybeUninit};
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::path::{Path, PathBuf, Prefix};
+use std::ptr::{null, null_mut};
+use std::time::Duration;
+
+use sha2::{Digest, Sha256};
+use windows_sys::Win32::Foundation::{
+    ERROR_FILE_NOT_FOUND, ERROR_NO_TOKEN, ERROR_SUCCESS, LocalFree,
+};
+use windows_sys::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
+use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+use windows_sys::Win32::Security::{
+    GetTokenInformation, TokenElevation, TokenUser, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_QUERY,
+    TOKEN_USER,
+};
+use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+use windows_sys::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
+use windows_sys::Win32::System::Registry::{
+    RegCloseKey, RegDeleteValueW, RegOpenCurrentUser, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, KEY_QUERY_VALUE, KEY_READ, KEY_SET_VALUE,
+};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, SMTO_ERRORONEXIT, WM_SETTINGCHANGE,
+};
+
+mod store;
+use store::{input_file, StateStore};
+
+const PATH: [u16; 5] = [80, 97, 116, 104, 0];
+
+fn error(text: &'static str) -> io::Error {
+    io::Error::other(text)
+}
+
+fn wide(text: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
+    text.as_ref().encode_wide().chain([0]).collect()
+}
+
+pub(super) fn ordinal_eq(a: &str, b: &str) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return a.is_empty() && b.is_empty();
+    }
+    let a: Vec<_> = a.encode_utf16().collect();
+    let b: Vec<_> = b.encode_utf16().collect();
+    // Both input buffers are live for the duration of the comparison.
+    unsafe { CompareStringOrdinal(a.as_ptr(), a.len() as i32, b.as_ptr(), b.len() as i32, 1) == CSTR_EQUAL }
+}
+
+fn win(status: u32) -> io::Result<()> {
+    if status == ERROR_SUCCESS {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(status as i32))
+    }
+}
+
+struct User {
+    token: OwnedHandle,
+    sid: String,
+    local: PathBuf,
+}
+
+impl User {
+    fn current() -> io::Result<Self> {
+        let mut thread_token = null_mut();
+        // The process profile and all subsequent HKCU access must identify
+        // the same principal. Decline an impersonated caller.
+        if unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut thread_token) } != 0 {
+            drop(unsafe { OwnedHandle::from_raw_handle(thread_token) });
+            return Err(error("an impersonated user cannot repair PATH"));
+        }
+        let failed = io::Error::last_os_error();
+        if failed.raw_os_error() != Some(ERROR_NO_TOKEN as i32) {
+            return Err(failed);
+        }
+        let mut token = null_mut();
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &mut token) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let token = unsafe { OwnedHandle::from_raw_handle(token) };
+        let mut elevation = MaybeUninit::<TOKEN_ELEVATION>::uninit();
+        let mut size = 0;
+        if unsafe {
+            GetTokenInformation(token.as_raw_handle(), TokenElevation, elevation.as_mut_ptr().cast(),
+                                size_of::<TOKEN_ELEVATION>() as u32, &mut size)
+        } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if unsafe { elevation.assume_init() }.TokenIsElevated != 0 {
+            return Err(error("an elevated process cannot repair the user's PATH"));
+        }
+        let mut bytes = 0;
+        unsafe { GetTokenInformation(token.as_raw_handle(), TokenUser, null_mut(), 0, &mut bytes) };
+        if bytes < size_of::<TOKEN_USER>() as u32 || bytes > 1024 {
+            return Err(error("the process user could not be verified"));
+        }
+        let mut data = vec![0usize; (bytes as usize).div_ceil(size_of::<usize>())];
+        if unsafe {
+            GetTokenInformation(token.as_raw_handle(), TokenUser, data.as_mut_ptr().cast(), bytes, &mut size)
+        } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let user = unsafe { &*data.as_ptr().cast::<TOKEN_USER>() };
+        let sid = sid_text(user.User.Sid)?;
+
+        let home = dirs::home_dir().ok_or_else(|| error("the Windows profile is unavailable"))?;
+        let local = dirs::data_local_dir().ok_or_else(|| error("the user's local data directory is unavailable"))?;
+        if !local.starts_with(&home) || local == home {
+            return Err(error("local data is outside the verified profile"));
+        }
+        Ok(Self { token, sid, local })
+    }
+
+    fn effective_path(&self) -> io::Result<String> {
+        let mut environment = null_mut();
+        if unsafe { CreateEnvironmentBlock(&mut environment, self.token.as_raw_handle(), 0) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let result = (|| {
+            // Userenv returns a double-NUL terminated environment block.
+            let mut entry = environment.cast::<u16>();
+            loop {
+                if unsafe { *entry } == 0 {
+                    return Ok(String::new());
+                }
+                let mut len = 0;
+                while unsafe { *entry.add(len) } != 0 {
+                    len += 1;
+                }
+                let data = unsafe { std::slice::from_raw_parts(entry, len) };
+                if let Some((key, value)) = String::from_utf16(data).ok().and_then(|s| {
+                    let (key, value) = s.split_once('=')?;
+                    Some((key.to_owned(), value.to_owned()))
+                }) {
+                    if key.eq_ignore_ascii_case("Path") {
+                        return Ok(value);
+                    }
+                } else if data.starts_with(&[80, 65, 84, 72, 61]) || data.starts_with(&[80, 97, 116, 104, 61]) {
+                    return Err(error("the effective Windows PATH could not be read"));
+                }
+                entry = unsafe { entry.add(len + 1) };
+            }
+        })();
+        unsafe { DestroyEnvironmentBlock(environment) };
+        result
+    }
+}
+
+pub(super) fn sid_text(sid: *mut c_void) -> io::Result<String> {
+    let mut out = null_mut();
+    if sid.is_null() || unsafe { ConvertSidToStringSidW(sid, &mut out) } == 0 {
+        return Err(error("the Windows SID could not be verified"));
+    }
+    let mut len = 0;
+    while unsafe { *out.add(len) } != 0 {
+        len += 1;
+    }
+    let sid = String::from_utf16(unsafe { std::slice::from_raw_parts(out, len) });
+    unsafe { LocalFree(out.cast()) };
+    sid.map_err(|_| error("the Windows SID could not be decoded"))
+}
+
+struct Key(HKEY);
+
+impl Key {
+    fn environment(write: bool) -> io::Result<Self> {
+        let mut current = null_mut();
+        win(unsafe { RegOpenCurrentUser(KEY_READ, &mut current) })?;
+        let current = Self(current);
+        let mut environment = null_mut();
+        let rights = KEY_QUERY_VALUE | if write { KEY_SET_VALUE } else { 0 };
+        win(unsafe { RegOpenKeyExW(current.0, wide("Environment").as_ptr(), 0, rights, &mut environment) })?;
+        Ok(Self(environment))
+    }
+}
+
+impl Drop for Key {
+    fn drop(&mut self) {
+        unsafe { RegCloseKey(self.0) };
+    }
+}
+
+impl Registry for Key {
+    fn read(&mut self) -> io::Result<Image> {
+        let mut bytes = vec![0u8; ABSOLUTE_LIMIT * 2];
+        let mut count = bytes.len() as u32;
+        let mut kind = 0;
+        // The returned count and type describe this one data query. It does
+        // not append a NUL or expand environment variables.
+        let status = unsafe {
+            RegQueryValueExW(self.0, PATH.as_ptr(), null(), &mut kind, bytes.as_mut_ptr(), &mut count)
+        };
+        if status == ERROR_FILE_NOT_FOUND {
+            return Ok(None);
+        }
+        win(status)?;
+        if count as usize > bytes.len() {
+            return Err(error("the Windows PATH read exceeded its bound"));
+        }
+        bytes.truncate(count as usize);
+        Ok(Some(RawPath { kind, bytes }))
+    }
+
+    fn write(&mut self, desired: &Image) -> io::Result<()> {
+        win(unsafe {
+            if let Some(raw) = desired {
+                RegSetValueExW(self.0, PATH.as_ptr(), 0, raw.kind, raw.bytes.as_ptr(), raw.bytes.len() as u32)
+            } else {
+                RegDeleteValueW(self.0, PATH.as_ptr())
+            }
+        })
+    }
+}
+
+#[derive(Debug)]
+pub enum WindowsPathResult {
+    Quiet,
+    Changed(String),
+    Undone(String),
+    Conflict,
+    Refused(String),
+    Unknown(String),
+}
+
+impl WindowsPathResult {
+    pub fn message(&self) -> Option<String> {
+        match self {
+            Self::Quiet => None,
+            Self::Changed(backup) => Some(format!(
+                "Cys added the installed command folder(s) to your Windows PATH. Open a new terminal, or sign out and back in if needed. To undo, run cys path-repair undo. Saved PATH: {backup}. Run one installer at a time when changing PATH."
+            )),
+            Self::Undone(backup) => Some(format!(
+                "Cys restored your saved Windows PATH. Open a new terminal, or sign out and back in if needed. Saved PATH: {backup}."
+            )),
+            Self::Conflict => Some("Your Windows PATH changed. Cys left it as it found it. Finish the other change before trying again.".into()),
+            Self::Refused(reason) => Some(format!("Cys did not change your Windows PATH. {reason}")),
+            Self::Unknown(backup) => Some(format!(
+                "Cys could not verify the final Windows PATH. It will not retry automatically. Saved PATH backup: {backup}."
+            )),
+        }
+    }
+
+    pub fn refused(&self) -> bool {
+        matches!(self, Self::Conflict | Self::Refused(_) | Self::Unknown(_))
+    }
+}
+
+fn refused(reason: impl Into<String>) -> WindowsPathResult {
+    WindowsPathResult::Refused(reason.into())
+}
+
+impl Problem {
+    fn notice(self) -> WindowsPathResult {
+        refused(match self {
+            Self::Malformed => "Its type or raw UTF-16 data is unsupported.",
+            Self::SizeLimit => "The value exceeds the Windows PATH size bound.",
+            Self::PolicyLimit => "Adding a folder would exceed Cys's safe Windows PATH length.",
+            Self::Target => "An installed command folder could not be verified.",
+        })
+    }
+}
+
+struct Transaction {
+    key: Key,
+    store: StateStore,
+}
+
+impl Transaction {
+    fn open(user: &User) -> io::Result<Self> {
+        let key = Key::environment(true)?;
+        let store = StateStore::open(user)?;
+        Ok(Self { key, store })
+    }
+
+    fn recover(&mut self) -> Result<(), WindowsPathResult> {
+        let Some(change) = self.store.ledger.pending.as_ref() else { return Ok(()); };
+        let backup = self.store.latest_backup();
+        let actual = self.key.read().map_err(|_| WindowsPathResult::Unknown(backup.clone()))?;
+        let event = if actual == change.after {
+            Event::Applied
+        } else if actual == change.before {
+            Event::Cancelled
+        } else {
+            return Err(WindowsPathResult::Unknown(backup));
+        };
+        self.store.record(event).map_err(|_| WindowsPathResult::Unknown(backup))
+    }
+
+    fn claim(&mut self, run: &str) -> Result<bool, WindowsPathResult> {
+        if self.store.ledger.claims.contains(run) {
+            return Ok(false);
+        }
+        self.store.record(Event::Claim { run: run.into() })
+            .map_err(|_| refused("Cys could not save the repair claim."))?;
+        Ok(true)
+    }
+
+    fn change(&mut self, change: Change) -> WindowsPathResult {
+        if self.store.record(Event::Intent { change: change.clone() }).is_err() {
+            return refused("Cys could not save and verify the PATH backup.");
+        }
+        let backup = self.store.latest_backup();
+        let observed = compare_write(&mut self.key, &change.before, &change.after);
+        if observed == WriteResult::Unknown {
+            return WindowsPathResult::Unknown(backup);
+        }
+        let event = if observed == WriteResult::Verified { Event::Applied } else { Event::Cancelled };
+        if self.store.record(event).is_err() && observed == WriteResult::Verified {
+            return WindowsPathResult::Unknown(backup);
+        }
+        match observed {
+            WriteResult::Verified => match change.operation {
+                Operation::Undo => WindowsPathResult::Undone(backup),
+                Operation::Append => WindowsPathResult::Changed(backup),
+                Operation::CorrectKind => WindowsPathResult::Quiet,
+            },
+            WriteResult::Drift => WindowsPathResult::Conflict,
+            WriteResult::Unreadable | WriteResult::Unchanged => refused("Cys could not safely update the registry."),
+            WriteResult::Unknown => unreachable!(),
+        }
+    }
+
+    fn append(&mut self, user: &User, run: &str, targets: &[PathBuf]) -> WindowsPathResult {
+        if targets.is_empty() {
+            return WindowsPathResult::Quiet;
+        }
+        match self.claim(run) {
+            Ok(true) => {}
+            Ok(false) => return WindowsPathResult::Quiet,
+            Err(outcome) => return outcome,
+        }
+        let before = match self.key.read() {
+            Ok(image) => image,
+            Err(_) => return refused("The Windows PATH value could not be read."),
+        };
+        if self.store.ledger.active.last().is_some_and(|previous| previous.after != before) {
+            return WindowsPathResult::Conflict;
+        }
+        let dirs = match missing_directories(user, targets) {
+            Ok(dirs) => dirs,
+            Err(_) => return refused("Windows command discovery or the installed command could not be verified."),
+        };
+        let dirs = dirs.iter().map(String::as_str).collect::<Vec<_>>();
+        match plan_append(&before, &dirs) {
+            Ok(Some(next)) => self.change(Change {
+                operation: Operation::Append,
+                run: run.into(),
+                before,
+                after: Some(next),
+            }),
+            Ok(None) => WindowsPathResult::Quiet,
+            Err(problem) => problem.notice(),
+        }
+    }
+}
+
+fn local_disk(path: &Path) -> bool {
+    let Some(std::path::Component::Prefix(prefix)) = path.components().next() else { return false; };
+    let drive = match prefix.kind() {
+        Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => drive,
+        _ => return false,
+    };
+    let root = [u16::from(drive), u16::from(b':'), u16::from(b'\\'), 0];
+    // DRIVE_FIXED = 3. Network, removable and relative paths confer no authority.
+    path.is_absolute() && unsafe { GetDriveTypeW(root.as_ptr()) == 3 }
+}
+
+fn missing_directories(user: &User, targets: &[PathBuf]) -> io::Result<Vec<String>> {
+    let search = user.effective_path()?;
+    let mut missing = Vec::new();
+    for path in targets {
+        let name = path.file_name().ok_or_else(|| error("the command has no name"))?;
+        let dir = path.parent().ok_or_else(|| error("the command has no directory"))?;
+        if !local_disk(path) {
+            return Err(error("the command is outside a local fixed drive"));
+        }
+        let _command = input_file(path)?;
+        let canonical = path.canonicalize()?;
+        let mut visible = false;
+        for entry in search.split(';').filter(|entry| !entry.is_empty()) {
+            let directory = Path::new(entry.trim_matches('"'));
+            if !local_disk(directory) {
+                return Err(error("an earlier PATH entry could not be verified"));
+            }
+            let candidate = directory.join(name);
+            match candidate.canonicalize() {
+                Ok(found) if found == canonical => {
+                    visible = true;
+                    break;
+                }
+                Ok(_) => return Err(error("an earlier command shadows the installed command")),
+                Err(failure) if failure.kind() == io::ErrorKind::NotFound => continue,
+                Err(failure) => return Err(failure),
+            }
+        }
+        if !visible {
+            let dir = dir.to_str().ok_or_else(|| error("the command directory is not valid UTF-16"))?;
+            missing.push(dir.to_owned());
+        }
+    }
+    Ok(missing)
+}
+
+// This runs after the transaction releases its key and state lock. The caller
+// never waits for the sum of the per-window Win32 timeouts.
+fn notify(wait: bool) {
+    let (done, receipt) = std::sync::mpsc::sync_channel(1);
+    if std::thread::Builder::new().name("windows-path-notice".into()).spawn(move || {
+        let setting = wide("Environment");
+        unsafe {
+            SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, setting.as_ptr() as isize,
+                                SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT, 100, null_mut());
+        }
+        let _ = done.send(());
+    }).is_ok() && wait {
+        let _ = receipt.recv_timeout(Duration::from_secs(1));
+    }
+}
+
+fn repair(user: &User, run: &str, targets: &[PathBuf]) -> WindowsPathResult {
+    match Transaction::open(user) {
+        Ok(mut txn) => match txn.recover() {
+            Ok(()) => txn.append(user, run, targets),
+            Err(outcome) => outcome,
+        },
+        Err(_) => refused("The Windows PATH or private repair state could not be opened safely."),
+    }
+}
+
+fn installed_cys(user: &User) -> io::Result<(PathBuf, String)> {
+    let exe = std::env::current_exe()?;
+    let expected = user.local.join("cys").join("cys.exe");
+    let _directories = store::hold_directories(expected.parent().unwrap())?;
+    let mut file = input_file(&exe)?;
+    if exe.canonicalize()? != expected.canonicalize()? {
+        return Err(error("the installed Cys command is not in the verified per-user installation"));
+    }
+    let marker = store::read_text(input_file(&expected.with_file_name("cys-installed-version.txt"))?, 128)?;
+    if marker.trim() != env!("CARGO_PKG_VERSION") {
+        return Err(error("the installed Cys version could not be verified"));
+    }
+    let mut hasher = Sha256::new();
+    io::copy(&mut file, &mut hasher)?;
+    Ok((expected, format!("{:x}", hasher.finalize())))
+}
+
+pub fn install() -> WindowsPathResult {
+    let Ok(user) = User::current() else { return refused("The per-user Windows profile could not be verified."); };
+    let Ok((exe, generation)) = installed_cys(&user) else { return refused("The per-user Cys installation could not be verified."); };
+    let result = repair(&user, &format!("install:{generation}"), &[exe]);
+    if matches!(result, WindowsPathResult::Changed(_)) {
+        notify(true);
+    }
+    result
+}
+
+pub struct VendorPath {
+    sid: String,
+    image: Image,
+}
+
+pub fn read_before_vendor() -> Option<VendorPath> {
+    let user = User::current().ok()?;
+    let image = Key::environment(false).ok()?.read().ok()?;
+    Some(VendorPath { sid: user.sid, image })
+}
+
+pub fn finish_guided(before: Option<VendorPath>, run: &crate::agent_install::RunState) -> WindowsPathResult {
+    use crate::agent_install::Verdict;
+    let targets: Vec<_> = run.outcomes.iter()
+        .filter(|item| item.selected && matches!(item.verdict, Verdict::Installed | Verdict::Present))
+        .filter_map(|item| item.path.clone()).collect();
+    if !run.done() || targets.is_empty() {
+        return WindowsPathResult::Quiet;
+    }
+    let Ok(user) = User::current() else { return refused("The per-user Windows profile could not be verified."); };
+    let Some(before) = before.filter(|capture| capture.sid == user.sid) else {
+        return refused("The PATH before the vendor install could not be verified.");
+    };
+    let run_id = format!("guided:{}", run.run_id);
+    let result = (|| {
+        let Ok(mut txn) = Transaction::open(&user) else {
+            return refused("The Windows PATH or private repair state could not be opened safely.");
+        };
+        if let Err(outcome) = txn.recover() {
+            return outcome;
+        }
+        let after = match txn.key.read() {
+            Ok(image) => image,
+            Err(_) => return refused("The PATH after the vendor install could not be read."),
+        };
+        let mut corrected = false;
+        match plan_type_correction(&before.image, &after) {
+            Ok(Some(fixed)) => {
+                let kind_run = format!("{run_id}:kind");
+                match txn.claim(&kind_run) {
+                    Ok(true) => {}
+                    Ok(false) => return refused("The vendor PATH type repair was already attempted."),
+                    Err(result) => return result,
+                }
+                let outcome = txn.change(Change {
+                    operation: Operation::CorrectKind,
+                    run: kind_run,
+                    before: after,
+                    after: Some(fixed),
+                });
+                if outcome.refused() {
+                    return outcome;
+                }
+                corrected = true;
+            }
+            Ok(None) => {}
+            Err(problem) => return problem.notice(),
+        }
+        let result = txn.append(&user, &run_id, &targets);
+        if corrected && !matches!(result, WindowsPathResult::Changed(_)) {
+            // The append result must not imply that the observed type-only
+            // correction made no change.
+            let backup = txn.store.latest_backup();
+            return WindowsPathResult::Unknown(backup);
+        }
+        result
+    })();
+    if matches!(result, WindowsPathResult::Changed(_) | WindowsPathResult::Unknown(_)) {
+        notify(false);
+    }
+    result
+}
+
+pub fn undo() -> WindowsPathResult {
+    let Ok(user) = User::current() else { return refused("The per-user Windows profile could not be verified."); };
+    let Ok((_exe, generation)) = installed_cys(&user) else { return refused("The installed Cys command could not be verified."); };
+    let result = (|| {
+        let Ok(mut txn) = Transaction::open(&user) else {
+            return refused("The private PATH repair state could not be opened safely.");
+        };
+        if let Err(outcome) = txn.recover() {
+            return outcome;
+        }
+        let run = format!("undo:{generation}:{}", txn.store.sequence);
+        let Some(change) = txn.store.ledger.undo_change(run.clone()) else {
+            return WindowsPathResult::Quiet;
+        };
+        match txn.claim(&run) {
+            Ok(true) => txn.change(change),
+            Ok(false) => WindowsPathResult::Quiet,
+            Err(outcome) => outcome,
+        }
+    })();
+    if matches!(result, WindowsPathResult::Undone(_)) {
+        notify(true);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests;

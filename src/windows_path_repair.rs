@@ -260,7 +260,7 @@ impl Ledger {
 #[cfg(windows)]
 mod native;
 #[cfg(windows)]
-pub use native::{finish_guided, install, read_before_vendor, undo, WindowsPathResult};
+pub use native::{finish_guided, install, read_before_vendor, undo, VendorPath, WindowsPathResult};
 
 #[cfg(test)]
 mod tests;
