@@ -7713,14 +7713,16 @@ fn agent_install_start(app: AppHandle, selected: Vec<cys::agent_install::Cli>) -
         .spawn(move || {
             let _guard = guard;
             let home_p = cys::home_dir();
-            // G-WIN: Codex 의 Windows 설치기가 USER Path 값 형식을 REG_EXPAND_SZ → REG_SZ 로 바꾸는 것(RUNNER-3CLI.md X2)을
-            // 실행 뒤 되돌린다. unix 에서는 읽기가 None 이라 아무것도 하지 않는다. 쓰기 실패는 설치 결과를 바꾸지 않는다.
-            let (end, _path_kind_write) = ai::guard_user_path_kind(&ai::user_path_read, &ai::user_path_write, || {
-                ai::run_plan_safely(&plan, &mut |s| {
-                    let _ = ai::write_result(&home_p, s);
-                })
+            #[cfg(windows)]
+            let before = cys::windows_path_repair::read_before_vendor();
+            let end = ai::run_plan_safely(&plan, &mut |s| {
+                let _ = ai::write_result(&home_p, s);
             });
             let payload: Value = serde_json::from_str(&ai::run_state_json(&end)).unwrap_or(Value::Null);
+            #[cfg(windows)]
+            if let Some(message) = cys::windows_path_repair::finish_guided(before, &end).message() {
+                let _ = app.emit("windows-path-repair-notice", message);
+            }
             let _ = app.emit("agent-install-done", payload);
         })
         .is_ok()

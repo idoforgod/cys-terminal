@@ -787,6 +787,10 @@ cys_post_ok:
   FileClose $4
 cys_post_nomarker:
   ClearErrors
+  ; Optional PATH repair never changes the installer outcome.
+  nsExec::ExecToLog '"$INSTDIR\cys.exe" path-repair install'
+  Pop $R0
+  ClearErrors
 
   ; 바탕화면 바로가기 자동 생성(2026-07-05 오너 지시). Tauri NSIS 템플릿은 일반 GUI 설치에서
   ; 마침 페이지 체크박스(사용자 클릭)에만 의존해 자동 생성이 아니다 — 템플릿 내장 함수를 직접 호출해
@@ -797,6 +801,12 @@ cys_post_nomarker:
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
+  ; A product update retains the current PATH receipt. Explicit uninstall may undo it.
+  StrCmp $UpdateMode 1 cys_un_path_done
+  nsExec::ExecToLog '"$INSTDIR\cys.exe" path-repair undo'
+  Pop $R0
+cys_un_path_done:
+  ClearErrors
   ; 제거(uninstall)는 의도적 전면 종료 — 세션 보존 대상이 아니다. lame-duck(.prev*)까지 정리.
   nsExec::Exec 'taskkill /F /T /IM cys-app.exe'
   Pop $R0

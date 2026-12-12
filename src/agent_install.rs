@@ -1326,6 +1326,7 @@ mod view_tests {
 // PATH 내용 수리(항목 추가·순서)는 unit B 몫이다 — 여기서는 형식만.
 
 /// 레지스트리 값 형식(필요한 둘만 이름을 갖는다).
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegKind {
     /// REG_SZ (1)
@@ -1337,7 +1338,8 @@ pub enum RegKind {
 
 /// 설치 전·후의 (형식, 원문) → 되돌려 쓸 값. **REG_EXPAND_SZ 였는데 REG_SZ 가 된 경우만** (ExpandSz, 지금 원문).
 /// 값이 사라졌거나 새로 생겼거나 다른 방향으로 바뀐 경우는 건드리지 않는다(None).
-pub fn path_kind_repair(before: Option<&(RegKind, String)>, after: Option<&(RegKind, String)>) -> Option<(RegKind, String)> {
+#[cfg(test)]
+fn path_kind_repair(before: Option<&(RegKind, String)>, after: Option<&(RegKind, String)>) -> Option<(RegKind, String)> {
     match (before, after) {
         (Some((RegKind::ExpandSz, _)), Some((RegKind::Sz, now))) => Some((RegKind::ExpandSz, now.clone())),
         _ => None,
@@ -1346,7 +1348,8 @@ pub fn path_kind_repair(before: Option<&(RegKind, String)>, after: Option<&(RegK
 
 /// `run` 앞뒤로 USER Path 를 재고, [`path_kind_repair`] 가 말하는 때만 다시 쓴다. 읽기·쓰기는 주입(시험은 가짜, 운영은 레지스트리).
 /// 쓰기 실패는 설치 결과를 바꾸지 않는다(돌려주는 두 번째 값으로만 알린다).
-pub fn guard_user_path_kind<T>(
+#[cfg(test)]
+fn guard_user_path_kind<T>(
     read: &dyn Fn() -> Option<(RegKind, String)>,
     write: &dyn Fn(RegKind, &str) -> Result<(), String>,
     run: impl FnOnce() -> T,
@@ -1356,94 +1359,6 @@ pub fn guard_user_path_kind<T>(
     let after = read();
     let wrote = path_kind_repair(before.as_ref(), after.as_ref()).map(|(k, d)| write(k, &d));
     (out, wrote)
-}
-
-/// 운영용: 이 OS 의 USER Path 읽기(Windows 레지스트리 HKCU\Environment\Path, 펼치지 않은 원문). 그 밖의 OS 는 None(지킴 없음).
-pub fn user_path_read() -> Option<(RegKind, String)> {
-    #[cfg(windows)]
-    {
-        win_user_path::read()
-    }
-    #[cfg(not(windows))]
-    {
-        None
-    }
-}
-
-/// 운영용: USER Path 를 주어진 형식·원문으로 다시 쓴다(Windows 만 — 그 밖의 OS 는 Err).
-pub fn user_path_write(kind: RegKind, data: &str) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        win_user_path::write(kind, data)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (kind, data);
-        Err("the USER Path value exists only on Windows".to_string())
-    }
-}
-
-#[cfg(windows)]
-mod win_user_path {
-    use super::RegKind;
-    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
-    use windows_sys::Win32::System::Registry::{
-        RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_EXPAND_SZ, REG_SZ, RRF_NOEXPAND, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
-    };
-
-    fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
-
-    pub fn read() -> Option<(RegKind, String)> {
-        let sub = wide("Environment");
-        let val = wide("Path");
-        let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND;
-        let mut size: u32 = 0;
-        // SAFETY: 크기 질의 — 데이터 포인터 NULL, 출력은 size 하나.
-        let rc = unsafe { RegGetValueW(HKEY_CURRENT_USER, sub.as_ptr(), val.as_ptr(), flags, std::ptr::null_mut(), std::ptr::null_mut(), &mut size) };
-        if rc != ERROR_SUCCESS || size == 0 {
-            return None;
-        }
-        let mut buf: Vec<u16> = vec![0u16; (size as usize / 2) + 1];
-        let mut size2 = (buf.len() * 2) as u32;
-        let mut kind: u32 = 0;
-        // SAFETY: buf 는 size2 바이트를 담는다.
-        let rc2 = unsafe {
-            RegGetValueW(HKEY_CURRENT_USER, sub.as_ptr(), val.as_ptr(), flags, &mut kind, buf.as_mut_ptr() as *mut core::ffi::c_void, &mut size2)
-        };
-        if rc2 != ERROR_SUCCESS {
-            return None;
-        }
-        let n = (size2 as usize / 2).min(buf.len());
-        let text = String::from_utf16_lossy(&buf[..n]).trim_end_matches('\0').to_string();
-        let k = match kind {
-            k if k == REG_SZ => RegKind::Sz,
-            k if k == REG_EXPAND_SZ => RegKind::ExpandSz,
-            other => RegKind::Other(other),
-        };
-        Some((k, text))
-    }
-
-    pub fn write(kind: RegKind, data: &str) -> Result<(), String> {
-        let k = match kind {
-            RegKind::Sz => REG_SZ,
-            RegKind::ExpandSz => REG_EXPAND_SZ,
-            RegKind::Other(n) => return Err(format!("refusing to write registry value type {n}")),
-        };
-        let sub = wide("Environment");
-        let val = wide("Path");
-        let body = wide(data);
-        // SAFETY: body 는 널 종료 UTF-16, 길이는 바이트 단위(널 포함).
-        let rc = unsafe {
-            RegSetKeyValueW(HKEY_CURRENT_USER, sub.as_ptr(), val.as_ptr(), k, body.as_ptr() as *const core::ffi::c_void, (body.len() * 2) as u32)
-        };
-        if rc == ERROR_SUCCESS {
-            Ok(())
-        } else {
-            Err(format!("RegSetKeyValueW failed: {rc}"))
-        }
-    }
 }
 
 #[cfg(test)]

@@ -6,11 +6,12 @@ use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 
 use windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS;
 use windows_sys::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
+    SE_FILE_OBJECT,
 };
 use windows_sys::Win32::Security::{
-    GetAce, IsWellKnownSid, WinBuiltinAdministratorsSid, WinLocalSystemSid, ACCESS_ALLOWED_ACE, ACL,
-    DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, SECURITY_ATTRIBUTES,
+    GetAce, IsWellKnownSid, WinBuiltinAdministratorsSid, WinLocalSystemSid, ACCESS_ALLOWED_ACE,
+    ACL, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, SECURITY_ATTRIBUTES,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateDirectoryW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
@@ -23,7 +24,11 @@ const MAX_RECEIPT_BYTES: u64 = 1 << 20;
 fn checked_kind(file: File, directory: bool) -> io::Result<File> {
     let meta = file.metadata()?;
     if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-        || if directory { !meta.is_dir() } else { !meta.is_file() }
+        || if directory {
+            !meta.is_dir()
+        } else {
+            !meta.is_file()
+        }
     {
         return Err(error("an unsafe Windows PATH repair file was refused"));
     }
@@ -36,18 +41,28 @@ pub(super) fn hold_directories(path: &Path) -> io::Result<Vec<File>> {
     }
     let mut names: Vec<_> = path.ancestors().filter(|part| part.has_root()).collect();
     names.reverse();
-    names.into_iter().map(|name| {
-        let fd = OpenOptions::new().read(true)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
-            .open(name)?;
-        checked_kind(fd, true)
-    }).collect()
+    names
+        .into_iter()
+        .map(|name| {
+            let fd = OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+                .open(name)?;
+            checked_kind(fd, true)
+        })
+        .collect()
 }
 
 pub(super) fn input_file(path: &Path) -> io::Result<File> {
-    checked_kind(OpenOptions::new().read(true).share_mode(FILE_SHARE_READ)
-                 .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)?, false)
+    checked_kind(
+        OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?,
+        false,
+    )
 }
 
 pub(super) fn read_text(file: File, limit: u64) -> io::Result<String> {
@@ -70,12 +85,19 @@ impl Drop for LocalAllocation {
 }
 
 fn private_directory(name: &Path, sid: &str) -> io::Result<()> {
-    let descriptor = wide(format!("O:{sid}D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"));
+    let descriptor = wide(format!(
+        "O:{sid}D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+    ));
     let mut security = LocalAllocation(null_mut());
     if unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(descriptor.as_ptr(), SDDL_REVISION_1,
-                                                             &mut security.0, null_mut())
-    } == 0 {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            descriptor.as_ptr(),
+            SDDL_REVISION_1,
+            &mut security.0,
+            null_mut(),
+        )
+    } == 0
+    {
         return Err(io::Error::last_os_error());
     }
     let attributes = SECURITY_ATTRIBUTES {
@@ -97,11 +119,21 @@ fn check_security(file: &File, sid: &str) -> io::Result<()> {
     let mut acl: *mut ACL = null_mut();
     let mut descriptor = LocalAllocation(null_mut());
     win(unsafe {
-        GetSecurityInfo(file.as_raw_handle(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-                        &mut owner, null_mut(), &mut acl, null_mut(), &mut descriptor.0)
+        GetSecurityInfo(
+            file.as_raw_handle(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            &mut acl,
+            null_mut(),
+            &mut descriptor.0,
+        )
     })?;
     if sid_text(owner)? != sid || acl.is_null() {
-        return Err(error("Windows PATH repair state has an unexpected owner or permissions"));
+        return Err(error(
+            "Windows PATH repair state has an unexpected owner or permissions",
+        ));
     }
     for index in 0..unsafe { (*acl).AceCount } {
         let mut entry = null_mut();
@@ -112,14 +144,20 @@ fn check_security(file: &File, sid: &str) -> io::Result<()> {
         // Accept only ordinary ACCESS_ALLOWED_ACE entries for this user,
         // SYSTEM, and Administrators. An unrecognized ACL shape fails closed.
         if header.AceType != 0 || usize::from(header.AceSize) < size_of::<ACCESS_ALLOWED_ACE>() {
-            return Err(error("Windows PATH repair state has unexpected permissions"));
+            return Err(error(
+                "Windows PATH repair state has unexpected permissions",
+            ));
         }
         let allow = unsafe { &*entry.cast::<ACCESS_ALLOWED_ACE>() };
         let found = (&allow.SidStart as *const u32).cast_mut().cast();
-        if unsafe { IsWellKnownSid(found, WinLocalSystemSid) == 0 && IsWellKnownSid(found, WinBuiltinAdministratorsSid) == 0 }
-            && sid_text(found)? != sid
+        if unsafe {
+            IsWellKnownSid(found, WinLocalSystemSid) == 0
+                && IsWellKnownSid(found, WinBuiltinAdministratorsSid) == 0
+        } && sid_text(found)? != sid
         {
-            return Err(error("Windows PATH repair state is shared with an unexpected user"));
+            return Err(error(
+                "Windows PATH repair state is shared with an unexpected user",
+            ));
         }
     }
     Ok(())
@@ -155,21 +193,39 @@ impl StateStore {
     }
 
     fn open_root(root: PathBuf, mut parents: Vec<File>, sid: &str) -> io::Result<Self> {
-        let held = checked_kind(OpenOptions::new().read(true)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(&root)?, true)?;
+        let held = checked_kind(
+            OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&root)?,
+            true,
+        )?;
         check_security(&held, sid)?;
         parents.push(held);
 
         // The Windows sharing mode denies a second opener, across processes
         // and sessions, and releases the lock on close or process death.
-        let lock = checked_kind(OpenOptions::new().read(true).write(true).create(true).truncate(false)
-            .share_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(root.join("lock"))?, false)?;
+        let lock = checked_kind(
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .share_mode(0)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(root.join("lock"))?,
+            false,
+        )?;
         check_security(&lock, sid)?;
         let mut store = Self {
-            root, sid: sid.into(), _directories: parents, _lock: lock,
-            ledger: Ledger::default(), sequence: 0, backup: None,
+            root,
+            sid: sid.into(),
+            _directories: parents,
+            _lock: lock,
+            ledger: Ledger::default(),
+            sequence: 0,
+            backup: None,
         };
         store.load()?;
         Ok(store)
@@ -202,7 +258,9 @@ impl StateStore {
             let text = read_text(file, MAX_RECEIPT_BYTES)?;
             let record: Record = serde_json::from_str(&text)?;
             if record.schema != 1 || record.sid != self.sid || record.value != SUBJECT {
-                return Err(error("the Windows PATH receipt belongs to a different subject"));
+                return Err(error(
+                    "the Windows PATH receipt belongs to a different subject",
+                ));
             }
             if matches!(&record.event, Event::Intent { .. }) {
                 self.backup = Some(path);
@@ -214,7 +272,11 @@ impl StateStore {
     }
 
     pub(super) fn latest_backup(&self) -> String {
-        self.backup.as_ref().unwrap_or(&self.root).display().to_string()
+        self.backup
+            .as_ref()
+            .unwrap_or(&self.root)
+            .display()
+            .to_string()
     }
 
     pub(super) fn record(&mut self, event: Event) -> io::Result<()> {
@@ -225,11 +287,21 @@ impl StateStore {
         let path = self.file(sequence);
         let is_backup = matches!(event, Event::Intent { .. });
         let body = serde_json::to_string(&Record {
-            schema: 1, sid: self.sid.clone(), value: SUBJECT.into(), event,
+            schema: 1,
+            sid: self.sid.clone(),
+            value: SUBJECT.into(),
+            event,
         })?;
-        let mut file = checked_kind(OpenOptions::new().read(true).write(true).create_new(true)
-            .share_mode(FILE_SHARE_READ).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(&path)?, false)?;
+        let mut file = checked_kind(
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .share_mode(FILE_SHARE_READ)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&path)?,
+            false,
+        )?;
         check_security(&file, &self.sid)?;
         file.write_all(body.as_bytes())?;
         file.sync_all()?;
@@ -239,7 +311,8 @@ impl StateStore {
         if read_text(verified, MAX_RECEIPT_BYTES)? != body {
             return Err(error("the Windows PATH receipt could not be verified"));
         }
-        self.ledger.record(serde_json::from_str::<Record>(&body)?.event)?;
+        self.ledger
+            .record(serde_json::from_str::<Record>(&body)?.event)?;
         self.sequence = sequence;
         if is_backup {
             self.backup = Some(path);

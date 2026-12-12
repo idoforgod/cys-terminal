@@ -77,13 +77,21 @@ fn same_directory(a: &str, b: &str) -> bool {
 }
 
 fn plan_append(before: &Image, directories: &[&str]) -> Result<Image, Problem> {
-    let text = before.as_ref().map(RawPath::text).transpose()?.unwrap_or_default();
+    let text = before
+        .as_ref()
+        .map(RawPath::text)
+        .transpose()?
+        .unwrap_or_default();
     let mut additions = Vec::new();
     for &dir in directories {
         if dir.is_empty() || dir.contains([';', '\0', '"', '%', '\r', '\n']) {
             return Err(Problem::Target);
         }
-        if !text.split(';').chain(additions.iter().copied()).any(|entry| same_directory(entry, dir)) {
+        if !text
+            .split(';')
+            .chain(additions.iter().copied())
+            .any(|entry| same_directory(entry, dir))
+        {
             additions.push(dir);
         }
     }
@@ -92,7 +100,10 @@ fn plan_append(before: &Image, directories: &[&str]) -> Result<Image, Problem> {
     }
     let old_units = before.as_ref().map_or(0, |value| value.bytes.len() / 2 - 1);
     let separator = !text.is_empty() && !text.ends_with(';');
-    let added_units = additions.iter().map(|dir| dir.encode_utf16().count()).sum::<usize>();
+    let added_units = additions
+        .iter()
+        .map(|dir| dir.encode_utf16().count())
+        .sum::<usize>();
     let units = old_units + usize::from(separator) + added_units + additions.len();
     if units > ABSOLUTE_LIMIT {
         return Err(Problem::SizeLimit);
@@ -107,8 +118,17 @@ fn plan_append(before: &Image, directories: &[&str]) -> Result<Image, Problem> {
     if separator {
         bytes.extend_from_slice(&u16::from(b';').to_le_bytes());
     }
-    bytes.extend(additions.join(";").encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
-    Ok(Some(RawPath { kind: before.as_ref().map_or(SZ, |value| value.kind), bytes }))
+    bytes.extend(
+        additions
+            .join(";")
+            .encode_utf16()
+            .chain([0])
+            .flat_map(u16::to_le_bytes),
+    );
+    Ok(Some(RawPath {
+        kind: before.as_ref().map_or(SZ, |value| value.kind),
+        bytes,
+    }))
 }
 
 fn plan_type_correction(before_vendor: &Image, after_vendor: &Image) -> Result<Image, Problem> {
@@ -120,7 +140,10 @@ fn plan_type_correction(before_vendor: &Image, after_vendor: &Image) -> Result<I
     if (before.kind, after.kind) != (EXPAND_SZ, SZ) {
         return Ok(None);
     }
-    Ok(Some(RawPath { kind: EXPAND_SZ, bytes: after.bytes.clone() }))
+    Ok(Some(RawPath {
+        kind: EXPAND_SZ,
+        bytes: after.bytes.clone(),
+    }))
 }
 
 trait Registry {
@@ -171,6 +194,7 @@ struct Change {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case", deny_unknown_fields)]
 enum Event {
+    Bind { generation: String },
     Claim { run: String },
     Intent { change: Change },
     Applied,
@@ -179,6 +203,7 @@ enum Event {
 
 #[derive(Debug, Default)]
 struct Ledger {
+    generation: Option<String>,
     claims: BTreeSet<String>,
     pending: Option<Change>,
     active: Vec<Change>,
@@ -199,9 +224,23 @@ impl Ledger {
 
     fn record(&mut self, event: Event) -> io::Result<()> {
         fn bad() -> io::Error {
-            io::Error::new(io::ErrorKind::InvalidData, "invalid Windows PATH receipt sequence")
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid Windows PATH receipt sequence",
+            )
         }
         match event {
+            Event::Bind { generation } => {
+                if self.pending.is_some()
+                    || generation.len() != 64
+                    || !generation
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                {
+                    return Err(bad());
+                }
+                self.generation = Some(generation);
+            }
             Event::Claim { run } => {
                 if self.pending.is_some() || !self.claims.insert(run.clone()) {
                     return Err(bad());
@@ -212,14 +251,32 @@ impl Ledger {
                 if self.pending.is_some()
                     || self.last_claim.as_deref() != Some(change.run.as_str())
                     || change.before == change.after
-                    || change.before.iter().chain(change.after.iter()).any(|value| value.text().is_err())
+                    || change
+                        .before
+                        .iter()
+                        .chain(change.after.iter())
+                        .any(|value| value.text().is_err())
                 {
                     return Err(bad());
                 }
                 match change.operation {
                     Operation::Append => {
-                        if change.after.is_none()
-                            || self.active.last().is_some_and(|old| old.after != change.before)
+                        let Some(new) = &change.after else {
+                            return Err(bad());
+                        };
+                        if new.bytes.len() / 2 > POLICY_LIMIT
+                            || self
+                                .active
+                                .last()
+                                .is_some_and(|old| old.after != change.before)
+                            || match &change.before {
+                                Some(old) => {
+                                    new.kind != old.kind
+                                        || new.bytes.len() <= old.bytes.len()
+                                        || !new.bytes.starts_with(&old.bytes[..old.bytes.len() - 2])
+                                }
+                                None => new.kind != SZ,
+                            }
                         {
                             return Err(bad());
                         }

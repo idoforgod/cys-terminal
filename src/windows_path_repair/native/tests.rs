@@ -10,13 +10,29 @@ struct RegistryFixture {
 
 impl RegistryFixture {
     fn new(tag: &str) -> Self {
-        let name = wide(format!(r"Software\CysPathRepairFixture-{}-{tag}", std::process::id()));
+        let name = wide(format!(
+            r"Software\CysPathRepairFixture-{}-{tag}",
+            std::process::id()
+        ));
         let mut raw = null_mut();
         win(unsafe {
-            RegCreateKeyExW(HKEY_CURRENT_USER, name.as_ptr(), 0, null_mut(), REG_OPTION_NON_VOLATILE,
-                            KEY_QUERY_VALUE | KEY_SET_VALUE, null(), &mut raw, null_mut())
-        }).unwrap();
-        Self { key: Key(raw), name }
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                name.as_ptr(),
+                0,
+                null_mut(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_QUERY_VALUE | KEY_SET_VALUE,
+                null(),
+                &mut raw,
+                null_mut(),
+            )
+        })
+        .unwrap();
+        Self {
+            key: Key(raw),
+            name,
+        }
     }
 }
 
@@ -35,7 +51,14 @@ fn windows_path_native_contract() {
     let mut fixture = RegistryFixture::new("raw");
     assert_eq!(fixture.key.read().unwrap(), None);
     for kind in [SZ, EXPAND_SZ] {
-        for value in ["", ";", " ; ; ", r"C:\Cys", r"C:\Cys;C:\Cys", "%USERPROFILE%\\tools"] {
+        for value in [
+            "",
+            ";",
+            " ; ; ",
+            r"C:\Cys",
+            r"C:\Cys;C:\Cys",
+            "%USERPROFILE%\\tools",
+        ] {
             let before = fixture_path(kind, value);
             fixture.key.write(&before).unwrap();
             assert_eq!(fixture.key.read().unwrap(), before);
@@ -43,8 +66,14 @@ fn windows_path_native_contract() {
                 assert_eq!(fixture.key.read().unwrap(), before);
                 continue;
             };
-            assert_eq!(compare_write(&mut fixture.key, &before, &Some(next.clone())), WriteResult::Verified);
-            assert_eq!(compare_write(&mut fixture.key, &Some(next), &before), WriteResult::Verified);
+            assert_eq!(
+                compare_write(&mut fixture.key, &before, &Some(next.clone())),
+                WriteResult::Verified
+            );
+            assert_eq!(
+                compare_write(&mut fixture.key, &Some(next), &before),
+                WriteResult::Verified
+            );
             assert_eq!(fixture.key.read().unwrap(), before);
         }
     }
@@ -57,7 +86,10 @@ fn native_surrogates_and_utf16_limits_are_raw() {
     let mut fixture = RegistryFixture::new("units");
     let raw = Some(RawPath::from_units(EXPAND_SZ, [0xd800, 0]));
     fixture.key.write(&raw).unwrap();
-    assert_eq!(plan_append(&fixture.key.read().unwrap(), &[r"C:\Cys"]), Err(Problem::Malformed));
+    assert_eq!(
+        plan_append(&fixture.key.read().unwrap(), &[r"C:\Cys"]),
+        Err(Problem::Malformed)
+    );
     assert_eq!(fixture.key.read().unwrap(), raw);
     for units in [2046, 2047, 2048, 32766, 32767, 32768] {
         let value = format!("{}🐈", "x".repeat(units - 3));
@@ -70,7 +102,11 @@ fn native_surrogates_and_utf16_limits_are_raw() {
             assert_eq!(read.unwrap(), expected);
             assert_eq!(expected.as_ref().unwrap().bytes.len() / 2, units);
             let plan = plan_append(&expected, &[r"C:\Cys"]);
-            let outcome = if units + 7 > ABSOLUTE_LIMIT { Problem::SizeLimit } else { Problem::PolicyLimit };
+            let outcome = if units + 7 > ABSOLUTE_LIMIT {
+                Problem::SizeLimit
+            } else {
+                Problem::PolicyLimit
+            };
             assert_eq!(plan, Err(outcome));
         }
     }
@@ -82,7 +118,19 @@ fn native_query_only_handle_refuses_registry_write() {
     let before = fixture_path(SZ, "unchanged");
     fixture.key.write(&before).unwrap();
     let mut readonly = null_mut();
-    win(unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, fixture.name.as_ptr(), 0, KEY_QUERY_VALUE, &mut readonly) }).unwrap();
-    assert_eq!(compare_write(&mut Key(readonly), &before, &fixture_path(SZ, "wrong")), WriteResult::Unchanged);
+    win(unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            fixture.name.as_ptr(),
+            0,
+            KEY_QUERY_VALUE,
+            &mut readonly,
+        )
+    })
+    .unwrap();
+    assert_eq!(
+        compare_write(&mut Key(readonly), &before, &fixture_path(SZ, "wrong")),
+        WriteResult::Unchanged
+    );
     assert_eq!(fixture.key.read().unwrap(), before);
 }

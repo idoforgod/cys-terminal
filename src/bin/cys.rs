@@ -44,6 +44,13 @@ enum Command {
         #[command(subcommand)]
         action: PathRepairAction,
     },
+    /// Manage this installation's Windows PATH repair.
+    #[cfg(windows)]
+    #[command(name = "path-repair")]
+    WindowsPathRepair {
+        #[command(subcommand)]
+        action: WindowsPathAction,
+    },
     /// Ping the daemon
     Ping,
     /// Identify daemon + caller (uses AITERM_SURFACE_ID env when inside a surface)
@@ -3736,6 +3743,27 @@ fn run_path_repair(system: bool, action: PathRepairAction) -> i32 {
     }
 }
 
+#[cfg(windows)]
+#[derive(Subcommand)]
+enum WindowsPathAction {
+    /// Add the verified per-user Cys command directory.
+    Install,
+    /// Restore the PATH saved by this installation when it still matches.
+    Undo,
+}
+
+#[cfg(windows)]
+fn run_windows_path_repair(action: WindowsPathAction) -> i32 {
+    let outcome = match action {
+        WindowsPathAction::Install => cys::windows_path_repair::install(),
+        WindowsPathAction::Undo => cys::windows_path_repair::undo(),
+    };
+    if let Some(message) = outcome.message() {
+        println!("{message}");
+    }
+    i32::from(outcome.refused())
+}
+
 fn main() {
     // ★SEAL-1 층3: 스레드 생성 전 프로세스 env 봉인 — 이 CLI 가 띄우는 **모든** 자손
     // (`cys run -- <임의명령>`·`launch-agent` 로 뜨는 pane·팩 python 헬퍼)이 상속으로 덮인다.
@@ -3761,6 +3789,10 @@ fn main() {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if let Command::PathRepair { system, action } = cli.command {
         std::process::exit(run_path_repair(system, action));
+    }
+    #[cfg(windows)]
+    if let Command::WindowsPathRepair { action } = cli.command {
+        std::process::exit(run_windows_path_repair(action));
     }
     initialize_lane_identity(&cli.command);
     // 순수 프로브 명령은 자동 기동 금지 — "데몬이 떠 있는가"라는 질문의 답을 바꾸면 안 된다
@@ -6468,6 +6500,8 @@ fn run(command: Command) -> i32 {
     let result = match command {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         Command::PathRepair { system, action } => return run_path_repair(system, action),
+        #[cfg(windows)]
+        Command::WindowsPathRepair { action } => return run_windows_path_repair(action),
         Command::Repair { cmd } => return repair_cli::run(cmd),
         Command::Lanes => cys::lane::delivery_inventory(&cys::lane::state_dir())
             .map(|rows| println!("{}", json!({"ledgers": rows})))

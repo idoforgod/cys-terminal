@@ -10357,6 +10357,9 @@ async function start() {
 
   await listen("daemon-event", (e) => onDaemonEvent(e.payload as Record<string, unknown>));
   // 0153-B: the install engine (unit A) emits this after it wrote ~/.cys/agent-cli-install.json with state "done".
+  await listen<string>("windows-path-repair-notice", ({ payload }) => {
+    stickyToast("windows-path-repair", "system", "PATH", payload);
+  });
   await listen("agent-install-done", () => void claudeAutostartSoon());
   // ★0.14.43(GU): 「팀 직접 만들기」 단계 표지 — Tauri(allocate_dept_daemon)가 cys-dept 의 stderr `[cys-dept] @stage <키>` 줄을 읽는 즉시 올린다.
   //   진행 id 가 맞는 대기 탭의 '지금: …' 줄만 고친다(구 팩은 표지가 없다 — 이 이벤트가 안 오면 단계 줄 없이 경과만 보인다).
