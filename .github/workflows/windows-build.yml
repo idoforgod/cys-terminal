@@ -198,6 +198,26 @@ jobs:
           Write-Host "[help-gate] all three exited 0x00000000 at the default stack"
           exit 0
 
+      - name: Row 6 Windows PATH native registry and installer contract
+        if: github.ref == 'refs/heads/fix/0156-row6-windows-path'
+        timeout-minutes: 15
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo test -p cys-terminal --lib --test windows_path_repair_guard windows_path_repair -- --test-threads=1 --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $installers = @(Get-ChildItem target/release/bundle/nsis/*-setup.exe)
+          if ($installers.Length -ne 1) { throw 'Expected one reviewed Windows installer.' }
+          ./scripts/win-path-repair-native.ps1 -Installer $installers[0].FullName -Evidence (Join-Path $env:RUNNER_TEMP 'row6-windows-path.json')
+
+      - name: Upload row 6 Windows PATH evidence
+        if: always() && github.ref == 'refs/heads/fix/0156-row6-windows-path'
+        uses: actions/upload-artifact@v4
+        with:
+          name: row6-windows-path-native
+          path: ${{ runner.temp }}/row6-windows-path.json
+          if-no-files-found: error
+
       - name: Upload NSIS installer artifact
         if: always()
         uses: actions/upload-artifact@v4
