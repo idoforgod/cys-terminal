@@ -2221,10 +2221,24 @@ fn state_dir(daemon: &Arc<Daemon>) -> std::path::PathBuf {
     crate::state::state_dir(&daemon.socket_path)
 }
 
+fn quarantine_generation(daemon: &Daemon) -> Option<&str> {
+    daemon.queue_quarantine.as_deref().map(|runtime| runtime.alert_generation())
+}
+
+fn tag_quarantine_generation(row: &mut Value, generation: Option<&str>) {
+    if let Some(generation) = generation {
+        row[crate::queue_quarantine::ALERT_GENERATION_FIELD] = json!(generation);
+    }
+}
+
+fn is_current_contribution(row: &Value, generation: &str) -> bool {
+    row[crate::queue_quarantine::ALERT_GENERATION_FIELD].as_str() == Some(generation)
+}
+
 /// 미해결 집합을 디스크에 반영한다(변경이 있을 때만). 상태 락은 **직렬화까지만** 잡고
 /// 파일 I/O 는 밖에서 한다(락 밖 I/O 관례 · `persist_queue_state` 와 같은 규율).
 pub fn persist_pending(daemon: &Arc<Daemon>, now: Now, force: bool) {
-    let (doc, gen) = {
+    let (mut doc, gen) = {
         let mut st = state_lock(daemon);
         // ★(리뷰 R2) 복원이 실패한 세대는 **원본을 덮지 않는다**. 못 읽은 파일 위에 빈 상태를
         //   쓰면 사람이 되찾을 마지막 사본까지 사라진다.
@@ -2242,6 +2256,7 @@ pub fn persist_pending(daemon: &Arc<Daemon>, now: Now, force: bool) {
         st.last_persist_mono = now.mono;
         (st.pending_snapshot_json(now), st.pending_gen)
     };
+    tag_quarantine_generation(&mut doc, quarantine_generation(daemon));
     let dir = state_dir(daemon);
     let _ = std::fs::create_dir_all(&dir);
     match crate::governance::write_json_atomic(&dir, PENDING_FILE, &doc.to_string()) {
@@ -2413,7 +2428,7 @@ pub fn load_pending(daemon: &Arc<Daemon>, now: Now) -> usize {
             return 0;
         }
     };
-    let doc = match serde_json::from_str::<Value>(&raw) {
+    let mut doc = match serde_json::from_str::<Value>(&raw) {
         Ok(d) => d,
         Err(e) => {
             quarantine_pending(daemon, &path, "corrupt", &e.to_string(), now);
@@ -2450,6 +2465,14 @@ pub fn load_pending(daemon: &Arc<Daemon>, now: Now) -> usize {
             "pending_over_absolute_max",
             &format!("보류 {doc_rows}종 > 절대 상한 {PENDING_ABSOLUTE_MAX} — 앞의 {PENDING_ABSOLUTE_MAX}종만 복원한다"),
         );
+    }
+    if let Some(generation) = quarantine_generation(daemon) {
+        if !is_current_contribution(&doc, generation) {
+            // Attribution already preserves the inherited snapshot. Keep its
+            // rate budget and cooldowns, and exclude its contributions before
+            // either restore or admission reconciliation sees them.
+            doc["pending"] = json!([]);
+        }
     }
     let n = {
         let mut st = state_lock(daemon);
@@ -2670,7 +2693,7 @@ fn read_folded_all(daemon: &Arc<Daemon>) -> std::io::Result<FoldedParse> {
         raw.push('\n');
     }
     raw.push_str(&current.unwrap_or_default());
-    Ok(parse_folded(&raw))
+    Ok(parse_folded_for_generation(&raw, quarantine_generation(daemon)))
 }
 
 /// 판독하지 못한 줄이 든 접힘 원장을 **옆으로 치운다**(rename · 바이트 보존 · 삭제 아님).
@@ -2782,10 +2805,12 @@ fn block_fold(daemon: &Arc<Daemon>, why: &str) {
     );
 }
 
-fn folded_row(key: &AlertKey, p: &PendingAlert, now: Now) -> Value {
-    json!({"folded_at": now.epoch, "name": key.name, "surface": key.surface,
+fn folded_row(key: &AlertKey, p: &PendingAlert, now: Now, generation: Option<&str>) -> Value {
+    let mut row = json!({"folded_at": now.epoch, "name": key.name, "surface": key.surface,
            "detail": key.detail, "first_seen": p.first_seen, "last_seen": p.last_seen,
-           "count": p.count, "summary": p.summary, "reason": p.reason})
+           "count": p.count, "summary": p.summary, "reason": p.reason});
+    tag_quarantine_generation(&mut row, generation);
+    row
 }
 
 /// 접힘 원장 파싱 결과 — 되살릴 행과 **판독하지 못한 줄 수**를 함께 돌려준다.
@@ -2797,7 +2822,12 @@ struct FoldedParse {
 
 /// 접힘 원장 파싱 — 키로 **병합**하고 우선순위(에지 1회 먼저 · 그 다음 오래된 것)로 정렬한다.
 /// 비대상 이름·깨진 줄은 버린다(파일이 조작돼도 되먹임 이름이 되살아나지 않는다).
+#[cfg(test)]
 fn parse_folded(raw: &str) -> FoldedParse {
+    parse_folded_for_generation(raw, None)
+}
+
+fn parse_folded_for_generation(raw: &str, generation: Option<&str>) -> FoldedParse {
     let mut merged: BTreeMap<AlertKey, PendingAlert> = BTreeMap::new();
     // ★(수렴 R2 · triage X2 잔여) **버린 이유를 가른다.** "비대상 이름이라 버렸다" 는 의도된
     //   정책이고, "판독하지 못해 버렸다" 는 손상이다. 종전에는 둘이 같은 모양(조용한 continue)
@@ -2819,6 +2849,11 @@ fn parse_folded(raw: &str) -> FoldedParse {
             damaged += 1; // 우리가 쓴 행은 언제나 문자열 name 을 진다 — 없으면 손상이다
             continue;
         };
+        if generation.is_some_and(|id| !is_current_contribution(&r, id)) {
+            // The preserved predecessor cannot supply the count or summary
+            // of a fresh event, even on the first surviving cold read.
+            continue;
+        }
         if !routable(name) || name == OVERFLOW_NAME {
             continue; // 정책상 폐기(되먹임 이름이 되살아나지 않는다) — 손상이 아니다
         }
@@ -2910,7 +2945,7 @@ fn write_folded_rows(daemon: &Arc<Daemon>, rows: &[(AlertKey, PendingAlert)], no
     }
     let mut body = String::new();
     for (k, p) in rows {
-        body.push_str(&folded_row(k, p, now).to_string());
+        body.push_str(&folded_row(k, p, now, quarantine_generation(daemon)).to_string());
         body.push('\n');
     }
     crate::governance::write_json_atomic(&dir, FOLDED_FILE, &body)?;
@@ -3062,7 +3097,7 @@ fn spill_folded(daemon: &Arc<Daemon>, victims: &[(AlertKey, PendingAlert)], now:
     // 위의 개행 보정과 파싱의 행 단위 복구가 남은 층이다.
     let mut buf = String::new();
     for (k, p) in victims {
-        buf.push_str(&folded_row(k, p, now).to_string());
+        buf.push_str(&folded_row(k, p, now, quarantine_generation(daemon)).to_string());
         buf.push('\n');
     }
     f.write_all(buf.as_bytes())?;

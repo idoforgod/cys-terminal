@@ -35,6 +35,7 @@ mod approval_risk;
 mod boot_supervisor;
 mod caps;
 mod channels;
+mod queue_quarantine;
 mod classifier;
 // A-ID S1 (0.14.52) close authorization: original-child probe + pure owner evaluator (not wired yet — S3/S11).
 mod close_auth;
@@ -1386,7 +1387,16 @@ async fn async_main() {
             Err(e) => eprintln!("[cysd] pack auto-install task failed: {e}"),
         }
     }
-    let daemon = Daemon::new(socket_path.clone());
+    let daemon = {
+        #[cfg(unix)]
+        let daemon = match &_lock_file {
+            Ok(lock) => daemon_with_queue_startup(&socket_path, Some(lock)),
+            Err(error) => Daemon::new_without_endpoint_lock(socket_path.clone(), error.to_string()),
+        };
+        #[cfg(not(unix))]
+        let daemon = daemon_with_queue_startup(&socket_path, None);
+        daemon
+    };
     // ★(0.14.44 · A3) 승인 묶음 식별자를 부팅 때 한 번 만들어 둔다(상태 폴더의 `approval-lane` 파일 · 만들지 못하면 메모리 값 + 로그 한 줄 · 부팅을 막지 않는다).
     let _ = approval::lane_value(&socket_path, &crate::state::state_dir(&socket_path));
     // ★R1 배달 원장: 이 데몬 인스턴스 표식을 팩 계약 상태 디렉터리에 쓴다(best-effort).
@@ -1688,6 +1698,11 @@ async fn accept_loop(daemon: Arc<Daemon>, socket_path: &std::path::Path) {
     // 하므로 main()으로 전진했다(경쟁 패자가 부수효과 실행 전 즉사). 락 파일 핸들은 main 스코프에서
     // 데몬 수명 동안 보유된다. 여기(accept_loop)에는 소켓 바인드·수신 준비만 남긴다.
     // Refuse to start if a live daemon already owns the socket (중복 기동 방지 — 거버넌스 철학).
+    if daemon.endpoint_lock_error.is_some() {
+        // The tolerated fallback may serve status and direct typing. Hold
+        // inherited queue work before binding if custody is unresolved.
+        let _ = daemon.queue_quarantine_refusal();
+    }
     if socket_path.exists() {
         if std::os::unix::net::UnixStream::connect(socket_path).is_ok() {
             eprintln!(
@@ -1757,6 +1772,22 @@ async fn accept_loop(daemon: Arc<Daemon>, socket_path: &std::path::Path) {
     }
 }
 
+fn daemon_with_queue_startup(
+    socket: &std::path::Path,
+    endpoint_lock: Option<&std::fs::File>,
+) -> Arc<Daemon> {
+    let root = state::state_dir(socket);
+    let selected = std::fs::create_dir_all(&root)
+        .and_then(|()| queue_quarantine::prepare_startup(&root, socket, endpoint_lock));
+    match selected {
+        Ok(startup) => Daemon::new_from_queue_startup(socket.to_owned(), startup),
+        Err(error) => {
+            eprintln!("queue quarantine startup refused for {}: {error}", root.display());
+            std::process::exit(1);
+        }
+    }
+}
+
 /// ★W3 startup lock 획득 — 경합 시 데드맨 에스컬레이션(hung 홀더 회수·인수)까지 수행한다.
 /// 성공 시 락파일에 자기 pid 기록 + heartbeat 초기 touch 후 락 핸들 반환(데몬 수명 동안 보유).
 /// 락 파일 자체를 못 열면 None(기존 동작 — connect 점검만으로 진행).
@@ -1766,7 +1797,7 @@ fn acquire_startup_lock(
     lock_path: &std::path::Path,
     socket_path: &std::path::Path,
     state_dir: &std::path::Path,
-) -> Option<std::fs::File> {
+) -> std::io::Result<std::fs::File> {
     use std::os::unix::io::AsRawFd;
     let mut file = match std::fs::OpenOptions::new()
         .create(true)
@@ -1775,14 +1806,14 @@ fn acquire_startup_lock(
         .open(lock_path)
     {
         Ok(f) => f,
-        Err(_) => return None, // 락 파일 생성 실패 — 기존 connect 점검만으로 진행
+        Err(error) => return Err(error), // The existing lock-less startup fallback still proceeds.
     };
     let try_flock =
         |f: &std::fs::File| unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 };
 
     if try_flock(&file) {
         deadman::claim_lock(&mut file, state_dir);
-        return Some(file);
+        return Ok(file);
     }
 
     // ★WS-7: try_flock 실패는 곧바로 데드맨 판정으로 넘기지 않고 **지수 백오프+지터로 재시도**한다.
@@ -1796,8 +1827,14 @@ fn acquire_startup_lock(
         std::thread::sleep(jittered(backoff));
         if try_flock(&file) {
             deadman::claim_lock(&mut file, state_dir);
-            return Some(file);
+            return Ok(file);
         }
+    }
+
+    // Quarantine does not authorize the healthy-start deadman takeover.
+    if !matches!(queue_quarantine::needs_custody_isolation(state_dir), Ok(false)) {
+        log_lock_loss(state_dir, lock_path, "queue-custody-not-exclusive");
+        std::process::exit(1);
     }
 
     // 경합: 현재 홀더 상태 진단(pid·소켓 응답·heartbeat 신선도) → 판정.
@@ -1816,7 +1853,7 @@ fn acquire_startup_lock(
             {
                 deadman::claim_lock(&mut file, state_dir);
                 eprintln!("[cysd] deadman: reclaimed startup lock from dead holder (pid {pid})");
-                return Some(file);
+                return Ok(file);
             }
             log_lock_loss(state_dir, lock_path, "dead-holder-reclaim-failed");
             std::process::exit(1);
@@ -3582,8 +3619,7 @@ fn push_wall_loud(daemon: &std::sync::Arc<Daemon>, bounds: &phoenix_plan::HookBo
 
 /// T1-3: UDS peer pid 조회 — macOS LOCAL_PEERPID, Linux SO_PEERCRED.
 #[cfg(unix)]
-fn peer_pid(stream: &tokio::net::UnixStream) -> Option<u32> {
-    use std::os::unix::io::AsRawFd;
+fn peer_pid(stream: &impl std::os::unix::io::AsRawFd) -> Option<u32> {
     let fd = stream.as_raw_fd();
     #[cfg(target_os = "macos")]
     {
