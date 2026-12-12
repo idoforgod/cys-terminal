@@ -9,16 +9,6 @@ const EXPAND_SZ: u32 = 2;
 const POLICY_LIMIT: usize = 2047;
 const ABSOLUTE_LIMIT: usize = 32767;
 
-const MAX_RECEIPTS: usize = 2048;
-const CHANGE_RECEIPTS: usize = 3; // Claim, Intent, then Applied or Cancelled.
-
-fn has_receipt_room(sequence: usize, rebind: bool, correction: bool) -> bool {
-    // Reserve the append and exact undo as complete sequences. The guided
-    // path may perform its own type correction first. Bind costs one event.
-    let remaining = CHANGE_RECEIPTS * (2 + usize::from(correction)) + usize::from(rebind);
-    sequence <= MAX_RECEIPTS - remaining
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawPath {
@@ -201,17 +191,18 @@ struct Change {
     after: Image,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case", deny_unknown_fields)]
 enum Event {
     Bind { generation: String },
+    Rebind { from: String, generation: String },
     Claim { run: String },
     Intent { change: Change },
     Applied,
     Cancelled,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 struct Ledger {
     generation: Option<String>,
     claims: BTreeSet<String>,
@@ -241,11 +232,16 @@ impl Ledger {
         }
         match event {
             Event::Bind { generation } => {
+                if self.pending.is_some() || !valid_generation(&generation) {
+                    return Err(bad());
+                }
+                self.generation = Some(generation);
+            }
+            Event::Rebind { from, generation } => {
                 if self.pending.is_some()
-                    || generation.len() != 64
-                    || !generation
-                        .bytes()
-                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                    || self.generation.as_deref() != Some(&from)
+                    || from == generation
+                    || !valid_generation(&generation)
                 {
                     return Err(bad());
                 }
@@ -324,6 +320,13 @@ impl Ledger {
     }
 }
 
+fn valid_generation(generation: &str) -> bool {
+    generation.len() == 64
+        && generation
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Record {
@@ -351,6 +354,8 @@ fn receipt_event(text: &str, sid: &str) -> io::Result<Option<Event>> {
     }
     Ok(Some(record.event))
 }
+
+mod compaction;
 
 #[cfg(windows)]
 mod native;
