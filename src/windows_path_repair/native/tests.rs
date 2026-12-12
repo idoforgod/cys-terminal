@@ -598,3 +598,137 @@ fn native_receipt_capacity_preserves_exact_undo_across_reopen() {
         fs::remove_dir_all(local).unwrap();
     }
 }
+
+fn fixture_installation(user: &User, contents: &[u8]) -> Installation {
+    let directory = user.local.join("cys");
+    fs::create_dir_all(&directory).unwrap();
+    fs::write(
+        directory.join("cys-installed-version.txt"),
+        env!("CARGO_PKG_VERSION"),
+    )
+    .unwrap();
+    let caller = directory.join("cys.exe");
+    fs::write(&caller, contents).unwrap();
+    Installation::capture(user, "cys.exe", caller).unwrap()
+}
+
+fn fixture_transaction(
+    user: &User,
+    fixture: &RegistryFixture,
+    installation: Installation,
+) -> Transaction {
+    let mut raw = null_mut();
+    win(unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            fixture.name.as_ptr(),
+            0,
+            KEY_QUERY_VALUE | KEY_SET_VALUE,
+            &mut raw,
+        )
+    })
+    .unwrap();
+    Transaction {
+        key: Key(raw),
+        store: StateStore::open(user).unwrap(),
+        installation,
+    }
+}
+
+fn fixture_active_append(txn: &mut Transaction) -> Change {
+    txn.bind().unwrap();
+    let before = txn.key.read().unwrap();
+    let after = plan_append(&before, &[r"C:\Cys"]).unwrap();
+    let change = Change {
+        operation: Operation::Append,
+        run: "initial".into(),
+        before,
+        after,
+    };
+    assert!(txn.claim("initial").unwrap());
+    assert!(matches!(
+        txn.change(change.clone()),
+        WindowsPathResult::Changed { .. }
+    ));
+    change
+}
+
+#[test]
+fn native_superseded_unrecorded_installation_cannot_rebind_or_undo() {
+    let (user, local) = receipt_profile();
+    let fixture = RegistryFixture::new("superseded-install");
+    let a = fixture_installation(&user, b"installed A");
+    let mut first = fixture_transaction(&user, &fixture, a);
+    let append = fixture_active_append(&mut first);
+    drop(first);
+
+    let b = fixture_installation(&user, b"installed B before its callback");
+    {
+        let mut b_authorized = fixture_transaction(&user, &fixture, b.clone());
+        let sequence = b_authorized.store.journal.sequence;
+        let undo = b_authorized
+            .store
+            .journal
+            .ledger
+            .undo_change("b-pending".into())
+            .unwrap();
+        // A replacement at the independently checked mutation boundary.
+        let _c = fixture_installation(&user, b"installed C replaces B");
+        assert!(b_authorized.claim(&undo.run).unwrap());
+        assert!(b_authorized.change(undo).refused());
+        assert_eq!(b_authorized.key.read().unwrap(), append.after);
+        assert!(b_authorized.store.journal.sequence >= sequence);
+    }
+    let c = fixture_installation(&user, b"installed C replaces B");
+    let mut current = fixture_transaction(&user, &fixture, c);
+    current.recover().unwrap();
+    current.bind().unwrap();
+    let c_generation = current.store.journal.ledger.generation.clone();
+    let settled = current.store.journal.sequence;
+    drop(current);
+
+    let mut resumed_b = fixture_transaction(&user, &fixture, b);
+    let result = resumed_b.undo();
+    assert!(result.refused());
+    assert!(result.message().unwrap().contains("installation changed"));
+    assert_eq!(resumed_b.key.read().unwrap(), append.after);
+    assert_eq!(resumed_b.store.journal.ledger.generation, c_generation);
+    assert_eq!(resumed_b.store.journal.sequence, settled);
+    drop(resumed_b);
+    fs::remove_dir_all(local).unwrap();
+}
+
+#[test]
+fn native_guided_kind_restoration_restores_exact_undo() {
+    let (user, local) = receipt_profile();
+    let mut fixture = RegistryFixture::new("restore-active-kind");
+    fixture
+        .key
+        .write(&fixture_path(EXPAND_SZ, "original;%TOOLS%"))
+        .unwrap();
+    let installation = fixture_installation(&user, b"verified installation");
+    let mut install = fixture_transaction(&user, &fixture, installation.clone());
+    let append = fixture_active_append(&mut install);
+    drop(install);
+
+    let mut flipped = append.after.clone().unwrap();
+    flipped.kind = SZ;
+    let flipped = Some(flipped);
+    fixture.key.write(&flipped).unwrap();
+    let fixed = plan_type_correction(&append.after, &flipped)
+        .unwrap()
+        .unwrap();
+    let mut guided = fixture_transaction(&user, &fixture, installation.clone());
+    guided.restore_kind("guided:flip", flipped, fixed).unwrap();
+    assert_eq!(guided.key.read().unwrap(), append.after);
+    drop(guided);
+
+    let mut installed_undo = fixture_transaction(&user, &fixture, installation);
+    assert!(matches!(
+        installed_undo.undo(),
+        WindowsPathResult::Undone(_)
+    ));
+    assert_eq!(installed_undo.key.read().unwrap(), append.before);
+    drop(installed_undo);
+    fs::remove_dir_all(local).unwrap();
+}

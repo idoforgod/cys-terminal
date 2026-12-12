@@ -347,3 +347,44 @@ fn legacy_partial_completion_preserves_the_pending_preimage() {
     assert_eq!(undo.before, after);
     assert_eq!(undo.after, before);
 }
+
+#[test]
+fn windows_path_repair_guard_refuses_a_superseded_generation_after_raw_check() {
+    let current = Some(raw(EXPAND_SZ, "old;C:\\Cys"));
+    let mut registry = Fixture::new(current.clone());
+    let retired = compare_authorized_write(&mut registry, &current, &None, || {
+        Err::<(), _>(std::io::Error::other("installation changed"))
+    });
+    assert_eq!(retired, WriteResult::Unauthorized);
+    assert_eq!(
+        (registry.value.clone(), registry.setters),
+        (current.clone(), 0)
+    );
+    assert_eq!(
+        compare_authorized_write(&mut registry, &current, &None, || Ok(())),
+        WriteResult::Verified
+    );
+    assert_eq!((registry.value, registry.setters), (None, 1));
+}
+
+#[test]
+fn windows_path_repair_only_restores_a_kind_that_matches_the_active_postimage() {
+    let before = Some(raw(EXPAND_SZ, "old"));
+    let after = plan_append(&before, &[r"C:\Cys"]).unwrap();
+    let active = Change {
+        operation: Operation::Append,
+        run: "active".into(),
+        before,
+        after: after.clone(),
+    };
+    let observed = Some(raw(SZ, "old;C:\\Cys"));
+    let correction = plan_type_correction(&after, &observed).unwrap().unwrap();
+    assert_eq!(
+        active_type_restoration(Some(&active), &correction),
+        Ok(true)
+    );
+    assert_eq!(active_type_restoration(None, &correction), Ok(false));
+    for incompatible in [raw(EXPAND_SZ, "old;other"), raw(SZ, "old;C:\\Cys")] {
+        assert!(active_type_restoration(Some(&active), &incompatible).is_err());
+    }
+}

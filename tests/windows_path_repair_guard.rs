@@ -180,3 +180,48 @@ fn windows_path_repair_recovery_and_undo_outlive_the_normal_admission_ceiling() 
         "the per-event store limit can strand a durable intent or committed append"
     );
 }
+
+#[test]
+fn windows_path_repair_rechecks_current_installation_under_the_receipt_lock() {
+    let native = include_str!("../src/windows_path_repair/native.rs");
+    let bind = native
+        .split_once("fn bind(&mut self")
+        .unwrap()
+        .1
+        .split_once("fn claimed(")
+        .unwrap()
+        .0;
+    let change = native
+        .split_once("fn change(&mut self")
+        .unwrap()
+        .1
+        .split_once("fn append(")
+        .unwrap()
+        .0;
+    assert!(
+        bind.contains("self.installation.verify_locked()"),
+        "rebind trusts a previously observed executable that another installation can supersede"
+    );
+    assert!(
+        change.contains("compare_authorized_write(")
+            && change.contains("installation.verify_locked()"),
+        "the final checked mutation does not revalidate the installed generation"
+    );
+}
+
+#[test]
+fn windows_path_repair_guided_kind_restoration_can_preserve_active_undo() {
+    let native = include_str!("../src/windows_path_repair/native.rs");
+    let guided = native
+        .split_once("pub fn finish_guided(")
+        .unwrap()
+        .1
+        .split_once("pub fn undo()")
+        .unwrap()
+        .0;
+    assert!(
+        guided.contains("txn.restore_kind(")
+            && !guided.contains("Undo the active PATH repair before correcting the registry type."),
+        "guided repair refuses even a type correction that exactly restores the active postimage"
+    );
+}
