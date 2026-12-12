@@ -3050,12 +3050,10 @@ mod tests {
 
     // ───────── the installer byte identity (RULINGS D5 · pass condition I) ─────────
 
-    /// ★RULINGS D5 / design §4-16 / pass condition I (testplan I-WIN-01, H-16-N1-01): 0.15.0 does not change the
-    /// Windows installer. `src-tauri/nsis-hooks.nsh` = git blob 6493613d… (CRLF→LF, as git's `text eol=crlf` stores it)
-    /// and sha256 c3259014… of the CRLF bytes as checked out (what makensis reads) — the v0.14.56 values. To change it
-    /// in a later release, change this pin on purpose (owner approval), never to get green.
+    /// D5 allows only the approved 0.15.6 row 6 installer hook at the pinned blob.
+    /// The historic v0.14.56 hook blob was 6493613dad28e71c9c4dcd1a5bc38c5734e2abc3.
     #[test]
-    fn installer_hook_file_is_byte_identical_to_v0_14_56() {
+    fn installer_hook_file_is_the_approved_0156_row6_blob() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
         let nsh = std::fs::read(dir.join("nsis-hooks.nsh")).expect("nsis-hooks.nsh");
         let mut lf = Vec::with_capacity(nsh.len());
@@ -3068,13 +3066,16 @@ mod tests {
             lf.push(nsh[i]);
             i += 1;
         }
-        assert_eq!(git_blob_id(&lf), "6493613dad28e71c9c4dcd1a5bc38c5734e2abc3", "src-tauri/nsis-hooks.nsh differs from v0.14.56 (fatal class WIN)");
-        // The bytes makensis reads: `.gitattributes` checks `*.nsh` out with CRLF on every platform. sha256 of that form at
-        // v0.14.56 = c3259014… (testplan I-WIN-01 / H-16-N1-01; measured on the reference tree's checkout).
+        assert_eq!(
+            git_blob_id(&lf),
+            "20ddc22c206352684fa81b1195b42c5f0d3d0b0b",
+            "D5 permits only the approved 0.15.6 row 6 NSIS hook at the pinned blob (fatal class WIN)"
+        );
+        // Check the CRLF bytes as read by makensis in addition to the git blob.
         assert_eq!(
             sha_of(&dir.join("nsis-hooks.nsh")),
-            "c3259014d913e22c162d583763dcea577eede7104aa364fb5d31b4c64f9c1085",
-            "src-tauri/nsis-hooks.nsh (CRLF working-tree bytes) differ from v0.14.56 (fatal class WIN)"
+            "939813080041a14c7a59823e90616be37f6f2732268f353811ddd7711024bf0b",
+            "D5 hook checkout differs from the approved 0.15.6 row 6 CRLF bytes (fatal class WIN)"
         );
     }
 
