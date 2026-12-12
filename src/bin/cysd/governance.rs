@@ -14593,7 +14593,8 @@ fn lock_codex_placeholder(
     let screen = parser.screen();
     let (row, col) = screen.cursor_position();
     let (rows, cols) = screen.size();
-    let text_end = col.checked_add(MEASURED_CODEX_PLACEHOLDER.len() as u16)?;
+    let placeholder_width = u16::try_from(MEASURED_CODEX_PLACEHOLDER.chars().count()).ok()?;
+    let text_end = col.checked_add(placeholder_width)?;
     if col != 2
         || row == 0
         || row + 1 >= rows
@@ -14609,8 +14610,8 @@ fn lock_codex_placeholder(
             return None;
         }
     }
-    for (offset, character) in MEASURED_CODEX_PLACEHOLDER.chars().enumerate() {
-        if !screen.cell(row, col + offset as u16)
+    for (column, character) in (col..text_end).zip(MEASURED_CODEX_PLACEHOLDER.chars()) {
+        if !screen.cell(row, column)
             .is_some_and(|c| c.dim() && c.contents().chars().eq([character]))
         {
             return None;
