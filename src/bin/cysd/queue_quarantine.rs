@@ -134,6 +134,140 @@ pub(crate) struct AlertAttribution {
     pub(crate) sha256: String,
 }
 
+const ALERT_ATTRIBUTION_SCHEMA: &str = "cys.queue-quarantine-alert-attribution.v1";
+
+#[derive(Default, Serialize)]
+struct AlertTally {
+    records: u64,
+    observations: u64,
+}
+
+impl AlertTally {
+    fn add(&mut self, row: &Value) -> Option<()> {
+        row.get("name")?.as_str().filter(|name| !name.is_empty())?;
+        let count = row.get("count")?.as_u64()?;
+        self.observations = self.observations.checked_add(count)?;
+        self.records += 1;
+        Some(())
+    }
+}
+
+#[derive(Default, Serialize)]
+struct AlertDispositions {
+    linked_durable: AlertTally,
+    linked_non_durable: AlertTally,
+    pre_marker: AlertTally,
+    folded: AlertTally,
+    unclassified_sources: Option<u64>,
+}
+
+impl AlertDispositions {
+    fn from_archive(bytes: &[u8]) -> Self {
+        let mut dispositions = Self::default();
+        let Ok(document) = serde_json::from_slice::<Value>(bytes) else {
+            return dispositions;
+        };
+        let (Some(pending), Some(folded)) = (
+            document["pending"].as_array(),
+            document["folded"].as_array(),
+        ) else {
+            return dispositions;
+        };
+        if document["schema"].as_str() != Some(ALERT_ATTRIBUTION_SCHEMA) {
+            return dispositions;
+        }
+
+        let mut unclassified = 0;
+        for source in pending {
+            let classified = source["content"]["utf8"]
+                .as_str()
+                .and_then(|raw| dispositions.classify_pending(raw));
+            unclassified += u64::from(classified != Some(true));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for source in folded {
+            let Some(raw) = source["content"]["utf8"].as_str() else {
+                unclassified += 1;
+                continue;
+            };
+            let mut complete = true;
+            for line in raw.lines().map(str::trim).filter(|line| !line.is_empty()) {
+                if seen.contains(line) {
+                    continue;
+                }
+                let classified = serde_json::from_str::<Value>(line)
+                    .ok()
+                    .and_then(|row| dispositions.folded.add(&row));
+                if classified.is_some() {
+                    seen.insert(line);
+                } else {
+                    complete = false;
+                }
+            }
+            unclassified += u64::from(!complete);
+        }
+        dispositions.unclassified_sources = Some(unclassified);
+        dispositions
+    }
+
+    fn classify_pending(&mut self, raw: &str) -> Option<bool> {
+        let document: Value = serde_json::from_str(raw).ok()?;
+        if document["v"].as_u64()? > crate::alert_route::PENDING_SCHEMA {
+            return None;
+        }
+        let Some(rows) = document.get("pending") else {
+            return Some(true);
+        };
+        let mut complete = true;
+        for row in rows.as_array()? {
+            // A recorded link classifies the archived alert, regardless of
+            // whether an incomplete WAL can establish the queue outcome.
+            let tally = match (row.get("admitted_as"), row.get("admit_durable")) {
+                (Some(Value::String(id)), durability) if !id.trim().is_empty() => {
+                    match durability {
+                        Some(Value::Bool(true)) => Some(&mut self.linked_durable),
+                        Some(Value::Bool(false)) | None => Some(&mut self.linked_non_durable),
+                        _ => None,
+                    }
+                }
+                (None | Some(Value::Null), None | Some(Value::Bool(false))) => {
+                    Some(&mut self.pre_marker)
+                }
+                _ => None,
+            };
+            complete &= tally.and_then(|tally| tally.add(row)).is_some();
+        }
+        Some(complete)
+    }
+
+    fn append_to(&self, line: &mut String) {
+        use std::fmt::Write as _;
+        for (label, tally) in [
+            ("Recorded durable links", &self.linked_durable),
+            ("Recorded non-durable links", &self.linked_non_durable),
+            ("Pre-marker alerts", &self.pre_marker),
+            ("Folded alerts", &self.folded),
+        ] {
+            if tally.records > 0 {
+                let _ = write!(
+                    line,
+                    " {label} held: {} record(s), {} observation(s).",
+                    tally.records, tally.observations
+                );
+            }
+        }
+        match self.unclassified_sources {
+            Some(0) => {}
+            Some(count) => {
+                let _ = write!(line, " Alert counts are incomplete: {count} archived source(s) could not be fully classified.");
+            }
+            None => line.push_str(
+                " Alert counts are incomplete: archived sources could not be enumerated.",
+            ),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Cause {
@@ -688,6 +822,7 @@ struct ReobservedCustody {
     intent: Intent,
     restore: LegacyRestore,
     empty_files: Vec<String>,
+    attribution: Vec<u8>,
 }
 
 const EMPTY_CUSTODY_NOTE: &str =
@@ -713,7 +848,7 @@ fn reobserve_custody(
     }
     let attribution_path = archive.join(ALERT_ATTRIBUTION_FILE);
     let attribution = budget.call(|| fs.read_document(&attribution_path, budget))?;
-    if format!("{:x}", Sha256::digest(attribution)) != intent.alert_attribution.sha256 {
+    if format!("{:x}", Sha256::digest(&attribution)) != intent.alert_attribution.sha256 {
         return Err(invalid("queue quarantine alert attribution changed"));
     }
 
@@ -778,6 +913,7 @@ fn reobserve_custody(
         intent,
         restore,
         empty_files,
+        attribution,
     })
 }
 
@@ -1127,7 +1263,7 @@ fn capture_alert_attribution(
         }
     }
     let mut bytes = serde_json::to_vec(&json!({
-        "schema": "cys.queue-quarantine-alert-attribution.v1",
+        "schema": ALERT_ATTRIBUTION_SCHEMA,
         "pending": pending,
         "folded": folded,
     }))?;
@@ -1253,7 +1389,10 @@ fn verified_history(
     };
     let root = native::root_identity(root, &budget)?;
     let ReobservedCustody {
-        intent, restore, ..
+        intent,
+        restore,
+        attribution,
+        ..
     } = reobserve_custody(fs, &root, archive, &budget)?;
     if intent.custody_witness.is_none() {
         return Err(invalid(
@@ -1261,6 +1400,7 @@ fn verified_history(
         ));
     }
     let boot_incarnation = native::new_quarantine_id(&budget)?;
+    let alert_dispositions = AlertDispositions::from_archive(&attribution);
     attempt.record_result(true, clock());
     if attempt.admission(clock()) != Admission::Ready {
         return Err(io::Error::new(
@@ -1272,6 +1412,7 @@ fn verified_history(
         attempt,
         archive.to_owned(),
         intent,
+        alert_dispositions,
         boot_incarnation,
         false,
     ));
@@ -1386,11 +1527,13 @@ pub(crate) fn prepare_startup(
     #[cfg(not(unix))]
     let _ = (endpoint, endpoint_lock);
 
+    let alert_dispositions = AlertDispositions::from_archive(&attribution);
     let boot_incarnation = native::new_quarantine_id(&budget)?;
     let runtime = Arc::new(Runtime::new(
         attempt,
         archive.clone(),
         intent.clone(),
+        alert_dispositions,
         boot_incarnation,
         true,
     ));
@@ -1456,6 +1599,7 @@ struct NoticeSnapshot {
 pub(crate) struct Runtime {
     attempt: BootAttempt,
     folder: PathBuf,
+    alert_dispositions: AlertDispositions,
     notice: Mutex<NoticeSnapshot>,
     notice_transition: Mutex<()>,
     boot_generation: String,
@@ -1465,10 +1609,11 @@ pub(crate) struct Runtime {
 }
 
 impl Runtime {
-    pub(crate) fn new(
+    fn new(
         attempt: BootAttempt,
         folder: PathBuf,
         intent: Intent,
+        alert_dispositions: AlertDispositions,
         boot_incarnation: String,
         skip_legacy_restore: bool,
     ) -> Self {
@@ -1481,6 +1626,7 @@ impl Runtime {
         Self {
             attempt,
             folder,
+            alert_dispositions,
             boot_generation: intent.boot_generation.clone(),
             boot_incarnation,
             alert_generation: intent.quarantine_id.clone(),
@@ -1767,13 +1913,34 @@ impl Runtime {
                 CustodyLocation::ArchiveVisible | CustodyLocation::Archived
             )
         });
+        let identity_only: Vec<_> = view
+            .intent
+            .members
+            .iter()
+            .zip(view.locations)
+            .filter(|(member, location)| {
+                matches!(
+                    location,
+                    CustodyLocation::ArchiveVisible | CustodyLocation::Archived
+                ) && member.identity.is_some()
+                    && member.sha256.as_deref() == Some(DIGEST_UNAVAILABLE)
+            })
+            .map(|(member, _)| member.name.as_str())
+            .collect();
+        let mut line = status["line"].as_str().unwrap_or_default().to_owned();
         if !archived.is_empty() {
-            status["line"] = json!(format!(
-                "{} Archived members: {}.",
-                status["line"].as_str().unwrap_or_default(),
-                archived.join(", ")
+            line.push_str(&format!(" Archived members: {}.", archived.join(", ")));
+        }
+        if !identity_only.is_empty() {
+            line.push_str(&format!(
+                " Identity-only custody (digest unavailable): {}.",
+                identity_only.join(", ")
             ));
         }
+        self.alert_dispositions.append_to(&mut line);
+        status["line"] = json!(line);
+        status["alert_dispositions"] = json!(self.alert_dispositions);
+        status["identity_only_members"] = json!(identity_only);
         status["archived_members"] = json!(archived);
         status["durably_archived_members"] =
             json!(names(|location| location == CustodyLocation::Archived));
