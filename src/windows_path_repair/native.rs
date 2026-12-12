@@ -356,7 +356,7 @@ impl Transaction {
     }
 
     fn recover(&mut self) -> Result<(), WindowsPathResult> {
-        let Some(change) = self.store.ledger.pending.as_ref() else {
+        let Some(change) = self.store.journal.ledger.pending.as_ref() else {
             return Ok(());
         };
         let backup = self.store.latest_backup();
@@ -376,36 +376,64 @@ impl Transaction {
             .map_err(|_| WindowsPathResult::Unknown(backup))
     }
 
-    fn admit_repair(&self, generation: &str, correction: bool) -> Result<(), WindowsPathResult> {
-        let rebind = self.store.ledger.generation.as_deref() != Some(generation);
-        if has_receipt_room(self.store.sequence, rebind, correction) {
-            Ok(())
-        } else {
-            Err(refused(
-                "The PATH repair history is full. Existing repairs can still be undone.",
-            ))
-        }
+    fn bind(&mut self, generation: &str) -> Result<(), WindowsPathResult> {
+        let binding = match self.store.journal.ledger.generation.as_deref() {
+            Some(current) if current == generation => return Ok(()),
+            Some(current) => {
+                if let Some(active) = self.store.journal.ledger.active.last() {
+                    match self.key.read() {
+                        Ok(value) if active.after == value => {}
+                        Ok(_) => return Err(WindowsPathResult::Conflict),
+                        Err(_) => {
+                            return Err(refused("The current Windows PATH could not be verified."))
+                        }
+                    }
+                }
+                Event::Rebind {
+                    from: current.into(),
+                    generation: generation.into(),
+                }
+            }
+            None => Event::Bind {
+                generation: generation.into(),
+            },
+        };
+        self.store
+            .record(binding)
+            .map_err(|_| refused("Cys could not verify the installation generation."))
     }
 
-    fn bind(&mut self, generation: &str) -> Result<(), WindowsPathResult> {
-        if self.store.ledger.generation.as_deref() != Some(generation) {
-            self.store
-                .record(Event::Bind {
-                    generation: generation.into(),
-                })
-                .map_err(|_| refused("Cys could not verify the installation generation."))?;
-        }
-        Ok(())
+    fn claimed(&self, run: &str) -> Result<bool, WindowsPathResult> {
+        self.store
+            .claimed(run)
+            .map_err(|_| refused("Cys could not verify the existing repair history."))
     }
 
     fn claim(&mut self, run: &str) -> Result<bool, WindowsPathResult> {
-        if self.store.ledger.claims.contains(run) {
+        if self.claimed(run)? {
             return Ok(false);
         }
         self.store
             .record(Event::Claim { run: run.into() })
             .map_err(|_| refused("Cys could not save the repair claim."))?;
         Ok(true)
+    }
+
+    fn prepare_new(&mut self) -> Result<(), WindowsPathResult> {
+        self.store
+            .prepare_new()
+            .map_err(|_| refused("It could not verify the repair history."))
+    }
+
+    fn finish(&mut self, result: WindowsPathResult) -> WindowsPathResult {
+        // Checkpoint maintenance cannot refuse a completed rebind, no-op,
+        // or undo. A new write handles an unavailable checkpoint separately.
+        if !result.refused() && self.store.journal.ledger.pending.is_none() {
+            if self.store.prepare_new().is_err() {
+                eprintln!("Cys retained the verified PATH history without compacting it.");
+            }
+        }
+        result
     }
 
     fn change(&mut self, change: Change) -> WindowsPathResult {
@@ -462,9 +490,9 @@ impl Transaction {
         if targets.is_empty() {
             return WindowsPathResult::Quiet;
         }
-        match self.claim(run) {
-            Ok(true) => {}
-            Ok(false) => return WindowsPathResult::Quiet,
+        match self.claimed(run) {
+            Ok(false) => {}
+            Ok(true) => return WindowsPathResult::Quiet,
             Err(outcome) => return outcome,
         }
         let before = match self.key.read() {
@@ -473,6 +501,7 @@ impl Transaction {
         };
         if self
             .store
+            .journal
             .ledger
             .active
             .last()
@@ -492,15 +521,28 @@ impl Transaction {
             }
         };
         let dirs = directories.iter().map(String::as_str).collect::<Vec<_>>();
-        match plan_append(&before, &dirs) {
-            Ok(Some(next)) => self.change(Change {
+        let after = match plan_append(&before, &dirs) {
+            Ok(after) => after,
+            Err(problem) => return problem.notice(),
+        };
+        if after.is_some() {
+            if let Err(outcome) = self.prepare_new() {
+                return outcome;
+            }
+        }
+        match self.claim(run) {
+            Ok(true) => {}
+            Ok(false) => return WindowsPathResult::Quiet,
+            Err(outcome) => return outcome,
+        }
+        match after {
+            Some(next) => self.change(Change {
                 operation: Operation::Append,
                 run: run.into(),
                 before,
                 after: Some(next),
             }),
-            Ok(None) => WindowsPathResult::Quiet,
-            Err(problem) => problem.notice(),
+            None => WindowsPathResult::Quiet,
         }
     }
 
@@ -508,12 +550,12 @@ impl Transaction {
         if let Err(outcome) = self.recover() {
             return outcome;
         }
-        let run = format!("undo:{generation}:{}", self.store.sequence);
-        let Some(change) = self.store.ledger.undo_change(run.clone()) else {
+        let run = format!("undo:{generation}:{}", self.store.journal.sequence);
+        let Some(change) = self.store.journal.ledger.undo_change(run.clone()) else {
             return WindowsPathResult::Quiet;
         };
-        if self.store.ledger.generation.as_deref() != Some(generation) {
-            return refused("This Cys installation does not own the active PATH repair.");
+        if let Err(outcome) = self.bind(generation) {
+            return outcome;
         }
         match self.key.read() {
             Ok(image) if image == change.before => {}
@@ -642,14 +684,13 @@ fn notified(result: WindowsPathResult) -> WindowsPathResult {
 
 fn repair(user: &User, generation: &str, run: &str, targets: &[PathBuf]) -> WindowsPathResult {
     match Transaction::open(user) {
-        Ok(mut txn) => match txn
-            .recover()
-            .and_then(|()| txn.admit_repair(generation, false))
-            .and_then(|()| txn.bind(generation))
-        {
-            Ok(()) => txn.append(user, run, targets),
-            Err(outcome) => outcome,
-        },
+        Ok(mut txn) => {
+            let result = match txn.recover().and_then(|()| txn.bind(generation)) {
+                Ok(()) => txn.append(user, run, targets),
+                Err(outcome) => outcome,
+            };
+            txn.finish(result)
+        }
         Err(_) => refused("The Windows PATH or private repair state could not be opened safely."),
     }
 }
@@ -752,14 +793,18 @@ pub fn finish_guided(
             Ok(correction) => correction,
             Err(problem) => return problem.notice(),
         };
-        if let Err(outcome) = txn
-            .admit_repair(&generation, correction.is_some())
-            .and_then(|()| txn.bind(&generation))
-        {
+        if let Err(outcome) = txn.bind(&generation) {
             return outcome;
         }
         let mut corrected = None;
         if let Some(fixed) = correction {
+            // A separate kind change would invalidate the active undo image.
+            if !txn.store.journal.ledger.active.is_empty() {
+                return refused("Undo the active PATH repair before correcting the registry type.");
+            }
+            if let Err(outcome) = txn.prepare_new() {
+                return outcome;
+            }
             let kind_run = format!("{run_id}:kind");
             match txn.claim(&kind_run) {
                 Ok(true) => {}
@@ -778,6 +823,7 @@ pub fn finish_guided(
             corrected = Some(txn.store.latest_backup());
         }
         let result = txn.append(&user, &run_id, &targets);
+        let result = txn.finish(result);
         match corrected {
             Some(backup) => WindowsPathResult::Corrected {
                 backup,
@@ -800,7 +846,8 @@ pub fn undo() -> WindowsPathResult {
         let Ok(mut txn) = Transaction::open(&user) else {
             return refused("The private PATH repair state could not be opened safely.");
         };
-        txn.undo(&generation)
+        let result = txn.undo(&generation);
+        txn.finish(result)
     })();
     notified(result)
 }

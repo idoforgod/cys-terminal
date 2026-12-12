@@ -606,7 +606,8 @@ impl Journal {
         if !files.names(&tail(cut))?.is_empty() {
             return Err(bad("new PATH tail is not empty"));
         }
-        let index = self.stage_index(files, files.nonce())?;
+        let nonce = files.nonce();
+        let index = self.stage_index(files, nonce)?;
         let active = self.active.map(|(origin, latest)| {
             let first = self
                 .ledger

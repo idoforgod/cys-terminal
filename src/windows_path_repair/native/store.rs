@@ -1,3 +1,4 @@
+use super::super::compaction::{Identity, Journal, ReceiptFiles, COMPACT_AT};
 use super::*;
 use std::collections::hash_map::RandomState;
 use std::fs::OpenOptions;
@@ -20,6 +21,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 const MAX_RECEIPT_BYTES: u64 = 1 << 20;
+const MAX_V2_RECEIPT_BYTES: u64 = 2 << 20;
 
 fn checked_kind(file: File, directory: bool) -> io::Result<File> {
     let meta = file.metadata()?;
@@ -163,143 +165,59 @@ fn check_security(file: &File, sid: &str) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) struct StateStore {
+struct Disk {
     root: PathBuf,
     sid: String,
     _directories: Vec<File>,
     _lock: File,
-    pub(super) ledger: Ledger,
-    pub(super) sequence: usize,
-    backup: Option<PathBuf>,
 }
 
-impl StateStore {
-    pub(super) fn open(user: &User) -> io::Result<Self> {
-        let parents = hold_directories(&user.local)?;
-        let root = user.local.join("cys-path-repair");
-        private_directory(&root, &user.sid)?;
-        Self::open_root(root, parents, &user.sid)
+fn private_part(name: &str) -> io::Result<&str> {
+    if name.is_empty()
+        || name.ends_with('.')
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
+    {
+        return Err(error("invalid PATH journal pathname"));
     }
+    Ok(name)
+}
 
-    fn open_root(root: PathBuf, mut parents: Vec<File>, sid: &str) -> io::Result<Self> {
-        let held = checked_kind(
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-                .open(&root)?,
-            true,
-        )?;
-        check_security(&held, sid)?;
-        parents.push(held);
-
-        // The Windows sharing mode denies a second opener, across processes
-        // and sessions, and releases the lock on close or process death.
-        let lock = checked_kind(
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .share_mode(0)
-                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-                .open(root.join("lock"))?,
-            false,
-        )?;
-        check_security(&lock, sid)?;
-        let mut store = Self {
-            root,
-            sid: sid.into(),
-            _directories: parents,
-            _lock: lock,
-            ledger: Ledger::default(),
-            sequence: 0,
-            backup: None,
-        };
-        store.load()?;
-        Ok(store)
-    }
-
-    fn file(&self, sequence: usize) -> PathBuf {
-        self.root.join(format!("{sequence:06}.json"))
-    }
-
-    fn load(&mut self) -> io::Result<()> {
-        let mut records = Vec::new();
-        let mut staged_count = 0;
-        let mut partial_count = 0;
-        for item in fs::read_dir(&self.root)? {
-            let item = item?;
-            if item.file_name() == "lock" {
-                continue;
-            }
-            // Temporary names confer no authority. Do not follow or read
-            // them, even if they look like complete receipts.
-            if item
-                .path()
-                .extension()
-                .and_then(|kind| kind.to_str())
-                .is_some_and(|kind| kind.eq_ignore_ascii_case("tmp"))
-            {
-                staged_count += 1;
-                continue;
-            }
-            records.push(item.path());
+impl Disk {
+    fn directory(&self, dir: &str) -> io::Result<(PathBuf, Vec<File>)> {
+        let mut path = self.root.clone();
+        let mut pins = Vec::new();
+        for part in dir.split('/').filter(|part| !part.is_empty()) {
+            path.push(private_part(part)?);
+            let pin = checked_kind(
+                OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                    .open(&path)?,
+                true,
+            )?;
+            check_security(&pin, &self.sid)?;
+            pins.push(pin);
         }
-        // Ordinals have a minimum width, so sort longer names after
-        // shorter ones before comparing every name to its actual ordinal.
-        records.sort_unstable_by(|a, b| {
-            a.as_os_str()
-                .len()
-                .cmp(&b.as_os_str().len())
-                .then_with(|| a.cmp(b))
-        });
-        for (index, path) in records.into_iter().enumerate() {
-            let sequence = index + 1;
-            if path != self.file(sequence) {
-                return Err(error("the Windows PATH receipt inventory changed"));
-            }
-            let file = input_file(&path)?;
-            check_security(&file, &self.sid)?;
-            let text = read_text(file, MAX_RECEIPT_BYTES)?;
-            // Reserve even a torn legacy filename. The intact intent
-            // stays pending and recovery appends its decision after that name.
-            self.sequence = sequence;
-            let Some(event) = receipt_event(&text, &self.sid)? else {
-                partial_count += 1;
-                continue;
-            };
-            if matches!(&event, Event::Intent { .. }) {
-                self.backup = Some(path);
-            }
-            self.ledger.record(event)?;
-        }
-        if staged_count != 0 || partial_count != 0 {
-            eprintln!("Cys PATH recovery ignored {staged_count} staging file(s) and {partial_count} incomplete legacy receipt(s); the files were retained.");
-        }
-        Ok(())
+        Ok((path, pins))
     }
 
-    pub(super) fn latest_backup(&self) -> String {
-        self.backup
-            .as_ref()
-            .unwrap_or(&self.root)
-            .display()
-            .to_string()
-    }
-
-    fn publish_receipt(&self, staged: &str, final_name: &str) -> io::Result<()> {
-        // The shared no-replace move uses MoveFileExW with WRITE_THROUGH
-        // on Windows. Both names are in the held private directory.
-        crate::pack::beneath_move_no_replace(&self.root, staged, final_name)?;
-        let parent = self
-            ._directories
+    fn publish_receipt(
+        &self,
+        parent: &Path,
+        pins: &[File],
+        staged: &str,
+        final_name: &str,
+    ) -> io::Result<()> {
+        crate::pack::beneath_move_no_replace(parent, staged, final_name)?;
+        let held = pins
             .last()
+            .or_else(|| self._directories.last())
             .ok_or_else(|| error("missing held receipt directory"))?;
-        match parent.sync_all() {
-            // Directory flush is not supported on every Windows filesystem.
-            // Keep the write-through move mandatory and report that limit.
+        match held.sync_all() {
             Err(err) if matches!(err.raw_os_error(), Some(1 | 5 | 6 | 50 | 87)) => {
                 eprintln!("Cys PATH receipt used a write-through move; the directory flush was unavailable.");
                 Ok(())
@@ -307,25 +225,57 @@ impl StateStore {
             result => result,
         }
     }
+}
 
-    pub(super) fn record(&mut self, event: Event) -> io::Result<()> {
-        // The admission ceiling is for new repairs. Recovery and undo
-        // must be able to add receipts even to an already-full old history.
-        let sequence = self
-            .sequence
-            .checked_add(1)
-            .ok_or_else(|| error("the Windows PATH receipt ordinal overflowed"))?;
-        let final_name = format!("{sequence:06}.json");
-        let nonce = RandomState::new().build_hasher().finish();
-        let staged_name = format!("{sequence:06}.{nonce:016x}.tmp");
-        let staged = self.root.join(&staged_name);
-        let is_backup = matches!(event, Event::Intent { .. });
-        let body = serde_json::to_string(&Record {
-            schema: 1,
-            sid: self.sid.clone(),
-            value: SUBJECT.into(),
-            event,
-        })?;
+impl ReceiptFiles for Disk {
+    fn names(&self, dir: &str) -> io::Result<Vec<String>> {
+        let (path, _pins) = self.directory(dir)?;
+        fs::read_dir(path)?
+            .map(|entry| {
+                entry?
+                    .file_name()
+                    .into_string()
+                    .map_err(|_| error("invalid PATH journal pathname"))
+            })
+            .collect()
+    }
+
+    fn read(&self, dir: &str, name: &str) -> io::Result<String> {
+        let (path, _pins) = self.directory(dir)?;
+        let file = input_file(&path.join(private_part(name)?))?;
+        check_security(&file, &self.sid)?;
+        read_text(
+            file,
+            if dir.is_empty() {
+                MAX_RECEIPT_BYTES
+            } else {
+                MAX_V2_RECEIPT_BYTES
+            },
+        )
+    }
+
+    fn mkdir(&mut self, dir: &str) -> io::Result<()> {
+        let (parent, name) = dir.rsplit_once('/').unwrap_or(("", dir));
+        let (path, _pins) = self.directory(parent)?;
+        private_directory(&path.join(private_part(name)?), &self.sid)?;
+        self.directory(dir)?;
+        Ok(())
+    }
+
+    fn publish(&mut self, dir: &str, name: &str, body: &str) -> io::Result<()> {
+        let (path, pins) = self.directory(dir)?;
+        let limit = if dir.is_empty() {
+            MAX_RECEIPT_BYTES
+        } else {
+            MAX_V2_RECEIPT_BYTES
+        };
+        private_part(name)?;
+        if body.len() as u64 > limit {
+            return Err(error("the PATH receipt exceeds its file size bound"));
+        }
+        let nonce = self.nonce();
+        let staged_name = format!("{name}.{nonce:016x}.tmp");
+        let staged = path.join(&staged_name);
         let mut file = checked_kind(
             OpenOptions::new()
                 .read(true)
@@ -342,16 +292,89 @@ impl StateStore {
         drop(file);
         let verified = input_file(&staged)?;
         check_security(&verified, &self.sid)?;
-        if read_text(verified, MAX_RECEIPT_BYTES)? != body {
-            return Err(error("the Windows PATH receipt could not be verified"));
+        if read_text(verified, limit)? != body {
+            return Err(error("the staged PATH receipt could not be verified"));
         }
-        let event = serde_json::from_str::<Record>(&body)?.event;
-        self.publish_receipt(&staged_name, &final_name)?;
-        self.ledger.record(event)?;
-        self.sequence = sequence;
-        if is_backup {
-            self.backup = Some(self.file(sequence));
+        self.publish_receipt(&path, &pins, &staged_name, name)
+    }
+
+    fn nonce(&self) -> u64 {
+        RandomState::new().build_hasher().finish()
+    }
+}
+
+pub(super) struct StateStore {
+    disk: Disk,
+    pub(super) journal: Journal,
+}
+
+impl StateStore {
+    pub(super) fn open(user: &User) -> io::Result<Self> {
+        let mut parents = hold_directories(&user.local)?;
+        let root = user.local.join("cys-path-repair");
+        private_directory(&root, &user.sid)?;
+        let held = checked_kind(
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&root)?,
+            true,
+        )?;
+        check_security(&held, &user.sid)?;
+        parents.push(held);
+        let lock = checked_kind(
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .share_mode(0)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(root.join("lock"))?,
+            false,
+        )?;
+        check_security(&lock, &user.sid)?;
+        let disk = Disk {
+            root,
+            sid: user.sid.clone(),
+            _directories: parents,
+            _lock: lock,
+        };
+        let installation = user.local.canonicalize()?.join("cys");
+        let installation = installation
+            .to_str()
+            .ok_or_else(|| error("the installed Cys root cannot be recorded exactly"))?;
+        let journal = Journal::open(
+            &disk,
+            Identity {
+                sid: user.sid.clone(),
+                installation: installation.into(),
+            },
+        )?;
+        Ok(Self { disk, journal })
+    }
+
+    pub(super) fn latest_backup(&self) -> String {
+        if let Some((dir, file)) = self.journal.backup_location() {
+            return self.disk.root.join(dir).join(file).display().to_string();
+        }
+        self.disk.root.display().to_string()
+    }
+
+    pub(super) fn claimed(&self, run: &str) -> io::Result<bool> {
+        self.journal.claimed(&self.disk, run)
+    }
+
+    pub(super) fn prepare_new(&mut self) -> io::Result<()> {
+        if self.journal.tail_count() >= COMPACT_AT {
+            self.journal.compact(&mut self.disk)?;
         }
         Ok(())
+    }
+
+    pub(super) fn record(&mut self, event: Event) -> io::Result<()> {
+        self.journal.record(&mut self.disk, event)
     }
 }

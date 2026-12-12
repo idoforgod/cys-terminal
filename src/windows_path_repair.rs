@@ -239,7 +239,7 @@ impl Ledger {
             }
             Event::Rebind { from, generation } => {
                 if self.pending.is_some()
-                    || self.generation.as_deref() != Some(&from)
+                    || self.generation.as_deref() != Some(from.as_str())
                     || from == generation
                     || !valid_generation(&generation)
                 {
