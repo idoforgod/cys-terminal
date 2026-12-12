@@ -1,6 +1,7 @@
 //! Read-only Unix CLI discovery. The installer transaction must revalidate the
 //! selected directory and capture an existing link before it makes any change.
 
+use serde::{Deserialize, Serialize};
 use std::env;
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, File};
@@ -15,7 +16,9 @@ const DIR_FLAGS: libc::c_int =
     libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
 const PROTECTED: &str = "/usr/local/bin";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub mod transaction;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Tier {
     User,
     Protected,
@@ -86,11 +89,43 @@ pub struct Request<'a> {
     pub protected_authorized: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Identity {
+    device: u64,
+    inode: u64,
+}
+
+impl Identity {
+    fn from_metadata(metadata: &fs::Metadata) -> Self {
+        Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        }
+    }
+
+    fn from_stat(metadata: &libc::stat) -> Self {
+        Self {
+            device: metadata.st_dev as u64,
+            inode: metadata.st_ino as u64,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+enum ObservedEntry {
+    Vacant,
+    Symlink { identity: Identity, target: Vec<u8> },
+    Regular(Identity),
+    Other,
+}
+
 pub struct Plan {
     directory_path: PathBuf,
     directory: File,
     tier: Tier,
     entry: Entry,
+    observed: ObservedEntry,
+    executable: VerifiedExecutable,
 }
 
 impl Plan {
@@ -124,6 +159,12 @@ pub fn plan(
     }
 
     let uid = unsafe { libc::geteuid() };
+    let current = request
+        .executable
+        .file
+        .metadata()
+        .map(|metadata| Identity::from_metadata(&metadata))
+        .map_err(|_| Refusal::UnverifiedExecutable)?;
     let mut user = Vec::new();
     let mut protected = Vec::new();
     let mut earlier_prior = false;
@@ -137,15 +178,15 @@ pub fn plan(
             None => (open_directory(&path, uid), false),
         };
         let Ok(directory) = opened else {
-            // An ineligible directory may still contain an authoritative
-            // earlier command. Check only the directory entry, without
-            // opening it or its payload. An unreadable result is uncertain.
+            // An ineligible directory can still contain the command that
+            // would win. Query the entry without opening its payload.
             match fs::symlink_metadata(path.join("cys")) {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 _ => return Err(Refusal::ConflictingEntry),
             }
         };
-        let entry = classify(&directory, &request)?;
+        let observed = observe(&directory, c"cys").map_err(|_| Refusal::ConflictingEntry)?;
+        let entry = classify(&observed, &request, current)?;
         let owner = directory
             .metadata()
             .map_err(|_| Refusal::UnqualifiedSearchPath)?
@@ -156,28 +197,58 @@ pub fn plan(
             root_owned_protected,
             request.protected_authorized,
         );
-        let shadowed = earlier_prior;
-        earlier_prior |= matches!(&entry, Entry::ReplacePrior(_));
-        if shadowed {
+        if earlier_prior {
             continue;
         }
+        if entry == Entry::AdoptExisting {
+            // The first existing command is ours. No later vacancy and no
+            // exclusive-rename or administrator requirement can outrank it.
+            let tier = if owner == 0 {
+                Tier::Protected
+            } else {
+                Tier::User
+            };
+            return make_plan(path, directory, tier, entry, observed, request.executable);
+        }
+        earlier_prior = matches!(&entry, Entry::ReplacePrior(_));
         if let Some(tier) = tier {
             let candidates = match tier {
                 Tier::User => &mut user,
                 Tier::Protected => &mut protected,
             };
-            candidates.push(Plan {
-                directory_path: path,
-                directory,
-                tier,
-                entry,
-            });
+            candidates.push((path, directory, tier, entry, observed));
         }
     }
-    user.into_iter()
+    let (path, directory, tier, entry, observed) = user
+        .into_iter()
         .chain(protected)
-        .find(|candidate| supports_exclusive_rename(&candidate.directory))
-        .ok_or(Refusal::NoEligibleDirectory)
+        .find(|(_, directory, _, _, _)| supports_exclusive_rename(directory))
+        .ok_or(Refusal::NoEligibleDirectory)?;
+    make_plan(path, directory, tier, entry, observed, request.executable)
+}
+
+fn make_plan(
+    directory_path: PathBuf,
+    directory: File,
+    tier: Tier,
+    entry: Entry,
+    observed: ObservedEntry,
+    executable: &VerifiedExecutable,
+) -> Result<Plan, Refusal> {
+    Ok(Plan {
+        directory_path,
+        directory,
+        tier,
+        entry,
+        observed,
+        executable: VerifiedExecutable {
+            path: executable.path.clone(),
+            file: executable
+                .file
+                .try_clone()
+                .map_err(|_| Refusal::UnverifiedExecutable)?,
+        },
+    })
 }
 
 pub(crate) fn candidate_tier(
@@ -259,48 +330,74 @@ fn stat_at(parent: &File, name: &std::ffi::CStr) -> io::Result<libc::stat> {
     Ok(unsafe { stat.assume_init() })
 }
 
-fn classify(directory: &File, request: &Request<'_>) -> Result<Entry, Refusal> {
-    let initial = match stat_at(directory, c"cys") {
-        Ok(stat) if stat.st_mode & libc::S_IFMT == libc::S_IFLNK => stat,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Entry::Vacant),
-        _ => return Err(Refusal::ConflictingEntry),
+fn observe(parent: &File, name: &std::ffi::CStr) -> io::Result<ObservedEntry> {
+    let initial = match stat_at(parent, name) {
+        Ok(stat) => stat,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(ObservedEntry::Vacant),
+        Err(error) => return Err(error),
     };
-
-    let mut bytes = vec![0_u8; libc::PATH_MAX as usize + 1];
+    let identity = Identity::from_stat(&initial);
+    match initial.st_mode & libc::S_IFMT {
+        libc::S_IFREG => return Ok(ObservedEntry::Regular(identity)),
+        libc::S_IFLNK => {}
+        _ => return Ok(ObservedEntry::Other),
+    }
+    let mut target = vec![0_u8; libc::PATH_MAX as usize + 1];
     let count = unsafe {
         libc::readlinkat(
-            directory.as_raw_fd(),
-            c"cys".as_ptr(),
-            bytes.as_mut_ptr().cast(),
-            bytes.len(),
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            target.as_mut_ptr().cast(),
+            target.len(),
         )
     };
-    if count <= 0 || count as usize == bytes.len() {
-        return Err(Refusal::ConflictingEntry);
+    if count < 0 {
+        return Err(io::Error::last_os_error());
     }
-    bytes.truncate(count as usize);
-    let current = stat_at(directory, c"cys").map_err(|_| Refusal::ConflictingEntry)?;
-    if (initial.st_dev, initial.st_ino, initial.st_mode)
-        != (current.st_dev, current.st_ino, current.st_mode)
-    {
-        return Err(Refusal::ConflictingEntry);
+    if count == 0 || count as usize == target.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unreadable CLI link text",
+        ));
     }
+    target.truncate(count as usize);
+    let current = stat_at(parent, name)?;
+    if identity != Identity::from_stat(&current) || initial.st_mode != current.st_mode {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "CLI link changed during observation",
+        ));
+    }
+    Ok(ObservedEntry::Symlink { identity, target })
+}
 
-    let target = PathBuf::from(OsString::from_vec(bytes));
-    if !absolute_clean(&target) {
-        return Err(Refusal::ConflictingEntry);
+fn classify(
+    observed: &ObservedEntry,
+    request: &Request<'_>,
+    current: Identity,
+) -> Result<Entry, Refusal> {
+    match observed {
+        ObservedEntry::Vacant => Ok(Entry::Vacant),
+        ObservedEntry::Regular(identity) if *identity == current => Ok(Entry::AdoptExisting),
+        ObservedEntry::Symlink { target, .. } => {
+            let target = PathBuf::from(OsString::from_vec(target.clone()));
+            if !absolute_clean(&target) {
+                return Err(Refusal::ConflictingEntry);
+            }
+            if target.as_os_str() == request.executable.path.as_os_str() {
+                return Ok(Entry::AdoptExisting);
+            }
+            if request
+                .prior_installer_targets
+                .iter()
+                .any(|known| known.as_os_str() == target.as_os_str())
+            {
+                return Ok(Entry::ReplacePrior(target));
+            }
+            Err(Refusal::ConflictingEntry)
+        }
+        _ => Err(Refusal::ConflictingEntry),
     }
-    if target == request.executable.path {
-        return Ok(Entry::AdoptExisting);
-    }
-    if request
-        .prior_installer_targets
-        .iter()
-        .any(|known| known.as_os_str() == target.as_os_str())
-    {
-        return Ok(Entry::ReplacePrior(target));
-    }
-    Err(Refusal::ConflictingEntry)
 }
 
 #[cfg(target_os = "macos")]
