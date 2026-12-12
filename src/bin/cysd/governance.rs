@@ -21798,6 +21798,55 @@ mod tests {
                          Some(DraftGateDenied::HumanDraft { bytes: 11 })));
     }
 
+    #[test]
+    fn a3821_native_01773_startup_replies_do_not_create_a_human_draft() {
+        let _guard = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let pack = empty_pack_dir("a3821-startup-01773");
+        let _env = QueueEnvGuard::set(&[("CYS_PACK_DIR", pack.to_str().unwrap())]);
+        let (daemon, s) = wp5_seat("a3821-startup-01773", "codex");
+        let measured_platform = cfg!(target_os = "macos");
+        crate::state::test_until_no_pty_output(&s, "A3821 native Codex startup", || {
+            s.clear_pending_input();
+            s.pending_queue.lock().unwrap().clear();
+            let writes = s.inject_track.wrote();
+            // Codex 0.177.3, the 64-row restart-shaped xterm 5.5 trace.
+            // CPR is a control; only the ANSI mode reply caused 0 -> 7.
+            for report in [
+                &b"\x1b[O"[..], b"\x1b[8;0$y", b"\x1b[?1007;0$y", b"\x1b[?1;2c", b"\x1b[63;3R",
+            ] {
+                s.apply_pending_input(report, InputOrigin::Human);
+            }
+            let placeholder = format!("› {}", a3821_dim());
+            paint_screen(&s, &[RULE, &placeholder, RULE, "  gpt-5 default · scratch"], 1, 2, true);
+            quiet_since(&s, 10);
+            let state = e0_read(&daemon, &s, true);
+            let expected = if measured_platform { 0 } else { 7 };
+            assert_eq!(state["composer"]["human_bytes"], json!(expected), "{state}");
+            assert_eq!(state["composer"]["pending_bytes"], json!(expected), "{state}");
+            assert_eq!(state["composer"]["after_cursor_dim"], json!(true));
+            assert_eq!(state["composer"]["before_cursor_empty"], json!(true));
+            assert_eq!(s.inject_track.wrote(), writes, "accounting or frame observation wrote to the PTY");
+            assert_eq!(super::draft_gate(&daemon, &s, DirectSendKind::Text).is_none(), measured_platform);
+            let obs = super::observe_prompt(&s, &["›".to_string()]);
+            let (visible, ghost) = super::input_line_visibility_for(&s, &obs, Some(A3821_PLACEHOLDER));
+            assert_eq!(ghost, Some(true));
+            if measured_platform {
+                assert_eq!(visible, Some(false), "the exact dim placeholder is not a visible draft");
+            }
+
+            // A report arriving after real text must never clear or submit it.
+            let typed = s.apply_pending_input(A3821_PLACEHOLDER.as_bytes(), InputOrigin::Human);
+            let report = s.apply_pending_input(b"\x1b[8;0$y", InputOrigin::Human);
+            assert_eq!(report.human, typed.human + if measured_platform { 0 } else { 7 });
+            a3821_paint(&s, A3821_PLACEHOLDER, "");
+            assert!(matches!(super::draft_gate(&daemon, &s, DirectSendKind::SubmitKey),
+                             Some(DraftGateDenied::HumanDraft { .. })));
+            assert!(matches!(super::draft_gate_cycle_clear(&daemon, &s),
+                             Some(DraftGateDenied::HumanDraft { .. })));
+            assert_eq!(s.inject_track.wrote(), writes, "observing the real draft wrote to the PTY");
+        });
+    }
+
     /// Paint an empty composer and run the two ticks inside a window without PTY output; returns (count, human share,
     /// reset events). A new Windows seat still prints its start-up output, which lands on a prompt painted at once (the
     /// 0.15.2-rc1 Windows red: the count of 5 stayed). `after_paint` is where a cell forces such output.

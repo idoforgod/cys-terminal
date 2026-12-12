@@ -3371,6 +3371,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a3821_ansi_mode_report_exempts_only_the_exact_native_reply() {
+        use super::mousereport::is_pure_terminal_autoreply;
+
+        let measured_platform = cfg!(target_os = "macos");
+        for reply in ["\x1b[8;0$y", "\x1b[4;1$y", "\x1b[20;2$y", "\x1b[8;3$y", "\x1b[8;4$y"] {
+            assert_eq!(is_pure_terminal_autoreply(reply), measured_platform, "{reply:?}");
+        }
+        for chunk in [
+            "1234567", "\x1b[8$p", "\x1b[8;0$p", "\x1b[8;$y", "\x1b[;0$y",
+            "\x1b[8;0;0$y", "\x1b[8;5$y", "\x1b[8;00$y", "\x1b[8;0$",
+            "draft\x1b[8;0$y", "\x1b[8;0$ydraft",
+            "\x1b[200~\x1b[8;0$y\x1b[201~",
+        ] {
+            assert!(!is_pure_terminal_autoreply(chunk), "{chunk:?}");
+        }
+        assert!(is_pure_terminal_autoreply("\x1b[O\x1b[?1007;0$y\x1b[?1;2c\x1b[63;3R"));
+        assert_eq!(is_pure_terminal_autoreply("\x1b[O\x1b[8;0$y\x1b[63;3R"), measured_platform);
+    }
+
     /// 소켓 환경변수 변경은 --test-threads=1 로 직렬 실행하며, 실패해도 원래 값을 복원한다.
     #[test]
     fn d06_lib_default_socket_path_is_absolute_and_env_free() {
