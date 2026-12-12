@@ -2202,6 +2202,21 @@ fn hp2_an_autonomous_start_respects_the_product_pause() {
     assert_eq!(e.message, format!("repair.record: {id2}: {PRODUCT_PAUSE_ROUND_KO}"));
 }
 
+#[test]
+fn hp2_missing_marker_requires_a_valid_pack_and_recovers() {
+    let r = rig("hp2-parent");
+    let root = r.pack.join("returning-pack");
+    assert!(pause_mark_present(&root), "a missing pack cannot establish an absent marker");
+    std::fs::create_dir(&root).unwrap();
+    assert!(!pause_mark_present(&root), "an empty pack directory must allow recovery");
+    std::fs::remove_dir(&root).unwrap();
+    std::fs::write(&root, b"not a directory").unwrap();
+    assert!(pause_mark_present(&root), "an invalid pack cannot establish an absent marker");
+    std::fs::remove_file(&root).unwrap();
+    std::fs::create_dir(&root).unwrap();
+    assert!(!pause_mark_present(&root), "restoring the directory clears the hold");
+}
+
 /// RULINGS HP2 (T4e) — the pack's mark is read the bounded way: absent → not paused; present (a file, an empty
 /// directory, a dangling link — nothing is followed or read) → paused; not judgeable (the pack path is a file, or
 /// the pack cannot be searched) → paused. The daemon's kill-switch alone pauses too; production passes the daemon
