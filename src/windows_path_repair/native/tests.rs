@@ -290,3 +290,130 @@ fn native_two_process_drift_barriers() {
     );
     assert_eq!(probe.key.read().unwrap(), external);
 }
+
+fn receipt_profile() -> (User, std::path::PathBuf) {
+    static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let local = std::env::temp_dir().join(format!(
+        "CysReceiptFixture-{}-{}",
+        std::process::id(),
+        COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    fs::create_dir(&local).unwrap();
+    let mut token = null_mut();
+    assert_ne!(
+        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) },
+        0
+    );
+    let token = unsafe { OwnedHandle::from_raw_handle(token) };
+    let sid = token_sid(&token).unwrap();
+    (
+        User {
+            token,
+            sid,
+            local: local.clone(),
+        },
+        local,
+    )
+}
+
+#[test]
+fn native_receipt_restart_uses_intent_after_interrupted_applied() {
+    for (tag, final_junk, temp) in [
+        ("before-write", None, Some(&b""[..])),
+        ("mid-write", None, Some(&b"{\"schema\":1,"[..])),
+        (
+            "after-sync",
+            None,
+            Some(&b"{\"schema\":1,\"event\":{\"event\":\"applied\"}}"[..]),
+        ),
+        ("legacy-empty-final", Some(&b""[..]), None),
+        ("legacy-truncated-final", Some(&b"{\"schema\":1,"[..]), None),
+        ("complete-final", None, None),
+    ] {
+        let (user, local) = receipt_profile();
+        let folder = local.join("cys-path-repair");
+        let mut fixture = RegistryFixture::new(tag);
+        let mut store = StateStore::open(&user).unwrap();
+        let before = if tag == "legacy-empty-final" {
+            None
+        } else {
+            fixture_path(EXPAND_SZ, "prefix;; ")
+        };
+        let after = plan_append(&before, &[r"C:\Cys"]).unwrap();
+        fixture.key.write(&before).unwrap();
+        let run = "install:fixture".to_owned();
+        store.record(Event::Claim { run: run.clone() }).unwrap();
+        store
+            .record(Event::Intent {
+                change: Change {
+                    operation: Operation::Append,
+                    run,
+                    before: before.clone(),
+                    after: after.clone(),
+                },
+            })
+            .unwrap();
+        assert_eq!(
+            compare_write(&mut fixture.key, &before, &after),
+            WriteResult::Verified
+        );
+        let next = store.sequence + 1;
+        if tag == "complete-final" {
+            store.record(Event::Applied).unwrap();
+        }
+        drop(store);
+        if let Some(bytes) = temp {
+            fs::write(folder.join(format!("{next:06}.0.tmp")), bytes).unwrap();
+        }
+        if let Some(bytes) = final_junk {
+            fs::write(folder.join(format!("{next:06}.json")), bytes).unwrap();
+        }
+        let mut raw = null_mut();
+        win(unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                fixture.name.as_ptr(),
+                0,
+                KEY_QUERY_VALUE | KEY_SET_VALUE,
+                &mut raw,
+            )
+        })
+        .unwrap();
+        let mut txn = Transaction {
+            key: Key(raw),
+            store: StateStore::open(&user).unwrap(),
+        };
+        txn.recover().unwrap();
+        let run = format!("undo:{tag}");
+        let change = txn.store.ledger.undo_change(run.clone()).unwrap();
+        assert!(txn.claim(&run).unwrap());
+        assert!(
+            matches!(txn.change(change), WindowsPathResult::Undone(_)),
+            "{tag}"
+        );
+        assert_eq!(txn.key.read().unwrap(), before);
+        drop(txn);
+        // The old partial file remains in place. A new repair can follow
+        // the recovered and then-closed prior generation.
+        let mut later = StateStore::open(&user).unwrap();
+        assert!(later.ledger.active.is_empty());
+        later
+            .record(Event::Claim {
+                run: "later".into(),
+            })
+            .unwrap();
+        later
+            .record(Event::Intent {
+                change: Change {
+                    operation: Operation::Append,
+                    run: "later".into(),
+                    before: before.clone(),
+                    after,
+                },
+            })
+            .unwrap();
+        assert!(later.ledger.pending.is_some());
+        drop(later);
+        fs::remove_dir_all(local).unwrap();
+    }
+}

@@ -87,3 +87,64 @@ fn windows_path_repair_native_cells_are_bound_to_the_windows_build() {
         "existing Windows workflow does not execute the row 6 native cells"
     );
 }
+
+#[test]
+fn windows_path_repair_harness_declares_template_uninstall_mode() {
+    let harness = include_str!("../scripts/tests/nsis-hook-compile/harness.nsi");
+    let declaration = harness
+        .lines()
+        .position(|line| line.trim() == "Var UpdateMode");
+    let expansion = harness
+        .lines()
+        .position(|line| line.trim() == "!insertmacro NSIS_HOOK_PREUNINSTALL");
+    assert!(
+        matches!((declaration, expansion), (Some(a), Some(b)) if a < b),
+        "the harness expands PREUNINSTALL before declaring the template's UpdateMode"
+    );
+
+    let uninstall = HOOK
+        .split_once("!macro NSIS_HOOK_PREUNINSTALL")
+        .unwrap()
+        .1
+        .split_once("!macroend")
+        .unwrap()
+        .0;
+    let lines: Vec<_> = uninstall.lines().map(str::trim).collect();
+    assert!(
+        lines.windows(5).any(|block| block
+            == [
+                "StrCmp $UpdateMode 1 cys_un_path_done",
+                r#"nsExec::ExecToLog '"$INSTDIR\cys.exe" path-repair undo'"#,
+                "Pop $R0",
+                "cys_un_path_done:",
+                "ClearErrors",
+            ]),
+        "updates bypass undo and explicit uninstall discards its status"
+    );
+}
+
+#[test]
+fn windows_path_repair_receipt_publishes_only_verified_complete_files() {
+    let store = include_str!("../src/windows_path_repair/native/store.rs");
+    let record = store
+        .split_once("fn record(&mut self, event: Event)")
+        .unwrap()
+        .1;
+    assert!(
+        !record.contains(".open(&path)?"),
+        "the numbered receipt is exposed by OpenOptions before its contents are written"
+    );
+    let wrote = record
+        .find("file.write_all(")
+        .expect("receipt buffer write");
+    let synced = record
+        .find("file.sync_all()?")
+        .expect("staged receipt sync");
+    let verified = record
+        .find("!= body")
+        .expect("independent staged byte comparison");
+    let published = record
+        .find("publish_receipt(")
+        .expect("non-replacing receipt publication");
+    assert!(wrote < synced && synced < verified && verified < published);
+}
