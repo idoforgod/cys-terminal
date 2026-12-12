@@ -22,7 +22,7 @@ impl RegistryFixture {
                 0,
                 null_mut(),
                 REG_OPTION_NON_VOLATILE,
-                KEY_QUERY_VALUE | KEY_SET_VALUE,
+                KEY_READ | KEY_SET_VALUE | windows_sys::Win32::Storage::FileSystem::WRITE_DAC,
                 null(),
                 &mut raw,
                 null_mut(),
@@ -113,24 +113,71 @@ fn native_surrogates_and_utf16_limits_are_raw() {
 }
 
 #[test]
-fn native_query_only_handle_refuses_registry_write() {
+fn native_acl_denies_the_setter_without_changing_the_value() {
+    use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SetSecurityInfo, SDDL_REVISION_1,
+        SE_REGISTRY_KEY,
+    };
+    use windows_sys::Win32::Security::{GetSecurityDescriptorDacl, DACL_SECURITY_INFORMATION};
+
     let mut fixture = RegistryFixture::new("deny");
     let before = fixture_path(SZ, "unchanged");
     fixture.key.write(&before).unwrap();
-    let mut readonly = null_mut();
-    win(unsafe {
-        RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            fixture.name.as_ptr(),
-            0,
-            KEY_QUERY_VALUE,
-            &mut readonly,
+
+    let mut token = null_mut();
+    assert_ne!(
+        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) },
+        0
+    );
+    let sid = token_sid(&unsafe { OwnedHandle::from_raw_handle(token) }).unwrap();
+    let policy = wide(format!(
+        "D:P(D;;0x2;;;{sid})(A;;KA;;;{sid})(A;;KA;;;SY)(A;;KA;;;BA)"
+    ));
+    let mut descriptor = null_mut();
+    assert_ne!(
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                policy.as_ptr(),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                null_mut(),
+            )
+        },
+        0
+    );
+    let mut present = 0;
+    let mut defaulted = 0;
+    let mut acl = null_mut();
+    let valid =
+        unsafe { GetSecurityDescriptorDacl(descriptor, &mut present, &mut acl, &mut defaulted) };
+    assert_ne!(valid, 0);
+    assert_ne!(present, 0);
+    let result = unsafe {
+        SetSecurityInfo(
+            fixture.key.0.cast(),
+            SE_REGISTRY_KEY,
+            DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            acl,
+            null_mut(),
         )
-    })
-    .unwrap();
+    };
+    unsafe { LocalFree(descriptor) };
+    win(result).unwrap();
+    let mut raw = null_mut();
     assert_eq!(
-        compare_write(&mut Key(readonly), &before, &fixture_path(SZ, "wrong")),
-        WriteResult::Unchanged
+        unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                fixture.name.as_ptr(),
+                0,
+                KEY_QUERY_VALUE | KEY_SET_VALUE,
+                &mut raw,
+            )
+        },
+        ERROR_ACCESS_DENIED
     );
     assert_eq!(fixture.key.read().unwrap(), before);
 }

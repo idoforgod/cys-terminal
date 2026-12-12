@@ -113,26 +113,7 @@ impl User {
         if unsafe { elevation.assume_init() }.TokenIsElevated != 0 {
             return Err(error("an elevated process cannot repair the user's PATH"));
         }
-        let mut bytes = 0;
-        unsafe { GetTokenInformation(token.as_raw_handle(), TokenUser, null_mut(), 0, &mut bytes) };
-        if bytes < size_of::<TOKEN_USER>() as u32 || bytes > 1024 {
-            return Err(error("the process user could not be verified"));
-        }
-        let mut data = vec![0usize; (bytes as usize).div_ceil(size_of::<usize>())];
-        if unsafe {
-            GetTokenInformation(
-                token.as_raw_handle(),
-                TokenUser,
-                data.as_mut_ptr().cast(),
-                bytes,
-                &mut size,
-            )
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        let user = unsafe { &*data.as_ptr().cast::<TOKEN_USER>() };
-        let sid = sid_text(user.User.Sid)?;
+        let sid = token_sid(&token)?;
 
         let home = dirs::home_dir().ok_or_else(|| error("the Windows profile is unavailable"))?;
         let local = dirs::data_local_dir()
@@ -178,6 +159,30 @@ impl User {
         unsafe { DestroyEnvironmentBlock(environment) };
         result
     }
+}
+
+fn token_sid(token: &OwnedHandle) -> io::Result<String> {
+    let mut bytes = 0;
+    let mut size = 0;
+    unsafe { GetTokenInformation(token.as_raw_handle(), TokenUser, null_mut(), 0, &mut bytes) };
+    if bytes < size_of::<TOKEN_USER>() as u32 || bytes > 1024 {
+        return Err(error("the process user could not be verified"));
+    }
+    let mut data = vec![0usize; (bytes as usize).div_ceil(size_of::<usize>())];
+    if unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TokenUser,
+            data.as_mut_ptr().cast(),
+            bytes,
+            &mut size,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let user = unsafe { &*data.as_ptr().cast::<TOKEN_USER>() };
+    sid_text(user.User.Sid)
 }
 
 pub(super) fn sid_text(sid: *mut c_void) -> io::Result<String> {
