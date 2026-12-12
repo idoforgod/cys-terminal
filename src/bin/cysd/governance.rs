@@ -13243,6 +13243,9 @@ pub(crate) fn queue_expiry_pass(daemon: &Arc<Daemon>) -> bool {
         // ★(0.14.31 · 리뷰 R1 · codex major) 통지 항목 id 는 **결정적**이다 — 재기동 재시도가 같은
         //   id 를 만들어 "이미 큐에 있으면 넣지 않는다"(멱등)가 성립한다.
         let notice_id = expired_notice_id(sender_sid, &target_ref, &ids);
+        let notice_id = daemon.queue_quarantine.as_ref().map_or(notice_id.clone(), |runtime| {
+            runtime.expired_notice_id(&notice_id)
+        });
         let enqueued = {
             let mut q = sender.pending_queue.lock().unwrap();
             if q.iter().any(|e| e.id == notice_id) {
@@ -14144,6 +14147,9 @@ fn deliver_queued(
     quiesce_stale: &mut HashMap<u64, f64>,
 ) {
     // ★(0.14.31 · 리뷰 R2 · codex major) 이 틱 전체의 인계 결판 예산을 세운다(RAII).
+    if daemon.queue_quarantine_refusal().is_some() {
+        return;
+    }
     let _settle_budget = TickSettleBudget::begin();
     // ★Phase 5 ①c: WAL로 살아난 restored_queue를 같은 role의 살아있는 surface로 재홈한 뒤 배달.
     // (Phase 3에서 restored_queue가 배달 경로에 미배선이라, 재기동 생존 메시지가 idle에도 미배달로
@@ -15762,6 +15768,28 @@ mod tests {
             }
         }
 
+        fn checked_writer_calls_in_production(source: &str, needle: &str) -> usize {
+            // An exact leading inner attribute gates the whole module in Rust.
+            // File names and ambiguous cfg expressions still receive the full scan.
+            if source.lines().next() == Some("#![cfg(test)]") {
+                return 0;
+            }
+            let production = source.split("\n#[cfg(test)]\nmod tests {").next().unwrap();
+            production.matches(needle).count()
+        }
+
+        #[test]
+        fn cc_checked_writer_census_distinguishes_test_only_files_from_production() {
+            let needle = ".try_persist_write_holds_durable(";
+            let call = "fn outside_channel(d: &Daemon) { d.try_persist_write_holds_durable(); }\n";
+            let test_file = format!("#![cfg(test)]\n{call}");
+
+            assert_eq!(checked_writer_calls_in_production(call, needle), 1,
+                "a checked writer call in a non-test file must still fail the production census");
+            assert_eq!(checked_writer_calls_in_production(&test_file, needle), 0,
+                "a file compiled only with cfg(test) contributes no production calls");
+        }
+
         /// Source wiring witness for direct calls to these two checked APIs.
         #[test]
         fn cc_checked_writers_have_only_channel_callers() {
@@ -15774,8 +15802,7 @@ mod tests {
                     return 0;
                 }
                 let source = std::fs::read_to_string(path).unwrap();
-                let production = source.split("\n#[cfg(test)]\nmod tests {").next().unwrap();
-                production.matches(needle).count()
+                checked_writer_calls_in_production(&source, needle)
             }
             let channel = include_str!("codex_channel.rs");
             let runtime = channel.split("\n#[cfg(test)]\nmod tests {").next().unwrap();

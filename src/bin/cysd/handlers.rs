@@ -3636,6 +3636,25 @@ fn observe_submit_surface_with(
     None
 }
 
+fn is_fresh_quarantine_head(daemon: &Daemon, caller_pid: Option<u32>) -> bool {
+    let Some(pid) = caller_pid else { return false; };
+    let identity = || cys::process_observation::observe(pid).ok()
+        .and_then(|observed| submit_parent_incarnation(&observed.identity));
+    let Some(accepted_peer) = identity() else { return false; };
+    let Some(surface) = observe_submit_surface(daemon, Some(pid)) else { return false; };
+
+    // Match the role-claim lock order. No role, surface or transition cache
+    // can extend authority past a stale native peer or a lost lane binding.
+    let surfaces = daemon.surfaces.lock().unwrap_or_else(|p| p.into_inner());
+    let roles = daemon.roles.lock().unwrap_or_else(|p| p.into_inner());
+    let role = surface.role.lock().unwrap_or_else(|p| p.into_inner());
+    surfaces.get(&surface.id).is_some_and(|live| Arc::ptr_eq(live, &surface))
+        && roles.get("master") == Some(&surface.id)
+        && role.as_deref() == Some("master")
+        && owned_submit_root_live(&surface)
+        && identity().as_ref() == Some(&accepted_peer)
+}
+
 /// Dormant sampler: dispatch-time PID sample, compatibility grade; not bound to the accepted transport.
 /// `caller_pid` is the numeric kernel peer PID carried into dispatch, never `params["pid"]`/`from`.
 /// Sampling it now cannot prove continuity with the process at transport acceptance.
@@ -4388,6 +4407,10 @@ fn enqueue_bound_body(
     verified_from: Option<u64>,
     params: &Value,
 ) -> Value {
+    if let Some(why) = daemon.queue_quarantine_refusal() {
+        restore_held_body(daemon, surface, body);
+        return err_response(id, "queue_quarantine", &why);
+    }
     let sid = surface.id;
     let entry_from = verified_from
         .map(cys::surface_ref)
@@ -4407,7 +4430,10 @@ fn enqueue_bound_body(
         Ok(pushed) => pushed,
         Err(reason) => {
             restore_held_body(daemon, surface, body);
-            return err_response(id, "queue_full", reason);
+            return match daemon.queue_quarantine_refusal() {
+                Some(why) => err_response(id, "queue_quarantine", &why),
+                None => err_response(id, "queue_full", reason),
+            };
         }
     };
     daemon.bus.publish(
@@ -7484,6 +7510,9 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             }
             // followup 모드: 대상이 조용해질 때 배달자(watchdog 틱)가 순서대로 주입
             if queued_param || converted {
+                if let Some(why) = daemon.queue_quarantine_refusal() {
+                    return Reply::Single(err_response(&id, "queue_quarantine", &why));
+                }
                 // ★S1-QUIET (owner rule ①, RULING-S1-QUIET-01): a CLASSED machine line for a head / CEO seat (role master) that
                 //   needs no ruling goes to the lane's seat-line ledger INSTEAD of the queue - nothing is enqueued, so it adds no
                 //   wait and never holds a queue head. No class, an unknown / corrupt class, an up class, another seat, or a
@@ -7532,7 +7561,11 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                         return Reply::Single(err_response(&id, "queue_full", msg));
                     }
                     let Some(mut entry) = daemon.try_next_queue_entry(text.clone(), entry_from, "send") else {
-                        return Reply::Single(err_response(&id, "queue_full", "queue ID sequence exhausted"));
+                        let reply = match daemon.queue_quarantine_refusal() {
+                            Some(why) => err_response(&id, "queue_quarantine", &why),
+                            None => err_response(&id, "queue_full", "queue ID sequence exhausted"),
+                        };
+                        return Reply::Single(reply);
                     };
                     entry.authoritative = authoritative;
                     // Head placement (§2): behind the pinned prefix and earlier authoritative jobs; every other send keeps the tail.
@@ -8417,6 +8450,9 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             // — codex가 "unexpected argument '--queued'"에 부딪혀 Return 배달 불가).
             // Return/Enter 한정: 다른 키는 텍스트 큐(String)에 실을 수 없다.
             if queued_param {
+                if let Some(why) = daemon.queue_quarantine_refusal() {
+                    return Reply::Single(err_response(&id, "queue_quarantine", &why));
+                }
                 if !matches!(key.as_str(), "Return" | "Enter") {
                     return Reply::Single(err_response(
                         &id,
@@ -8439,7 +8475,11 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                         ));
                     }
                     let Some(entry) = daemon.try_next_queue_entry(String::new(), entry_from, "send-key") else {
-                        return Reply::Single(err_response(&id, "queue_full", "queue ID sequence exhausted"));
+                        let reply = match daemon.queue_quarantine_refusal() {
+                            Some(why) => err_response(&id, "queue_quarantine", &why),
+                            None => err_response(&id, "queue_full", "queue ID sequence exhausted"),
+                        };
+                        return Reply::Single(reply);
                     };
                     q.push_back(entry.clone());
                     (entry, q.len())
@@ -12041,9 +12081,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     .collect();
                 json!({"threshold": threshold, "publishers": publishers})
             };
-            Reply::Single(ok_response(
-                &id,
-                json!({
+            let mut status = json!({
                     "paused": paused,
                     "pause_info": pause_info.map(|p| json!(p)),
                     "daemon": {"version": env!("CARGO_PKG_VERSION"),
@@ -12089,8 +12127,14 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     "cycle_jobs": crate::cycle_jobs::status_json(daemon),
                     // F-01 (0.14.52) display activity observer counters — diagnostics/measurement only.
                     "display_activity_observer": crate::activity::stats_wire(daemon),
-                }),
-            ))
+                });
+            if let Some(error) = &daemon.endpoint_lock_error {
+                status["endpoint_lock"] = json!({"state": "unavailable", "error": error});
+            }
+            if let Some(notice) = daemon.queue_quarantine.as_ref().and_then(|runtime| runtime.status()) {
+                status["queue_quarantine"] = notice;
+            }
+            Reply::Single(ok_response(&id, status))
         }
 
         // ─── T6 Control Center: 실시간 플릿/사용량/시스템 대시보드 (네이티브 단일 RPC) ───
@@ -13083,12 +13127,37 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             Reply::Single(ok_response(&id, json!({"entries": out})))
         }
 
+        "queue.quarantine_ack" => {
+            let notice = params["notice_id"].as_str();
+            let revision = params["revision"].as_u64();
+            let (Some(notice), Some(revision)) = (notice, revision) else {
+                return Reply::Single(err_response(&id, "invalid_params", "notice_id and revision are required"));
+            };
+            let Some(runtime) = daemon.queue_quarantine.as_ref() else {
+                return Reply::Single(err_response(&id, "not_found", "no queue quarantine notice for this lane"));
+            };
+            match runtime.acknowledge(notice, revision, || is_fresh_quarantine_head(daemon, caller_pid)) {
+                Ok(()) => Reply::Single(ok_response(&id, json!({"acknowledged": true, "id": notice, "revision": revision}))),
+                Err(error) => {
+                    let code = if error.kind() == std::io::ErrorKind::PermissionDenied {
+                        "acl_denied"
+                    } else {
+                        "quarantine_ack_refused"
+                    };
+                    Reply::Single(err_response(&id, code, &error.to_string()))
+                }
+            }
+        }
+
         // ─── ★(0.14.31 · WP-5 M) 운영자 조준 조작 — queue.revive / queue.drop ───
         // ACL(queue.clear 관례): 익명 발신(데몬 내부·pane 밖 CLI · caller_pid None 또는 pane 미해석)
         // 통과 · 자기 surface 통과 · 타 surface 는 권위 role(master/cso) 만. 활성 항목 drop 은 살아있는
         // 타 surface 에서 **exited 일 때만**(살아있는 타 노드 큐 인멸 금지 — queue.clear 위협모델 동형).
         // 만료 항목 revive/drop 은 권위 role 이면 대상 생사 무관(만료 항목은 이미 활성 큐 밖이다).
         "queue.revive" | "queue.drop" => {
+            if let Some(why) = daemon.queue_quarantine_refusal() {
+                return Reply::Single(err_response(&id, "queue_quarantine", &why));
+            }
             let method = req.method.as_str();
             let is_revive = method == "queue.revive";
             let Some(entry_id) = param_str(&params, "entry_id") else {
@@ -13300,6 +13369,9 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
         }
 
         "queue.clear" => {
+            if let Some(why) = daemon.queue_quarantine_refusal() {
+                return Reply::Single(err_response(&id, "queue_quarantine", &why));
+            }
             let Some(sid) = resolve_surface_id(&params) else {
                 return Reply::Single(err_response(&id, "invalid_params", "missing surface_id"));
             };
@@ -13384,6 +13456,9 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
         // ④typing_guard ⑤queue_paused ⑥output quiet 하한[성찰 BLOCKER] — ③~⑥과 조준·
         // 배달은 governance::force_deliver_entry(단일 헬퍼 deliver_head_locked 공유)가 집행.
         "queue.deliver" => {
+            if let Some(why) = daemon.queue_quarantine_refusal() {
+                return Reply::Single(err_response(&id, "queue_quarantine", &why));
+            }
             // 게이트 ① T4-15 kill-switch: pause 중 강제 배달도 동결(fail-closed — 자율주행
             // denylist 의미론 불변: watchdog 배달 동결과 짝, 운영자 경로도 재개방하지 않는다).
             if daemon.paused.load(Ordering::Relaxed) {

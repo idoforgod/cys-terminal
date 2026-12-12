@@ -1058,6 +1058,12 @@ enum QueueAction {
         #[arg(long, conflicts_with = "expired")]
         held: bool,
     },
+    /// Acknowledge the exact queue quarantine notice revision shown in status
+    QuarantineAck {
+        id: String,
+        #[arg(long)]
+        revision: u64,
+    },
     /// Drop all undelivered queued messages for a surface
     Clear { surface: String },
     /// ★(0.14.31 · WP-5 M) 만료 항목 재활성 — 활성 큐 **꼬리**로 되돌린다(TTL 시계 재시작). 이미
@@ -6923,6 +6929,18 @@ fn run(command: Command) -> i32 {
                         eprintln!("error: {e}");
                         1
                     }),
+                QueueAction::QuarantineAck { id, revision } => {
+                    match request("queue.quarantine_ack", json!({"notice_id": id, "revision": revision})) {
+                        Ok(_) => {
+                            println!("Queue quarantine notice {id} revision {revision} acknowledged.");
+                            0
+                        }
+                        Err(error) => {
+                            eprintln!("error: {error}");
+                            1
+                        }
+                    }
+                }
                 QueueAction::Clear { surface } => parse_surface_ref(&surface)
                     .ok_or_else(|| format!("invalid surface ref: {surface}"))
                     .and_then(|sid| request("queue.clear", json!({"surface_id": sid})))
@@ -23843,6 +23861,12 @@ fn run_status(as_json: bool) -> i32 {
         println!("{}", serde_json::to_string_pretty(&r).unwrap());
         return 0;
     }
+    if let Some(error) = r["endpoint_lock"]["error"].as_str() {
+        println!("Endpoint lock unavailable ({error}).");
+    }
+    if let Some(line) = r["queue_quarantine"]["line"].as_str() {
+        println!("{line}");
+    }
     if r["paused"].as_bool() == Some(true) {
         // 실패 방향: 설정자를 못 읽으면 미상으로 표시하며 PAUSED 사실을 숨기지 않는다.
         let who = match (
@@ -32286,6 +32310,16 @@ extern "C" fn scoped_cleanup_handler(sig: libc::c_int) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn queue_quarantine_ack_requires_the_notice_and_its_revision() {
+        let arguments = ["cys", "queue", "quarantine-ack", "queue-quarantine:fixture", "--revision", "2"];
+        let parsed = Cli::try_parse_from(arguments).unwrap();
+        assert!(matches!(parsed.command, Command::Queue {
+            action: QueueAction::QuarantineAck { ref id, revision: 2 }
+        } if id == "queue-quarantine:fixture"));
+        assert!(Cli::try_parse_from(&arguments[..4]).is_err());
+    }
+
     #[test]
     fn p2_socket_precedence_is_explicit_then_process_local_then_default() {
         let inferred = std::path::PathBuf::from("/dept/socket");

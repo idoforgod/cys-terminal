@@ -1343,19 +1343,35 @@ pub(crate) fn load_held_bodies(dir: &std::path::Path) -> Vec<PersistedHeldBody> 
     std::fs::read_to_string(dir.join(HELD_BODIES_FILE)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
 }
 
-/// Load `queue-write-holds.json` (missing or unreadable -> empty: nothing to adopt).
+/// Load legacy holds with the existing restore policy until quarantine is decided at boot.
 pub(crate) fn load_write_holds(dir: &std::path::Path) -> HashMap<String, PersistedWriteHold> {
-    let holds: Vec<PersistedWriteHold> = std::fs::read_to_string(dir.join(WRITE_HOLDS_FILE))
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default();
+    read_write_holds(dir).unwrap_or_default()
+}
+
+fn read_write_holds(dir: &std::path::Path) -> io::Result<HashMap<String, PersistedWriteHold>> {
+    let path = dir.join(WRITE_HOLDS_FILE);
+    let (file, len) = match open_feed(&path, false) {
+        Ok(open) => open,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return match std::fs::symlink_metadata(&path) {
+                Err(missing) if missing.kind() == io::ErrorKind::NotFound => Ok(HashMap::new()),
+                _ => Err(error),
+            };
+        }
+        Err(error) => return Err(error),
+    };
+    decode_write_holds(BufReader::new(file.take(len)))
+}
+
+pub(crate) fn decode_write_holds(reader: impl std::io::Read) -> io::Result<HashMap<String, PersistedWriteHold>> {
+    let holds: Vec<PersistedWriteHold> = serde_json::from_reader(reader)?;
     let mut map = HashMap::new();
     for h in holds {
         for id in &h.entry_ids {
             map.insert(id.clone(), h.clone());
         }
     }
-    map
+    Ok(map)
 }
 
 /// Refused-hold retry backoff (design 4.6): 1, 2, 4, 8, then 30 seconds.
@@ -4512,6 +4528,11 @@ pub struct Daemon {
     /// EventBus seq와 분리 — 이벤트 발행과 enqueue는 1:1이 아니고, '살아있는 항목 대비 단조'는
     /// WAL max 시드만으로 성립해 별도 영속 파일이 불필요(최소 침습).
     pub queue_seq: AtomicU64,
+    pub(crate) queue_quarantine: Option<Arc<crate::queue_quarantine::Runtime>>,
+    pub(crate) endpoint_lock_error: Option<String>,
+    fallback_queue_held: AtomicBool,
+    fallback_quarantine_fault: Option<String>,
+    fallback_completed_intents: Option<std::collections::BTreeSet<(PathBuf, String)>>,
     /// ★G1(W2-A): persist_queue_state 직렬화 락(feed_persist_lock 관례 동형). watchdog 스레드와
     /// tokio 핸들러가 동시에 호출할 수 있는데 write_json_atomic의 tmp 이름이 고정이라 동시 쓰기가
     /// 파일을 파손할 수 있다 — G1 이후 WAL은 queue_seq 시드·entry id의 근거라 손상 대가가 크다.
@@ -6408,6 +6429,15 @@ fn queue_mid(sid: u64, text: &str) -> String {
 ///
 /// ★비타입 감사 지점 ①(§Daemon::restored_queue) — QueueEntry 스키마 변경 시 여기의
 /// 레거시 합성이 전 항목에 신 필드를 보장해야 하류(rehome·queue.list)가 결손 없이 읽는다.
+fn legacy_queue_fault(dir: &std::path::Path) -> Option<String> {
+    if read_write_holds(dir).is_err() {
+        return Some(WRITE_HOLDS_FILE.to_owned());
+    }
+    ["queue-state.json", "queue-expired.json"].into_iter()
+        .find(|name| load_queue_file(dir, name).incomplete)
+        .map(str::to_owned)
+}
+
 fn load_queue_state(dir: &std::path::Path) -> QueueWalRead {
     load_queue_file(dir, "queue-state.json")
 }
@@ -6418,6 +6448,7 @@ fn load_queue_state(dir: &std::path::Path) -> QueueWalRead {
 /// **빈 큐와 같은 모양**이었다. 그 모양을 하류(`alert_route::reconcile_restored_admissions`)가
 /// "큐가 이미 소비했다" 로 읽어 보관된 경보를 지웠다 — 배달·만료·폐기 어느 것도 확인되지 않은
 /// 채로. 결측은 값이 아니다: 부재(NotFound)와 판독 실패를 여기서 가른다.
+#[derive(Default)]
 pub(crate) struct QueueWalRead {
     pub(crate) rows: Vec<serde_json::Value>,
     /// 파일이 **있었는데** 그 내용을 온전히 복원하지 못했다(읽기 실패 · JSON 파손 ·
@@ -6431,26 +6462,26 @@ pub(crate) struct QueueWalRead {
 /// ★(0.14.31 · WP-5 M) 큐 WAL 파일 판독 본체 — 활성(`queue-state.json`)·만료(`queue-expired.json`)
 /// 두 파일이 같은 합성·dedup 규칙을 탄다(규칙 세목은 `load_queue_state` doc).
 fn load_queue_file(dir: &std::path::Path, name: &str) -> QueueWalRead {
-    let mut out: Vec<serde_json::Value> = Vec::new();
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let restored_at = now_epoch();
-    let mut incomplete = false;
-    let mut unreadable = false;
     // ★부재와 실패를 가른다(triage X4). NotFound 만 "잃은 것 없음" 이고, 권한·EISDIR·I/O
     //   오류와 JSON 파손은 **파일이 있는데 못 읽은 것**이라 하류가 빈 큐로 읽으면 안 된다.
-    let content = match std::fs::read_to_string(dir.join(name)) {
-        Ok(c) => Some(c),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+    match std::fs::read_to_string(dir.join(name)) {
+        Ok(content) => decode_queue_wal(&content, name),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => QueueWalRead::default(),
         Err(e) => {
             eprintln!("[cysd] 큐 WAL '{name}' 판독 실패({e}) — 빈 큐로 읽지 않는다(복원 불완전 표시)");
-            incomplete = true;
-            unreadable = true;
-            None
+            QueueWalRead { rows: Vec::new(), incomplete: true, unreadable: true }
         }
-    };
-    if let Some(content) = content {
-        match serde_json::from_str::<Vec<serde_json::Value>>(&content) {
-            Ok(arr) => {
+    }
+}
+
+/// Parse both legacy and current rows with the same restore rules. The caller
+/// proves the bytes are from a complete, stable read before using this at boot.
+pub(crate) fn decode_queue_wal(content: &str, name: &str) -> QueueWalRead {
+    let mut out = QueueWalRead::default();
+    let mut seen = std::collections::HashSet::new();
+    let restored_at = now_epoch();
+    match serde_json::from_str::<Vec<serde_json::Value>>(content) {
+        Ok(arr) => {
             for (pos, mut it) in arr.into_iter().enumerate() {
                 let mid = it.get("mid").and_then(|v| v.as_str()).map(str::to_string);
                 let key = it
@@ -6460,7 +6491,7 @@ fn load_queue_file(dir: &std::path::Path, name: &str) -> QueueWalRead {
                     .or_else(|| mid.clone());
                 let Some(key) = key else {
                     // 신원 불능 항목은 복원하지 않는다 — 그러나 **버렸다는 사실**은 남긴다.
-                    incomplete = true;
+                    out.incomplete = true;
                     continue;
                 };
                 if !seen.insert(key) {
@@ -6479,17 +6510,16 @@ fn load_queue_file(dir: &std::path::Path, name: &str) -> QueueWalRead {
                         obj.insert("enqueued_at".into(), json!(restored_at)); // 복원 시각(0.0 금지)
                     }
                 }
-                out.push(it);
-            }
-            }
-            Err(e) => {
-                eprintln!("[cysd] 큐 WAL '{name}' 파싱 실패({e}) — 빈 큐로 읽지 않는다(복원 불완전 표시)");
-                incomplete = true;
-                unreadable = true;
+                out.rows.push(it);
             }
         }
+        Err(error) => {
+            eprintln!("[cysd] 큐 WAL '{name}' 파싱 실패({error}) — 빈 큐로 읽지 않는다(복원 불완전 표시)");
+            out.incomplete = true;
+            out.unreadable = true;
+        }
     }
-    QueueWalRead { rows: out, incomplete, unreadable }
+    out
 }
 
 /// 판독하지 못한 큐 WAL 을 **유일한 이름으로 옆에 치운다**(원본 보존).
@@ -6717,6 +6747,43 @@ fn append_feed_records(
 
 impl Daemon {
     pub fn new(socket_path: PathBuf) -> Arc<Self> {
+        Self::new_with_queue_quarantine(socket_path, None, None, None)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn new_without_endpoint_lock(socket_path: PathBuf, error: String) -> Arc<Self> {
+        let dir = state_dir(&socket_path);
+        match crate::queue_quarantine::prepare_lockless_history(&dir) {
+            Ok(Some(crate::queue_quarantine::Startup::VerifiedHistory { runtime, restore })) => {
+                Self::new_with_queue_quarantine(socket_path, Some(runtime), Some(error), Some(restore))
+            }
+            _ => Self::new_with_queue_quarantine(socket_path, None, Some(error), None),
+        }
+    }
+
+    pub(crate) fn new_from_queue_startup(
+        socket_path: PathBuf,
+        startup: crate::queue_quarantine::Startup,
+    ) -> Arc<Self> {
+        match startup {
+            crate::queue_quarantine::Startup::Ordinary(restore) => {
+                Self::new_with_queue_quarantine(socket_path, None, None, Some(restore))
+            }
+            crate::queue_quarantine::Startup::VerifiedHistory { runtime, restore } => {
+                Self::new_with_queue_quarantine(socket_path, Some(runtime), None, Some(restore))
+            }
+            crate::queue_quarantine::Startup::Quarantined { runtime, worker: _ } => {
+                Self::new_with_queue_quarantine(socket_path, Some(runtime), None, None)
+            }
+        }
+    }
+
+    fn new_with_queue_quarantine(
+        socket_path: PathBuf,
+        quarantine: Option<Arc<crate::queue_quarantine::Runtime>>,
+        endpoint_error: Option<String>,
+        legacy_restore: Option<crate::queue_quarantine::LegacyRestore>,
+    ) -> Arc<Self> {
         let dir = state_dir(&socket_path);
         let _ = std::fs::create_dir_all(&dir);
         let feed_path = dir.join("feed.jsonl");
@@ -6814,10 +6881,30 @@ impl Daemon {
         // (미배달 큐 재기동 생존·P7). ★G1(W2-A): queue_seq 시드 계산이 이 복원분을 근거로
         // 하므로 struct init 전에 먼저 로드한다 — 시드 = max(seq)+1(WAL 부재 시 1)로
         // 재기동 후 발급 seq가 살아있는 복원 항목과 절대 겹치지 않는다.
-        let active_wal = load_queue_state(&dir);
-        // ★(0.14.31 · WP-5 M) 만료 복원분은 별 파일(queue-expired.json · 구 데몬 비가시). 시드는
-        //   두 집합의 max(seq)+1 — 만료 항목 id 와도 겹치지 않아야 revive 후 pop-by-id 가 안전하다.
-        let expired_wal = load_queue_file(&dir, "queue-expired.json");
+        let fallback_completed_intents = endpoint_error.as_ref()
+            .and_then(|_| crate::queue_quarantine::completed_intents(&dir).ok().flatten());
+        let fallback_unresolved = endpoint_error.is_some()
+            && !fallback_completed_intents.as_ref().is_some_and(|completed| match quarantine.as_ref() {
+                Some(runtime) => completed.len() == 1
+                    && completed.iter().any(|(_, id)| id == runtime.alert_generation()),
+                None => completed.is_empty(),
+            });
+        let fallback_quarantine_fault = (endpoint_error.is_some() && legacy_restore.is_none())
+            .then(|| legacy_queue_fault(&dir)).flatten();
+        let skip_legacy_restore = quarantine.as_ref().is_some_and(|boot| boot.skip_legacy_restore)
+            || fallback_unresolved || fallback_quarantine_fault.is_some();
+        let (active_wal, expired_wal, write_holds) = match (skip_legacy_restore, legacy_restore) {
+            (true, _) => {
+                let empty = || QueueWalRead { incomplete: true, ..Default::default() };
+                (empty(), empty(), HashMap::new())
+            }
+            (false, Some(restore)) => (restore.active, restore.expired, restore.holds),
+            (false, None) => (
+                load_queue_state(&dir),
+                load_queue_file(&dir, "queue-expired.json"),
+                load_write_holds(&dir),
+            ),
+        };
         // ★(triage X4) 판독 불완전은 **하나의 사실**로 모아 데몬 수명 내내 남긴다. "마지막 쓰기가
         //   성공했는가"(`queue_wal_durable`)와 다른 축이다 — 뒤이은 성공적인 쓰기가 "부팅이 전
         //   내용을 복원하지 못했다" 는 사실을 지우면 안 된다.
@@ -6836,7 +6923,6 @@ impl Daemon {
         let mut restored_expired = expired_wal.rows;
         let wal_sequence = restored_qentries.iter().chain(&restored_expired)
             .filter_map(|row| row["seq"].as_u64()).max();
-        let write_holds = load_write_holds(&dir);
         let handover_wal_conflicts = crate::codex_channel::boot_wal_conflicts(
             &write_holds, &restored_qentries, &restored_expired,
         );
@@ -6983,6 +7069,11 @@ impl Daemon {
             held_undelivered_pending: Mutex::new(VecDeque::new()),
             restored_expired: Mutex::new(restored_expired),
             queue_seq: AtomicU64::new(queue_seq_seed),
+            queue_quarantine: quarantine,
+            endpoint_lock_error: endpoint_error,
+            fallback_queue_held: AtomicBool::new(fallback_unresolved),
+            fallback_quarantine_fault,
+            fallback_completed_intents,
             queue_persist_lock: Mutex::new(()),
             queue_expired_persisted: Mutex::new(expired_persisted_seed),
             queue_tick_at: Mutex::new(None),
@@ -7271,6 +7362,9 @@ impl Daemon {
             g.values().filter(|h| h.visible_in_hold_file() && seen.insert(h.request_id.clone())).cloned().collect()
         };
         let body = serde_json::to_string(&holds).unwrap_or_else(|_| "[]".into());
+        if self.queue_quarantine_refusal().is_some() {
+            return;
+        }
         if let Err(e) = crate::governance::write_json_atomic(&state_dir(&self.socket_path), WRITE_HOLDS_FILE, &body) {
             self.bus.publish(
                 "queue.write_holds_persist_failed",
@@ -7289,7 +7383,11 @@ impl Daemon {
             g.values().filter(|h| h.visible_in_hold_file() && seen.insert(h.request_id.clone())).cloned().collect()
         };
         let dir = state_dir(&self.socket_path);
-        let result = cys::pack::write_atomic_durable(&dir.join(WRITE_HOLDS_FILE), &serde_json::to_vec(&holds)?)
+        let body = serde_json::to_vec(&holds)?;
+        if let Some(why) = self.queue_quarantine_refusal() {
+            return Err(io::Error::other(why));
+        }
+        let result = cys::pack::write_atomic_durable(&dir.join(WRITE_HOLDS_FILE), &body)
             .and_then(|()| std::fs::File::open(&dir)?.sync_all());
         drop(_serial);
         if let Err(error) = &result {
@@ -7311,7 +7409,11 @@ impl Daemon {
                 && seen.insert(h.request_id.clone())).cloned().collect()
         };
         let dir = state_dir(&self.socket_path);
-        cys::pack::write_atomic_durable(&dir.join(WRITE_HOLDS_FILE), &serde_json::to_vec(&holds)?)?;
+        let body = serde_json::to_vec(&holds)?;
+        if let Some(why) = self.queue_quarantine_refusal() {
+            return Err(io::Error::other(why));
+        }
+        cys::pack::write_atomic_durable(&dir.join(WRITE_HOLDS_FILE), &body)?;
         std::fs::File::open(dir)?.sync_all()?;
         self.write_holds.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, h| !belongs_to_request(h));
         Ok(())
@@ -7386,10 +7488,39 @@ impl Daemon {
 
     /// ★G1(W2-A): QueueEntry 발급 단일 지점 — seq는 boot 내 단조(fetch_add), id는
     /// boot 식별자(started_at)+seq 조합이라 재기동 간에도 충돌하지 않는다.
+    pub(crate) fn queue_quarantine_refusal(&self) -> Option<String> {
+        if let Some(why) = self.queue_quarantine.as_ref().and_then(|runtime| runtime.refusal()) {
+            return Some(why);
+        }
+        if self.endpoint_lock_error.is_some() {
+            if let Some(file) = &self.fallback_quarantine_fault {
+                return Some(format!(
+                    "Queue quarantine incomplete: {file} needs quarantine (endpoint lock unavailable). Nothing was queued."
+                ));
+            }
+            let observed = crate::queue_quarantine::completed_intents(&state_dir(&self.socket_path));
+            if !matches!(observed, Ok(Some(ref ids)) if Some(ids) == self.fallback_completed_intents.as_ref()) {
+                self.fallback_queue_held.store(true, Ordering::Release);
+            }
+            // This process may have seen the pre-quarantine queue. Only a
+            // fresh startup can restore after observing the resolved custody.
+            if self.fallback_queue_held.load(Ordering::Acquire) {
+                return Some("Queue quarantine held: endpoint lock unavailable. Restart re-checks custody. Nothing was queued.".to_owned());
+            }
+        }
+        None
+    }
+
     pub(crate) fn try_next_queue_entry(&self, text: String, from: Option<String>, origin: &str) -> Option<QueueEntry> {
+        if self.queue_quarantine_refusal().is_some() {
+            return None;
+        }
         let seq = self.queue_seq.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |seq| seq.checked_add(1)).ok()?;
         Some(QueueEntry {
-            id: format!("q{:x}.{}", self.started_at as u64, seq),
+            id: match &self.queue_quarantine {
+                Some(runtime) => runtime.queue_id(seq),
+                None => format!("q{:x}.{}", self.started_at as u64, seq),
+            },
             seq,
             text,
             enqueued_at: now_epoch(),
@@ -7423,6 +7554,9 @@ impl Daemon {
     /// 에서 뜬다 — 가드를 나눠 잡으면 그 사이의 `queue revive`·`rehome_restored_queue` 가 항목을 두
     /// 스냅샷 어디에도 남기지 않는다(그 파일 치환 + 크래시 = 영속된 메시지 유실).
     pub fn persist_queue_state(&self) {
+        if self.queue_quarantine_refusal().is_some() {
+            return;
+        }
         // ★G1(W2-A): 전용 직렬화 락(feed_persist_lock 관례 동형) — watchdog 스레드·tokio
         // 핸들러 동시 호출 시 고정 tmp명(.queue-state.json.tmp) 공유로 인한 파손 차단.
         // 이 락은 여기서만 잡히므로 pending_queue·surfaces 락과의 역순 획득자가 없다(데드락 무관).
@@ -7524,6 +7658,9 @@ impl Daemon {
             }
         };
         let write_file = |name: &'static str, rows: &Vec<serde_json::Value>| -> Result<(), String> {
+            if let Some(why) = self.queue_quarantine_refusal() {
+                return Err(why);
+            }
             // ★(수렴 R2 · triage X4 잔여) 보존하지 못한 판독 불능 WAL 위에는 **쓰지 않는다**.
             //   보존을 먼저 다시 시도하고(핸들이 닫혔으면 여기서 성공한다), 그래도 못 치우면
             //   이 치환을 거절한다 — 그 파일이 그 사실들의 마지막 사본이다.
@@ -7537,6 +7674,10 @@ impl Daemon {
                 }
             }
             let content = serde_json::to_string(rows).map_err(|e| format!("{name} 직렬화 실패: {e}"))?;
+            // Serialization may take time. Recheck custody before replacing the WAL.
+            if let Some(why) = self.queue_quarantine_refusal() {
+                return Err(why);
+            }
             crate::governance::write_json_atomic(&dir, name, &content)
                 .map_err(|e| format!("{name} 원자 치환 실패: {e}"))
         };
@@ -7608,7 +7749,7 @@ impl Daemon {
     /// 큐 WAL 이 **디스크에 반영됐는가**(마지막 `persist_queue_state` 가 끝까지 성공했는가).
     /// enqueue 응답의 `durable` 과 watchdog 재시도 판정이 같은 사실을 읽는다.
     pub fn queue_wal_durable(&self) -> bool {
-        !self.queue_persist_dirty.load(Ordering::Acquire)
+        self.queue_quarantine_refusal().is_none() && !self.queue_persist_dirty.load(Ordering::Acquire)
     }
 
     /// Confirm the on-disk WAL under the existing writer lock. The channel's
@@ -7696,7 +7837,9 @@ impl Daemon {
         {
             let mut restored = self.restored_queue.lock().unwrap();
             let mut restored_expired = self.restored_expired.lock().unwrap();
-            if restored.is_empty() && restored_expired.is_empty() {
+            if (restored.is_empty() && restored_expired.is_empty())
+                || self.queue_quarantine_refusal().is_some()
+            {
                 return 0;
             }
             // role → 살아있는(미exit) surface 매핑

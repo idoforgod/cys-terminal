@@ -198,7 +198,10 @@ fn c8_in_angle_list(out: &[&str]) -> bool {
 /// (file, statement after the token) for every production receiver_proof token, following modules from main.rs.
 fn c8_receiver_proof_shapes(read: &dyn Fn(&str) -> Result<String, String>) -> Result<Vec<(String, String)>, String> {
     // Production #[path] modules present today: (parent file, module, file). Anything else fails closed.
-    const PATHED: &[(&str, &str, &str)] = &[("pending_requests.rs", "attempts", "pending_attempts.rs")];
+    const PATHED: &[(&str, &str, &str)] = &[
+        ("pending_requests.rs", "attempts", "pending_attempts.rs"),
+        ("queue_quarantine.rs", "native", "queue_quarantine_native.rs"),
+    ];
     let (mut queue, mut seen, mut shapes) = (vec!["main.rs".to_string()], std::collections::BTreeSet::new(), Vec::new());
     while let Some(file) = queue.pop() {
         if !seen.insert(file.clone()) { continue; }
@@ -327,4 +330,22 @@ fn c8_dormancy_receiver_proof_pin_sees_added_writers_and_fails_closed() {
     assert_eq!([run("mod a;", "fn f<#[cfg(test)] T>(s: &S) { *s.receiver_proof.lock().unwrap() = Some(p); }").is_err(),
                 run("mod a;", "fn f<A: X<u8>, #[cfg(test)] B>(s: &S) { *s.receiver_proof.lock().unwrap() = Some(p); }").is_err()],
         [true, true], "cut accepted a cfg(test) generic parameter (the item's body would be hidden)");
+}
+
+#[test]
+fn c8_dormancy_quarantine_native_route_is_scanned_for_writers() {
+    let read = |file: &str| match file {
+        "main.rs" => Ok("mod queue_quarantine;".to_owned()),
+        "queue_quarantine.rs" => Ok(r#"#[path = "queue_quarantine_native.rs"] mod native;"#.to_owned()),
+        "queue_quarantine_native.rs" => {
+            Ok("fn planted(s: &Surface) { s.receiver_proof.lock().unwrap().take(); }".to_owned())
+        }
+        other => Err(format!("unexpected module: {other}")),
+    };
+    let shapes = c8_receiver_proof_shapes(&read).expect("the approved native route must be scanned");
+    assert_eq!(
+        shapes,
+        vec![("queue_quarantine_native.rs".into(), ". lock ( ) . unwrap ( ) . take ( )".into())],
+        "an added writer in the native module must change the production shapes"
+    );
 }
