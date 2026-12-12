@@ -682,8 +682,11 @@ impl cys::autostart_run::Host for AutostartHost {
     fn check_binary(&self, path: &str) -> Result<(), String> {
         cys::claude_launch::check_binary(std::path::Path::new(path))
     }
-    /// FIX6: the app process PATH (a login shell may differ - stated as a limit; the notice is worded conditionally).
     fn env_path(&self) -> String {
+        #[cfg(windows)]
+        if let Some(path) = cys::windows_path_repair::effective_path() {
+            return path;
+        }
         std::env::var("PATH").unwrap_or_default()
     }
 }

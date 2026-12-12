@@ -277,12 +277,16 @@ pub enum WindowsPathResult {
     Conflict,
     Refused(String),
     Unknown(String),
+    NotificationUnverified(Box<Self>),
 }
 
 impl WindowsPathResult {
     pub fn message(&self) -> Option<String> {
         match self {
             Self::Quiet => None,
+            Self::NotificationUnverified(result) => result.message().map(|message| format!(
+                "{message} Windows did not confirm the refresh notification."
+            )),
             Self::Changed { directories, backup } => {
                 let added = if *directories == 1 { "one command folder".to_owned() }
                             else { format!("{directories} command folders") };
@@ -311,7 +315,9 @@ impl WindowsPathResult {
 
     pub fn refused(&self) -> bool {
         match self {
-            Self::Corrected { append, .. } => append.refused(),
+            Self::Corrected { append, .. } | Self::NotificationUnverified(append) => {
+                append.refused()
+            }
             _ => matches!(self, Self::Conflict | Self::Refused(_) | Self::Unknown(_)),
         }
     }
@@ -524,20 +530,29 @@ fn missing_directories(user: &User, targets: &[PathBuf]) -> io::Result<(Vec<Stri
                 Err(failure) if failure.kind() == io::ErrorKind::NotFound => continue,
                 Err(failure) => return Err(failure),
             };
-            let candidate = directory.join(name);
-            let _found = match input_file(&candidate) {
-                Ok(handle) => handle,
-                Err(failure) if failure.kind() == io::ErrorKind::NotFound => continue,
-                Err(failure) => return Err(failure),
-            };
-            match candidate.canonicalize() {
-                Ok(found) if found == canonical => {
-                    visible = true;
-                    break;
+            let stem = path
+                .file_stem()
+                .ok_or_else(|| error("the command has no name"))?;
+            let base = directory.join(stem);
+            // A batch file, PowerShell script, or COM image with the same
+            // bare name can win even when the expected .exe is absent.
+            let mut candidates = [".com", ".exe", ".bat", ".cmd", ".ps1"]
+                .map(|suffix| base.with_extension(&suffix[1..]))
+                .to_vec();
+            candidates.push(directory.join(name));
+            for candidate in candidates {
+                let _found = match input_file(&candidate) {
+                    Ok(handle) => handle,
+                    Err(failure) if failure.kind() == io::ErrorKind::NotFound => continue,
+                    Err(failure) => return Err(failure),
+                };
+                if candidate.canonicalize()? != canonical {
+                    return Err(error("an earlier command shadows the installed command"));
                 }
-                Ok(_) => return Err(error("an earlier command shadows the installed command")),
-                Err(failure) if failure.kind() == io::ErrorKind::NotFound => continue,
-                Err(failure) => return Err(failure),
+                visible = true;
+            }
+            if visible {
+                break;
             }
         }
         if !visible {
@@ -552,13 +567,21 @@ fn missing_directories(user: &User, targets: &[PathBuf]) -> io::Result<(Vec<Stri
 
 // This runs after the transaction releases its key and state lock. The caller
 // never waits for the sum of the per-window Win32 timeouts.
-fn notify(wait: bool) {
+fn notified(result: WindowsPathResult) -> WindowsPathResult {
+    if !matches!(
+        result,
+        WindowsPathResult::Changed { .. }
+            | WindowsPathResult::Corrected { .. }
+            | WindowsPathResult::Undone(_)
+    ) {
+        return result;
+    }
     let (done, receipt) = std::sync::mpsc::sync_channel(1);
-    if std::thread::Builder::new()
+    let started = std::thread::Builder::new()
         .name("windows-path-notice".into())
         .spawn(move || {
             let setting = wide("Environment");
-            unsafe {
+            let sent = unsafe {
                 SendMessageTimeoutW(
                     HWND_BROADCAST,
                     WM_SETTINGCHANGE,
@@ -567,14 +590,14 @@ fn notify(wait: bool) {
                     SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT,
                     100,
                     null_mut(),
-                );
-            }
-            let _ = done.send(());
-        })
-        .is_ok()
-        && wait
-    {
-        let _ = receipt.recv_timeout(Duration::from_secs(1));
+                )
+            };
+            let _ = done.send(sent != 0);
+        });
+    if started.is_ok() && receipt.recv_timeout(Duration::from_secs(1)) == Ok(true) {
+        result
+    } else {
+        WindowsPathResult::NotificationUnverified(Box::new(result))
     }
 }
 
@@ -619,16 +642,21 @@ pub fn install() -> WindowsPathResult {
     let Ok((exe, generation)) = installed_cys(&user, "cys.exe") else {
         return refused("The per-user Cys installation could not be verified.");
     };
-    let result = repair(&user, &generation, &format!("install:{generation}"), &[exe]);
-    if matches!(result, WindowsPathResult::Changed { .. }) {
-        notify(true);
-    }
-    result
+    notified(repair(
+        &user,
+        &generation,
+        &format!("install:{generation}"),
+        &[exe],
+    ))
 }
 
 pub struct VendorPath {
     sid: String,
     image: Image,
+}
+
+pub fn effective_path() -> Option<String> {
+    User::current().ok()?.effective_path().ok()
 }
 
 pub fn read_before_vendor() -> Option<VendorPath> {
@@ -711,13 +739,7 @@ pub fn finish_guided(
             None => result,
         }
     })();
-    if matches!(
-        result,
-        WindowsPathResult::Changed { .. } | WindowsPathResult::Corrected { .. }
-    ) {
-        notify(false);
-    }
-    result
+    notified(result)
 }
 
 pub fn undo() -> WindowsPathResult {
@@ -752,10 +774,7 @@ pub fn undo() -> WindowsPathResult {
             Err(outcome) => outcome,
         }
     })();
-    if matches!(result, WindowsPathResult::Undone(_)) {
-        notify(true);
-    }
-    result
+    notified(result)
 }
 
 #[cfg(test)]
