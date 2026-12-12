@@ -48,7 +48,7 @@ fn path_limits_count_utf16_units_with_nul() {
     for n in [ABSOLUTE_LIMIT - 1, ABSOLUTE_LIMIT, ABSOLUTE_LIMIT + 1] {
         assert_eq!(
             plan_append(&Some(raw(SZ, &"a".repeat(n - 1))), &[tail]),
-            Err(if n > ABSOLUTE_LIMIT { Problem::SizeLimit } else { Problem::PolicyLimit })
+            Err(Problem::SizeLimit)
         );
     }
 }

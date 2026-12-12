@@ -8,14 +8,14 @@ const WINDOWS_JOB: &str = include_str!("../.github/workflows/windows-build.yml")
 fn nonfatal_hook(body: &str) -> bool {
     let lines: Vec<_> = body.lines().map(str::trim).collect();
     lines.windows(3).any(|w| {
-        w[0] == r#"nsExec::Exec '"$INSTDIR\cys.exe" path-repair install'"#
+        w[0] == r#"nsExec::ExecToLog '"$INSTDIR\cys.exe" path-repair install'"#
             && w[1] == "Pop $R0"
             && w[2] == "ClearErrors"
     })
 }
 
 #[test]
-fn installer_path_repair_cannot_fail_the_installer() {
+fn windows_path_repair_cannot_fail_the_installer() {
     let success = HOOK.split_once("cys_post_ok:").unwrap().1
         .split_once("!macroend").unwrap().0;
     assert!(nonfatal_hook(success), "the verified installer exit lacks the nonfatal PATH step");
@@ -29,7 +29,7 @@ fn installer_path_repair_cannot_fail_the_installer() {
 }
 
 #[test]
-fn guided_windows_install_calls_the_raw_transaction() {
+fn windows_path_repair_guided_windows_install_calls_the_raw_transaction() {
     let worker = APP.split_once("fn agent_install_start(").unwrap().1
         .split_once("fn record_install_identity(").unwrap().0;
     assert!(worker.contains("windows_path_repair::finish_guided")
@@ -38,7 +38,7 @@ fn guided_windows_install_calls_the_raw_transaction() {
 }
 
 #[test]
-fn windows_undo_dispatches_before_the_daemon() {
+fn windows_path_repair_windows_undo_dispatches_before_the_daemon() {
     let start = CLI.split_once("fn main() {").unwrap().1
         .split_once("initialize_lane_identity").unwrap().0;
     assert!(start.contains("run_windows_path_repair"),
@@ -46,13 +46,13 @@ fn windows_undo_dispatches_before_the_daemon() {
 }
 
 #[test]
-fn legacy_writer_no_longer_serializes_a_lossy_path() {
+fn windows_path_repair_legacy_writer_no_longer_serializes_a_lossy_path() {
     assert!(!INSTALLER.contains("RegSetKeyValueW") && !INSTALLER.contains("String::from_utf16_lossy(&buf[..n])"),
             "baseline agent_install.rs:1398-1439 conflates failed reads and serializes decoded text");
 }
 
 #[test]
-fn native_cells_are_bound_to_the_windows_build() {
+fn windows_path_repair_native_cells_are_bound_to_the_windows_build() {
     assert!(WINDOWS_JOB.contains("win-path-repair-native.ps1")
             && WINDOWS_JOB.contains("windows_path_repair_guard"),
             "existing Windows workflow does not execute the row 6 native cells");
