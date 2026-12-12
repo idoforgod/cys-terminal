@@ -129,7 +129,7 @@ fn private_directory(name: &Path, sid: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn private_file(
+pub(super) fn private_file(
     name: &Path,
     sid: &str,
     share: FILE_SHARE_MODE,

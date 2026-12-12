@@ -347,6 +347,17 @@ fn native_receipt_store_reopens_its_user_owned_exclusive_lock() {
     fs::remove_dir_all(local).unwrap();
 }
 
+// Model journal payloads separately from filesystem ownership. A hosted test
+// process can default bare fs::write files to Administrators, which would
+// reject these fixtures before their intended recovery and capacity cells.
+fn write_fixture_receipt(user: &User, path: &Path, bytes: &[u8]) {
+    use std::io::Write;
+    use windows_sys::Win32::Storage::FileSystem::CREATE_NEW;
+
+    let mut file = store::private_file(path, &user.sid, 0, CREATE_NEW).unwrap();
+    file.write_all(bytes).unwrap();
+}
+
 #[test]
 fn native_receipt_restart_uses_intent_after_interrupted_applied() {
     for (tag, final_junk, temp) in [
@@ -397,7 +408,7 @@ fn native_receipt_restart_uses_intent_after_interrupted_applied() {
         }
         drop(store);
         if let Some(bytes) = temp {
-            fs::write(folder.join(format!("{next:06}.0.tmp")), bytes).unwrap();
+            write_fixture_receipt(&user, &folder.join(format!("{next:06}.0.tmp")), bytes);
         }
         if matches!(tag, "after-sync" | "foreign-stage") {
             let (sid, suffix) = if tag == "foreign-stage" {
@@ -412,10 +423,10 @@ fn native_receipt_restart_uses_intent_after_interrupted_applied() {
                 event: Event::Applied,
             })
             .unwrap();
-            fs::write(folder.join(format!("{next:06}.0.{suffix}")), complete).unwrap();
+            write_fixture_receipt(&user, &folder.join(format!("{next:06}.0.{suffix}")), &complete);
         }
         if let Some(bytes) = final_junk {
-            fs::write(folder.join(format!("{next:06}.json")), bytes).unwrap();
+            write_fixture_receipt(&user, &folder.join(format!("{next:06}.json")), bytes);
         }
         let mut raw = null_mut();
         win(unsafe {
@@ -494,17 +505,14 @@ fn fixture_event(user: &User, ordinal: usize, event: Event) {
         .local
         .join("cys-path-repair")
         .join(format!("{ordinal:06}.json"));
-    fs::write(
-        path,
-        serde_json::to_vec(&Record {
-            schema: 1,
-            sid: user.sid.clone(),
-            value: SUBJECT.into(),
-            event,
-        })
-        .unwrap(),
-    )
+    let payload = serde_json::to_vec(&Record {
+        schema: 1,
+        sid: user.sid.clone(),
+        value: SUBJECT.into(),
+        event,
+    })
     .unwrap();
+    write_fixture_receipt(user, &path, &payload);
 }
 
 #[test]
@@ -569,13 +577,11 @@ fn native_receipt_capacity_preserves_exact_undo_across_reopen() {
                     change: change.clone(),
                 },
             );
-            fs::write(
-                local
-                    .join("cys-path-repair")
-                    .join(format!("{:06}.json", 2048)),
+            write_fixture_receipt(
+                &user,
+                &local.join("cys-path-repair").join("002048.json"),
                 b"{\"schema\":1,",
-            )
-            .unwrap();
+            );
             assert_eq!(
                 compare_write(&mut fixture.key, &before, &after),
                 WriteResult::Verified
