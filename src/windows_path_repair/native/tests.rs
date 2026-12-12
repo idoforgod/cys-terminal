@@ -317,6 +317,37 @@ fn receipt_profile() -> (User, std::path::PathBuf) {
 }
 
 #[test]
+fn native_receipt_store_reopens_its_user_owned_exclusive_lock() {
+    use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+
+    let (user, local) = receipt_profile();
+    let mut fixture = RegistryFixture::new("lock-owner");
+    let before = fixture_path(EXPAND_SZ, "unchanged;;");
+    fixture.key.write(&before).unwrap();
+
+    let held = StateStore::open(&user).expect("create the private state and user-owned lock");
+    let refused = StateStore::open(&user).err().expect("the lock is exclusive");
+    assert_eq!(refused.raw_os_error(), Some(ERROR_SHARING_VIOLATION as i32));
+    assert_eq!(fixture.key.read().unwrap(), before);
+    drop(held);
+
+    let lock = local.join("cys-path-repair").join("lock");
+    let mut permissions = fs::metadata(&lock).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&lock, permissions).unwrap();
+    let readonly = StateStore::open(&user);
+    let mut permissions = fs::metadata(&lock).unwrap().permissions();
+    permissions.set_readonly(false);
+    fs::set_permissions(&lock, permissions).unwrap();
+    assert!(readonly.is_err(), "read-only state must be refused");
+    assert_eq!(fixture.key.read().unwrap(), before);
+
+    drop(StateStore::open(&user).expect("reopen the same private lock"));
+    assert_eq!(fixture.key.read().unwrap(), before);
+    fs::remove_dir_all(local).unwrap();
+}
+
+#[test]
 fn native_receipt_restart_uses_intent_after_interrupted_applied() {
     for (tag, final_junk, temp) in [
         ("before-write", None, Some(&b""[..])),

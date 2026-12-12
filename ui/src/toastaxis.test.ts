@@ -867,3 +867,23 @@ describe("TOAST 축 — 출처 핀 · 통짜 가드 금지 · 커버리지", () 
     expect(names.size).toBe(19); // approval.request/stalled · context.threshold · pane.idle · master.idle/deadman · agent.exited · queue.starved/delivered · status.changed · task.changed · osc.notify · feed.item.created · watchdog.duplicate_procs · surface.exited/closed/reaped · repair.approval.created/resolved
   });
 });
+
+test("Windows PATH notice displays text and rejects a non-text event payload", async () => {
+  const begin = LINES.findIndex((line) =>
+    line.trimStart().startsWith("await listen") && line.includes('"windows-path-repair-notice"'));
+  expect(begin).toBeGreaterThan(-1);
+  const end = LINES.findIndex((line, i) => i > begin && line === "  });");
+  expect(end).toBeGreaterThan(begin);
+  const listener = LINES.slice(begin, end + 1).join("\n");
+  const compiled = transpiler.transformSync(`async function run() { ${listener} }`);
+  const run = new Function("listen", "stickyToast", `${compiled}\nreturn run();`);
+  const notice = "Open a new terminal to use Cys.";
+  const render = spy();
+  await run((name: string, receive: (event: { payload: unknown }) => void) => {
+    expect(name).toBe("windows-path-repair-notice");
+    receive({ payload: notice });
+    receive({ payload: { message: "unexpected payload" } });
+    receive({ payload: null });
+  }, render);
+  expect(render.calls).toEqual([["windows-path-repair", "system", "PATH", notice]]);
+});
