@@ -55,13 +55,28 @@ impl ReceiptFiles for MemoryFiles {
         Ok(())
     }
     fn publish(&mut self, dir: &str, name: &str, body: &str) -> io::Result<()> {
+        let staged = file_key(dir, &format!("{name}.staged.tmp"));
+        for (bytes, step) in [
+            ("", "create"),
+            ("{", "partial write"),
+            (body, "complete write"),
+            (body, "file sync"),
+            (body, "verification"),
+        ] {
+            let interrupted = self.gate()?;
+            self.files.insert(staged.clone(), bytes.into());
+            if interrupted {
+                return Err(io::Error::other(format!("interrupted after {step}")));
+            }
+        }
         let interrupted = self.gate()?;
         let key = file_key(dir, name);
         if self.files.contains_key(&key) {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
-        self.files.insert(key, body.into());
-        if interrupted {
+        let complete = self.files.remove(&staged).unwrap();
+        self.files.insert(key, complete);
+        if interrupted || self.gate()? {
             return Err(io::Error::other("interrupted after rename"));
         }
         Ok(())
@@ -284,4 +299,85 @@ fn windows_path_repair_rejects_wrong_subject_or_populated_orphan_tail() {
         "foreign".into(),
     );
     assert!(Journal::open(&files, identity()).is_err());
+}
+
+#[test]
+fn windows_path_repair_rebinds_at_2042_and_undoes_from_the_checkpoint() {
+    let mut files = legacy(2042);
+    let mut journal = Journal::open(&files, identity()).unwrap();
+    journal
+        .record(
+            &mut files,
+            Event::Rebind {
+                from: "a".repeat(64),
+                generation: "b".repeat(64),
+            },
+        )
+        .unwrap();
+    journal
+        .record(
+            &mut files,
+            Event::Claim {
+                run: "verified-upgrade-noop".into(),
+            },
+        )
+        .unwrap();
+    assert_eq!(journal.sequence, 2044);
+    journal.compact(&mut files).unwrap();
+    let mut journal = Journal::open(&files, identity()).unwrap();
+    assert!(journal.claimed(&files, "verified-upgrade-noop").unwrap());
+    assert_eq!(
+        journal.ledger.generation.as_deref(),
+        Some("b".repeat(64).as_str())
+    );
+    assert!(journal
+        .record(
+            &mut files,
+            Event::Rebind {
+                from: "b".repeat(64),
+                generation: "a".repeat(64),
+            }
+        )
+        .is_err());
+    let undo = journal.ledger.undo_change("undo-b".into()).unwrap();
+    let mut registry = TestPath(undo.before.clone());
+    journal
+        .record(
+            &mut files,
+            Event::Claim {
+                run: undo.run.clone(),
+            },
+        )
+        .unwrap();
+    journal
+        .record(
+            &mut files,
+            Event::Intent {
+                change: undo.clone(),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        compare_write(&mut registry, &undo.before, &undo.after),
+        WriteResult::Verified
+    );
+    journal.record(&mut files, Event::Applied).unwrap();
+    assert_eq!(registry.0, original());
+
+    journal.compact(&mut files).unwrap();
+    let reopened = Journal::open(&files, identity()).unwrap();
+    assert!(reopened.ledger.active.is_empty());
+    assert!(reopened.claimed(&files, "prior-2042").unwrap());
+    assert!(reopened.claimed(&files, "undo-b").unwrap());
+}
+
+struct TestPath(Image);
+impl Registry for TestPath {
+    fn read(&mut self) -> io::Result<Image> {
+        Ok(self.0.clone())
+    }
+    fn write(&mut self, value: &Image) -> io::Result<()> {
+        self.0 = value.clone();
+        Ok(())
+    }
 }

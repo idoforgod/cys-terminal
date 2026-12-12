@@ -79,6 +79,7 @@ struct Checkpoint {
     generation: Option<String>,
     lineage: Option<ReceiptId>,
     last_claim: Option<String>,
+    pending: Option<Change>,
     backup: Option<ReceiptId>,
     index: Index,
 }
@@ -191,6 +192,7 @@ fn checkpoint(
     if saved.schema != 2
         || saved.value != SUBJECT
         || &saved.identity != identity
+        || saved.pending.is_some()
         || saved.cut != cut
         || saved.epoch != cut
         || saved.next != next
@@ -649,6 +651,7 @@ impl Journal {
             generation: self.ledger.generation.clone(),
             lineage: self.lineage,
             last_claim: self.ledger.last_claim.clone(),
+            pending: None,
             backup: self.backup,
             index,
         };
