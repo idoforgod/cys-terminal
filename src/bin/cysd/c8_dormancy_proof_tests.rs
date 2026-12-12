@@ -328,3 +328,21 @@ fn c8_dormancy_receiver_proof_pin_sees_added_writers_and_fails_closed() {
                 run("mod a;", "fn f<A: X<u8>, #[cfg(test)] B>(s: &S) { *s.receiver_proof.lock().unwrap() = Some(p); }").is_err()],
         [true, true], "cut accepted a cfg(test) generic parameter (the item's body would be hidden)");
 }
+
+#[test]
+fn c8_dormancy_quarantine_native_route_is_scanned_for_writers() {
+    let read = |file: &str| match file {
+        "main.rs" => Ok("mod queue_quarantine;".to_owned()),
+        "queue_quarantine.rs" => Ok(r#"#[path = "queue_quarantine_native.rs"] mod native;"#.to_owned()),
+        "queue_quarantine_native.rs" => {
+            Ok("fn planted(s: &Surface) { s.receiver_proof.lock().unwrap().take(); }".to_owned())
+        }
+        other => Err(format!("unexpected module: {other}")),
+    };
+    let shapes = c8_receiver_proof_shapes(&read).expect("the approved native route must be scanned");
+    assert_eq!(
+        shapes,
+        vec![("queue_quarantine_native.rs".into(), ". lock ( ) . unwrap ( ) . take ( )".into())],
+        "an added writer in the native module must change the production shapes"
+    );
+}

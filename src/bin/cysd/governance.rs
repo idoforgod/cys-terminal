@@ -15604,6 +15604,23 @@ mod tests {
             }
         }
 
+        fn checked_writer_calls_in_production(source: &str, needle: &str) -> usize {
+            let production = source.split("\n#[cfg(test)]\nmod tests {").next().unwrap();
+            production.matches(needle).count()
+        }
+
+        #[test]
+        fn cc_checked_writer_census_distinguishes_test_only_files_from_production() {
+            let needle = ".try_persist_write_holds_durable(";
+            let call = "fn outside_channel(d: &Daemon) { d.try_persist_write_holds_durable(); }\n";
+            let test_file = format!("#![cfg(test)]\n{call}");
+
+            assert_eq!(checked_writer_calls_in_production(call, needle), 1,
+                "a checked writer call in a non-test file must still fail the production census");
+            assert_eq!(checked_writer_calls_in_production(&test_file, needle), 0,
+                "a file compiled only with cfg(test) contributes no production calls");
+        }
+
         /// Source wiring witness for direct calls to these two checked APIs.
         #[test]
         fn cc_checked_writers_have_only_channel_callers() {
@@ -15616,8 +15633,7 @@ mod tests {
                     return 0;
                 }
                 let source = std::fs::read_to_string(path).unwrap();
-                let production = source.split("\n#[cfg(test)]\nmod tests {").next().unwrap();
-                production.matches(needle).count()
+                checked_writer_calls_in_production(&source, needle)
             }
             let channel = include_str!("codex_channel.rs");
             let runtime = channel.split("\n#[cfg(test)]\nmod tests {").next().unwrap();
