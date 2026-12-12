@@ -8603,3 +8603,7 @@ mod seat_identity_scrub_tests;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 #[path = "cli_path_bridge/tests.rs"]
 mod cli_path_bridge_tests;
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[path = "cli_path_bridge/transaction_tests.rs"]
+mod cli_path_bridge_transaction_tests;

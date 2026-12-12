@@ -283,3 +283,33 @@ fn deny_only_ancestor_acl_preserves_the_user_tier() {
     assert_eq!(restricted.unwrap().directory_path(), child);
     assert!(matches!(grants, Err(Refusal::NoEligibleDirectory)));
 }
+
+#[test]
+fn the_first_exact_current_hit_is_adopted_without_a_second_link() {
+    let rig = Rig::new();
+    let occupied = rig.first.join("cys");
+    symlink(&rig.current, &occupied).unwrap();
+    let first_before = fs::symlink_metadata(&occupied).unwrap().ino();
+    let second_inode = fs::metadata(&rig.second).unwrap().ino();
+    let executable =
+        VerifiedExecutable::from_open_file(&rig.current, &File::open(&rig.current).unwrap())
+            .unwrap();
+    let search = std::env::join_paths([&rig.first, &rig.second]).unwrap();
+    let selected = plan(
+        Request {
+            search: &search,
+            executable: &executable,
+            prior_installer_targets: &[],
+            protected_authorized: false,
+        },
+        // The first filesystem cannot perform an exclusive rename. The
+        // installed command already resolves there, so adoption needs none.
+        |directory| directory.metadata().unwrap().ino() == second_inode,
+    )
+    .unwrap();
+    assert_eq!(selected.directory_path(), rig.first);
+    assert_eq!(selected.entry(), &Entry::AdoptExisting);
+    assert_eq!(fs::symlink_metadata(&occupied).unwrap().ino(), first_before);
+    assert_eq!(fs::read_link(&occupied).unwrap(), rig.current);
+    assert!(!rig.second.join("cys").exists());
+}
