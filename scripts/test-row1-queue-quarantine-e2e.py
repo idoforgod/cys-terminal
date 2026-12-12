@@ -287,6 +287,60 @@ def identity_without_content(rig):
         assert found.st_size == original.st_size and found.st_mtime_ns == original.st_mtime_ns
 
 
+def alert_notice_human_and_json(rig):
+    assert rig.cli is not None, "supply the pinned CLI for both status formats"
+    seed(rig.state, hold="unreadable")
+    now = time.time()
+    write_json(rig.state / "alert-route-pending.json", {
+        "v": 1, "saved_at": now, "routed_at": [], "cooldowns": [], "pending": [
+            {"name": "context.threshold", "surface": 40, "count": 0,
+             "admitted_as": ID, "admit_durable": True},
+            {"name": "context.threshold", "surface": 41, "count": 2,
+             "admitted_as": ID, "admit_durable": False},
+            {"name": "context.threshold", "surface": 42, "count": 3,
+             "summary": "private alert summary", "admitted_as": None, "admit_durable": False},
+        ],
+    })
+    with rig.boot() as endpoint:
+        def ready():
+            projection = result(endpoint, "org.status").get("queue_quarantine", {})
+            return projection.get("state") == "complete"
+        wait_for(ready, "identity-only fixture did not complete custody")
+        env = dict(rig.env, CYS_SOCKET=str(endpoint))
+        for label, args in (("human", []), ("json", ["--json"])):
+            ran = subprocess.run([str(rig.cli), "status", *args], env=env, cwd=rig.root,
+                                 capture_output=True, check=False, timeout=20)
+            (rig.root / f"status-{label}.txt").write_bytes(ran.stdout)
+            (rig.root / f"status-{label}-stderr.txt").write_bytes(ran.stderr)
+            assert ran.returncode == 0, (label, ran.returncode, ran.stderr)
+
+    raw = (rig.root / "status-json.txt").read_bytes()
+    notice = json.loads(raw)["queue_quarantine"]
+    human = (rig.root / "status-human.txt").read_text()
+    expected = {
+        "linked_durable": {"records": 1, "observations": 0},
+        "linked_non_durable": {"records": 1, "observations": 2},
+        "pre_marker": {"records": 1, "observations": 3},
+        "folded": {"records": 0, "observations": 0},
+        "unclassified_sources": 0,
+    }
+    missing = []
+    if notice.get("alert_dispositions") != expected:
+        missing.append("JSON correlated alert dispositions and pre-marker counts")
+    if notice.get("identity_only_members") != [HOLDS]:
+        missing.append("JSON identity-only member")
+    for text in (
+        "Recorded durable links held: 1 record(s), 0 observation(s).",
+        "Recorded non-durable links held: 1 record(s), 2 observation(s).",
+        "Pre-marker alerts held: 1 record(s), 3 observation(s).",
+        f"Identity-only custody (digest unavailable): {HOLDS}.",
+    ):
+        if text not in human:
+            missing.append(text)
+    assert not missing, missing
+    assert b"private alert summary" not in raw and "private alert summary" not in human
+
+
 def mixed_wal(rig):
     seed(rig.state, hold="missing", expired=True, partial=True)
     expected = {n: (rig.state / n).read_bytes() for n in (ACTIVE, EXPIRED)}
@@ -773,6 +827,7 @@ CASES = {
     "Q17-old": old_alert_readmission_cases,
     "Q17-old-unlinked": old_unlinked_alert_dispatch,
     "Q19-identity": identity_without_content,
+    "Q26-status-visibility": alert_notice_human_and_json,
     "Q22-completed-head-ack": completed_head_ack,
     "Q23-Mac-refusal": lambda r: immutable_refusal(r, False),
     "Q27": released_writer_cases,

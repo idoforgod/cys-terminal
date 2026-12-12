@@ -219,6 +219,89 @@ fn q26_pending_before_admission_marker_is_not_fresh() {
 
 #[cfg(unix)]
 #[test]
+fn q26_status_reports_archived_alert_dispositions_after_restart() {
+    use crate::alert_route::{FOLDED_FILE, PENDING_FILE};
+
+    let fixture = fx("q26-status");
+    let root = fixture.dir.join("restart");
+    std::fs::create_dir(&root).unwrap();
+    seed_quarantine_alert(&root, None, false, 3);
+    let pending = root.join(PENDING_FILE);
+    let mut original: Value = serde_json::from_slice(&std::fs::read(&pending).unwrap()).unwrap();
+    original["pending"].as_array_mut().unwrap().extend([
+        json!({"name":"context.threshold","surface":40,"admitted_as":ID,"admit_durable":true,"count":0}),
+        json!({"name":"context.threshold","surface":41,"admitted_as":ID,"admit_durable":false,"count":2}),
+    ]);
+    std::fs::write(&pending, original.to_string()).unwrap();
+    let folded = format!(
+        "{}\n",
+        json!({"name":"context.threshold","surface":42,"count":7,"summary":"private alert summary"})
+    );
+    std::fs::write(root.join(FOLDED_FILE), &folded).unwrap();
+    std::fs::write(root.join(format!("{FOLDED_FILE}.1")), folded).unwrap();
+
+    let (daemon, endpoint_lock) = start_with_custody(&root);
+    let first = rpc(&daemon, "org.status", json!({}));
+    let expected = json!({
+        "linked_durable": {"records":1, "observations":0},
+        "linked_non_durable": {"records":1, "observations":2},
+        "pre_marker": {"records":1, "observations":3},
+        "folded": {"records":1, "observations":7},
+        "unclassified_sources": 0,
+    });
+    let notice = &first["result"]["queue_quarantine"];
+    assert_eq!(notice["alert_dispositions"], expected, "{notice}");
+    let line = notice["line"].as_str().unwrap();
+    for text in [
+        "Pre-marker alerts held: 1 record(s), 3 observation(s).",
+        "Recorded durable links held: 1 record(s), 0 observation(s).",
+        "Recorded non-durable links held: 1 record(s), 2 observation(s).",
+        "Folded alerts held: 1 record(s), 7 observation(s).",
+    ] {
+        assert!(line.contains(text), "missing {text}: {line}");
+    }
+    assert!(!notice.to_string().contains("private alert summary"));
+    assert!(!notice.to_string().contains(INHERITED_SUMMARY));
+    crate::state::test_stop_daemon(&daemon);
+    drop(daemon);
+    drop(endpoint_lock);
+
+    original["pending"][0]["count"] = json!(99);
+    std::fs::write(pending, original.to_string()).unwrap();
+    let (restarted, _endpoint_lock) = start_with_custody(&root);
+    let after = rpc(&restarted, "org.status", json!({}));
+    let after = &after["result"]["queue_quarantine"];
+    assert_eq!(after["alert_dispositions"], expected, "{after}");
+    assert_eq!(after["id"], notice["id"]);
+    assert_eq!(after["revision"], notice["revision"]);
+    crate::state::test_stop_daemon(&restarted);
+}
+
+#[cfg(unix)]
+#[test]
+fn q26_status_distinguishes_unclassified_alert_sources_from_no_alerts() {
+    use crate::alert_route::PENDING_FILE;
+
+    let fixture = fx("q26-status-damaged");
+    let root = fixture.dir.join("restart");
+    std::fs::create_dir(&root).unwrap();
+    seed_quarantine_alert(&root, None, false, 3);
+    std::fs::write(root.join(PENDING_FILE), [0xff]).unwrap();
+    let (daemon, _endpoint_lock) = start_with_custody(&root);
+    let status = rpc(&daemon, "org.status", json!({}));
+    let notice = &status["result"]["queue_quarantine"];
+    assert_eq!(
+        notice["alert_dispositions"]["unclassified_sources"], 1,
+        "{notice}"
+    );
+    assert!(notice["line"].as_str().unwrap().contains(
+        "Alert counts are incomplete: 1 archived source(s) could not be fully classified."
+    ));
+    crate::state::test_stop_daemon(&daemon);
+}
+
+#[cfg(unix)]
+#[test]
 fn a1_12_unbound_body_uses_the_normal_waiting_path_without_inherited_rows() {
     let fixture = fx("a1-12");
     let root = fixture.dir.join("restart");
