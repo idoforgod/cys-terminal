@@ -1800,3 +1800,7 @@ fn invalid(message: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::
 
 #[path = "queue_quarantine_native.rs"]
 mod native;
+
+#[cfg(test)]
+#[path = "queue_quarantine_tests.rs"]
+mod tests;

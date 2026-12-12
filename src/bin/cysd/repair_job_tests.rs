@@ -413,7 +413,7 @@ fn listener_ready_set_in_post_listen_boot() {
 fn boot_install_and_journal_recovery_untouched() {
     let src = include_str!("main.rs");
     let a = src.find("    match tokio::task::spawn_blocking(cys::pack::recover_pack_journal).await {").expect("journal recovery");
-    let b = src.find("    let daemon = Daemon::new(socket_path.clone());").expect("after the boot install");
+    let b = src.find("    let daemon = {\n        #[cfg(unix)]").expect("after the boot install");
     use sha2::{Digest, Sha256};
     let h: String = Sha256::digest(src[a..b].as_bytes()).iter().map(|x| format!("{x:02x}")).collect();
     assert_eq!(h, BOOT_BLOCK_SHA256, "the boot install / journal recovery block changed");
@@ -466,7 +466,7 @@ fn async_main_reaches_no_repair_ledger_and_takes_no_pack_apply_lock() {
 #[test]
 fn async_main_writes_the_delivery_boot_line_before_the_accept_loop() {
     let body = async_main_body();
-    let new = body.find("let daemon = Daemon::new(socket_path.clone());").expect("Daemon::new");
+    let new = body.find("let daemon = {\n        #[cfg(unix)]").expect("daemon construction");
     let line = body
         .find("delivery::write_boot_sentinel(&socket_path, daemon.started_at, &daemon.incarnation)")
         .expect("the daemon's start no longer writes the delivery ledger's boot line");

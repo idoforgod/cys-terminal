@@ -32311,6 +32311,16 @@ extern "C" fn scoped_cleanup_handler(sig: libc::c_int) {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn queue_quarantine_ack_requires_the_notice_and_its_revision() {
+        let arguments = ["cys", "queue", "quarantine-ack", "queue-quarantine:fixture", "--revision", "2"];
+        let parsed = Cli::try_parse_from(arguments).unwrap();
+        assert!(matches!(parsed.command, Command::Queue {
+            action: QueueAction::QuarantineAck { ref id, revision: 2 }
+        } if id == "queue-quarantine:fixture"));
+        assert!(Cli::try_parse_from(&arguments[..4]).is_err());
+    }
+
+    #[test]
     fn p2_socket_precedence_is_explicit_then_process_local_then_default() {
         let inferred = std::path::PathBuf::from("/dept/socket");
         assert_eq!(super::cli_socket_path(Some("/explicit/socket".into()), Some(&inferred), || panic!("explicit")), std::path::Path::new("/explicit/socket"));

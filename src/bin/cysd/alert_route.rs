@@ -9669,6 +9669,27 @@ mod triage_drills {
         .to_string()
     }
 
+    #[test]
+    fn queue_quarantine_folded_row_cannot_merge_into_a_fresh_same_key() {
+        let first = Now::at(0.0).epoch;
+        let mut inherited: Value = serde_json::from_str(&folded_row_json(
+            "context.threshold", 42, first, "role=worker-old context=91% threshold=60%",
+        )).unwrap();
+        inherited["count"] = json!(7);
+        let mut fresh: Value = serde_json::from_str(&folded_row_json(
+            "context.threshold", 42, first + 1.0, "role=worker-fresh context=62% threshold=60%",
+        )).unwrap();
+        tag_quarantine_generation(&mut fresh, Some("current"));
+        let raw = format!("{inherited}\n{fresh}\n");
+        let parsed = parse_folded_for_generation(&raw, Some("current"));
+        assert_eq!(parsed.damaged, 0);
+        assert_eq!(parsed.rows.len(), 1);
+        assert_eq!(parsed.rows[0].1.count, 1);
+        assert_eq!(parsed.rows[0].1.summary, "role=worker-fresh context=62% threshold=60%");
+        let ordinary = parse_folded(&raw);
+        assert_eq!(ordinary.rows[0].1.count, 8);
+    }
+
     /// [codex #6 blocking · claude major] 마지막 구 회전본(`.jsonl.1`) 행을 배수하면 영구 재배수.
     ///
     /// `write_folded_rows` 는 `rows.is_empty()` 일 때 현행 파일만 지우고 반환한다

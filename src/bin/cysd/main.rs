@@ -8805,7 +8805,8 @@ mod cysd_args_tests {
         let raise = body.find("fdlimit::raise()").expect("fd 한도 상향 배선 누락");
         let lock = body.find("acquire_startup_lock(").expect("시작 락 앵커");
         let journal = body.find("recover_pack_journal").expect("pack 저널 복구 앵커");
-        let daemon = body.find("Daemon::new(").expect("Daemon::new 앵커");
+        let daemon = body.find("let daemon = {\n        #[cfg(unix)]").expect("daemon construction anchor");
+        assert_eq!(body.matches("daemon_with_queue_startup(&socket_path").count(), 2);
         assert!(lock < raise, "fd 한도 상향이 시작 락보다 앞이다 — 락 패자에게 부수효과가 생긴다");
         assert!(raise < journal && raise < daemon, "fd 한도 상향이 부트 부수효과보다 늦다");
         assert_eq!(body.matches("fdlimit::raise()").count(), 1, "상향 호출은 정확히 1곳");

@@ -1,0 +1,70 @@
+{
+  "schema": "cys.queue-quarantine-intent.v1",
+  "quarantine_id": "11111111111111111111111111111111",
+  "boot_generation": "22222222222222222222222222222222",
+  "root": {
+    "canonical_path": "/quarantine-fixture/root",
+    "device": 1,
+    "inode": 2
+  },
+  "reason": "queue-write-holds.json could not be read",
+  "members": [
+    {
+      "name": "queue-state.json",
+      "observed": "present",
+      "identity": {
+        "device": 1,
+        "inode": 3,
+        "size": 67,
+        "mtime_seconds": 1700000001,
+        "mtime_nanos": 0,
+        "ctime_seconds": 1700000001,
+        "ctime_nanos": 0
+      },
+      "sha256": "ea4e79eb7739f1b171f71fcbd5ef9e0fcde870ada374dd905ff1e2631d50c412"
+    },
+    {
+      "name": "queue-expired.json",
+      "observed": "present",
+      "identity": {
+        "device": 1,
+        "inode": 4,
+        "size": 91,
+        "mtime_seconds": 1700000002,
+        "mtime_nanos": 0,
+        "ctime_seconds": 1700000002,
+        "ctime_nanos": 0
+      },
+      "sha256": "29f9e8b8701c7b2606f66bd152cf07fe6f734e3df926a6f958557c5c19717ac0"
+    },
+    {
+      "name": "queue-write-holds.json",
+      "observed": "present",
+      "identity": {
+        "device": 1,
+        "inode": 5,
+        "size": 0,
+        "mtime_seconds": 1700000003,
+        "mtime_nanos": 0,
+        "ctime_seconds": 1700000003,
+        "ctime_nanos": 0
+      },
+      "sha256": "digest unavailable"
+    }
+  ],
+  "counts": {
+    "active": 1,
+    "expired": 1
+  },
+  "state": "intent",
+  "notice": {
+    "id": "queue-quarantine:11111111111111111111111111111111",
+    "revision": 1,
+    "acknowledged_revision": null
+  },
+  "alert_attribution": {
+    "path": "alert-attribution.json",
+    "sha256": "115ac3f735122fbece944d2e71f445578fcfdf6c2979982946860899b0ea4c66"
+  },
+  "fault": null
+}

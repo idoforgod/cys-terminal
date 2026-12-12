@@ -116,6 +116,27 @@ fn row1_a4_known_legacy_handover_remains_bound_across_reopen() {
 const INHERITED_SUMMARY: &str = "role=worker-old";
 
 #[cfg(unix)]
+fn start_with_custody(root: &Path) -> (Arc<Daemon>, std::fs::File) {
+    let socket = root.join("cysd.sock");
+    let endpoint_lock = crate::acquire_startup_lock(&socket.with_extension("lock"), &socket, root)
+        .expect("hold the fixture's endpoint lock");
+    let startup = crate::queue_quarantine::prepare_startup(root, &socket, Some(&endpoint_lock))
+        .expect("use normal quarantine startup selection");
+    let daemon = Daemon::new_from_queue_startup(socket, startup);
+    if let Some(runtime) = &daemon.queue_quarantine {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while let Some(reason) = runtime.refusal() {
+            assert!(
+                std::time::Instant::now() < deadline && reason.contains("in progress"),
+                "fixture custody never reached admission: {reason}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+    (daemon, endpoint_lock)
+}
+
+#[cfg(unix)]
 fn seed_quarantine_alert(root: &Path, linked: Option<bool>, incomplete_wal: bool, count: u32) {
     use crate::alert_route::{Now, PENDING_FILE};
 
@@ -148,7 +169,7 @@ fn check_alert_custody(cell: &str, linked: Option<bool>, incomplete_wal: bool, c
     let root = fixture.dir.join("restart");
     std::fs::create_dir(&root).unwrap();
     seed_quarantine_alert(&root, linked, incomplete_wal, count);
-    let daemon = Daemon::new(root.join("cysd.sock"));
+    let (daemon, _endpoint_lock) = start_with_custody(&root);
     let receiver = p1_recorder(&daemon, &root, cell, Some("cso"));
     *receiver.surface.role.lock().unwrap() = Some("cso".into());
     let now = Now::at(BOOT_GRACE_SECS + 100.0);
@@ -204,7 +225,7 @@ fn a1_12_unbound_body_uses_the_normal_waiting_path_without_inherited_rows() {
     std::fs::create_dir(&root).unwrap();
     seed_row(&root);
     std::fs::write(root.join(WRITE_HOLDS_FILE), b"[{ unfinished").unwrap();
-    let daemon = Daemon::new(root.join("cysd.sock"));
+    let (daemon, _endpoint_lock) = start_with_custody(&root);
     let mut receiver = p1_recorder(&daemon, &root, "a1-12", Some("worker-fresh"));
     *receiver.surface.role.lock().unwrap() = Some("worker-fresh".into());
     let reply = rpc_from(
@@ -248,7 +269,7 @@ fn q37_folded_survivor_cannot_supply_the_fresh_same_key_count_or_text() {
     // This is the surviving folded input from an interrupted rewrite. The first
     // real tick must decide its custody before merge or admission.
     std::fs::write(root.join(FOLDED_FILE), format!("{cold}\n")).unwrap();
-    let daemon = Daemon::new(root.join("cysd.sock"));
+    let (daemon, _endpoint_lock) = start_with_custody(&root);
     alert_route::load_pending(&daemon, Now::at(0.0));
     let now = Now::at(BOOT_GRACE_SECS + 100.0);
     let fresh = json!({
@@ -335,7 +356,7 @@ fn a1_11_converted_send_and_its_return_cannot_replay_the_archived_body() {
     std::fs::create_dir(&root).unwrap();
     seed_row(&root);
     std::fs::write(root.join(WRITE_HOLDS_FILE), b"[{ unfinished").unwrap();
-    let daemon = Daemon::new(root.join("cysd.sock"));
+    let (daemon, _endpoint_lock) = start_with_custody(&root);
     let mut receiver = p1_recorder(&daemon, &root, "a1-11", Some("master"));
     *receiver.surface.role.lock().unwrap() = Some("master".into());
     crate::governance::h_paint(&receiver.surface, crate::governance::H_IDLE_SCREEN);
@@ -388,7 +409,7 @@ fn check_force_permission(quarantined: bool) {
         r#"{"default":"allow","rules":[{"from":"worker-denied","to":"master","allow":false}]}"#,
     )
     .unwrap();
-    let daemon = Daemon::new(root.join("cysd.sock"));
+    let (daemon, _endpoint_lock) = start_with_custody(&root);
     let mut receiver = p1_recorder(&daemon, &root, "q09", Some("master"));
     *receiver.surface.role.lock().unwrap() = Some("master".into());
     receiver.install_always_admit();

@@ -91,14 +91,14 @@ def no_old(endpoint):
                for row in actual), actual
 
 
-def wait_for(check, why, child=None, seconds=15):
+def wait_for(check, why, child=None, seconds=15, interval=0.03):
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         if child is not None:
             assert child.poll() is None, (why, child.returncode)
         if check():
             return
-        time.sleep(0.03)
+        time.sleep(interval)
     raise AssertionError(why)
 
 
@@ -135,7 +135,12 @@ class Rig:
         log_path = self.root / f"{self.launches}-{name}.log"
         start = time.monotonic()
         with log_path.open("xb") as log:
-            child = subprocess.Popen([str(binary)], env=dict(self.env, CYS_SOCKET=str(endpoint)),
+            env = dict(self.env, CYS_SOCKET=str(endpoint))
+            if released:
+                # These roots contain copied queue state, not saved agent sessions.
+                # Avoid the separate Phoenix restore trying to launch another seat.
+                env["CYS_NO_AUTORESTORE"] = "1"
+            child = subprocess.Popen([str(binary)], env=env,
                                      cwd=self.root, stdin=subprocess.DEVNULL,
                                      stdout=log, stderr=subprocess.STDOUT)
             try:
@@ -167,13 +172,29 @@ class Rig:
 
         wait_for(ready, f"boot never answered on {endpoint}", child, seconds=45)
 
-    def seat(self, endpoint, role="master"):
+    def seat(self, endpoint, role="master", *, seat_rpc=False):
         sink = self.root / f"writer-{self.launches}-{role}.bin"
         quoted = shlex.quote(str(sink))
-        command = f"stty raw -echo && : > {quoted} && exec cat >> {quoted}"
+        setup_rpc = ""
+        if seat_rpc:
+            helper = [sys.executable, "-I", "-B", str(Path(__file__).resolve()),
+                      "--seat-rpc", str(sink)]
+            setup_rpc = f"{shlex.join(helper)} & "
+        # Keep a shell parent and a real foreground receiver. Replacing the
+        # shell with cat leaves no descendant and trips the empty-seat gate.
+        command = f"stty raw -echo && : > {quoted} && {{ {setup_rpc}cat >> {quoted}; rc=$?; exit $rc; }}"
         sid = result(endpoint, "surface.create", cmd=command, role=role)["surface_id"]
         wait_for(sink.is_file, "the PTY receiver never entered raw mode")
         return sid, sink
+
+    def rpc_from_seat(self, sink, endpoint, method, **params):
+        incoming = sink.with_suffix(".request.json")
+        answer = sink.with_suffix(".reply.json")
+        draft = incoming.with_suffix(".next")
+        write_json(draft, dict(endpoint=str(endpoint), method=method, params=params))
+        draft.rename(incoming)
+        wait_for(answer.is_file, "the authorized seat RPC did not return")
+        return json.loads(answer.read_bytes())
 
     def bytes_archived(self, names):
         result = {}
@@ -183,6 +204,17 @@ class Rig:
             assert len(matches) == 1, (name, matches)
             result[name] = matches[0]
         return result
+
+
+def seat_rpc_once(sink):
+    incoming = sink.with_suffix(".request.json")
+    answer = sink.with_suffix(".reply.json")
+    wait_for(incoming.is_file, "the fixture did not send its seat request", seconds=35)
+    request = json.loads(incoming.read_bytes())
+    reply = rpc(Path(request["endpoint"]), request["method"], **request["params"])
+    temporary = answer.with_suffix(".next")
+    write_json(temporary, reply)
+    temporary.rename(answer)
 
 
 def enqueue(endpoint, sid, *, method="surface.send_text", **params):
@@ -214,11 +246,10 @@ def assert_wal(root, entry_id, text):
 def clean_missing(rig):
     seed(rig.state, hold="missing")
     with rig.boot() as ep:
-        sid, sink = rig.seat(ep)
-        wait_for(lambda: any(row.get("id") == ID and row.get("surface_id") == sid
-                             and row.get("restored") is not True for row in rows(ep)), "legacy rehome")
-        force_to_writer(ep, sid, ID)
+        _, sink = rig.seat(ep)
         wait_for(lambda: BODY.encode() in sink.read_bytes(), "legacy body did not reach PTY")
+        assert sink.read_bytes().count(BODY.encode()) == 1
+    assert not list(rig.state.glob("queue-quarantine-*"))
     assert not list(rig.state.rglob(HOLDS)) or all(
         p.parent == rig.state for p in rig.state.rglob(HOLDS))
 
@@ -227,8 +258,18 @@ def fault_excludes(rig, shape):
     seed(rig.state, hold=shape)
     with rig.boot() as ep:
         no_old(ep)
+        if shape == "directory":
+            def settled():
+                notice = result(ep, "org.status").get("queue_quarantine", {})
+                return notice.get("file") == HOLDS and notice.get("state") == "incomplete"
+
+            wait_for(settled, "non-regular holds never produced a standing refusal")
+            assert (rig.state / HOLDS).is_dir()
         for verb in ("queue.drop", "queue.revive"):
-            assert rpc(ep, verb, entry_id=ID)["error"]["code"] == "not_found"
+            reply = rpc(ep, verb, entry_id=ID)
+            assert not reply["ok"], reply
+            expected = "queue_quarantine" if shape == "directory" else "not_found"
+            assert reply["error"]["code"] == expected, reply
 
 
 def identity_without_content(rig):
@@ -327,10 +368,8 @@ def inherited_writer(rig, shape, released):
     with rig.boot(released=released) as ep:
         sid, sink = rig.seat(ep)
         if released:
-            wait_for(lambda: any(row.get("id") == ID and row.get("surface_id") == sid
-                                 and row.get("restored") is not True for row in rows(ep)), "old rehome")
-            force_to_writer(ep, sid, ID)
             wait_for(lambda: BODY.encode() in sink.read_bytes(), "old writer did not receive body")
+            assert sink.read_bytes().count(BODY.encode()) == 1
         else:
             reply = force(ep, sid, ID)
             assert not reply["ok"], reply
@@ -395,12 +434,12 @@ def old_expired_revive(rig):
     original = (archive / ACTIVE).read_bytes()
     with rig.boot(released=True) as ep:
         assert all(r.get("id") != ID for r in rows(ep))
-        sid, sink = rig.seat(ep)
+        sid, sink = rig.seat(ep, seat_rpc=True)
         wait_for(lambda: any(r.get("id") == EXPIRED_ID and r.get("surface_id") == sid
                              and r.get("expired") is True for r in rows(ep)), "old expired rehome")
         assert sink.read_bytes() == b""
-        revived = result(ep, "queue.revive", entry_id=EXPIRED_ID, surface_id=sid)
-        assert revived["revived"] is True, revived
+        revived = rig.rpc_from_seat(sink, ep, "queue.revive", entry_id=EXPIRED_ID, surface_id=sid)
+        assert revived["ok"] and revived["result"]["revived"] is True, revived
         force_to_writer(ep, sid, EXPIRED_ID)
         wait_for(lambda: BODY.encode() in sink.read_bytes(), "old revived body did not reach PTY")
     assert (archive / ACTIVE).read_bytes() == original
@@ -423,13 +462,10 @@ def old_completed_writer(rig):
     before = {n: (archive / n).read_bytes() for n in moves}
     with rig.boot(released=True) as ep:
         no_old(ep)
-        sid, sink = rig.seat(ep)
-        fresh_id = "q1900000000.9"
-        wait_for(lambda: any(row.get("id") == fresh_id and row.get("surface_id") == sid
-                             and row.get("restored") is not True for row in rows(ep)), "old fresh rehome")
-        force_to_writer(ep, sid, fresh_id)
+        _, sink = rig.seat(ep)
         wait_for(lambda: NEW.encode() in sink.read_bytes(), "old writer did not read fresh WAL")
-        assert BODY.encode() not in sink.read_bytes()
+        written = sink.read_bytes()
+        assert written.count(NEW.encode()) == 1 and BODY.encode() not in written, written
     assert {n: (archive / n).read_bytes() for n in moves} == before
 
 
@@ -449,18 +485,53 @@ def old_alert_reconcile(rig, durable, incomplete=False):
     with rig.boot(released=True) as ep:
         no_old(ep)
         def reconciled():
-            pending = json.loads(path.read_bytes())["pending"]
+            pending = [row for row in json.loads(path.read_bytes())["pending"]
+                       if (row.get("name"), row.get("surface")) == ("context.threshold", 42)]
             if durable and not incomplete:
                 return pending == []
             return len(pending) == 1 and pending[0]["count"] == 3 and pending[0]["admitted_as"] is None
 
-        wait_for(reconciled, "released alert reconciliation did not persist", seconds=45)
+        # The released worker schedules its own 30 s deadline after startup.
+        # The pump's 30 s wake may precede that deadline by a scheduling tick.
+        try:
+            wait_for(reconciled, "released alert reconciliation did not persist", seconds=75)
+        finally:
+            write_json(rig.root / "alert-status.json", result(ep, "org.status").get("alert_route"))
     assert {name: (archive / name).read_bytes() for name in before} == before
 
 
 def old_alert_readmission_cases(rig):
     old_alert_reconcile(rig, False)
     old_alert_reconcile(Rig(rig.root / "partial", rig.current, rig.old), True, incomplete=True)
+
+
+def old_unlinked_alert_dispatch(rig):
+    archive = archived_layout(rig, [ACTIVE, EXPIRED, HOLDS])
+    original = (archive / ACTIVE).read_bytes()
+    now = time.time()
+    write_json(rig.state / "alert-route-pending.json", {
+        "v": 1, "saved_at": now, "routed_at": [], "cooldowns": [],
+        "pending": [{"name": "context.threshold", "surface": 42,
+                     "first_seen": now, "last_seen": now, "count": 1,
+                     "summary": "role=worker-old context=62% threshold=60%"}],
+    })
+    with rig.boot(released=True) as endpoint:
+        no_old(endpoint)
+        sid, sink = rig.seat(endpoint, "cso", seat_rpc=True)
+        # Alert routing requires an agent registration in addition to the role
+        # and the live foreground child. Register the actual fixture reader
+        # from its own seat through the same public operation as a new agent.
+        registered = rig.rpc_from_seat(sink, endpoint, "surface.set_meta", surface_id=sid,
+                                       agent="row1-fixture", agent_bin="cat")
+        assert registered["ok"] and registered["result"]["surface_id"] == sid, registered
+        try:
+            wait_for(lambda: b"worker-old" in sink.read_bytes(),
+                     "unlinked inherited alert never reached the ordinary CSO writer",
+                     seconds=365, interval=0.5)
+        finally:
+            write_json(rig.root / "alert-status.json", result(endpoint, "org.status").get("alert_route"))
+        assert BODY.encode() not in sink.read_bytes()
+    assert (archive / ACTIVE).read_bytes() == original
 
 
 def archived_id_mutation(rig, revive):
@@ -477,10 +548,11 @@ def archived_id_mutation(rig, revive):
     with rig.boot() as ep:
         assert rpc(ep, verb, entry_id=lost)["error"]["code"] == "not_found"
         if revive:
-            sid, _ = rig.seat(ep)
+            sid, sink = rig.seat(ep, seat_rpc=True)
             wait_for(lambda: any(r.get("id") == healthy_id and r.get("surface_id") == sid
                                  and r.get("expired") is True for r in rows(ep)), "healthy expired rehome")
-            assert result(ep, verb, entry_id=healthy_id, surface_id=sid)["revived"]
+            revived = rig.rpc_from_seat(sink, ep, verb, entry_id=healthy_id, surface_id=sid)
+            assert revived["ok"] and revived["result"]["revived"], revived
         else:
             assert result(ep, verb, entry_id=healthy_id)["dropped"]
         no_old(ep)
@@ -556,7 +628,7 @@ def immutable_refusal(rig, diagnostic):
     original = (rig.state / EXPIRED).stat()
     target = rig.state / EXPIRED
     source = (rig.state / ACTIVE).read_bytes()
-    subprocess.run(["/bin/chflags", "uchg", str(target)], check=True)
+    os.chflags(target, original.st_flags | stat.UF_IMMUTABLE)
     try:
         with rig.boot() as ep:
             sid, sink = rig.seat(ep, "worker-fresh")
@@ -588,7 +660,7 @@ def immutable_refusal(rig, diagnostic):
         locations = [p for p in rig.state.rglob(EXPIRED)
                      if p.is_file() and p.stat().st_ino == original.st_ino]
         assert len(locations) == 1, locations
-        subprocess.run(["/bin/chflags", "nouchg", str(locations[0])], check=True)
+        os.chflags(locations[0], original.st_flags)
     with rig.boot() as ep:
         no_old(ep)
         sid, _ = rig.seat(ep, "worker-fresh")
@@ -609,6 +681,66 @@ def same_endpoint_witness(rig):
                 pass
             else:
                 raise AssertionError("the endpoint descriptor is no longer held")
+
+
+def clean_lockless_start(rig):
+    # Opening a directory as the updateable endpoint lock fails even when
+    # the process can otherwise read and write its scratch state directory.
+    (rig.state / "a.lock").mkdir()
+    seed(rig.state, hold="missing")
+    with rig.boot() as endpoint:
+        status = result(endpoint, "org.status")
+        lock = status.get("endpoint_lock")
+        assert lock and lock["state"] == "unavailable" and lock["error"], status
+        assert any(row.get("id") == ID for row in rows(endpoint))
+        assert not list(rig.state.glob("queue-quarantine-*"))
+
+
+def witnessed_drain_and_restart(rig):
+    seed(rig.state)
+    with rig.boot() as ep:
+        def complete():
+            status = result(ep, "org.status").get("queue_quarantine", {})
+            return status.get("state") == "complete"
+        wait_for(complete, "initial custody witness never became ready")
+        sid, sink = rig.seat(ep, "worker-fresh")
+        initial = enqueue(ep, sid, text=NEW, queued=True)["queue_entry_id"]
+        if NEW.encode() not in sink.read_bytes():
+            force_to_writer(ep, sid, initial)
+        wait_for(lambda: NEW.encode() in sink.read_bytes(), "fresh queue entry never drained")
+        wait_for(lambda: (rig.state / ACTIVE).read_bytes() == b"[]", "drain never persisted exact []")
+    with rig.boot() as ep:
+        no_old(ep)
+        sid, _ = rig.seat(ep, "worker-fresh")
+        fresh = enqueue(ep, sid, text="after the empty WAL", queued=True)["queue_entry_id"]
+        assert fresh != initial
+        assert fresh.split(".", 1)[0] == initial.split(".", 1)[0]
+
+
+def completed_head_ack(rig):
+    seed(rig.state)
+    original = (rig.state / ACTIVE).read_bytes()
+    with rig.boot() as endpoint:
+        def completed_notice():
+            notice = result(endpoint, "org.status").get("queue_quarantine", {})
+            return notice if notice.get("state") == "complete" else None
+
+        wait_for(completed_notice, "completed quarantine notice never appeared")
+        notice = completed_notice()
+        archive = rig.bytes_archived({ACTIVE: original})[ACTIVE]
+        params = dict(notice_id=notice["id"], revision=notice["revision"])
+        denied = rpc(endpoint, "queue.quarantine_ack", **params)
+        assert not denied["ok"] and denied["error"]["code"] == "acl_denied", denied
+        assert completed_notice()["revision"] == notice["revision"]
+        _, head = rig.seat(endpoint, seat_rpc=True)
+        accepted = rig.rpc_from_seat(head, endpoint, "queue.quarantine_ack", **params)
+        write_json(rig.root / "ack-results.json", dict(denied=denied, accepted=accepted))
+        assert accepted["ok"] and accepted["result"]["acknowledged"], accepted
+        assert "queue_quarantine" not in result(endpoint, "org.status")
+    with rig.boot() as endpoint:
+        assert "queue_quarantine" not in result(endpoint, "org.status")
+        assert archive.read_bytes() == original
+        no_old(endpoint)
 
 
 CASES = {
@@ -639,7 +771,9 @@ CASES = {
     "Q13": lambda r: old_writer_blocks(r, False),
     "Q16-old": lambda r: old_alert_reconcile(r, True),
     "Q17-old": old_alert_readmission_cases,
+    "Q17-old-unlinked": old_unlinked_alert_dispatch,
     "Q19-identity": identity_without_content,
+    "Q22-completed-head-ack": completed_head_ack,
     "Q23-Mac-refusal": lambda r: immutable_refusal(r, False),
     "Q27": released_writer_cases,
     "Q28-Mac": lambda r: immutable_refusal(r, False),
@@ -649,6 +783,8 @@ CASES = {
     "Q35": doctor_cases,
     "Q36": same_endpoint_witness,
     "Q38-Mac-refusal": lambda r: immutable_refusal(r, True),
+    "Q43": clean_lockless_start,
+    "Q47": witnessed_drain_and_restart,
 }
 
 
@@ -688,4 +824,7 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    if len(sys.argv) == 3 and sys.argv[1] == "--seat-rpc":
+        seat_rpc_once(Path(sys.argv[2]))
+    else:
+        sys.exit(main())
