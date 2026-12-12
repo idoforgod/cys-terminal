@@ -1,4 +1,5 @@
 use super::*;
+use crate::{ChildLifetime, SpawnPolicy};
 use windows_sys::Win32::System::Registry::{
     RegCreateKeyExW, RegDeleteKeyW, HKEY_CURRENT_USER, REG_OPTION_NON_VOLATILE,
 };
@@ -211,6 +212,7 @@ fn windows_path_native_test_writer_child() {
 fn competing_process(key: &[u16]) {
     let name = String::from_utf16(&key[..key.len() - 1]).unwrap();
     let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .spawn_policy(ChildLifetime::Attached)
         .args([
             "--exact",
             "windows_path_repair::native::tests::windows_path_native_test_writer_child",
