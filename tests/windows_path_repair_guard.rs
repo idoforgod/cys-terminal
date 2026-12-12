@@ -16,7 +16,7 @@ fn nonfatal_hook(body: &str) -> bool {
 
 #[test]
 fn installer_path_repair_cannot_fail_the_installer() {
-    let success = HOOK.split_once("\ncys_post_ok:\n").unwrap().1
+    let success = HOOK.split_once("cys_post_ok:").unwrap().1
         .split_once("!macroend").unwrap().0;
     assert!(nonfatal_hook(success), "the verified installer exit lacks the nonfatal PATH step");
     for removed in ["Pop $R0", "ClearErrors"] {
