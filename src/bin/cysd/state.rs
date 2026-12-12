@@ -7347,11 +7347,10 @@ impl Daemon {
             g.values().filter(|h| h.visible_in_hold_file() && seen.insert(h.request_id.clone())).cloned().collect()
         };
         let body = serde_json::to_string(&holds).unwrap_or_else(|_| "[]".into());
-        let dir = state_dir(&self.socket_path);
         if self.queue_quarantine_refusal().is_some() {
             return;
         }
-        if let Err(e) = crate::governance::write_json_atomic(&dir, WRITE_HOLDS_FILE, &body) {
+        if let Err(e) = crate::governance::write_json_atomic(&state_dir(&self.socket_path), WRITE_HOLDS_FILE, &body) {
             self.bus.publish(
                 "queue.write_holds_persist_failed",
                 "queue",
@@ -7644,7 +7643,6 @@ impl Daemon {
             }
         };
         let write_file = |name: &'static str, rows: &Vec<serde_json::Value>| -> Result<(), String> {
-            let content = serde_json::to_string(rows).map_err(|e| format!("{name} 직렬화 실패: {e}"))?;
             if let Some(why) = self.queue_quarantine_refusal() {
                 return Err(why);
             }
@@ -7659,6 +7657,11 @@ impl Daemon {
                 if let Some(why) = wal_write_verdict(&mut set, &dir, name) {
                     return Err(why);
                 }
+            }
+            let content = serde_json::to_string(rows).map_err(|e| format!("{name} 직렬화 실패: {e}"))?;
+            // Serialization may take time. Recheck custody before replacing the WAL.
+            if let Some(why) = self.queue_quarantine_refusal() {
+                return Err(why);
             }
             crate::governance::write_json_atomic(&dir, name, &content)
                 .map_err(|e| format!("{name} 원자 치환 실패: {e}"))

@@ -15605,6 +15605,11 @@ mod tests {
         }
 
         fn checked_writer_calls_in_production(source: &str, needle: &str) -> usize {
+            // An exact leading inner attribute gates the whole module in Rust.
+            // File names and ambiguous cfg expressions still receive the full scan.
+            if source.lines().next() == Some("#![cfg(test)]") {
+                return 0;
+            }
             let production = source.split("\n#[cfg(test)]\nmod tests {").next().unwrap();
             production.matches(needle).count()
         }

@@ -198,7 +198,10 @@ fn c8_in_angle_list(out: &[&str]) -> bool {
 /// (file, statement after the token) for every production receiver_proof token, following modules from main.rs.
 fn c8_receiver_proof_shapes(read: &dyn Fn(&str) -> Result<String, String>) -> Result<Vec<(String, String)>, String> {
     // Production #[path] modules present today: (parent file, module, file). Anything else fails closed.
-    const PATHED: &[(&str, &str, &str)] = &[("pending_requests.rs", "attempts", "pending_attempts.rs")];
+    const PATHED: &[(&str, &str, &str)] = &[
+        ("pending_requests.rs", "attempts", "pending_attempts.rs"),
+        ("queue_quarantine.rs", "native", "queue_quarantine_native.rs"),
+    ];
     let (mut queue, mut seen, mut shapes) = (vec!["main.rs".to_string()], std::collections::BTreeSet::new(), Vec::new());
     while let Some(file) = queue.pop() {
         if !seen.insert(file.clone()) { continue; }
