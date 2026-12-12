@@ -376,6 +376,17 @@ impl Transaction {
             .map_err(|_| WindowsPathResult::Unknown(backup))
     }
 
+    fn admit_repair(&self, generation: &str, correction: bool) -> Result<(), WindowsPathResult> {
+        let rebind = self.store.ledger.generation.as_deref() != Some(generation);
+        if has_receipt_room(self.store.sequence, rebind, correction) {
+            Ok(())
+        } else {
+            Err(refused(
+                "The PATH repair history is full. Existing repairs can still be undone.",
+            ))
+        }
+    }
+
     fn bind(&mut self, generation: &str) -> Result<(), WindowsPathResult> {
         if self.store.ledger.generation.as_deref() != Some(generation) {
             self.store
@@ -490,6 +501,29 @@ impl Transaction {
             }),
             Ok(None) => WindowsPathResult::Quiet,
             Err(problem) => problem.notice(),
+        }
+    }
+
+    fn undo(&mut self, generation: &str) -> WindowsPathResult {
+        if let Err(outcome) = self.recover() {
+            return outcome;
+        }
+        let run = format!("undo:{generation}:{}", self.store.sequence);
+        let Some(change) = self.store.ledger.undo_change(run.clone()) else {
+            return WindowsPathResult::Quiet;
+        };
+        if self.store.ledger.generation.as_deref() != Some(generation) {
+            return refused("This Cys installation does not own the active PATH repair.");
+        }
+        match self.key.read() {
+            Ok(image) if image == change.before => {}
+            Ok(_) => return WindowsPathResult::Conflict,
+            Err(_) => return refused("The current Windows PATH could not be verified."),
+        }
+        match self.claim(&run) {
+            Ok(true) => self.change(change),
+            Ok(false) => WindowsPathResult::Quiet,
+            Err(outcome) => outcome,
         }
     }
 }
@@ -608,7 +642,11 @@ fn notified(result: WindowsPathResult) -> WindowsPathResult {
 
 fn repair(user: &User, generation: &str, run: &str, targets: &[PathBuf]) -> WindowsPathResult {
     match Transaction::open(user) {
-        Ok(mut txn) => match txn.recover().and_then(|()| txn.bind(generation)) {
+        Ok(mut txn) => match txn
+            .recover()
+            .and_then(|()| txn.admit_repair(generation, false))
+            .and_then(|()| txn.bind(generation))
+        {
             Ok(()) => txn.append(user, run, targets),
             Err(outcome) => outcome,
         },
@@ -703,37 +741,41 @@ pub fn finish_guided(
         let Ok(mut txn) = Transaction::open(&user) else {
             return refused("The Windows PATH or private repair state could not be opened safely.");
         };
-        if let Err(outcome) = txn.recover().and_then(|()| txn.bind(&generation)) {
+        if let Err(outcome) = txn.recover() {
             return outcome;
         }
         let after = match txn.key.read() {
             Ok(image) => image,
             Err(_) => return refused("The PATH after the vendor install could not be read."),
         };
-        let mut corrected = None;
-        match plan_type_correction(&before.image, &after) {
-            Ok(Some(fixed)) => {
-                let kind_run = format!("{run_id}:kind");
-                match txn.claim(&kind_run) {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        return refused("The vendor PATH type repair was already attempted.")
-                    }
-                    Err(result) => return result,
-                }
-                let outcome = txn.change(Change {
-                    operation: Operation::CorrectKind,
-                    run: kind_run,
-                    before: after,
-                    after: Some(fixed),
-                });
-                if outcome.refused() {
-                    return outcome;
-                }
-                corrected = Some(txn.store.latest_backup());
-            }
-            Ok(None) => {}
+        let correction = match plan_type_correction(&before.image, &after) {
+            Ok(correction) => correction,
             Err(problem) => return problem.notice(),
+        };
+        if let Err(outcome) = txn
+            .admit_repair(&generation, correction.is_some())
+            .and_then(|()| txn.bind(&generation))
+        {
+            return outcome;
+        }
+        let mut corrected = None;
+        if let Some(fixed) = correction {
+            let kind_run = format!("{run_id}:kind");
+            match txn.claim(&kind_run) {
+                Ok(true) => {}
+                Ok(false) => return refused("The vendor PATH type repair was already attempted."),
+                Err(result) => return result,
+            }
+            let outcome = txn.change(Change {
+                operation: Operation::CorrectKind,
+                run: kind_run,
+                before: after,
+                after: Some(fixed),
+            });
+            if outcome.refused() {
+                return outcome;
+            }
+            corrected = Some(txn.store.latest_backup());
         }
         let result = txn.append(&user, &run_id, &targets);
         match corrected {
@@ -758,26 +800,7 @@ pub fn undo() -> WindowsPathResult {
         let Ok(mut txn) = Transaction::open(&user) else {
             return refused("The private PATH repair state could not be opened safely.");
         };
-        if let Err(outcome) = txn.recover() {
-            return outcome;
-        }
-        let run = format!("undo:{generation}:{}", txn.store.sequence);
-        let Some(change) = txn.store.ledger.undo_change(run.clone()) else {
-            return WindowsPathResult::Quiet;
-        };
-        if txn.store.ledger.generation.as_deref() != Some(generation.as_str()) {
-            return refused("This Cys installation does not own the active PATH repair.");
-        }
-        match txn.key.read() {
-            Ok(image) if image == change.before => {}
-            Ok(_) => return WindowsPathResult::Conflict,
-            Err(_) => return refused("The current Windows PATH could not be verified."),
-        }
-        match txn.claim(&run) {
-            Ok(true) => txn.change(change),
-            Ok(false) => WindowsPathResult::Quiet,
-            Err(outcome) => outcome,
-        }
+        txn.undo(&generation)
     })();
     notified(result)
 }

@@ -19,7 +19,6 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
 };
 
-const MAX_RECEIPTS: usize = 2048;
 const MAX_RECEIPT_BYTES: u64 = 1 << 20;
 
 fn checked_kind(file: File, directory: bool) -> io::Result<File> {
@@ -246,12 +245,16 @@ impl StateStore {
                 staged_count += 1;
                 continue;
             }
-            if records.len() == MAX_RECEIPTS {
-                return Err(error("the Windows PATH receipt history is full"));
-            }
             records.push(item.path());
         }
-        records.sort();
+        // Ordinals have a minimum width, so sort longer names after
+        // shorter ones before comparing every name to its actual ordinal.
+        records.sort_unstable_by(|a, b| {
+            a.as_os_str()
+                .len()
+                .cmp(&b.as_os_str().len())
+                .then_with(|| a.cmp(b))
+        });
         for (index, path) in records.into_iter().enumerate() {
             let sequence = index + 1;
             if path != self.file(sequence) {
@@ -306,10 +309,12 @@ impl StateStore {
     }
 
     pub(super) fn record(&mut self, event: Event) -> io::Result<()> {
-        let sequence = self.sequence + 1;
-        if sequence > MAX_RECEIPTS {
-            return Err(error("the Windows PATH receipt history is full"));
-        }
+        // The admission ceiling is for new repairs. Recovery and undo
+        // must be able to add receipts even to an already-full old history.
+        let sequence = self
+            .sequence
+            .checked_add(1)
+            .ok_or_else(|| error("the Windows PATH receipt ordinal overflowed"))?;
         let final_name = format!("{sequence:06}.json");
         let nonce = RandomState::new().build_hasher().finish();
         let staged_name = format!("{sequence:06}.{nonce:016x}.tmp");

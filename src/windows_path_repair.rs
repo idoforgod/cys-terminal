@@ -9,6 +9,16 @@ const EXPAND_SZ: u32 = 2;
 const POLICY_LIMIT: usize = 2047;
 const ABSOLUTE_LIMIT: usize = 32767;
 
+const MAX_RECEIPTS: usize = 2048;
+const CHANGE_RECEIPTS: usize = 3; // Claim, Intent, then Applied or Cancelled.
+
+fn has_receipt_room(sequence: usize, rebind: bool, correction: bool) -> bool {
+    // Reserve the append and exact undo as complete sequences. The guided
+    // path may perform its own type correction first. Bind costs one event.
+    let remaining = CHANGE_RECEIPTS * (2 + usize::from(correction)) + usize::from(rebind);
+    sequence <= MAX_RECEIPTS - remaining
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawPath {
