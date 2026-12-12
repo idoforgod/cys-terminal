@@ -21501,6 +21501,129 @@ mod tests {
         daemon.bus.tail(80).into_iter().filter(|ev| ev["name"] == "queue.input_pending_reset").count()
     }
 
+    const A3821_PLACEHOLDER: &str = "Ask Codex to do anything";
+
+    fn a3821_paint(s: &Arc<crate::state::Surface>, input: &str, continuation: &str) {
+        let row = format!("› {input}");
+        let mut lines = vec![RULE, row.as_str()];
+        if !continuation.is_empty() {
+            lines.push(continuation);
+        }
+        lines.extend([RULE, "  gpt-5 · ~"]);
+        paint_screen(s, &lines, 1, 2, false);
+    }
+
+    fn a3821_dim() -> String {
+        format!("\x1b[2m{A3821_PLACEHOLDER}\x1b[22m")
+    }
+
+    #[test]
+    fn a3821_empty_codex_reconciles_only_on_measured_platform() {
+        let _guard = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let pack = empty_pack_dir("a3821-empty");
+        let _env = QueueEnvGuard::set(&[("CYS_PACK_DIR", pack.to_str().unwrap()), ("CYS_QUEUE_QUIET_SECS", "1")]);
+        for queued in [false, true] {
+            let (daemon, s) = wp5_seat("a3821-empty", "codex");
+            crate::state::test_until_no_pty_output(&s, "A3821 phantom count", || {
+                s.clear_pending_input();
+                s.pending_queue.lock().unwrap().clear();
+                a3821_paint(&s, &a3821_dim(), "");
+                // Installed 0.15.4 scratch: two separate Left events leave 6/6 with the same dim line.
+                s.apply_pending_input(b"\x1b[D", InputOrigin::Human);
+                s.apply_pending_input(b"\x1b[D", InputOrigin::Human);
+                let before = e0_read(&daemon, &s, true);
+                assert_eq!(before["composer"]["pending_bytes"], json!(6), "{before}");
+                assert_eq!(before["composer"]["human_bytes"], json!(6), "{before}");
+                if queued {
+                    let entry = daemon.next_queue_entry("A3821 scratch marker".into(), None, "test");
+                    s.pending_queue.lock().unwrap().push_back(entry);
+                }
+                let marker = "›";
+                quiet_since(&s, 10);
+                let obs = observe_prompt(&s, &[marker.to_string()]);
+                assert_eq!(obs.after_cursor_dim, Some(true));
+                assert!(!maybe_reset_stale_pending_input(&daemon, &s, &obs, 1, marker, Some(A3821_PLACEHOLDER)));
+                if let Some(stamp) = s.pending_input_stale.lock().unwrap().as_mut() {
+                    stamp.2 -= std::time::Duration::from_secs(10);
+                }
+                let result = maybe_reset_stale_pending_input(&daemon, &s, &obs, 1, marker, Some(A3821_PLACEHOLDER));
+                let after = e0_read(&daemon, &s, true);
+                let expect_reset = cfg!(target_os = "macos");
+                assert_eq!(result, expect_reset, "{after}");
+                let expected_bytes = if expect_reset { 0 } else { 6 };
+                assert_eq!(after["composer"]["pending_bytes"], json!(expected_bytes));
+                assert_eq!(after["composer"]["human_bytes"], json!(expected_bytes));
+                assert_eq!(after["text"], before["text"]);
+                assert_eq!(after["composer"]["output_gen"], before["composer"]["output_gen"]);
+                assert_eq!(s.pending_queue.lock().unwrap().len(), usize::from(queued));
+                assert_eq!(emptydraft_resets(&daemon), usize::from(expect_reset));
+            });
+        }
+    }
+
+    #[test]
+    fn a3821_draft_and_unproved_placeholders_keep_their_count() {
+        let _guard = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let pack = empty_pack_dir("a3821-keep");
+        let _env = QueueEnvGuard::set(&[("CYS_PACK_DIR", pack.to_str().unwrap()), ("CYS_QUEUE_QUIET_SECS", "1")]);
+        let inverse = format!("\x1b[7mA\x1b[27m\x1b[2m{}\x1b[22m", &A3821_PLACEHOLDER[1..]);
+        let other_dim = "\x1b[2mRun the tests\x1b[22m";
+        let dim = a3821_dim();
+        for (label, input, frame, continuation) in [
+            ("typed", b"draft".as_slice(), "draft", ""),
+            ("paste", b"\x1b[200~line one\nline two\x1b[201~", "line one", "line two"),
+            ("home-moved", b"real draft\x1b[H", "real draft", ""),
+            ("literal placeholder", A3821_PLACEHOLDER.as_bytes(), A3821_PLACEHOLDER, ""),
+            ("inverse first glyph", b"\x1b[D", inverse.as_str(), ""),
+            ("different dim run", b"\x1b[D", other_dim, ""),
+            ("dim run above continuation", b"\x1b[D", dim.as_str(), "hidden draft"),
+            ("printable counted behind dim row", b"draft", dim.as_str(), ""),
+            ("history key", b"\x1b[A", dim.as_str(), ""),
+        ] {
+            let (daemon, s) = wp5_seat("a3821-keep", "codex");
+            crate::state::test_until_no_pty_output(&s, label, || {
+                s.clear_pending_input();
+                s.pending_queue.lock().unwrap().clear();
+                a3821_paint(&s, &a3821_dim(), "");
+                s.apply_pending_input(input, InputOrigin::Human);
+                a3821_paint(&s, frame, continuation);
+                let before = e0_read(&daemon, &s, true);
+                let count = before["composer"]["pending_bytes"].as_u64().unwrap();
+                assert!(count > 0, "{label}");
+                assert_eq!(emptydraft_two_ticks(&daemon, &s), count, "{label}");
+                assert_eq!(emptydraft_resets(&daemon), 0, "{label}");
+                for kind in [
+                    DirectSendKind::Text,
+                    DirectSendKind::SubmitKey,
+                    DirectSendKind::ClearFirst,
+                    DirectSendKind::CancelKey,
+                ] {
+                    assert!(matches!(draft_gate(&daemon, &s, kind), Some(DraftGateDenied::HumanDraft { .. })), "{label}");
+                }
+                assert!(matches!(draft_gate_cycle_clear(&daemon, &s), Some(DraftGateDenied::HumanDraft { .. })), "{label}");
+                let after = e0_read(&daemon, &s, true);
+                assert_eq!(after["text"], before["text"]);
+                assert_eq!(after["composer"]["input_gen"], before["composer"]["input_gen"]);
+            });
+        }
+    }
+
+    #[test]
+    fn a3821_negotiated_focus_reports_stay_unaccounted_and_draft_blocks() {
+        let _guard = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let pack = empty_pack_dir("a3821-focus");
+        let _env = QueueEnvGuard::set(&[("CYS_PACK_DIR", pack.to_str().unwrap())]);
+        let (daemon, s) = wp5_seat("a3821-focus", "codex");
+        for report in [b"\x1b[O", b"\x1b[I"] {
+            let state = s.apply_pending_input(report, InputOrigin::Human);
+            assert_eq!((state.count, state.human), (0, 0));
+        }
+        let state = s.apply_pending_input(b"focus draft", InputOrigin::Human);
+        assert_eq!((state.count, state.human), (11, 11));
+        assert!(matches!(draft_gate(&daemon, &s, DirectSendKind::CancelKey),
+                         Some(DraftGateDenied::HumanDraft { bytes: 11 })));
+    }
+
     /// Paint an empty composer and run the two ticks inside a window without PTY output; returns (count, human share,
     /// reset events). A new Windows seat still prints its start-up output, which lands on a prompt painted at once (the
     /// 0.15.2-rc1 Windows red: the count of 5 stayed). `after_paint` is where a cell forces such output.
