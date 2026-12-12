@@ -9284,6 +9284,7 @@ pub(crate) fn input_line_visibility_for(
     }
     match composer_reads_empty(s, obs, placeholder) {
         Some(reading) => (reading.map(|empty| !empty), pin.1),
+        None if codex_placeholder_with_no_input(s, obs, placeholder) => (Some(false), pin.1),
         None => pin,
     }
 }
@@ -14560,14 +14561,17 @@ pub(crate) fn codex_navigation_key(chunk: &[u8]) -> bool {
     matches!(chunk, b"\x1b[D" | b"\x1b[C" | b"\x1b[H" | b"\x1b[F")
 }
 
-fn codex_placeholder_configured(s: &crate::state::Surface) -> bool {
-    if !cfg!(target_os = "macos")
-        || s.exited.load(Ordering::Relaxed)
-        || s.agent_exit_notified.load(Ordering::Relaxed)
-        || !s.agent_meta.lock().ok().is_some_and(|meta| {
+fn measured_codex_surface(s: &crate::state::Surface) -> bool {
+    cfg!(target_os = "macos")
+        && !s.exited.load(Ordering::Relaxed)
+        && !s.agent_exit_notified.load(Ordering::Relaxed)
+        && s.agent_meta.lock().ok().is_some_and(|meta| {
             meta.as_ref().is_some_and(|(agent, _)| agent == "codex")
         })
-    {
+}
+
+fn codex_placeholder_configured(s: &crate::state::Surface) -> bool {
+    if !measured_codex_surface(s) {
         return false;
     }
     let (disk, embedded) = load_adapter_defs();
@@ -14613,6 +14617,40 @@ fn lock_codex_placeholder(
         }
     }
     (s.output_gen.load(Ordering::Acquire) == output_gen).then_some(parser)
+}
+
+/// Only the already-unoccupied, measured Codex frame gets the diagnostic
+/// correction. This does not clear accounting or grant a delivery exception.
+fn codex_placeholder_with_no_input(
+    s: &crate::state::Surface,
+    obs: &PromptObs,
+    placeholder: Option<&str>,
+) -> bool {
+    if placeholder != Some(MEASURED_CODEX_PLACEHOLDER)
+        || obs.marker != MEASURED_CODEX_MARKER
+        || !obs.frame_consistent()
+        || obs.selector_row
+        || obs.busy_near_cursor
+        || obs_modal_foreground(obs)
+        || !measured_codex_surface(s)
+        || s.pending_input_bytes.load(Ordering::Acquire) != 0
+    {
+        return false;
+    }
+    let input_gen = s.input_gen.load(Ordering::Acquire);
+    let Some(_frame) = lock_codex_placeholder(s, obs.output_gen) else {
+        return false;
+    };
+    let Ok(input) = s.pending_input.lock() else {
+        return false;
+    };
+    input.count == 0
+        && input.human == 0
+        && !input.in_paste
+        && input.tail.is_empty()
+        && s.pending_input_bytes.load(Ordering::Acquire) == 0
+        && s.input_gen.load(Ordering::Acquire) == input_gen
+        && s.output_gen.load(Ordering::Acquire) == obs.output_gen
 }
 
 pub(crate) fn codex_navigation_anchor(s: &crate::state::Surface) -> bool {
