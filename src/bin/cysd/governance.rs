@@ -21817,7 +21817,11 @@ mod tests {
                 s.apply_pending_input(report, InputOrigin::Human);
             }
             let placeholder = format!("› {}", a3821_dim());
-            paint_screen(&s, &[RULE, &placeholder, RULE, "  gpt-5 default · scratch"], 1, 2, true);
+            paint_screen(
+                &s,
+                &[RULE, &placeholder, RULE, "  gpt-5 default · scratch", "  ← for agents · ? for shortcuts"],
+                1, 2, true,
+            );
             quiet_since(&s, 10);
             let state = e0_read(&daemon, &s, true);
             let expected = if measured_platform { 0 } else { 7 };
@@ -21833,6 +21837,15 @@ mod tests {
             if measured_platform {
                 assert_eq!(visible, Some(false), "the exact dim placeholder is not a visible draft");
             }
+            let delivery = super::prompt_gate_input_with_approval(
+                &s, "›", Some(A3821_PLACEHOLDER), &obs, false,
+            );
+            let expected_gate = if measured_platform {
+                super::PromptGate::Ready
+            } else {
+                super::PromptGate::Blocked(super::BLOCKED_INPUT_PENDING)
+            };
+            assert_eq!(super::prompt_gate_verdict(&delivery), expected_gate);
 
             // A report arriving after real text must never clear or submit it.
             let typed = s.apply_pending_input(A3821_PLACEHOLDER.as_bytes(), InputOrigin::Human);
