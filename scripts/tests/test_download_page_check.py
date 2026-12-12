@@ -19,10 +19,13 @@ import importlib.util
 import io
 import json
 import os
+from pathlib import Path
 import shutil
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPTS = os.path.normpath(os.path.join(HERE, ".."))
@@ -46,7 +49,7 @@ PATCHES = json.load(open(os.path.join(FIX, "patches.json"), encoding="utf-8"))
 JS_PINS = dict(("./assets/" + n, hashlib.sha256(open(os.path.join(ASSETS, n), "rb").read()).hexdigest())
                for n in sorted(os.listdir(ASSETS)))
 FX_IX = dpc.PROFILES["index.html"]._replace(skeleton_sha256=hashlib.sha256(SK_INDEX).hexdigest(), js_pins=JS_PINS)
-FX_DL = dpc.PROFILES["downloads/index.html"]      # the reviewed downloads skeleton is clean: production pin, real bytes
+FX_DL = dpc.PROFILES["downloads/index.html"]._replace(skeleton_sha256=dpc.sha256(SD))  # historical fixture
 IX, DLP = FX_IX, FX_DL
 
 
@@ -366,13 +369,9 @@ class Fixtures(unittest.TestCase):
         ix, dl = dpc.PROFILES["index.html"], dpc.PROFILES["downloads/index.html"]
         self.assertEqual((ix.ver_slots, ix.size_suffixes, ix.advisory), (9, dpc.SUFFIXES, "index-parser"))
         self.assertEqual((dl.ver_slots, dl.size_suffixes, dl.js_pins, dl.advisory), (12, (), {}, "downloads-lint"))
-        self.assertEqual(len(ix.js_pins), 8)
+        self.assertEqual(set(ix.js_pins), {"./js/home.js"})
         for name, h in list(ix.js_pins.items()) + [("index", ix.skeleton_sha256), ("downloads", dl.skeleton_sha256)]:
             self.assertRegex(h, "^[0-9a-f]{64}$", name)
-        self.assertEqual(sorted(ix.js_pins), sorted(JS_PINS))       # the fixture closure has the production names
-        # the production downloads pin = the reviewed bytes (the downloads skeleton carries no personal data, so the fixture
-        # IS the reviewed file): a downloads re-pin commit refreshes fixtures/download_page/downloads-index.skeleton too.
-        self.assertEqual(dl.skeleton_sha256, dpc.sha256(SD))
 
 
 class R2CarriedCases(unittest.TestCase):
@@ -626,13 +625,12 @@ class VerifierCoupling(unittest.TestCase):
 
 
 class RealPinsAreNotFixturePins(unittest.TestCase):
-    """A fixture can never be shipped as a pin: the production index skeleton pin and every production JS pin differ from
-    the fixture ones. (The downloads skeleton fixture IS the reviewed file - it carries no personal data - so its
-    production pin equals the fixture's sha256 by construction; test_production_profiles_shape asserts exactly that.)"""
+    """Current production is pinned to the reviewed v2 pages, independent of the older fixtures."""
 
     def test_real_pins_differ_from_fixture_pins(self):
         real = dpc.PROFILES["index.html"]
         self.assertNotEqual(real.skeleton_sha256, FX_IX.skeleton_sha256)
+        self.assertNotEqual(dpc.PROFILES["downloads/index.html"].skeleton_sha256, FX_DL.skeleton_sha256)
         self.assertEqual(set(real.js_pins.values()) & set(JS_PINS.values()), set())
         self.assertNotIn(b"{{cys:", NOW)                     # fixture pages are rendered, never skeletons
 
@@ -760,6 +758,103 @@ class DeployPageStep(unittest.TestCase):
                                                "downloads/index.html": DL}, V2, bytes_for(V2), skel, lfetch, dpc,
                                               FX_PROFILES)
         self.assertTrue(any("UTF-8" in r for r in refusals), refusals)
+
+
+    def test_historical_build_uses_the_deploy_script_transport(self):
+        skeletons, bad = self.dep.load_skeletons(_fixture_skeleton_dir(), dpc, FX_PROFILES)
+        self.assertEqual(bad, [])
+        with mock.patch.object(self.dep, "fetch_bytes",
+                               side_effect=lambda url: lfetch("." + url[len(self.dep.SITE):])) as read:
+            pages, refusals, _ = self.dep.build_pages(
+                {"index.html": NOW, "downloads/index.html": DL}, V2, bytes_for(V2),
+                skeletons, self.dep.fetch_js, dpc, FX_PROFILES,
+            )
+        self.assertEqual(refusals, [])
+        self.assertEqual(pages["index.html"], dpc.render(SK_INDEX, V2, SIZES_MIB))
+        self.assertEqual(pages["downloads/index.html"], dpc.render(SD, V2, {}))
+        self.assertEqual({call.args[0] for call in read.call_args_list},
+                         {self.dep.SITE + name[1:] for name in JS_PINS})
+
+    def test_script_transport_refuses_nonlocal_names(self):
+        names = ("../assets/name.js", "./assets/../name.js", "/assets/name.js",
+                 "//other.invalid/assets/name.js", "https://other.invalid/assets/name.js",
+                 "./js/home.js?extra=1", "./assets/name.js\n")
+        with mock.patch.object(self.dep, "fetch_bytes", side_effect=AssertionError("unexpected transport")) as read:
+            for name in names:
+                with self.subTest(name=name):
+                    self.assertIsNone(self.dep.fetch_js(name))
+        read.assert_not_called()
+
+
+@unittest.skipUnless(os.environ.get("CYS_SAVED_V2_EVIDENCE"), "retained v2 planner witness is opt-in")
+class DeploySavedV2(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.dep = _load("deploy_homepage_saved_v2", os.path.join(SCRIPTS, "deploy-homepage.py"))
+        cls.fixture = _load("deploy_v2_evidence", os.path.join(HERE, "test_download_page_v2.py"))
+        cls.skeletons, cls.saved = cls.fixture.saved_inputs(Path(os.environ["CYS_SAVED_V2_EVIDENCE"]))
+
+    def plan(self, versioned=None, *, coded=False):
+        served = dict(self.saved)
+        exact = self.fixture.VERSIONED_HOME
+        if versioned is not None:
+            served[exact] = versioned
+        requests = []
+
+        def http(args, **kwargs):
+            self.assertEqual(args[0], "curl")
+            url = args[-1]
+            self.assertTrue(url.startswith(self.dep.SITE + "/"), url)
+            path = url[len(self.dep.SITE):]
+            self.assertIn(path, served)
+            requests.append(path)
+            data = served[path]
+            if "--dump-header" not in args:
+                return SimpleNamespace(returncode=0, stdout=data, stderr=b"")
+            self.assertEqual(path, exact)
+            header = b"HTTP/1.1 200 Fixture\r\nContent-Length: " + str(len(data)).encode()
+            if coded:
+                header += b"\r\nContent-Encoding: gzip"
+            Path(args[args.index("--dump-header") + 1]).write_bytes(header + b"\r\n\r\n")
+            Path(args[args.index("--output") + 1]).write_bytes(data)
+            return SimpleNamespace(returncode=0, stdout=b"200", stderr=b"")
+
+        with tempfile.TemporaryDirectory(prefix="dpc-deploy-") as root:
+            for suffix, size in self.fixture.LENGTHS.items():
+                path = Path(root) / ("cys_%s%s" % (self.fixture.VERSION, suffix))
+                with path.open("wb") as stream:
+                    stream.truncate(size)
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with mock.patch.object(self.dep, "load_env", return_value={}), \
+                    mock.patch.object(self.dep, "ftp_list", return_value=[]), \
+                    mock.patch.object(self.dep.subprocess, "run", side_effect=http), \
+                    contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                rc = self.dep.main(["deploy-homepage.py", self.fixture.VERSION, root,
+                                    "--skeleton-dir", str(self.skeletons)])
+        return rc, stderr.getvalue(), requests
+
+    def test_closed_saved_v2_plan_uses_the_bare_and_exact_versioned_requests(self):
+        rc, detail, requests = self.plan()
+        self.assertEqual(rc, 0, (detail, requests))
+        self.assertEqual(requests.count("/js/home.js"), 1, requests)
+        self.assertEqual(requests.count(self.fixture.VERSIONED_HOME), 1, requests)
+
+    def test_stale_versioned_body_refuses_even_when_bare_body_matches(self):
+        rc, detail, requests = self.plan(self.saved["/js/home.js"] + b"\\n/* stale fixture */")
+        self.assertEqual(rc, 1, detail)
+        self.assertIn("ADVISORY-SCRIPT-SRC-UNPINNED", detail)
+        self.assertIn("/js/home.js", requests)
+        self.assertIn(self.fixture.VERSIONED_HOME, requests)
+
+    def test_incomplete_versioned_gzip_refuses_before_hashing(self):
+        import gzip
+
+        wire = gzip.compress(self.saved["/js/home.js"])[:-8]
+        rc, detail, requests = self.plan(wire, coded=True)
+        self.assertEqual(rc, 1, detail)
+        self.assertIn("ADVISORY-SCRIPT-SRC-UNMEASURED", detail)
+        self.assertIn("/js/home.js", requests)
+        self.assertIn(self.fixture.VERSIONED_HOME, requests)
 
 
 class VerifierPageAxis(unittest.TestCase):

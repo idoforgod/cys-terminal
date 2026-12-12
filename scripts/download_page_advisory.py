@@ -48,6 +48,16 @@ VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "met
         "source", "track", "wbr"}
 
 
+# The reviewed v2 cache-buster is the first eight hex digits of the canonical JS pin.
+V2_HOME_PIN = "./js/home.js"
+V2_HOME_SRC = re.compile(r"js/home\.js\?v=([0-9a-f]{8})")
+
+# HP1 P2 / LG5: the one guide link that was reviewed alongside the v2 download slots.
+EXT_GUIDE_HREF = "https://cream-shaker-d8a.notion.site/AI-cysJavis-1d7e43a115c8832b8bb881f81f7e7411"
+EXT_GUIDE_ATTRS = {"class", "href", "target", "rel"}
+EXT_GUIDE_PARTS = {("span", "dl-btn__label"), ("span", "dl-btn__meta"), ("svg", "dl-btn__ext")}
+
+
 def mib(n):
     return int(n // 1024 // 1024)
 
@@ -79,6 +89,7 @@ class _Scan(HTMLParser):
         self.cur_script = None
         self.meta_target = None  # (slot dict) while inside a dl-btn__meta span
         self.ctx = []            # noscript/template depth markers
+        self.guide_seen = False
 
     def _abs(self):
         line, col = self.getpos()
@@ -139,6 +150,8 @@ class _Scan(HTMLParser):
                     s["arch"].append("")
                 else:
                     s["labels"] += 1
+            elif self._guide_part(tag, d, attrs, classes, dl_classes):
+                role = "guide"
             else:
                 self._err("UNBOUND-DOWNLOAD-ELEMENT", "%s@%d" % (tag, pos),
                           "attrs=%r" % ([(k, (v or "")[:60]) for k, v in attrs],))
@@ -148,6 +161,24 @@ class _Scan(HTMLParser):
             self.cur_script = {"attrs": d, "parts": [], "pos": None}
         if not selfclosing and tag not in VOID:
             self.stack.append([tag, slot_index, role])
+
+    def _guide_part(self, tag, attributes, raw, classes, dl_classes):
+        if "data-dl" in attributes or any("/downloads/" in (v or "").lower() or "cys_" in (v or "") for _, v in raw):
+            return False
+        in_guide = any(role == "guide" for _, _, role in self.stack)
+        if tag != "a":
+            return in_guide and len(dl_classes) == 1 and (tag, dl_classes[0]) in EXT_GUIDE_PARTS
+
+        allowed = (
+            not self.guide_seen and not in_guide and self._slot_ctx() is None and not self.ctx
+            and len(raw) == len(EXT_GUIDE_ATTRS) and set(attributes) == EXT_GUIDE_ATTRS
+            and len(classes) == 2 and set(classes) == {"dl-btn", "dl-btn--ext"}
+            and attributes["href"] == EXT_GUIDE_HREF and attributes["target"] == "_blank"
+            and "noopener" in attributes["rel"].split()
+        )
+        if allowed:
+            self.guide_seen = True
+        return allowed
 
     def handle_starttag(self, tag, attrs):
         self._element(tag, attrs, False)
@@ -195,7 +226,7 @@ class _Scan(HTMLParser):
     handle_charref = handle_entityref
 
 
-def check(html, ver, sizes, repair=False, pinned=None, srcs="default", fetch=None):
+def check(html, ver, sizes, repair=False, pinned=None, srcs="default", fetch=None, *, fetch_versioned=None):
     """-> (ok, rows, errs, new_html). Structure faults refuse; meta text is repaired only if repair."""
     pinned = PINNED_INLINE_SCRIPTS if pinned is None else pinned
     srcs = PINNED_SCRIPT_SRCS if srcs == "default" else srcs
@@ -230,14 +261,26 @@ def check(html, ver, sizes, repair=False, pinned=None, srcs="default", fetch=Non
         if "src" in scr["attrs"]:
             name = scr["attrs"]["src"]
             if srcs is not None:
-                data = fetch(name) if fetch else None
+                match = V2_HOME_SRC.fullmatch(name)
+                pin_name = name
+                if match:
+                    expected = srcs.get(V2_HOME_PIN, "")[:8]
+                    if match.group(1) != expected:
+                        errs.append(("SCRIPT-SRC-UNPINNED", name, "cache-buster does not match the reviewed JS pin"))
+                        continue
+                    pin_name = V2_HOME_PIN
+                if match and fetch_versioned is not None:
+                    # Match the reviewed same-origin request before handing the raw spelling to HTTP.
+                    data = fetch_versioned(name)
+                else:
+                    data = fetch(pin_name) if fetch else None
                 if data is None:
                     errs.append(("SCRIPT-SRC-UNMEASURED", name, "bytes could not be read at check time"))
                     continue
                 got = hashlib.sha256(data).hexdigest()
-                if srcs.get(name) != got:
+                if srcs.get(pin_name) != got:
                     errs.append(("SCRIPT-SRC-UNPINNED", name, "sha256=%s; after review re-pin with: %s"
-                                 % (got, REPIN_CMD % (name, got))))
+                                 % (got, REPIN_CMD % (pin_name, got))))
             continue
         text = "".join(scr["parts"])
         if typ not in EXEC_TYPES:
@@ -306,7 +349,8 @@ def check(html, ver, sizes, repair=False, pinned=None, srcs="default", fetch=Non
     for st, en, rep in sorted(edits, reverse=True):
         out = out[:st] + rep + out[en:]
     if repair and edits:
-        ok2, _, errs2, _ = check(out, ver, sizes, repair=False, pinned=pinned, srcs=srcs, fetch=fetch)   # A-5 re-validation
+        ok2, _, errs2, _ = check(out, ver, sizes, repair=False, pinned=pinned, srcs=srcs, fetch=fetch,
+                                  fetch_versioned=fetch_versioned)  # A-5 re-validation
         if not ok2:
             return False, rows, [("REPAIR-REVALIDATION", "page", str(errs2))], html
     ok = all(r[-1] == "OK" or r[-1].endswith("->REPAIRED") for r in rows)
@@ -371,7 +415,7 @@ def _decode(page):
         return None, [("UNDECODABLE", "page is not UTF-8: %s" % e)]
 
 
-def adapter(profile, tpl, ver, sizes_bytes, fetch, js_pins):
+def adapter(profile, tpl, ver, sizes_bytes, fetch, js_pins, *, fetch_versioned=None):
     from_skeleton = _render(tpl, ver, sizes_bytes, profile)
     pinned_names = set(js_pins)
 
@@ -386,7 +430,8 @@ def adapter(profile, tpl, ver, sizes_bytes, fetch, js_pins):
             if err:
                 return err
             ok, rows, errs, _out = check(text, ver, sizes_bytes, repair=False, pinned=inline_pins,
-                                            srcs=dict(js_pins), fetch=guarded_fetch)
+                                            srcs=dict(js_pins), fetch=guarded_fetch,
+                                            fetch_versioned=fetch_versioned)
             out = [(str(e[0]), str(e[1:])[:300]) for e in errs]
             if not ok and not out:                       # rows not all OK without an error row = still a refusal
                 out = [("NOT-OK", str([r[-1] for r in rows])[:300])]
@@ -491,6 +536,12 @@ def crawl_closure(page_bytes, assets_dir):
     page = page_bytes.decode("utf-8")
     roots = re.findall(r'<script[^>]*\ssrc="(\./assets/[A-Za-z0-9._-]+\.js)"', page) + \
         re.findall(r'<link[^>]*rel="modulepreload"[^>]*href="(\./assets/[A-Za-z0-9._-]+\.js)"', page)
+    cache_versions = []
+    for src in re.findall(r'<script[^>]*\ssrc="([^"]+)"', page):
+        match = V2_HOME_SRC.fullmatch(src)
+        if match:
+            roots.append(V2_HOME_PIN)
+            cache_versions.append(match.group(1))
     seen, todo, pins, refusals = {}, list(dict.fromkeys(roots)), {}, []
     while todo:
         name = todo.pop(0)
@@ -512,4 +563,6 @@ def crawl_closure(page_bytes, assets_dir):
                 child = "./assets/" + s.split("/")[-1]
                 if child not in seen and child not in todo:
                     todo.append(child)
+    if V2_HOME_PIN in pins and any(v != pins[V2_HOME_PIN][:8] for v in cache_versions):
+        refusals.append([V2_HOME_PIN, "cache-buster does not match the reviewed JS pin"])
     return {"roots": roots, "pins": pins, "sizes": seen, "refusals": refusals}

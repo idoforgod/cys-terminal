@@ -53,9 +53,12 @@ from datetime import datetime
 import hashlib
 import json
 import os
+from pathlib import Path
 import re
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
+import zlib
 
 SITE = "https://www.cysinsight.com"
 UA = "Mozilla/5.0"
@@ -343,7 +346,8 @@ def p9_self_test():
     js = dict(('./assets/' + n, open(os.path.join(fix, 'assets', n), 'rb').read()) for n in os.listdir(os.path.join(fix, 'assets')))
     fx_profiles = {'index.html': dpc.PROFILES['index.html']._replace(
                        skeleton_sha256=dpc.sha256(sk_ix), js_pins=dict((n, dpc.sha256(b)) for n, b in js.items())),
-                   'downloads/index.html': dpc.PROFILES['downloads/index.html']}
+                   'downloads/index.html': dpc.PROFILES['downloads/index.html']._replace(
+                       skeleton_sha256=dpc.sha256(sk_dl))}
     skel_dir = tempfile.mkdtemp(prefix='vrr-skel-')
     for name, b in (('index.skeleton', sk_ix), ('downloads-index.skeleton', sk_dl)):
         with open(os.path.join(skel_dir, name), 'wb') as f:
@@ -731,12 +735,102 @@ def self_test():
 # ---- H-04-R: the exact-page axis (design round/_evidence/0.14.56-P9/h04r-r3/H04R-DESIGN-r3.md s5.3) ----------------
 PAGE_PROFILES = None          # None = download_page_check.PROFILES; only this file's own self-test replaces it
 PAGE_URLS = (("index.html", "/"), ("downloads/index.html", "/downloads/"))
+PAGE_CODED_LIMIT = 1024 * 1024
+PAGE_DECODED_LIMIT = 1024 * 1024
+
+
+class PageResponseError(ValueError):
+    """Axis 2 could not measure the representation at the requested URL."""
+
+
+def _page_content_encoding(headers, body_size):
+    # Ignore interim blocks and trailers. The final status block must be complete.
+    blocks = re.split(rb"\r?\n\r?\n", headers)
+    final = next((block for block in reversed(blocks[:-1]) if block.startswith(b"HTTP/")), b"")
+    lines = final.splitlines()
+    if not lines or not re.fullmatch(rb"HTTP/\d+(?:\.\d+)? 200(?:[ \t].*)?", lines[0]):
+        raise PageResponseError("missing or invalid final HTTP 200 headers")
+
+    fields = {}
+    relevant = (b"content-encoding", b"transfer-encoding", b"content-length")
+    for line in lines[1:]:
+        name, separator, value = line.partition(b":")
+        if not separator or not re.fullmatch(rb"[!#$%&'*+\-.^_\x60|~0-9A-Za-z]+", name):
+            raise PageResponseError("invalid HTTP header")
+        name = name.lower()
+        if name in relevant:
+            if name in fields:
+                raise PageResponseError(f"ambiguous {name.decode('ascii').title()}")
+            fields[name] = value.strip(b" \t").lower()
+
+    transfer = fields.get(b"transfer-encoding")
+    length = fields.get(b"content-length")
+    if transfer is not None and length is not None:
+        raise PageResponseError("ambiguous HTTP framing")
+    if transfer not in (None, b"chunked"):
+        raise PageResponseError("unsupported Transfer-Encoding")
+    if length is not None:
+        if not length.isdigit() or length.lstrip(b"0") != str(body_size).encode().lstrip(b"0"):
+            raise PageResponseError("HTTP body length does not match Content-Length")
+
+    coding = fields.get(b"content-encoding", b"identity")
+    if coding not in (b"identity", b"gzip"):
+        raise PageResponseError("unsupported Content-Encoding")
+    return coding
+
+
+def _decode_page_gzip(body):
+    if not body:
+        raise PageResponseError("incomplete gzip stream")
+    data = memoryview(body)
+    decoded = bytearray()
+    offset = 0
+    while offset < len(data):
+        member = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        while not member.eof:
+            if offset == len(data):
+                raise PageResponseError("incomplete gzip stream")
+            chunk = data[offset:offset + 16384]
+            try:
+                remaining = PAGE_DECODED_LIMIT - len(decoded)
+                decoded.extend(member.decompress(chunk, remaining + 1))
+            except zlib.error as exc:
+                raise PageResponseError("invalid gzip member") from exc
+            if len(decoded) > PAGE_DECODED_LIMIT or member.unconsumed_tail:
+                raise PageResponseError("decoded size limit exceeded")
+            # At EOF zlib checked CRC32 and ISIZE. Any unused bytes start a new member.
+            offset += len(chunk) - len(member.unused_data)
+    return bytes(decoded)
 
 
 def get_bytes(url):
-    """The served bytes as they are - the page check is byte for byte, so no decoding (get() decodes with 'replace')."""
-    r = subprocess.run(["curl", "-s", "-A", UA, "--max-time", "120", url], capture_output=True)
-    return r.stdout if r.returncode == 0 else None
+    """Return decoded representation bytes only after HTTP and coding checks."""
+    try:
+        with TemporaryDirectory(prefix="cys-release-page-") as work:
+            headers = Path(work) / "headers"
+            body = Path(work) / "body"
+            r = subprocess.run(
+                ["curl", "--disable", "-s", "-A", UA, "--max-time", "120",
+                 "--header", "Accept-Encoding: gzip, identity", "--suppress-connect-headers",
+                 "--max-filesize", str(PAGE_CODED_LIMIT), "--dump-header", str(headers),
+                 "--output", str(body), "--write-out", "%{http_code}", url],
+                capture_output=True,
+            )
+            if r.returncode == 63:
+                raise PageResponseError("coded size limit exceeded")
+            if r.returncode:
+                raise PageResponseError(f"HTTP transfer failed (curl {r.returncode})")
+            if r.stdout != b"200":
+                status = r.stdout.decode("ascii", "replace") if r.stdout.isdigit() else "unknown"
+                raise PageResponseError(f"HTTP {status}")
+            with body.open("rb") as f:
+                wire = f.read(PAGE_CODED_LIMIT + 1)
+            if len(wire) > PAGE_CODED_LIMIT:
+                raise PageResponseError("coded size limit exceeded")
+            coding = _page_content_encoding(headers.read_bytes(), len(wire))
+    except OSError as exc:
+        raise PageResponseError(f"HTTP capture unavailable ({exc.strerror})") from exc
+    return _decode_page_gzip(wire) if coding == b"gzip" else wire
 
 
 def skeleton_dir_arg(argv):
@@ -775,7 +869,16 @@ def pages_verdict(ver, skeleton_dir):
                 bad.append("%s SKELETON-PIN: %s sha256 %s != 핀 %s" % (rel, prof.skeleton_name, dpc.sha256(tpl),
                                                                    prof.skeleton_sha256))
                 continue
-            page = get_bytes(SITE + path)
+            def read_response(request):
+                try:
+                    return get_bytes(SITE + request)
+                except PageResponseError as exc:
+                    bad.append(f"{rel}: 측정 불능 ({request}): {exc}")
+                    return None
+
+            page = read_response(path)
+            if page is None:
+                continue
             if not page:
                 bad.append("%s: 빈 응답" % rel)
                 continue
@@ -786,8 +889,12 @@ def pages_verdict(ver, skeleton_dir):
                 continue
 
             def fetch(name):
-                return get_bytes(SITE + name[1:]) if dpc.NAME_RE.match(name) else None
-            adv = dpc.make_advisory(prof, tpl, ver, sizes, fetch)
+                return read_response(name[1:]) if dpc.NAME_RE.match(name) else None
+
+            def fetch_versioned(request):
+                return read_response("/" + request)
+
+            adv = dpc.make_advisory(prof, tpl, ver, sizes, fetch, fetch_versioned=fetch_versioned)
             bad += ["%s %s: %s" % (rel, c, d[:300]) for c, d in dpc.check_publish(page, tpl, prof, ver, sizes, fetch, adv)]
         return not bad, "; ".join(bad) if bad else "2종 일치(바이트 단위)"
     except Exception as e:                                # the axis never passes on a crash
