@@ -298,3 +298,21 @@ fn interrupted_undo_can_reopen_and_restore_the_original_entry() {
     );
     assert_eq!(symlink_identity(&rig.link()), previous);
 }
+
+#[test]
+fn a_replaced_executable_after_publication_restores_the_proven_prior_link() {
+    let rig = Fixture::new();
+    symlink(&rig.prior, rig.link()).unwrap();
+    let original = symlink_identity(&rig.link());
+    let result = apply_with_boundary(&rig.plan(), &rig.state, "generation-1", |point| {
+        if point == Boundary::AfterPublish {
+            fs::rename(&rig.current, rig.root.join("original-cys"))?;
+            fs::write(&rig.current, b"unverified replacement")?;
+            fs::set_permissions(&rig.current, Permissions::from_mode(0o755))?;
+        }
+        Ok(())
+    });
+    assert!(result.is_err());
+    assert_eq!(symlink_identity(&rig.link()), original);
+    assert_eq!(fs::read(&rig.current).unwrap(), b"unverified replacement");
+}
