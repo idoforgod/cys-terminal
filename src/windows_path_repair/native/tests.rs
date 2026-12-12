@@ -359,7 +359,7 @@ fn native_receipt_restart_uses_intent_after_interrupted_applied() {
             compare_write(&mut fixture.key, &before, &after),
             WriteResult::Verified
         );
-        let next = store.sequence + 1;
+        let next = store.journal.sequence + 1;
         if tag == "complete-final" {
             store.record(Event::Applied).unwrap();
         }
@@ -406,13 +406,13 @@ fn native_receipt_restart_uses_intent_after_interrupted_applied() {
             "{tag}: postimage before recovery"
         );
         assert_eq!(
-            txn.store.ledger.pending.is_some(),
+            txn.store.journal.ledger.pending.is_some(),
             tag != "complete-final",
             "{tag}: pending"
         );
         txn.recover().unwrap();
         let run = format!("undo:{tag}");
-        let change = txn.store.ledger.undo_change(run.clone()).unwrap();
+        let change = txn.store.journal.ledger.undo_change(run.clone()).unwrap();
         assert!(txn.claim(&run).unwrap());
         assert!(
             matches!(txn.change(change), WindowsPathResult::Undone(_)),
@@ -438,7 +438,7 @@ fn native_receipt_restart_uses_intent_after_interrupted_applied() {
             key: Key(raw),
             store: StateStore::open(&user).unwrap(),
         };
-        assert!(later.store.ledger.active.is_empty());
+        assert!(later.store.journal.ledger.active.is_empty());
         assert!(later.claim("later").unwrap());
         assert!(matches!(
             later.change(Change {
@@ -492,7 +492,7 @@ fn native_receipt_capacity_preserves_exact_undo_across_reopen() {
                 generation: generation.clone(),
             },
         );
-        let initial = MAX_RECEIPTS - if legacy { 3 } else { 6 };
+        let initial = if legacy { 2045 } else { 2046 };
         for ordinal in 2..=initial {
             fixture_event(
                 &user,
@@ -537,7 +537,7 @@ fn native_receipt_capacity_preserves_exact_undo_across_reopen() {
             fs::write(
                 local
                     .join("cys-path-repair")
-                    .join(format!("{MAX_RECEIPTS:06}.json")),
+                    .join(format!("{:06}.json", 2048)),
                 b"{\"schema\":1,",
             )
             .unwrap();
@@ -565,7 +565,8 @@ fn native_receipt_capacity_preserves_exact_undo_across_reopen() {
         };
         if !legacy {
             let mut txn = reopen();
-            txn.admit_repair(&generation, false).unwrap();
+            txn.prepare_new().unwrap();
+            assert_eq!(txn.store.journal.tail_count(), 0);
             assert!(txn.claim(&change.run).unwrap());
             assert!(matches!(
                 txn.change(change),
@@ -573,28 +574,24 @@ fn native_receipt_capacity_preserves_exact_undo_across_reopen() {
             ));
         }
         let mut txn = reopen();
-        assert!(txn.store.ledger.pending.is_some() == legacy);
+        assert!(txn.store.journal.ledger.pending.is_some() == legacy);
         txn.recover().unwrap();
-        let sequence = txn.store.sequence;
-        assert_eq!(
-            sequence,
-            if legacy {
-                MAX_RECEIPTS + 1
-            } else {
-                MAX_RECEIPTS - 3
-            }
-        );
-        assert!(txn.admit_repair(&generation, false).is_err());
-        assert_eq!(txn.store.sequence, sequence);
+        let sequence = txn.store.journal.sequence;
+        assert_eq!(sequence, 2049);
         assert_eq!(txn.key.read().unwrap(), after);
+        let installed_upgrade = "b".repeat(64);
         assert!(matches!(
-            txn.undo(&generation),
+            txn.undo(&installed_upgrade),
             WindowsPathResult::Undone(_)
         ));
+        assert_eq!(
+            txn.store.journal.ledger.generation.as_deref(),
+            Some(installed_upgrade.as_str())
+        );
         assert_eq!(txn.key.read().unwrap(), before);
         drop(txn);
         let mut txn = reopen();
-        assert_eq!(txn.store.sequence, sequence + 3);
+        assert_eq!(txn.store.journal.sequence, sequence + 4);
         assert!(matches!(txn.undo(&generation), WindowsPathResult::Quiet));
         assert_eq!(txn.key.read().unwrap(), before);
         drop(txn);

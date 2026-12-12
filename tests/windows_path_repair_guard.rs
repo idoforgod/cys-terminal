@@ -127,7 +127,7 @@ fn windows_path_repair_harness_declares_template_uninstall_mode() {
 fn windows_path_repair_receipt_publishes_only_verified_complete_files() {
     let store = include_str!("../src/windows_path_repair/native/store.rs");
     let record = store
-        .split_once("fn record(&mut self, event: Event)")
+        .split_once("fn publish(&mut self, dir: &str, name: &str, body: &str)")
         .unwrap()
         .1;
     assert!(
