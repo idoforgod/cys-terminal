@@ -361,6 +361,30 @@ fn write_fixture_receipt(user: &User, path: &Path, bytes: &[u8]) {
 }
 
 #[test]
+fn native_receipt_stage_exceeds_max_path_under_a_shorter_directory() {
+    let (mut user, local) = receipt_profile();
+    let used = local.as_os_str().encode_wide().count() + 2 + "cys-path-repair".len();
+    assert!(used < 239, "the disposable profile must start with a short path");
+    user.local = local.join("p".repeat(239 - used));
+    fs::create_dir(&user.local).unwrap();
+    let root = user.local.join("cys-path-repair");
+    assert!(root.as_os_str().encode_wide().count() < 248);
+    let staged = root.join("000001.json.0123456789abcdef.tmp");
+    assert!(staged.as_os_str().encode_wide().count() > 260);
+
+    let mut store = StateStore::open(&user).unwrap();
+    write_fixture_receipt(&user, &staged, b"left over from an interrupted stage");
+    store.record(Event::Claim { run: "long-stage".into() }).unwrap();
+    drop(store);
+
+    let reopened = StateStore::open(&user).unwrap();
+    assert!(reopened.claimed("long-stage").unwrap());
+    assert_eq!(fs::read(&staged).unwrap(), b"left over from an interrupted stage");
+    drop(reopened);
+    fs::remove_dir_all(local).unwrap();
+}
+
+#[test]
 fn native_receipt_restart_uses_intent_after_interrupted_applied() {
     for (tag, final_junk, temp) in [
         ("before-write", None, Some(&b""[..])),
