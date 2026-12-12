@@ -1,9 +1,11 @@
 use super::super::compaction::{Identity, Journal, ReceiptFiles, COMPACT_AT};
+use super::super::win32_path::extended_win32_path;
 use super::*;
 use std::collections::hash_map::RandomState;
 use std::fs::OpenOptions;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{Read, Write};
+use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 
 use windows_sys::Win32::Foundation::{
@@ -119,8 +121,9 @@ fn private_descriptor(sid: &str, ace_flags: &str) -> io::Result<LocalAllocation>
 }
 
 fn private_directory(name: &Path, sid: &str) -> io::Result<()> {
+    let name = extended_win32_path(&name.as_os_str().encode_wide().collect::<Vec<_>>())?;
     let security = private_descriptor(sid, "OICI")?;
-    if unsafe { CreateDirectoryW(wide(name).as_ptr(), &security.security_attributes()) } == 0 {
+    if unsafe { CreateDirectoryW(name.as_ptr(), &security.security_attributes()) } == 0 {
         let failure = io::Error::last_os_error();
         if failure.raw_os_error() != Some(ERROR_ALREADY_EXISTS as i32) {
             return Err(failure);
@@ -138,10 +141,11 @@ pub(super) fn private_file(
     // A token can default new files to a group owner even under a user-owned
     // directory. Set the user owner at creation and verify the actual handle
     // on every open. Windows ignores the descriptor for an existing file.
+    let name = extended_win32_path(&name.as_os_str().encode_wide().collect::<Vec<_>>())?;
     let security = private_descriptor(sid, "")?;
     let raw = unsafe {
         CreateFileW(
-            wide(name).as_ptr(),
+            name.as_ptr(),
             GENERIC_READ | GENERIC_WRITE,
             share,
             &security.security_attributes(),
@@ -254,7 +258,9 @@ impl Disk {
         staged: &str,
         final_name: &str,
     ) -> io::Result<()> {
-        crate::pack::beneath_move_no_replace(parent, staged, final_name)?;
+        let parent = extended_win32_path(&parent.as_os_str().encode_wide().collect::<Vec<_>>())?;
+        let parent = PathBuf::from(std::ffi::OsString::from_wide(&parent[..parent.len() - 1]));
+        crate::pack::beneath_move_no_replace(&parent, staged, final_name)?;
         let held = pins
             .last()
             .or_else(|| self._directories.last())

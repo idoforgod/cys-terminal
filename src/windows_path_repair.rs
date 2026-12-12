@@ -383,6 +383,9 @@ fn receipt_event(text: &str, sid: &str) -> io::Result<Option<Event>> {
 
 mod compaction;
 
+#[cfg(any(windows, test))]
+mod win32_path;
+
 #[cfg(windows)]
 mod native;
 #[cfg(windows)]
