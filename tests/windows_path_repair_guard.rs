@@ -163,7 +163,7 @@ fn windows_path_repair_rejects_capacity_before_claim_or_binding() {
         .split_once("pub fn finish_guided(")
         .unwrap()
         .1
-        .split_once("impl Transaction")
+        .split_once("pub fn undo(")
         .unwrap()
         .0;
     assert!(
