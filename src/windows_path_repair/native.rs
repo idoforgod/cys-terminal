@@ -918,43 +918,56 @@ pub fn finish_guided(
         return refused("The per-user Cys installation could not be verified.");
     };
     let run_id = format!("guided:{}", run.run_id);
-    let result = (|| {
-        let Ok(mut txn) = Transaction::open(&user, installation) else {
-            return refused("The Windows PATH or private repair state could not be opened safely.");
-        };
-        if let Err(outcome) = txn.recover() {
-            return outcome;
+    let Ok(mut txn) = Transaction::open(&user, installation) else {
+        return refused("The Windows PATH or private repair state could not be opened safely.");
+    };
+    notified(finish_guided_transaction(
+        &mut txn,
+        &user,
+        &before.image,
+        &run_id,
+        &targets,
+    ))
+}
+
+fn finish_guided_transaction(
+    txn: &mut Transaction,
+    user: &User,
+    before: &Image,
+    run: &str,
+    targets: &[PathBuf],
+) -> WindowsPathResult {
+    if let Err(outcome) = txn.recover() {
+        return outcome;
+    }
+    let after = match txn.key.read() {
+        Ok(image) => image,
+        Err(_) => return refused("The PATH after the vendor install could not be read."),
+    };
+    let correction = match plan_type_correction(before, &after) {
+        Ok(correction) => correction,
+        Err(problem) => return problem.notice(),
+    };
+    let corrected = if let Some(fixed) = correction {
+        match txn.restore_kind(run, after, fixed) {
+            Ok(backup) => Some(backup),
+            Err(outcome) => return outcome,
         }
-        let after = match txn.key.read() {
-            Ok(image) => image,
-            Err(_) => return refused("The PATH after the vendor install could not be read."),
-        };
-        let correction = match plan_type_correction(&before.image, &after) {
-            Ok(correction) => correction,
-            Err(problem) => return problem.notice(),
-        };
-        let corrected = if let Some(fixed) = correction {
-            match txn.restore_kind(&run_id, after, fixed) {
-                Ok(backup) => Some(backup),
-                Err(outcome) => return outcome,
-            }
-        } else {
-            None
-        };
-        let result = match txn.bind() {
-            Ok(()) => txn.append(&user, &run_id, &targets),
-            Err(outcome) => outcome,
-        };
-        let result = txn.finish(result);
-        match corrected {
-            Some(backup) => WindowsPathResult::Corrected {
-                backup,
-                append: Box::new(result),
-            },
-            None => result,
-        }
-    })();
-    notified(result)
+    } else {
+        None
+    };
+    let result = match txn.bind() {
+        Ok(()) => txn.append(user, run, targets),
+        Err(outcome) => outcome,
+    };
+    let result = txn.finish(result);
+    match corrected {
+        Some(backup) => WindowsPathResult::Corrected {
+            backup,
+            append: Box::new(result),
+        },
+        None => result,
+    }
 }
 
 pub fn undo() -> WindowsPathResult {

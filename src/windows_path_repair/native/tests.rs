@@ -667,6 +667,10 @@ fn native_superseded_unrecorded_installation_cannot_rebind_or_undo() {
     let b = fixture_installation(&user, b"installed B before its callback");
     {
         let mut b_authorized = fixture_transaction(&user, &fixture, b.clone());
+        {
+            let _held = b_authorized.installation.verify_locked().unwrap();
+            assert!(fs::write(&b.verified.executable, b"cannot replace while pinned").is_err());
+        }
         let sequence = b_authorized.store.journal.sequence;
         let undo = b_authorized
             .store
@@ -717,11 +721,12 @@ fn native_guided_kind_restoration_restores_exact_undo() {
     flipped.kind = SZ;
     let flipped = Some(flipped);
     fixture.key.write(&flipped).unwrap();
-    let fixed = plan_type_correction(&append.after, &flipped)
-        .unwrap()
-        .unwrap();
     let mut guided = fixture_transaction(&user, &fixture, installation.clone());
-    guided.restore_kind("guided:flip", flipped, fixed).unwrap();
+    let result = finish_guided_transaction(&mut guided, &user, &append.after, "guided:flip", &[]);
+    assert!(matches!(
+        result, WindowsPathResult::Corrected { append, .. }
+            if matches!(*append, WindowsPathResult::Quiet)
+    ));
     assert_eq!(guided.key.read().unwrap(), append.after);
     drop(guided);
 
