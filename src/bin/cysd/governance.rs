@@ -21561,6 +21561,7 @@ mod tests {
                 assert_eq!(emptydraft_resets(&daemon), usize::from(expect_reset));
             });
             let expect_allow = cfg!(target_os = "macos");
+            assert_eq!(super::draft_gate(&daemon, &s, DirectSendKind::Text).is_none(), expect_allow);
             assert_eq!(super::draft_gate(&daemon, &s, DirectSendKind::CancelKey).is_none(), expect_allow);
             assert_eq!(super::draft_gate_cycle_clear(&daemon, &s).is_none(), expect_allow);
             if queued {
@@ -21600,8 +21601,9 @@ mod tests {
                 assert!(count > 0, "{label}");
                 assert_eq!(emptydraft_two_ticks(&daemon, &s), count, "{label}");
                 assert_eq!(emptydraft_resets(&daemon), 0, "{label}");
+                assert!(matches!(super::draft_gate(&daemon, &s, DirectSendKind::Text),
+                                 Some(DraftGateDenied::PendingInput { bytes }) if bytes == count), "{label}");
                 for kind in [
-                    DirectSendKind::Text,
                     DirectSendKind::SubmitKey,
                     DirectSendKind::ClearFirst,
                     DirectSendKind::CancelKey,
@@ -21613,6 +21615,45 @@ mod tests {
                 assert_eq!(after["text"], before["text"]);
                 assert_eq!(after["composer"]["input_gen"], before["composer"]["input_gen"]);
             });
+        }
+    }
+
+    #[test]
+    fn a3821_changed_frame_and_replaced_input_identity_never_reconcile() {
+        let _guard = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let pack = empty_pack_dir("a3821-race");
+        let _env = QueueEnvGuard::set(&[("CYS_PACK_DIR", pack.to_str().unwrap()), ("CYS_QUEUE_QUIET_SECS", "1")]);
+        for change in ["frame", "input generation", "agent epoch"] {
+            let (daemon, s) = wp5_seat("a3821-race", "codex");
+            let marker = "›";
+            let stale = crate::state::test_until_no_pty_output(&s, change, || {
+                s.clear_pending_input();
+                s.pending_queue.lock().unwrap().clear();
+                a3821_paint(&s, &a3821_dim(), "");
+                s.apply_pending_input(b"\x1b[D", InputOrigin::Human);
+                quiet_since(&s, 10);
+                let stale = super::observe_prompt(&s, &[marker.to_string()]);
+                assert!(!super::maybe_reset_stale_pending_input(
+                    &daemon, &s, &stale, 1, marker, Some(A3821_PLACEHOLDER)
+                ));
+                stale
+            });
+            if let Some(stamp) = s.pending_input_stale.lock().unwrap().as_mut() {
+                stamp.2 -= std::time::Duration::from_secs(10);
+            }
+            match change {
+                "frame" => { s.output_gen.fetch_add(2, AtomicOrdering::AcqRel); }
+                "input generation" => s.set_pending_input(3),
+                "agent epoch" => s.bump_agent_epoch(),
+                _ => unreachable!(),
+            }
+            let writes = s.inject_track.wrote();
+            assert!(!super::maybe_reset_stale_pending_input(
+                &daemon, &s, &stale, 1, marker, Some(A3821_PLACEHOLDER)
+            ));
+            assert_eq!(s.pending_input_bytes.load(AtomicOrdering::Relaxed), 3, "{change}");
+            assert_eq!(s.pending_input.lock().unwrap().human, 3, "{change}");
+            assert_eq!(s.inject_track.wrote(), writes, "{change}");
         }
     }
 
