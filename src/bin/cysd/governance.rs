@@ -7809,6 +7809,9 @@ pub(crate) struct PendingInputState {
     pub count: u64,
     /// 그중 **사람 경로**(surface.send_text human=true ∧ !machine_origin · GUI term.onData)로 들어온 바이트.
     pub human: u64,
+    /// The current count consists solely of measured Codex navigation events.
+    /// Other input and other input generations cannot inherit this proof.
+    pub codex_navigation: Option<CodexNavigationProof>,
     /// 괄호붙여넣기 봉투 안(ESC[200~ 뒤 · ESC[201~ 전).
     pub in_paste: bool,
     /// OPEN 을 본 시각(미종결 봉투 해제 TTL 의 기준).
@@ -7835,6 +7838,23 @@ pub(crate) struct PendingInputState {
     /// 틱은 이 표식이 서 있는 좌석의 지금 전경 그룹이 면제 당시 그룹이 아닌 것을 커널에 물어 보면 계수를 1 로 되돌린다(감산이 아니라 가산 정정 · [`esc_recount_due`]).
     /// 원자 미러는 `Surface::esc_exempt_pgid`(unix · 진실은 이 필드).
     pub esc_exempt_pgid: i32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CodexNavigationProof {
+    pub input_gen: u64,
+    pub agent_epoch: u64,
+    pub conversation_epoch: u64,
+}
+
+impl CodexNavigationProof {
+    pub(crate) fn current(s: &crate::state::Surface) -> Self {
+        Self {
+            input_gen: s.input_gen.load(Ordering::Acquire),
+            agent_epoch: s.agent_epoch.load(Ordering::Acquire),
+            conversation_epoch: s.conversation_epoch.load(Ordering::Acquire),
+        }
+    }
 }
 
 /// ★(0.14.43 · R1F-IN ⓐ) [`PendingInputState::esc_exempt_pgid`] 의 **임시 값** — 스텝 함수가 "이번 청크에서 사람의 단독 Esc 를 V3 로 면제했다"고 알리는 표지다(전경 그룹 번호는 호출자가 채운다).
@@ -14531,6 +14551,86 @@ fn reset_stale_count_on_idle_seat(
     maybe_reset_stale_pending_input(daemon, s, &obs, quiet, &obs.marker, placeholder.as_deref());
 }
 
+const MEASURED_CODEX_PLACEHOLDER: &str = "Ask Codex to do anything";
+const MEASURED_CODEX_MARKER: &str = "›";
+
+/// Only whole navigation keys from the measured interactive Codex run.
+/// History/selection and mixed or split terminal input stay unclassified.
+pub(crate) fn codex_navigation_key(chunk: &[u8]) -> bool {
+    matches!(chunk, b"\x1b[D" | b"\x1b[C" | b"\x1b[H" | b"\x1b[F")
+}
+
+fn codex_placeholder_configured(s: &crate::state::Surface) -> bool {
+    if !cfg!(target_os = "macos")
+        || s.exited.load(Ordering::Relaxed)
+        || s.agent_exit_notified.load(Ordering::Relaxed)
+        || !s.agent_meta.lock().ok().is_some_and(|meta| {
+            meta.as_ref().is_some_and(|(agent, _)| agent == "codex")
+        })
+    {
+        return false;
+    }
+    let (disk, embedded) = load_adapter_defs();
+    merged_composer_placeholder(&disk, &embedded, "codex").as_deref() == Some(MEASURED_CODEX_PLACEHOLDER)
+        && merged_prompt_marker(&disk, &embedded, "codex")
+            .is_some_and(|markers| markers.iter().any(|marker| marker == MEASURED_CODEX_MARKER))
+}
+
+/// Hold the actual boxed composer frame. Codex emits SGR 2 on the first
+/// placeholder glyph too; Claude's inverse-cursor exception cannot prove it.
+fn lock_codex_placeholder(
+    s: &crate::state::Surface,
+    output_gen: u64,
+) -> Option<std::sync::MutexGuard<'_, vt100::Parser>> {
+    if output_gen % 2 != 0 {
+        return None;
+    }
+    let parser = s.parser.lock().ok()?;
+    let screen = parser.screen();
+    let (row, col) = screen.cursor_position();
+    let (rows, cols) = screen.size();
+    let text_end = col.checked_add(MEASURED_CODEX_PLACEHOLDER.len() as u16)?;
+    if col != 2
+        || row == 0
+        || row + 1 >= rows
+        || text_end >= cols
+        || !screen.cell(row, 0).is_some_and(|cell| cell.contents() == MEASURED_CODEX_MARKER)
+        || !screen.cell(row, 1).is_some_and(|cell| cell.contents().trim().is_empty())
+        || !screen.contents_between(row, text_end, row, cols).trim().is_empty()
+    {
+        return None;
+    }
+    for border in [row - 1, row + 1] {
+        if !(0..cols).all(|column| screen.cell(border, column).is_some_and(|c| c.contents() == "─")) {
+            return None;
+        }
+    }
+    for (offset, character) in MEASURED_CODEX_PLACEHOLDER.chars().enumerate() {
+        if !screen.cell(row, col + offset as u16)
+            .is_some_and(|c| c.dim() && c.contents().chars().eq([character]))
+        {
+            return None;
+        }
+    }
+    (s.output_gen.load(Ordering::Acquire) == output_gen).then_some(parser)
+}
+
+pub(crate) fn codex_navigation_anchor(s: &crate::state::Surface) -> bool {
+    codex_placeholder_configured(s)
+        && lock_codex_placeholder(s, s.output_gen.load(Ordering::Acquire)).is_some()
+}
+
+fn codex_navigation_proven(s: &crate::state::Surface, pending: u64) -> bool {
+    let Ok(state) = s.pending_input.lock() else {
+        return false;
+    };
+    state.count == pending
+        && state.human == pending
+        && !state.in_paste
+        && state.tail.is_empty()
+        && state.codex_navigation == Some(CodexNavigationProof::current(s))
+}
+
 /// ★(0.14.31 · WP-5 B-2②) stale `pending_input_bytes` 리셋 — 조건 전부 AND:
 ///   · 계수 > 0 ∧ 커서행에 마커가 있고 커서 앞이 공백뿐(화면상 빈 입력줄) ∧ 출력 정적 ≥ quiet
 ///     ∧ 선택기 행·작업 중 어휘·전경 모달 없음
@@ -14566,7 +14666,14 @@ fn maybe_reset_stale_pending_input(
     //   stale count now lets the count reset (it held delivery forever); a Home-moved or continuation draft still blocks the
     //   reset. Unmeasured seats keep the pin expression below. Fail direction: only the all-dim row qualifies; no dim reading
     //   is a draft.
-    let screen_empty = match composer_reads_empty(s, obs, placeholder) {
+    let codex_navigation = pending > 0
+        && placeholder == Some(MEASURED_CODEX_PLACEHOLDER)
+        && marker == MEASURED_CODEX_MARKER
+        && obs.frame_consistent()
+        && codex_navigation_proven(s, pending)
+        && codex_placeholder_configured(s)
+        && lock_codex_placeholder(s, obs.output_gen).is_some();
+    let screen_empty = codex_navigation || match composer_reads_empty(s, obs, placeholder) {
         Some(reading) => reading == Some(true),
         None => {
             obs.line
@@ -14609,6 +14716,24 @@ fn maybe_reset_stale_pending_input(
     drop(slot);
     {
         let _gate = s.input_gate.lock().unwrap();
+        let _codex_frame = if codex_navigation {
+            if !codex_navigation_proven(s, pending)
+                || !codex_placeholder_configured(s)
+                || approval_or_gate_pending(daemon, s.id)
+                || quiesce_hold_active(
+                    quiescing_since_and_age(daemon, s).map(|(_, age)| age),
+                    queue_quiesce_hold_secs(),
+                )
+            {
+                return false;
+            }
+            let Some(frame) = lock_codex_placeholder(s, obs.output_gen) else {
+                return false;
+            };
+            Some(frame)
+        } else {
+            None
+        };
         // ★(리뷰 R5 · codex major) **상태 변경 시점에도** 관측의 유효성을 재확인한다 — 입력 세대·
         //   바이트 수만 보면 "일관된 빈 화면을 본 뒤 reader 가 실제 초안·선택기를 그렸는데 입력
         //   세대는 그대로" 인 인터리빙에서 낡은 관측으로 계수를 0 으로 만든다.
