@@ -156,11 +156,27 @@ enum WriteResult {
     Verified,
     Drift,
     Unreadable,
+    Unauthorized,
     Unchanged,
     Unknown,
 }
 
+#[cfg(test)]
 fn compare_write(registry: &mut impl Registry, expected: &Image, desired: &Image) -> WriteResult {
+    compare_authorized_write(registry, expected, desired, || Ok(()))
+}
+
+fn compare_authorized_write<H>(
+    registry: &mut impl Registry,
+    expected: &Image,
+    desired: &Image,
+    authorize: impl FnOnce() -> io::Result<H>,
+) -> WriteResult {
+    // Pin the authorization first. Keep the final raw query immediately
+    // adjacent to the setter and hold the pin through the readback.
+    let Ok(_authority) = authorize() else {
+        return WriteResult::Unauthorized;
+    };
     match registry.read() {
         Ok(current) if current == *expected => {}
         Ok(_) => return WriteResult::Drift,

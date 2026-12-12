@@ -158,7 +158,7 @@ fn windows_path_repair_upgrade_rebind_is_independent_of_new_mutation_admission()
         "ordinal 2042 still refuses the verified upgrade before rebinding"
     );
     assert!(
-        undo.contains("self.bind(generation)"),
+        undo.contains("self.bind()"),
         "installed undo cannot finish a verified upgrade interrupted before its callback"
     );
 }

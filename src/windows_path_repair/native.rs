@@ -346,13 +346,23 @@ impl Problem {
 struct Transaction {
     key: Key,
     store: StateStore,
+    installation: Installation,
 }
 
 impl Transaction {
-    fn open(user: &User) -> io::Result<Self> {
+    fn open(user: &User, installation: Installation) -> io::Result<Self> {
+        if installation.sid != user.sid || installation.local != user.local {
+            return Err(error(
+                "the installation proof belongs to a different profile",
+            ));
+        }
         let key = Key::environment(true)?;
         let store = StateStore::open(user)?;
-        Ok(Self { key, store })
+        Ok(Self {
+            key,
+            store,
+            installation,
+        })
     }
 
     fn recover(&mut self) -> Result<(), WindowsPathResult> {
@@ -376,7 +386,11 @@ impl Transaction {
             .map_err(|_| WindowsPathResult::Unknown(backup))
     }
 
-    fn bind(&mut self, generation: &str) -> Result<(), WindowsPathResult> {
+    fn bind(&mut self) -> Result<(), WindowsPathResult> {
+        let Ok(_current) = self.installation.verify_locked() else {
+            return Err(installation_changed());
+        };
+        let generation = self.installation.verified.generation.as_str();
         let binding = match self.store.journal.ledger.generation.as_deref() {
             Some(current) if current == generation => return Ok(()),
             Some(current) => {
@@ -447,7 +461,11 @@ impl Transaction {
             return refused("Cys could not save and verify the PATH backup.");
         }
         let backup = self.store.latest_backup();
-        let observed = compare_write(&mut self.key, &change.before, &change.after);
+        let installation = &self.installation;
+        let observed =
+            compare_authorized_write(&mut self.key, &change.before, &change.after, || {
+                installation.verify_locked()
+            });
         if observed == WriteResult::Unknown {
             return WindowsPathResult::Unknown(backup);
         }
@@ -479,6 +497,7 @@ impl Transaction {
                 Operation::CorrectKind => WindowsPathResult::Quiet,
             },
             WriteResult::Drift => WindowsPathResult::Conflict,
+            WriteResult::Unauthorized => installation_changed(),
             WriteResult::Unreadable | WriteResult::Unchanged => {
                 refused("Cys could not safely update the registry.")
             }
@@ -546,15 +565,18 @@ impl Transaction {
         }
     }
 
-    fn undo(&mut self, generation: &str) -> WindowsPathResult {
+    fn undo(&mut self) -> WindowsPathResult {
         if let Err(outcome) = self.recover() {
             return outcome;
         }
-        let run = format!("undo:{generation}:{}", self.store.journal.sequence);
+        let run = format!(
+            "undo:{}:{}",
+            self.installation.verified.generation, self.store.journal.sequence
+        );
         let Some(change) = self.store.journal.ledger.undo_change(run.clone()) else {
             return WindowsPathResult::Quiet;
         };
-        if let Err(outcome) = self.bind(generation) {
+        if let Err(outcome) = self.bind() {
             return outcome;
         }
         match self.key.read() {
@@ -682,11 +704,13 @@ fn notified(result: WindowsPathResult) -> WindowsPathResult {
     }
 }
 
-fn repair(user: &User, generation: &str, run: &str, targets: &[PathBuf]) -> WindowsPathResult {
-    match Transaction::open(user) {
+fn repair(user: &User, installation: Installation) -> WindowsPathResult {
+    let run = format!("install:{}", installation.verified.generation);
+    let executable = installation.verified.executable.clone();
+    match Transaction::open(user, installation) {
         Ok(mut txn) => {
-            let result = match txn.recover().and_then(|()| txn.bind(generation)) {
-                Ok(()) => txn.append(user, run, targets),
+            let result = match txn.recover().and_then(|()| txn.bind()) {
+                Ok(()) => txn.append(user, &run, &[executable]),
                 Err(outcome) => outcome,
             };
             txn.finish(result)
@@ -695,43 +719,116 @@ fn repair(user: &User, generation: &str, run: &str, targets: &[PathBuf]) -> Wind
     }
 }
 
-fn installed_cys(user: &User, caller: &str) -> io::Result<(PathBuf, String)> {
-    let exe = std::env::current_exe()?;
-    let install = user.local.join("cys");
-    let expected = install.join("cys.exe");
-    let _directories = store::hold_directories(&install)?;
-    let _current = input_file(&exe)?;
-    let mut file = input_file(&expected)?;
-    if exe.canonicalize()? != install.join(caller).canonicalize()? {
-        return Err(error(
-            "the installed Cys command is not in the verified per-user installation",
-        ));
+#[derive(Clone, PartialEq, Eq)]
+struct InstallationIdentity {
+    root: PathBuf,
+    executable: PathBuf,
+    caller: PathBuf,
+    caller_digest: String,
+    generation: String,
+}
+
+// The initial observation is data, not write authority. Each time it grants
+// authority, the transaction must hold both the receipt lock and fresh pins.
+#[derive(Clone)]
+struct Installation {
+    local: PathBuf,
+    sid: String,
+    caller_name: &'static str,
+    process: PathBuf,
+    verified: InstallationIdentity,
+}
+
+struct InstalledPin {
+    identity: InstallationIdentity,
+    _directories: Vec<File>,
+    _caller: File,
+    _executable: File,
+    _marker: File,
+}
+
+impl Installation {
+    fn capture(user: &User, caller_name: &'static str, process: PathBuf) -> io::Result<Self> {
+        let initial = Self::probe(&user.local, caller_name, &process)?;
+        Ok(Self {
+            local: user.local.clone(),
+            sid: user.sid.clone(),
+            caller_name,
+            process,
+            verified: initial.identity,
+        })
     }
-    let marker = store::read_text(
-        input_file(&expected.with_file_name("cys-installed-version.txt"))?,
-        128,
-    )?;
-    if marker.trim() != env!("CARGO_PKG_VERSION") {
-        return Err(error("the installed Cys version could not be verified"));
+
+    fn probe(local: &Path, name: &str, process: &Path) -> io::Result<InstalledPin> {
+        let install = local.join("cys");
+        let expected = install.join("cys.exe");
+        // The held files deny writes and deletes; the ancestor handles deny
+        // renaming the directory while the observed installation is used.
+        let directories = store::hold_directories(&install)?;
+        let mut caller = input_file(process)?;
+        let mut executable = input_file(&expected)?;
+        let current = process.canonicalize()?;
+        if current != install.join(name).canonicalize()? {
+            return Err(error(
+                "the Cys caller is outside the verified per-user installation",
+            ));
+        }
+        let marker = input_file(&expected.with_file_name("cys-installed-version.txt"))?;
+        if store::read_text(marker.try_clone()?, 128)?.trim() != env!("CARGO_PKG_VERSION") {
+            return Err(error("the installed Cys version could not be verified"));
+        }
+        let generation = file_digest(&mut executable)?;
+        let caller_digest = if name == "cys.exe" {
+            generation.clone()
+        } else {
+            file_digest(&mut caller)?
+        };
+        Ok(InstalledPin {
+            identity: InstallationIdentity {
+                root: install.canonicalize()?,
+                executable: expected.canonicalize()?,
+                caller: current,
+                caller_digest,
+                generation,
+            },
+            _directories: directories,
+            _caller: caller,
+            _executable: executable,
+            _marker: marker,
+        })
     }
+
+    fn verify_locked(&self) -> io::Result<InstalledPin> {
+        let current = Self::probe(&self.local, self.caller_name, &self.process)?;
+        if current.identity != self.verified {
+            return Err(error("the installed Cys identity changed"));
+        }
+        Ok(current)
+    }
+}
+
+fn file_digest(file: &mut File) -> io::Result<String> {
     let mut hasher = Sha256::new();
-    io::copy(&mut file, &mut hasher)?;
-    Ok((expected, format!("{:x}", hasher.finalize())))
+    io::copy(file, &mut hasher)?;
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+fn installation_changed() -> WindowsPathResult {
+    refused("The Cys installation changed or could not be verified. Try again from the currently installed Cys.")
+}
+
+fn installed_cys(user: &User, caller: &'static str) -> io::Result<Installation> {
+    Installation::capture(user, caller, std::env::current_exe()?)
 }
 
 pub fn install() -> WindowsPathResult {
     let Ok(user) = User::current() else {
         return refused("The per-user Windows profile could not be verified.");
     };
-    let Ok((exe, generation)) = installed_cys(&user, "cys.exe") else {
+    let Ok(installation) = installed_cys(&user, "cys.exe") else {
         return refused("The per-user Cys installation could not be verified.");
     };
-    notified(repair(
-        &user,
-        &generation,
-        &format!("install:{generation}"),
-        &[exe],
-    ))
+    notified(repair(&user, installation))
 }
 
 pub struct VendorPath {
@@ -774,12 +871,12 @@ pub fn finish_guided(
     let Some(before) = before.filter(|capture| capture.sid == user.sid) else {
         return refused("The PATH before the vendor install could not be verified.");
     };
-    let Ok((_exe, generation)) = installed_cys(&user, "cys-app.exe") else {
+    let Ok(installation) = installed_cys(&user, "cys-app.exe") else {
         return refused("The per-user Cys installation could not be verified.");
     };
     let run_id = format!("guided:{}", run.run_id);
     let result = (|| {
-        let Ok(mut txn) = Transaction::open(&user) else {
+        let Ok(mut txn) = Transaction::open(&user, installation) else {
             return refused("The Windows PATH or private repair state could not be opened safely.");
         };
         if let Err(outcome) = txn.recover() {
@@ -793,7 +890,7 @@ pub fn finish_guided(
             Ok(correction) => correction,
             Err(problem) => return problem.notice(),
         };
-        if let Err(outcome) = txn.bind(&generation) {
+        if let Err(outcome) = txn.bind() {
             return outcome;
         }
         let mut corrected = None;
@@ -839,14 +936,14 @@ pub fn undo() -> WindowsPathResult {
     let Ok(user) = User::current() else {
         return refused("The per-user Windows profile could not be verified.");
     };
-    let Ok((_exe, generation)) = installed_cys(&user, "cys.exe") else {
+    let Ok(installation) = installed_cys(&user, "cys.exe") else {
         return refused("The installed Cys command could not be verified.");
     };
     let result = (|| {
-        let Ok(mut txn) = Transaction::open(&user) else {
+        let Ok(mut txn) = Transaction::open(&user, installation) else {
             return refused("The private PATH repair state could not be opened safely.");
         };
-        let result = txn.undo(&generation);
+        let result = txn.undo();
         txn.finish(result)
     })();
     notified(result)

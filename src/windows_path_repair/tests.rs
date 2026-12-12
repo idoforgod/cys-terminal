@@ -349,7 +349,7 @@ fn legacy_partial_completion_preserves_the_pending_preimage() {
 }
 
 #[test]
-fn windows_path_repair_guard_refuses_a_superseded_generation_after_raw_check() {
+fn windows_path_repair_guard_refuses_a_superseded_generation_at_checked_write() {
     let current = Some(raw(EXPAND_SZ, "old;C:\\Cys"));
     let mut registry = Fixture::new(current.clone());
     let retired = compare_authorized_write(&mut registry, &current, &None, || {
