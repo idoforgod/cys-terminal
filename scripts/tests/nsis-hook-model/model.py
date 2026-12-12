@@ -106,7 +106,7 @@ EXPECTED_MACROS = {
 # sha256 over the sorted census the mirrors depend on: anchors/tokens + the
 # normalized BODY hashes of the modeled macros/callbacks + POSTINSTALL order
 # (see hook_guard)
-GUARD_PIN = "a0f620836f70fb30e6a2065f6b7afb9d74f3247562d470df37c95085572cc5be"
+GUARD_PIN = "e0451d4035d4cf640e031dccb5e7b886fa514aeb1ad18f88be9fb413ebfb3819"
 
 
 def hook_path():
@@ -272,6 +272,8 @@ class Run:
         self.torn_tpl = set()    # canonicals torn by an interrupted template write
         self.failfile = False
         self.marker = False
+        self.path_repair = None
+        self.error_flag = False
         self.exit = None         # 0|3|4|"cancel"|"kill"
         self.events = []
 
@@ -694,6 +696,12 @@ def postinstall(run):
         return
     run.failfile = False                       # success deletes the failure file
     run.marker = True                          # version marker only after all gates
+    # cys_post_nomarker: nsExec::ExecToLog + Pop discards all child
+    # statuses. A launch error can set the NSIS flag; ClearErrors resets it.
+    status = run.fault_variant("optional-path-repair", 2)
+    run.path_repair = ("ok", "nonzero", "launch-error")[status]
+    run.error_flag = status == 2
+    run.error_flag = False
     run.exit = 0
 
 
@@ -732,6 +740,11 @@ def check(run):
         return any(e["kind"] == "OLD" for e in fam[b].values())
 
     completed = run.exit in (0, 3, 4)
+
+    # PATH is attempted only after verified success, and its outcome never
+    # changes the error flag or the completed installer classification.
+    if completed and ((run.path_repair is not None) != (run.exit == 0) or run.error_flag):
+        raise Violation("the optional PATH repair affected the installer outcome")
 
     # exit classification self-check (frozen §4)
     if completed:
@@ -1012,6 +1025,8 @@ def coverage_of(run):
                and run.files[BINS[j] + ".exe"].get("arrival") == "ld-new"
                for i in range(3) for j in range(i + 1, 3)):
             hit.add("lane:D11-ld-split-exit4")
+    if run.path_repair is not None:
+        hit.add("path-repair:" + run.path_repair)
     hit.add("exit:%s" % run.exit)
     return hit
 
@@ -1030,6 +1045,7 @@ COVERAGE_PINS = (
        "arrival:ld-new", "arrival:ld-prev", "arrival:cb-new", "arrival:cb-prev",
        "arrival:unplace-reseat", "arrival:restore-old", "arrival:txn-fill",
        "arrival:tpl-extract",
+       "path-repair:ok", "path-repair:nonzero", "path-repair:launch-error",
        "exit:0", "exit:3", "exit:4", "exit:cancel", "exit:kill"])
 
 DEFAULT_BUDGETS = (FAULT_BUDGET == 4 and INT_FAULT_CAP == 3

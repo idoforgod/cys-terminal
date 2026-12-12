@@ -18,6 +18,7 @@ Unicode true
 ; ★ 2026-08-29: 이게 없어서 MUI 가 생성하는 .onUserAbort 와의 중복 정의를
 ; 로컬에서 못 잡았고 CI(run 33246693830)까지 갔다. 그 공백을 여기서 메운다.
 !include MUI2.nsh
+!include FileFunc.nsh
 
 ; ── hook include — MUST stay ahead of the template defines below (template parity) ──
 !include "build\nsis-hooks.nsh"
@@ -28,6 +29,9 @@ Unicode true
 !define MAINBINARYNAME "cys-app"
 !define MAINBINARYSRCPATH "build\binaries\cys-app.exe"
 !define UNINSTKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${PRODUCTNAME}"
+
+; Tauri CLI v2.11.4 declares this before expanding PREUNINSTALL.
+Var UpdateMode
 
 Name "${PRODUCTNAME} hook harness"
 OutFile "build\harness-setup.exe"
@@ -62,6 +66,14 @@ Section "Install"
     !insertmacro NSIS_HOOK_POSTINSTALL
   !endif
 SectionEnd
+
+; Match the pinned un.onInit /UPDATE branch used by the real template.
+Function un.onInit
+  ${GetOptions} $CMDLINE "/UPDATE" $UpdateMode
+  ${IfNot} ${Errors}
+    StrCpy $UpdateMode 1
+  ${EndIf}
+FunctionEnd
 
 Section "Uninstall"
   !ifmacrodef NSIS_HOOK_PREUNINSTALL
