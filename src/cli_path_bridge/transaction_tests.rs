@@ -228,3 +228,54 @@ fn interrupted_publication_can_recover_to_the_verified_current_or_prior_entry() 
         }
     }
 }
+
+#[test]
+fn replacing_a_prior_link_checks_the_capture_before_it_can_publish() {
+    let rig = Fixture::new();
+    symlink(&rig.prior, rig.link()).unwrap();
+    let result = apply_with_boundary(&rig.plan(), &rig.state, "generation-1", |point| {
+        if point == Boundary::BeforeCapture {
+            fs::remove_file(rig.link())?;
+            fs::write(rig.link(), b"replacement after planning")?;
+        }
+        Ok(())
+    });
+    assert!(result.is_err());
+    assert_eq!(fs::read(rig.link()).unwrap(), b"replacement after planning");
+}
+
+#[test]
+fn undo_never_discards_a_foreign_link_captured_after_its_old_check() {
+    let rig = Fixture::new();
+    let receipt = apply(&rig.plan(), &rig.state, "generation-1").unwrap();
+    let foreign = rig.root.join("foreign-cys");
+    let result = undo_with_boundary(&rig.state, &receipt, |point| {
+        if point == Boundary::BeforeUndoCapture {
+            fs::remove_file(rig.link())?;
+            symlink(&foreign, rig.link())?;
+        }
+        Ok(())
+    });
+    assert!(result.is_err());
+    assert_eq!(fs::read_link(rig.link()).unwrap(), foreign);
+}
+
+#[test]
+fn interrupted_undo_can_reopen_and_restore_the_original_entry() {
+    let rig = Fixture::new();
+    symlink(&rig.prior, rig.link()).unwrap();
+    let previous = symlink_identity(&rig.link());
+    let receipt = apply(&rig.plan(), &rig.state, "generation-1").unwrap();
+    let interrupted = undo_with_boundary(&rig.state, &receipt, |point| {
+        if point == Boundary::AfterUndoCapture {
+            return Err(io::Error::other("fixture interruption after undo capture"));
+        }
+        Ok(())
+    });
+    assert!(interrupted.is_err());
+    assert_eq!(
+        recover(&rig.state, "generation-1").unwrap(),
+        Outcome::Restored
+    );
+    assert_eq!(symlink_identity(&rig.link()), previous);
+}
