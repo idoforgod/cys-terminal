@@ -42,6 +42,13 @@ enum ReceiptKind {
 }
 
 impl Receipt {
+    pub(super) fn directory(&self) -> PathBuf {
+        match &self.0 {
+            ReceiptKind::Adopted { directory, .. } => directory.clone(),
+            ReceiptKind::Installed(intent) => path_from_bytes(&intent.directory),
+        }
+    }
+
     pub fn origin(&self) -> &'static str {
         match &self.0 {
             ReceiptKind::Adopted { .. } => "adopted_existing",
@@ -123,7 +130,7 @@ fn path_from_bytes(bytes: &[u8]) -> PathBuf {
     PathBuf::from(OsString::from_vec(bytes.to_vec()))
 }
 
-fn private_directory(file: &File) -> io::Result<()> {
+pub(super) fn private_directory(file: &File) -> io::Result<()> {
     let metadata = file.metadata()?;
     if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o777 != 0o700 {
         return Err(refused("PATH repair state must be owned and private"));
@@ -178,7 +185,7 @@ fn open_live(path: &Path, tier: Tier, expected: Identity) -> io::Result<File> {
     Ok(live)
 }
 
-fn open_private_record(parent: &File, name: &CStr) -> io::Result<File> {
+pub(super) fn open_private_record(parent: &File, name: &CStr) -> io::Result<File> {
     let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
     let file = open_at(parent.as_raw_fd(), name, flags)?;
     let metadata = file.metadata()?;
@@ -192,7 +199,7 @@ fn open_private_record(parent: &File, name: &CStr) -> io::Result<File> {
     Ok(file)
 }
 
-fn write_record(parent: &File, name: &CStr, bytes: &[u8]) -> io::Result<()> {
+pub(super) fn write_record(parent: &File, name: &CStr, bytes: &[u8]) -> io::Result<()> {
     let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
     let fd = unsafe {
         libc::openat(
@@ -238,9 +245,12 @@ fn same_record(parent: &File, name: &CStr, intent_directory: &File) -> io::Resul
 }
 
 fn read_intent(slot: &File) -> io::Result<Intent> {
+    read_intent_file(open_private_record(slot, INTENT)?)
+}
+
+fn read_intent_file(file: File) -> io::Result<Intent> {
     let mut bytes = Vec::new();
-    open_private_record(slot, INTENT)?
-        .take(MAX_INTENT_BYTES + 1)
+    file.take(MAX_INTENT_BYTES + 1)
         .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_INTENT_BYTES {
         return Err(refused("PATH repair journal is too large"));
@@ -287,7 +297,7 @@ fn move_exclusive(from: &File, name: &CStr, to: &File, destination: &CStr) -> io
     from.sync_all()
 }
 
-fn link_record(from: &File, name: &CStr, to: &File, destination: &CStr) -> io::Result<()> {
+pub(super) fn link_record(from: &File, name: &CStr, to: &File, destination: &CStr) -> io::Result<()> {
     // flags=0 links the directory entry itself, including a staged symlink.
     if unsafe {
         libc::linkat(
@@ -663,6 +673,50 @@ pub(crate) fn undo_with_boundary(
         ));
     }
     journal.execute_undo(&mut hook)
+}
+
+/// Reopen the operation identified by the installer-owned active record.
+/// A caller cannot select a stale generation or supply a destination here.
+pub fn undo_active(state: &Path) -> io::Result<Outcome> {
+    let root = match open_state(state) {
+        Ok(root) => root,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Outcome::AdoptedUnchanged),
+        Err(error) => return Err(error),
+    };
+    let Some(intent) = active_intent(&root)? else {
+        return Ok(Outcome::AdoptedUnchanged);
+    };
+    let journal = Journal::reopen(state, &root, &intent.generation)?;
+    journal.require_active()?;
+    if journal.intent != intent || !marker(&journal.slot, APPLIED)? {
+        return Err(refused("PATH repair has an incomplete operation; recover it before undo"));
+    }
+    journal.execute_undo(&mut |_| Ok(()))
+}
+
+fn active_intent(root: &File) -> io::Result<Option<Intent>> {
+    match open_private_record(root, ACTIVE) {
+        Ok(file) => read_intent_file(file).map(Some),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+pub(super) fn managed_command(state: &Path) -> io::Result<Option<PathBuf>> {
+    let root = match open_state(state) {
+        Ok(root) => root,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let Some(intent) = active_intent(&root)? else { return Ok(None); };
+    let journal = Journal::reopen(state, &root, &intent.generation)?;
+    journal.require_active()?;
+    Ok(Some(path_from_bytes(&journal.intent.directory).join("cys")))
+}
+
+pub(super) fn current_generation(state: &Path) -> io::Result<Option<String>> {
+    let root = open_state(state)?;
+    active_intent(&root).map(|intent| intent.map(|intent| intent.generation))
 }
 
 pub fn recover(state: &Path, generation: &str) -> io::Result<Outcome> {

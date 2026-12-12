@@ -31,6 +31,8 @@ set -euo pipefail
 
 SRC="${1:?SRC (source cys.app) 필요}"
 DEST="${2:?DEST (destination cys.app path) 필요}"
+MODE="${3:-install}"
+case "$MODE" in install|path-repair) ;; *) exit 2 ;; esac
 SRC="${SRC%/}"; DEST="${DEST%/}"
 
 # 자기와 같은 디렉터리(=서명된 번들 내부 Contents/Resources)에서 정본 래퍼를 찾는다.
@@ -54,6 +56,17 @@ SRC_TEAM="$(/usr/bin/codesign -dv --verbose=4 "$SRC" 2>&1 | /usr/bin/sed -n 's/^
 # ③ Apple 공증 수용 — 이 빌드가 공증됐는가(Gatekeeper 수용 · 스테이플 티켓으로 오프라인 판정).
 /usr/sbin/spctl --assess --type execute "$SRC" >/dev/null 2>&1 || {
   echo "✗ 소스 Gatekeeper/공증 평가 거부(미공증·미신뢰 소스) — 설치 거부: $SRC" >&2; exit 4; }
+
+# The applet requests this separate privileged step only after the unprivileged
+# planner reports that it has no eligible destination. The signed source above,
+# not the newly published app's path, supplies the executable for the root step.
+if [ "$MODE" = path-repair ]; then
+  [ "${EUID}" -eq 0 ] && [ "$DEST" = /Applications/cys.app ] || exit 4
+  /usr/bin/codesign --verify --strict "$DEST" || exit 4
+  DEST_TEAM="$(/usr/bin/codesign -dv --verbose=4 "$DEST" 2>&1 | /usr/bin/sed -n 's/^TeamIdentifier=//p' | head -1)"
+  [ "$DEST_TEAM" = "$EXPECTED_TEAM_ID" ] || exit 4
+  exec "$SRC/Contents/MacOS/cys" path-repair --system install --installer-notice
+fi
 
 # ── ★동봉 python 실행 가능성 검사 (0.15.0 · T11 · RULINGS BQ1(d) · 오너 지시 추가 11) ──
 # 위치가 전부다: 진위 게이트 ①②③ **뒤**, 동봉 python 실행 **앞**. 이 검사는 python·node 파일을 **읽기만** 하고
