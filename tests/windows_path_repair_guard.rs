@@ -167,11 +167,18 @@ fn windows_path_repair_rejects_capacity_before_claim_or_binding() {
         .unwrap()
         .0;
     assert!(
-        installer.contains("txn.admit_repair(generation, false)"),
+        matches!(
+            (installer.find(".admit_repair(generation, false)"), installer.find(".bind(generation)")),
+            (Some(admit), Some(bind)) if admit < bind
+        ),
         "the installer binds or claims without reserving a complete append and undo"
     );
     assert!(
-        guided.contains("txn.admit_repair(&generation, correction.is_some())"),
+        matches!(
+            (guided.find(".admit_repair(&generation, correction.is_some())"),
+             guided.find(".bind(&generation)"), guided.find(".claim(&kind_run)")),
+            (Some(admit), Some(bind), Some(claim)) if admit < bind && bind < claim
+        ),
         "the guided install can consume the undo reserve in the type correction"
     );
 }
