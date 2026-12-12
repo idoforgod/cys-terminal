@@ -337,7 +337,12 @@ fn native_receipt_restart_uses_intent_after_interrupted_applied() {
             fixture_path(EXPAND_SZ, "prefix;; ")
         };
         let after = plan_append(&before, &[r"C:\Cys"]).unwrap();
-        fixture.key.write(&before).unwrap();
+        if before.is_some() {
+            fixture.key.write(&before).unwrap();
+        }
+        // RegDeleteValueW on a fresh, already absent value returns
+        // FILE_NOT_FOUND. The fixture must prove absence without deleting.
+        assert_eq!(fixture.key.read().unwrap(), before, "{tag}: preimage");
         let run = "install:fixture".to_owned();
         store.record(Event::Claim { run: run.clone() }).unwrap();
         store
@@ -395,6 +400,16 @@ fn native_receipt_restart_uses_intent_after_interrupted_applied() {
             key: Key(raw),
             store: StateStore::open(&user).unwrap(),
         };
+        assert_eq!(
+            txn.key.read().unwrap(),
+            after,
+            "{tag}: postimage before recovery"
+        );
+        assert_eq!(
+            txn.store.ledger.pending.is_some(),
+            tag != "complete-final",
+            "{tag}: pending"
+        );
         txn.recover().unwrap();
         let run = format!("undo:{tag}");
         let change = txn.store.ledger.undo_change(run.clone()).unwrap();
@@ -436,6 +451,153 @@ fn native_receipt_restart_uses_intent_after_interrupted_applied() {
         ));
         assert_eq!(later.key.read().unwrap(), after);
         drop(later);
+        fs::remove_dir_all(local).unwrap();
+    }
+}
+
+fn fixture_event(user: &User, ordinal: usize, event: Event) {
+    let path = user
+        .local
+        .join("cys-path-repair")
+        .join(format!("{ordinal:06}.json"));
+    fs::write(
+        path,
+        serde_json::to_vec(&Record {
+            schema: 1,
+            sid: user.sid.clone(),
+            value: SUBJECT.into(),
+            event,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn native_receipt_capacity_preserves_exact_undo_across_reopen() {
+    let generation = "a".repeat(64);
+    for legacy in [false, true] {
+        let tag = if legacy {
+            "capacity-legacy"
+        } else {
+            "capacity"
+        };
+        let (user, local) = receipt_profile();
+        let mut fixture = RegistryFixture::new(tag);
+        drop(StateStore::open(&user).unwrap());
+        fixture_event(
+            &user,
+            1,
+            Event::Bind {
+                generation: generation.clone(),
+            },
+        );
+        let initial = MAX_RECEIPTS - if legacy { 3 } else { 6 };
+        for ordinal in 2..=initial {
+            fixture_event(
+                &user,
+                ordinal,
+                Event::Claim {
+                    run: format!("noop:{ordinal}"),
+                },
+            );
+        }
+
+        let before = if legacy {
+            None
+        } else {
+            fixture_path(EXPAND_SZ, "original;; ")
+        };
+        if before.is_some() {
+            fixture.key.write(&before).unwrap();
+        }
+        assert_eq!(fixture.key.read().unwrap(), before);
+        let after = plan_append(&before, &[r"C:\Cys"]).unwrap();
+        let change = Change {
+            operation: Operation::Append,
+            run: "near-capacity".into(),
+            before: before.clone(),
+            after: after.clone(),
+        };
+        if legacy {
+            fixture_event(
+                &user,
+                initial + 1,
+                Event::Claim {
+                    run: change.run.clone(),
+                },
+            );
+            fixture_event(
+                &user,
+                initial + 2,
+                Event::Intent {
+                    change: change.clone(),
+                },
+            );
+            fs::write(
+                local
+                    .join("cys-path-repair")
+                    .join(format!("{MAX_RECEIPTS:06}.json")),
+                b"{\"schema\":1,",
+            )
+            .unwrap();
+            assert_eq!(
+                compare_write(&mut fixture.key, &before, &after),
+                WriteResult::Verified
+            );
+        }
+        let reopen = || {
+            let mut raw = null_mut();
+            win(unsafe {
+                RegOpenKeyExW(
+                    HKEY_CURRENT_USER,
+                    fixture.name.as_ptr(),
+                    0,
+                    KEY_QUERY_VALUE | KEY_SET_VALUE,
+                    &mut raw,
+                )
+            })
+            .unwrap();
+            Transaction {
+                key: Key(raw),
+                store: StateStore::open(&user).unwrap(),
+            }
+        };
+        if !legacy {
+            let mut txn = reopen();
+            txn.admit_repair(&generation, false).unwrap();
+            assert!(txn.claim(&change.run).unwrap());
+            assert!(matches!(
+                txn.change(change),
+                WindowsPathResult::Changed { .. }
+            ));
+        }
+        let mut txn = reopen();
+        assert!(txn.store.ledger.pending.is_some() == legacy);
+        txn.recover().unwrap();
+        let sequence = txn.store.sequence;
+        assert_eq!(
+            sequence,
+            if legacy {
+                MAX_RECEIPTS + 1
+            } else {
+                MAX_RECEIPTS - 3
+            }
+        );
+        assert!(txn.admit_repair(&generation, false).is_err());
+        assert_eq!(txn.store.sequence, sequence);
+        assert_eq!(txn.key.read().unwrap(), after);
+        assert!(matches!(
+            txn.undo(&generation),
+            WindowsPathResult::Undone(_)
+        ));
+        assert_eq!(txn.key.read().unwrap(), before);
+        drop(txn);
+        let mut txn = reopen();
+        assert_eq!(txn.store.sequence, sequence + 3);
+        assert!(matches!(txn.undo(&generation), WindowsPathResult::Quiet));
+        assert_eq!(txn.key.read().unwrap(), before);
+        drop(txn);
         fs::remove_dir_all(local).unwrap();
     }
 }

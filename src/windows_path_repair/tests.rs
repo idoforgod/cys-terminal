@@ -347,3 +347,33 @@ fn legacy_partial_completion_preserves_the_pending_preimage() {
     assert_eq!(undo.before, after);
     assert_eq!(undo.after, before);
 }
+
+#[test]
+fn normal_receipt_budget_reserves_every_remaining_event() {
+    for (rebind, correction, total) in [
+        (false, false, 6),
+        (true, false, 7),
+        (false, true, 9),
+        (true, true, 10),
+    ] {
+        assert!(has_receipt_room(MAX_RECEIPTS - total, rebind, correction));
+        assert!(!has_receipt_room(
+            MAX_RECEIPTS - total + 1,
+            rebind,
+            correction
+        ));
+        for seq in [MAX_RECEIPTS - 1, MAX_RECEIPTS, MAX_RECEIPTS + 1, usize::MAX] {
+            assert!(!has_receipt_room(seq, rebind, correction));
+        }
+    }
+}
+
+#[test]
+fn repeated_noop_claims_keep_the_reserved_undo_room() {
+    let mut sequence = MAX_RECEIPTS - 9;
+    while has_receipt_room(sequence, false, false) {
+        sequence += 1; // a no-op consumes only its Claim
+    }
+    assert_eq!(sequence, MAX_RECEIPTS - 5);
+    assert!(sequence + 3 <= MAX_RECEIPTS);
+}

@@ -148,3 +148,39 @@ fn windows_path_repair_receipt_publishes_only_verified_complete_files() {
         .expect("non-replacing receipt publication");
     assert!(wrote < synced && synced < verified && verified < published);
 }
+
+#[test]
+fn windows_path_repair_rejects_capacity_before_claim_or_binding() {
+    let native = include_str!("../src/windows_path_repair/native.rs");
+    let installer = native
+        .split_once("fn repair(user:")
+        .unwrap()
+        .1
+        .split_once("fn installed_cys(")
+        .unwrap()
+        .0;
+    let guided = native
+        .split_once("pub fn finish_guided(")
+        .unwrap()
+        .1
+        .split_once("impl Transaction")
+        .unwrap()
+        .0;
+    assert!(
+        installer.contains("txn.admit_repair(generation, false)"),
+        "the installer binds or claims without reserving a complete append and undo"
+    );
+    assert!(
+        guided.contains("txn.admit_repair(&generation, correction.is_some())"),
+        "the guided install can consume the undo reserve in the type correction"
+    );
+}
+
+#[test]
+fn windows_path_repair_recovery_and_undo_outlive_the_normal_admission_ceiling() {
+    let store = include_str!("../src/windows_path_repair/native/store.rs");
+    assert!(
+        !store.contains("MAX_RECEIPTS"),
+        "the per-event store limit can strand a durable intent or committed append"
+    );
+}
