@@ -284,6 +284,12 @@ impl Effects for Rec {
                     nonce,
                 )
                 .spawn()
+                .inspect_err(|e| {
+                    eprintln!(
+                        "[row31 G] test={:?} mock=/bin/sh exit={code} spawn kind={:?} raw_os_error={:?} error={e}",
+                        std::thread::current().name(), e.kind(), e.raw_os_error()
+                    );
+                })
             }
         }
     }
