@@ -196,6 +196,9 @@ function Check([bool]$ok, [string]$cell) {
     if (-not $ok) { throw $cell }
     $script:Cells.Add($cell)
 }
+function SameResolvedExecutable([string]$Reported, [string]$Installed) {
+    return $Reported -ieq $Installed
+}
 function Lookup([bool]$Expected, [string]$Command) {
     $cmdPath = Join-Path $env:SystemRoot 'System32\cmd.exe'
     $start = [Row6Native]::FreshProcess($cmdPath, $scratch)
@@ -211,7 +214,7 @@ function Lookup([bool]$Expected, [string]$Command) {
     $code = $child.ExitCode
     $child.Dispose()
     if ($Expected) {
-        return ($code -eq 0 -and (($text -split '\r?\n')[0] -ieq $cys))
+        return ($code -eq 0 -and (SameResolvedExecutable ($text -split '\r?\n')[0] $cys))
     }
     return ($code -ne 0)
 }
@@ -232,7 +235,7 @@ function LookupPowerShell {
     $null = $errorReader.GetAwaiter().GetResult()
     $code = $child.ExitCode
     $child.Dispose()
-    return ($code -eq 0 -and (($text -split '\r?\n')[0] -ieq $cys))
+    return ($code -eq 0 -and (SameResolvedExecutable ($text -split '\r?\n')[0] $cys))
 }
 
 $Cells = [Collections.Generic.List[string]]::new()
@@ -254,6 +257,9 @@ try {
     $preceding = [Row6Native]::Notices
     $setup = Start-Process -FilePath $Installer -ArgumentList '/S' -Wait -PassThru
     Check ($setup.ExitCode -eq 0) 'per-user NSIS install succeeded'
+    $alias = if ($cys.StartsWith('\\')) { '\\?\UNC\' + $cys.Substring(2) } else { '\\?\' + $cys }
+    Check (SameResolvedExecutable $alias $cys) 'verbatim report names the installed file'
+    Check (-not (SameResolvedExecutable $Installer $cys)) 'different executable refused by file identity'
     $after = [Row6Native]::Read()
     $prefix = [Text.Encoding]::Unicode.GetString($after.Bytes)
     Check ($after.Kind -eq 2 -and $prefix.StartsWith('; ; ;', [StringComparison]::Ordinal)) 'post-install prefix and registry type'

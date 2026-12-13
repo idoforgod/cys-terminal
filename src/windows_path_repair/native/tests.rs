@@ -339,8 +339,7 @@ fn native_space_only_search_entries_reach_append_and_preserve_raw_prefix() {
 
     let installation = fixture_installation(&user, b"Cys space-only PATH fixture");
     let executable = installation.verified.executable.clone();
-    let directory = executable.parent().unwrap().to_str().unwrap();
-    let expected = fixture_path(EXPAND_SZ, &format!("; ; ;{directory}"));
+    let pinned_directory = executable.parent().unwrap().to_path_buf();
     let mut transaction = fixture_transaction(&user, &registry, installation);
     transaction.bind().unwrap();
     let append = transaction.append(&user, "ascii-space-search", &[executable]);
@@ -348,15 +347,24 @@ fn native_space_only_search_entries_reach_append_and_preserve_raw_prefix() {
     let undo = transaction.undo();
     let restored = transaction.key.read().unwrap();
     drop(transaction);
-    fs::remove_dir_all(local).unwrap();
 
     assert!(
         matches!(append, WindowsPathResult::Changed { directories: 1, .. }),
         "{append:?}"
     );
-    assert_eq!(written, expected, "the raw prefix, kind and directory must match");
+    let raw_text = written.as_ref().unwrap().text().unwrap();
+    let dir = raw_text.strip_prefix("; ; ;").expect("the exact seed and separator");
+    let path = Path::new(dir);
+    assert!(
+        matches!(path.components().next(), Some(std::path::Component::Prefix(prefix))
+            if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::UNC(_, _))),
+        "the appended directory must have ordinary DOS/UNC spelling: {dir}"
+    );
+    assert_eq!(path.canonicalize().unwrap(), pinned_directory);
+    assert_eq!(written, fixture_path(EXPAND_SZ, &format!("; ; ;{dir}")));
     assert!(matches!(undo, WindowsPathResult::Undone(_)), "{undo:?}");
     assert_eq!(restored, before, "undo must restore the exact raw value");
+    fs::remove_dir_all(local).unwrap();
 }
 
 #[test]
