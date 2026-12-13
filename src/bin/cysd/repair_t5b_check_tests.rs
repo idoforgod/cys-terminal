@@ -11,6 +11,8 @@ pub(crate) enum Effect {
     Write,
     WriteOnce,
     Remove,
+    FailRepeat,
+    FailFourthEvent,
 }
 
 struct Replay {
@@ -75,6 +77,33 @@ pub(crate) fn run_check_observed(req: &CheckRequest) -> (Result<CheckResult, Rep
             Effect::Write => write(),
             Effect::WriteOnce if run.calls == 1 => write(),
             Effect::WriteOnce => {}
+            Effect::FailRepeat => match req.entry_rel.as_str() {
+                "hooks/grill-arm.sh" => write(),
+                "hooks/appbuild-gate.sh" if run.calls > 1 => {
+                    return (Ok(CheckResult::Fail("repeat failed".into())), false);
+                }
+                "hooks/appbuild-gate.sh" => {}
+                other => panic!("unexpected target {other}"),
+            },
+            Effect::FailFourthEvent => {
+                let events = cys::repair::rehearsal::check_for(&req.entry_rel).1;
+                let plan = cys::repair::replay::PassPlan::default();
+                plan.plan(events.split(',').count());
+                let count = run.pack.parent().unwrap().join("runs");
+                let mut n: usize = std::fs::read_to_string(&count).map_or(0, |v| v.parse().unwrap());
+                for _ in events.split(',') {
+                    n += 1;
+                    std::fs::write(&count, n.to_string()).unwrap();
+                    plan.record(true);
+                    if n == 4 {
+                        return (Ok(CheckResult::Fail("fourth event failed".into())), plan.complete());
+                    }
+                    if n == 3 {
+                        write();
+                    }
+                }
+                return (Ok(CheckResult::Pass), plan.complete());
+            }
         }
         (Ok(CheckResult::Pass), true)
     })

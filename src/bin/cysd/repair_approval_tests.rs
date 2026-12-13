@@ -3,6 +3,7 @@
 //! told) through the same spawn seam the cargo feature `repair-test-auth` replaces.
 
 use super::*;
+use crate::repair::t5b_check_tests::{hooks, Effect};
 use crate::repair::{role_check, Caller, CheckReport, Ctx};
 use cys::repair::ledger::{Attestation, ChangeKind, FileChange, PreImage};
 use cys::repair::roles::CallerKind;
@@ -1350,6 +1351,7 @@ fn comparison_refusal_files_one_intake_row_and_one_owner_line() {
 #[test]
 fn a_failing_target_does_not_end_the_repeat_early() {
     let r = rig("ga3");
+    let _hooks = hooks(&r.pack, Effect::FailRepeat);
     let id = RepairId::parse("R-1").unwrap();
     let live = r.pack.join("hooks/guard.sh");
     std::fs::write(&live, b"#!/bin/sh\nexit 0\n").unwrap();
@@ -1366,7 +1368,7 @@ fn a_failing_target_does_not_end_the_repeat_early() {
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(&p, body).unwrap();
         cys::repair::replay::set_mode(&p, 0o755);
-        states.push((rel.to_string(), TargetState::read(&p).unwrap()));
+        states.push((rel.to_string(), hook_fixture_state(&p)));
     }
     let s3 = Step3Input { root: r.root.clone(), repair: id, pack: r.pack.clone(), states, windows: false };
     let home = r.dir.join("realhome");
@@ -1392,6 +1394,7 @@ fn a_failing_target_does_not_end_the_repeat_early() {
 #[test]
 fn a_hook_failing_its_first_event_only_in_the_repeat_is_incomplete() {
     let r = rig("gr3");
+    let _hooks = hooks(&r.pack, Effect::FailFourthEvent);
     let id = RepairId::parse("R-1").unwrap();
     let live = r.pack.join("hooks/guard.sh");
     std::fs::write(&live, b"#!/bin/sh\nexit 0\n").unwrap();
@@ -1418,7 +1421,7 @@ fn a_hook_failing_its_first_event_only_in_the_repeat_is_incomplete() {
         root: r.root.clone(),
         repair: id,
         pack: r.pack.clone(),
-        states: vec![(rel.to_string(), TargetState::read(&staged).unwrap())],
+        states: vec![(rel.to_string(), hook_fixture_state(&staged))],
         windows: false,
     };
     let home = r.dir.join("realhome");
@@ -1441,6 +1444,7 @@ fn a_hook_failing_its_first_event_only_in_the_repeat_is_incomplete() {
 #[test]
 fn escape_line_once_per_candidate() {
     let r = rig("eo5b");
+    let _hooks = hooks(&r.pack, Effect::Write);
     let s3 = escaping_candidate(&r);
     let home = r.dir.join("realhome");
     std::fs::create_dir_all(&home).unwrap();
@@ -1477,7 +1481,7 @@ fn escaping_candidate(r: &Rig) -> Step3Input {
         root: r.root.clone(),
         repair: id,
         pack: r.pack.clone(),
-        states: vec![(rel.to_string(), TargetState::read(&staged).unwrap())],
+        states: vec![(rel.to_string(), hook_fixture_state(&staged))],
         windows: false,
     }
 }
@@ -1488,6 +1492,7 @@ fn escaping_candidate(r: &Rig) -> Step3Input {
 #[test]
 fn step3_writes_the_row_first_and_a_failed_write_marks_nothing() {
     let r = rig("ga8-s3");
+    let _hooks = hooks(&r.pack, Effect::Write);
     let s3 = escaping_candidate(&r);
     let home = r.dir.join("realhome");
     std::fs::create_dir_all(&home).unwrap();
@@ -1509,6 +1514,7 @@ fn step3_writes_the_row_first_and_a_failed_write_marks_nothing() {
 #[test]
 fn step3_refuses_a_finding_that_could_not_be_recorded() {
     let r = rig("gr6-s3");
+    let _hooks = hooks(&r.pack, Effect::WriteOnce);
     let id = RepairId::parse("R-1").unwrap();
     let live = r.pack.join("hooks/guard.sh");
     std::fs::write(&live, b"#!/bin/sh\nexit 0\n").unwrap();
@@ -1530,7 +1536,7 @@ fn step3_refuses_a_finding_that_could_not_be_recorded() {
         root: r.root.clone(),
         repair: id,
         pack: r.pack.clone(),
-        states: vec![(rel.to_string(), TargetState::read(&staged).unwrap())],
+        states: vec![(rel.to_string(), hook_fixture_state(&staged))],
         windows: false,
     };
     let home = r.dir.join("realhome");
@@ -1688,6 +1694,7 @@ fn unknown_finding_is_cached_only_after_the_ledger_answered() {
 #[test]
 fn step3_finds_a_rehearsal_writing_the_live_lane() {
     let r = rig("cz3");
+    let _hooks = hooks(&r.pack, Effect::Write);
     let id = RepairId::parse("R-1").unwrap();
     let live = r.pack.join("hooks/guard.sh");
     std::fs::write(&live, b"#!/bin/sh\nexit 0\n").unwrap();
@@ -1704,7 +1711,7 @@ fn step3_finds_a_rehearsal_writing_the_live_lane() {
         root: r.root.clone(),
         repair: id.clone(),
         pack: r.pack.clone(),
-        states: vec![(rel.to_string(), TargetState::read(&staged).unwrap())],
+        states: vec![(rel.to_string(), hook_fixture_state(&staged))],
         windows: false,
     };
     let home = r.dir.join("realhome");
@@ -2588,4 +2595,54 @@ fn u5_amended_twice_while_approval_is_pending() {
     }
     let e = submit(&r.ctx(T0 + 41.0), &worker(), &json!({"repair": "R-1"}), &t, &eff, Ok(())).unwrap_err();
     assert_eq!(e.code, "target_changed", "{}", e.message);
+}
+
+// The rehearsal tests simulate a Unix submission. On Windows the native
+// reader has no mode bits, while the replay reader assigns synthetic modes.
+fn hook_fixture_state(path: &Path) -> TargetState {
+    let state = TargetState::read(path).unwrap();
+    #[cfg(windows)]
+    {
+        let replay = cys::repair::replay::LaidSource::read(path).unwrap().state();
+        match (&state, &replay) {
+            (TargetState::File { sha256: a, mode: 0 }, TargetState::File { sha256: b, mode: 0o644 }) => assert_eq!(a, b),
+            _ => panic!("unexpected staged modes: {state:?}, {replay:?}"),
+        }
+        replay
+    }
+    #[cfg(not(windows))]
+    state
+}
+
+#[test]
+fn windows_step3_refuses_before_replay_or_filing() {
+    let r = rig("windows-step3");
+    let mut s3 = escaping_candidate(&r);
+    s3.windows = true;
+    let live = r.pack.join("hooks/guard.sh");
+    let before = std::fs::read(&live).unwrap();
+    let e = production_step3_with(&s3, &r.dir, &|_, _| panic!("unexpected filing")).unwrap_err();
+    assert!(e.why.contains("윈도우"), "{e:?}");
+    assert!(e.intake.is_empty() && e.owner_line.is_none());
+    assert_eq!(std::fs::read(live).unwrap(), before);
+
+    // Even the simulated Unix path must still detect a post-submit byte change.
+    s3.windows = false;
+    let staged = ledger::staging_dir_in(&s3.root, &s3.repair).join(&s3.states[0].0);
+    std::fs::write(staged, b"changed").unwrap();
+    let e = production_step3_with(&s3, &r.dir, &|_, _| panic!("unexpected filing")).unwrap_err();
+    assert!(e.why.contains("작업 사본이 제출 뒤에 바뀌었습니다"), "{e:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn windows_hook_fixture_exercises_the_same_step3_assertions() {
+    crate::repair::t5b_check_tests::exercise_windows_fixture(|| {
+        a_failing_target_does_not_end_the_repeat_early();
+        a_hook_failing_its_first_event_only_in_the_repeat_is_incomplete();
+        escape_line_once_per_candidate();
+        step3_writes_the_row_first_and_a_failed_write_marks_nothing();
+        step3_refuses_a_finding_that_could_not_be_recorded();
+        step3_finds_a_rehearsal_writing_the_live_lane();
+    });
 }

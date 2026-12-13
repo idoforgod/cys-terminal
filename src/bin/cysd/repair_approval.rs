@@ -1116,7 +1116,7 @@ fn rehearse_once(
         let own = Duration::from_secs(u64::from(cys::repair::boot_critical::clamp_check_timeout(
             declared,
         )));
-        let (r, whole) = rehearsal::run_check_observed(&CheckRequest {
+        let (r, whole) = crate::repair::run_check_observed(&CheckRequest {
             entry_rel: rel.clone(),
             scratch_root: layout.clone(),
             recorded_input: None,
