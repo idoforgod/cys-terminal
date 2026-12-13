@@ -465,6 +465,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn u229_fix3_fence_keeps_prior_lease_and_other_seat_live() {
+        let (sender, rx) = WriterSender::channel(3);
+        let (other, _other_rx) = WriterSender::channel(1);
+        queued(&sender, agent(None));
+        let old = rx.recv().unwrap();
+        sender.gate().fence_agent();
+        assert!(matches!(sender.try_send(agent(None)), Err(mpsc::TrySendError::Disconnected(_))));
+        assert_eq!(sender.gate().pending(), 1);
+        queued(&sender, WriteReq::Data(vec![7]));
+        queued(&other, agent(None));
+        drop(old);
+        drop(rx);
+        assert_eq!(sender.gate().pending(), 0);
+    }
+
     fn agent(settle: Option<crate::agent_write::Settle>) -> WriteReq {
         WriteReq::Agent(Box::new(AgentJob {
             attempt: None,

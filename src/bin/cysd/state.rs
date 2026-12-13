@@ -2288,6 +2288,9 @@ pub struct CreatedBy {
 #[cfg(all(test, windows))]
 pub(crate) mod channel_eof_trace;
 
+#[cfg(any(windows, test))]
+mod conpty_exit;
+
 pub struct Surface {
     pub id: u64,
     /// WP16: server-resolved creator, set once on successful surface.create.

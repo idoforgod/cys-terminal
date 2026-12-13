@@ -1,0 +1,273 @@
+use super::*;
+use std::collections::VecDeque;
+
+struct Fake {
+    signaled: bool,
+    export: bool,
+    drain: bool,
+    active: VecDeque<Option<u32>>,
+    log: Vec<&'static str>,
+}
+
+impl Provider for Fake {
+    fn wait_for_root(&mut self) -> bool {
+        self.log.push("wait");
+        self.signaled
+    }
+    fn fence(&mut self) {
+        self.log.push("fenced");
+    }
+    fn release(&mut self) -> bool {
+        self.log.push("release");
+        self.export
+    }
+    fn drained(&mut self) -> bool {
+        self.log.push("drain");
+        self.drain
+    }
+    fn tree_empty(&mut self) -> bool {
+        while let Some(n) = self.active.pop_front() {
+            match n {
+                None => self.log.push("unknown"),
+                Some(0) => {
+                    self.log.push("empty");
+                    return true;
+                }
+                _ => self.log.push("live"),
+            }
+        }
+        false
+    }
+    fn close(&mut self) {
+        self.log.push("close");
+    }
+}
+
+fn observe(signaled: bool, export: bool, drain: bool, active: &[Option<u32>]) -> Vec<&'static str> {
+    let mut fake = Fake {
+        signaled,
+        export,
+        drain,
+        active: active.iter().copied().collect(),
+        log: vec![],
+    };
+    drive(&mut fake);
+    fake.log
+}
+
+#[test]
+fn u229_fix3_no_exit_proof_even_if_pipe_ended() {
+    for export in [true, false] {
+        assert_eq!(observe(false, export, true, &[Some(0)]), ["wait"]);
+    }
+}
+
+#[test]
+fn u229_fix3_export_waits_for_final_frame() {
+    assert_eq!(
+        observe(true, true, true, &[]),
+        ["wait", "fenced", "release", "drain", "close"]
+    );
+    assert_eq!(
+        observe(true, true, false, &[Some(1)]),
+        ["wait", "fenced", "release", "drain", "live"]
+    );
+}
+
+#[test]
+fn u229_fix3_missing_export_requires_empty_tree() {
+    assert_eq!(
+        observe(true, false, false, &[Some(2), None, Some(1)]),
+        ["wait", "fenced", "release", "live", "unknown", "live"]
+    );
+    assert_eq!(
+        observe(true, false, false, &[Some(1), None, Some(0)]),
+        ["wait", "fenced", "release", "live", "unknown", "empty", "close"]
+    );
+    assert_eq!(
+        observe(true, false, true, &[Some(0)]),
+        ["wait", "fenced", "release", "empty", "close"]
+    );
+}
+
+#[test]
+fn u229_fix3_reader_alone_publishes_after_final_chunk() {
+    let state = include_str!("../../state.rs");
+    let reader = &state[state.find("let reader_writer_stop =").unwrap()..];
+    let reader = &reader[..reader.find("Ok(surface)").unwrap()];
+    assert_eq!(reader.matches("surf.exited.store(true").count(), 1);
+    assert_eq!(reader.matches("\"surface.exited\"").count(), 1);
+    assert!(
+        reader.find("daemon.ingest_output(&surf, chunk)").unwrap()
+            < reader.find("surf.exited.store(true").unwrap()
+    );
+    let observer = include_str!("../conpty_exit.rs");
+    for forbidden in [
+        ".exited.store(",
+        ".publish(",
+        ".kill(",
+        "TerminateJobObject",
+        "OpenProcess(",
+    ] {
+        assert!(!observer.contains(forbidden), "{forbidden}");
+    }
+}
+
+#[test]
+fn u229_fix3_old_provider_can_block_in_close_while_reader_drains() {
+    use std::sync::mpsc::{self, Receiver, SyncSender};
+    use std::time::Duration;
+    struct Pipe(SyncSender<Vec<u8>>, Receiver<usize>);
+    impl Provider for Pipe {
+        fn wait_for_root(&mut self) -> bool {
+            true
+        }
+        fn fence(&mut self) {}
+        fn release(&mut self) -> bool {
+            false
+        }
+        fn drained(&mut self) -> bool {
+            panic!("old provider needs close to generate EOF")
+        }
+        fn tree_empty(&mut self) -> bool {
+            true
+        }
+        fn close(&mut self) {
+            self.0.send(vec![7; 32769]).unwrap();
+            assert_eq!(self.1.recv_timeout(Duration::from_secs(2)).unwrap(), 32769);
+        }
+    }
+    let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(0);
+    let (ack, done) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let frame = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(frame.iter().all(|x| *x == 7));
+        ack.send(frame.len()).unwrap();
+    });
+    drive(&mut Pipe(tx, done));
+    reader.join().unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn pane_client() {
+    use std::io::Write;
+    let Some(dir) = std::env::var_os("FIX3_TEST_DIR") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    std::fs::write(dir.join("attached"), b"ready").unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while !dir.join("go").exists() {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let mut out = std::io::stdout().lock();
+    for i in 0..900 {
+        writeln!(out, "{i:04} 0123456789abcdefghijklmnopqrstuvwxyz").unwrap();
+    }
+    write!(out, "\r\nFIX3-LAST-FRAME\r\n").unwrap();
+    out.flush().unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn u229_fix3_live_descendant_and_final_frame() {
+    use super::super::{test_stop_daemon, Daemon};
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+    let until = |mut f: Box<dyn FnMut() -> bool + '_>| {
+        let end = Instant::now() + Duration::from_secs(12);
+        while !f() {
+            assert!(Instant::now() < end, "ConPTY observation deadline");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    for legacy in [false, true] {
+        let dir = std::env::temp_dir().join(format!(
+            "cys-fix3-{}-{legacy}-{}",
+            std::process::id(),
+            crate::state::now_epoch().to_bits()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let daemon = Daemon::new(dir.join("fixture.sock"));
+        let other = daemon
+            .create_surface(None, Some("sleep 60".into()), None, None, 24, 80)
+            .unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let cmd = format!(
+            "& '{}' --exact state::conpty_exit::tests::pane_client --nocapture",
+            exe.display().to_string().replace('\'', "''")
+        );
+        let observation = native::probe(legacy);
+        let seat = daemon
+            .create_surface_with_env(
+                None,
+                Some(cmd),
+                None,
+                None,
+                24,
+                80,
+                &[("FIX3_TEST_DIR".to_string(), dir.display().to_string())],
+                None,
+            )
+            .unwrap();
+        let mut frames = seat.out_tx.subscribe();
+        until(Box::new(|| dir.join("attached").exists()));
+        assert!(!seat.write_tx.gate().agent_fenced());
+        seat.child.lock().unwrap().kill().unwrap();
+        until(Box::new(|| seat.write_tx.gate().agent_fenced()));
+        until(Box::new(|| observation.saw_live_branch()));
+        assert!(!seat.exited.load(Ordering::Acquire));
+        assert!(!other.write_tx.gate().agent_fenced());
+        let master = seat.master.lock().unwrap();
+        master
+            .resize(portable_pty::PtySize {
+                rows: 25,
+                cols: 85,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .unwrap();
+        drop(master);
+        std::fs::write(dir.join("go"), b"go").unwrap();
+        let mut bytes = Vec::new();
+        until(Box::new(|| {
+            loop {
+                match frames.try_recv() {
+                    Ok(b) => bytes.extend(b),
+                    Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
+                    Err(e) => panic!("lost PTY data: {e}"),
+                }
+            }
+            observation.finished()
+                && daemon
+                    .bus
+                    .replay_after(0)
+                    .iter()
+                    .any(|e| e["name"] == "surface.exited" && e["surface_id"] == seat.id)
+        }));
+        assert!(
+            bytes
+                .windows(b"FIX3-LAST-FRAME".len())
+                .any(|w| w == b"FIX3-LAST-FRAME"),
+            "missing tail, {observation:?}"
+        );
+        assert_eq!(
+            daemon
+                .bus
+                .replay_after(0)
+                .iter()
+                .filter(|e| e["name"] == "surface.exited" && e["surface_id"] == seat.id)
+                .count(),
+            1
+        );
+        assert!(seat.exited.load(Ordering::Acquire));
+        assert!(!other.exited.load(Ordering::Acquire));
+        assert_eq!(observation.closed.load(Ordering::Acquire), 1);
+        if legacy {
+            assert!(observation.empty.load(Ordering::Acquire));
+        }
+        test_stop_daemon(&daemon);
+    }
+}
