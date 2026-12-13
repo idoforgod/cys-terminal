@@ -21,15 +21,44 @@ fn launch<T, J, E>(
     match grouped() {
         Ok((child, job)) => Ok((child, Route::Tracked(job))),
         Err(reason) => {
+            let spawned = plain();
             warn(reason);
-            plain().map(|child| (child, Route::Natural))
+            spawned.map(|child| (child, Route::Natural))
         }
     }
 }
 
 fn warn_once(reason: &'static str) {
-    static WARN: std::sync::Once = std::sync::Once::new();
-    WARN.call_once(|| eprintln!("cysd: {reason}, waiting for natural ConPTY EOF"));
+    // Atomically claim and retain the first reason. Contenders never wait.
+    static FIRST: std::sync::Mutex<Option<&'static str>> = std::sync::Mutex::new(None);
+    let Ok(mut first) = FIRST.try_lock() else {
+        return;
+    };
+    if first.is_some() {
+        return;
+    }
+    *first = Some(reason);
+    drop(first);
+
+    // At most one detached writer. Even a permanently full sink must not
+    // monopolize Rust's shared stderr lock. Never retry inline on failure.
+    let _ = std::thread::Builder::new()
+        .name("conpty-warning".into())
+        .spawn(move || {
+            use std::io::Write;
+            #[cfg(unix)]
+            use std::os::fd::AsFd;
+            #[cfg(windows)]
+            use std::os::windows::io::AsHandle;
+            #[cfg(windows)]
+            let duplicate = std::io::stderr().as_handle().try_clone_to_owned();
+            #[cfg(unix)]
+            let duplicate = std::io::stderr().as_fd().try_clone_to_owned();
+            if let Ok(handle) = duplicate {
+                let mut sink = std::fs::File::from(handle);
+                let _ = writeln!(sink, "cysd: {reason}, waiting for natural ConPTY EOF");
+            }
+        });
 }
 #[cfg(all(test, unix))]
 #[test]
