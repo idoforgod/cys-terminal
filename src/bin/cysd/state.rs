@@ -2285,6 +2285,9 @@ pub struct CreatedBy {
     pub role: Option<String>,
 }
 
+#[cfg(all(test, windows))]
+pub(crate) mod channel_eof_trace;
+
 pub struct Surface {
     pub id: u64,
     /// WP16: server-resolved creator, set once on successful surface.create.
@@ -2734,6 +2737,8 @@ pub struct Surface {
     /// E0 fixture notification only; absent from non-test layouts.
     #[cfg(test)]
     p1_e0_reader_completion: Mutex<(bool, Vec<std::sync::mpsc::Sender<()>>)>,
+    #[cfg(all(test, windows))]
+    pub(crate) channel_eof: Option<Box<channel_eof_trace::Trace>>,
 }
 
 /// ★(U-10) 관문 보류 좌석의 근거. `surface.list`·`org.status`·`topology.json` 에 **object**
@@ -8417,6 +8422,8 @@ impl Daemon {
             cwd_blocked,
             #[cfg(test)]
             p1_e0_reader_completion: Mutex::new((false, Vec::new())),
+            #[cfg(all(test, windows))]
+            channel_eof: channel_eof_trace::take(),
         });
 
         #[cfg(test)]
@@ -8496,6 +8503,8 @@ impl Daemon {
             .map(|v| v == "1")
             .unwrap_or(false);
         std::thread::spawn(move || {
+            #[cfg(all(test, windows))]
+            let _eof_reader = surf.channel_eof.as_deref().map(channel_eof_trace::Reader);
             let mut reader = reader;
             let mut buf = [0u8; 16 * 1024];
             // DSR 질의가 청크 경계에 걸려도 감지되도록 직전 꼬리 3바이트를 이어붙인다
@@ -8509,20 +8518,28 @@ impl Daemon {
                 );
             }
             loop {
+                #[cfg(all(test, windows))]
+                if let Some(t) = &surf.channel_eof { t.read_started(); }
                 match std::io::Read::read(&mut reader, &mut buf) {
                     Ok(0) => {
+                        #[cfg(all(test, windows))]
+                        if let Some(t) = &surf.channel_eof { t.eof(); }
                         if debug {
                             eprintln!("[debug] surface {} reader EOF", surf.id);
                         }
                         break;
                     }
                     Err(e) => {
+                        #[cfg(all(test, windows))]
+                        if let Some(t) = &surf.channel_eof { t.read_error(&e); }
                         if debug {
                             eprintln!("[debug] surface {} reader error: {e}", surf.id);
                         }
                         break;
                     }
                     Ok(n) => {
+                        #[cfg(all(test, windows))]
+                        if let Some(t) = &surf.channel_eof { t.data_returned(); }
                         if debug {
                             eprintln!("[debug] surface {} read {n} bytes", surf.id);
                         }
@@ -8683,6 +8700,8 @@ impl Daemon {
                 }
             }
             surf.exited.store(true, Ordering::Relaxed);
+            #[cfg(all(test, windows))]
+            if let Some(t) = &surf.channel_eof { t.published(); }
             // 종료 시각 stamp — watchdog reap_exited_surfaces가 grace 경과를 이 시점 기준으로 잰다.
             *surf.exited_at.lock().unwrap() = Some(Instant::now());
             // writer 스레드 종료 신호 — 자력 종료(셸 EOF)는 close_surface를 거치지 않아

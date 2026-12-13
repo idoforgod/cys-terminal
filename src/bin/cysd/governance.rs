@@ -15095,6 +15095,8 @@ mod tests {
 
             let body = enqueue(&daemon, &seat, "ordinary body to rehome", None);
             let role = "worker-dark";
+            #[cfg(windows)]
+            let _trace = crate::state::channel_eof_trace::arm(6);
             let successor = daemon.create_surface(None, Some("sleep 30".into()), None, Some(role.into()), 24, 80).unwrap();
             let _successor_cleanup = SeatCleanup(successor.clone());
             daemon.surfaces.lock().unwrap().insert(successor.id, successor.clone());
@@ -15257,6 +15259,8 @@ mod tests {
                 "the ordinary active WAL is byte-for-byte the existing row format");
             assert_eq!(std::fs::read(control_dir.join("queue-expired.json")).unwrap(), b"[]");
 
+            #[cfg(windows)]
+            let _trace = crate::state::channel_eof_trace::arm(18);
             let (d, s) = wp5_seat("cc-reaped-settlement", "codex");
             let _cleanup = SeatCleanup(s.clone());
             *s.role.lock().unwrap() = Some("cc-reap-fixture".into());
@@ -15343,6 +15347,8 @@ mod tests {
         fn cc_red_r2_reaped_timeout_settles_after_boot_without_a_role() {
             let _lock = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let (_pack, _env) = wp5_env("cc-r2-no-role");
+            #[cfg(windows)]
+            let _trace = crate::state::channel_eof_trace::arm(22);
             let (d, s) = wp5_seat("cc-r2-no-role", "codex");
             let _cleanup = SeatCleanup(s.clone());
             assert_eq!(*s.role.lock().unwrap(), None);
@@ -15428,6 +15434,8 @@ mod tests {
             assert!(!crate::state::load_write_holds(&pre_state).contains_key(&pre_id));
             assert_eq!(pre.pending_queue.lock().unwrap().front().unwrap().id, pre_id);
 
+            #[cfg(windows)]
+            let _trace = crate::state::channel_eof_trace::arm(19);
             let (after, post) = wp5_seat("cc-d1-post-claim", "codex");
             let _post_cleanup = SeatCleanup(post.clone());
             let post_fake = Fake::new();
@@ -16050,11 +16058,15 @@ mod tests {
         }
 
         fn wait_for_eof(what: &str, seat: &Arc<Surface>) {
-            // Preserve the exact predicate and deadline. Observe the child only
-            // on the timeout path, without reaping or stopping any other seat.
+            #[cfg(windows)]
+            let what = &crate::state::channel_eof_trace::Wait::new(what, seat);
+            #[cfg(not(windows))]
             let start = Instant::now();
             wait_for(what, 6, || {
                 let exited = seat.exited.load(Ordering::Acquire);
+                #[cfg(windows)]
+                if !exited { what.observe_child(); }
+                #[cfg(not(windows))]
                 if !exited && start.elapsed() >= Duration::from_secs(6) {
                     let status = seat.child.try_lock().ok().map(|mut child| child.try_wait());
                     eprintln!("channel {what} pid={} child={status:?} reader_eof={exited} output_gen={}",
@@ -16064,7 +16076,11 @@ mod tests {
             });
         }
 
-        fn wait_for(what: &str, secs: u64, mut f: impl FnMut() -> bool) {
+        fn wait_for(
+            #[cfg(windows)] what: impl std::fmt::Display,
+            #[cfg(not(windows))] what: &str,
+            secs: u64, mut f: impl FnMut() -> bool,
+        ) {
             let dl = Instant::now() + Duration::from_secs(secs);
             while Instant::now() < dl {
                 if f() {
