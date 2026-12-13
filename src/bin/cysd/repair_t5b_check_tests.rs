@@ -2,12 +2,91 @@
 //! checked at `<pack>/<rel>` (before CM3: `<pack>/hooks/hooks/x.sh`, never found).
 
 use std::path::PathBuf;
+use cys::repair::rehearsal::{CheckRequest, CheckResult};
+use cys::repair::types::RepairError;
+
+// Windows has no hook replay child. Script its effects on real scratch files
+// while retaining the caller's snapshots, repeat, filing and refusal logic.
+pub(crate) enum Effect {
+    Write,
+    WriteOnce,
+    Remove,
+}
+
+struct Replay {
+    pack: PathBuf,
+    effect: Effect,
+    calls: usize,
+}
+
+thread_local! {
+    static REPLAY: std::cell::RefCell<Option<Replay>> = const { std::cell::RefCell::new(None) };
+    static SCRIPTED: std::cell::Cell<bool> = const { std::cell::Cell::new(cfg!(windows)) };
+}
+
+pub(crate) struct HookScope;
+
+impl Drop for HookScope {
+    fn drop(&mut self) {
+        REPLAY.with(|slot| slot.borrow_mut().take());
+    }
+}
+
+pub(crate) fn hooks(pack: &std::path::Path, effect: Effect) -> HookScope {
+    if SCRIPTED.get() {
+        REPLAY.with(|slot| {
+            let replay = Replay { pack: pack.to_owned(), effect, calls: 0 };
+            assert!(slot.borrow_mut().replace(replay).is_none());
+        });
+    }
+    HookScope
+}
+
+#[cfg(unix)]
+pub(crate) fn exercise_windows_fixture(run: impl FnOnce()) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SCRIPTED.set(false);
+        }
+    }
+    let _reset = Reset;
+    SCRIPTED.set(true);
+    run();
+}
+
+pub(crate) fn run_check_observed(req: &CheckRequest) -> (Result<CheckResult, RepairError>, bool) {
+    use std::io::Write;
+    REPLAY.with(|slot| {
+        let mut script = slot.borrow_mut();
+        let target = req.scratch_root.join(&req.entry_rel);
+        // Keep the real execution plan on the repeat after a target vanishes.
+        let Some(run) = script.as_mut().filter(|_| target.is_file()) else {
+            return cys::repair::rehearsal::run_check_observed(req);
+        };
+        let live = run.pack.join("hooks/guard.sh");
+        let write = || {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&live).unwrap();
+            writeln!(f, "x").unwrap();
+        };
+        run.calls += 1;
+        match run.effect {
+            Effect::Remove => std::fs::remove_file(target).unwrap(),
+            Effect::Write => write(),
+            Effect::WriteOnce if run.calls == 1 => write(),
+            Effect::WriteOnce => {}
+        }
+        (Ok(CheckResult::Pass), true)
+    })
+}
 
 fn pack(name: &str) -> PathBuf {
+    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // RULINGS DE6: inside the replay's own scratch base, never HOME
     let p = cys::repair::rehearsal::scratch_base()
         .join("tests.nosync")
-        .join(format!("cm3-{name}-{}", std::process::id()))
+        .join(format!("cm3-{name}-{n}-{}", std::process::id()))
         .join("pack");
     std::fs::create_dir_all(p.join("hooks")).unwrap();
     p
@@ -49,6 +128,7 @@ fn production_check_finds_a_rel_with_a_folder() {
 #[test]
 fn production_check_finds_a_check_writing_the_live_pack() {
     let p = pack("cz3");
+    let _hooks = hooks(&p, Effect::Write);
     let live = p.join("hooks/guard.sh");
     std::fs::write(&live, "#!/bin/sh\nexit 0\n").unwrap();
     std::fs::write(
@@ -64,6 +144,7 @@ fn production_check_finds_a_check_writing_the_live_pack() {
     .expect("the runner answers");
     assert!(!r.passed);
     assert!(r.failure.contains("다시 썼습니다"), "{}", r.failure);
+    let _ = std::fs::remove_dir_all(p.parent().unwrap());
 }
 
 /// RULINGS GR6 — through the production wrapper: a one-off finding (the check's replay writes a live
@@ -91,6 +172,7 @@ fn a_finding_that_could_not_be_recorded_is_not_passed() {
         p
     };
     let check = |p: &std::path::Path, answer: Filed| {
+        let _hooks = hooks(p, Effect::WriteOnce);
         super::production_check_with(
             "hooks/appbuild-gate.sh",
             &p.join("hooks/appbuild-gate.sh"),
@@ -123,6 +205,7 @@ fn a_finding_that_could_not_be_recorded_is_not_passed() {
 #[test]
 fn a_target_gone_after_the_first_success_refuses_the_pass() {
     let p = pack("hu1");
+    let _hooks = hooks(&p, Effect::Remove);
     let target = p.join("hooks/appbuild-gate.sh");
     std::fs::write(
         &target,
@@ -136,8 +219,18 @@ fn a_target_gone_after_the_first_success_refuses_the_pass() {
         &|_| Some(super::Filed::New),
     )
     .expect("the runner answers");
-    assert!(!target.exists(), "premise: the target is gone after the first run");
+    assert!(!target.exists(), "target survived the first run: {}", r.failure);
     assert!(!r.passed, "a repeat that never ran kept the first pass");
     assert!(r.failure.contains("끝나지 않아"), "{}", r.failure);
     let _ = std::fs::remove_dir_all(p.parent().unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn windows_hook_fixture_exercises_the_same_check_assertions() {
+    exercise_windows_fixture(|| {
+        production_check_finds_a_check_writing_the_live_pack();
+        a_finding_that_could_not_be_recorded_is_not_passed();
+        a_target_gone_after_the_first_success_refuses_the_pass();
+    });
 }

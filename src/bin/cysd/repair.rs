@@ -38,7 +38,12 @@ mod t7b_tests;
 // Track T5b — the CM3 pin of `production_check` (a rel with a folder).
 #[cfg(test)]
 #[path = "repair_t5b_check_tests.rs"]
-mod t5b_check_tests;
+pub(crate) mod t5b_check_tests;
+
+#[cfg(not(test))]
+pub(crate) use cys::repair::rehearsal::run_check_observed;
+#[cfg(test)]
+pub(crate) use t5b_check_tests::run_check_observed;
 
 use crate::handlers::Reply;
 use crate::state::Daemon;
@@ -1196,7 +1201,7 @@ pub(crate) fn production_check_with(
     };
     let (r, cmp) = cys::repair::rehearsal::compared_runs(&pack_root, &home, || {
         // RULINGS GA3: complete only when the check ran to a result observed whole
-        cys::repair::rehearsal::run_check_observed(&req)
+        run_check_observed(&req)
     });
     // RULINGS GR6: what the comparison found is written first; a finding whose row could not be
     // written is never "passed" — the answer names the finding and why it was not recorded
