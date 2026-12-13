@@ -15104,7 +15104,7 @@ mod tests {
             assert_dark_no_records(&daemon, &fake, "takeover queue migration");
 
             successor.child.lock().unwrap().kill().expect("stop the fixture seat before production reap");
-            wait_for("fixture successor EOF", 6, || successor.exited.load(Ordering::Acquire));
+            wait_for_eof("fixture successor EOF", &successor);
             super::super::close_surface(&daemon, successor.id, super::super::CloseCause::Reap).unwrap();
             assert!(daemon.restored_queue.lock().unwrap().iter().any(|row| row["id"] == body));
             assert_dark_no_records(&daemon, &fake, "reap");
@@ -15279,7 +15279,7 @@ mod tests {
             assert!(sender_events(&d, "queue.handover_unknown").is_empty());
             assert!(saved.is_file() && ledger.is_dir(), "fixture must refuse terminal append without a row");
             s.child.lock().unwrap().kill().expect("stop only the fixture seat");
-            wait_for("fixture seat EOF", 6, || s.exited.load(Ordering::Acquire));
+            wait_for_eof("fixture seat EOF", &s);
             super::super::close_surface(&d, s.id, super::super::CloseCause::Reap).expect("actual fixture reap path");
             assert!(d.get_surface(s.id).is_none(), "reap removed the original seat");
             d.persist_queue_state();
@@ -15369,7 +15369,7 @@ mod tests {
             let state = crate::state::state_dir(&d.socket_path);
             let intent = crate::state::load_write_holds(&state)[&id].clone();
             s.child.lock().unwrap().kill().expect("stop only the fixture seat");
-            wait_for("fixture seat EOF", 6, || s.exited.load(Ordering::Acquire));
+            wait_for_eof("fixture seat EOF", &s);
             super::super::close_surface(&d, s.id, super::super::CloseCause::Reap).unwrap();
             assert!(d.get_surface(s.id).is_none());
             d.try_persist_queue_state(std::slice::from_ref(&id), true).unwrap();
@@ -15474,7 +15474,7 @@ mod tests {
             assert!(next.pending_queue.lock().unwrap().is_empty(), "migration left the claimed batch with its owner");
             assert_eq!(after.set_paused(true), 1, "pause reports a committed seat as uncancellable");
             post.child.lock().unwrap().kill().expect("stop only the fixture seat");
-            wait_for("committed fixture EOF", 6, || post.exited.load(Ordering::Acquire));
+            wait_for_eof("committed fixture EOF", &post);
             super::super::close_surface(&after, post.id, super::super::CloseCause::Reap).unwrap();
             assert!(after.get_surface(post.id).is_none());
             let detached_uncancellable = after.set_paused(true);
@@ -16047,6 +16047,21 @@ mod tests {
 
         fn events(d: &Arc<Daemon>, name: &str) -> Vec<Value> {
             d.bus.replay_after(0).into_iter().filter(|e| e["name"] == name).collect()
+        }
+
+        fn wait_for_eof(what: &str, seat: &Arc<Surface>) {
+            // Preserve the exact predicate and deadline. Observe the child only
+            // on the timeout path, without reaping or stopping any other seat.
+            let start = Instant::now();
+            wait_for(what, 6, || {
+                let exited = seat.exited.load(Ordering::Acquire);
+                if !exited && start.elapsed() >= Duration::from_secs(6) {
+                    let status = seat.child.try_lock().ok().map(|mut child| child.try_wait());
+                    eprintln!("channel {what} pid={} child={status:?} reader_eof={exited} output_gen={}",
+                        seat.pid, seat.output_gen.load(Ordering::Acquire));
+                }
+                exited
+            });
         }
 
         fn wait_for(what: &str, secs: u64, mut f: impl FnMut() -> bool) {
@@ -16685,7 +16700,10 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(100));
                 }
                 let ev = events(&daemon, "queue.handover_unknown");
-                assert_eq!(ev.len(), 1, "[{label}] {ev:?}");
+                assert_eq!(ev.len(), 1, "[{label}] {ev:?} holds={:?} pending={:?} lookups={} failed_settlements={:?} write_failures={:?}",
+                    daemon.write_holds.try_lock().ok().map(|g| g.len()), s.pending_queue.try_lock().ok().map(|q| q.len()),
+                    fake.calls().iter().filter(|c| matches!(c, Call::Lsof(_))).count(),
+                    events(&daemon, "queue.handover_settlement_failed"), events(&daemon, "queue.write_holds_persist_failed"));
                 assert_eq!(ev[0]["payload"]["entry_ids"], json!([id]), "[{label}]");
                 assert!(s.pending_queue.lock().unwrap().is_empty(), "[{label}] the row left the active queue");
                 assert!(fake.calls().is_empty(), "[{label}] never handed again: {:?}", fake.calls());
