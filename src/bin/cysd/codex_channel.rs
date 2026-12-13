@@ -271,6 +271,11 @@ pub(crate) fn env_for(daemon: &crate::state::Daemon) -> Arc<dyn Env> {
 
 #[cfg(test)]
 pub(crate) fn install_env(daemon: &crate::state::Daemon, env: Arc<dyn Env>) -> EnvGuard {
+    install_real_writers(daemon, env)
+}
+
+#[cfg(test)]
+pub(crate) fn install_real_writers(daemon: &crate::state::Daemon, env: Arc<dyn Env>) -> EnvGuard {
     let key = daemon.socket_path.clone();
     let mut envs = TEST_ENVS.lock().unwrap_or_else(|e| e.into_inner());
     assert!(!envs.contains_key(&key), "duplicate fixture environment: {key:?}");

@@ -16854,6 +16854,71 @@ mod tests {
             assert!(events(&daemon, "queue.delivered").is_empty());
         }
 
+        // This control deliberately keeps the Windows filesystem checks real.
+        #[cfg(windows)]
+        #[test]
+        fn cc_windows_real_writer_refusal_preserves_one_row_and_never_spawns() {
+            let _lock = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-real-win");
+            let (daemon, seat) = wp5_seat("cc-real-win", "codex");
+            let _cleanup = SeatCleanup(seat.clone());
+            let fake = Fake::new();
+            let _env_guard = cc::install_real_writers(&daemon, fake.clone());
+            let id = enqueue(&daemon, &seat, "checked persistence refusal", None);
+            let error = daemon.try_persist_queue_state(std::slice::from_ref(&id), true)
+                .expect_err("unadapted Windows WAL sync must refuse");
+            assert_eq!(error.raw_os_error(), Some(5), "real WAL stage: {error:?}");
+            let error = cc::test_persist_holds(&daemon).expect_err("unadapted Windows hold sync must refuse");
+            assert_eq!(error.raw_os_error(), Some(5), "real hold stage: {error:?}");
+            arm_held(&seat);
+            let wrote = seat.inject_track.wrote();
+            tick(&daemon);
+            wait_for("visible real writer refusal", 3, || {
+                !cc::test_seat_busy(&seat) && list_rows(&daemon, &seat).iter().any(|row|
+                    row["id"] == id && row["codex_channel"] == "off:codex_intent_write_failed")
+            });
+            assert_eq!(fake.calls().iter().filter(|c| matches!(c, Call::Lsof(_))).count(), 1);
+            assert!(fake.cli_calls().is_empty());
+            assert_eq!(seat.inject_track.wrote(), wrote);
+            let pending = seat.pending_queue.lock().unwrap();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].id, id);
+            drop(pending);
+            for event in ["queue.delivered", "queue.handed_over", "queue.handover_unknown"] {
+                assert!(events(&daemon, event).is_empty(), "{event}");
+            }
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn cc_windows_mac_simulation_is_scoped_and_propagates_write_failure() {
+            let _lock = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-sim-win");
+            let d = super::drill_daemon("cc-sim-win");
+            let dir = crate::state::state_dir(&d.socket_path);
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut hold = hold_record("sim-1", "handover");
+            hold.held_at = 100.0;
+            d.write_holds.lock().unwrap().insert("sim-1".into(), hold.clone());
+            let guard = cc::install_env(&d, Fake::new());
+            cc::test_persist_holds(&d).expect("simulated Mac hold snapshot");
+            assert_eq!(crate::state::load_write_holds(&dir)["sim-1"], hold);
+            let other = Daemon::new(d.socket_path.clone());
+            assert!(cc::test_persist_holds(&other).is_err(), "same path must not grant simulation");
+            let target = dir.join(crate::state::WRITE_HOLDS_FILE);
+            let saved = target.with_extension("sim-saved");
+            std::fs::rename(&target, &saved).unwrap();
+            std::fs::create_dir(&target).unwrap();
+            assert!(d.try_clear_handover_intent_durable("sim-1").is_err());
+            assert!(d.write_holds.lock().unwrap().contains_key("sim-1"));
+            std::fs::remove_dir(&target).unwrap();
+            std::fs::rename(&saved, &target).unwrap();
+            d.try_clear_handover_intent_durable("sim-1").unwrap();
+            assert!(crate::state::load_write_holds(&dir).is_empty());
+            drop(guard);
+            assert!(cc::test_persist_holds(&d).is_err(), "guard drop must restore real sync");
+        }
+
         /// G: only the owning daemon sees its installed test double.
         #[test]
         fn cc_test_env_is_scoped_to_fixture_daemon() {
