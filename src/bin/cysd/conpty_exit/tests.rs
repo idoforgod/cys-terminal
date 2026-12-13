@@ -1,6 +1,123 @@
 use super::*;
 use std::collections::VecDeque;
 
+#[test]
+fn u229_fix4_failed_private_job_does_not_refuse_launch() {
+    let (child, route) = launch(
+        false,
+        || Err::<(u32, ()), _>("create"),
+        || Ok::<_, ()>(7),
+        |why| assert_eq!(why, "create"),
+    )
+    .unwrap();
+    assert_eq!((child, route), (7, Route::Natural));
+}
+
+#[test]
+fn u229_fix4_nesting_denied_falls_back_once_or_bypasses_jobs() {
+    use std::cell::Cell;
+    for release in [false, true] {
+        let grouped = Cell::new(0);
+        let plain = Cell::new(0);
+        let warnings = Cell::new(0);
+        let (child, route) = launch(
+            release,
+            || {
+                grouped.set(grouped.get() + 1);
+                Err::<(u32, ()), _>("nesting")
+            },
+            || {
+                plain.set(plain.get() + 1);
+                Ok::<_, ()>(17)
+            },
+            |_| warnings.set(warnings.get() + 1),
+        )
+        .unwrap();
+        assert_eq!(child, 17);
+        assert_eq!(plain.get(), 1);
+        assert_eq!(grouped.get(), u32::from(!release));
+        assert_eq!(warnings.get(), u32::from(!release));
+        assert_eq!(
+            route,
+            if release {
+                Route::Release
+            } else {
+                Route::Natural
+            }
+        );
+    }
+}
+
+#[test]
+fn u229_fix4_daemon_job_failure_is_not_sticky() {
+    let slot = std::sync::OnceLock::new();
+    for (index, parent) in [None, Some(8), None].into_iter().enumerate() {
+        let (child, route) = launch(
+            false,
+            || {
+                let handle = once_ready(&slot, || parent).ok_or("parent")?;
+                Ok((23, *handle))
+            },
+            || Ok::<_, ()>(19),
+            |_| {},
+        )
+        .unwrap();
+        if index != 0 {
+            assert_eq!((child, route), (23, Route::Tracked(8)));
+        } else {
+            assert_eq!((child, route), (19, Route::Natural));
+        }
+    }
+    assert_eq!(once_ready(&slot, || panic!("cached parent lost")), Some(&8));
+}
+
+#[test]
+fn u229_fix4_plain_failure_propagates_and_grouped_success_never_retries() {
+    assert_eq!(
+        launch(
+            false,
+            || Err::<((), ()), _>("nested"),
+            || Err("plain"),
+            |_| {}
+        ),
+        Err("plain")
+    );
+    assert_eq!(
+        launch(
+            false,
+            || Ok((11, 5)),
+            || -> Result<_, ()> { panic!("duplicate") },
+            |_| panic!()
+        ),
+        Ok((11, Route::Tracked(5)))
+    );
+}
+
+#[test]
+fn u229_fix4_persistent_observation_error_retires() {
+    let mut calls = 0;
+    assert!(!poll_until(
+        || {
+            calls += 1;
+            assert!(calls <= 3, "unbounded retry");
+            None
+        },
+        || {}
+    ));
+    assert_eq!(calls, 3);
+    let mut samples = [None, None, Some(false), None, None, Some(true)].into_iter();
+    assert!(poll_until(|| samples.next().unwrap(), || {}));
+}
+
+#[test]
+fn u229_fix4_reader_has_sole_output_handle_on_error() {
+    let state = include_str!("../state.rs");
+    let reader = &state[state.find("let reader_writer_stop =").unwrap()..];
+    let error = &reader[reader.find("Err(e) =>").unwrap()..];
+    assert!(state.contains("control.take_output()"));
+    assert!(error[..error.find("break;").unwrap()].contains("drop(reader)"));
+}
+
 struct Fake {
     signaled: bool,
     export: bool,
