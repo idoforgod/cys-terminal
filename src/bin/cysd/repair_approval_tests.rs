@@ -1639,17 +1639,16 @@ fn submit_refuses_a_candidate_over_the_size_limit() {
     let cap = ledger::MAX_CANDIDATE_BYTES;
     resize(cap);
     TargetState::read_capped(&r.staged(&id), cap).unwrap();
-    for len in [
-        cap + 1,
-        // Keep the original sparse-file stress case where set_len is sparse.
-        #[cfg(unix)]
-        64 * 1024 * 1024 * 1024,
-    ] {
+    let check_refusal = |len| {
         resize(len);
         let e = submit(&r.ctx(T0), &worker(), &json!({"repair": "R-1"}), &t, &eff, Ok(())).unwrap_err();
         assert!(e.message.contains("over the size limit"), "{}", e.message);
         assert!(t.lock().unwrap().requests.is_empty());
-    }
+    };
+    check_refusal(cap + 1);
+    // Keep the original sparse-file stress case on Unix.
+    #[cfg(unix)]
+    check_refusal(64 * 1024 * 1024 * 1024);
 }
 
 /// RULINGS GR5 — while `submit` reads a candidate (a reader made slow by a test double: it waits for
