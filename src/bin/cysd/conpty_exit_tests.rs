@@ -1,6 +1,80 @@
 use super::*;
 use std::collections::VecDeque;
 
+// The provider keeps a client attached after the root exits. Only closing
+// the console unblocks the reader. The observer must never publish for it.
+#[test]
+fn u229_fix6_deliberate_stop_interrupts_live_client_wait() {
+    use std::sync::{mpsc, Arc};
+    use std::time::Duration;
+    struct Lingering {
+        export: bool,
+        console: Arc<Console<mpsc::Sender<()>>>,
+        waiting: mpsc::Sender<()>,
+        drained: mpsc::Receiver<()>,
+    }
+    impl Provider for Lingering {
+        fn wait_for_root(&mut self) -> bool { true }
+        fn fence(&mut self) {}
+        fn release(&mut self) -> bool { self.export }
+        fn drained(&mut self) -> bool {
+            self.waiting.send(()).unwrap();
+            self.drained.recv().is_ok()
+        }
+        fn tree_empty(&mut self) -> bool {
+            self.waiting.send(()).unwrap();
+            self.drained.recv().unwrap();
+            false
+        }
+        fn close(&mut self) { self.console.finish(); }
+    }
+    for export in [true, false] {
+        let (closed, eof) = mpsc::channel();
+        let console = Console::new(closed, |tx| tx.send(()).unwrap());
+        let (waiting, ready) = mpsc::channel();
+        let (drain, drained) = mpsc::channel();
+        let (publish, event) = mpsc::channel();
+        let mut observer = Lingering { export, console: Arc::clone(&console), waiting, drained };
+        let reader = std::thread::spawn(move || {
+            eof.recv().unwrap();
+            drain.send(()).unwrap();
+            publish.send(()).unwrap();
+            assert!(eof.recv().is_err(), "second close");
+        });
+        let worker = std::thread::spawn(move || drive(&mut observer));
+        let bound = Duration::from_secs(5);
+        ready.recv_timeout(bound).unwrap();
+        assert!(console.present(), "natural exit closed a live descendant");
+        assert!(event.try_recv().is_err());
+        console.teardown();
+        console.teardown();
+        event.recv_timeout(bound).expect("reader exit publication after explicit stop");
+        assert!(!console.present());
+        reader.join().unwrap();
+        worker.join().unwrap();
+    }
+}
+
+#[test]
+fn u229_fix6_natural_live_client_never_authorizes_close() {
+    for export in [true, false] {
+        let events = observe(true, export, false, &[Some(1), Some(2)]);
+        assert!(events.contains(&"live") && !events.contains(&"close"), "{events:?}");
+    }
+}
+
+#[test]
+fn u229_fix6_stop_sites_and_reader_fixture() {
+    let state = include_str!("state.rs");
+    let gov = include_str!("governance.rs");
+    let swap = state.split_once("fn test_release_conpty_on(").unwrap().1.split_once("\n}").unwrap().0;
+    assert!(swap.contains("s.teardown_console()"));
+    let close = gov.split_once("pub fn close_surface(").unwrap().1.split_once("\n}").unwrap().0;
+    assert!(close.contains("surface.teardown_console()"));
+    let rig = gov.split_once("fn r13c_rig(").unwrap().1.split_once("\n    }").unwrap().0;
+    assert!(rig.contains("R13C_READER") && rig.contains("WAIT_TIMEOUT"));
+}
+
 #[test]
 fn u229_fix4_failed_private_job_does_not_refuse_launch() {
     let (child, route) = launch(
