@@ -1265,6 +1265,9 @@ pub(crate) mod fixtures {
         "/Users/user/.codex/packages/standalone/releases/0.175.0-aarch64-apple-darwin/bin/codex";
     pub const LSOF_THREAD: &str = "01a25f69-81b9-7850-9c5b-c91291864dab";
     pub const LSOF_HOME: &str = "/RIG/codexhome-ch";
+    pub fn selection_paths(raw: &str, _windows: bool) -> String {
+        raw.to_owned()
+    }
     /// The seat's real executable path in the lsof fixture (line 5).
     pub const SEAT_EXE: &str =
         "/Users/user/.codex/packages/standalone/releases/0.174.0-aarch64-apple-darwin/bin/codex";
@@ -1476,6 +1479,20 @@ mod tests {
         // other `n` lines (sqlite files, the exe, a lock-looking name in the wrong place) are not threads
         let noise = scan_lsof("p1\nn/x/queue_1.sqlite\nn/x/thread-writer-locks/not-a-uuid.lock\nn/x/other/01a25f69-81b9-7850-9c5b-c91291864dab.lock\n");
         assert!(noise.locks.is_empty() && noise.rollouts.is_empty(), "{noise:?}");
+    }
+
+    #[test]
+    fn selection_fixture_has_an_absolute_home_for_both_hosts() {
+        for (raw, home) in [(LSOF_1_LOCK, LSOF_HOME), (LSOF_0175, HOME_0175)] {
+            for windows in [false, true] {
+                let capture = selection_paths(raw, windows);
+                let expected = if windows { format!("C:{home}") } else { home.to_owned() };
+                assert_eq!(scan_lsof(&capture).locks[0].0, Path::new(&expected));
+                if windows == cfg!(windows) {
+                    assert_eq!(pick_thread(&scan_lsof(&capture), &ok_facts).unwrap().home, Path::new(&expected));
+                }
+            }
+        }
     }
 
     // R: exactly one lock decides; 0 and 2+ do not (ruling D1).
