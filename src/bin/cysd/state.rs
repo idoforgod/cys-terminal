@@ -2330,6 +2330,8 @@ pub struct Surface {
     /// 정체된 pane의 블로킹 write가 tokio 워커·watchdog을 멈추는 경로를 원천 차단한다.
     pub write_tx: crate::writer_gate::WriterSender,
     pub master: Mutex<Box<dyn MasterPty + Send>>,
+    #[cfg(windows)]
+    conpty: Option<crate::conpty_exit::native::Control>,
     pub child: Mutex<Box<dyn Child + Send + Sync>>,
     pub parser: Mutex<vt100::Parser>,
     pub scrollback: Mutex<VecDeque<String>>,
@@ -2761,6 +2763,13 @@ pub enum EscRecount {
 }
 
 impl Surface {
+    #[cfg(windows)]
+    pub(crate) fn teardown_console(&self) {
+        if let Some(console) = &self.conpty {
+            console.teardown();
+        }
+    }
+
     /// Admission is registration with this already-spawned reader, not a sampled predicate.
     #[cfg(test)]
     pub(crate) fn p1_e0_subscribe_reader_completion(&self, sender: std::sync::mpsc::Sender<()>) -> Result<(), String> {
@@ -5942,9 +5951,8 @@ impl MasterPty for TestClosedPty {
 /// ★(0.14.53 · U229 · 시험 전용) 좌석들의 PTY master 를 [`TestClosedPty`] 로 교체해 **원본을 떨어뜨린다**.
 ///
 /// 【무엇을 증명하고 무엇을 증명하지 않는가 — 범위를 좁혀 적는다】
-/// * **Windows (ConPTY)**: this swap only releases the Surface's master reference.
-///   The exit observer can retain Inner during the exact-root wait and drain.
-///   Closing HPCON and observing EOF are separate native measurements.
+/// * **Windows (ConPTY)**: after unlocking, revoke the observer's close right
+///   even for a removed seat. The reader still drains and publishes the exit.
 /// * **unix**: ⛔**교체는 EOF 를 증명하지 않는다.** `try_clone_reader`·`take_writer` 가 master fd 를 각각
 ///   **dup** 하므로(`vendor/portable-pty/src/unix.rs:428`·`:437`) reader 는 독립 fd 를 들고 있고, master 원본을
 ///   떨어뜨려도 그 fd 는 닫히지 않는다. unix 의 EOF 는 **자식 종료로 slave 최종 참조가 사라질 때** 온다(종전과 같다).
@@ -5963,6 +5971,8 @@ pub(crate) fn test_release_conpty_on(seats: &[Arc<Surface>], windows: bool) -> u
         let mut guard = s.master.lock().unwrap_or_else(|e| e.into_inner());
         let old = std::mem::replace(&mut *guard, Box::new(TestClosedPty) as Box<dyn MasterPty + Send>);
         drop(guard);
+        #[cfg(windows)]
+        s.teardown_console();
         drop(old);
         #[cfg(all(test, windows))]
         if let Some(t) = &s.push4 { t.mark(&t.e.drop_master); }
@@ -8337,6 +8347,8 @@ impl Daemon {
             close_operation: Mutex::new(()),
             write_tx,
             master: Mutex::new(pair.master),
+            #[cfg(windows)]
+            conpty: pending_exit.as_ref().map(|p| Arc::clone(&p.control)),
             child: Mutex::new(child),
             parser: Mutex::new(vt100::Parser::new(rows, cols, SCROLLBACK_LINES)),
             scrollback: Mutex::new(VecDeque::with_capacity(1024)),

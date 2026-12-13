@@ -1527,6 +1527,14 @@ async fn async_main() {
 /// 소켓 파일을 제거한다. unix·windows 양쪽 종료 핸들러가 공유한다 (크로스플랫폼 대칭).
 /// (windows named pipe엔 제거할 파일이 없어 remove_file은 무해한 no-op이 된다.)
 fn shutdown_cleanup(daemon: &Arc<Daemon>, reason: &str) {
+    #[cfg(windows)]
+    {
+        let seats: Vec<_> = daemon.surfaces.lock().unwrap_or_else(|e| e.into_inner())
+            .values().cloned().collect();
+        for seat in seats {
+            seat.teardown_console();
+        }
+    }
     let scoped = governance::collect_scoped_for_shutdown(&daemon.ledger.lock().unwrap());
     for (pid, pgid) in scoped {
         governance::kill_group_or_pid(pid, pgid);

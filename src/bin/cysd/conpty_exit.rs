@@ -198,11 +198,53 @@ fn drive(provider: &mut impl Provider) {
     }
 }
 
+// A seat and its observer share one revocable close right. Neither a blocked
+// root wait nor a blocked reader holds a private copy of the console.
+pub(crate) struct Console<T> {
+    slot: std::sync::Mutex<Option<T>>,
+    close: fn(T),
+}
+
+impl<T: Send + 'static> Console<T> {
+    fn new(value: T, close: fn(T)) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self { slot: std::sync::Mutex::new(Some(value)), close })
+    }
+
+    fn present(&self) -> bool {
+        self.slot.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+
+    fn finish(&self) -> bool {
+        let value = self.slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let Some(value) = value else { return false };
+        (self.close)(value);
+        true
+    }
+
+    // Take ownership before dispatch. Older providers may flush synchronously.
+    // If dispatch fails, dropping the closure still closes outside all locks.
+    pub(crate) fn teardown(&self) {
+        struct Closing<T>(Option<T>, fn(T));
+        impl<T> Drop for Closing<T> {
+            fn drop(&mut self) {
+                if let Some(value) = self.0.take() {
+                    (self.1)(value);
+                }
+            }
+        }
+        let value = self.slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(value) = value {
+            let closing = Closing(Some(value), self.close);
+            let _ = std::thread::Builder::new().name("conpty-close".into()).spawn(move || drop(closing));
+        }
+    }
+}
+
 #[cfg(windows)]
 pub(crate) mod native {
-    //! One worker owns the wait, lifetime release and final close for one Windows PTY.
+    //! The observer handles natural exit. Explicit seat teardown can claim close first.
     //! No PID lookup. No reader, queue or daemon locks are held across a wait or close.
-    use super::{drive, launch, poll_until, Provider, Route};
+    use super::{drive, launch, poll_until, Console, Provider, Route};
     use crate::state::{winjob, Surface};
     use crate::writer_gate::WriterGate;
     use portable_pty::{win::conpty::ConPtyMasterPty, Child, CommandBuilder, PtyPair};
@@ -218,9 +260,11 @@ pub(crate) mod native {
 
     const BACKOFF: Duration = Duration::from_millis(50);
 
+    pub(crate) type Control = Arc<Console<ConPtyMasterPty>>;
+
     pub(crate) struct Pending {
         route: Route<OwnedHandle>,
-        control: ConPtyMasterPty,
+        pub(crate) control: Control,
         #[cfg(test)]
         probe: Option<Arc<Probe>>,
     }
@@ -281,7 +325,7 @@ pub(crate) mod native {
         )?;
         let pending = control.map(|control| Pending {
             route,
-            control,
+            control: Console::new(control, ConPtyMasterPty::close_console),
             #[cfg(test)]
             probe,
         });
@@ -313,7 +357,7 @@ pub(crate) mod native {
             };
             let mut observer = Observer {
                 route: self.route,
-                control: Some(self.control),
+                control: self.control,
                 gate: seat.write_tx.gate(),
                 root,
                 drained,
@@ -362,7 +406,7 @@ pub(crate) mod native {
         #[cfg(all(test, windows))]
         trace: Option<Arc<super::measure::Trace>>,
         route: Route<OwnedHandle>,
-        control: Option<ConPtyMasterPty>,
+        control: Control,
         gate: WriterGate,
         root: Root,
         drained: mpsc::Receiver<()>,
@@ -418,7 +462,14 @@ pub(crate) mod native {
             if !matches!(self.route, Route::Release) {
                 return false;
             }
-            let released = self.control.as_ref().unwrap().release_console();
+            let control = self.control.slot.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let Some(control) = control else { return false };
+            // The provider serializes release against taking HPCON. Do not
+            // hold the seat's close right while entering the provider.
+            let released = control.release_console();
+            if !released && !self.control.present() {
+                return false;
+            }
             #[cfg(all(test, windows))]
             if let Some(t) = &self.trace {
                 t.mark(if released {
@@ -447,6 +498,9 @@ pub(crate) mod native {
             };
             let empty = poll_until(
                 || {
+                    if !self.control.present() {
+                        return Some(true); // deliberate close already took the right
+                    }
                     let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION =
                         unsafe { std::mem::zeroed() };
                     let ok = unsafe {
@@ -491,7 +545,7 @@ pub(crate) mod native {
                     self.id
                 );
             }
-            empty
+            empty && self.control.present()
         }
 
         fn close(&mut self) {
@@ -502,7 +556,9 @@ pub(crate) mod native {
                 }
                 t.mark(&t.e.closing);
             }
-            self.control.take().unwrap().close_console();
+            if !self.control.finish() {
+                return; // teardown owns close, do not report a second one
+            }
             #[cfg(all(test, windows))]
             if let Some(t) = &self.trace {
                 t.mark(&t.e.closed);
@@ -557,6 +613,7 @@ mod tests;
 // threads install a session. Observer and reader paths stamp fixed storage.
 #[cfg(all(test, windows))]
 pub(crate) mod measure {
+    pub(crate) const R13C_READER: &str = "[Console]::OpenStandardInput().CopyTo([IO.Stream]::Null)";
     use crate::{state::Surface, writer_gate::WriterGate};
     use std::cell::RefCell;
     use std::fmt::Write;
@@ -759,7 +816,7 @@ pub(crate) mod measure {
             let expected = if case.label == "C" {
                 "cmd.exe /D /Q /C more"
             } else {
-                "cat >/dev/null"
+                R13C_READER
             };
             if case.trace.is_some() || cmd != Some(expected) {
                 return None;

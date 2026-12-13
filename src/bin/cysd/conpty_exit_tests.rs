@@ -39,7 +39,7 @@ fn u229_fix6_deliberate_stop_interrupts_live_client_wait() {
             eof.recv().unwrap();
             drain.send(()).unwrap();
             publish.send(()).unwrap();
-            assert!(eof.recv().is_err(), "second close");
+            assert_eq!(eof.recv_timeout(Duration::from_secs(5)), Err(mpsc::RecvTimeoutError::Disconnected));
         });
         let worker = std::thread::spawn(move || drive(&mut observer));
         let bound = Duration::from_secs(5);
@@ -56,6 +56,30 @@ fn u229_fix6_deliberate_stop_interrupts_live_client_wait() {
 }
 
 #[test]
+fn u229_fix6_close_flush_never_waits_on_the_stop_caller() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    let (unblock, flush) = mpsc::channel();
+    let (returned, done) = mpsc::channel();
+    let (closed, observed) = mpsc::channel();
+    let console = Console::new((flush, closed), |(flush, closed)| {
+        flush.recv().unwrap();
+        closed.send(()).unwrap();
+    });
+    let stop = std::thread::spawn(move || {
+        console.teardown();
+        assert!(!console.finish(), "observer retained a second close");
+        returned.send(()).unwrap();
+    });
+    let bound = Duration::from_secs(5);
+    let result = done.recv_timeout(bound);
+    unblock.send(()).unwrap();
+    result.expect("stop caller waited for console flush");
+    observed.recv_timeout(bound).unwrap();
+    stop.join().unwrap();
+}
+
+#[test]
 fn u229_fix6_natural_live_client_never_authorizes_close() {
     for export in [true, false] {
         let events = observe(true, export, false, &[Some(1), Some(2)]);
@@ -69,8 +93,10 @@ fn u229_fix6_stop_sites_and_reader_fixture() {
     let gov = include_str!("governance.rs");
     let swap = state.split_once("fn test_release_conpty_on(").unwrap().1.split_once("\n}").unwrap().0;
     assert!(swap.contains("s.teardown_console()"));
-    let close = gov.split_once("pub fn close_surface(").unwrap().1.split_once("\n}").unwrap().0;
+    let close = gov.split_once("fn close_surface_effect(").unwrap().1.split_once("\n}").unwrap().0;
     assert!(close.contains("surface.teardown_console()"));
+    let stop = include_str!("main.rs").split_once("fn shutdown_cleanup(").unwrap().1.split_once("\n}").unwrap().0;
+    assert!(stop.contains("seat.teardown_console()"));
     let rig = gov.split_once("fn r13c_rig(").unwrap().1.split_once("\n    }").unwrap().0;
     assert!(rig.contains("R13C_READER") && rig.contains("WAIT_TIMEOUT"));
 }

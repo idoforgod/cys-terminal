@@ -5330,6 +5330,8 @@ fn close_surface_effect(daemon: &Arc<Daemon>, operation: CloseOperation<'_>, cau
         // kill 후 reap — 좀비 잔존 차단 (reader 스레드의 try_wait와는 같은 Mutex로 직렬화)
         let _ = child.wait();
     }
+    #[cfg(windows)]
+    surface.teardown_console();
     daemon.bus.publish(
         "surface.closed",
         "surface",
@@ -30441,15 +30443,39 @@ mod tests {
 
     // ─────────── 13c (TICKET-S1-RULES-13bc (ii)): the recording language check ───────────
 
+    #[cfg(windows)]
+    type R13cDaemon = DeadmanFixture;
+    #[cfg(not(windows))]
+    type R13cDaemon = Arc<Daemon>;
+
     /// A drained seat (input read and dropped), an isolated ledger.
-    fn r13c_rig(tag: &str) -> (Arc<Daemon>, Arc<crate::state::Surface>) {
+    fn r13c_rig(tag: &str) -> (R13cDaemon, Arc<crate::state::Surface>) {
         crate::delivery::tests::isolate_state_dir_for_thread(tag);
         let daemon = drill_daemon(tag);
+        #[cfg(windows)]
+        let daemon = DeadmanFixture(daemon);
+        #[cfg(windows)]
+        let command = crate::conpty_exit::measure::R13C_READER;
+        #[cfg(not(windows))]
+        let command = "cat >/dev/null";
         let s = daemon
-            .create_surface(None, Some("cat >/dev/null".into()), None, None, 24, 80)
+            .create_surface(None, Some(command.into()), None, None, 24, 80)
             .expect("create surface");
         daemon.surfaces.lock().unwrap().insert(s.id, s.clone());
         std::thread::sleep(std::time::Duration::from_millis(700));
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::{Foundation::WAIT_TIMEOUT, System::Threading::WaitForSingleObject};
+            let mut child = s.child.lock().unwrap();
+            let handle = child.as_raw_handle().expect("R13C missing root process handle");
+            // Borrow the owned root handle under its lock. A zero-time poll cannot wait.
+            let state = unsafe { WaitForSingleObject(handle, 0) };
+            if state != WAIT_TIMEOUT {
+                let status = child.try_wait();
+                drop(child);
+                panic!("{tag} reader unavailable before enqueue: pid={} command={command} wait={state} status={status:?}", s.pid);
+            }
+        }
         (daemon, s)
     }
 
