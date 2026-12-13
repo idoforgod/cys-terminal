@@ -73,6 +73,14 @@ fn no_piped_path_repair(source: &str) -> bool {
     })
 }
 
+fn uses_creation_flag<'a>(lines: impl Iterator<Item = &'a str>, expected: &str) -> bool {
+    let mut calls = lines.filter_map(|line| line.split_once("kernel32::CreateProcessW("));
+    let Some((_, arguments)) = calls.next() else {
+        return false;
+    };
+    calls.next().is_none() && arguments.split(',').nth(5).map(str::trim) == Some(expected)
+}
+
 fn undo_hook_skips_update(source: &str) -> bool {
     let uninstall = hook_macro(source, "!macro NSIS_HOOK_PREUNINSTALL");
     let branch = [
@@ -99,6 +107,27 @@ fn windows_path_repair_cannot_fail_the_installer() {
         no_piped_path_repair(HOOK),
         "PATH repair must not use nsExec pipes"
     );
+    let detached = "i 0x00000008";
+    let old = "i 0x08000000";
+    let is_detached = |source| {
+        uses_creation_flag(
+            hook_macro(source, "!macro CYS_PATH_REPAIR_HOOK ACTION").into_iter(),
+            detached,
+        )
+    };
+    assert!(
+        is_detached(HOOK),
+        "the installed PATH hook must use DETACHED_PROCESS"
+    );
+    let old_hook = HOOK.replacen(detached, old, 1);
+    assert!(!is_detached(&old_hook));
+    let control = include_str!("../scripts/tests/row6-old-flag-control.nsi");
+    assert!(
+        uses_creation_flag(hook_lines(control), old),
+        "the test-only control must use CREATE_NO_WINDOW"
+    );
+    let detached_control = control.replacen(old, detached, 1);
+    assert!(!uses_creation_flag(hook_lines(&detached_control), old));
 
     let moved = HOOK.replacen(INSTALL_PATH_HOOK, "", 1).replacen(
         "cys_post_ok:",

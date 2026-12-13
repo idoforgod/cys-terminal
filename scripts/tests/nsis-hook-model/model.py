@@ -107,7 +107,7 @@ EXPECTED_MACROS = {
 # sha256 over the sorted census the mirrors depend on: anchors/tokens + the
 # normalized BODY hashes of the modeled macros/callbacks + POSTINSTALL order
 # (see hook_guard)
-GUARD_PIN = "6812a26f6f04cafab27ffb4d498dff8a995b26b53e926e7d18b0dba7e8dbcdd9"
+GUARD_PIN = "546f7c354e0bc3ca4461230aefb1177a1e5355f30a1d0df786c2eb6e0c00f0a5"
 
 
 def hook_path():

@@ -674,7 +674,7 @@ cys_pre_single:
   IntOp $2 $1 + 68
   System::Call '*$1(i 68)' ; cb; flags and std handles remain zero
   StrCpy $0 '"$INSTDIR\cys.exe" path-repair ${ACTION}'
-  System::Call 'kernel32::CreateProcessW(w "$INSTDIR\cys.exe", w r0, p 0, p 0, i 0, i 0x08000000, p 0, p 0, p r1, p r2) i.r0 ?e'
+  System::Call 'kernel32::CreateProcessW(w "$INSTDIR\cys.exe", w r0, p 0, p 0, i 0, i 0x00000008, p 0, p 0, p r1, p r2) i.r0 ?e'
   Pop $4
   StrCmp $0 0 cys_path_${ACTION}_free
   System::Call '*$2(p .r8, p .r9)'

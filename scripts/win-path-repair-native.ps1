@@ -324,6 +324,44 @@ function ReadPathHookResult([string]$InstallDirectory, [datetime]$StartedAt) {
     $result.termination = $Matches[6]
     return $result
 }
+function MeasureOldFlagControl {
+    $result = [ordered]@{
+        status = 'unmeasured'; flag = '0x08000000'; argument = '--version'
+        parent = 'x86 Unicode NSIS GUI'; consoleCP = $null
+        startError = $null; startErrorHex = $null; exitCode = $null; exitHex = $null
+        compilerExit = $null; launcherExit = $null; error = $null
+    }
+    try {
+        $compiler = Join-Path $env:LOCALAPPDATA 'tauri\NSIS\makensis.exe'
+        $source = Join-Path $PSScriptRoot 'tests\row6-old-flag-control.nsi'
+        $scriptCopy = Join-Path $scratch 'row6-old-flag-control.nsi'
+        Copy-Item -LiteralPath $source -Destination $scriptCopy
+        $result.compilerExit = InvokeFixtureChild $compiler @('/V1', '/WX', '/INPUTCHARSET', 'UTF8', $scriptCopy) 15000
+        if ($result.compilerExit -ne 0) { throw 'The old-flag launcher did not compile.' }
+        $launcher = Join-Path $scratch 'row6-old-flag-control.exe'
+        $result.launcherExit = InvokeFixtureChild $launcher @() 15000 @{
+            ROW6_OLD_FLAG_CYS = $cys; ROW6_OLD_FLAG_CWD = $expectedInstallDirectory
+        }
+        if ($result.launcherExit -ne 0) { throw 'The old-flag launcher did not leave a usable result.' }
+        $receipt = Join-Path $scratch 'row6-old-flag-result.txt'
+        $record = [IO.File]::ReadAllText($receipt)
+        if ($record -cnotmatch '\Astatus=(parent-has-console|start-error|wait-error|timeout|exit-query-error|exit) code=(-?[0-9]{1,10}) consoleCP=([0-9]{1,10})\r\n\z') {
+            throw 'The old-flag launcher returned an invalid result.'
+        }
+        $code = [long]$Matches[2]
+        $result.status = $Matches[1]
+        $result.consoleCP = [long]$Matches[3]
+        $hex = '0x{0:X8}' -f ($code -band [long]4294967295)
+        if ($result.status -ceq 'exit') {
+            $result.exitCode = $code
+            $result.exitHex = $hex
+        } elseif ($result.status -ceq 'start-error') {
+            $result.startError = $code
+            $result.startErrorHex = $hex
+        }
+    } catch { $result.error = FixtureError $_ }
+    return $result
+}
 function MeasureRawPath($Image, [string]$ExpectedPrefix) {
     $present = $null -ne $Image
     $decoded = if ($present) { [Text.Encoding]::Unicode.GetString($Image.Bytes) } else { $null }
@@ -402,6 +440,8 @@ $state = Join-Path $env:LOCALAPPDATA 'cys-path-repair'
 $cys = Join-Path $env:LOCALAPPDATA 'cys\cys.exe'
 $expectedInstallDirectory = [IO.Path]::GetDirectoryName($cys)
 $postInstallPath = $null
+$postInstallAssertionReached = $false
+$oldFlagControl = [ordered]@{ status = 'not-run' }
 $pathHook = [ordered]@{ source = 'cys-path-repair-hook.txt'; status = 'not-read' }
 $notTheHook = [ordered]@{ label = 'not-the-hook'; attempted = $false; exitCode = $null; stdout = $null; stderr = $null; pathAfter = $null; error = $null }
 $shell = (Get-Process -Id $PID).Path
@@ -419,6 +459,7 @@ function WriteFixtureEvidence([switch]$PathCheckpoint) {
         expectedInstallDirectory = $expectedInstallDirectory
         postInstallPath = $postInstallPath
         pathHook = $pathHook
+        oldFlagControl = $oldFlagControl
         notTheHook = $notTheHook
         passed = @($Cells.ToArray())
         registryTouched = $registryTouched
@@ -507,6 +548,7 @@ try {
     Check (SameResolvedExecutable $alias $cys) 'verbatim report names the installed file'
     Check (-not (SameResolvedExecutable $Installer $cys)) 'different executable refused by file identity'
     $pathText = [Text.Encoding]::Unicode.GetString($after.Bytes)
+    $postInstallAssertionReached = $true
     Check ($after.Kind -eq $sample.Kind -and $pathText.EndsWith([char]0) -and
         $pathText.StartsWith($seedPrefix, [StringComparison]::Ordinal)) 'post-install prefix and registry type'
     $added = $pathText.Substring($seedPrefix.Length, $pathText.Length - $seedPrefix.Length - 1)
@@ -547,6 +589,11 @@ try {
         $failure = FixtureError $_
         throw
     } finally {
+        # Run after the existing checks and cleanup to keep this report-only and
+        # avoid changing the time available for the notification assertion.
+        if ($postInstallAssertionReached -and $restored) {
+            $oldFlagControl = MeasureOldFlagControl
+        }
         WriteFixtureEvidence
     }
 }

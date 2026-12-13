@@ -3068,13 +3068,13 @@ mod tests {
         }
         assert_eq!(
             git_blob_id(&lf),
-            "db2b8cf3dd26283386481677ab61769f44ef0aec",
+            "3ee67a878df464ecccd9d2ea9a2427bfd364b9d7",
             "D5 permits only the approved 0.15.6 row 6 NSIS hook at the pinned blob (fatal class WIN)"
         );
         // Check the CRLF bytes as read by makensis in addition to the git blob.
         assert_eq!(
             sha_of(&dir.join("nsis-hooks.nsh")),
-            "7083793ec1b1f44ee80ad34c87dd9cfe1eb0d833f57bc04ac1229ad47b4075b1",
+            "b9b0c9697f0fad4838b0af390604e9d55388b1f835080ea3495d2fe99a7f798c",
             "D5 hook checkout differs from the approved 0.15.6 row 6 CRLF bytes (fatal class WIN)"
         );
     }
