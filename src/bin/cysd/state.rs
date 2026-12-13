@@ -2265,6 +2265,7 @@ pub struct CreatedBy {
 }
 
 #[cfg(all(test, windows))]
+#[path = "channel_eof_trace.rs"]
 pub(crate) mod channel_eof_trace;
 
 pub struct Surface {

@@ -481,4 +481,5 @@ pub(crate) mod native {
 }
 
 #[cfg(test)]
+#[path = "conpty_exit_tests.rs"]
 mod tests;

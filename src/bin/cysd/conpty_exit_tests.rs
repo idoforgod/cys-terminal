@@ -111,7 +111,7 @@ fn u229_fix4_persistent_observation_error_retires() {
 
 #[test]
 fn u229_fix4_reader_has_sole_output_handle_on_error() {
-    let state = include_str!("../state.rs");
+    let state = include_str!("state.rs");
     let reader = &state[state.find("let reader_writer_stop =").unwrap()..];
     let error = &reader[reader.find("Err(e) =>").unwrap()..];
     assert!(state.contains("control.take_output()"));
@@ -212,7 +212,7 @@ fn u229_fix3_missing_export_requires_empty_tree() {
 
 #[test]
 fn u229_fix3_reader_alone_publishes_after_final_chunk() {
-    let state = include_str!("../state.rs");
+    let state = include_str!("state.rs");
     let reader = &state[state.find("let reader_writer_stop =").unwrap()..];
     let reader = &reader[..reader.find("Ok(surface)").unwrap()];
     assert_eq!(reader.matches("surf.exited.store(true").count(), 1);
@@ -221,7 +221,7 @@ fn u229_fix3_reader_alone_publishes_after_final_chunk() {
         reader.find("daemon.ingest_output(&surf, chunk)").unwrap()
             < reader.find("surf.exited.store(true").unwrap()
     );
-    let observer = include_str!("../conpty_exit.rs");
+    let observer = include_str!("conpty_exit.rs");
     for forbidden in [
         ".exited.store(",
         ".publish(",
