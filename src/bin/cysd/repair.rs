@@ -395,13 +395,12 @@ pub(crate) fn product_pause_in_force(daemon: &Daemon, pack_dir: &Path) -> bool {
     daemon.paused.load(std::sync::atomic::Ordering::Relaxed) || pause_mark_present(pack_dir)
 }
 
-/// The pack's `AUTOPILOT_PAUSED` mark (RULINGS HP2), read the bounded way: one look at the name, no link
-/// followed, no content read; present → paused, and anything but "not found" (it cannot be judged) →
-/// paused too.
+/// HP2: never follow or read the marker. Windows can return NotFound for an
+/// invalid parent too. Only a missing marker in a directory permits repair.
 pub(crate) fn pause_mark_present(pack_dir: &Path) -> bool {
     match std::fs::symlink_metadata(pack_dir.join("AUTOPILOT_PAUSED")) {
-        Ok(_) => true,
-        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => !pack_dir.is_dir(),
+        _ => true,
     }
 }
 
