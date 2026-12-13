@@ -101,12 +101,13 @@ INT_FAULT_CAP = int(os.environ.get("CYS_MODEL_INT_FAULT_CAP", "3"))
 EXPECTED_MACROS = {
     "CYS_RENAME_RETRY", "CYS_ORACLE", "CYS_RESTORE_SLOT", "CYS_PLACE",
     "CYS_UNPLACE", "CYS_SLOT_CLEANUP", "CYS_LASTDITCH", "CYS_ABORT_RESCUE",
+    "CYS_PATH_REPAIR_HOOK",
     "NSIS_HOOK_PREINSTALL", "NSIS_HOOK_POSTINSTALL", "NSIS_HOOK_PREUNINSTALL",
 }
 # sha256 over the sorted census the mirrors depend on: anchors/tokens + the
 # normalized BODY hashes of the modeled macros/callbacks + POSTINSTALL order
 # (see hook_guard)
-GUARD_PIN = "e0451d4035d4cf640e031dccb5e7b886fa514aeb1ad18f88be9fb413ebfb3819"
+GUARD_PIN = "6812a26f6f04cafab27ffb4d498dff8a995b26b53e926e7d18b0dba7e8dbcdd9"
 
 
 def hook_path():

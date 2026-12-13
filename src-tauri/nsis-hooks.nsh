@@ -657,6 +657,83 @@ cys_pre_single:
   Sleep 500
 !macroend
 
+; PATH repair is optional. Run the exact installed executable without inherited
+; handles. The x86 Unicode NSIS stub owns both structures even for the x64 app.
+!macro CYS_PATH_REPAIR_HOOK ACTION
+  !if ${NSIS_PTR_SIZE} != 4
+    !error "The Cys PATH hook requires the x86 NSIS stub layout"
+  !endif
+  System::Store 's'
+  StrCpy $3 "start-error"
+  StrCpy $4 8 ; ERROR_NOT_ENOUGH_MEMORY if the zeroed allocation fails
+  StrCpy $5 0
+  StrCpy $7 "none"
+  System::Alloc 84 ; STARTUPINFOW (68 bytes) and PROCESS_INFORMATION (16 bytes)
+  Pop $1
+  StrCmp $1 0 cys_path_${ACTION}_record
+  IntOp $2 $1 + 68
+  System::Call '*$1(i 68)' ; cb; flags and std handles remain zero
+  StrCpy $0 '"$INSTDIR\cys.exe" path-repair ${ACTION}'
+  System::Call 'kernel32::CreateProcessW(w "$INSTDIR\cys.exe", w r0, p 0, p 0, i 0, i 0x08000000, p 0, p 0, p r1, p r2) i.r0 ?e'
+  Pop $4
+  StrCmp $0 0 cys_path_${ACTION}_free
+  System::Call '*$2(p .r8, p .r9)'
+  System::Call 'kernel32::CloseHandle(p r9)'
+  System::Call 'kernel32::WaitForSingleObject(p r8, i 15000) i.r0 ?e'
+  Pop $4
+  StrCmp $0 0 cys_path_${ACTION}_exit
+  StrCpy $3 "wait-error"
+  StrCmp $0 258 0 cys_path_${ACTION}_terminate ; WAIT_TIMEOUT
+  StrCpy $3 "timeout"
+  StrCpy $4 258
+  StrCpy $5 1
+cys_path_${ACTION}_terminate:
+  StrCpy $7 "unconfirmed"
+  System::Call 'kernel32::TerminateProcess(p r8, i 124)'
+  ; Termination is asynchronous. This confirmation also has a finite bound.
+  System::Call 'kernel32::WaitForSingleObject(p r8, i 1000) i.r0'
+  StrCmp $0 0 0 cys_path_${ACTION}_close
+  StrCpy $7 "confirmed"
+  Goto cys_path_${ACTION}_close
+cys_path_${ACTION}_exit:
+  StrCpy $3 "exit-query-error"
+  System::Call 'kernel32::GetExitCodeProcess(p r8, *i .r0) i.r9 ?e'
+  Pop $4
+  StrCmp $9 0 cys_path_${ACTION}_close
+  StrCpy $3 "exit"
+  StrCpy $4 $0
+cys_path_${ACTION}_close:
+  System::Call 'kernel32::CloseHandle(p r8)'
+cys_path_${ACTION}_free:
+  System::Free $1
+cys_path_${ACTION}_record:
+  System::Call 'kernel32::GetSystemTimeAsFileTime(*l .r6)'
+  StrCpy $2 "action=${ACTION} status=$3 code=$4 timeout=$5 utcFileTime=$6 version=${VERSION} termination=$7"
+  DetailPrint "Cys PATH repair: $2"
+  ; Write and flush a temporary sibling, then replace only the marker entry.
+  ClearErrors
+  GetTempFileName $8 "$INSTDIR"
+  IfErrors cys_path_${ACTION}_record_error
+  FileOpen $9 "$8" w
+  IfErrors cys_path_${ACTION}_delete_temp
+  FileWrite $9 "$2$\r$\n"
+  IfErrors cys_path_${ACTION}_close_temp
+  System::Call 'kernel32::FlushFileBuffers(p r9) i.r0'
+  FileClose $9
+  StrCmp $0 0 cys_path_${ACTION}_delete_temp
+  System::Call 'kernel32::MoveFileExW(w r8, w "$INSTDIR\cys-path-repair-hook.txt", i 9) i.r0'
+  StrCmp $0 0 cys_path_${ACTION}_delete_temp cys_path_${ACTION}_done
+cys_path_${ACTION}_close_temp:
+  FileClose $9
+cys_path_${ACTION}_delete_temp:
+  Delete "$8"
+cys_path_${ACTION}_record_error:
+  DetailPrint "Cys PATH repair result could not be saved."
+cys_path_${ACTION}_done:
+  System::Store 'l'
+  ClearErrors
+!macroend
+
 !macro NSIS_HOOK_POSTINSTALL
   ; cys-app 의 오라클 기대값 — 원본은 템플릿 define ${MAINBINARYSRCPATH}. 훅 최상단에서는
   ; 쓸 수 없고(훅이 먼저 include), 매크로 본문은 !insertmacro 시점(템플릿 Section 내부)에
@@ -788,8 +865,7 @@ cys_post_ok:
 cys_post_nomarker:
   ClearErrors
   ; Optional PATH repair never changes the installer outcome.
-  nsExec::ExecToLog '"$INSTDIR\cys.exe" path-repair install'
-  Pop $R0
+  !insertmacro CYS_PATH_REPAIR_HOOK install
   ClearErrors
 
   ; 바탕화면 바로가기 자동 생성(2026-07-05 오너 지시). Tauri NSIS 템플릿은 일반 GUI 설치에서
@@ -803,8 +879,7 @@ cys_post_nomarker:
 !macro NSIS_HOOK_PREUNINSTALL
   ; A product update retains the current PATH receipt. Explicit uninstall may undo it.
   StrCmp $UpdateMode 1 cys_un_path_done
-  nsExec::ExecToLog '"$INSTDIR\cys.exe" path-repair undo'
-  Pop $R0
+  !insertmacro CYS_PATH_REPAIR_HOOK undo
 cys_un_path_done:
   ClearErrors
   ; 제거(uninstall)는 의도적 전면 종료 — 세션 보존 대상이 아니다. lame-duck(.prev*)까지 정리.

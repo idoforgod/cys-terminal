@@ -1861,9 +1861,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          want_nsh=20ddc22c206352684fa81b1195b42c5f0d3d0b0b
+          want_nsh=db2b8cf3dd26283386481677ab61769f44ef0aec
           want_win=3ba81752b26ee9ba34eb8e757efb0dd6dd070d5fd5d49ec516f2ce0101ec1953
-          want_nsh_tree=939813080041a14c7a59823e90616be37f6f2732268f353811ddd7711024bf0b
+          want_nsh_tree=7083793ec1b1f44ee80ad34c87dd9cfe1eb0d833f57bc04ac1229ad47b4075b1
           got_nsh="$(git rev-parse HEAD:src-tauri/nsis-hooks.nsh)"
           got_nsh_tree="$(shasum -a 256 src-tauri/nsis-hooks.nsh | cut -d' ' -f1)"
           got_win="$(git show HEAD:src-tauri/tauri.windows.conf.json | shasum -a 256 | cut -d' ' -f1)"

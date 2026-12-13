@@ -141,6 +141,13 @@ PASS 조건: `cys --version` 이 **신 버전** · `cys-install-failure.txt` 부
 > 모든 게이트를 통과한 뒤에만 쓰이므로, 실패·중단한 설치로는 갱신되지 않는다
 > (= 이 파일의 값이 '마지막으로 실제 반영된 버전').
 
+`cys-path-repair-hook.txt` beside the version marker records the latest optional
+PATH repair attempt. It contains the action, result code, timeout flag, UTC
+FILETIME, installer version and termination status. An explicit uninstall
+records its undo attempt and leaves the receipt in the installation directory.
+Update-mode uninstall skips undo. The receipt has no PATH contents and does not
+affect the installer or uninstaller result.
+
 ---
 
 ## P3 — 세션 무손실(회귀 확인)
