@@ -10,6 +10,7 @@ if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hoste
 }
 $Installer = (Resolve-Path -LiteralPath $Installer).Path
 $Evidence = [IO.Path]::GetFullPath($Evidence)
+$installerHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $Installer).Hash
 Add-Type -TypeDefinition @'
 using System;
 using System.Collections.Generic;
@@ -128,6 +129,13 @@ public static class Row6Native {
     [DllImport("kernel32", SetLastError=true)] static extern bool GetExitCodeProcess(IntPtr process, out int code);
     [DllImport("kernel32")] static extern bool CloseHandle(IntPtr handle);
     [DllImport("kernel32")] static extern bool TerminateProcess(IntPtr process, uint code);
+    [DllImport("kernel32")] static extern IntPtr GetCurrentProcess();
+    [DllImport("kernel32", SetLastError=true)] static extern bool IsProcessInJob(
+        IntPtr process, IntPtr job, [MarshalAs(UnmanagedType.Bool)] out bool result);
+    public static bool? InJob() {
+        bool result;
+        return IsProcessInJob(GetCurrentProcess(), IntPtr.Zero, out result) ? result : (bool?)null;
+    }
     public static int RestrictedChild(string app, string command) {
         IntPtr token;
         using (var identity = WindowsIdentity.GetCurrent(TokenAccessLevels.MaximumAllowed)) {
@@ -198,17 +206,6 @@ public static class Row6Native {
 }
 '@
 
-$principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
-if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-    if ($Restricted) { throw 'Windows native PATH fixture still has an elevated token.' }
-    $shell = (Get-Process -Id $PID).Path
-    $command = '"{0}" -NoProfile -File "{1}" -Installer "{2}" -Evidence "{3}" -Restricted' -f $shell,$PSCommandPath,$Installer,$Evidence
-    $code = [Row6Native]::RestrictedChild($shell, $command)
-    if (Test-Path -LiteralPath $Evidence) { Get-Content -LiteralPath $Evidence }
-    if ($code -ne 0) { throw "Restricted Windows public PATH fixture rc=$code" }
-    exit 0
-}
-
 function RawEqual($left, $right) {
     if ($null -eq $left -or $null -eq $right) { return ($null -eq $left -and $null -eq $right) }
     return $left.Kind -eq $right.Kind -and
@@ -222,64 +219,169 @@ function SameResolvedExecutable([string]$Reported, [string]$Installed) {
     if ([string]::IsNullOrEmpty($Reported)) { return $false }
     return [Row6Native]::SameFile($Reported, $Installed)
 }
-function Lookup([bool]$Expected, [string]$Command) {
-    $cmdPath = Join-Path $env:SystemRoot 'System32\cmd.exe'
-    $start = [Row6Native]::FreshProcess($cmdPath, $scratch)
-    foreach ($arg in @('/d', '/c', "where.exe $Command && $Command --version")) { $start.ArgumentList.Add($arg) }
-    $start.RedirectStandardOutput = $true
-    $start.RedirectStandardError = $true
+function LookupArguments([string]$Command) {
+    @('/d', '/c', "where.exe $Command && $Command --version")
+}
+function InvokeFixtureChild([string]$Image, [string[]]$Arguments, [int]$TimeoutMs, [bool]$Capture = $true) {
+    $start = [Row6Native]::FreshProcess($Image, $scratch)
+    foreach ($arg in $Arguments) { $start.ArgumentList.Add($arg) }
+    # With capture, supply all three handles instead of retaining ambient stdin.
+    $start.RedirectStandardInput = $Capture
+    $start.RedirectStandardOutput = $Capture
+    $start.RedirectStandardError = $Capture
     $child = [Diagnostics.Process]::Start($start)
-    $reader = $child.StandardOutput.ReadToEndAsync()
-    $errorReader = $child.StandardError.ReadToEndAsync()
-    if (-not $child.WaitForExit(15000)) { $child.Kill($true); throw 'cmd.exe command lookup timed out' }
-    $text = $reader.GetAwaiter().GetResult()
-    $null = $errorReader.GetAwaiter().GetResult()
-    $code = $child.ExitCode
-    $child.Dispose()
-    if ($Expected) {
-        return ($code -eq 0 -and (SameResolvedExecutable ($text -split '\r?\n')[0] $cys))
+    if ($null -eq $child) { throw "No process handle for $Image." }
+    try {
+        $stdout = ''
+        $stderr = ''
+        if ($Capture) {
+            $child.StandardInput.Close()
+            $outTask = $child.StandardOutput.ReadToEndAsync()
+            $errTask = $child.StandardError.ReadToEndAsync()
+        }
+        if (-not $child.WaitForExit($TimeoutMs)) {
+            $child.Kill($true)
+            $null = $child.WaitForExit(2000)
+            throw [TimeoutException]::new("$Image exceeded ${TimeoutMs}ms.")
+        }
+        if ($Capture) {
+            if (-not [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($outTask, $errTask), 2000)) {
+                throw [TimeoutException]::new("Output streams did not close for $Image.")
+            }
+            $stdout = $outTask.GetAwaiter().GetResult()
+            $stderr = $errTask.GetAwaiter().GetResult()
+        }
+        return [pscustomobject]@{ exitCode = $child.ExitCode; stdout = $stdout; stderr = $stderr }
+    } finally {
+        $child.Dispose()
     }
-    return ($code -ne 0)
+}
+
+function FixtureError([System.Management.Automation.ErrorRecord]$Record) {
+    $cause = $Record.Exception
+    while ($cause.InnerException) { $cause = $cause.InnerException }
+    $nativeCode = if ($cause -is [ComponentModel.Win32Exception]) { $cause.NativeErrorCode } else { $null }
+    return [pscustomobject]@{ type = $cause.GetType().Name; nativeErrorCode = $nativeCode; message = $cause.Message }
+}
+function NegativeLookup($Result) {
+    return ($Result.exitCode -eq 1 -and [string]::IsNullOrWhiteSpace($Result.stdout))
+}
+function MeasureLaunch([string[]]$Arguments, [bool]$Capture, [bool]$LookupCase = $false) {
+    try {
+        $timeout = if ($LookupCase) { 15000 } else { 5000 }
+        $result = InvokeFixtureChild $cmdPath $Arguments $timeout $Capture
+        $pass = if ($LookupCase) { NegativeLookup $result } else { $result.exitCode -eq 0 }
+        return [pscustomobject]@{ status = $(if ($pass) { 'PASS' } else { 'FAIL' }); result = $result }
+    } catch {
+        return [pscustomobject]@{ status = 'FAIL'; error = (FixtureError $_) }
+    }
+}
+function Lookup([bool]$Expected, [string]$Command) {
+    $result = InvokeFixtureChild $cmdPath (LookupArguments $Command) 15000
+    if (-not $Expected) { return (NegativeLookup $result) }
+    return ($result.exitCode -eq 0 -and (SameResolvedExecutable ($result.stdout -split '\r?\n')[0] $cys))
 }
 function LookupPowerShell {
-    $shell = (Get-Process -Id $PID).Path
-    $start = [Row6Native]::FreshProcess($shell, $scratch)
-    $start.RedirectStandardOutput = $true
-    $start.RedirectStandardError = $true
-    foreach ($arg in @('-NoProfile', '-Command',
-        '$item = Get-Command cys.exe -CommandType Application -ErrorAction Stop; $item.Source; & cys.exe --version; exit $LASTEXITCODE')) {
-        $start.ArgumentList.Add($arg)
-    }
-    $child = [Diagnostics.Process]::Start($start)
-    $reader = $child.StandardOutput.ReadToEndAsync()
-    $errorReader = $child.StandardError.ReadToEndAsync()
-    if (-not $child.WaitForExit(15000)) { $child.Kill($true); throw 'PowerShell command lookup timed out' }
-    $text = $reader.GetAwaiter().GetResult()
-    $null = $errorReader.GetAwaiter().GetResult()
-    $code = $child.ExitCode
-    $child.Dispose()
-    return ($code -eq 0 -and (SameResolvedExecutable ($text -split '\r?\n')[0] $cys))
+    $result = InvokeFixtureChild $shell @('-NoProfile', '-Command',
+        '$item = Get-Command cys.exe -CommandType Application -ErrorAction Stop; $item.Source; & cys.exe --version; exit $LASTEXITCODE') 15000
+    return ($result.exitCode -eq 0 -and (SameResolvedExecutable ($result.stdout -split '\r?\n')[0] $cys))
+}
+function CysPathRepair([string]$Action) {
+    $result = InvokeFixtureChild $cys @('path-repair', $Action) 10000
+    if ($result.stdout) { Write-Host $result.stdout }
+    if ($result.stderr) { Write-Host $result.stderr }
+    return $result.exitCode
 }
 
 $Cells = [Collections.Generic.List[string]]::new()
+$diagnostics = [ordered]@{
+    bareNoOp = @{ status = 'NOT_RUN' }
+    redirectedNoOp = @{ status = 'NOT_RUN' }
+    exactLookup = @{ status = 'NOT_RUN' }
+}
+$context = $null
+$failure = $null
+$registryTouched = $false
+$restored = $false
 $state = Join-Path $env:LOCALAPPDATA 'cys-path-repair'
 $cys = Join-Path $env:LOCALAPPDATA 'cys\cys.exe'
-if ((Test-Path -LiteralPath $state) -or (Test-Path -LiteralPath $cys)) {
-    throw 'The Windows PATH fixture requires a clean hosted installation and receipt history.'
+$shell = (Get-Process -Id $PID).Path
+$cmdPath = Join-Path $env:SystemRoot 'System32\cmd.exe'
+function WriteFixtureEvidence {
+    $stagedEvidence = "$Evidence.next"
+    [ordered]@{
+        commit = $env:GITHUB_SHA
+        run = $env:GITHUB_RUN_ID
+        image = $env:ImageVersion
+        installerSha256 = $installerHash
+        installedSha256 = if (Test-Path -LiteralPath $cys) { (Get-FileHash -Algorithm SHA256 -LiteralPath $cys).Hash } else { $null }
+        diagnostics = $diagnostics
+        launchContext = $context
+        passed = @($Cells.ToArray())
+        registryTouched = $registryTouched
+        restored = $restored
+        failure = $failure
+    } | ConvertTo-Json -Depth 7 | Set-Content -LiteralPath $stagedEvidence -Encoding utf8
+    [IO.File]::Move($stagedEvidence, $Evidence, $true)
 }
-$scratch = (New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP ('row6-' + [guid]::NewGuid()))).FullName
-$original = [Row6Native]::Read()
+
+$principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    try {
+        if ($Restricted) { throw 'Windows native PATH fixture still has an elevated token.' }
+        $command = '"{0}" -NoProfile -File "{1}" -Installer "{2}" -Evidence "{3}" -Restricted' -f $shell,$PSCommandPath,$Installer,$Evidence
+        $code = [Row6Native]::RestrictedChild($shell, $command)
+        if (Test-Path -LiteralPath $Evidence) { Get-Content -LiteralPath $Evidence }
+        if ($code -ne 0) { throw "Restricted Windows public PATH fixture rc=$code" }
+        if (-not (Test-Path -LiteralPath $Evidence)) { throw 'Restricted fixture did not leave its receipt.' }
+    } catch {
+        if (-not (Test-Path -LiteralPath $Evidence)) {
+            $failure = FixtureError $_
+            $registryTouched = $null # Child did not leave evidence of whether it reached the registry.
+            WriteFixtureEvidence
+        }
+        throw
+    }
+    exit 0
+}
+$originalRead = $false
 $sample = [Row6Native+Raw]::new()
 $sample.Kind = 2
 $sample.Bytes = [Text.Encoding]::Unicode.GetBytes("; ; " + [char]0)
 try {
+    if ((Test-Path -LiteralPath $state) -or (Test-Path -LiteralPath $cys)) {
+        throw 'The Windows PATH fixture requires a clean hosted installation and receipt history.'
+    }
+    $scratch = (New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP ('row6-' + [guid]::NewGuid()))).FullName
+    $context = [ordered]@{
+        cmd = $cmdPath
+        cwd = $scratch
+        restricted = [bool]$Restricted
+        inJob = [Row6Native]::InJob()
+        powershell = $PSVersionTable.PSVersion.ToString()
+        dotnet = [Environment]::Version.ToString()
+    }
+    $original = [Row6Native]::Read()
+    $originalRead = $true
+    $diagnostics.bareNoOp = MeasureLaunch @('/d', '/c', 'exit 0') $false
+    WriteFixtureEvidence
+    $diagnostics.redirectedNoOp = MeasureLaunch @('/d', '/c', 'exit 0') $true
+    WriteFixtureEvidence
+    $diagnostics.exactLookup = MeasureLaunch (LookupArguments 'cys.exe') $true $true
+    WriteFixtureEvidence
+    if ($diagnostics.redirectedNoOp.status -ne 'PASS' -or $diagnostics.exactLookup.status -ne 'PASS') {
+        throw 'Captured launch diagnostics failed before any registry write.'
+    }
+
+    $registryTouched = $true
+    WriteFixtureEvidence
     [Row6Native]::Seed($sample)
     Check (RawEqual ([Row6Native]::Read()) $sample) 'raw fixture preserves separator-only REG_EXPAND_SZ'
     Check (Lookup $false 'cys.exe') 'fresh cmd cannot resolve Cys before install'
     [Row6Native]::Listen()
     $preceding = [Row6Native]::Notices
-    $setup = Start-Process -FilePath $Installer -ArgumentList '/S' -Wait -PassThru
-    Check ($setup.ExitCode -eq 0) 'per-user NSIS install succeeded'
+    $setup = InvokeFixtureChild $Installer @('/S') 75000
+    Check ($setup.exitCode -eq 0) 'per-user NSIS install succeeded'
     $alias = if ($cys.StartsWith('\\')) { '\\?\UNC\' + $cys.Substring(2) } else { '\\?\' + $cys }
     Check (SameResolvedExecutable $alias $cys) 'verbatim report names the installed file'
     Check (-not (SameResolvedExecutable $Installer $cys)) 'different executable refused by file identity'
@@ -297,27 +399,31 @@ try {
     Check (LookupPowerShell) 'fresh PowerShell resolves and runs installed executable'
     $lock = [IO.File]::Open((Join-Path $state 'lock'), 'Open', 'ReadWrite', 'None')
     try {
-        & $cys path-repair install
-        Check ($LASTEXITCODE -ne 0 -and (RawEqual ([Row6Native]::Read()) $after)) 'another process cannot write with the state lock held'
+        $code = CysPathRepair 'install'
+        Check ($code -ne 0 -and (RawEqual ([Row6Native]::Read()) $after)) 'another process cannot write with the state lock held'
     } finally { $lock.Dispose() }
-    & $cys path-repair install
-    Check ($LASTEXITCODE -eq 0 -and (RawEqual ([Row6Native]::Read()) $after)) 'same install generation is idempotent'
-    & $cys path-repair undo
-    Check ($LASTEXITCODE -eq 0 -and (RawEqual ([Row6Native]::Read()) $sample)) 'installed CLI undo restores exact bytes and kind'
+    $code = CysPathRepair 'install'
+    Check ($code -eq 0 -and (RawEqual ([Row6Native]::Read()) $after)) 'same install generation is idempotent'
+    $code = CysPathRepair 'undo'
+    Check ($code -eq 0 -and (RawEqual ([Row6Native]::Read()) $sample)) 'installed CLI undo restores exact bytes and kind'
     Check (Lookup $false 'cys.exe') 'fresh cmd cannot resolve Cys after undo'
-    & $cys path-repair undo
-    Check ($LASTEXITCODE -eq 0 -and (RawEqual ([Row6Native]::Read()) $sample)) 'repeated undo leaves exact value'
+    $code = CysPathRepair 'undo'
+    Check ($code -eq 0 -and (RawEqual ([Row6Native]::Read()) $sample)) 'repeated undo leaves exact value'
+} catch {
+    $failure = FixtureError $_
+    throw
 } finally {
-    [Row6Native]::Seed($original)
-    if (-not (RawEqual ([Row6Native]::Read()) $original)) { throw 'Native fixture failed to restore its starting HKCU PATH.' }
-    [ordered]@{
-        commit = $env:GITHUB_SHA
-        run = $env:GITHUB_RUN_ID
-        image = $env:ImageVersion
-        installerSha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $Installer).Hash
-        installedSha256 = if (Test-Path -LiteralPath $cys) { (Get-FileHash -Algorithm SHA256 -LiteralPath $cys).Hash } else { $null }
-        passed = @($Cells.ToArray())
-        restored = $true
-    } | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $Evidence -Encoding utf8
+    try {
+        if ($registryTouched) { [Row6Native]::Seed($original) }
+        if ($originalRead) {
+            $restored = RawEqual ([Row6Native]::Read()) $original
+            if (-not $restored) { throw 'Native fixture failed to preserve its starting HKCU PATH.' }
+        }
+    } catch {
+        $failure = FixtureError $_
+        throw
+    } finally {
+        WriteFixtureEvidence
+    }
 }
 Get-Content -LiteralPath $Evidence
