@@ -219,39 +219,19 @@ function SameResolvedExecutable([string]$Reported, [string]$Installed) {
     if ([string]::IsNullOrEmpty($Reported)) { return $false }
     return [Row6Native]::SameFile($Reported, $Installed)
 }
-function LookupArguments([string]$Command) {
-    @('/d', '/c', "where.exe $Command && $Command --version")
-}
-function InvokeFixtureChild([string]$Image, [string[]]$Arguments, [int]$TimeoutMs, [bool]$Capture = $true) {
+function InvokeFixtureChild([string]$Image, [string[]]$Arguments, [int]$TimeoutMs, [hashtable]$Vars = @{}) {
     $start = [Row6Native]::FreshProcess($Image, $scratch)
     foreach ($arg in $Arguments) { $start.ArgumentList.Add($arg) }
-    # With capture, supply all three handles instead of retaining ambient stdin.
-    $start.RedirectStandardInput = $Capture
-    $start.RedirectStandardOutput = $Capture
-    $start.RedirectStandardError = $Capture
+    foreach ($entry in $Vars.GetEnumerator()) { $start.Environment[$entry.Key] = $entry.Value }
     $child = [Diagnostics.Process]::Start($start)
     if ($null -eq $child) { throw "No process handle for $Image." }
     try {
-        $stdout = ''
-        $stderr = ''
-        if ($Capture) {
-            $child.StandardInput.Close()
-            $outTask = $child.StandardOutput.ReadToEndAsync()
-            $errTask = $child.StandardError.ReadToEndAsync()
-        }
         if (-not $child.WaitForExit($TimeoutMs)) {
             $child.Kill($true)
             $null = $child.WaitForExit(2000)
             throw [TimeoutException]::new("$Image exceeded ${TimeoutMs}ms.")
         }
-        if ($Capture) {
-            if (-not [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($outTask, $errTask), 2000)) {
-                throw [TimeoutException]::new("Output streams did not close for $Image.")
-            }
-            $stdout = $outTask.GetAwaiter().GetResult()
-            $stderr = $errTask.GetAwaiter().GetResult()
-        }
-        return [pscustomobject]@{ exitCode = $child.ExitCode; stdout = $stdout; stderr = $stderr }
+        return $child.ExitCode
     } finally {
         $child.Dispose()
     }
@@ -263,41 +243,77 @@ function FixtureError([System.Management.Automation.ErrorRecord]$Record) {
     $nativeCode = if ($cause -is [ComponentModel.Win32Exception]) { $cause.NativeErrorCode } else { $null }
     return [pscustomobject]@{ type = $cause.GetType().Name; nativeErrorCode = $nativeCode; message = $cause.Message }
 }
-function NegativeLookup($Result) {
-    return ($Result.exitCode -eq 1 -and [string]::IsNullOrWhiteSpace($Result.stdout))
+function ReadChildReceipt([string]$Path, [string]$Nonce, [int]$ExitCode) {
+    $lines = [IO.File]::ReadAllLines($Path)
+    if ($lines.Length -lt 2 -or $lines[0] -cne $Nonce -or $lines[-1] -cne [string]$ExitCode) {
+        throw 'Child scratch receipt has the wrong nonce or exit status.'
+    }
+    return [pscustomobject]@{ exitCode = $ExitCode; output = @($lines | Select-Object -Skip 1 -SkipLast 1) }
 }
-function MeasureLaunch([string[]]$Arguments, [bool]$Capture, [bool]$LookupCase = $false) {
+function InvokeReceiptChild([string]$Image, [string[]]$Arguments, [string]$Mode) {
+    $nonce = $runNonce + [guid]::NewGuid().ToString('N')
+    $name = "$nonce.txt"
+    $path = Join-Path $scratch $name
+    if (Test-Path -LiteralPath $path) { throw 'Child scratch receipt already exists.' }
+    $code = InvokeFixtureChild $Image $Arguments 15000 @{
+        ROW6_RECEIPT = $name; ROW6_NONCE = $nonce; ROW6_MODE = $Mode
+    }
+    return ReadChildReceipt $path $nonce $code
+}
+function MeasureLaunch([scriptblock]$Probe) {
     try {
-        $timeout = if ($LookupCase) { 15000 } else { 5000 }
-        $result = InvokeFixtureChild $cmdPath $Arguments $timeout $Capture
-        $pass = if ($LookupCase) { NegativeLookup $result } else { $result.exitCode -eq 0 }
-        return [pscustomobject]@{ status = $(if ($pass) { 'PASS' } else { 'FAIL' }); result = $result }
+        return (& $Probe)
     } catch {
         return [pscustomobject]@{ status = 'FAIL'; error = (FixtureError $_) }
     }
 }
-function Lookup([bool]$Expected, [string]$Command) {
-    $result = InvokeFixtureChild $cmdPath (LookupArguments $Command) 15000
-    if (-not $Expected) { return (NegativeLookup $result) }
-    return ($result.exitCode -eq 0 -and (SameResolvedExecutable ($result.stdout -split '\r?\n')[0] $cys))
+function Lookup([bool]$Expected) {
+    $result = InvokeReceiptChild $cmdPath @('/d', '/c', '.\row6-receipt.cmd') 'lookup'
+    if (-not $Expected) { return ($result.exitCode -eq 1 -and $result.output.Count -eq 0) }
+    return ($result.exitCode -eq 0 -and (SameResolvedExecutable $result.output[0] $cys))
 }
 function LookupPowerShell {
-    $result = InvokeFixtureChild $shell @('-NoProfile', '-Command',
-        '$item = Get-Command cys.exe -CommandType Application -ErrorAction Stop; $item.Source; & cys.exe --version; exit $LASTEXITCODE') 15000
-    return ($result.exitCode -eq 0 -and (SameResolvedExecutable ($result.stdout -split '\r?\n')[0] $cys))
+    $result = InvokeReceiptChild $shell @('-NoProfile', '-NonInteractive', '-File', '.\row6-receipt.ps1') 'lookup'
+    return ($result.exitCode -eq 0 -and (SameResolvedExecutable $result.output[0] $cys))
 }
 function CysPathRepair([string]$Action) {
-    $result = InvokeFixtureChild $cys @('path-repair', $Action) 10000
-    if ($result.stdout) { Write-Host $result.stdout }
-    if ($result.stderr) { Write-Host $result.stderr }
-    return $result.exitCode
+    return (InvokeFixtureChild $cys @('path-repair', $Action) 10000)
+}
+function WriteReceiptPrograms {
+    $cmd = @'
+@echo off
+setlocal DisableDelayedExpansion
+set "ERRORLEVEL="
+> "%ROW6_RECEIPT%" echo(%ROW6_NONCE%
+if "%ROW6_MODE%"=="probe" goto probe
+"%SystemRoot%\System32\where.exe" cys.exe >> "%ROW6_RECEIPT%"
+set "result=%errorlevel%"
+if not "%result%"=="0" goto finish
+cys.exe --version
+set "result=%errorlevel%"
+goto finish
+:probe
+>> "%ROW6_RECEIPT%" echo(row6-scratch-probe
+set "result=0"
+:finish
+>> "%ROW6_RECEIPT%" echo(%result%
+exit /b %result%
+'@
+    [IO.File]::WriteAllText((Join-Path $scratch 'row6-receipt.cmd'),
+        $cmd.Replace("`r`n", "`n").Replace("`n", "`r`n") + "`r`n", [Text.Encoding]::ASCII)
+    @'
+$item = Get-Command cys.exe -CommandType Application -ErrorAction Stop
+& cys.exe --version
+$code = $LASTEXITCODE
+[IO.File]::WriteAllLines((Join-Path (Get-Location).Path $env:ROW6_RECEIPT), @($env:ROW6_NONCE, $item.Source, [string]$code))
+exit $code
+'@ | Set-Content -LiteralPath (Join-Path $scratch 'row6-receipt.ps1') -Encoding utf8
 }
 
 $Cells = [Collections.Generic.List[string]]::new()
 $diagnostics = [ordered]@{
     bareNoOp = @{ status = 'NOT_RUN' }
-    redirectedNoOp = @{ status = 'NOT_RUN' }
-    exactLookup = @{ status = 'NOT_RUN' }
+    childReceipt = @{ status = 'NOT_RUN' }
 }
 $context = $null
 $failure = $null
@@ -353,6 +369,8 @@ try {
         throw 'The Windows PATH fixture requires a clean hosted installation and receipt history.'
     }
     $scratch = (New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP ('row6-' + [guid]::NewGuid()))).FullName
+    $runNonce = [guid]::NewGuid().ToString('N')
+    WriteReceiptPrograms
     $context = [ordered]@{
         cmd = $cmdPath
         cwd = $scratch
@@ -363,25 +381,33 @@ try {
     }
     $original = [Row6Native]::Read()
     $originalRead = $true
-    $diagnostics.bareNoOp = MeasureLaunch @('/d', '/c', 'exit 0') $false
+    $diagnostics.bareNoOp = MeasureLaunch {
+        $code = InvokeFixtureChild $cmdPath @('/d', '/c', 'exit 0') 5000
+        if ($code -ne 0) { throw "Bare CMD no-op exited $code." }
+        @{ status = 'PASS'; exitCode = $code }
+    }
     WriteFixtureEvidence
-    $diagnostics.redirectedNoOp = MeasureLaunch @('/d', '/c', 'exit 0') $true
+    $diagnostics.childReceipt = MeasureLaunch {
+        $result = InvokeReceiptChild $cmdPath @('/d', '/c', '.\row6-receipt.cmd') 'probe'
+        if ($result.exitCode -ne 0 -or $result.output.Count -ne 1 -or $result.output[0] -cne 'row6-scratch-probe') {
+            throw 'Child scratch receipt probe did not return its expected marker and exit 0.'
+        }
+        @{ status = 'PASS'; exitCode = $result.exitCode; nonceVerified = $true }
+    }
     WriteFixtureEvidence
-    $diagnostics.exactLookup = MeasureLaunch (LookupArguments 'cys.exe') $true $true
-    WriteFixtureEvidence
-    if ($diagnostics.redirectedNoOp.status -ne 'PASS' -or $diagnostics.exactLookup.status -ne 'PASS') {
-        throw 'Captured launch diagnostics failed before any registry write.'
+    if ($diagnostics.bareNoOp.status -ne 'PASS' -or $diagnostics.childReceipt.status -ne 'PASS') {
+        throw 'Bare launch or child scratch receipt failed before any registry write.'
     }
 
     $registryTouched = $true
     WriteFixtureEvidence
     [Row6Native]::Seed($sample)
     Check (RawEqual ([Row6Native]::Read()) $sample) 'raw fixture preserves separator-only REG_EXPAND_SZ'
-    Check (Lookup $false 'cys.exe') 'fresh cmd cannot resolve Cys before install'
+    Check (Lookup $false) 'fresh cmd cannot resolve Cys before install'
     [Row6Native]::Listen()
     $preceding = [Row6Native]::Notices
     $setup = InvokeFixtureChild $Installer @('/S') 75000
-    Check ($setup.exitCode -eq 0) 'per-user NSIS install succeeded'
+    Check ($setup -eq 0) 'per-user NSIS install succeeded'
     $alias = if ($cys.StartsWith('\\')) { '\\?\UNC\' + $cys.Substring(2) } else { '\\?\' + $cys }
     Check (SameResolvedExecutable $alias $cys) 'verbatim report names the installed file'
     Check (-not (SameResolvedExecutable $Installer $cys)) 'different executable refused by file identity'
@@ -395,7 +421,7 @@ try {
         -not $added.StartsWith('\\?\') -and -not $added.StartsWith('\\.\') -and
         (SameResolvedExecutable ([IO.Path]::Combine($added, 'cys.exe')) $cys)) 'PATH holds one ordinary directory for the installed file'
     Check ([Row6Native]::Notices -gt $preceding) 'native Environment broadcast received'
-    Check (Lookup $true 'cys.exe') 'fresh cmd resolves and runs installed executable'
+    Check (Lookup $true) 'fresh cmd resolves and runs installed executable'
     Check (LookupPowerShell) 'fresh PowerShell resolves and runs installed executable'
     $lock = [IO.File]::Open((Join-Path $state 'lock'), 'Open', 'ReadWrite', 'None')
     try {
@@ -406,7 +432,7 @@ try {
     Check ($code -eq 0 -and (RawEqual ([Row6Native]::Read()) $after)) 'same install generation is idempotent'
     $code = CysPathRepair 'undo'
     Check ($code -eq 0 -and (RawEqual ([Row6Native]::Read()) $sample)) 'installed CLI undo restores exact bytes and kind'
-    Check (Lookup $false 'cys.exe') 'fresh cmd cannot resolve Cys after undo'
+    Check (Lookup $false) 'fresh cmd cannot resolve Cys after undo'
     $code = CysPathRepair 'undo'
     Check ($code -eq 0 -and (RawEqual ([Row6Native]::Read()) $sample)) 'repeated undo leaves exact value'
 } catch {
