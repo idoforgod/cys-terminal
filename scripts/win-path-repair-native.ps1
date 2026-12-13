@@ -279,6 +279,51 @@ function LookupPowerShell {
 function CysPathRepair([string]$Action) {
     return (InvokeFixtureChild $cys @('path-repair', $Action) 10000)
 }
+function ReadPathHookResult([string]$InstallDirectory, [datetime]$StartedAt) {
+    $result = [ordered]@{ source = 'cys-path-repair-hook.txt'; status = 'missing' }
+    $path = Join-Path $InstallDirectory $result.source
+    try {
+        $handle = [IO.File]::OpenRead($path)
+        try {
+            $length = $handle.Length
+            if ($length -lt 1 -or $length -gt 256) { throw 'Hook record size is outside its contract.' }
+            $bytes = [byte[]]::new($length)
+            $handle.ReadExactly($bytes)
+            if ($handle.ReadByte() -ne -1) { throw 'Hook record grew during read.' }
+        } finally { $handle.Dispose() }
+    } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
+        return $result
+    } catch {
+        $result.status = 'unreadable'
+        $result.error = FixtureError $_
+        return $result
+    }
+    $record = [Text.Encoding]::ASCII.GetString($bytes)
+    $format = '\Aaction=install status=(exit|start-error|wait-error|exit-query-error|timeout) code=(-?[0-9]{1,10}) timeout=([01]) utcFileTime=([0-9]{1,18}) version=([0-9A-Za-z.+-]{1,64}) termination=(none|confirmed|unconfirmed)\r\n\z'
+    if ($record -cnotmatch $format) {
+        $result.status = 'invalid'
+        return $result
+    }
+    try { $utc = [datetime]::FromFileTimeUtc([long]$Matches[4]) } catch {
+        $result.status = 'invalid'
+        return $result
+    }
+    if ($utc -lt $StartedAt -or $utc -gt [datetime]::UtcNow) {
+        $result.status = 'stale'
+        return $result
+    }
+    if (($Matches[1] -ceq 'timeout') -ne ($Matches[3] -ceq '1')) {
+        $result.status = 'invalid'
+        return $result
+    }
+    $result.status = $Matches[1]
+    $result.code = [long]$Matches[2]
+    $result.timeout = ($Matches[3] -ceq '1')
+    $result.utc = $utc.ToString('o')
+    $result.version = $Matches[5]
+    $result.termination = $Matches[6]
+    return $result
+}
 function MeasureRawPath($Image, [string]$ExpectedPrefix) {
     $present = $null -ne $Image
     $decoded = if ($present) { [Text.Encoding]::Unicode.GetString($Image.Bytes) } else { $null }
@@ -357,13 +402,7 @@ $state = Join-Path $env:LOCALAPPDATA 'cys-path-repair'
 $cys = Join-Path $env:LOCALAPPDATA 'cys\cys.exe'
 $expectedInstallDirectory = [IO.Path]::GetDirectoryName($cys)
 $postInstallPath = $null
-$pathHook = [ordered]@{
-    source = 'nsis-hooks.nsh:791-793 (installer details; exit discarded)'
-    status = 'not-available'
-    exitCode = $null
-    diagnostic = $null
-    productReceiptDirectoryPresent = $null
-}
+$pathHook = [ordered]@{ source = 'cys-path-repair-hook.txt'; status = 'not-read' }
 $notTheHook = [ordered]@{ label = 'not-the-hook'; attempted = $false; exitCode = $null; stdout = $null; stderr = $null; pathAfter = $null; error = $null }
 $shell = (Get-Process -Id $PID).Path
 $cmdPath = Join-Path $env:SystemRoot 'System32\cmd.exe'
@@ -455,11 +494,14 @@ try {
     Check (Lookup $false) 'fresh cmd cannot resolve Cys before install'
     [Row6Native]::Listen()
     $preceding = [Row6Native]::Notices
+    $installStarted = [datetime]::UtcNow
     $setup = InvokeFixtureChild $Installer @('/S') 75000
     $after = [Row6Native]::Read()
     $postInstallPath = MeasureRawPath $after $seedPrefix
     WriteFixtureEvidence -PathCheckpoint
+    $pathHook = ReadPathHookResult $expectedInstallDirectory $installStarted
     $pathHook.productReceiptDirectoryPresent = Test-Path -LiteralPath $state -PathType Container
+    WriteFixtureEvidence -PathCheckpoint
     Check ($setup -eq 0) 'per-user NSIS install succeeded'
     $alias = if ($cys.StartsWith('\\')) { '\\?\UNC\' + $cys.Substring(2) } else { '\\?\' + $cys }
     Check (SameResolvedExecutable $alias $cys) 'verbatim report names the installed file'
