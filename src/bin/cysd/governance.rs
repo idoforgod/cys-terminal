@@ -37794,13 +37794,15 @@ mod h_machine_hold_tests {
     /// ★(0.14.56 · PKG1-M1) 92 -> **103**: class C +11 recorder-seat specimens of the `authoritative` hold axis (`pkg1_*`:
     /// agent_queue_tests 2 · boot_supervisor 2 · channels 1 · handlers 2 · schedule 4). Renamed `_of_103` (the CI comment too).
     /// Row 31 H adds two direct POSIX helper fixtures (class E).
+    /// Row 31 I isolates the executable bit (class F).
     #[test]
-    fn r2f_dm_windows_ignore_attributes_are_exactly_the_decided_set_of_106() {
+    fn r2f_dm_windows_ignore_attributes_are_exactly_the_decided_set_of_107() {
         const REASON_A: &str = "S21 제출 정착·창 위 CR 보류는 유닉스 한정(send_settle_applies)";
         const REASON_B: &str = "윈도우 기본 H 마스크는 draft 축을 끈다(hold_axes_default(true)) — 이 검체는 유닉스 기본(draft 축) 동작을 본다";
         const REASON_C: &str = "좌석 명령이 POSIX 셸 문법";
         const REASON_D: &str = "윈도우 ConPTY 는 자식이 끝나도 출력 파이프를 닫지 않는다 — reader EOF 로 좌석 종료를 아는 경로는 유닉스 전제";
         const REASON_E: &str = "Windows has no POSIX /bin/sh helper pipe or waitpid contract";
+        const REASON_F: &str = "Windows staged files have no POSIX executable bit";
         let want: Vec<(&str, &str, char)> = vec![
             ("send_settle_tests", "c5_settle_proof_denial_never_carries_the_ghost_prescription", 'A'),
             ("send_settle_tests", "c7d_withheld_return_counts_the_body_bytes_and_is_resubmitted_once", 'A'),
@@ -37929,6 +37931,7 @@ mod h_machine_hold_tests {
             ("agent_queue_tests", "wp17_r2_upper_draft_waits_out_start_up_output_before_painting", 'C'),
             ("repair_approval_tests", "only_the_requests_success_record_approves", 'E'),
             ("repair_approval_tests", "thread_failure_and_a_slow_helper_never_block", 'E'),
+            ("repair_approval_tests", "submit_rejects_an_exec_bit_change", 'F'),
         ];
         let needle = concat!("#[cfg_attr(not(unix), ", "ignore = \"");
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/bin/cysd");
@@ -37946,6 +37949,7 @@ mod h_machine_hold_tests {
                     REASON_C => 'C',
                     REASON_D => 'D',
                     REASON_E => 'E',
+                    REASON_F => 'F',
                     other => panic!("{stem}: 결정에 없는 `ignore` 사유 — {other}"),
                 };
                 let after = &rest[rest.find('\n').expect("속성 줄 끝")..];
@@ -37959,9 +37963,9 @@ mod h_machine_hold_tests {
         want_sorted.sort();
         let missing: Vec<_> = got.iter().filter(|entry| !want_sorted.contains(entry)).collect();
         let extra: Vec<_> = want_sorted.iter().filter(|entry| !got.contains(entry)).collect();
-        assert_eq!(want.len(), 106, "union registry must contain 106 entries; missing={missing:?}; extra={extra:?}");
-        assert_eq!(got.len(), 106, "윈도우 `ignore` 가 {}건이다(결정 106건) — 새로 더했거나 뺐다: {got:?}", got.len());
-        assert_eq!(got, want_sorted, "윈도우 `ignore` 집합이 결정한 106건과 다르다 — 목록과 `ignore` 사유를 함께 고쳐라");
+        assert_eq!(want.len(), 107, "union registry must contain 107 entries; missing={missing:?}; extra={extra:?}");
+        assert_eq!(got.len(), 107, "윈도우 `ignore` 가 {}건이다(결정 107건) — 새로 더했거나 뺐다: {got:?}", got.len());
+        assert_eq!(got, want_sorted, "윈도우 `ignore` 집합이 결정한 107건과 다르다 — 목록과 `ignore` 사유를 함께 고쳐라");
     }
 }
 

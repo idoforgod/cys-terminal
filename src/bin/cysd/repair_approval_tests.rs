@@ -521,7 +521,7 @@ fn submit_returns_at_once_and_table_is_memory_only() {
 }
 
 /// Design D:767 "리뷰어 서명 없는 제출" — refused; a candidate changed by ONE byte after both
-/// signatures → the signatures are void → refused (N1); so is an exec-bit change (U2 states).
+/// signatures → the signatures are void → refused (N1). The exec-bit case follows separately.
 #[test]
 fn submit_needs_both_signatures_over_the_staged_states() {
     let r = rig("sig");
@@ -540,6 +540,17 @@ fn submit_needs_both_signatures_over_the_staged_states() {
     let e = submit(&r.ctx(T0), &worker(), &json!({"repair": "R-1"}), &t, &Rec::default(), Ok(())).unwrap_err();
     assert_eq!(e.code, "target_changed");
     std::fs::write(r.staged(&id), b"#!/bin/sh\necho fixed\n").unwrap();
+    let (out, step3) = submit(&r.ctx(T0), &worker(), &json!({"repair": "R-1"}), &t, &Rec::default(), Ok(())).unwrap();
+    assert_eq!(out["state"], "checking");
+    assert!(step3.is_some());
+}
+
+#[test]
+#[cfg_attr(not(unix), ignore = "Windows staged files have no POSIX executable bit")]
+fn submit_rejects_an_exec_bit_change() {
+    let r = rig("sig-mode");
+    let id = r.signed_repair();
+    let t = Mutex::new(ApprovalTable::default());
     cys::repair::replay::set_mode(&r.staged(&id), 0o644);
     assert_eq!(
         submit(&r.ctx(T0), &worker(), &json!({"repair": "R-1"}), &t, &Rec::default(), Ok(()))
