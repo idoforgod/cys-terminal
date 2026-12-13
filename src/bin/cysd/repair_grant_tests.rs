@@ -2203,6 +2203,47 @@ fn hp2_an_autonomous_start_respects_the_product_pause() {
 }
 
 #[test]
+fn hp2_missing_pack_explains_the_hold_and_restoration_allows_round_two() {
+    let _lock = crate::governance::PACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut r = rig("hp2-restore");
+    let _env = cys::pack::EnvGuard::set("CYS_LOCAL_DIR", r.root.parent().unwrap());
+    assert_eq!(cys::repair::paths::repairs_root(), r.root);
+    let daemon = crate::team_gate_tests::tmp_daemon("hp2-restore", false);
+    daemon.paused.store(false, Ordering::SeqCst);
+    r.daemon = Some(daemon);
+    r.grant_on(1);
+    let t = now0();
+    let w = seat(3, "worker");
+    let away = r.pack.with_file_name("preserved-pack");
+    let begin = |at| r.call(at, &w, "begin", json!({"trigger":"grant","files":["bin/a.py"]}));
+    assert!(!r.pack.join("AUTOPILOT_PAUSED").exists());
+    std::fs::rename(&r.pack, &away).unwrap();
+    let start = begin(t - 1.0).unwrap_err();
+    assert_eq!(start.code, cys::repair::types::ERR_PRECONDITION);
+    assert_eq!(r.claims(), 0);
+    std::fs::rename(&away, &r.pack).unwrap();
+    let id = begin(t).unwrap()["repair"].as_str().unwrap().to_string();
+    let record = |at| r.call(at, &w, "record", json!({"repair":id,"note":"try"}));
+    record(t + 1.0).unwrap();
+    r.call(t + 2.0, &seat(7, "reviewer-codex"), "attest_verify",
+        json!({"repair":id,"verdict":"fail","note":"again"})).unwrap();
+
+    std::fs::rename(&r.pack, &away).unwrap();
+    let error = record(t + 3.0).unwrap_err();
+    assert_eq!(error.code, cys::repair::types::ERR_PRECONDITION);
+    std::fs::write(&r.pack, b"file").unwrap();
+    assert_eq!(record(t + 3.5).unwrap_err().message, error.message);
+    std::fs::remove_file(&r.pack).unwrap();
+    assert_eq!(r.rec(&id).attempt, 1);
+    std::fs::rename(&away, &r.pack).unwrap();
+    assert_eq!(record(t + 4.0).unwrap()["attempt"], json!(2));
+    assert_eq!(r.claims(), 1);
+    let explains = |s: &str| s.contains("팩 폴더") && s.contains("복구") && s.contains("다음 확인")
+        && s.contains("AUTOPILOT_PAUSED") && !s.contains("일시정지") && !s.contains("cys pause");
+    assert!(explains(&start.message) && explains(&error.message), "{}\n{}", start.message, error.message);
+}
+
+#[test]
 fn hp2_missing_marker_requires_a_valid_pack_and_recovers() {
     let r = rig("hp2-parent");
     let root = r.pack.join("returning-pack");
