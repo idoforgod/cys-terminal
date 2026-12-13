@@ -389,23 +389,44 @@ pub(crate) struct Ctx<'a> {
     pub prompts: &'a Mutex<HashMap<u64, PromptOrigin>>,
     /// RULINGS HP2 (T4e): the product's pause is in force — the daemon's own kill-switch (`cys pause`)
     /// or the pack's `AUTOPILOT_PAUSED` mark ([`product_pause_in_force`] in production).
-    pub product_pause: &'a dyn Fn() -> bool,
+    pub product_pause: &'a dyn Fn() -> Option<ProductPause>,
+}
+
+pub(crate) enum ProductPause {
+    Paused,
+    PackUnavailable,
+}
+
+impl ProductPause {
+    fn message(self, paused: &'static str) -> &'static str {
+        match self {
+            Self::Paused => paused,
+            Self::PackUnavailable => "팩 폴더가 없거나 해당 경로가 폴더가 아니어서 자동 수리를 보류합니다. AUTOPILOT_PAUSED 표시가 없는 팩 폴더를 복구하면 다음 확인 때 보류가 풀립니다.",
+        }
+    }
 }
 
 /// RULINGS HP2 (T4e) — the product's pause, as the pack's tools honour it: the daemon's own kill-switch
 /// (`cys pause` → `system.pause`, `Daemon::paused`) or the file-convention mark `<pack>/AUTOPILOT_PAUSED`
 /// (the wake queue's rule, its `paused_evidence`; the convention's setter writes it in the
 /// pack and in the project's `_round/` together, and the daemon knows the pack).
-pub(crate) fn product_pause_in_force(daemon: &Daemon, pack_dir: &Path) -> bool {
-    daemon.paused.load(std::sync::atomic::Ordering::Relaxed) || pause_mark_present(pack_dir)
+pub(crate) fn product_pause_in_force(daemon: &Daemon, pack_dir: &Path) -> Option<ProductPause> {
+    if daemon.paused.load(std::sync::atomic::Ordering::Relaxed) {
+        return Some(ProductPause::Paused);
+    }
+    pause_mark_present(pack_dir)
 }
 
 /// HP2: never follow or read the marker. Windows can return NotFound for an
 /// invalid parent too. Only a missing marker in a directory permits repair.
-pub(crate) fn pause_mark_present(pack_dir: &Path) -> bool {
+pub(crate) fn pause_mark_present(pack_dir: &Path) -> Option<ProductPause> {
+    use std::io::ErrorKind;
     match std::fs::symlink_metadata(pack_dir.join("AUTOPILOT_PAUSED")) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => !pack_dir.is_dir(),
-        _ => true,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            (!pack_dir.is_dir()).then_some(ProductPause::PackUnavailable)
+        }
+        Err(e) if e.kind() == ErrorKind::NotADirectory => Some(ProductPause::PackUnavailable),
+        _ => Some(ProductPause::Paused),
     }
 }
 
@@ -2820,8 +2841,8 @@ mod ledger_verbs {
         use cys::repair::grant::StartVerdict;
         // RULINGS HP2 (T4e): the product's pause (`cys pause` or AUTOPILOT_PAUSED) refuses an autonomous start
         // before the grant is asked — in addition to the grant's own pause (B4)
-        if (ctx.product_pause)() {
-            return Err(VerbError::new(cys::repair::types::ERR_PRECONDITION, super::PRODUCT_PAUSE_START_KO));
+        if let Some(reason) = (ctx.product_pause)() {
+            return Err(VerbError::new(cys::repair::types::ERR_PRECONDITION, reason.message(super::PRODUCT_PAUSE_START_KO)));
         }
         match (ctx.claim)(owner, id)? {
             StartVerdict::Allowed { claim } => Ok(Some(claim)),
@@ -3071,10 +3092,10 @@ mod ledger_verbs {
                 }
                 if rec.trigger == Trigger::Grant && rec.resolves.is_none() {
                     // RULINGS HP2 (T4e): the product's pause refuses a new round as the grant's own does (B4)
-                    if (ctx.product_pause)() {
+                    if let Some(reason) = (ctx.product_pause)() {
                         return Err(VerbError::new(
                             cys::repair::types::ERR_PRECONDITION,
-                            format!("{}: {}", id.as_str(), super::PRODUCT_PAUSE_ROUND_KO),
+                            format!("{}: {}", id.as_str(), reason.message(super::PRODUCT_PAUSE_ROUND_KO)),
                         ));
                     }
                     // B4 / K3: a new round of a grant-triggered repair asks T4 (paused → refused).

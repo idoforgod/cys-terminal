@@ -2247,15 +2247,15 @@ fn hp2_missing_pack_explains_the_hold_and_restoration_allows_round_two() {
 fn hp2_missing_marker_requires_a_valid_pack_and_recovers() {
     let r = rig("hp2-parent");
     let root = r.pack.join("returning-pack");
-    assert!(pause_mark_present(&root), "a missing pack cannot establish an absent marker");
+    assert!(matches!(pause_mark_present(&root), Some(ProductPause::PackUnavailable)), "a missing pack cannot establish an absent marker");
     std::fs::create_dir(&root).unwrap();
-    assert!(!pause_mark_present(&root), "an empty pack directory must allow recovery");
+    assert!(pause_mark_present(&root).is_none(), "an empty pack directory must allow recovery");
     std::fs::remove_dir(&root).unwrap();
     std::fs::write(&root, b"not a directory").unwrap();
-    assert!(pause_mark_present(&root), "an invalid pack cannot establish an absent marker");
+    assert!(matches!(pause_mark_present(&root), Some(ProductPause::PackUnavailable)), "an invalid pack cannot establish an absent marker");
     std::fs::remove_file(&root).unwrap();
     std::fs::create_dir(&root).unwrap();
-    assert!(!pause_mark_present(&root), "restoring the directory clears the hold");
+    assert!(pause_mark_present(&root).is_none(), "restoring the directory clears the hold");
 }
 
 /// RULINGS HP2 (T4e) — the pack's mark is read the bounded way: absent → not paused; present (a file, an empty
@@ -2265,21 +2265,21 @@ fn hp2_missing_marker_requires_a_valid_pack_and_recovers() {
 #[test]
 fn hp2_the_pause_mark_is_read_the_bounded_way() {
     let r = rig("hp2-mark");
-    assert!(!pause_mark_present(&r.pack));
+    assert!(pause_mark_present(&r.pack).is_none());
     let mark = r.pack.join("AUTOPILOT_PAUSED");
     std::fs::write(&mark, b"").unwrap();
-    assert!(pause_mark_present(&r.pack));
+    assert!(matches!(pause_mark_present(&r.pack), Some(ProductPause::Paused)));
     std::fs::remove_file(&mark).unwrap();
     std::fs::create_dir(&mark).unwrap();
-    assert!(pause_mark_present(&r.pack), "a directory of that name counts");
+    assert!(pause_mark_present(&r.pack).is_some(), "a directory of that name counts");
     std::fs::remove_dir(&mark).unwrap();
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(r.pack.join("no-such-target"), &mark).unwrap();
-        assert!(pause_mark_present(&r.pack), "a dangling link counts (never followed)");
+        assert!(pause_mark_present(&r.pack).is_some(), "a dangling link counts (never followed)");
         std::fs::remove_file(&mark).unwrap();
     }
-    assert!(pause_mark_present(&r.pack.join("soul.md")), "not judgeable (the pack path is a file) → paused");
+    assert!(pause_mark_present(&r.pack.join("soul.md")).is_some(), "not judgeable (the pack path is a file) → paused");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -2289,14 +2289,14 @@ fn hp2_the_pause_mark_is_read_the_bounded_way() {
         let unjudgeable = std::fs::symlink_metadata(shut.join("AUTOPILOT_PAUSED"))
             .is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound);
         if unjudgeable {
-            assert!(pause_mark_present(&shut), "a pack that cannot be searched → paused");
+            assert!(pause_mark_present(&shut).is_some(), "a pack that cannot be searched → paused");
         }
         std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     let daemon = crate::team_gate_tests::tmp_daemon("t4e-hp2-mark", false);
-    assert!(!product_pause_in_force(&daemon, &r.pack));
+    assert!(product_pause_in_force(&daemon, &r.pack).is_none());
     daemon.paused.store(true, Ordering::SeqCst);
-    assert!(product_pause_in_force(&daemon, &r.pack));
+    assert!(matches!(product_pause_in_force(&daemon, &r.pack), Some(ProductPause::Paused)));
     let src = include_str!("repair.rs");
     // T5b joined (rebase onto batch 7 — old expectation 2 and 2: `handle` and the seat release): T5b's
     // `with_daemon_ctx` is the third production context and reads the kill-switch the same way
