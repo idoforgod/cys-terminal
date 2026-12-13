@@ -1,5 +1,5 @@
 //! Tests of the final-approval channel (T5b · C5 · design D:767). The OS verification is NEVER the
-//! real helper here: every approval path uses a scripted child process (`/bin/sh` that exits as
+//! real helper here: every approval path uses a scripted child process (a mock that exits as
 //! told) through the same spawn seam the cargo feature `repair-test-auth` replaces.
 
 use super::*;
@@ -200,7 +200,7 @@ fn owner() -> Caller {
     }
 }
 
-/// A recorder of the side effects; the helper is a scripted `/bin/sh` child.
+/// A recorder of the side effects with a scripted child.
 #[derive(Default)]
 struct Rec {
     delivered: Mutex<Vec<(u64, String)>>,
@@ -240,6 +240,79 @@ type EngineApply = Box<
         + Sync,
 >;
 
+// This builder also runs in the macOS portability test. Only synthetic request data
+// crosses the environment. The Windows script is constant and emits LF, never CRLF.
+fn windows_mock(request: &str, code: i32) -> std::process::Command {
+    use cys::SpawnPolicy;
+    let mut cmd = std::process::Command::new("powershell.exe");
+    cmd.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+        "if ($env:CYS_TEST_EXIT -eq '0') { [Console]::Write('CYS-AUTH-OK v1 request=' + $env:CYS_TEST_REQUEST + ' nonce=' + $env:CYS_REPAIR_AUTH_NONCE + [char]10) }; exit ([int]$env:CYS_TEST_EXIT)"])
+        .env("CYS_TEST_REQUEST", request)
+        .env("CYS_TEST_EXIT", code.to_string())
+        .stdin(std::process::Stdio::null())
+        .spawn_policy(cys::ChildLifetime::Attached);
+    cmd
+}
+
+// Production intentionally has no Windows approval reader. For this fixture only,
+// drain the pipe off-thread, enforce the same cap, EOF, exit and exact record, and
+// use the production zero-budget cleanup path for any unfinished child.
+fn wait_mock_pipe(mut child: std::process::Child, rid: &str, nonce: &str, limit: Duration) -> bool {
+    let start = std::time::Instant::now();
+    let (tx, rx) = std::sync::mpsc::channel();
+    if let Some(mut out) = child.stdout.take() {
+        if spawn_thread("mock-approval-pipe", move || {
+            let mut bytes = Vec::new();
+            if drain_helper_output(&mut out, &mut bytes) == Some(true) {
+                let _ = tx.send(bytes);
+            }
+        }) {
+            while start.elapsed() < limit {
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        return status.success()
+                            && rx.recv_timeout(limit.saturating_sub(start.elapsed())).is_ok_and(
+                                |bytes| bytes == helper_success_record(rid, nonce).as_bytes(),
+                            )
+                            && start.elapsed() < limit;
+                    }
+                    Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+    let _ = wait_helper_for(child, Duration::ZERO, rid, nonce);
+    false
+}
+
+fn wait_mock(child: std::process::Child, rid: &str, nonce: &str) -> bool {
+    if cfg!(windows) {
+        wait_mock_pipe(child, rid, nonce, Duration::from_secs(HELPER_KILL_SECS))
+    } else {
+        wait_helper(child, rid, nonce)
+    }
+}
+
+#[test]
+fn portable_mock_requires_the_windows_program_and_exact_child_result() {
+    let (rid, nonce) = ("rq-00aa", "00112233445566778899aabbccddeeff");
+    let plan = windows_mock(rid, 0);
+    assert_eq!(plan.get_program(), "powershell.exe");
+    assert!(plan.get_args().any(|a| a == "-NoProfile"));
+    let eff = effects();
+    let child = || eff.spawn_helper(rid, nonce, "fixture").unwrap();
+    let limit = Duration::from_secs(HELPER_KILL_SECS);
+    assert!(wait_mock_pipe(child(), rid, nonce, limit));
+    assert!(!wait_mock_pipe(child(), "rq-00bb", nonce, limit));
+    assert!(!wait_mock_pipe(child(), rid, "wrong", limit));
+    assert!(!wait_mock_pipe(child(), rid, nonce, Duration::ZERO));
+    for code in [1, 137] {
+        *eff.helper_exit.lock().unwrap() = Some(code);
+        assert!(!wait_mock_pipe(child(), rid, nonce, limit));
+    }
+}
+
 impl Effects for Rec {
     fn deliver(&self, seat: u64, text: String) {
         self.delivered.lock().unwrap().push((seat, text));
@@ -265,6 +338,14 @@ impl Effects for Rec {
     ) -> std::io::Result<std::process::Child> {
         match *self.helper_exit.lock().unwrap() {
             None => Err(std::io::Error::other("spawn failed")),
+            // Windows models signal loss by unsuccessful exit 137. Unix still
+            // exercises actual signal death below.
+            Some(code) if cfg!(windows) => bind_helper(&mut windows_mock(request_id, code), nonce)
+                .spawn()
+                .inspect_err(|e| eprintln!(
+                    "[row31 G] test={:?} mock=powershell.exe exit={code} spawn kind={:?} raw_os_error={:?} error={e}",
+                    std::thread::current().name(), e.kind(), e.raw_os_error()
+                )),
             Some(code) => {
                 use cys::SpawnPolicy;
                 // 137 stands for a helper KILLED by a signal (an unsigned binary is killed at exec —
@@ -391,7 +472,7 @@ fn approve(r: &Rig, t: &Mutex<ApprovalTable>, eff: Arc<Rec>, rid: &str, click: f
         .unwrap()
         .pop()
         .expect("the helper was spawned");
-    let verified = wait_helper(child, rid, &nonce);
+    let verified = wait_mock(child, rid, &nonce);
     // a result that does not carry this request's one-time nonce is no result
     finish_verification(&r.ctx(at), t, eff.as_ref(), rid, "not-the-nonce", verified).unwrap();
     assert_eq!(
@@ -2221,7 +2302,7 @@ fn racing_enders_claim_once_over_a_verifying_request() {
         )
         .unwrap();
         let (nonce, child) = kids.lock().unwrap().pop().unwrap();
-        let verified = wait_helper(child, &rid, &nonce);
+        let verified = wait_mock(child, &rid, &nonce);
         assert!(verified);
         let n0 = eff.delivered.lock().unwrap().len();
         let op = |name: &str| match name {
