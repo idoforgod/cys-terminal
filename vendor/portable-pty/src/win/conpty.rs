@@ -25,7 +25,7 @@ impl PtySystem for ConPtySystem {
 
         let master = ConPtyMasterPty {
             inner: Arc::new(Mutex::new(Inner {
-                con,
+                con: Some(con),
                 readable: stdout.read,
                 writable: Some(stdin.write),
                 size,
@@ -44,7 +44,7 @@ impl PtySystem for ConPtySystem {
 }
 
 struct Inner {
-    con: PsuedoCon,
+    con: Option<PsuedoCon>,
     readable: FileDescriptor,
     writable: Option<FileDescriptor>,
     size: PtySize,
@@ -58,10 +58,13 @@ impl Inner {
         pixel_width: u16,
         pixel_height: u16,
     ) -> Result<(), Error> {
-        self.con.resize(COORD {
-            X: num_cols as i16,
-            Y: num_rows as i16,
-        })?;
+        self.con
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("ConPTY closed"))?
+            .resize(COORD {
+                X: num_cols as i16,
+                Y: num_rows as i16,
+            })?;
         self.size = PtySize {
             rows: num_rows,
             cols: num_cols,
@@ -81,7 +84,30 @@ pub struct ConPtySlavePty {
     inner: Arc<Mutex<Inner>>,
 }
 
+impl ConPtyMasterPty {
+    /// Release the host hold, retaining the session for still-attached clients.
+    pub fn release_console(&self) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.con.as_ref().is_some_and(PsuedoCon::release)
+    }
+
+    /// The caller must service output independently. Close may block on a final frame.
+    pub fn close_console(self) {
+        let con = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .con
+            .take();
+        drop(con);
+    }
+}
+
 impl MasterPty for ConPtyMasterPty {
+    fn conpty_control(&self) -> Option<ConPtyMasterPty> {
+        Some(self.clone())
+    }
+
     fn resize(&self, size: PtySize) -> anyhow::Result<()> {
         let mut inner = self.inner.lock().unwrap();
         inner.resize(size.rows, size.cols, size.pixel_width, size.pixel_height)
@@ -110,8 +136,20 @@ impl MasterPty for ConPtyMasterPty {
 
 impl SlavePty for ConPtySlavePty {
     fn spawn_command(&self, cmd: CommandBuilder) -> anyhow::Result<Box<dyn Child + Send + Sync>> {
+        self.spawn_command_in_jobs(cmd, &[])
+    }
+
+    fn spawn_command_in_jobs(
+        &self,
+        cmd: CommandBuilder,
+        jobs: &[std::os::windows::io::BorrowedHandle<'_>],
+    ) -> anyhow::Result<Box<dyn Child + Send + Sync>> {
         let inner = self.inner.lock().unwrap();
-        let child = inner.con.spawn_command(cmd)?;
+        let con = inner
+            .con
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("ConPTY closed"))?;
+        let child = con.spawn_command(cmd, jobs)?;
         Ok(Box::new(child))
     }
 }

@@ -76,6 +76,9 @@ fn u229_fix3_export_waits_for_final_frame() {
 
 #[test]
 fn u229_fix3_missing_export_requires_empty_tree() {
+    assert!(!proved_empty(None));
+    assert!(!proved_empty(Some(1)));
+    assert!(proved_empty(Some(0)));
     assert_eq!(
         observe(true, false, false, &[Some(2), None, Some(1)]),
         ["wait", "fenced", "release", "live", "unknown", "live"]
@@ -102,6 +105,7 @@ fn u229_fix3_reader_alone_publishes_after_final_chunk() {
             < reader.find("surf.exited.store(true").unwrap()
     );
     let observer = include_str!("../conpty_exit.rs");
+    let native = include_str!("native.rs");
     for forbidden in [
         ".exited.store(",
         ".publish(",
@@ -110,6 +114,7 @@ fn u229_fix3_reader_alone_publishes_after_final_chunk() {
         "OpenProcess(",
     ] {
         assert!(!observer.contains(forbidden), "{forbidden}");
+        assert!(!native.contains(forbidden), "{forbidden}");
     }
 }
 

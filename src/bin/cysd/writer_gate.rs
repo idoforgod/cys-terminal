@@ -10,6 +10,8 @@ use std::sync::{mpsc, Arc, Condvar, Mutex};
 
 #[derive(Default)]
 struct State {
+    #[cfg(any(windows, test))]
+    agent_fenced: bool,
     pending: usize,
     transition: bool,
     #[cfg(test)]
@@ -26,6 +28,16 @@ struct Shared {
 pub(crate) struct WriterGate(Arc<Shared>);
 
 impl WriterGate {
+    #[cfg(any(windows, test))]
+    pub(crate) fn fence_agent(&self) {
+        self.0.state.lock().unwrap_or_else(|e| e.into_inner()).agent_fenced = true;
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn agent_fenced(&self) -> bool {
+        self.0.state.lock().unwrap_or_else(|e| e.into_inner()).agent_fenced
+    }
+
     /// Conclusive operation count, never made smaller by elapsed time or a screen observation.
     pub fn pending(&self) -> usize {
         self.0
@@ -151,6 +163,12 @@ impl WriterSender {
         let Some(operation) = self.gate.reserve(false) else {
             return Err(mpsc::TrySendError::Full(request));
         };
+        // Linearize admission after reserving the lease. An existing admitted
+        // operation owns its settlement. Terminal replies remain available.
+        #[cfg(any(windows, test))]
+        if matches!(&request, WriteReq::Agent(_)) && self.gate.agent_fenced() {
+            return Err(mpsc::TrySendError::Disconnected(request));
+        }
         let queued = QueuedWrite {
             request,
             operation: Some(operation),
@@ -182,6 +200,10 @@ impl WriterSender {
         let Some(operation) = self.gate.reserve_transition(&transition) else {
             return Err(mpsc::TrySendError::Full(request));
         };
+        #[cfg(any(windows, test))]
+        if matches!(&request, WriteReq::Agent(_)) && self.gate.agent_fenced() {
+            return Err(mpsc::TrySendError::Disconnected(request));
+        }
         let result = handoff(QueuedWrite {
             request,
             operation: Some(operation),
@@ -201,6 +223,10 @@ impl WriterSender {
             .gate
             .reserve(true)
             .expect("waiting admission reserves a lease");
+        #[cfg(any(windows, test))]
+        if matches!(&request, WriteReq::Agent(_)) && self.gate.agent_fenced() {
+            return Err(mpsc::SendError(request));
+        }
         self.tx
             .send(QueuedWrite {
                 request,
@@ -475,10 +501,19 @@ mod tests {
         assert!(matches!(sender.try_send(agent(None)), Err(mpsc::TrySendError::Disconnected(_))));
         assert_eq!(sender.gate().pending(), 1);
         queued(&sender, WriteReq::Data(vec![7]));
+        queued(&sender, crate::state::dsr_resume_generated_request());
         queued(&other, agent(None));
         drop(old);
         drop(rx);
         assert_eq!(sender.gate().pending(), 0);
+        let (next, _rx) = WriterSender::channel(1);
+        let gate = next.gate();
+        let transition = gate.try_transition().unwrap();
+        gate.fence_agent();
+        assert!(matches!(next.try_send_transition(agent(None), transition), Err(mpsc::TrySendError::Disconnected(_))));
+        assert!(next.send(agent(None)).is_err());
+        assert_eq!(gate.pending(), 0);
+        assert!(gate.try_transition().is_some());
     }
 
     fn agent(settle: Option<crate::agent_write::Settle>) -> WriteReq {

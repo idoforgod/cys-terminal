@@ -86,6 +86,12 @@ impl Default for PtySize {
 
 /// Represents the master/control end of the pty
 pub trait MasterPty: Downcast + Send {
+    /// Independent lifetime control for a Windows host that drains on another thread.
+    #[cfg(windows)]
+    fn conpty_control(&self) -> Option<win::conpty::ConPtyMasterPty> {
+        None
+    }
+
     /// Inform the kernel and thus the child process that the window resized.
     /// It will update the winsize information maintained by the kernel,
     /// and generate a signal for the child to notice and update its state.
@@ -161,6 +167,16 @@ impl_downcast!(ChildKiller);
 /// Represents the slave side of a pty.
 /// Can be used to spawn processes into the pty.
 pub trait SlavePty {
+    /// Apply the supplied parent-to-child job hierarchy before any child code runs.
+    #[cfg(windows)]
+    fn spawn_command_in_jobs(
+        &self,
+        _cmd: CommandBuilder,
+        _jobs: &[std::os::windows::io::BorrowedHandle<'_>],
+    ) -> anyhow::Result<Box<dyn Child + Send + Sync>> {
+        anyhow::bail!("PTY provider cannot assign jobs at creation")
+    }
+
     /// Spawns the command specified by the provided CommandBuilder
     fn spawn_command(&self, cmd: CommandBuilder) -> Result<Box<dyn Child + Send + Sync>, Error>;
 }

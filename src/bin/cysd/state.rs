@@ -67,30 +67,17 @@ pub(crate) mod winjob {
         })) as HANDLE
     }
 
-    /// PTY 자식(pid)을 데몬 소유 Job(KILL_ON_JOB_CLOSE)에 편입 — 데몬 사후 자식·손자 동반사망(mac SIGKILL 대칭).
-    /// ★post-spawn 편입: portable-pty(ConPTY)가 pseudoconsole 핸드셰이크를 위해 자식을 즉시 실행해야 하므로
-    /// CREATE_SUSPENDED→resume 은 ConPTY 계약과 충돌한다 — 채택하지 않았다. 편입 이후 자식이 만드는 손자는
-    /// Job 을 상속(자동 편입)하고, 편입 직전 sub-ms 창의 손자만 이론적 이탈(에이전트 실무상 무해). best-effort
-    /// (실패해도 스폰을 죽이지 않는다 — 잔존 위험은 unix 대비로만 존재, 가용성 우선).
-    pub fn assign_child(pid: u32) {
-        if pid == 0 {
-            return;
+    /// The daemon owns this handle until process teardown. The OS applies the
+    /// parent and private seat jobs together as part of child creation.
+    pub(super) fn parent() -> Result<std::os::windows::io::BorrowedHandle<'static>, String> {
+        let handle = job();
+        if handle.is_null() {
+            return Err("daemon job unavailable".into());
         }
-        unsafe {
-            let j = job();
-            if j.is_null() {
-                return;
-            }
-            let proc = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
-            if !proc.is_null() {
-                AssignProcessToJobObject(j, proc);
-                CloseHandle(proc);
-            }
-        }
+        Ok(unsafe { std::os::windows::io::BorrowedHandle::borrow_raw(handle) })
     }
 
-    /// ★(0.14.56 PHX · r1 §7-2 · r2 §6-2) `assign_child` 와 같은 몸통이되 편입 성공 여부를 돌려준다 —
-    /// 실패는 호출자가 N9(`데몬 Job`)로 알린다(PTY 경로는 `assign_child` 그대로).
+    /// Non-PTY hook children still use the existing explicit assignment.
     pub fn try_assign_child(pid: u32) -> bool {
         if pid == 0 {
             return false;
@@ -8213,14 +8200,17 @@ impl Daemon {
             }
         };
 
+        #[cfg(windows)]
+        let pending_exit = conpty_exit::native::Pending::prepare(pair.master.as_ref())?;
+        #[cfg(windows)]
+        let mut child = pair.slave.spawn_command_in_jobs(builder, &pending_exit.jobs()?)
+            .map_err(|e| format!("spawn in seat job failed: {e}"))?;
+        #[cfg(not(windows))]
         let mut child = pair
             .slave
             .spawn_command(builder)
             .map_err(|e| format!("spawn failed: {e}"))?;
         let pid = child.process_id().unwrap_or(0);
-        // ★D3(W5): 스폰 직후 자식을 데몬 소유 Job 에 편입 — 데몬 사후 동반사망(Windows P2-9). unix 는 no-op.
-        #[cfg(windows)]
-        winjob::assign_child(pid);
         drop(pair.slave);
 
         // Observation failure only leaves R absent. The original child stays owned
@@ -8502,6 +8492,8 @@ impl Daemon {
         let daemon = Arc::clone(self);
         let surf = Arc::clone(&surface);
         let reader_writer_stop = Arc::clone(&writer_stop);
+        #[cfg(windows)]
+        let (drain_tx, drain_rx) = std::sync::mpsc::channel();
         let debug = cys::env_compat("CYS_DEBUG")
             .map(|v| v == "1")
             .unwrap_or(false);
@@ -8525,6 +8517,8 @@ impl Daemon {
                 if let Some(t) = &surf.channel_eof { t.read_started(); }
                 match std::io::Read::read(&mut reader, &mut buf) {
                     Ok(0) => {
+                        #[cfg(windows)]
+                        let _ = drain_tx.send(());
                         #[cfg(all(test, windows))]
                         if let Some(t) = &surf.channel_eof { t.eof(); }
                         if debug {
@@ -8533,6 +8527,10 @@ impl Daemon {
                         break;
                     }
                     Err(e) => {
+                        #[cfg(windows)]
+                        if e.kind() == std::io::ErrorKind::BrokenPipe {
+                            let _ = drain_tx.send(());
+                        }
                         #[cfg(all(test, windows))]
                         if let Some(t) = &surf.channel_eof { t.read_error(&e); }
                         if debug {
@@ -8792,6 +8790,8 @@ impl Daemon {
             }
         });
 
+        #[cfg(windows)]
+        pending_exit.start(&surface, drain_rx);
         Ok(surface)
     }
 

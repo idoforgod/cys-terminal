@@ -10293,6 +10293,8 @@ pub(crate) fn codex_handover_eligible(
     daemon: &Arc<Daemon>, s: &Arc<crate::state::Surface>, epoch: u64,
 ) -> bool {
     use crate::codex_channel::candidate_reason as eligible_reason;
+    #[cfg(windows)]
+    if s.write_tx.gate().agent_fenced() { return false; }
     if s.exited.load(Ordering::Acquire)
         || daemon.paused.load(Ordering::Acquire)
         || !daemon.get_surface(s.id).is_some_and(|current| Arc::ptr_eq(&current, s))
@@ -30364,6 +30366,28 @@ mod tests {
     /// deliver_head_locked 단독 계약: 머리를 id 로 pop 하고 remaining 을 보고하며,
     /// 빈 큐는 None(부작용 0 — queue.delivered 미발행). watchdog 틱·queue.deliver RPC
     /// (W2-E)가 이 단일 헬퍼를 공유한다는 전제의 기초 핀.
+    #[test]
+    fn u229_fix3_dead_writer_rolls_back_without_consuming_the_head() {
+        let daemon = drill_daemon("fix3-rollback");
+        let s = daemon.create_surface(None, Some("sleep 30".into()), None, None, 24, 80).unwrap();
+        let entry = daemon.next_queue_entry("hold for successor".into(), None, "test");
+        let id = entry.id.clone();
+        s.pending_queue.lock().unwrap().push_back(entry);
+        s.write_tx.gate().fence_agent();
+        for forced in [false, true] {
+            let handoff = deliver_head_locked(&daemon, &s, forced, false, Some(&id), None, None, None, None);
+            assert!(handoff.is_none());
+            let queue = s.pending_queue.lock().unwrap();
+            assert_eq!(queue.len(), 1);
+            assert_eq!(queue[0].id, id);
+            drop(queue);
+            assert!(!s.inject_reserved());
+            assert!(s.last_queue_delivery_at.lock().unwrap().is_none());
+        }
+        assert!(!daemon.bus.replay_after(0).iter().any(|ev| ev["name"] == "queue.delivered"));
+        crate::state::test_stop_daemon(&daemon);
+    }
+
     #[test]
     fn deliver_head_locked_pops_by_id_and_reports_remaining() {
         let daemon = drill_daemon("w2d-headlock");

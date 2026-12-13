@@ -1052,6 +1052,8 @@ fn check_identity(env: &dyn Env, s: &Surface) -> Result<(AgentProc, Thread), Off
 }
 
 fn claim_current(daemon: &Daemon, s: &Arc<Surface>, record: &PersistedWriteHold, epoch: u64) -> bool {
+    #[cfg(windows)]
+    if s.write_tx.gate().agent_fenced() { return false; }
     let surfaces = daemon.surfaces.lock().unwrap_or_else(|e| e.into_inner());
     let q = s.pending_queue.lock().unwrap_or_else(|e| e.into_inner());
     let _input = s.input_gate.lock().unwrap_or_else(|e| e.into_inner());
@@ -1080,6 +1082,8 @@ fn claim_current(daemon: &Daemon, s: &Arc<Surface>, record: &PersistedWriteHold,
     // The winning CAS ends cancellation before the native call. A changed
     // identity here is observed by the sole runner, which skips the call.
     live.launched = true;
+    #[cfg(windows)]
+    if s.write_tx.gate().agent_fenced() { return false; }
     s.agent_epoch.load(Ordering::Acquire) == epoch && !s.exited.load(Ordering::Acquire)
 }
 
