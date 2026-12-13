@@ -1,6 +1,60 @@
 use super::*;
 use std::collections::VecDeque;
 
+#[test]
+fn u229_fix7_refused_worker_hands_blocking_close_to_daemon_closer() {
+    use std::{sync::mpsc, thread, time::Duration};
+    static BACKUP: Closer = Closer::new();
+    BACKUP.start();
+    BACKUP.start();
+    let (release, blocked) = mpsc::channel();
+    let (entered, started) = mpsc::channel();
+    let (returned, done) = mpsc::channel();
+    let (closed, finished) = mpsc::channel();
+    let console = Console::new((entered, blocked, closed), |(tx, rx, closed)| {
+        tx.send(thread::current()).unwrap();
+        let _ = rx.recv();
+        let _ = closed.send(());
+    });
+    let caller = thread::spawn(move || {
+        // Refusing spawn discards the captured guard on this very thread.
+        console.teardown_with(&BACKUP, drop);
+        assert!(!console.finish());
+        returned.send(()).unwrap();
+    });
+    let bound = Duration::from_secs(2);
+    let owner = started.recv_timeout(bound).expect("no close started");
+    let result = done.recv_timeout(bound);
+    release.send(()).unwrap();
+    finished.recv_timeout(bound).unwrap();
+    caller.join().unwrap();
+    result.expect("teardown waited for provider flush");
+    assert_eq!(owner.name(), Some("conpty-closer"));
+    assert!(BACKUP.first.get().is_none());
+}
+
+#[test]
+fn u229_fix7_unavailable_or_full_never_drops_on_caller_and_records_once() {
+    use std::{sync::{Arc, mpsc}, thread, time::Duration};
+    static BACKUP: Closer = Closer::new();
+    let (returned, done) = mpsc::channel();
+    let caller = thread::spawn(move || {
+        let token = Arc::new(());
+        let (tx, _rx) = mpsc::sync_channel(1);
+        tx.try_send(Box::new(|| {}) as CloseTask).unwrap();
+        for i in 0..2 {
+            let console = Console::new(token.clone(), |_| panic!("inline close"));
+            console.teardown_with(&BACKUP, drop);
+            assert_eq!(Arc::strong_count(&token), i + 2, "handle dropped");
+            assert_eq!(BACKUP.first.get(), Some(&"ConPTY closer unavailable"));
+            if i == 0 { assert!(BACKUP.queue.set(Some(tx.clone())).is_ok()); }
+        }
+        returned.send(()).unwrap();
+    });
+    done.recv_timeout(Duration::from_secs(2)).expect("fallback blocked");
+    caller.join().unwrap();
+}
+
 // The provider keeps a client attached after the root exits. Only closing
 // the console unblocks the reader. The observer must never publish for it.
 #[test]
