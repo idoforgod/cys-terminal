@@ -31633,6 +31633,49 @@ mod tests {
         assert!(crate::state::pid_alive(s.pid),"the helper stopped or reaped a running child");
     }
 
+    // Repeat C in one libtest process. Bound the entire fixture drop, including
+    // kill/wait before test_stop_daemon starts its own five-second replay check.
+    #[cfg(all(test, windows))]
+    #[test]
+    fn reap_owned_child_within_deliberate_teardown_72_fresh_seats() {
+        const RUNS: usize = 72;
+        const BOUND: Duration = Duration::from_secs(5);
+        let mut worst = Duration::ZERO;
+        let mut worst_run = 0;
+        for run in 1..=RUNS {
+            let (start_tx, start_rx) = std::sync::mpsc::channel();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let (daemon, sid) = deadman_daemon("reap-bound");
+                let seat = daemon.get_surface(sid).unwrap();
+                let err = reap_owned_child_within(&seat, Duration::from_millis(300))
+                    .expect_err("C requires a live child");
+                assert!(err.contains("was not reaped within"), "{err}");
+                assert!(crate::state::pid_alive(seat.pid), "C root died before teardown");
+                drop(seat);
+                let start = Instant::now();
+                start_tx.send(start).unwrap();
+                drop(daemon);
+                done_tx.send(start.elapsed()).unwrap();
+            });
+            let passed = run - 1;
+            let start = start_rx.recv_timeout(Duration::from_secs(30)).unwrap_or_else(|e| {
+                panic!("FIX6-C run={run} passed={passed}/{RUNS} worst={worst:?} setup={e:?}")
+            });
+            let took = done_rx.recv_timeout(BOUND.saturating_sub(start.elapsed())).unwrap_or_else(|e| {
+                panic!("FIX6-C run={run} passed={passed}/{RUNS} worst={worst:?} teardown={e:?} elapsed={:?}", start.elapsed())
+            });
+            worker.join().expect("C teardown worker panicked");
+            assert!(took <= BOUND, "FIX6-C run={run} passed={passed}/{RUNS} teardown={took:?} bound={BOUND:?}");
+            if took > worst {
+                worst = took;
+                worst_run = run;
+            }
+        }
+        eprintln!("FIX6-C pid={} passed={RUNS}/{RUNS} worst_ns={} worst_run={worst_run} bound_ns={}",
+            std::process::id(), worst.as_nanos(), BOUND.as_nanos());
+    }
+
     /// ★D-R2-3 상설 덤프 — ★실패 경로에서만 찍는다(통과 때 출력 0 ⇒ 로그 비용 0).
     ///
     /// ★왜 이 칸들인가: `shell_alive` 와 `exited` ★두 칸이 ★축 A/B 를 가른다(맥 실측 2026-10-26 ·
