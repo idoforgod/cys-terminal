@@ -5,38 +5,130 @@ const CLI: &str = include_str!("../src/bin/cys.rs");
 const INSTALLER: &str = include_str!("../src/agent_install.rs");
 const WINDOWS_JOB: &str = include_str!("../.github/workflows/windows-build.yml");
 
-fn nonfatal_hook(body: &str) -> bool {
-    let lines: Vec<_> = body.lines().map(str::trim).collect();
-    lines.windows(3).any(|w| {
-        w[0] == r#"nsExec::ExecToLog '"$INSTDIR\cys.exe" path-repair install'"#
-            && w[1] == "Pop $R0"
-            && w[2] == "ClearErrors"
+const INSTALL_PATH_HOOK: &str = "!insertmacro CYS_PATH_REPAIR_HOOK install";
+const UNDO_PATH_HOOK: &str = "!insertmacro CYS_PATH_REPAIR_HOOK undo";
+
+fn hook_lines(source: &str) -> impl Iterator<Item = &str> {
+    source
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with([';', '#']))
+}
+
+fn hook_macro<'a>(source: &'a str, declaration: &str) -> Vec<&'a str> {
+    hook_lines(source)
+        .skip_while(|line| *line != declaration)
+        .skip(1)
+        .take_while(|line| *line != "!macroend")
+        .collect()
+}
+
+fn install_hook_follows_verified_gate(source: &str) -> bool {
+    let postinstall = hook_macro(source, "!macro NSIS_HOOK_POSTINSTALL");
+    let verified = postinstall.iter().position(|line| *line == "cys_post_ok:");
+    let placement = postinstall
+        .iter()
+        .position(|line| *line == INSTALL_PATH_HOOK);
+    let calls = hook_lines(source).filter(|line| *line == INSTALL_PATH_HOOK);
+    calls.count() == 1 && matches!((verified, placement), (Some(gate), Some(call)) if gate < call)
+}
+
+fn nonfatal_path_hook(source: &str) -> bool {
+    let body = hook_macro(source, "!macro CYS_PATH_REPAIR_HOOK ACTION");
+    let instructions: Vec<_> = body
+        .iter()
+        .copied()
+        .filter(|line| !line.starts_with('!'))
+        .collect();
+    if instructions.first() != Some(&"System::Store 's'")
+        || !instructions.ends_with(&["System::Store 'l'", "ClearErrors"])
+    {
+        return false;
+    }
+    instructions.iter().all(|line| {
+        let mut words = line.split_ascii_whitespace();
+        let command = words.next().unwrap().to_ascii_lowercase();
+        let operands = match command.as_str() {
+            "abort" | "quit" | "seterrorlevel" | "return" | "call" => return false,
+            "goto" | "iferrors" => 0,
+            "strcmp" => 2,
+            _ => return true,
+        };
+        words
+            .skip(operands)
+            .take_while(|word| !word.starts_with(';'))
+            .all(|target| {
+                target == "0"
+                    || body
+                        .iter()
+                        .any(|line| line.strip_suffix(':') == Some(target))
+            })
     })
+}
+
+fn no_piped_path_repair(source: &str) -> bool {
+    !hook_lines(source).any(|line| {
+        let line = line.to_ascii_lowercase();
+        line.starts_with("nsexec::") && line.contains("path-repair")
+    })
+}
+
+fn undo_hook_skips_update(source: &str) -> bool {
+    let uninstall = hook_macro(source, "!macro NSIS_HOOK_PREUNINSTALL");
+    let branch = [
+        "StrCmp $UpdateMode 1 cys_un_path_done",
+        UNDO_PATH_HOOK,
+        "cys_un_path_done:",
+        "ClearErrors",
+    ];
+    let calls = hook_lines(source).filter(|line| *line == UNDO_PATH_HOOK);
+    calls.count() == 1 && uninstall.windows(branch.len()).any(|lines| lines == branch)
 }
 
 #[test]
 fn windows_path_repair_cannot_fail_the_installer() {
-    let success = HOOK
-        .split_once("cys_post_ok:")
-        .unwrap()
-        .1
-        .split_once("!macroend")
-        .unwrap()
-        .0;
     assert!(
-        nonfatal_hook(success),
-        "the verified installer exit lacks the nonfatal PATH step"
+        install_hook_follows_verified_gate(HOOK),
+        "PATH install must follow verification"
     );
-    for removed in ["Pop $R0", "ClearErrors"] {
-        let mut lines: Vec<_> = success.lines().collect();
-        let i = lines
-            .iter()
-            .position(|l| l.contains("path-repair install"))
-            .unwrap();
-        let offset = if removed == "Pop $R0" { 1 } else { 2 };
-        lines.remove(i + offset);
-        assert!(!nonfatal_hook(&lines.join("\n")), "{removed} was optional");
+    assert!(
+        nonfatal_path_hook(HOOK),
+        "PATH hook must return without changing outcome or registers"
+    );
+    assert!(
+        no_piped_path_repair(HOOK),
+        "PATH repair must not use nsExec pipes"
+    );
+
+    let moved = HOOK.replacen(INSTALL_PATH_HOOK, "", 1).replacen(
+        "cys_post_ok:",
+        &format!("{INSTALL_PATH_HOOK}\ncys_post_ok:"),
+        1,
+    );
+    assert!(
+        !install_hook_follows_verified_gate(&moved),
+        "install before verification was allowed"
+    );
+    for instruction in ["Abort", "Quit", "SetErrorLevel 7", "Goto cys_post_end"] {
+        let mutated = HOOK.replacen(
+            "System::Store 's'",
+            &format!("System::Store 's'\n  {instruction}"),
+            1,
+        );
+        assert!(
+            !nonfatal_path_hook(&mutated),
+            "{instruction} could leave the hook early"
+        );
     }
+    let no_restore = HOOK.replacen("System::Store 'l'", "", 1);
+    assert!(!nonfatal_path_hook(&no_restore), "missing restore passed");
+    let legacy = r#"nsExec::ExecToLog '"$INSTDIR\cys.exe" path-repair install'"#;
+    let piped = HOOK.replacen(
+        INSTALL_PATH_HOOK,
+        &format!("{INSTALL_PATH_HOOK}\n{legacy}"),
+        1,
+    );
+    assert!(!no_piped_path_repair(&piped));
 }
 
 #[test]
@@ -102,25 +194,18 @@ fn windows_path_repair_harness_declares_template_uninstall_mode() {
         "the harness expands PREUNINSTALL before declaring the template's UpdateMode"
     );
 
-    let uninstall = HOOK
-        .split_once("!macro NSIS_HOOK_PREUNINSTALL")
-        .unwrap()
-        .1
-        .split_once("!macroend")
-        .unwrap()
-        .0;
-    let lines: Vec<_> = uninstall.lines().map(str::trim).collect();
     assert!(
-        lines.windows(5).any(|block| block
-            == [
-                "StrCmp $UpdateMode 1 cys_un_path_done",
-                r#"nsExec::ExecToLog '"$INSTDIR\cys.exe" path-repair undo'"#,
-                "Pop $R0",
-                "cys_un_path_done:",
-                "ClearErrors",
-            ]),
-        "updates bypass undo and explicit uninstall discards its status"
+        undo_hook_skips_update(HOOK),
+        "updates must bypass undo and explicit uninstall must call the shared hook"
     );
+    let update_runs_undo = HOOK.replacen("StrCmp $UpdateMode 1 cys_un_path_done", "", 1);
+    assert!(
+        !undo_hook_skips_update(&update_runs_undo),
+        "updates could run undo"
+    );
+    let legacy = r#"nsExec::ExecToLog '"$INSTDIR\cys.exe" path-repair undo'"#;
+    let piped = HOOK.replacen(UNDO_PATH_HOOK, &format!("{UNDO_PATH_HOOK}\n{legacy}"), 1);
+    assert!(!no_piped_path_repair(&piped));
 }
 
 #[test]
