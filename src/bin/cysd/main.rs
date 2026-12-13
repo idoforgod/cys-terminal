@@ -72,6 +72,8 @@ mod severity;
 mod skillrun;
 mod spool_watch;
 mod state;
+#[cfg(any(windows, test))]
+mod conpty_exit;
 mod submit_assoc;
 mod teamtoken;
 mod trash;

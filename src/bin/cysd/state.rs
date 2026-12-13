@@ -69,7 +69,7 @@ pub(crate) mod winjob {
 
     /// The daemon owns this handle until process teardown. The OS applies the
     /// parent and private seat jobs together as part of child creation.
-    pub(super) fn parent() -> Result<std::os::windows::io::BorrowedHandle<'static>, String> {
+    pub(crate) fn parent() -> Result<std::os::windows::io::BorrowedHandle<'static>, String> {
         let handle = job();
         if handle.is_null() {
             return Err("daemon job unavailable".into());
@@ -2274,9 +2274,6 @@ pub struct CreatedBy {
 
 #[cfg(all(test, windows))]
 pub(crate) mod channel_eof_trace;
-
-#[cfg(any(windows, test))]
-mod conpty_exit;
 
 pub struct Surface {
     pub id: u64,
@@ -8201,7 +8198,7 @@ impl Daemon {
         };
 
         #[cfg(windows)]
-        let pending_exit = conpty_exit::native::Pending::prepare(pair.master.as_ref())?;
+        let pending_exit = crate::conpty_exit::native::Pending::prepare(pair.master.as_ref())?;
         #[cfg(windows)]
         let mut child = pair.slave.spawn_command_in_jobs(builder, &pending_exit.jobs()?)
             .map_err(|e| format!("spawn in seat job failed: {e}"))?;

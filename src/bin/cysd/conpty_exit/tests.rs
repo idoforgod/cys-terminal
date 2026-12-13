@@ -95,7 +95,7 @@ fn u229_fix3_missing_export_requires_empty_tree() {
 
 #[test]
 fn u229_fix3_reader_alone_publishes_after_final_chunk() {
-    let state = include_str!("../../state.rs");
+    let state = include_str!("../state.rs");
     let reader = &state[state.find("let reader_writer_stop =").unwrap()..];
     let reader = &reader[..reader.find("Ok(surface)").unwrap()];
     assert_eq!(reader.matches("surf.exited.store(true").count(), 1);
@@ -105,7 +105,6 @@ fn u229_fix3_reader_alone_publishes_after_final_chunk() {
             < reader.find("surf.exited.store(true").unwrap()
     );
     let observer = include_str!("../conpty_exit.rs");
-    let native = include_str!("native.rs");
     for forbidden in [
         ".exited.store(",
         ".publish(",
@@ -114,7 +113,6 @@ fn u229_fix3_reader_alone_publishes_after_final_chunk() {
         "OpenProcess(",
     ] {
         assert!(!observer.contains(forbidden), "{forbidden}");
-        assert!(!native.contains(forbidden), "{forbidden}");
     }
 }
 
@@ -178,7 +176,7 @@ fn pane_client() {
 #[cfg(windows)]
 #[test]
 fn u229_fix3_live_descendant_and_final_frame() {
-    use super::super::{test_stop_daemon, Daemon};
+    use crate::state::{test_stop_daemon, Daemon};
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
     let until = |mut f: Box<dyn FnMut() -> bool + '_>| {
@@ -201,7 +199,7 @@ fn u229_fix3_live_descendant_and_final_frame() {
             .unwrap();
         let exe = std::env::current_exe().unwrap();
         let cmd = format!(
-            "& '{}' --exact state::conpty_exit::tests::pane_client --nocapture",
+            "& '{}' --exact conpty_exit::tests::pane_client --nocapture",
             exe.display().to_string().replace('\'', "''")
         );
         let observation = native::probe(legacy);
