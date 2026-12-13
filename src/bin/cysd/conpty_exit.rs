@@ -39,7 +39,10 @@ fn warn_once(reason: &'static str) {
     }
     *first = Some(reason);
     drop(first);
+    emit_warning(reason, "waiting for natural ConPTY EOF");
+}
 
+fn emit_warning(reason: &'static str, action: &'static str) {
     // At most one detached writer. Even a permanently full sink must not
     // monopolize Rust's shared stderr lock. Never retry inline on failure.
     let _ = std::thread::Builder::new()
@@ -56,7 +59,7 @@ fn warn_once(reason: &'static str) {
             let duplicate = std::io::stderr().as_fd().try_clone_to_owned();
             if let Ok(handle) = duplicate {
                 let mut sink = std::fs::File::from(handle);
-                let _ = writeln!(sink, "cysd: {reason}, waiting for natural ConPTY EOF");
+                let _ = writeln!(sink, "cysd: {reason}, {action}");
             }
         });
 }
@@ -198,6 +201,64 @@ fn drive(provider: &mut impl Provider) {
     }
 }
 
+type CloseTask = Box<dyn FnOnce() + Send>;
+pub(crate) static CLOSER: Closer =
+    Closer::new(|reason| emit_warning(reason, "retaining console until process exit"));
+
+pub(crate) struct Closer {
+    queue: std::sync::OnceLock<Option<std::sync::mpsc::SyncSender<CloseTask>>>,
+    first: std::sync::OnceLock<&'static str>,
+    notify: fn(&'static str),
+}
+
+impl Closer {
+    const fn new(notify: fn(&'static str)) -> Self {
+        Self {
+            queue: std::sync::OnceLock::new(),
+            first: std::sync::OnceLock::new(),
+            notify,
+        }
+    }
+
+    pub(crate) fn start(&self) {
+        self.queue.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<CloseTask>(64);
+            std::thread::Builder::new().name("conpty-closer".into()).spawn(move || {
+                for close in rx { close(); }
+            }).ok().map(|_| tx)
+        });
+    }
+
+    fn defer(&self, task: CloseTask) {
+        use std::sync::mpsc::TrySendError;
+        let (task, reason) = match self.queue.get() {
+            Some(Some(tx)) => match tx.try_send(task) {
+                Ok(()) => return,
+                Err(TrySendError::Full(t)) => (t, "ConPTY closer full"),
+                Err(TrySendError::Disconnected(t)) => (t, "ConPTY closer stopped"),
+            },
+            _ => (task, "ConPTY closer unavailable"),
+        };
+        // Even destroying the capture can drop the last HPCON on this caller.
+        std::mem::forget(task);
+        if self.first.set(reason).is_ok() {
+            (self.notify)(reason);
+        }
+    }
+}
+
+struct Closing(Option<CloseTask>, &'static Closer);
+
+impl Closing {
+    fn run(mut self) { self.0.take().unwrap()(); }
+}
+
+impl Drop for Closing {
+    fn drop(&mut self) {
+        if let Some(task) = self.0.take() { self.1.defer(task); }
+    }
+}
+
 // A seat and its observer share one revocable close right. Neither a blocked
 // root wait nor a blocked reader holds a private copy of the console.
 pub(crate) struct Console<T> {
@@ -222,20 +283,17 @@ impl<T: Send + 'static> Console<T> {
     }
 
     // Take ownership before dispatch. Older providers may flush synchronously.
-    // If dispatch fails, dropping the closure still closes outside all locks.
     pub(crate) fn teardown(&self) {
-        struct Closing<T>(Option<T>, fn(T));
-        impl<T> Drop for Closing<T> {
-            fn drop(&mut self) {
-                if let Some(value) = self.0.take() {
-                    (self.1)(value);
-                }
-            }
-        }
+        self.teardown_with(&CLOSER, |closing| {
+            let _ = std::thread::Builder::new().name("conpty-close".into()).spawn(move || closing.run());
+        });
+    }
+
+    fn teardown_with(&self, closer: &'static Closer, spawn: impl FnOnce(Closing)) {
         let value = self.slot.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(value) = value {
-            let closing = Closing(Some(value), self.close);
-            let _ = std::thread::Builder::new().name("conpty-close".into()).spawn(move || drop(closing));
+            let close = self.close;
+            spawn(Closing(Some(Box::new(move || close(value))), closer));
         }
     }
 }

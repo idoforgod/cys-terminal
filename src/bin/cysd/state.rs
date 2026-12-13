@@ -6811,6 +6811,8 @@ impl Daemon {
         endpoint_error: Option<String>,
         legacy_restore: Option<crate::queue_quarantine::LegacyRestore>,
     ) -> Arc<Self> {
+        #[cfg(windows)]
+        crate::conpty_exit::CLOSER.start();
         let dir = state_dir(&socket_path);
         let _ = std::fs::create_dir_all(&dir);
         let feed_path = dir.join("feed.jsonl");

@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 #[test]
 fn u229_fix7_refused_worker_hands_blocking_close_to_daemon_closer() {
     use std::{sync::mpsc, thread, time::Duration};
-    static BACKUP: Closer = Closer::new();
+    static BACKUP: Closer = Closer::new(|_| panic!("unexpected leak"));
     BACKUP.start();
     BACKUP.start();
     let (release, blocked) = mpsc::channel();
@@ -36,7 +36,9 @@ fn u229_fix7_refused_worker_hands_blocking_close_to_daemon_closer() {
 #[test]
 fn u229_fix7_unavailable_or_full_never_drops_on_caller_and_records_once() {
     use std::{sync::{Arc, mpsc}, thread, time::Duration};
-    static BACKUP: Closer = Closer::new();
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    static RECORDS: AtomicUsize = AtomicUsize::new(0);
+    static BACKUP: Closer = Closer::new(|_| { RECORDS.fetch_add(1, Relaxed); });
     let (returned, done) = mpsc::channel();
     let caller = thread::spawn(move || {
         let token = Arc::new(());
@@ -53,6 +55,7 @@ fn u229_fix7_unavailable_or_full_never_drops_on_caller_and_records_once() {
     });
     done.recv_timeout(Duration::from_secs(2)).expect("fallback blocked");
     caller.join().unwrap();
+    assert_eq!(RECORDS.load(Relaxed), 1);
 }
 
 // The provider keeps a client attached after the root exits. Only closing
