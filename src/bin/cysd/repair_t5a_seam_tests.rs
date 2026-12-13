@@ -239,6 +239,14 @@ fn a_removed_working_directory_does_not_change_the_classification() {
     let _back = CwdGuard(std::env::current_dir().unwrap());
     let gone = scratch("gone-cwd");
     std::env::set_current_dir(&gone).unwrap();
+    #[cfg(windows)]
+    {
+        // Windows pins the active CWD. Check the sharing violation, then
+        // leave it so we can remove it before exercising the classifier.
+        let err = std::fs::remove_dir(&gone).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(32), "{err}");
+        std::env::set_current_dir(gone.parent().unwrap()).unwrap();
+    }
     std::fs::remove_dir(&gone).unwrap();
     assert!(std::env::current_dir().is_err() || !gone.exists());
     let pack = pk();
