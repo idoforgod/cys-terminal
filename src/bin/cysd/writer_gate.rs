@@ -28,6 +28,16 @@ struct Shared {
 pub(crate) struct WriterGate(Arc<Shared>);
 
 impl WriterGate {
+    #[cfg(all(test, windows))]
+    pub(crate) fn trace_key(&self) -> usize {
+        Arc::as_ptr(&self.0) as usize
+    }
+
+    #[cfg(all(test, windows))]
+    pub(crate) fn trace_snapshot(&self) -> Option<(usize, bool)> {
+        self.0.state.try_lock().ok().map(|s| (s.pending, s.agent_fenced))
+    }
+
     #[cfg(any(windows, test))]
     pub(crate) fn fence_agent(&self) {
         self.0.state.lock().unwrap_or_else(|e| e.into_inner()).agent_fenced = true;
@@ -161,21 +171,33 @@ impl WriterSender {
 
     pub fn try_send(&self, request: WriteReq) -> Result<(), mpsc::TrySendError<WriteReq>> {
         let Some(operation) = self.gate.reserve(false) else {
+            #[cfg(all(test, windows))]
+            crate::conpty_exit::measure::writer(&self.gate, "reserve-full");
             return Err(mpsc::TrySendError::Full(request));
         };
         // Linearize admission after reserving the lease. An existing admitted
         // operation owns its settlement. Terminal replies remain available.
         #[cfg(any(windows, test))]
         if matches!(&request, WriteReq::Agent(_)) && self.gate.agent_fenced() {
+            #[cfg(all(test, windows))]
+            crate::conpty_exit::measure::writer(&self.gate, "fence");
             return Err(mpsc::TrySendError::Disconnected(request));
         }
         let queued = QueuedWrite {
             request,
             operation: Some(operation),
         };
+        #[cfg(all(test, windows))]
+        crate::conpty_exit::measure::writer(&self.gate, "submit");
         self.tx.try_send(queued).map_err(|error| match error {
-            mpsc::TrySendError::Full(queued) => mpsc::TrySendError::Full(queued.request),
+            mpsc::TrySendError::Full(queued) => {
+                #[cfg(all(test, windows))]
+                crate::conpty_exit::measure::writer(&self.gate, "channel-full");
+                mpsc::TrySendError::Full(queued.request)
+            }
             mpsc::TrySendError::Disconnected(queued) => {
+                #[cfg(all(test, windows))]
+                crate::conpty_exit::measure::writer(&self.gate, "channel-disconnected");
                 mpsc::TrySendError::Disconnected(queued.request)
             }
         })

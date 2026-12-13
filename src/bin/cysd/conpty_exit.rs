@@ -290,6 +290,14 @@ pub(crate) mod native {
 
     impl Pending {
         pub(crate) fn start(self, seat: &Arc<Surface>, drained: mpsc::Receiver<()>) {
+            #[cfg(all(test, windows))]
+            if seat.push4.is_some() {
+                super::measure::route(match &self.route {
+                    Route::Release => "release",
+                    Route::Tracked(_) => "job",
+                    Route::Natural => "fallback",
+                });
+            }
             let duplicate = {
                 let child = seat.child.lock().unwrap_or_else(|e| e.into_inner());
                 child.as_raw_handle().and_then(|raw| {
@@ -310,6 +318,8 @@ pub(crate) mod native {
                 root,
                 drained,
                 id: seat.id,
+                #[cfg(all(test, windows))]
+                trace: seat.push4.clone(),
                 #[cfg(test)]
                 probe: self.probe,
             };
@@ -318,6 +328,10 @@ pub(crate) mod native {
                 .spawn(move || drive(&mut observer))
                 .is_err()
             {
+                #[cfg(all(test, windows))]
+                if let Some(t) = &seat.push4 {
+                    t.mark(&t.e.start_failed);
+                }
                 warn_once("ConPTY observer unavailable");
             }
         }
@@ -345,6 +359,8 @@ pub(crate) mod native {
     }
 
     struct Observer {
+        #[cfg(all(test, windows))]
+        trace: Option<Arc<super::measure::Trace>>,
         route: Route<OwnedHandle>,
         control: Option<ConPtyMasterPty>,
         gate: WriterGate,
@@ -357,6 +373,10 @@ pub(crate) mod native {
 
     impl Provider for Observer {
         fn wait_for_root(&mut self) -> bool {
+            #[cfg(all(test, windows))]
+            if let Some(t) = &self.trace {
+                t.mark(&t.e.observer);
+            }
             let proved = poll_until(
                 || match self.root.wait() {
                     Some(WAIT_OBJECT_0) => Some(true),
@@ -365,6 +385,14 @@ pub(crate) mod native {
                 },
                 || std::thread::sleep(BACKOFF),
             );
+            #[cfg(all(test, windows))]
+            if let Some(t) = &self.trace {
+                t.mark(if proved {
+                    &t.e.root_exit
+                } else {
+                    &t.e.wait_failed
+                });
+            }
             if !proved {
                 eprintln!(
                     "cysd: surface {} repeated ConPTY wait errors, retiring observer",
@@ -375,7 +403,15 @@ pub(crate) mod native {
         }
 
         fn fence(&mut self) {
+            #[cfg(all(test, windows))]
+            if let Some(t) = &self.trace {
+                t.mark(&t.e.fencing);
+            }
             self.gate.fence_agent();
+            #[cfg(all(test, windows))]
+            if let Some(t) = &self.trace {
+                t.mark(&t.e.fenced);
+            }
         }
 
         fn release(&mut self) -> bool {
@@ -383,6 +419,14 @@ pub(crate) mod native {
                 return false;
             }
             let released = self.control.as_ref().unwrap().release_console();
+            #[cfg(all(test, windows))]
+            if let Some(t) = &self.trace {
+                t.mark(if released {
+                    &t.e.released
+                } else {
+                    &t.e.refused
+                });
+            }
             if !released {
                 warn_once("ConPTY release refused");
             }
@@ -415,9 +459,23 @@ pub(crate) mod native {
                         )
                     };
                     if ok == 0 {
+                        #[cfg(all(test, windows))]
+                        if let Some(t) = &self.trace {
+                            t.mark(&t.e.query_error);
+                        }
                         return None;
                     }
                     let empty = super::proved_empty(Some(info.ActiveProcesses));
+                    #[cfg(all(test, windows))]
+                    if let Some(t) = &self.trace {
+                        if empty {
+                            t.mark(&t.e.empty);
+                        } else {
+                            t.e.active
+                                .store(info.ActiveProcesses as u64, Ordering::Relaxed);
+                            t.mark(&t.e.active_at);
+                        }
+                    }
                     #[cfg(test)]
                     if let Some(p) = &self.probe {
                         let flag = if empty { &p.empty } else { &p.live };
@@ -437,7 +495,18 @@ pub(crate) mod native {
         }
 
         fn close(&mut self) {
+            #[cfg(all(test, windows))]
+            if let Some(t) = &self.trace {
+                if matches!(self.route, Route::Release) {
+                    t.mark(&t.e.drained);
+                }
+                t.mark(&t.e.closing);
+            }
             self.control.take().unwrap().close_console();
+            #[cfg(all(test, windows))]
+            if let Some(t) = &self.trace {
+                t.mark(&t.e.closed);
+            }
             #[cfg(test)]
             if let Some(p) = &self.probe {
                 p.closed.fetch_add(1, Ordering::Release);
@@ -483,3 +552,370 @@ pub(crate) mod native {
 #[cfg(test)]
 #[path = "conpty_exit_tests.rs"]
 mod tests;
+
+// The recorder owns no Surface, daemon, PTY or job. Only the three fixture
+// threads install a session. Observer and reader paths stamp fixed storage.
+#[cfg(all(test, windows))]
+pub(crate) mod measure {
+    use crate::{state::Surface, writer_gate::WriterGate};
+    use std::cell::RefCell;
+    use std::fmt::Write;
+    use std::os::windows::io::{AsRawHandle, BorrowedHandle, OwnedHandle};
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::Arc;
+    use std::time::Instant;
+    use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+
+    #[derive(Debug, Default)]
+    pub(crate) struct Events {
+        pub observer: AtomicU64,
+        pub start_failed: AtomicU64,
+        pub wait_failed: AtomicU64,
+        pub root_exit: AtomicU64,
+        pub fencing: AtomicU64,
+        pub fenced: AtomicU64,
+        pub released: AtomicU64,
+        pub refused: AtomicU64,
+        pub drained: AtomicU64,
+        pub active: AtomicU64,
+        pub active_at: AtomicU64,
+        pub empty: AtomicU64,
+        pub query_error: AtomicU64,
+        pub closing: AtomicU64,
+        pub closed: AtomicU64,
+        pub read: AtomicU64,
+        pub eof: AtomicU64,
+        pub error: AtomicU64,
+        pub os_error: AtomicU64,
+        pub loop_end: AtomicU64,
+        pub flag: AtomicU64,
+        pub stop_writer: AtomicU64,
+        pub checked: AtomicU64,
+        pub settle: AtomicU64,
+        pub settled: AtomicU64,
+        pub queue_draining: AtomicU64,
+        pub queue_drained: AtomicU64,
+        pub publish: AtomicU64,
+        pub published: AtomicU64,
+        pub reader_return: AtomicU64,
+        pub helper_bound: AtomicU64,
+        pub helper_other: AtomicU64,
+        pub kill_ok: AtomicU64,
+        pub kill_err: AtomicU64,
+        pub waited: AtomicU64,
+        pub wait_err: AtomicU64,
+        pub exit_code: AtomicU64,
+        pub drop_master: AtomicU64,
+        pub deadline: AtomicU64,
+        pub replay_seen: AtomicU64,
+        pub final_seen: AtomicU64,
+        pub final_missing: AtomicU64,
+    }
+
+    pub(crate) struct Trace {
+        start: Instant,
+        generation: u64,
+        gate: usize,
+        root: Option<OwnedHandle>,
+        info: String,
+        pub e: Events,
+    }
+
+    impl Trace {
+        pub fn now(&self) -> u64 {
+            self.time(Instant::now())
+        }
+
+        pub fn time(&self, at: Instant) -> u64 {
+            at.duration_since(self.start).as_nanos() as u64 + 1 // zero means unobserved
+        }
+
+        pub fn mark(&self, slot: &AtomicU64) {
+            slot.store(self.now(), Relaxed);
+        }
+
+        fn sample(&self, s: &Surface) -> Sample {
+            let mut p = Sample {
+                ns: self.now(),
+                ..Sample::default()
+            };
+            if let Some(handle) = &self.root {
+                let raw = handle.as_raw_handle();
+                p.root = match unsafe { WaitForSingleObject(raw, 0) } {
+                    WAIT_TIMEOUT => "live",
+                    WAIT_OBJECT_0 => {
+                        let mut code = 0;
+                        if unsafe { GetExitCodeProcess(raw, &mut code) } != 0 {
+                            p.code = Some(code);
+                        }
+                        "exit"
+                    }
+                    _ => "error",
+                };
+            } else {
+                p.root = "no-handle";
+            }
+            p.exited = s.exited.load(Relaxed);
+            p.gate = s.write_tx.gate().trace_snapshot();
+            if let Ok(q) = s.pending_queue.try_lock() {
+                p.depth = Some(q.len());
+                p.head = q.front().map(|h| h.id.clone());
+            }
+            p
+        }
+    }
+
+    pub(crate) struct ReaderReturn<'a>(pub &'a Trace);
+
+    impl Drop for ReaderReturn<'_> {
+        fn drop(&mut self) {
+            self.0.mark(&self.0.e.reader_return);
+        }
+    }
+
+    #[derive(Default)]
+    struct Sample {
+        ns: u64,
+        root: &'static str,
+        code: Option<u32>,
+        exited: bool,
+        gate: Option<(usize, bool)>,
+        depth: Option<usize>,
+        head: Option<String>,
+    }
+
+    impl std::fmt::Display for Sample {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(
+                f,
+                "{}/{}/{:?}/{}/{:?}/{:?}/{}",
+                self.ns,
+                self.root,
+                self.code,
+                self.exited as u8,
+                self.gate,
+                self.depth,
+                self.head.as_deref().unwrap_or("-")
+            )
+        }
+    }
+
+    #[derive(Default)]
+    struct Attempt {
+        before: Sample,
+        after: Sample,
+        site: String,
+        writer: &'static str,
+        rollback: u64,
+        decision: u64,
+        returned: u64,
+        success: bool,
+        reason: Option<&'static str>,
+    }
+
+    struct Session {
+        label: &'static str,
+        start: Instant,
+        trace: Option<Arc<Trace>>,
+        route: &'static str,
+        enqueue: Vec<Sample>,
+        attempts: Vec<Attempt>,
+        current: Option<Attempt>,
+        omitted: usize,
+    }
+
+    thread_local! {
+        static CASE: RefCell<Option<Session>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) struct Arm;
+
+    pub(crate) fn arm(label: &'static str) -> Arm {
+        CASE.replace(Some(Session {
+            label,
+            start: Instant::now(),
+            trace: None,
+            route: "no-observer",
+            enqueue: Vec::with_capacity(8),
+            attempts: Vec::with_capacity(4096),
+            current: None,
+            omitted: 0,
+        }));
+        Arm
+    }
+
+    pub(crate) fn attach(
+        cmd: Option<&str>,
+        shell: &str,
+        sid: u64,
+        pid: u32,
+        tx: &crate::writer_gate::WriterSender,
+        child: &dyn portable_pty::Child,
+    ) -> Option<Arc<Trace>> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        CASE.with_borrow_mut(|slot| {
+            let case = slot.as_mut()?;
+            let expected = if case.label == "C" {
+                "cmd.exe /D /Q /C more"
+            } else {
+                "cat >/dev/null"
+            };
+            if case.trace.is_some() || cmd != Some(expected) {
+                return None;
+            }
+            let root = child.as_raw_handle().and_then(|raw| {
+                // The fixture still exclusively owns its newly spawned child.
+                unsafe { BorrowedHandle::borrow_raw(raw) }
+                    .try_clone_to_owned()
+                    .ok()
+            });
+            let kind = shell
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let trace = Arc::new(Trace {
+                generation: NEXT.fetch_add(1, Relaxed),
+                start: case.start,
+                root,
+                gate: tx.gate().trace_key(),
+                info: format!("sid={sid} pid={pid} shell={kind:?}"),
+                e: Events::default(),
+            });
+            case.trace = Some(trace.clone());
+            Some(trace)
+        })
+    }
+
+    pub(crate) fn route(name: &'static str) {
+        CASE.with_borrow_mut(|slot| {
+            if let Some(c) = slot {
+                c.route = name;
+            }
+        });
+    }
+
+    pub(crate) fn enqueue(s: &Surface) {
+        if let Some(t) = &s.push4 {
+            CASE.with_borrow_mut(|slot| {
+                if let Some(c) = slot {
+                    c.enqueue.push(t.sample(s));
+                }
+            });
+        }
+    }
+
+    pub(crate) fn begin(s: &Surface) {
+        if let Some(t) = &s.push4 {
+            CASE.with_borrow_mut(|slot| {
+                if let Some(c) = slot {
+                    c.current = Some(Attempt {
+                        before: t.sample(s),
+                        writer: "not-submitted",
+                        ..Attempt::default()
+                    });
+                }
+            });
+        }
+    }
+
+    pub(crate) fn site(name: &str) {
+        CASE.with_borrow_mut(|slot| {
+            if let Some(c) = slot {
+                if let (Some(a), Some(t)) = (&mut c.current, &c.trace) {
+                    if name == "queue.writer_busy_or_channel_send" {
+                        a.rollback = t.now();
+                    }
+                    if !name.starts_with("queue.handoff_gate_") {
+                        a.site.clear();
+                    } else {
+                        a.site.push('/');
+                    }
+                    a.site.push_str(name);
+                }
+            }
+        });
+    }
+
+    pub(crate) fn writer(gate: &WriterGate, result: &'static str) {
+        CASE.with_borrow_mut(|slot| {
+            if let Some(c) = slot {
+                if let (Some(a), Some(t)) = (&mut c.current, &c.trace) {
+                    if gate.trace_key() == t.gate {
+                        a.decision = t.now();
+                        a.writer = result;
+                    }
+                }
+            }
+        });
+    }
+
+    pub(crate) fn finish(s: &Surface, success: bool, reason: Option<&'static str>) {
+        if let Some(t) = &s.push4 {
+            CASE.with_borrow_mut(|slot| {
+                if let Some(c) = slot {
+                    if let Some(mut a) = c.current.take() {
+                        a.returned = t.now();
+                        a.success = success;
+                        a.reason = reason;
+                        a.after = t.sample(s);
+                        if c.attempts.len() < c.attempts.capacity() {
+                            c.attempts.push(a);
+                        } else {
+                            c.omitted += 1;
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    impl Drop for Arm {
+        fn drop(&mut self) {
+            let Some(mut c) = CASE.take() else {
+                return;
+            };
+            let Some(t) = c.trace else {
+                eprintln!("TRACE4 {} unbound", c.label);
+                return;
+            };
+            let key = format!("TRACE4 {} gen={}", c.label, t.generation);
+            eprintln!(
+                "{key} {} route={} panic={} ns={} omitted={} partial={} events={:?}",
+                t.info,
+                c.route,
+                std::thread::panicking(),
+                t.now(),
+                c.omitted,
+                c.current.is_some(),
+                t.e
+            );
+            for p in c.enqueue {
+                eprintln!("{key} enqueue={p}");
+            }
+            if let Some(a) = c.current.take() {
+                c.attempts.push(a);
+            }
+            for (i, chunk) in c.attempts.chunks(8).enumerate() {
+                let mut line = String::new();
+                for a in chunk {
+                    let _ = write!(
+                        line,
+                        " | {} {} {}@{} rollback={} {}@{} {:?} {}",
+                        a.before,
+                        a.site,
+                        a.writer,
+                        a.decision,
+                        a.rollback,
+                        a.success as u8,
+                        a.returned,
+                        a.reason,
+                        a.after
+                    );
+                }
+                eprintln!("{key} first={}{}", i * 8, line);
+            }
+        }
+    }
+}

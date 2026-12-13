@@ -3187,6 +3187,8 @@ impl WinDiag {
     pub(crate) fn dump(&self) -> String { format!("{:?}", *self.0.lock().unwrap_or_else(|e| e.into_inner())) }
 }
 pub(crate) fn win_diag(s: &Surface, route: &str, detail: impl std::fmt::Debug) {
+    #[cfg(all(test, windows))]
+    if s.push4.is_some() { crate::conpty_exit::measure::site(route); }
     s.inject_track.win_diag.record(|| format!(
         "route={route} detail={detail:?} branch_sample(output={}, input={}, pending={}, wrote={}, block={:?})",
         s.output_gen.load(Ordering::Acquire), s.input_gen.load(Ordering::Acquire),

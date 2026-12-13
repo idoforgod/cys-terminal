@@ -12016,6 +12016,8 @@ pub(crate) fn deliver_head_locked(
             picked.iter().filter_map(|&i| q.get(i))
                 .filter(|e| !crate::codex_channel::persisted_id(daemon, &e.id)).cloned().collect();
         if merged.first().is_none_or(|e| e.id != entry.id) {
+            #[cfg(all(test, windows))]
+            if s.push4.is_some() { crate::conpty_exit::measure::site("queue.missing-merged-head"); }
             break 'tx None;
         }
         let texts: Vec<String> = merged.iter().map(|e| e.text.clone()).collect();
@@ -12268,6 +12270,11 @@ pub(crate) fn deliver_head_locked(
             #[cfg(test)]
             { crate::agent_queue_tests::win_diag(s, "queue.writer_busy_or_channel_send", (expect_output_gen, recheck.map(|r| r.gen_at_verdict))); }
             break 'tx None;
+        }
+        #[cfg(all(test, windows))]
+        if s.push4.is_some() {
+            crate::conpty_exit::measure::writer(&s.write_tx.gate(), "admitted");
+            crate::conpty_exit::measure::site("queue.admitted");
         }
         inflight = Some(f);
         handed = Some(handle);
@@ -30456,9 +30463,15 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
             let mut reason: Option<&'static str> = None;
+            #[cfg(all(test, windows))]
+            crate::conpty_exit::measure::begin(s);
             if let Some(d) = deliver_head_locked(daemon, s, true, false, None, None, None, None, Some(&mut reason)) {
+                #[cfg(all(test, windows))]
+                crate::conpty_exit::measure::finish(s, true, reason);
                 return d;
             }
+            #[cfg(all(test, windows))]
+            crate::conpty_exit::measure::finish(s, false, reason);
             last = reason.or(last);
             assert!(
                 std::time::Instant::now() < deadline,
@@ -30482,6 +30495,8 @@ mod tests {
     /// line with no seat sender (none, or a label such as a CLI) records none. The delivered body is the text as sent.
     #[test]
     fn r13c_seat_to_seat_rows_record_their_hangul_share_and_others_do_not() {
+        #[cfg(all(test, windows))]
+        let _trace4 = crate::conpty_exit::measure::arm("B");
         let (daemon, s) = r13c_rig("r13c-share");
         let cases: [(&str, Option<&str>, Option<f64>); 4] = [
             ("[worker-3 -> head] 한국어 보고", Some("surface:9"), Some(0.333)),
@@ -30492,7 +30507,11 @@ mod tests {
         for (text, from, want) in cases {
             let e = daemon.next_queue_entry(text.into(), from.map(String::from), "send");
             let id = e.id.clone();
+            #[cfg(all(test, windows))]
+            crate::conpty_exit::measure::enqueue(&s);
             s.pending_queue.lock().unwrap().push_back(e);
+            #[cfg(all(test, windows))]
+            crate::conpty_exit::measure::enqueue(&s);
             let d = r13c_deliver(&daemon, &s);
             assert!(d.body.contains(text), "the body is not rewritten: {:?}", d.body);
             let rows = r13c_queue_rows(&daemon);
@@ -30543,8 +30562,12 @@ mod tests {
     #[test]
     fn r13c_burst_of_200_seat_lines_drains_and_the_check_costs_under_5ms() {
         use std::time::{Duration, Instant};
+        #[cfg(all(test, windows))]
+        let _trace4 = crate::conpty_exit::measure::arm("A");
         let (daemon, s) = r13c_rig("r13c-burst");
         let mut ids = Vec::new();
+        #[cfg(all(test, windows))]
+        crate::conpty_exit::measure::enqueue(&s);
         {
             let mut q = s.pending_queue.lock().unwrap();
             for i in 0..200 {
@@ -30557,6 +30580,8 @@ mod tests {
                 q.push_back(e);
             }
         }
+        #[cfg(all(test, windows))]
+        crate::conpty_exit::measure::enqueue(&s);
         let (mut calls, mut worst_call, mut worst_check, mut total_call) = (0u32, Duration::ZERO, Duration::ZERO, Duration::ZERO);
         while !s.pending_queue.lock().unwrap().is_empty() {
             assert!(calls < 200, "more deliveries than entries");
@@ -31564,12 +31589,19 @@ mod tests {
     /// child (process-group SIGKILL), which also frees such a helper.
     #[test]
     fn reap_owned_child_within_is_bounded_and_reaps_only_an_exited_child() {
+        #[cfg(all(test, windows))]
+        let _trace4 = crate::conpty_exit::measure::arm("C");
         let (daemon,sid)=deadman_daemon("reap-bound");let s=daemon.get_surface(sid).unwrap();
         let (tx,rx)=std::sync::mpsc::channel();
         let s2=s.clone();
         std::thread::spawn(move||{let _=tx.send(reap_owned_child_within(&s2,Duration::from_millis(300)));});
         let got=rx.recv_timeout(Duration::from_secs(30)) // wallclock: guard 100x the helper's 300 ms bound; expiry means the helper is unbounded
             .expect("reap_owned_child_within did not return within 30 s on a live child: it waits without bound");
+        #[cfg(all(test, windows))]
+        if let Some(t) = &s.push4 {
+            let bound = matches!(&got, Err(e) if e.contains("was not reaped within"));
+            t.mark(if bound { &t.e.helper_bound } else { &t.e.helper_other });
+        }
         let err=got.expect_err("reap_owned_child_within reported a reap of a child that is still running");
         assert!(err.contains("was not reaped within"),"{err}");
         assert!(crate::state::pid_alive(s.pid),"the helper stopped or reaped a running child");

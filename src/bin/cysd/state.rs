@@ -2719,6 +2719,8 @@ pub struct Surface {
     p1_e0_reader_completion: Mutex<(bool, Vec<std::sync::mpsc::Sender<()>>)>,
     #[cfg(all(test, windows))]
     pub(crate) channel_eof: Option<Box<channel_eof_trace::Trace>>,
+    #[cfg(all(test, windows))]
+    pub(crate) push4: Option<Arc<crate::conpty_exit::measure::Trace>>,
 }
 
 /// ★(U-10) 관문 보류 좌석의 근거. `surface.list`·`org.status`·`topology.json` 에 **object**
@@ -5962,6 +5964,8 @@ pub(crate) fn test_release_conpty_on(seats: &[Arc<Surface>], windows: bool) -> u
         let old = std::mem::replace(&mut *guard, Box::new(TestClosedPty) as Box<dyn MasterPty + Send>);
         drop(guard);
         drop(old);
+        #[cfg(all(test, windows))]
+        if let Some(t) = &s.push4 { t.mark(&t.e.drop_master); }
         released += 1;
     }
     released
@@ -6039,8 +6043,19 @@ pub(crate) fn test_stop_daemon(daemon: &Arc<Daemon>) {
             }
         }
         let mut child = s.child.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = child.kill();
-        let _ = child.wait();
+        let _kill = child.kill();
+        #[cfg(all(test, windows))]
+        if let Some(t) = &s.push4 {
+            t.mark(if _kill.is_ok() { &t.e.kill_ok } else { &t.e.kill_err });
+        }
+        let _wait = child.wait();
+        #[cfg(all(test, windows))]
+        if let Some(t) = &s.push4 {
+            if let Ok(status) = _wait {
+                t.e.exit_code.store(status.exit_code() as u64, Ordering::Relaxed);
+                t.mark(&t.e.waited);
+            } else { t.mark(&t.e.wait_err); }
+        }
     }
     #[cfg(unix)]
     for &(sid, pid) in &created {
@@ -6063,6 +6078,12 @@ pub(crate) fn test_stop_daemon(daemon: &Arc<Daemon>) {
     let _ = test_drain_created_and_release(daemon, cfg!(windows));
 
     let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    #[cfg(all(test, windows))]
+    let observed = surfaces.iter().find_map(|s| s.push4.as_ref().map(|t| (s.id, t)));
+    #[cfg(all(test, windows))]
+    if let Some((_, t)) = observed {
+        t.e.deadline.store(t.time(deadline), Ordering::Relaxed);
+    }
     while Instant::now() < deadline {
         let exited_ids: std::collections::HashSet<u64> = daemon
             .bus
@@ -6072,6 +6093,12 @@ pub(crate) fn test_stop_daemon(daemon: &Arc<Daemon>) {
             .filter_map(|e| e.get("surface_id").and_then(|v| v.as_u64()))
             .collect();
         let all_bus_exited = created.iter().all(|(sid, _)| exited_ids.contains(sid));
+        #[cfg(all(test, windows))]
+        if let Some((sid, t)) = observed {
+            if exited_ids.contains(&sid) && t.e.replay_seen.load(Ordering::Relaxed) == 0 {
+                t.mark(&t.e.replay_seen);
+            }
+        }
         let all_surf_exited = surfaces.iter().all(|s| {
             s.exited.load(Ordering::Acquire)
                 && s.exited_at.lock().unwrap_or_else(|e| e.into_inner()).is_some()
@@ -6102,6 +6129,12 @@ pub(crate) fn test_stop_daemon(daemon: &Arc<Daemon>) {
         .filter_map(|e| e.get("surface_id").and_then(|v| v.as_u64()))
         .collect();
     for (sid, _) in &created {
+        #[cfg(all(test, windows))]
+        if let Some((id, t)) = observed {
+            if id == *sid {
+                t.mark(if exited_ids.contains(sid) { &t.e.final_seen } else { &t.e.final_missing });
+            }
+        }
         assert!(
             exited_ids.contains(sid),
             "test_stop_daemon: surface {sid} reader 스레드가 surface.exited 를 발행하기 전에 시한을 넘겼다"
@@ -8244,6 +8277,10 @@ impl Daemon {
         let pty_master_fd = pair.master.as_raw_fd().unwrap_or(-1);
         let surface = Arc::new(Surface {
             id,
+            #[cfg(all(test, windows))]
+            push4: crate::conpty_exit::measure::attach(
+                cmd.as_deref(), &shell, id, pid, &write_tx, child.as_ref(),
+            ),
             creator_surface: std::sync::OnceLock::new(),
             created_by: std::sync::OnceLock::new(),
             title: Mutex::new(title.unwrap_or_else(|| format!("surface {id}"))),
@@ -8491,6 +8528,8 @@ impl Daemon {
             .unwrap_or(false);
         std::thread::spawn(move || {
             #[cfg(all(test, windows))]
+            let _return_stamp = surf.push4.as_deref().map(crate::conpty_exit::measure::ReaderReturn);
+            #[cfg(all(test, windows))]
             let _eof_reader = surf.channel_eof.as_deref().map(channel_eof_trace::Reader);
             let mut reader = reader;
             let mut buf = [0u8; 16 * 1024];
@@ -8507,8 +8546,12 @@ impl Daemon {
             loop {
                 #[cfg(all(test, windows))]
                 if let Some(t) = &surf.channel_eof { t.read_started(); }
+                #[cfg(all(test, windows))]
+                if let Some(t) = &surf.push4 { t.mark(&t.e.read); }
                 match std::io::Read::read(&mut reader, &mut buf) {
                     Ok(0) => {
+                        #[cfg(all(test, windows))]
+                        if let Some(t) = &surf.push4 { t.mark(&t.e.eof); }
                         #[cfg(windows)]
                         let _ = drain_tx.send(());
                         #[cfg(all(test, windows))]
@@ -8519,6 +8562,11 @@ impl Daemon {
                         break;
                     }
                     Err(e) => {
+                        #[cfg(all(test, windows))]
+                        if let Some(t) = &surf.push4 {
+                            t.e.os_error.store(e.raw_os_error().unwrap_or(-1) as u64, Ordering::Relaxed);
+                            t.mark(&t.e.error);
+                        }
                         // This is the only output handle. Even a non-EOF failure
                         // must release it before a console flush can wait on us.
                         #[cfg(windows)]
@@ -8696,7 +8744,11 @@ impl Daemon {
                     }
                 }
             }
+            #[cfg(all(test, windows))]
+            if let Some(t) = &surf.push4 { t.mark(&t.e.loop_end); }
             surf.exited.store(true, Ordering::Relaxed);
+            #[cfg(all(test, windows))]
+            if let Some(t) = &surf.push4 { t.mark(&t.e.flag); }
             #[cfg(all(test, windows))]
             if let Some(t) = &surf.channel_eof { t.published(); }
             // 종료 시각 stamp — watchdog reap_exited_surfaces가 grace 경과를 이 시점 기준으로 잰다.
@@ -8705,6 +8757,8 @@ impl Daemon {
             // write_tx가 맵 속 Arc에 영구 잔존하므로, 여기서 stop을 세워 recv_timeout 루프가
             // 좀비 writer 스레드와 PTY writer fd를 회수하게 한다 (24/365 데몬 fd 누수 차단).
             reader_writer_stop.store(true, Ordering::Relaxed);
+            #[cfg(all(test, windows))]
+            if let Some(t) = &surf.push4 { t.mark(&t.e.stop_writer); }
             // 좀비 회수: 자력 종료(셸 exit)는 close_surface를 거치지 않으므로 여기서 reap.
             // EOF 시점엔 거의 항상 이미 종료 — 즉시 회수, 아니면 1초 후 한 번 더.
             {
@@ -8720,6 +8774,8 @@ impl Daemon {
             //   reap(close_surface) 만 고치면 이 EOF 경로가 먼저 비워 버려 보존할 것이 없다. 그래서
             //   여기서 `restored_queue` 로 park 한다(`queue.parked` · 폐기 아님). 역할 없는 좌석은
             //   돌아올 주소가 없으므로 종전대로 폐기한다(인계 중 항목은 남긴다 — 폐기 통지 뒤 주입 금지).
+            #[cfg(all(test, windows))]
+            if let Some(t) = &surf.push4 { t.mark(&t.e.checked); t.mark(&t.e.settle); }
             match crate::governance::park_active_to_restored(&daemon, &surf, "process_exited") {
                 Some(n) => {
                     if n > 0 {
@@ -8727,8 +8783,12 @@ impl Daemon {
                     }
                 }
                 None => {
+                    #[cfg(all(test, windows))]
+                    if let Some(t) = &surf.push4 { t.mark(&t.e.queue_draining); }
                     let dropped: Vec<QueueEntry> =
                         crate::governance::drain_departing_active(&surf);
+                    #[cfg(all(test, windows))]
+                    if let Some(t) = &surf.push4 { t.mark(&t.e.queue_drained); }
                     if !dropped.is_empty() {
                         // ★(0.14.31 · 리뷰 R2 · claude minor) 원장 묘비 먼저(최선 노력 · 배치).
                         crate::governance::record_active_drain(
@@ -8761,6 +8821,8 @@ impl Daemon {
             //   영영 오지 않는다. 역할 반납 자체는 reap→close_surface 가 이미 하므로(grace 는
             //   크래시 포렌식·노드복구 창) 여기서 roles 맵을 건드리지 않는다 — 이 수정은
             //   **경고(관측)** 층이다.
+            #[cfg(all(test, windows))]
+            if let Some(t) = &surf.push4 { t.mark(&t.e.settled); }
             let exited_role = surf.role.lock().unwrap().clone();
             let exited_agent = surf
                 .agent_meta
@@ -8768,12 +8830,16 @@ impl Daemon {
                 .unwrap()
                 .as_ref()
                 .map(|(name, _)| name.clone());
+            #[cfg(all(test, windows))]
+            if let Some(t) = &surf.push4 { t.mark(&t.e.publish); }
             daemon.bus.publish(
                 "surface.exited",
                 "surface",
                 Some(surf.id),
                 surface_exited_payload(surf.id, exited_role, exited_agent),
             );
+            #[cfg(all(test, windows))]
+            if let Some(t) = &surf.push4 { t.mark(&t.e.published); }
             #[cfg(test)]
             {
                 // Notify only after this reader has relinquished its daemon ownership.
