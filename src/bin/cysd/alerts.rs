@@ -2620,6 +2620,18 @@ mod defect_intake_tests {
         assert_eq!(negatives.len(), 22 + 67 + 26 + 1);
     }
 
+    // A Windows temp name can contain backslashes, spaces or an embedded
+    // 8.3 tilde. Keep the Bash word literal and use the native path for lstat.
+    fn bash_pack_fixture(home: &std::path::Path, pack: &std::path::Path) -> (PackRoots, String) {
+        if cfg!(windows) {
+            let p = "C:/test-home/.cys/pack";
+            (PackRoots::new(Some(p), Some("C:/test-home")).on_disk(pack), p.into())
+        } else {
+            let p = pack.to_string_lossy();
+            (PackRoots::new(Some(&p), Some(&home.to_string_lossy())), p.into_owned())
+        }
+    }
+
     /// RULINGS CC2 — the named script must be a REAL file of this lane's pack when the call is
     /// classified: one `lstat` (a regular file — not a link, not a directory). A mistyped name through an
     /// interpreter, a link as the script and a script deleted since get no identity: not counted as a
@@ -2634,8 +2646,12 @@ mod defect_intake_tests {
             std::fs::write(&f, b"#\n").unwrap();
         }
         std::fs::create_dir_all(pack.join("bin/dir.py")).unwrap();
-        let roots = PackRoots::new(Some(&pack.to_string_lossy()), Some(&home.to_string_lossy()));
-        let p = pack.to_string_lossy().to_string();
+        let (roots, p) = bash_pack_fixture(&home, &pack);
+        let drive = PackRoots::new(Some("C:/test-home/.cys/pack"), Some("C:/test-home")).on_disk(&pack);
+        for prefix in ["C:/test-home", "/c/test-home"] {
+            let cmd = bash(&format!("python3 {prefix}/.cys/pack/bin/javis_x.py check"));
+            assert_eq!(pack_call(&cmd, &drive), one("bin/javis_x.py", Some("check")));
+        }
         // existing regular files: unchanged
         let x = bash("python3 ~/.cys/pack/bin/javis_x.py check");
         assert_eq!(pack_call(&x, &roots), one("bin/javis_x.py", Some("check")));
@@ -2689,8 +2705,7 @@ mod defect_intake_tests {
             std::fs::create_dir_all(f.parent().unwrap()).unwrap();
             std::fs::write(&f, b"#\n").unwrap();
         }
-        let roots = PackRoots::new(Some(&pack.to_string_lossy()), Some(&home.to_string_lossy()));
-        let p = pack.to_string_lossy().to_string();
+        let (roots, p) = bash_pack_fixture(&home, &pack);
         let negatives = [
             // the verdict's two sequences, verbatim
             format!("python3 {p}/bin/javis_task.py/"),
