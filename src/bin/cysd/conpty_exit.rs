@@ -27,6 +27,93 @@ fn launch<T, J, E>(
     }
 }
 
+fn warn_once(reason: &'static str) {
+    static WARN: std::sync::Once = std::sync::Once::new();
+    WARN.call_once(|| eprintln!("cysd: {reason}, waiting for natural ConPTY EOF"));
+}
+#[cfg(all(test, unix))]
+#[test]
+fn u229_fix5_blocked_stderr_does_not_delay_fallback() {
+    use std::io::{Read, Write};
+    use std::os::fd::{AsFd, OwnedFd};
+    use std::os::unix::net::UnixStream;
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    const CHILD: &str = "CYS_TEST_U229_WARN_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        // Separate duplex control socket. Neither libtest nor diagnostics use it.
+        let control = UnixStream::from(std::io::stdin().as_fd().try_clone_to_owned().unwrap());
+        (&control).write_all(b"S").unwrap();
+        for _ in 0..2 {
+            launch(
+                false,
+                || Err::<((), ()), _>("degraded"),
+                || {
+                    (&control).write_all(b"P").unwrap();
+                    Ok::<_, ()>(())
+                },
+                |reason| {
+                    (&control).write_all(b"W").unwrap();
+                    warn_once(reason);
+                },
+            )
+            .unwrap();
+            (&control).write_all(b"D").unwrap();
+        }
+        (&control).read_exact(&mut [0]).unwrap();
+        return;
+    }
+
+    let (mut control, peer) = UnixStream::pair().unwrap();
+    let (mut sink, mut err) = UnixStream::pair().unwrap();
+    err.set_nonblocking(true).unwrap();
+    let mut filled = 0;
+    for chunk in [&[0u8; 4096][..], &[0u8][..]] {
+        loop {
+            match err.write(chunk) {
+                Ok(n) if n > 0 => filled += n,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                other => panic!("filling stderr: {other:?}"),
+            }
+        }
+    }
+    assert!(filled > 0);
+    err.set_nonblocking(false).unwrap();
+    let timeout = Some(Duration::from_secs(3));
+    sink.set_read_timeout(timeout).unwrap();
+    control.set_read_timeout(timeout).unwrap();
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "conpty_exit::u229_fix5_blocked_stderr_does_not_delay_fallback",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .stdin(Stdio::from(OwnedFd::from(peer)))
+        .stderr(Stdio::from(OwnedFd::from(err)))
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut seen = [0; 7];
+    let result = control.read_exact(&mut seen);
+    // Always drain and reap before asserting, including the blocked RED case.
+    let expected = b"cysd: degraded, waiting for natural ConPTY EOF\n";
+    let mut bytes = vec![0; filled + expected.len()];
+    let drained = sink.read_exact(&mut bytes);
+    let _ = control.write_all(b"Q");
+    let out = child.wait_with_output().unwrap();
+    println!(
+        "full={filled} before_drain={seen:?} read={result:?} child={}",
+        out.status
+    );
+    assert!(out.status.success(), "{:?}", out.stdout);
+    assert_eq!(&seen, b"SPWDPWD", "S=start P=plain W=warn D=done");
+    drained.unwrap();
+    assert_eq!(&bytes[filled..], expected);
+    assert_eq!(sink.read(&mut [0]).unwrap(), 0);
+}
+
 pub(crate) fn once_ready<T>(
     slot: &std::sync::OnceLock<T>,
     init: impl FnOnce() -> Option<T>,
@@ -109,10 +196,7 @@ pub(crate) mod native {
         probe: Option<Arc<Probe>>,
     }
 
-    fn warn_once(reason: &'static str) {
-        static WARN: std::sync::Once = std::sync::Once::new();
-        WARN.call_once(|| eprintln!("cysd: {reason}, waiting for natural ConPTY EOF"));
-    }
+    use super::warn_once;
 
     type SeatChild = Box<dyn Child + Send + Sync>;
 
