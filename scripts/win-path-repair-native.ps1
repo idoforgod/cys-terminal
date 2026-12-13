@@ -199,7 +199,7 @@ function Check([bool]$ok, [string]$cell) {
 function Lookup([bool]$Expected, [string]$Command) {
     $cmdPath = Join-Path $env:SystemRoot 'System32\cmd.exe'
     $start = [Row6Native]::FreshProcess($cmdPath, $scratch)
-    foreach ($arg in ['/d','/c', "where.exe $Command && $Command --version"]) { $start.ArgumentList.Add($arg) }
+    foreach ($arg in @('/d', '/c', "where.exe $Command && $Command --version")) { $start.ArgumentList.Add($arg) }
     $start.RedirectStandardOutput = $true
     $start.RedirectStandardError = $true
     $child = [Diagnostics.Process]::Start($start)
