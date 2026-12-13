@@ -279,6 +279,40 @@ function LookupPowerShell {
 function CysPathRepair([string]$Action) {
     return (InvokeFixtureChild $cys @('path-repair', $Action) 10000)
 }
+function MeasureRawPath($Image, [string]$ExpectedPrefix) {
+    $present = $null -ne $Image
+    $decoded = if ($present) { [Text.Encoding]::Unicode.GetString($Image.Bytes) } else { $null }
+    return [ordered]@{
+        present = $present
+        registryType = if ($present) { $Image.Kind } else { $null }
+        bytesHex = if ($present) { [Convert]::ToHexString($Image.Bytes) } else { $null }
+        decoded = $decoded
+        predicates = [ordered]@{
+            regExpandSz = ($present -and $Image.Kind -eq 2)
+            finalUtf16Nul = ($present -and $decoded.EndsWith([char]0))
+            exactPrefix = ($present -and $decoded.StartsWith($ExpectedPrefix, [StringComparison]::Ordinal))
+        }
+    }
+}
+function InvokeNotTheHook([string]$ExpectedPrefix) {
+    # The installer sends the hook output to its details page and discards the
+    # status. A separate invocation supplies evidence of its own attempt only.
+    $program = @'
+@echo off
+setlocal DisableDelayedExpansion
+set "ERRORLEVEL="
+"%ROW6_DIAG_EXE%" path-repair install > "row6-not-the-hook.stdout" 2> "row6-not-the-hook.stderr"
+exit /b %errorlevel%
+'@
+    [IO.File]::WriteAllText((Join-Path $scratch 'row6-not-the-hook.cmd'),
+        $program.Replace("`r`n", "`n").Replace("`n", "`r`n") + "`r`n", [Text.Encoding]::ASCII)
+    $notTheHook.exitCode = InvokeFixtureChild $cmdPath @('/d', '/c', '.\row6-not-the-hook.cmd') 15000 @{ ROW6_DIAG_EXE = $cys }
+    $notTheHook.pathAfter = MeasureRawPath ([Row6Native]::Read()) $ExpectedPrefix
+    foreach ($stream in 'stdout', 'stderr') {
+        $path = Join-Path $scratch "row6-not-the-hook.$stream"
+        if ([IO.File]::Exists($path)) { $notTheHook[$stream] = [IO.File]::ReadAllText($path) }
+    }
+}
 function WriteReceiptPrograms {
     $cmd = @'
 @echo off
@@ -321,18 +355,32 @@ $registryTouched = $false
 $restored = $false
 $state = Join-Path $env:LOCALAPPDATA 'cys-path-repair'
 $cys = Join-Path $env:LOCALAPPDATA 'cys\cys.exe'
+$expectedInstallDirectory = [IO.Path]::GetDirectoryName($cys)
+$postInstallPath = $null
+$pathHook = [ordered]@{
+    source = 'nsis-hooks.nsh:791-793 (installer details; exit discarded)'
+    status = 'not-available'
+    exitCode = $null
+    diagnostic = $null
+    productReceiptDirectoryPresent = $null
+}
+$notTheHook = [ordered]@{ label = 'not-the-hook'; attempted = $false; exitCode = $null; stdout = $null; stderr = $null; pathAfter = $null; error = $null }
 $shell = (Get-Process -Id $PID).Path
 $cmdPath = Join-Path $env:SystemRoot 'System32\cmd.exe'
-function WriteFixtureEvidence {
+function WriteFixtureEvidence([switch]$PathCheckpoint) {
     $stagedEvidence = "$Evidence.next"
     [ordered]@{
         commit = $env:GITHUB_SHA
         run = $env:GITHUB_RUN_ID
         image = $env:ImageVersion
         installerSha256 = $installerHash
-        installedSha256 = if (Test-Path -LiteralPath $cys) { (Get-FileHash -Algorithm SHA256 -LiteralPath $cys).Hash } else { $null }
+        installedSha256 = if (-not $PathCheckpoint -and (Test-Path -LiteralPath $cys)) { (Get-FileHash -Algorithm SHA256 -LiteralPath $cys).Hash } else { $null }
         diagnostics = $diagnostics
         launchContext = $context
+        expectedInstallDirectory = $expectedInstallDirectory
+        postInstallPath = $postInstallPath
+        pathHook = $pathHook
+        notTheHook = $notTheHook
         passed = @($Cells.ToArray())
         registryTouched = $registryTouched
         restored = $restored
@@ -364,6 +412,7 @@ $originalRead = $false
 $sample = [Row6Native+Raw]::new()
 $sample.Kind = 2
 $sample.Bytes = [Text.Encoding]::Unicode.GetBytes("; ; " + [char]0)
+$seedPrefix = [Text.Encoding]::Unicode.GetString($sample.Bytes).TrimEnd([char]0) + ';'
 try {
     if ((Test-Path -LiteralPath $state) -or (Test-Path -LiteralPath $cys)) {
         throw 'The Windows PATH fixture requires a clean hosted installation and receipt history.'
@@ -407,13 +456,15 @@ try {
     [Row6Native]::Listen()
     $preceding = [Row6Native]::Notices
     $setup = InvokeFixtureChild $Installer @('/S') 75000
+    $after = [Row6Native]::Read()
+    $postInstallPath = MeasureRawPath $after $seedPrefix
+    WriteFixtureEvidence -PathCheckpoint
+    $pathHook.productReceiptDirectoryPresent = Test-Path -LiteralPath $state -PathType Container
     Check ($setup -eq 0) 'per-user NSIS install succeeded'
     $alias = if ($cys.StartsWith('\\')) { '\\?\UNC\' + $cys.Substring(2) } else { '\\?\' + $cys }
     Check (SameResolvedExecutable $alias $cys) 'verbatim report names the installed file'
     Check (-not (SameResolvedExecutable $Installer $cys)) 'different executable refused by file identity'
-    $after = [Row6Native]::Read()
     $pathText = [Text.Encoding]::Unicode.GetString($after.Bytes)
-    $seedPrefix = [Text.Encoding]::Unicode.GetString($sample.Bytes).TrimEnd([char]0) + ';'
     Check ($after.Kind -eq $sample.Kind -and $pathText.EndsWith([char]0) -and
         $pathText.StartsWith($seedPrefix, [StringComparison]::Ordinal)) 'post-install prefix and registry type'
     $added = $pathText.Substring($seedPrefix.Length, $pathText.Length - $seedPrefix.Length - 1)
@@ -437,6 +488,11 @@ try {
     Check ($code -eq 0 -and (RawEqual ([Row6Native]::Read()) $sample)) 'repeated undo leaves exact value'
 } catch {
     $failure = FixtureError $_
+    if ($Cells.Contains('different executable refused by file identity') -and $postInstallPath -and -not (
+        $postInstallPath.predicates.regExpandSz -and $postInstallPath.predicates.finalUtf16Nul -and $postInstallPath.predicates.exactPrefix)) {
+        $notTheHook.attempted = $true
+        try { InvokeNotTheHook $seedPrefix } catch { $notTheHook.error = FixtureError $_ }
+    }
     throw
 } finally {
     try {
