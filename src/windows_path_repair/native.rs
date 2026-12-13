@@ -678,7 +678,12 @@ fn missing_directories(user: &User, targets: &[PathBuf]) -> io::Result<(Vec<Stri
         held.push(input_file(path)?);
         let canonical = path.canonicalize()?;
         let mut visible = false;
-        for entry in search.split(';').filter(|entry| !entry.is_empty()) {
+        // An all-ASCII-space entry names no ordinary Win32 directory.
+        // Preserve non-ASCII spaces and the spelling of every real entry.
+        for entry in search
+            .split(';')
+            .filter(|entry| !entry.trim_matches(' ').is_empty())
+        {
             let directory = Path::new(entry.trim_matches('"'));
             if !local_disk(directory) {
                 return Err(error("an earlier PATH entry could not be verified"));
