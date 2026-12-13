@@ -26,7 +26,7 @@ impl PtySystem for ConPtySystem {
         let master = ConPtyMasterPty {
             inner: Arc::new(Mutex::new(Inner {
                 con: Some(con),
-                readable: stdout.read,
+                readable: Some(stdout.read),
                 writable: Some(stdin.write),
                 size,
             })),
@@ -45,7 +45,7 @@ impl PtySystem for ConPtySystem {
 
 struct Inner {
     con: Option<PsuedoCon>,
-    readable: FileDescriptor,
+    readable: Option<FileDescriptor>,
     writable: Option<FileDescriptor>,
     size: PtySize,
 }
@@ -85,6 +85,22 @@ pub struct ConPtySlavePty {
 }
 
 impl ConPtyMasterPty {
+    pub fn supports_release(&self) -> bool {
+        PsuedoCon::release_fn().is_some()
+    }
+
+    /// Transfer the only read end to a single-consumer host. Unlike cloning,
+    /// dropping the reader on failure then unblocks a flushing console close.
+    pub fn take_output(&self) -> anyhow::Result<Box<dyn std::io::Read + Send>> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(Box::new(
+            inner
+                .readable
+                .take()
+                .ok_or_else(|| anyhow::anyhow!("output already taken"))?,
+        ))
+    }
+
     /// Release the host hold, retaining the session for still-attached clients.
     pub fn release_console(&self) -> bool {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -119,7 +135,14 @@ impl MasterPty for ConPtyMasterPty {
     }
 
     fn try_clone_reader(&self) -> anyhow::Result<Box<dyn std::io::Read + Send>> {
-        Ok(Box::new(self.inner.lock().unwrap().readable.try_clone()?))
+        let inner = self.inner.lock().unwrap();
+        Ok(Box::new(
+            inner
+                .readable
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("output already taken"))?
+                .try_clone()?,
+        ))
     }
 
     fn take_writer(&self) -> anyhow::Result<Box<dyn std::io::Write + Send>> {

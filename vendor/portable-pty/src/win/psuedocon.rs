@@ -112,18 +112,24 @@ impl PsuedoCon {
 
     /// Look up the optional export on the very library that created this HPCON.
     /// The static library guard outlives every use of the function pointer.
-    pub fn release(&self) -> bool {
-        type Release = unsafe extern "system" fn(HPCON) -> HRESULT;
+    pub fn release_fn() -> Option<unsafe extern "system" fn(HPCON) -> HRESULT> {
         unsafe {
-            let Ok(address) = CONPTY._library_guard.symbol::<()>("ReleasePseudoConsole") else {
-                return false;
-            };
+            let address = CONPTY
+                ._library_guard
+                .symbol::<()>("ReleasePseudoConsole")
+                .ok()?;
             if address.is_null() {
-                return false;
+                return None;
             }
-            let release = mem::transmute::<*mut (), Release>(address);
-            release(self.con) == S_OK
+            Some(mem::transmute::<
+                *mut (),
+                unsafe extern "system" fn(HPCON) -> HRESULT,
+            >(address))
         }
+    }
+
+    pub fn release(&self) -> bool {
+        Self::release_fn().is_some_and(|release| unsafe { release(self.con) == S_OK })
     }
 
     pub fn spawn_command(
@@ -188,7 +194,10 @@ impl PsuedoCon {
                 cwd.as_ref().map(|c| OsString::from_wide(c)),
                 err
             );
-            log::error!("{}", msg);
+            // A rejected optional job list is retried without jobs by the host.
+            if jobs.is_empty() {
+                log::error!("{}", msg);
+            }
             bail!("{}", msg);
         }
 

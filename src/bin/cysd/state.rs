@@ -46,35 +46,29 @@ pub(crate) mod winjob {
         OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
     };
 
-    // 데몬 소유 Job(프로세스 수명 = 핸들 수명, 명시 close 없음 → 프로세스 종료 시 OS 가 닫아 KILL 발동).
-    //   HANDLE(=*mut c_void)은 !Send 이므로 usize 로 보관한다(핸들 값 자체는 프로세스 전역 유효).
-    static JOB: OnceLock<usize> = OnceLock::new();
+    use std::os::windows::io::{AsRawHandle, AsHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
 
-    fn job() -> HANDLE {
-        (*JOB.get_or_init(|| unsafe {
+    // Only a configured kill job is permanent. A failed attempt leaves the next
+    // seat free to retry. A concurrent loser drops its own still-empty handle.
+    static JOB: OnceLock<OwnedHandle> = OnceLock::new();
+
+    pub(crate) fn parent() -> Option<BorrowedHandle<'static>> {
+        crate::conpty_exit::once_ready(&JOB, || unsafe {
             let h = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-            if !h.is_null() {
-                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-                SetInformationJobObject(
-                    h,
-                    JobObjectExtendedLimitInformation,
-                    (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
-                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-                );
+            if h.is_null() {
+                return None;
             }
-            h as usize
-        })) as HANDLE
-    }
-
-    /// The daemon owns this handle until process teardown. The OS applies the
-    /// parent and private seat jobs together as part of child creation.
-    pub(crate) fn parent() -> Result<std::os::windows::io::BorrowedHandle<'static>, String> {
-        let handle = job();
-        if handle.is_null() {
-            return Err("daemon job unavailable".into());
-        }
-        Ok(unsafe { std::os::windows::io::BorrowedHandle::borrow_raw(handle) })
+            let owner = OwnedHandle::from_raw_handle(h);
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                h,
+                JobObjectExtendedLimitInformation,
+                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of_val(&info) as u32,
+            );
+            (ok != 0).then_some(owner)
+        }).map(AsHandle::as_handle)
     }
 
     /// Non-PTY hook children still use the existing explicit assignment.
@@ -83,10 +77,8 @@ pub(crate) mod winjob {
             return false;
         }
         unsafe {
-            let j = job();
-            if j.is_null() {
-                return false;
-            }
+            let Some(parent) = parent() else { return false };
+            let j = parent.as_raw_handle();
             let proc = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
             if proc.is_null() {
                 return false;
@@ -5947,10 +5939,9 @@ impl MasterPty for TestClosedPty {
 /// ★(0.14.53 · U229 · 시험 전용) 좌석들의 PTY master 를 [`TestClosedPty`] 로 교체해 **원본을 떨어뜨린다**.
 ///
 /// 【무엇을 증명하고 무엇을 증명하지 않는가 — 범위를 좁혀 적는다】
-/// * **Windows(ConPTY)**: 출력 파이프의 쓰기단은 자식이 아니라 conhost 가 쥐고, 그 핸들은 `HPCON` 이 닫힐 때
-///   (`PsuedoCon::drop` → `ClosePseudoConsole`) 닫힌다. `HPCON` 은 `Inner` 안에 있고 master 를 통해서만 도달하므로,
-///   master 원본을 떨어뜨리는 것이 **그 경로를 여는 유일한 수단**이다. 다만 「그래서 reader 가 EOF 를 받는다」는
-///   **Windows 실기 1런으로만 확인되는 거동**이며 이 함수가 보장하는 것이 아니다.
+/// * **Windows (ConPTY)**: this swap only releases the Surface's master reference.
+///   The exit observer can retain Inner during the exact-root wait and drain.
+///   Closing HPCON and observing EOF are separate native measurements.
 /// * **unix**: ⛔**교체는 EOF 를 증명하지 않는다.** `try_clone_reader`·`take_writer` 가 master fd 를 각각
 ///   **dup** 하므로(`vendor/portable-pty/src/unix.rs:428`·`:437`) reader 는 독립 fd 를 들고 있고, master 원본을
 ///   떨어뜨려도 그 fd 는 닫히지 않는다. unix 의 EOF 는 **자식 종료로 slave 최종 참조가 사라질 때** 온다(종전과 같다).
@@ -8198,10 +8189,7 @@ impl Daemon {
         };
 
         #[cfg(windows)]
-        let pending_exit = crate::conpty_exit::native::Pending::prepare(pair.master.as_ref())?;
-        #[cfg(windows)]
-        let mut child = pair.slave.spawn_command_in_jobs(builder, &pending_exit.jobs()?)
-            .map_err(|e| format!("spawn in seat job failed: {e}"))?;
+        let (mut child, pending_exit) = crate::conpty_exit::native::spawn(&pair, builder)?;
         #[cfg(not(windows))]
         let mut child = pair
             .slave
@@ -8214,6 +8202,12 @@ impl Daemon {
         // here and is transferred unchanged into Surface.child below.
         let root_registration = crate::root_registration::observe(child.as_mut(), pid);
 
+        #[cfg(windows)]
+        let reader = match pair.master.conpty_control() {
+            Some(control) => control.take_output(),
+            None => pair.master.try_clone_reader(),
+        }.map_err(|e| format!("take reader failed: {e}"))?;
+        #[cfg(not(windows))]
         let reader = pair
             .master
             .try_clone_reader()
@@ -8524,6 +8518,10 @@ impl Daemon {
                         break;
                     }
                     Err(e) => {
+                        // This is the only output handle. Even a non-EOF failure
+                        // must release it before a console flush can wait on us.
+                        #[cfg(windows)]
+                        drop(reader);
                         #[cfg(windows)]
                         if e.kind() == std::io::ErrorKind::BrokenPipe {
                             let _ = drain_tx.send(());
@@ -8788,7 +8786,9 @@ impl Daemon {
         });
 
         #[cfg(windows)]
-        pending_exit.start(&surface, drain_rx);
+        if let Some(pending) = pending_exit {
+            pending.start(&surface, drain_rx);
+        }
         Ok(surface)
     }
 
