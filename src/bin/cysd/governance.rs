@@ -15957,7 +15957,7 @@ mod tests {
                     reached.send(()).expect("probe boundary observer");
                     resume.recv_timeout(Duration::from_secs(20)).expect("release final probe");
                 }
-                pop_repeat(&self.lsof)
+                pop_repeat(&self.lsof).map(|raw| selection_paths(&raw, cfg!(windows)))
             }
             fn home_facts(&self, _home: &Path) -> HomeFacts {
                 self.facts.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -16170,7 +16170,7 @@ mod tests {
             assert_eq!(calls.iter().filter(|c| **c == Call::Lsof(57297)).count(), 2, "{calls:?}");
             assert_eq!(calls.last(), Some(&Call::Cli {
                 exe,
-                home: PathBuf::from(HOME_0175),
+                home: selection_home(HOME_0175),
                 argv: vec!["queue".into(), "--thread".into(), THREAD_0175.into(), format!("--message={body}")],
                 timeout: Duration::from_secs(20),
             }), "R9: spawn uses the measured 0.175.0 thread");
@@ -16560,7 +16560,7 @@ mod tests {
             match &cli[1] {
                 Call::Cli { exe, home, argv, .. } => {
                     assert_eq!(exe, &exe2, "the child is the pid's own exe as read now");
-                    assert_eq!(home, &PathBuf::from("/RIG/hb"), "CODEX_HOME is the home of the lock read now");
+                    assert_eq!(home, &selection_home("/RIG/hb"), "CODEX_HOME is the home of the lock read now");
                     assert_eq!(argv[2], b, "the thread is the lock read now; the first attempt's id is never reused");
                 }
                 other => panic!("{other:?}"),

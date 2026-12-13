@@ -1265,8 +1265,13 @@ pub(crate) mod fixtures {
         "/Users/user/.codex/packages/standalone/releases/0.175.0-aarch64-apple-darwin/bin/codex";
     pub const LSOF_THREAD: &str = "01a25f69-81b9-7850-9c5b-c91291864dab";
     pub const LSOF_HOME: &str = "/RIG/codexhome-ch";
-    pub fn selection_paths(raw: &str, _windows: bool) -> String {
-        raw.to_owned()
+    // The raw macOS evidence stays byte-exact. Only simulated lsof name fields
+    // need a drive prefix for Windows Path::is_absolute.
+    pub fn selection_paths(raw: &str, windows: bool) -> String {
+        if windows { raw.replace("n/RIG/", "nC:/RIG/") } else { raw.to_owned() }
+    }
+    pub fn selection_home(home: &str) -> std::path::PathBuf {
+        if cfg!(windows) { format!("C:{home}").into() } else { home.into() }
     }
     /// The seat's real executable path in the lsof fixture (line 5).
     pub const SEAT_EXE: &str =
@@ -1498,8 +1503,9 @@ mod tests {
     // R: exactly one lock decides; 0 and 2+ do not (ruling D1).
     #[test]
     fn pick_thread_exactly_one_lock() {
-        let ok = pick_thread(&scan_lsof(LSOF_1_LOCK), &ok_facts).expect("one lock on the rig capture");
-        assert_eq!(ok, Thread { home: p(LSOF_HOME), uuid: LSOF_THREAD.to_string() });
+        let capture = selection_paths(LSOF_1_LOCK, cfg!(windows));
+        let ok = pick_thread(&scan_lsof(&capture), &ok_facts).expect("one lock on the rig capture");
+        assert_eq!(ok, Thread { home: selection_home(LSOF_HOME), uuid: LSOF_THREAD.to_string() });
         assert_eq!(pick_thread(&scan_lsof(&lsof_text(&[], &[])), &ok_facts), Err(Off::NoThread));
         assert_eq!(pick_thread(&scan_lsof(LSOF_2_LOCKS), &ok_facts), Err(Off::ThreadAmbiguous(2)));
         let three = lsof_text(&[("/RIG/h", U1), ("/RIG/h", U2), ("/RIG/h", "01a25f6c-0000-7000-8000-00000000ffff")], &[("/RIG/h", U1)]);
@@ -1512,7 +1518,8 @@ mod tests {
     #[test]
     fn pick_thread_refuses_foreign_homes() {
         let refuse = |locks: &[(&str, &str)], rollouts: &[(&str, &str)], facts: &dyn Fn(&Path) -> HomeFacts, why: &str| {
-            assert_eq!(pick_thread(&scan_lsof(&lsof_text(locks, rollouts)), facts), Err(Off::ForeignHome), "{why}");
+            let capture = selection_paths(&lsof_text(locks, rollouts), cfg!(windows));
+            assert_eq!(pick_thread(&scan_lsof(&capture), facts), Err(Off::ForeignHome), "{why}");
         };
         refuse(&[("/RIG/a", U1)], &[("/RIG/b", U1)], &ok_facts, "lock home != rollout home");
         refuse(&[("/RIG/a", U1)], &[("/RIG/a", U2)], &ok_facts, "rollout of another uuid");
@@ -1521,7 +1528,8 @@ mod tests {
         refuse(&[("/RIG/a", U1)], &[("/RIG/a", U1)], &|_: &Path| HomeFacts { sessions_dir: false, owned_by_daemon: true }, "no sessions/ folder");
         refuse(&[("/RIG/a", U1)], &[("/RIG/a", U1)], &|_: &Path| HomeFacts { sessions_dir: true, owned_by_daemon: false }, "not owned by the daemon's uid");
         // control: the same lock/rollout pair with sound facts is a thread
-        assert!(pick_thread(&scan_lsof(&lsof_text(&[("/RIG/a", U1)], &[("/RIG/a", U1)])), &ok_facts).is_ok());
+        let capture = selection_paths(&lsof_text(&[("/RIG/a", U1)], &[("/RIG/a", U1)]), cfg!(windows));
+        assert!(pick_thread(&scan_lsof(&capture), &ok_facts).is_ok());
     }
 
     fn run(rc: Option<i32>, stdout: &str, stderr: &str) -> CliRun {
