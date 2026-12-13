@@ -987,6 +987,14 @@ pub(crate) fn record_handover_terminal(daemon: &crate::state::Daemon, surface: u
 }
 
 fn sync_handover_ledger(path: &Path) -> std::io::Result<()> {
+    #[cfg(all(test, windows))]
+    if crate::codex_channel::mac_sync::terminal_enabled() {
+        use std::io::BufRead;
+        let reader = std::io::BufReader::new(open_ledger_regular(path, false)?);
+        let last = reader.lines().last().transpose()?.ok_or_else(|| std::io::Error::other("empty simulated ledger"))?;
+        serde_json::from_str::<Value>(&last)?;
+        return Ok(());
+    }
     open_ledger_regular(path, false)?.sync_data()?;
     let dir = path.parent().ok_or_else(|| std::io::Error::other("handover ledger has no parent"))?;
     std::fs::File::open(dir)?.sync_all()

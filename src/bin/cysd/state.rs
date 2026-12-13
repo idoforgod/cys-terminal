@@ -7387,6 +7387,18 @@ impl Daemon {
         if let Some(why) = self.queue_quarantine_refusal() {
             return Err(io::Error::other(why));
         }
+        #[cfg(all(test, windows))]
+        if crate::codex_channel::mac_sync::enabled(self) {
+            let path = dir.join(WRITE_HOLDS_FILE);
+            let result = cys::pack::write_atomic_durable(&path, &body)
+                .and_then(|()| crate::codex_channel::mac_sync::verify(&path, &body));
+            drop(_serial);
+            if let Err(error) = &result {
+                self.bus.publish("queue.write_holds_persist_failed", "queue", None,
+                    serde_json::json!({"error": error.to_string(), "holds": holds.len()}));
+            }
+            return result;
+        }
         let result = cys::pack::write_atomic_durable(&dir.join(WRITE_HOLDS_FILE), &body)
             .and_then(|()| std::fs::File::open(&dir)?.sync_all());
         drop(_serial);
@@ -7414,6 +7426,12 @@ impl Daemon {
             return Err(io::Error::other(why));
         }
         cys::pack::write_atomic_durable(&dir.join(WRITE_HOLDS_FILE), &body)?;
+        #[cfg(all(test, windows))]
+        if crate::codex_channel::mac_sync::enabled(self) {
+            crate::codex_channel::mac_sync::verify(&dir.join(WRITE_HOLDS_FILE), &body)?;
+            self.write_holds.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, h| !belongs_to_request(h));
+            return Ok(());
+        }
         std::fs::File::open(dir)?.sync_all()?;
         self.write_holds.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, h| !belongs_to_request(h));
         Ok(())
@@ -7774,10 +7792,19 @@ impl Daemon {
                     union.insert(id.to_owned());
                 }
             }
+            #[cfg(all(test, windows))]
+            if crate::codex_channel::mac_sync::enabled(self) {
+                // The real WAL was read and parsed under queue_persist_lock.
+                continue;
+            }
             file.sync_all()?;
         }
         if !ids.iter().all(|id| if present { active.contains(id) } else { !union.contains(id) }) {
             return Err(std::io::Error::other("queue WAL lacks the requested handover state"));
+        }
+        #[cfg(all(test, windows))]
+        if crate::codex_channel::mac_sync::enabled(self) {
+            return Ok(());
         }
         std::fs::File::open(dir)?.sync_all()
     }

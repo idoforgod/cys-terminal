@@ -15134,6 +15134,8 @@ mod tests {
             let id = enqueue(&daemon, &seat, "preexisting handover fixture", None);
             let hold = hold_record(&id, "handover");
             daemon.write_holds.lock().unwrap().insert(id.clone(), hold.clone());
+            #[cfg(windows)]
+            let _seed_sync = cc::mac_sync::enable(&daemon);
             cc::test_persist_holds(&daemon).unwrap();
             daemon.persist_queue_state();
             let reboot = Daemon::new(daemon.socket_path.clone());
@@ -15503,11 +15505,17 @@ mod tests {
             assert_eq!(previous.seq, 1, "the prior request uses the next empty-WAL ID");
             let intent = hold_record(&previous.id, "handover");
             old.write_holds.lock().unwrap().insert(previous.id.clone(), intent.clone());
+            #[cfg(windows)]
+            let _seed_sync = cc::mac_sync::enable(&old);
             cc::test_persist_holds(&old).unwrap();
+            #[cfg(windows)]
+            let terminal = cc::mac_sync::terminal_scope(&old);
             assert!(crate::delivery::record_handover_terminal(&old, 1, &json!({
                 "request_id": intent.request_id, "entry_ids": intent.entry_ids,
                 "state": "handed_over", "confirmed": false, "via": "codex-queue",
             }), false));
+            #[cfg(windows)]
+            drop(terminal);
 
             let mut restarted = Daemon::new(old.socket_path.clone());
             // Pin the allocator's start second only. The constructor has already read the real WALs and intent.
@@ -15546,12 +15554,18 @@ mod tests {
             let previous = old.next_queue_entry("old cleanup member".into(), None, "test");
             let intent = hold_record(&previous.id, "handover");
             old.write_holds.lock().unwrap().insert(previous.id.clone(), intent.clone());
+            #[cfg(windows)]
+            let _seed_sync = cc::mac_sync::enable(&old);
             cc::test_persist_holds(&old).unwrap();
             old.persist_queue_state();
+            #[cfg(windows)]
+            let terminal = cc::mac_sync::terminal_scope(&old);
             assert!(crate::delivery::record_handover_terminal(&old, 1, &json!({
                 "request_id": intent.request_id, "entry_ids": intent.entry_ids,
                 "state": "handed_over", "confirmed": false, "via": "codex-queue",
             }), false));
+            #[cfg(windows)]
+            drop(terminal);
 
             let restarted = Daemon::new(old.socket_path.clone());
             let _channel = cc::install_env(&restarted, Fake::new());
@@ -15743,6 +15757,8 @@ mod tests {
             let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let (_pack, _env) = wp5_env("cc-concurrent-hold-write");
             let d = super::drill_daemon("cc-concurrent-hold-write");
+            #[cfg(windows)]
+            let _simulated = cc::mac_sync::enable(&d);
             let dir = crate::state::state_dir(&d.socket_path);
             std::fs::create_dir_all(&dir).unwrap();
             let barrier = std::sync::Barrier::new(2);
@@ -15929,6 +15945,9 @@ mod tests {
         }
 
         impl Env for Fake {
+            #[cfg(windows)]
+            fn simulate_mac_persistence(&self) -> bool { true }
+
             fn handover_enabled(&self) -> bool {
                 self.handover_enabled.load(Ordering::Relaxed)
             }
@@ -15945,6 +15964,8 @@ mod tests {
             }
             fn lsof(&self, pid: u32) -> Result<String, String> {
                 self.rec(Call::Lsof(pid));
+                #[cfg(windows)]
+                eprintln!("channel lookup count={}", self.calls().iter().filter(|c| matches!(c, Call::Lsof(_))).count());
                 let latch = {
                     let mut latch = self.final_lsof_latch.lock().unwrap();
                     if latch.is_some() && self.calls().iter().filter(|call| matches!(call, Call::Lsof(_))).count() == 2 {

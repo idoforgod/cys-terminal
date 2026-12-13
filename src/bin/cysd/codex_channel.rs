@@ -126,6 +126,8 @@ pub(crate) enum Outcome {
 pub(crate) trait Env: Send + Sync {
     #[cfg(test)]
     fn handover_enabled(&self) -> bool { true }
+    #[cfg(all(test, windows))]
+    fn simulate_mac_persistence(&self) -> bool { false }
 
     fn is_macos(&self) -> bool;
     fn now(&self) -> Instant;
@@ -270,8 +272,17 @@ pub(crate) fn env_for(daemon: &crate::state::Daemon) -> Arc<dyn Env> {
 }
 
 #[cfg(test)]
-pub(crate) fn install_env(daemon: &crate::state::Daemon, env: Arc<dyn Env>) -> EnvGuard {
-    install_real_writers(daemon, env)
+pub(crate) fn install_env(daemon: &Arc<crate::state::Daemon>, env: Arc<dyn Env>) -> EnvGuard {
+    #[cfg(all(test, windows))]
+    let simulate = env.simulate_mac_persistence();
+    let guard = install_real_writers(daemon, env);
+    #[cfg(all(test, windows))]
+    let guard = {
+        let mut guard = guard;
+        guard.1 = simulate.then(|| mac_sync::enable(daemon));
+        guard
+    };
+    guard
 }
 
 #[cfg(test)]
@@ -280,11 +291,11 @@ pub(crate) fn install_real_writers(daemon: &crate::state::Daemon, env: Arc<dyn E
     let mut envs = TEST_ENVS.lock().unwrap_or_else(|e| e.into_inner());
     assert!(!envs.contains_key(&key), "duplicate fixture environment: {key:?}");
     envs.insert(key.clone(), env);
-    EnvGuard(key)
+    EnvGuard(key, #[cfg(all(test, windows))] None)
 }
 
 #[cfg(test)]
-pub(crate) struct EnvGuard(PathBuf);
+pub(crate) struct EnvGuard(PathBuf, #[cfg(all(test, windows))] Option<mac_sync::Guard>);
 
 #[cfg(test)]
 impl Drop for EnvGuard {
@@ -620,6 +631,8 @@ pub(crate) fn history(s: &Surface) -> Vec<Value> {
 
 fn mark_off(daemon: &Daemon, s: &Surface, id: &str, reason: Off, now: Instant) {
     let mut state = s.codex_channel.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(all(test, windows))]
+    eprintln!("channel off={}", reason.code());
     let next = state.off.as_ref().filter(|(old, why, _, _)| old == id && why == &reason);
     if let Some((_, _, until, _)) = next {
         if now < *until {
@@ -917,6 +930,8 @@ fn settle_request(worker: &mut Permit, result: &mut Settlement) -> std::io::Resu
         }
         if !result.terminal_saved {
             let surface = result.record.handover.as_ref().unwrap().surface_id.unwrap_or(0);
+            #[cfg(all(test, windows))]
+            let _scope = mac_sync::terminal_scope(daemon);
             if !crate::delivery::record_handover_terminal(daemon, surface, row, true) {
                 return Err(std::io::Error::other("terminal ledger write or sync failed"));
             }
@@ -957,6 +972,9 @@ fn finish_request(worker: &mut Permit, mut result: Settlement, now: Instant) {
 
 fn settle(worker: &mut Permit, mut result: Settlement, now: Instant) {
     if let Err(error) = settle_request(worker, &mut result) {
+        #[cfg(all(test, windows))]
+        eprintln!("channel settlement failed, checkpointed={} terminal_saved={} error={error:?}",
+            result.checkpointed, result.terminal_saved);
         if let Some(s) = &worker.surface {
             mark_off(&worker.daemon, s, &result.record.entry_ids[0], Off::IntentWriteFailed, now);
         }
@@ -1224,11 +1242,17 @@ pub(crate) fn try_handover(daemon: &Arc<Daemon>, s: &Arc<Surface>, why: &str) {
 }
 
 fn persist_intent(daemon: &crate::state::Daemon) -> std::io::Result<()> {
-    daemon.try_persist_write_holds_durable()
+    let result = daemon.try_persist_write_holds_durable();
+    #[cfg(all(test, windows))]
+    eprintln!("channel hold stage={result:?}");
+    result
 }
 
 fn persist_queue(daemon: &crate::state::Daemon, ids: &[String], present: bool) -> std::io::Result<()> {
-    daemon.try_persist_queue_state(ids, present)
+    let result = daemon.try_persist_queue_state(ids, present);
+    #[cfg(all(test, windows))]
+    eprintln!("channel WAL present={present} stage={result:?}");
+    result
 }
 
 #[cfg(test)]
@@ -1245,6 +1269,64 @@ pub(crate) fn test_seat_busy(s: &Surface) -> bool {
 pub(crate) fn test_recovery_waiting(daemon: &Daemon, request_id: &str) -> bool {
     daemon.codex_handover_work.lock().unwrap().get(request_id)
         .is_some_and(|work| work.pending.is_some() && !work.retrying)
+}
+
+// A simulated Mac fixture can exercise the real snapshot, replacement, parsing,
+// locking and error paths. It cannot demonstrate power-loss durability on NTFS.
+#[cfg(all(test, windows))]
+pub(crate) mod mac_sync {
+    use crate::state::Daemon;
+    use std::cell::Cell;
+    use std::io;
+    use std::path::Path;
+    use std::sync::{Arc, Mutex, Weak};
+
+    // Object identity matters even when a reboot reuses the same socket.
+    static OWNERS: Mutex<Vec<Weak<Daemon>>> = Mutex::new(Vec::new());
+    pub(crate) struct Guard(Weak<Daemon>);
+
+    pub(crate) fn enable(d: &Arc<Daemon>) -> Guard {
+        let owner = Arc::downgrade(d);
+        let mut owners = OWNERS.lock().unwrap();
+        assert!(!owners.iter().any(|o| o.ptr_eq(&owner)));
+        owners.push(owner.clone());
+        Guard(owner)
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            OWNERS.lock().unwrap().retain(|o| !o.ptr_eq(&self.0));
+        }
+    }
+
+    pub(crate) fn enabled(d: &Daemon) -> bool {
+        OWNERS.lock().unwrap().iter().any(|o| std::ptr::eq(o.as_ptr(), d))
+    }
+
+    pub(crate) fn verify(path: &Path, expected: &[u8]) -> io::Result<()> {
+        if std::fs::read(path)? != expected {
+            return Err(io::Error::other("simulated Mac snapshot readback differs"));
+        }
+        Ok(())
+    }
+
+    // The ledger helper only receives a path. Carry the selected daemon through
+    // this one synchronous call, including rotated ledger readback, then reset.
+    thread_local! {
+        static TERMINAL: Cell<bool> = const { Cell::new(false) };
+    }
+    pub(crate) struct Scope(bool);
+    pub(crate) fn terminal_scope(d: &Daemon) -> Scope {
+        Scope(TERMINAL.with(|v| v.replace(enabled(d))))
+    }
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            TERMINAL.with(|v| v.set(self.0));
+        }
+    }
+    pub(crate) fn terminal_enabled() -> bool {
+        TERMINAL.with(Cell::get)
+    }
 }
 
 /// Test fixtures: byte-exact copies of rig raw files (src/testdata/codex_channel/README.txt names each source).
