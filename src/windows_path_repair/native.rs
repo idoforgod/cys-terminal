@@ -69,6 +69,8 @@ struct User {
     token: OwnedHandle,
     sid: String,
     local: PathBuf,
+    #[cfg(test)]
+    effective_path_fixture: Option<String>,
 }
 
 impl User {
@@ -121,10 +123,20 @@ impl User {
         if !local.starts_with(&home) || local == home {
             return Err(error("local data is outside the verified profile"));
         }
-        Ok(Self { token, sid, local })
+        Ok(Self {
+            token,
+            sid,
+            local,
+            #[cfg(test)]
+            effective_path_fixture: None,
+        })
     }
 
     fn effective_path(&self) -> io::Result<String> {
+        #[cfg(test)]
+        if let Some(path) = &self.effective_path_fixture {
+            return Ok(path.clone());
+        }
         let mut environment = null_mut();
         if unsafe { CreateEnvironmentBlock(&mut environment, self.token.as_raw_handle(), 0) } == 0 {
             return Err(io::Error::last_os_error());

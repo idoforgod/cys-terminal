@@ -313,9 +313,93 @@ fn receipt_profile() -> (User, std::path::PathBuf) {
             token,
             sid,
             local: local.clone(),
+            effective_path_fixture: None,
         },
         local,
     )
+}
+
+#[test]
+fn native_space_only_search_entries_reach_append_and_preserve_raw_prefix() {
+    use windows_sys::Win32::System::Environment::ExpandEnvironmentStringsW;
+
+    let (mut user, local) = receipt_profile();
+    let mut registry = RegistryFixture::new("space-search");
+    let before = fixture_path(EXPAND_SZ, "; ; ");
+    registry.key.write(&before).unwrap();
+
+    let source = wide("; ; ");
+    let mut expanded = [0_u16; 64];
+    let size = unsafe {
+        ExpandEnvironmentStringsW(source.as_ptr(), expanded.as_mut_ptr(), expanded.len() as u32)
+    } as usize;
+    assert_eq!(size, source.len());
+    assert_eq!(&expanded[..size], source.as_slice());
+    user.effective_path_fixture = Some(String::from_utf16(&expanded[..size - 1]).unwrap());
+
+    let installation = fixture_installation(&user, b"Cys space-only PATH fixture");
+    let executable = installation.verified.executable.clone();
+    let directory = executable.parent().unwrap().to_str().unwrap();
+    let expected = fixture_path(EXPAND_SZ, &format!("; ; ;{directory}"));
+    let mut transaction = fixture_transaction(&user, &registry, installation);
+    transaction.bind().unwrap();
+    let append = transaction.append(&user, "ascii-space-search", &[executable]);
+    let written = transaction.key.read().unwrap();
+    let undo = transaction.undo();
+    let restored = transaction.key.read().unwrap();
+    drop(transaction);
+    fs::remove_dir_all(local).unwrap();
+
+    assert!(
+        matches!(append, WindowsPathResult::Changed { directories: 1, .. }),
+        "{append:?}"
+    );
+    assert_eq!(written, expected, "the raw prefix, kind and directory must match");
+    assert!(matches!(undo, WindowsPathResult::Undone(_)), "{undo:?}");
+    assert_eq!(restored, before, "undo must restore the exact raw value");
+}
+
+#[test]
+fn native_space_only_search_does_not_admit_genuine_relative_entries() {
+    let (mut user, local) = receipt_profile();
+    let installation = fixture_installation(&user, b"Cys relative directory fixture");
+    let targets = [installation.verified.executable];
+    let mut observed = Vec::new();
+    for entry in [r".\relative-tools", "\u{3000}"] {
+        user.effective_path_fixture = Some(format!(";{entry};"));
+        observed.push(
+            missing_directories(&user, &targets)
+                .map(|_| ())
+                .map_err(|failure| failure.to_string()),
+        );
+    }
+    fs::remove_dir_all(local).unwrap();
+
+    for result in observed {
+        assert_eq!(
+            result.unwrap_err(),
+            "an earlier PATH entry could not be verified"
+        );
+    }
+}
+
+#[test]
+fn native_space_only_search_does_not_admit_a_shadowing_command() {
+    let (mut user, local) = receipt_profile();
+    let installation = fixture_installation(&user, b"Cys shadow directory fixture");
+    let shadow = local.join("earlier");
+    fs::create_dir(&shadow).unwrap();
+    fs::write(shadow.join("cys.cmd"), b"fixture marker; never executed").unwrap();
+    user.effective_path_fixture = Some(shadow.to_str().unwrap().to_owned());
+    let result = missing_directories(&user, &[installation.verified.executable])
+        .map(|_| ())
+        .map_err(|failure| failure.to_string());
+    fs::remove_dir_all(local).unwrap();
+
+    assert_eq!(
+        result.unwrap_err(),
+        "an earlier command shadows the installed command"
+    );
 }
 
 #[test]
