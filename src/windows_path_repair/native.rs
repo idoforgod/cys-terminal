@@ -18,7 +18,7 @@ use windows_sys::Win32::Security::{
     GetTokenInformation, TokenElevation, TokenUser, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_QUERY,
     TOKEN_USER,
 };
-use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetFullPathNameW};
 use windows_sys::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenCurrentUser, RegOpenKeyExW, RegQueryValueExW,
@@ -551,7 +551,16 @@ impl Transaction {
                 )
             }
         };
-        let dirs = directories.iter().map(String::as_str).collect::<Vec<_>>();
+        let Some(ordinary) = directories
+            .iter()
+            .map(|directory| ordinary_path_directory(directory))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return refused(
+                "The verified command directory has no equivalent ordinary Windows PATH spelling.",
+            );
+        };
+        let dirs = ordinary.iter().map(String::as_str).collect::<Vec<_>>();
         let after = match plan_append(&before, &dirs) {
             Ok(after) => after,
             Err(problem) => return problem.notice(),
@@ -660,7 +669,44 @@ fn local_disk(path: &Path) -> bool {
     path.is_absolute() && unsafe { GetDriveTypeW(root.as_ptr()) == 3 }
 }
 
-fn missing_directories(user: &User, targets: &[PathBuf]) -> io::Result<(Vec<String>, Vec<File>)> {
+// The discovery handles stay open in the caller. Publish an ordinary name
+// only if Win32 leaves its spelling intact and it reaches the same directory.
+fn ordinary_path_directory(directory: &Path) -> Option<String> {
+    let ordinary = ordinary_win32_spelling(directory.to_str()?)?;
+    let input = wide(&ordinary);
+    let mut normalized = vec![0u16; input.len()];
+    let copied = unsafe {
+        GetFullPathNameW(
+            input.as_ptr(),
+            normalized.len() as u32,
+            normalized.as_mut_ptr(),
+            null_mut(),
+        )
+    } as usize;
+    if copied != input.len() - 1 || normalized != input {
+        return None;
+    }
+    let actual = Path::new(&ordinary).canonicalize().ok()?;
+    (actual.as_os_str() == directory.as_os_str()).then_some(ordinary)
+}
+
+fn ordinary_win32_spelling(canonical: &str) -> Option<String> {
+    let path = canonical.strip_prefix(r"\\?\")?;
+    if let Some(unc) = path.strip_prefix(r"UNC\") {
+        let mut parts = unc.split('\\');
+        let server = parts.next()?;
+        if !matches!(server, "" | "." | "?") && !parts.next()?.is_empty() {
+            return Some(format!(r"\\{unc}"));
+        }
+        return None;
+    }
+    match path.as_bytes() {
+        [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic() => Some(path.to_owned()),
+        _ => None,
+    }
+}
+
+fn missing_directories(user: &User, targets: &[PathBuf]) -> io::Result<(Vec<PathBuf>, Vec<File>)> {
     let search = user.effective_path()?;
     let mut missing = Vec::new();
     let mut held = Vec::new();
@@ -719,10 +765,10 @@ fn missing_directories(user: &User, targets: &[PathBuf]) -> io::Result<(Vec<Stri
             }
         }
         if !visible {
-            let dir = dir
-                .to_str()
-                .ok_or_else(|| error("the command directory is not valid UTF-16"))?;
-            missing.push(dir.to_owned());
+            let canonical_directory = canonical
+                .parent()
+                .ok_or_else(|| error("the verified command has no directory"))?;
+            missing.push(canonical_directory.to_path_buf());
         }
     }
     Ok((missing, held))

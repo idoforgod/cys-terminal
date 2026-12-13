@@ -15,10 +15,12 @@ using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Text;
 using System.Threading;
+using Microsoft.Win32.SafeHandles;
 
 public static class Row6Native {
     static IntPtr HKCU = new IntPtr(unchecked((int)0x80000001));
@@ -85,6 +87,26 @@ public static class Row6Native {
             }
             return start;
         } finally { DestroyEnvironmentBlock(block); }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct FileId { public ulong volume, low, high; }
+    [DllImport("kernel32", SetLastError=true)] static extern bool GetFileInformationByHandleEx(
+        SafeFileHandle file, int informationClass, out FileId id, uint size);
+    static FileId ReadFileId(SafeFileHandle file) {
+        FileId id;
+        // FileIdInfo (18) returns the volume serial and all 128 file-ID bits.
+        if (!GetFileInformationByHandleEx(file, 18, out id, (uint)Marshal.SizeOf<FileId>()))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        return id;
+    }
+    public static bool SameFile(string reported, string installed) {
+        using (var first = File.OpenHandle(reported, FileMode.Open, FileAccess.Read, FileShare.Read))
+        using (var second = File.OpenHandle(installed, FileMode.Open, FileAccess.Read, FileShare.Read)) {
+            var a = ReadFileId(first);
+            var b = ReadFileId(second);
+            return a.volume == b.volume && a.low == b.low && a.high == b.high;
+        }
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
@@ -197,7 +219,8 @@ function Check([bool]$ok, [string]$cell) {
     $script:Cells.Add($cell)
 }
 function SameResolvedExecutable([string]$Reported, [string]$Installed) {
-    return $Reported -ieq $Installed
+    if ([string]::IsNullOrEmpty($Reported)) { return $false }
+    return [Row6Native]::SameFile($Reported, $Installed)
 }
 function Lookup([bool]$Expected, [string]$Command) {
     $cmdPath = Join-Path $env:SystemRoot 'System32\cmd.exe'
@@ -261,8 +284,14 @@ try {
     Check (SameResolvedExecutable $alias $cys) 'verbatim report names the installed file'
     Check (-not (SameResolvedExecutable $Installer $cys)) 'different executable refused by file identity'
     $after = [Row6Native]::Read()
-    $prefix = [Text.Encoding]::Unicode.GetString($after.Bytes)
-    Check ($after.Kind -eq 2 -and $prefix.StartsWith('; ; ;', [StringComparison]::Ordinal)) 'post-install prefix and registry type'
+    $pathText = [Text.Encoding]::Unicode.GetString($after.Bytes)
+    $seedPrefix = [Text.Encoding]::Unicode.GetString($sample.Bytes).TrimEnd([char]0) + ';'
+    Check ($after.Kind -eq $sample.Kind -and $pathText.EndsWith([char]0) -and
+        $pathText.StartsWith($seedPrefix, [StringComparison]::Ordinal)) 'post-install prefix and registry type'
+    $added = $pathText.Substring($seedPrefix.Length, $pathText.Length - $seedPrefix.Length - 1)
+    Check ([IO.Path]::IsPathFullyQualified($added) -and -not $added.Contains(';') -and
+        -not $added.StartsWith('\\?\') -and -not $added.StartsWith('\\.\') -and
+        (SameResolvedExecutable ([IO.Path]::Combine($added, 'cys.exe')) $cys)) 'PATH holds one ordinary directory for the installed file'
     Check ([Row6Native]::Notices -gt $preceding) 'native Environment broadcast received'
     Check (Lookup $true 'cys.exe') 'fresh cmd resolves and runs installed executable'
     Check (LookupPowerShell) 'fresh PowerShell resolves and runs installed executable'
