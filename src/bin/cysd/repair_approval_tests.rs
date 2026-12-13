@@ -746,6 +746,7 @@ fn helper_failure_signal_or_spawn_failure_is_not_approval() {
 /// PRODUCTION helper boundary (`bind_helper` + `wait_helper_for`) driven by stand-in helper programs.
 /// (The old boundary returned the exit status alone: the first three stand-ins approved.)
 #[test]
+#[cfg_attr(not(unix), ignore = "Windows has no POSIX /bin/sh helper pipe or waitpid contract")]
 fn only_the_requests_success_record_approves() {
     use cys::SpawnPolicy;
     let (rid, nonce) = ("rq-00aa", "00112233445566778899aabbccddeeff");
@@ -1733,6 +1734,7 @@ fn step3_finds_a_rehearsal_writing_the_live_lane() {
 /// fallback reaps without blocking (WNOHANG + a fixed grace) and reports the pid it could not reap;
 /// with the kill delivered the helper is reaped.
 #[test]
+#[cfg_attr(not(unix), ignore = "Windows has no POSIX /bin/sh helper pipe or waitpid contract")]
 fn thread_failure_and_a_slow_helper_never_block() {
     use cys::SpawnPolicy;
     let spawn = || {
