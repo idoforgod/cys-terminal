@@ -95,30 +95,22 @@ fn pack(name: &str) -> PathBuf {
 #[test]
 fn production_check_finds_a_rel_with_a_folder() {
     let p = pack("cm3");
-    std::fs::write(
-        p.join("hooks/x.sh"),
-        "#!/bin/sh\nif true; then echo ok; fi\n",
-    )
-    .unwrap();
-    let r = super::production_check(
-        "hooks/x.sh",
-        &p.join("hooks/x.sh"),
-        std::time::Duration::from_secs(30),
-    )
-    .expect("the runner answers");
-    assert!(
-        r.passed,
-        "a valid hooks/x.sh failed its check: {}",
-        r.failure
-    );
-    std::fs::write(p.join("hooks/x.sh"), "#!/bin/sh\nif true; then echo ok\n").unwrap();
-    let r = super::production_check(
-        "hooks/x.sh",
-        &p.join("hooks/x.sh"),
-        std::time::Duration::from_secs(30),
-    )
-    .expect("the runner answers");
-    assert!(!r.passed, "a broken hooks/x.sh passed its check");
+    // JSON exercises the nested path without a bundled shell next to the test exe.
+    let check = |rel: &str, good: &str, bad: &str| {
+        let file = p.join(rel);
+        let run = |text: &str| {
+            std::fs::write(&file, text).unwrap();
+            super::production_check(rel, &file, std::time::Duration::from_secs(30))
+                .expect("the runner answers")
+        };
+        let ok = run(good);
+        assert!(ok.passed, "valid {rel} failed its check: {}", ok.failure);
+        let broken = run(bad);
+        assert!(!broken.passed && !broken.timed_out, "broken {rel} must fail its check");
+    };
+    check("hooks/x.json", "{}", "{");
+    #[cfg(unix)]
+    check("hooks/x.sh", "#!/bin/sh\nif true; then echo ok; fi\n", "#!/bin/sh\nif true; then echo ok\n");
     let _ = std::fs::remove_dir_all(p.parent().unwrap());
 }
 
