@@ -1622,7 +1622,7 @@ fn check_comparison_writes_the_row_and_points_once() {
     );
 }
 
-/// RULINGS GR5 — a worker's staged candidate far over the size limit (a 64 GiB sparse file) is refused
+/// RULINGS GR5 — a worker's staged candidate over the size limit is refused
 /// by `submit` at once with a sentence that says so (the old reader hashed it to its end while
 /// holding the repair lock AND the approval table).
 #[test]
@@ -1631,12 +1631,25 @@ fn submit_refuses_a_candidate_over_the_size_limit() {
     let id = r.signed_repair();
     let t = Mutex::new(ApprovalTable::default());
     let eff = effects();
-    let f = std::fs::OpenOptions::new().write(true).open(r.staged(&id)).unwrap();
-    f.set_len(64 * 1024 * 1024 * 1024).unwrap();
-    drop(f);
-    let e = submit(&r.ctx(T0), &worker(), &json!({"repair": "R-1"}), &t, &eff, Ok(())).unwrap_err();
-    assert!(e.message.contains("over the size limit"), "{}", e.message);
-    assert!(t.lock().unwrap().requests.is_empty());
+    let resize = |len| {
+        let f = std::fs::OpenOptions::new().write(true).open(r.staged(&id)).unwrap();
+        f.set_len(len).unwrap();
+        assert_eq!(f.metadata().unwrap().len(), len);
+    };
+    let cap = ledger::MAX_CANDIDATE_BYTES;
+    resize(cap);
+    TargetState::read_capped(&r.staged(&id), cap).unwrap();
+    for len in [
+        cap + 1,
+        // Keep the original sparse-file stress case where set_len is sparse.
+        #[cfg(unix)]
+        64 * 1024 * 1024 * 1024,
+    ] {
+        resize(len);
+        let e = submit(&r.ctx(T0), &worker(), &json!({"repair": "R-1"}), &t, &eff, Ok(())).unwrap_err();
+        assert!(e.message.contains("over the size limit"), "{}", e.message);
+        assert!(t.lock().unwrap().requests.is_empty());
+    }
 }
 
 /// RULINGS GR5 — while `submit` reads a candidate (a reader made slow by a test double: it waits for
