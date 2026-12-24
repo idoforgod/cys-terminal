@@ -847,6 +847,22 @@ jobs:
             @('off', 'off', 'on', 'off'), @('status', 'off', 'on', 'off'), @('check --json', 'no-list'),
             @('on', 'on', 'on', 'on'), @('status', 'on', 'on', 'on'), @('check --json', 'approved')
           )
+          # Who stands above this step: `off` is refused below an agent, and Windows gives the number of a parent that ended to a new process
+          # (K3, 12-24: refused with nobody there, and nothing said why). Printed at the start and at every refusal; it judges nothing.
+          function Above($when) {
+            try {
+              $all = @{}; Get-CimInstance Win32_Process | ForEach-Object { $all[[int]$_.ProcessId] = $_ }
+              $id = $PID; $seen = @(); $below = $null
+              Write-Host "== above cys.exe, ${when}: number name | started | its parent's number"
+              while ($id -gt 1 -and $all[$id] -and $id -notin $seen) {
+                $p = $all[$id]; $late = $below.CreationDate -and $p.CreationDate -gt $below.CreationDate
+                Write-Host ("  {0} {1} | {2:HH:mm:ss.fff} | {3}{4}" -f $id, $p.Name, $p.CreationDate, $p.ParentProcessId, $(if ($late) { '   <- STARTED LATER THAN THE ONE BELOW IT: not its parent, the number was given away again' }))
+                $seen += $id; $below = $p; $id = [int]$p.ParentProcessId
+              }
+              Write-Host "  $id $(if ($id -in $seen) { 'was there already: a circle' } elseif ($id -gt 1) { 'is no living process: the end' } else { ': the top' })"
+            } catch { Write-Host "  not readable: $_" }
+          }
+          Above 'at the start of SW'
           $living = Files; $first = ''; $n = 0
           try {
             foreach ($row in $plan) {
@@ -863,6 +879,7 @@ jobs:
               if ($row[1] -eq 'off' -and -not $first) { $first = $now }
               $right = if ($row[1] -eq 'on') { $now -eq $living } else { $now -eq $first -and $now -ne $living }
               Rec $id ($r.Code -eq 0 -and $r.Out.StartsWith($want) -and $right) "exit=$($r.Code) files as they must be=$right (want 0, True, '$want') said: $($r.Out) $($r.Err)"
+              if ($row[0] -like 'off*' -and $r.Code -ne 0) { Above "rules $($row[0]) was refused" }
             }
           } finally {
             # whatever happened above: the rules go on again and both words go, so the next steps find this home as T3 left it
@@ -1847,7 +1864,10 @@ jobs:
           $marker = Join-Path $cysHome '.claude-autostart.json'
           try { $run = Start-Process -FilePath $app -PassThru; $null = $run.Handle } catch { Bad "the app could not be started: $_" }
           $until = (Get-Date).AddSeconds(300)
-          while ((Get-Date) -lt $until -and -not (Test-Path $said)) { if ($run.HasExited) { break }; Start-Sleep -Seconds 3 }
+          # a call whose only word is --version is the question whether Claude is there (the app's card, src/agent_install.rs:445): no start
+          function Calls { if (Test-Path $said) { Get-Content $said } }
+          function Starts { Calls | Where-Object { $_ -cnotlike '--version|*' } }
+          while ((Get-Date) -lt $until -and @(Starts).Count -eq 0) { if ($run.HasExited) { break }; Start-Sleep -Seconds 3 }
           Start-Sleep -Seconds 25   # a second start would come now: the app asks again up to 6 times, 3 s apart
           $list = (& $cys list 2>&1) -join "`n"; $listRc = $LASTEXITCODE
           Write-Host "app ended: $($run.HasExited); cys list rc=$listRc"; Write-Host $list
@@ -1859,10 +1879,11 @@ jobs:
           if ($died) { Bad "the app ended by itself, exit=$($run.ExitCode)" }
           if ($listRc -ne 0) { Lost 'the app started no daemon' }
           if (-not ($list -match 'surface:\d+')) { Lost 'the app opened no terminal (its page did not come up)' }
-          if (-not (Test-Path $said)) { Bad "Claude was not started; marker there=$(Test-Path $marker)" }
-          $lines = @(Get-Content $said)
+          $lines = @(Starts); $asked = @(Calls).Count - $lines.Count
+          Write-Host "Claude was started $($lines.Count) times and asked for its version $asked times"
+          if ($lines.Count -eq 0) { Bad "Claude was not started (asked for its version $asked times); marker there=$(Test-Path $marker)" }
           $want = "--dangerously-skip-permissions|$(Join-Path $cysHome 'claude')"
-          if ($lines.Count -ne 1 -or $lines[0] -ne $want) { Bad "called $($lines.Count) times: $($lines -join ' / ') (want once: $want)" }
+          if ($lines.Count -ne 1 -or $lines[0] -ne $want) { Bad "started $($lines.Count) times: $($lines -join ' / ') (want once: $want)" }
           if (-not (Test-Path $marker)) { Bad 'started, but the mark for one start only is missing' }
           Write-Host 'T7 PASS: the shipped app started Claude once, with its flag and its folder'
           exit 0
@@ -1872,7 +1893,7 @@ jobs:
       # place, setup.exe /S; then uninstall.exe /S. Red: the update does not go through, or a program file that the bridge held is still the
       # old one in its place (it cannot be opened for writing then), or the office page does not come once the new cysd is up (CEO A7962; an old
       # bridge that still answers is printed, not red). What a removal leaves is printed by name and is red only if it does not end with 0.
-      # No bridge = NOT MEASURED = red. LAST step: it removes the app.
+      # No bridge = NOT MEASURED = red. It removes the app: behind it only T9, which needs none.
       - name: T8 update and removal with the office bridge alive (NOT MEASURED is red too)
         if: ${{ !cancelled() }}
         shell: pwsh
@@ -2060,4 +2081,162 @@ jobs:
           if ($script:fails.Count -eq 0 -and $script:rows -ne 13) { Lost "$($script:rows) rows judged, not 13" }
           if ($script:fails.Count -gt 0) { Red '' }
           Write-Host 'T8 PASS: two updates went through over a living office bridge, the office page came after each, and the removal ended with 0'
+          exit 0
+
+      # T9 (CEO A8007): `cys rules off` where the number of a parent that ended belongs to a new process. Windows keeps that number in the child and
+      # gives it away again; until this build the gate climbed on through the stranger. SEEN 12-24: SW refused on 8dfea8d09, and on 3ebc0a541 the
+      # library test found no end after 64 parents. The case is made here with programs of its own, in a home of its own. A: it goes through.
+      # B: below a living claude.exe it is refused. The number does not come round = NOT MEASURED = red. LAST step.
+      # A TRIAL, never run on a Windows before: its red does not block the job, so its word is READ BY HAND BEFORE THE TAG (FAIL = no tag).
+      - name: T9 rules off when the number of a dead parent belongs to a new process (trial, red does not block, READ BY HAND BEFORE THE TAG)
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        shell: pwsh
+        timeout-minutes: 12
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $script:fails = @(); $script:rows = 0
+          function Lost($why) {
+            $why = $why -replace '\s+', ' '
+            if ($script:fails.Count -gt 0) { Write-Host "::error title=T9 FAIL::T9 FAIL: $($script:fails -join ', ') (then it stopped: $why)" } else { Write-Host "::error title=T9 NOT MEASURED::T9 NOT MEASURED: $why" }
+            exit 1
+          }
+          trap { Lost "line $($_.InvocationInfo.ScriptLineNumber): $_" }
+          function Rec($id, $ok, $note) {
+            $script:rows++; $note = $note -replace '\s+', ' '
+            Write-Host "T9-$id RESULT: $(if ($ok) { 'PASS' } else { 'FAIL' })  $note"
+            if (-not $ok) { Write-Host "::error title=T9-$id FAIL::T9-$id FAIL: $note"; $script:fails += $id }
+          }
+          $built = Get-ChildItem src-tauri/binaries/cys-*.exe | Select-Object -First 1   # the file that setup.exe installs (T8 compares them)
+          if (-not $built) { Lost 'the cys.exe of this build is missing' }
+          $dir = Join-Path $env:RUNNER_TEMP "t9-$PID"; $scratch = Join-Path $dir 'home'; New-Item -ItemType Directory -Force $scratch | Out-Null
+          $cys = Join-Path $dir 'cys.exe'; Copy-Item $built.FullName $cys
+          $src = Join-Path $dir 't9.rs'; $shell = Join-Path $dir 't9-shell.exe'; $claude = Join-Path $dir 'claude.exe'
+          Set-Content -Path $src -Encoding utf8NoBOM -Value @'
+          // helper of T9. "below": the parent of one command. "first" starts "middle", waits for its end and lets go of it: from then on its number is
+          // free. "middle" starts "shell" and ends. "shell" starts one short program after the other and keeps hold of each: a number stays taken as long
+          // as somebody holds its process, so each start gets another one, until one gets middle's. That one lives on, below the shell. Ends nothing.
+          use std::{env, fs, process::{self, Child, Command, Stdio}, thread::sleep, time::{Duration, Instant}};
+          fn start(exe: &str, args: &[&str]) -> std::io::Result<Child> {
+              let exe = env::current_exe()?.with_file_name(exe);
+              Command::new(exe).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
+          }
+          fn put(dir: &str, name: &str, text: String) {
+              fs::write(format!("{dir}/{name}.new"), text).unwrap();
+              fs::rename(format!("{dir}/{name}.new"), format!("{dir}/{name}")).unwrap();
+          }
+          fn there(dir: &str, name: &str) -> bool { fs::metadata(format!("{dir}/{name}")).is_ok() }
+          fn wait(dir: &str, name: &str, secs: u64) {
+              for _ in 0..secs * 10 {
+                  if there(dir, name) || there(dir, "stop") { return }
+                  sleep(Duration::from_millis(100));
+              }
+          }
+          fn main() {
+              let a: Vec<String> = env::args().collect();
+              let a: Vec<&str> = a.iter().map(|s| s.as_str()).collect();
+              let me = process::id();
+              match a[1] {
+                  "below" => process::exit(Command::new(a[2]).args(&a[3..]).status().unwrap().code().unwrap_or(-1)),
+                  "first" => { start("t9-shell.exe", &[&["middle"], &a[2..]].concat()).unwrap().wait().unwrap(); }
+                  "middle" => { start("t9-shell.exe", &[&["shell", &me.to_string()], &a[2..]].concat()).unwrap(); }
+                  "short" => if a[2] == me.to_string() { wait(a[3], "stop", 180) },
+                  _ => {
+                      let (cys, dir, hold, secs) = (a[3], a[4], a[5].parse::<usize>().unwrap(), a[6].parse::<u64>().unwrap());
+                      put(dir, "shell", me.to_string());
+                      sleep(Duration::from_secs(2)); // the gate compares whole seconds: who gets the number has to begin in a later one
+                      let (t, mut tries, mut held) = (Instant::now(), 0, vec![]);
+                      let _new_owner = loop {
+                          if t.elapsed().as_secs() >= secs { return put(dir, "none", format!("{tries} starts in {secs} s")) }
+                          if held.len() >= hold { held.clear() } // a thread can have got the number: all are let go, once more
+                          match start("t9-short.exe", &["short", a[2], dir]) {
+                              Ok(c) if c.id().to_string() == a[2] => break c,
+                              Ok(c) => held.push(c),
+                              Err(e) => return put(dir, "none", format!("start {tries} failed: {e}")),
+                          }
+                          tries += 1;
+                      };
+                      put(dir, "found", format!("{} starts in {:.1} s", tries + 1, t.elapsed().as_secs_f32()));
+                      wait(dir, "go", 120);
+                      if !there(dir, "go") { return }
+                      let r = Command::new(cys).args(["rules", "off"]).output().unwrap();
+                      put(dir, "answer", format!("{}\n{}{}", r.status.code().unwrap_or(-1), String::from_utf8_lossy(&r.stdout), String::from_utf8_lossy(&r.stderr)));
+                      put(dir, "stop", String::new());
+                  }
+              }
+          }
+          '@
+          & rustc --edition 2021 -o $shell $src
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path $shell)) { Lost 'the helper was not built' }
+          Copy-Item $shell $claude; Copy-Item $shell (Join-Path $dir 't9-short.exe')
+          # a home of its own, as in tests/rules_off_gate.rs: the user's home and the installed app are not touched
+          Get-ChildItem env: | Where-Object { $_.Name -match '^(CYS|JAVIS|AITERM)' } | ForEach-Object { Remove-Item "env:$($_.Name)" }
+          $env:HOME = $scratch; $env:USERPROFILE = $scratch; $env:LOCALAPPDATA = Join-Path $scratch 'local'; $env:CYS_PACK_DIR = Join-Path $scratch '.cys' 'pack'
+          $env:CYS_SOCKET = Join-Path $scratch 'no-daemon.sock'; $env:CYS_NO_AUTOSTART = '1'
+          # one command, 120 s at most
+          function Say($exe, $argv) {
+            $o = [IO.Path]::GetTempFileName(); $e = [IO.Path]::GetTempFileName()
+            $p = Start-Process -FilePath $exe -ArgumentList $argv -NoNewWindow -PassThru -RedirectStandardOutput $o -RedirectStandardError $e; $null = $p.Handle
+            $code = 'none'; if ($p.WaitForExit(120000)) { $p.WaitForExit(); $code = $p.ExitCode } else { $p.Kill($true) }
+            return @{ Code = $code; Said = "$(Get-Content $o -Raw -Encoding utf8)$(Get-Content $e -Raw -Encoding utf8)" }
+          }
+          $r = Say $cys @('init-pack')
+          if ($r.Code -ne 0) { Lost "cys init-pack exit=$($r.Code) $($r.Said)" }
+          $on = Say $cys @('rules', 'status')
+          # in a new home they come into force with the first start of the daemon; the switch stands on "on" and `off` asks the same gate (SW has the whole way)
+          if ($on.Code -ne 0 -or $on.Said -notmatch '^Living rules (on|not in force yet) \(machine unset, pack unset\)') { Lost "the switch does not stand on `"on`" in the new home: exit=$($on.Code) $($on.Said)" }
+
+          # B: below an agent that lives it stays refused (69: nobody but the daemon could give leave, and none is there)
+          $r = Say $claude @('below', $cys, 'rules', 'off'); $now = Say $cys @('rules', 'status')
+          Rec 'B' ($r.Code -eq 69 -and $now.Said -eq $on.Said) "cys rules off below a living claude.exe: exit=$($r.Code) (want 69), rules as before=$($now.Said -eq $on.Said) (want True) said: $($r.Said)"
+
+          # A: the number of a dead parent at a program below the shell. The table is read once, both rules answer on it.
+          function Second($p) { return $(if ($p.CreationDate) { [Math]::Floor(($p.CreationDate.ToUniversalTime() - [datetime]::UnixEpoch).TotalSeconds) } else { 0 }) }
+          function Climb($id, $byStart) {
+            Write-Host "== the chain from the shell up, $(if ($byStart) { 'with the start rule (this build)' } else { 'by the number alone (as before)' }): number name | started | its parent's number"
+            $seen = @()
+            for ($i = 0; $i -lt 64; $i++) {
+              $p = $table[$id]
+              if (-not $p) { Write-Host "  $id is no living process: the end"; return 'allowed' }
+              if ($id -in $seen) { Write-Host "  $id was there already: a circle, 64 steps find no end"; return 'REFUSED' }
+              $seen += $id; $up = [int]$p.ParentProcessId
+              Write-Host ("  {0} {1} | {2:HH:mm:ss.fff} | {3}" -f $id, $p.Name, $p.CreationDate, $up)
+              if (($p.Name -replace '\.exe$') -in 'cysd', 'claude', 'codex', 'agy', 'gemini', 'grok') { Write-Host '  an agent'; return 'REFUSED' }
+              if ($up -le 1 -or $up -eq $id) { return 'allowed' }
+              if ($byStart -and (Second $p) -gt 0 -and (Second $table[$up]) -gt (Second $p)) { Write-Host "  $up $($table[$up].Name) started later than ${id}: not its parent, the end"; return 'allowed' }
+              $id = $up
+            }
+            return 'REFUSED'
+          }
+          $clock = [Diagnostics.Stopwatch]::StartNew(); $w = ''
+          foreach ($round in 1..4) {
+            $w = Join-Path $dir "round$round"; New-Item -ItemType Directory $w | Out-Null
+            $p = Start-Process -FilePath $shell -ArgumentList 'first', $cys, $w, 1500, 60 -PassThru -WindowStyle Hidden; $null = $p.Handle
+            if (-not $p.WaitForExit(30000)) { $p.Kill(); Lost 'the first program of the case did not end' }
+            for ($i = 0; $i -lt 90 -and -not (Test-Path "$w/found") -and -not (Test-Path "$w/none"); $i++) { Start-Sleep -Seconds 1 }
+            if (Test-Path "$w/found") { break }
+            Write-Host "round ${round}: the number did not come round: $(if (Test-Path "$w/none") { Get-Content "$w/none" -Raw } else { 'the shell said nothing in 90 s' })"
+          }
+          if (-not (Test-Path "$w/found")) { Lost "the number of the dead parent was not given away again in 4 rounds, $([int]$clock.Elapsed.TotalSeconds) s" }
+          $id = [int](Get-Content "$w/shell" -Raw)
+          Write-Host "the number came round after $(Get-Content "$w/found" -Raw), round $round, $([int]$clock.Elapsed.TotalSeconds) s in all"
+          $table = @{}; Get-CimInstance Win32_Process | ForEach-Object { $table[[int]$_.ProcessId] = $_ }
+          $before = Climb $id $false; $after = Climb $id $true
+          Write-Host "the gate would answer: by the number alone $before, with the start rule $after"
+          if ($before -ne 'REFUSED' -or $after -ne 'allowed') { Set-Content "$w/stop" 'x'; Lost "the case was not made: by the number alone $before (want REFUSED), with the start rule $after (want allowed)" }
+          Set-Content "$w/go" 'x'
+          for ($i = 0; $i -lt 60 -and -not (Test-Path "$w/answer"); $i++) { Start-Sleep -Seconds 1 }
+          $said = if (Test-Path "$w/answer") { Get-Content "$w/answer" -Raw -Encoding utf8 } else { 'no answer in 60 s' }
+          $now = Say $cys @('rules', 'status')
+          Rec 'A' ($said -match '^0\r?\nLiving rules off \(' -and $now.Said.StartsWith('Living rules off (')) "cys rules off from that shell: $said (want 0, Living rules off), then status: $($now.Said)"
+          # both end by themselves; what does not is ended by its number, the program file read again
+          Set-Content "$w/stop" 'x'; Start-Sleep -Seconds 3
+          foreach ($p in @(Get-Process -Id $id, ([int]$table[$id].ParentProcessId) -ErrorAction SilentlyContinue)) {
+            $null = $p.Handle; $p.Refresh()
+            if ("$($p.Path)".StartsWith($dir, [StringComparison]::OrdinalIgnoreCase)) { $p.Kill(); Write-Host "ended $($p.Id) $($p.Path)" }
+          }
+          if ($script:fails.Count -gt 0) { Write-Host "T9 FAIL: $($script:fails -join ', ')"; exit 1 }
+          if ($script:rows -ne 2) { Lost "$($script:rows) rows judged, not 2" }
+          Write-Host 'T9 PASS: the rules go off in a terminal whose dead parent left its number to a new process, and stay on below a living agent'
           exit 0

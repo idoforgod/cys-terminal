@@ -489,7 +489,19 @@ fn u229_fix3_live_descendant_and_final_frame() {
                 None,
             )
             .unwrap();
+        // The channel keeps 256 pieces: a thread of its own takes out each one as it comes (a look every 10 ms lost some on a quick machine).
+        const END: &[u8] = b"FIX3-NO-MORE-FRAMES";
         let mut frames = seat.out_tx.subscribe();
+        let taker = std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            loop {
+                match frames.blocking_recv() {
+                    Ok(b) if b == END => return bytes,
+                    Ok(b) => bytes.extend(b),
+                    Err(e) => panic!("lost PTY data: {e}"),
+                }
+            }
+        });
         until(Box::new(|| dir.join("attached").exists()));
         assert!(!seat.write_tx.gate().agent_fenced());
         seat.child.lock().unwrap().kill().unwrap();
@@ -508,15 +520,7 @@ fn u229_fix3_live_descendant_and_final_frame() {
             .unwrap();
         drop(master);
         std::fs::write(dir.join("go"), b"go").unwrap();
-        let mut bytes = Vec::new();
         until(Box::new(|| {
-            loop {
-                match frames.try_recv() {
-                    Ok(b) => bytes.extend(b),
-                    Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
-                    Err(e) => panic!("lost PTY data: {e}"),
-                }
-            }
             observation.finished()
                 && daemon
                     .bus
@@ -524,6 +528,9 @@ fn u229_fix3_live_descendant_and_final_frame() {
                     .iter()
                     .any(|e| e["name"] == "surface.exited" && e["surface_id"] == seat.id)
         }));
+        // The exit is told after the last piece, so this mark comes behind all of them.
+        let _ = seat.out_tx.send(END.to_vec()); // nobody there = the thread ended red, the next line says so
+        let bytes = taker.join().expect("lost PTY data");
         assert!(
             bytes
                 .windows(b"FIX3-LAST-FRAME".len())
