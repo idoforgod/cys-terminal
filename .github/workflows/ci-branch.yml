@@ -144,7 +144,7 @@ jobs:
                       "CI-RUNALL (0.15.2): the macOS pack steps and both Unix PTY steps run even after an earlier red step, so "
                       "one push shows every red file. `always()` cannot skip a step and the job still ends red. Only this exact "
                       "text is registered: every other condition stays refused.",
-                  "${{ !cancelled() }}":
+                  "$" "{{ !cancelled() }}":   # in two parts: GitHub reads the whole mark as an expression, also in this text
                       "K3 (0.15.6): in macos-rust-pack every step after the first check runs even after an earlier red step, unless "
                       "the run is cancelled. On 12-23 one red step hid 24 later checks after 90 min. It cannot skip a step "
                       "and the job still ends red.",
