@@ -41,7 +41,8 @@ permissions:
 # 자산 교체는 DELETE→POST 라 원자적이지 않다 — 같은 대상에 두 런이 겹치면
 # SHA256SUMS.txt 가 없는 상태로 끝날 수 있다. 취소하지 말고 직렬화한다.
 concurrency:
-  group: release-postprocess-${{ github.ref }}
+  group: release-write-lock
+  queue: max
   cancel-in-progress: false
 
 jobs:

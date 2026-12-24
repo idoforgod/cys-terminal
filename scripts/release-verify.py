@@ -59,11 +59,10 @@
 ★자격증명을 쓰지 않는다
   `release-postprocess.py` 는 `git credential fill` 로 토큰을 얻지만 이 스크립트는 얻지 않는다.
   일부러 그렇다 — 내려받기는 워크플로가 `gh` 로 끝내고, 검증기는 (버전, 디렉터리)만의 순수 함수여야
-  누구나·어디서나 같은 판정을 재현할 수 있다. 네트워크·토큰·리포 내 다른 파일에 의존하지 않는다.
+  네트워크·토큰 없이 검사한다. 승격 모드에서는 같은 도구 체크아웃의 사이드카 검사기를 사용한다.
   ★(0.14.53 WP12) 입력이 하나 늘었다 — 드래프트 **본문 파일**(`--body-file`, 필수). 본문은 빌드 뒤 사람이 고치는
   문면이라(실측 v0.14.52) 자산과 따로 받는다. 릴리스 디렉터리 **밖**에 둬야 한다 — 안에 두면 1단계의 미등재 자산이다.
-  ★이 자기완결성 덕분에 워크플로가 이 파일 하나만 따로 가져와 쓸 수 있다 —
-  `release-publish.yml` 의 2차 체크아웃(`path: .release-tools`, ref = 워크플로 자신의
+  ★승격 도구는 `release-publish.yml` 의 2차 체크아웃(`path: .release-tools`, ref = 워크플로 자신의
   `github.sha`)이 그것이다. 발행 대상 태그 트리에 이 파일이 없어도 검증이 성립한다
   (v0.14.19 태그는 이 파일보다 먼저 잘렸다 — 그래서 태그 트리에서 부르면 `can't open file` 로 죽는다).
 
@@ -72,6 +71,7 @@
 사용:
   python3 scripts/release-verify.py --version 0.14.55 --release-dir reviewed-release --body-file "$RUNNER_TEMP/release-body.txt"
   python3 scripts/release-verify.py --version 0.14.55 --release-dir reviewed-release --body-file body.txt --print-assets
+  승격: 위 명령에 --expected-manifest-sha256 <승인된 SUMS 해시>를 붙인다(macOS에서 DMG를 읽기 전용으로 검사).
 
 ★8단계 Windows SAC 고지(D6-b · 0.14.53): setup.exe 의 PE 보안 디렉터리(Authenticode)가 없어야 하고, 본문과 latest.json
   notes 가 각각 `<!-- cys-win-sac: unsigned -->` 마커 정확히 하나와 SAC_KEY_PHRASES 두 문구를 실어야 한다. 서명된
@@ -87,6 +87,7 @@ import json
 import os
 import re
 import struct
+import subprocess
 import sys
 import zipfile
 import zlib
@@ -200,11 +201,14 @@ def collect_files(release_dir):
     return files
 
 
-def parse_sums(path):
+def parse_sums(path, expected_sha256=None):
     """SHA256SUMS.txt 를 {파일명: 다이제스트}로 판다. 한 줄이라도 이상하면 실패."""
     try:
-        with open(path, encoding="utf-8") as fh:
-            text = fh.read()
+        with open(path, "rb") as fh:
+            data = fh.read()
+        if expected_sha256 is not None and hashlib.sha256(data).hexdigest() != expected_sha256:
+            raise VerifyError("reviewed release digest mismatch")
+        text = data.decode("utf-8")
     except UnicodeError as e:
         raise VerifyError("%s 가 UTF-8 로 읽히지 않는다: %s" % (SUMS_NAME, e))
     rows = text.splitlines()
@@ -497,14 +501,23 @@ def check_windows_sac(version, files, body_text):
     return SAC_UNSIGNED
 
 
-def verify(version, release_dir, body_text):
+def check_macos_sidecars(version, files):
+    names = ["cys_%s.app.tar.gz" % arch for arch in ("aarch64", "x64")]
+    names += ["cys_%s_%s.dmg" % (version, arch) for arch in ("aarch64", "x64")]
+    checker = os.path.join(os.path.dirname(os.path.abspath(__file__)), "check_macho_arch.py")
+    command = [sys.executable, checker, "--sidecar-modes-only", *(files[name] for name in names)]
+    if subprocess.run(command).returncode:
+        raise VerifyError("macOS sidecar modes did not pass on the downloaded release assets")
+
+
+def verify(version, release_dir, body_text, *, expected_manifest_sha256=None):
     if not VERSION_RE.match(version):
         raise VerifyError("--version 은 X.Y.Z 여야 한다: %r" % version)
 
     files = collect_files(release_dir)
     if SUMS_NAME not in files:
         raise VerifyError("%s 가 없다 — 기대 자산 목록의 정본이 없으면 판정할 수 없다" % SUMS_NAME)
-    sums = parse_sums(files[SUMS_NAME])
+    sums = parse_sums(files[SUMS_NAME], expected_manifest_sha256)
 
     # ── 1. 완전성: 디렉터리 ↔ SUMS 양방향 대조 (누락 0 · 미등재 0) ──
     present = set(files) - {SUMS_NAME}
@@ -531,6 +544,9 @@ def verify(version, release_dir, body_text):
     #      사이좋게 통과하므로(체크섬은 일치한다), 그런 묶음의 사유를 여기서 먼저 낸다.
     check_asset_shapes(files, listed)
 
+    if expected_manifest_sha256 is not None:
+        check_macos_sidecars(version, files)
+
     # ── 5. 전 줄 재계산 대조 ──
     for name in sorted(sums):
         if sha256_file(files[name]) != sums[name]:
@@ -555,11 +571,14 @@ def main():
     ap.add_argument("--body-file", required=True,
                     help="드래프트 릴리스 본문을 담은 파일(--release-dir **밖**에 둔다 — 안에 두면 미등재 자산이다)")
     ap.add_argument("--print-assets", action="store_true", help="검증된 자산명을 한 줄씩 출력")
+    ap.add_argument("--expected-manifest-sha256",
+                    help="승격 승인 SUMS 해시. 지정하면 macOS 사이드카 모드 검사도 필수.")
     args = ap.parse_args()
 
     try:
         body_text = read_text_strict(args.body_file, "--body-file")
-        assets, platforms = verify(args.version, args.release_dir, body_text)
+        assets, platforms = verify(args.version, args.release_dir, body_text,
+                                   expected_manifest_sha256=args.expected_manifest_sha256)
     except VerifyError as e:
         print("::error::릴리스 검증 실패 — %s" % e, file=sys.stderr)
         return 1
