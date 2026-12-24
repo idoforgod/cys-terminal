@@ -195,6 +195,33 @@ try:
     check("10c 색인 무변경", read(os.path.join(m8, "MEMORY.md")) == before_index)
     dp, rc8 = desc_problems(m8)
     check("10d 롤백 후 정합", dp == [] and rc8 == 0, repr(dp))
+
+    # ⑪ 시작 훅은 색인의 앞 16384 바이트만 싣는다 — 그 선을 넘길 줄은 이름만 적고 말한다(조용히 잘리지 않는다)
+    hook = read(os.path.join(BIN, "..", "hooks", "session-start.sh"))
+    cap = 16384
+    check("11a 도구와 시작 훅이 같은 선을 쓴다",
+          "\n  M_CAP=%d\n" % cap in hook and getattr(M, "START_CAP", None) == cap, repr(getattr(M, "START_CAP", None)))
+    long_desc = "긴 설명 " * 60
+    for tag, room, fits in (("11b", 200, True), ("11c", 20, False)):
+        mm = os.path.join(root, "m11" + tag)
+        seed(mm)
+        ix = os.path.join(mm, "MEMORY.md")
+        pad = cap - room - len(read(ix).encode("utf-8")) - len("<!--  -->\n")
+        write(ix, read(ix) + "<!-- " + "x" * pad + " -->\n")
+        old = read(ix)
+        r = run(mm, "add", "--type", "feedback", "--name", "late-rule", "--desc", long_desc, "--body", "본문.")
+        new = read(ix)
+        check(tag + " 이름만 적힌 줄이 붙고 앞줄은 그대로다",
+              r.returncode == 0 and new.startswith(old) and new[len(old):] == "- [late-rule](feedback_late-rule.md) — \n",
+              repr(new[len(old):][:120]) + r.stderr[-300:])
+        check(tag + " 선 안이면 시작 때 전부 실린다", (len(new.encode("utf-8")) <= cap) == fits, str(len(new.encode("utf-8"))))
+        check(tag + " 무엇이 일어났는지 말한다", "start cap" in r.stderr and "feedback_late-rule.md" in r.stderr, r.stderr[-300:])
+        check(tag + " 설명은 파일에 온전하다", long_desc.strip() in read(os.path.join(mm, "feedback_late-rule.md")))
+    mm = os.path.join(root, "m11d")
+    seed(mm)
+    r = run(mm, "add", "--type", "feedback", "--name", "late-rule", "--desc", long_desc, "--body", "본문.")
+    check("11d 대조: 자리가 있으면 종전과 같다",
+          long_desc.strip() in read(os.path.join(mm, "MEMORY.md")) and "start cap" not in r.stderr, r.stderr[-300:])
 finally:
     shutil.rmtree(root, ignore_errors=True)
 

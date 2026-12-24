@@ -402,6 +402,14 @@ def main():
         print(json.dumps(rep, ensure_ascii=False, indent=2))
     else:
         digest = render_digest(rep)
+        cys = shutil.which("cys")
+        if cys:  # CEO A5982: an update of codex or gemini that breaks the reviewers' fence shows here
+            try:
+                news = subprocess.run([cys, "seat-fence-news"], capture_output=True, text=True, encoding="utf-8", timeout=15)
+                if news.returncode == 0 and news.stdout.strip():
+                    digest += "\n" + news.stdout.strip()
+            except (OSError, ValueError, subprocess.SubprocessError) as e:
+                digest += f"\nseat-fence-news: {e}"
         print(digest)
         if args.push:
             push_to_master(digest)

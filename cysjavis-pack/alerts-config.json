@@ -6,12 +6,18 @@
   "fail_count": 5,
   "fail_rate": 0.3,
   "fail_min_calls": 5,
+  "load_wake_min": 0,
+  "duplicate_wake_on_growth": false,
+  "starved_wake_again_secs": 0,
   "_notes": {
     "rate_limit_pct": "노드 5h/7d 쿼터 사용률이 이 %를 넘으면 경보(≥95% crit).",
     "weekly_cost_usd": "최근 7일 추정 비용이 이 금액($) 이상이면 경보. 0=비활성.",
     "weekly_tokens": "최근 7일 토큰이 이 수 이상이면 경보. 0=비활성.",
     "fail_count": "툴 반복실패 경보 — 7일 실패수가 이 값 이상이고",
     "fail_rate": "동시에 실패율이 이 값 이상이며",
-    "fail_min_calls": "최소 이 횟수 이상 호출됐을 때만(소표본 오경보 차단)."
+    "fail_min_calls": "최소 이 횟수 이상 호출됐을 때만(소표본 오경보 차단).",
+    "load_wake_min": "0보다 크면 부하 경보는 1분 부하가 이 값 이상일 때만 CSO 좌석을 깨운다(이벤트 기록은 그대로). 0=매번.",
+    "duplicate_wake_on_growth": "true 면 중복 프로세스 경보가 그 좌석의 오늘 최고치를 넘을 때만 CSO 좌석을 깨운다(이벤트 기록은 그대로). false=매번.",
+    "starved_wake_again_secs": "0보다 크면 막힌 큐 항목마다 한 번만 깨우고, 새 사유가 나오거나 대기가 이 초를 넘을 때 한 번 더 깨운다(이벤트 기록은 그대로). 0=매번."
   }
 }

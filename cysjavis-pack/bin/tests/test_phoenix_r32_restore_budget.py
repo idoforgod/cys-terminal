@@ -11,7 +11,7 @@
   · 단위를 phoenix 의 target/need 로 세면 적색(`cys restore` 에는 --roles 필터가 없다 — 명시 --roles 가 절단 재현)
   · 앞선 회차가 상한에 걸렸는데(rc=124) 재시도가 같은 큰 상한을 받으면 적색(멈춤 꼬리 증폭)
   · 롤백 노브가 크래시하거나(inf·1e999) 90 미만을 받으면 적색
-  · 단위 최악치가 cys.rs 의 구조(락 대기 TICK×4 · 틱 넘침 · in-seat→fresh 2회 · 선별 규칙)와 어긋나면 적색
+  · 단위 최악치가 cys.rs 의 구조(락 대기 TICK×24 · 틱 넘침 · in-seat→fresh 2회 · 선별 규칙)와 어긋나면 적색
     (⑦ 은 레포 체크아웃에서만 돈다 — 배포 팩에는 cys.rs 가 없다)
 """
 import importlib.util
@@ -85,7 +85,10 @@ def t_budget():
     check("② 8단위 상한 > 종전 90 ∧ ≥ 8 × 단위 최악치", t8 > 90 and t8 >= 8 * B.restore_unit_worst_s())
     check("② 8단위 상한 == javis_budget 파생값", t8 == B.cys_restore_outer_s(8))
     check("② 단조(1<4<8)", t1 < t4 < t8)
-    check("② 0·1단위 == 종전 90(소규모 무회귀)", t0 == 90 and t1 == 90)
+    # A4578 S2 m0 (tickets-0156/HEAD-RULING-S2-R1-JOB-707.md P2): the restore's lock wait is TICK x 24 = 60 s on both ways, so one unit
+    #   = 60 + 47 = 107 s and 0 and 1 unit = ceil(107 + margin) = 128 s, no longer 90. The literal number, not the budget function.
+    # A6065: + 10 s until Claude's start hooks have ended = 117 s, with the margin 140 s.
+    check("② 0·1단위 == 140 (A4578 S2 m0: 락 대기 TICK×24 · A6065: 훅 대기 10)", t0 == 140 and t1 == 140)
     check("② 행 의심(rc=124 이력) → 8단위여도 종전 90", T(8, hang_suspected=True) == 90)
 
 
@@ -315,18 +318,25 @@ def t_rust_pins():
     src = open(rs, encoding="utf-8").read()
     const = {k: int(v) for k, v in re.findall(r"const (BUDGET_[A-Z_]+): u64 = (\d+);", src)}
     tick = const["BUDGET_TICK_MS"] / 1000.0
-    lock = _slice(src, "fn acquire_launch_lock() -> Option<LockHold> {", "\n}\n") or ""
-    check("⑦ 락 대기 = BUDGET_TICK_MS × 4 ↔ python launch_lock_wait_max_s",
-          "from_millis(BUDGET_TICK_MS * 4)" in lock and B.launch_lock_wait_max_s() == 4 * tick)
+    # A4578 S2 m0 (HEAD 707): a restore waits RESTORE_LOCK_TICKS (24) for another start's lock, on both ways (fresh and
+    #   in-seat), one constant; still busy then = nothing started (exit 75). launch-agent keeps its own wait (TICK x 4).
+    m = re.search(r"const RESTORE_LOCK_TICKS: u64 = (\d+);", src)
+    ticks = int(m.group(1)) if m else -1
+    lock = _slice(src, "fn launch_lock_within(ticks: u64) -> Result<Option<LockHold>, ()> {", "\n}\n") or ""
+    ways = [_slice(src, "fn run_launch_agent_opts(", "\nfn ") or "", _slice(src, "fn run_restore(", "\nfn ") or ""]
+    check("⑦ 락 대기 = BUDGET_TICK_MS × RESTORE_LOCK_TICKS(24), 두 길 모두 ↔ python launch_lock_wait_max_s",
+          ticks == 24 and "from_millis(BUDGET_TICK_MS * ticks)" in lock
+          and all("launch_lock_within(RESTORE_LOCK_TICKS)" in w for w in ways)
+          and B.launch_lock_wait_max_s() == ticks * tick)
     want = (const["BUDGET_RESTORE_CAP_SECS"] + tick + const["BUDGET_TRUST_SETTLE_SECS"]
-            + const["BUDGET_POST_MARKER_SETTLE_SECS"] + const["BUDGET_ACK_WAIT_SECS"] + tick
+            + const["BUDGET_POST_MARKER_SETTLE_SECS"] + const["BUDGET_HOOKS_WAIT_SECS"] + const["BUDGET_ACK_WAIT_SECS"] + tick
             + B.leaf("RPC_SLACK_S"))
     check("⑦ 기동 1회 최악치 = Rust 상수 합(캡+틱+신뢰+안착+ack+틱) + RPC 여유 (%.1f)" % want,
           abs(B.restore_boot_once_worst_s() - want) < 1e-9)
     # 단위 = 락 대기 + 기동 1회. 락 항이 빠져도 위 두 핀(락 함수값·기동 1회값)은 그대로 초록이라 단위 자체를 Rust
     #   상수에서 다시 계산해 대조한다(구현 단계 변이 M5 '락 항 삭제' 가 이 한 줄 없이는 생존했다).
-    check("⑦ 기동 1단위 = 락 대기(TICK×4) + 기동 1회 — Rust 상수로 다시 계산한 값 (%.1f)" % (4 * tick + want),
-          abs(B.restore_unit_worst_s() - (4 * tick + want)) < 1e-9)
+    check("⑦ 기동 1단위 = 락 대기(TICK×24) + 기동 1회 — Rust 상수로 다시 계산한 값 (%.1f)" % (ticks * tick + want),
+          abs(B.restore_unit_worst_s() - (ticks * tick + want)) < 1e-9)
     boot = _slice(src, "fn boot_agent_on_surface(", "\nfn inject_directive_after_ready(") or ""
     inj = _slice(src, "fn inject_directive_after_ready(", "\n}\n") or ""
     rd = re.search(r"while std::time::Instant::now\(\) < deadline \{\s*\n\s*std::thread::sleep\("
@@ -340,9 +350,11 @@ def t_rust_pins():
           rr.startswith("fn run_restore(cwd: Option<String>, include_master: bool, no_resume: bool) -> i32"))
     code = "\n".join(ln for ln in rr.splitlines() if not ln.strip().startswith("//"))   # 주석 = 이력 서술
     check("⑦ 역할당 기동 지점 = in-seat 1 + fresh 1(빈 좌석 = 2단위)",
-          code.count("acquire_launch_lock()") == 1 and code.count("boot_agent_on_surface(") == 1
+          code.count("launch_lock_within(RESTORE_LOCK_TICKS)") == 1 and code.count("acquire_launch_lock()") == 0   # A4578 S2 M1
+          and code.count("boot_agent_on_surface(") == 1
           and code.count("run_launch_agent_opts(") == 1)
-    filt = ['let saved = topo["saved"]', "tombstones.contains(role)", 'role == "master" && !include_master',
+    # A4578 S2 (26c55193, HEAD-RULING-S2-R1-JOB-707 P2 / D3): the saved records go through one_record_per_role first (one seat per role)
+    filt = ['let saved = one_record_per_role(topo["saved"]', "tombstones.contains(role)", 'role == "master" && !include_master',
             "live.contains(role)", 'let Some(agent) = entry["agent"].as_str() else',
             '.filter(|e| e["seat"].as_str() != Some("empty"))']
     check("⑦ run_restore 선별 규칙 = python restore_workload_units 의 거울(묘비·master·생존·agent·빈 좌석)",

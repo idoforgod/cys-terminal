@@ -147,29 +147,20 @@ class TestReapExitedMatrix(unittest.TestCase):
     def test_deferred_state_changed(self):
         self.assert_case(denial("state_changed"), "deferred-state_changed", True, detail="")
 
-    def test_queue_clear_success_retries_once(self):
-        self.assert_case(denial("queue_not_empty"), "reaped-after-queue-clear", True,
-                         tail=(CLEAR, REAP), retries=(SUCCESS,), detail="")
+    def test_queue_not_empty_with_a_role_waits_and_clears_nothing(self):
+        # the daemon keeps the messages of a dead seat with a role for its successor; only a clear loses them
+        self.assert_case(denial("queue_not_empty"), "waiting", True, detail="")
 
-    def test_queue_clear_failure_does_not_retry(self):
-        self.assert_case(denial("queue_not_empty"), "queue-clear-failed", False,
-                         tail=(CLEAR,), clear=(1, "", "clear refused"), detail="clear refused")
-
-    def test_queue_clear_retry_queue_denial_is_final(self):
-        # A third success is bait for recursive retry: the correct caller never consumes it.
-        self.assert_case(denial("queue_not_empty"), "reap-denied", False,
-                         tail=(CLEAR, REAP), retries=(denial("queue_not_empty"), SUCCESS),
-                         detail=denial("queue_not_empty")[2])
-
-    def test_queue_clear_every_nonzero_retry_is_final(self):
-        replies = [denial(reason) for reason in DENIALS]
-        replies += [OLD_CLI, OLD_DAEMON, GENERIC_ERROR, TRANSPORT_ERROR, NOT_FOUND,
-                    INVALID_PARAMS, denial("future_reason"), (127, "", "runner error")]
-        for reply in replies:
-            with self.subTest(retry=reply):
-                self.assert_case(denial("queue_not_empty"), "reap-denied", False,
-                                 tail=(CLEAR, REAP), retries=(reply,),
-                                 requery=status_reply([]), detail=reply[2])
+    def test_queue_not_empty_without_a_role_is_reported_and_clears_nothing(self):
+        for role in (None, "", "  "):
+            with self.subTest(role=role):
+                seat = dict(SURFACE, role=role)
+                document, rc, calls = self.invoke({STATUS: [status_reply([seat])],
+                                                   REAP: [denial("queue_not_empty")]})
+                row = document["results"][0]
+                self.assertEqual((row["action"], row["ok"], rc), ("queue-held-no-role", False, 1))
+                self.assertNotIn(CLEAR, calls)
+                self.assertEqual(calls, [STATUS, SCREEN, REAP])
 
     def assert_manual_denial(self, reason):
         self.assert_case(denial(reason), "reap-denied", False,

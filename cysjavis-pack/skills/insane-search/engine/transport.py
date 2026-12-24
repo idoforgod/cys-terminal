@@ -16,6 +16,7 @@ No-Site-Name Rule: keys are hashed hosts; no site names are stored or branched.
 from __future__ import annotations
 
 import os
+import sys
 import threading
 from dataclasses import dataclass, field
 from typing import Any, Optional
@@ -60,8 +61,18 @@ class SessionPool:
                 from curl_cffi import requests as cffi_requests
             except ImportError:
                 return None
+            # macOS: the system's list may lack a signer that certifi's list has (SSL.com TLS ECC Root CA 2022). Elsewhere it stays, a
+            # company may have put its certificate there. A list the user named wins; True = curl_cffi picks the list as before.
+            # Never False or None: that would switch the checking off.
+            verify: Any = True
+            if sys.platform == "darwin" and not any(os.environ.get(v) for v in ("SSL_CERT_FILE", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE")):
+                try:
+                    import certifi
+                    verify = certifi.where()
+                except ImportError:
+                    pass
             try:
-                sess = cffi_requests.Session(impersonate=impersonate)
+                sess = cffi_requests.Session(impersonate=impersonate, verify=verify)
             except Exception:
                 # Some impersonate names need a newer curl_cffi; let caller
                 # fall back to a one-shot get by returning None.

@@ -426,6 +426,12 @@ pub fn record_queue_tombstones(
     if entries.is_empty() {
         return true;
     }
+    // A6935 item 2: the full text first; unwritten = no tombstone, so the caller keeps the message.
+    if !save_dropped_text(daemon, surface_id, entries, reason, at) {
+        return false;
+    }
+    // 0156-WAKES: behind the saved text (unwritten = the caller keeps the message, nothing is lost), before the ledger line.
+    crate::wake_news::lost(daemon, entries);
     // ★(0.14.31 · triage 2026-09-08 · codex) 묘비 줄에 **디렉터리 내구화 능력**을 싣는다 —
     //   삭제 허가의 근거가 되는 줄이므로, 그 줄이 담긴 파일 이름 자체가 내구화되지 못하는
     //   환경이면 사후 대조에서 그것을 읽을 수 있어야 한다(침묵 금지).
@@ -452,6 +458,51 @@ pub fn record_queue_tombstones(
         })
         .collect();
     append_side_records(daemon, surface_id, Origin::QueueTombstone, &recs)
+}
+
+/// A6935 item 2 - where the full text of a dropped message is kept: beside the lane's ledger, readable by its owner only.
+pub fn dropped_text_path(socket_path: &Path) -> PathBuf {
+    let ledger = ledger_path(socket_path);
+    let name = ledger.file_name().and_then(|n| n.to_str()).unwrap_or("ledger.jsonl").to_string();
+    ledger.with_file_name(format!("dropped-{name}"))
+}
+
+/// Written BEFORE a message goes. false = not on disk: the caller keeps the message.
+fn save_dropped_text(daemon: &crate::state::Daemon, surface_id: u64, entries: &[crate::state::QueueEntry], reason: &str, at: f64) -> bool {
+    let p = dropped_text_path(&daemon.socket_path);
+    let recs: Vec<Value> = entries
+        .iter()
+        .map(|e| {
+            json!({"ts": iso_utc(at), "surface": surface_id, "queue_entry_id": e.id, "reason": reason,
+                   "from": e.from, "text": e.text})
+        })
+        .collect();
+    let why = {
+        let _lk = ledger_lock();
+        if let Some(d) = p.parent() {
+            let _ = std::fs::create_dir_all(d); // a failure shows in the append below
+        }
+        match append_lines_opt(&p, &recs, true) {
+            Outcome::Failed(why) => Some(why),
+            _ => match p.parent().map(sync_dir) {
+                Some(Err(DirSyncMiss::Failed(e))) => Some(e),
+                _ => None,
+            },
+        }
+    };
+    #[cfg(unix)]
+    if why.is_none() {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+    }
+    let Some(why) = why else { return true };
+    daemon.bus.publish(
+        "delivery.record_failed",
+        "system",
+        Some(surface_id),
+        json!({"origin": Origin::QueueTombstone.as_str(), "path": p.display().to_string(), "error": why}),
+    );
+    false
 }
 
 /// `QueueEntry.from` 분해 — surface ref 계약(`surface:N`)이면 `from`(정수 문자열) 로, 그 밖의
@@ -574,6 +625,11 @@ fn append_side_records(
         },
         Outcome::Failed(why) => fail(why),
     }
+}
+
+#[cfg(test)]
+pub(crate) fn ledger_lock_for_test() -> std::sync::MutexGuard<'static, ()> {
+    ledger_lock()
 }
 
 /// 원장 파일 경로에 대한 프로세스 전역 직렬화 락(회전 경합 차단). 원장은 한 파일이고 append 는
@@ -941,8 +997,112 @@ pub fn write_boot_sentinel(socket_path: &Path, started_at: f64, incarnation: &st
 
 /// 원장 파일에 JSON 1줄 append(공통부). append 모드 단일 write — O_APPEND 라 여러 스레드가
 /// 붙어도 라인이 섞이지 않는다(PIPE_BUF 이하 · 레코드는 수백 바이트).
-fn append_line(p: &Path, rec: &Value) -> Outcome {
+pub(crate) fn append_line(p: &Path, rec: &Value) -> Outcome {
     append_lines_opt(p, std::slice::from_ref(rec), false)
+}
+
+/// A channel terminal is a sender-visible result, not a typed-receipt record.
+pub(crate) fn record_handover_terminal(daemon: &crate::state::Daemon, surface: u64, row: &Value, check_existing: bool) -> bool {
+    let path = ledger_path(&daemon.socket_path);
+    let Some(dir) = path.parent() else { return false };
+    let Some(request) = row["request_id"].as_str() else { return false };
+    let origin = if row["state"] == "handed_over" { "queue_handover" } else { "queue_handover_unknown" };
+    let recorded = (|| -> std::io::Result<()> {
+        std::fs::create_dir_all(dir)?;
+        let _guard = ledger_lock();
+        if check_existing {
+            if let Some((existing, saved_path)) = find_handover_terminal(&path, request, &row["entry_ids"])? {
+                if handover_payload(&existing) != handover_payload(row) {
+                    return Err(std::io::Error::other("different terminal outcome for handover request"));
+                }
+                return sync_handover_ledger(&saved_path);
+            }
+        }
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() > LEDGER_MAX_BYTES) && !rotate_if_needed(&path) {
+            return Err(std::io::Error::other("ledger rotation refused"));
+        }
+        let mut entry = row.clone();
+        entry["v"] = json!(LEDGER_SCHEMA);
+        entry["origin"] = json!(origin);
+        entry["surface"] = json!(surface.to_string());
+        entry["ts_epoch"] = json!(crate::state::now_epoch());
+        entry["queue_entry_id"] = row["entry_ids"][0].clone();
+        entry["sha256"] = json!(digest_text(&format!("{origin}:{request}")));
+        entry["chars"] = json!(0);
+        match append_lines_opt(&path, &[entry], true) {
+            Outcome::Recorded => sync_handover_ledger(&path),
+            Outcome::Failed(error) => Err(std::io::Error::other(error)),
+            Outcome::Blank => Err(std::io::Error::other("empty handover terminal")),
+        }
+    })();
+    if let Err(error) = &recorded {
+        daemon.bus.publish("delivery.record_failed", "system", Some(surface),
+            json!({"origin": origin, "error": error.to_string()}));
+    }
+    recorded.is_ok()
+}
+
+fn sync_handover_ledger(path: &Path) -> std::io::Result<()> {
+    #[cfg(all(test, windows))]
+    if crate::codex_channel::mac_sync::terminal_enabled() {
+        use std::io::BufRead;
+        let reader = std::io::BufReader::new(open_ledger_regular(path, false)?);
+        let last = reader.lines().last().transpose()?.ok_or_else(|| std::io::Error::other("empty simulated ledger"))?;
+        serde_json::from_str::<Value>(&last)?;
+        return Ok(());
+    }
+    open_ledger_regular(path, false)?.sync_data()?;
+    let dir = path.parent().ok_or_else(|| std::io::Error::other("handover ledger has no parent"))?;
+    std::fs::File::open(dir)?.sync_all()
+}
+
+fn handover_payload(row: &Value) -> Value {
+    json!({"entry_ids": row["entry_ids"], "request_id": row["request_id"], "state": row["state"],
+        "thread": row["thread"], "via": row["via"], "confirmed": false,
+        "body_sha256": row["body_sha256"], "reason": row["reason"]})
+}
+
+/// A full readable scan with no terminal is absence. Unreadable files or
+/// malformed matching lines are inconclusive; discordant matching rows conflict.
+fn find_handover_terminal(path: &Path, request: &str, members: &Value) -> std::io::Result<Option<(Value, PathBuf)>> {
+    use std::io::{BufRead, BufReader, Error, ErrorKind};
+    let mut found: Option<(Value, PathBuf)> = None;
+    for candidate in [path.to_path_buf(), path.with_extension("jsonl.1")] {
+        let file = match open_ledger_regular(&candidate, false) {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        for line in BufReader::new(file).lines() {
+            let line = line?;
+            if !line.contains(request) { continue }
+            let row: Value = serde_json::from_str(&line)?;
+            if row["request_id"] != request { continue }
+            let state = match row["origin"].as_str() {
+                Some("queue_handover") => "handed_over",
+                Some("queue_handover_unknown") => "unknown",
+                _ => continue,
+            };
+            if row["entry_ids"] != *members || row["state"] != state
+                || found.as_ref().is_some_and(|(prior, _)| handover_payload(prior) != handover_payload(&row))
+            {
+                return Err(Error::new(ErrorKind::InvalidData, "conflicting terminal for handover request"));
+            }
+            if found.is_none() {
+                found = Some((row, candidate.clone()));
+            }
+        }
+    }
+    Ok(found)
+}
+
+pub(crate) fn handover_terminal(
+    daemon: &crate::state::Daemon, record: &crate::state::PersistedWriteHold,
+) -> std::io::Result<Option<(Option<u64>, Value)>> {
+    let _guard = ledger_lock();
+    let path = ledger_path(&daemon.socket_path);
+    Ok(find_handover_terminal(&path, &record.request_id, &json!(record.entry_ids))?
+        .map(|(row, _)| (row["surface"].as_str().and_then(|s| s.parse().ok()), handover_payload(&row))))
 }
 
 /// 여러 레코드를 **한 번 열어** append 한다(R6 조각 기록용). 파일 열기는 1회지만 write 는
@@ -1179,7 +1339,7 @@ pub fn submit_units(text: &str) -> Vec<String> {
 
 /// 크기 상한 초과 시 1세대 회전. 실패는 무시(회전 실패가 기록을 막으면 판별이 열린다 —
 /// 원장 부재는 곧 게이트 개방 방향이므로, 회전보다 기록 지속이 우선이다).
-fn rotate_if_needed(p: &Path) -> bool {
+pub(crate) fn rotate_if_needed(p: &Path) -> bool {
     if let Ok(m) = std::fs::metadata(p) {
         if m.len() > LEDGER_MAX_BYTES {
             return std::fs::rename(p, p.with_extension("jsonl.1")).is_ok();
@@ -2049,6 +2209,8 @@ pub(crate) mod tests {
                 expired_at: Some(crate::state::now_epoch()),
                 revived_at: None,
                 expired_notified: false,
+                claude_slot: None,
+                receipt: Value::Null,
                 expired_event_sent: false,
                 authoritative: false,
             };
@@ -2154,6 +2316,8 @@ pub(crate) mod tests {
                 expired_at: Some(crate::state::now_epoch()),
                 revived_at: None,
                 expired_notified: false,
+                claude_slot: None,
+                receipt: Value::Null,
                 expired_event_sent: false,
                 authoritative: false,
             };
@@ -2270,6 +2434,8 @@ pub(crate) mod tests {
                 expired_at: Some(crate::state::now_epoch()),
                 revived_at: None,
                 expired_notified: false,
+                claude_slot: None,
+                receipt: Value::Null,
                 expired_event_sent: false,
                 authoritative: false,
             };
@@ -2317,6 +2483,8 @@ pub(crate) mod tests {
                 expired_at: Some(crate::state::now_epoch()),
                 revived_at: None,
                 expired_notified: false,
+                claude_slot: None,
+                receipt: Value::Null,
                 expired_event_sent: false,
                 authoritative: false,
             };
@@ -2379,6 +2547,8 @@ pub(crate) mod tests {
                 expired_at: Some(crate::state::now_epoch()),
                 revived_at: None,
                 expired_notified: false,
+                claude_slot: None,
+                receipt: Value::Null,
                 expired_event_sent: false,
                 authoritative: false,
             };

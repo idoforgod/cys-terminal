@@ -2,7 +2,9 @@
 """F10-B (0.14.50): pack-guard.sh carries the guidance sentence for an edit under hooks/ - and only there.
 
 Pins (lane A's Rust test pins the const + CLI output; this file pins the hook side, per INTERFACE-F10-laneA.md section 2):
-  1. the three literal strings are in pack-guard.sh: `~/.cys/local/hooks/<이벤트>.d/`, `cys repair begin --files`, `cys repair record`
+  (A5795, rule 0: the hook holds no sentence of its own any more - it prints what `cys pack-ownership <rel> --guide pack-guard`
+   returns; the stub hands out the words of src/pack.rs, so the pins below read the same words through the whole path)
+  1. the three literal strings are in the one origin: `~/.cys/local/hooks/<이벤트>.d/`, `cys repair begin --files`, `cys repair record`
      (0.15.0 M2, design v0.5 §2-1/§4-2: the old third route "make a proposal patch for the product" pointed the fix away
      from this Jarvis; the guidance now names the repair ledger and must not carry the old route — asserted below)
   2. the hook, run for an edit of a hooks/ file of a system-owned pack file, prints the sentence with `<rel>` = that path
@@ -37,20 +39,32 @@ GENERAL_3 = ("「스스로 해결」 수리는 워커가 한다 — 고치기 �
 OLD_ROUTE = ("--pro" + "pose", "제안" + " 패치", "pack-merge --file hooks/guard.sh --pro" + "pose")
 
 
-def rust_const():
+def rust_const(name="HOOKS_LOCAL_GUIDANCE"):
     with open(PACK_RS, encoding="utf-8") as f:
-        m = re.search(r'pub const HOOKS_LOCAL_GUIDANCE: &str = "((?:[^"\\]|\\.)*)";', f.read())
+        m = re.search(r'pub const %s: &str = "((?:[^"\\]|\\.)*)";' % name, f.read())
     return m.group(1) if m else None
 
 
-def run_hook(rel, own="system"):
+def rust_guide(rel):
+    """What `cys pack-ownership <rel> --guide pack-guard` prints on a Mac (src/pack.rs script_guide)."""
+    words = rust_const("GUIDE_PACK_GUARD")
+    if rel.startswith("hooks/"):
+        words += " " + rust_const()
+    return words.replace("<rel>", rel)
+
+
+def run_hook(rel, own="system", guide=None, guide_rc=0):
     tmp = tempfile.mkdtemp(prefix="f10b-")
     try:
         binp = os.path.join(tmp, "bin")
         os.makedirs(binp)
         stub = os.path.join(binp, "cys")
-        with open(stub, "w") as f:
-            f.write('#!/bin/sh\ncase "$1" in pack-ownership) echo %s; exit 0;; esac\nexit 0\n' % own)
+        said = os.path.join(tmp, "guide.txt")
+        with open(said, "w", encoding="utf-8") as f:
+            f.write(rust_guide(rel) if guide is None else guide)
+        with open(stub, "w", encoding="utf-8") as f:
+            f.write("#!/bin/sh\ncase \"$*\" in 'pack-ownership %s --guide pack-guard') cat '%s'; exit %d;; *--guide*) exit 2;; esac\n"
+                    'case "$1" in pack-ownership) echo %s; exit 0;; esac\nexit 0\n' % (rel, said, guide_rc, own))
         os.chmod(stub, 0o755)
         pack = os.path.join(tmp, "pack")
         os.makedirs(os.path.join(pack, "hooks"))
@@ -71,13 +85,16 @@ def context_of(r):
 
 
 class PackGuardHooksGuidance(unittest.TestCase):
-    def test_1_literals_are_in_the_hook_source(self):
+    def test_1_literals_are_in_the_one_origin_and_the_hook_asks_for_them(self):
         with open(HOOK, encoding="utf-8") as f:
             src = f.read()
         for lit in LITERALS:
-            self.assertIn(lit, src, "pack-guard.sh must carry %r" % lit)
+            self.assertIn(lit, rust_const(), "HOOKS_LOCAL_GUIDANCE must carry %r" % lit)
         for old in OLD_ROUTE[:2]:
             self.assertNotIn(old, src, "pack-guard.sh still carries the old proposal route %r" % old)
+        self.assertIn('cys pack-ownership "$REL" --guide pack-guard', src, "a5795 B12 pack-guard: does not ask cys for its words")
+        for own_words in ("cys repair submit", "승인"):
+            self.assertNotIn(own_words, src, "a5795 B12 pack-guard: still carries its own words %r" % own_words)
 
     def test_2_edit_under_hooks_prints_the_sentence_with_the_path(self):
         r = run_hook("hooks/guard.sh")
@@ -117,6 +134,23 @@ class PackGuardHooksGuidance(unittest.TestCase):
         self.assertNotIn("|", const, "no shell pipe character in the printed guidance (RULINGS AM2)")
         self.assertLess(const.index("cys repair begin"), const.index("cys repair record"),
                         "begin must be taught before record (begin stores the pre-image)")
+
+    def test_6_prints_exactly_what_cys_returns(self):
+        # A5795 (rule 0 · CEO A5840): Rust decides what this system's user can do; the hook prints it as it came
+        for rel in ("hooks/guard.sh", "bin/javis_x.py"):
+            said = "[pack-guard] '%s' 이 운영체제의 문장 — `x` $HOME \"q\" 최종 승인은 아직 윈도우에서 받을 수 없습니다" % rel
+            r = run_hook(rel, guide=said)
+            self.assertEqual(r.returncode, 0, r.stderr[-300:])
+            self.assertEqual(context_of(r), said, "a5795 B12 pack-guard: not the words cys returned")
+
+    def test_7_a_cys_without_the_sentence_gets_a_line_that_promises_nothing(self):
+        for said, rc in (("", 2), ("system\n", 0)):     # an older binary: no such flag · an answer that is no sentence
+            r = run_hook("hooks/guard.sh", guide=said, guide_rc=rc)
+            self.assertEqual(r.returncode, 0, r.stderr[-300:])
+            ctx = context_of(r)
+            self.assertIn("[pack-guard] 'hooks/guard.sh'", ctx)
+            self.assertNotIn("승인", ctx, "a5795 B12 pack-guard: promises without an answer")
+            self.assertNotIn("repair submit", ctx)
 
     def test_5_non_system_file_is_silent_and_exit_zero(self):
         r = run_hook("hooks/mine.sh", own="custom")

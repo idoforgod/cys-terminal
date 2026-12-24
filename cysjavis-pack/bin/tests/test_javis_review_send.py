@@ -192,6 +192,94 @@ class Send(unittest.TestCase):
             self.assertEqual([l.split()[0] for l in f.read().splitlines()], ["send", "send-key"])
 
 
+RULE = "\u2500" * 60
+
+
+class OneGuardedReturn(unittest.TestCase):
+    """The pointer line stayed in the composer (the seat swallowed the Return): one look, at most ONE more Return."""
+    setUp, tearDown, run_send = Send.setUp, Send.tearDown, Send.run_send
+
+    class Stuck(Seat):
+        def __init__(self, screen=None, composer=None, raw=None, ack_on_read=False):
+            Seat.__init__(self, ack=False)
+            self.screen, self.composer, self.raw, self.ack_on_read = screen, composer, raw, ack_on_read
+
+        def __call__(self, argv):
+            if argv[1] != "read-screen":
+                r = Seat.__call__(self, argv)
+                if argv[1] == "send":
+                    self.ack = False
+                return r
+            self.calls.append(list(argv))
+            if self.ack_on_read:
+                self.ack = True
+                self.deliver()
+            self.ack = True                              # from here on a Return submits the line
+            import json
+            text = (self.screen or "old output\n%(rule)s\n\u203a %(line)s\n%(rule)s\n") % {"rule": RULE, "line": self.line}
+            comp = {"modal": False, "human_bytes": 0, "before_cursor_empty": None}
+            comp.update(self.composer or {})
+            comp = {k: v for k, v in comp.items() if v != "absent"}
+            return types.SimpleNamespace(returncode=0, stdout=self.raw if self.raw is not None
+                                         else json.dumps({"composer": comp, "text": text}), stderr="")
+
+    class Clock(object):
+        """The module's `time`, with waits that pass at once: no test here depends on the speed of the machine."""
+        now = 0.0
+
+        def monotonic(self):
+            return self.now
+
+        def sleep(self, s):
+            self.now += s
+
+        def __getattr__(self, name):
+            import time
+            return getattr(time, name)
+
+    def look(self, seat):
+        import javis_review_send as RS
+        real, RS.time = RS.time, self.Clock()
+        try:
+            rc, out, err = self.run_send(seat, timeout="180")
+        finally:
+            RS.time = real
+        return rc, out, err, [c[1] for c in seat.calls]
+
+    def test_a_stuck_line_gets_exactly_one_more_return(self):
+        for before in (None, False):
+            with self.subTest(before_cursor_empty=before):
+                seat = self.Stuck(composer={"before_cursor_empty": before})
+                rc, out, err, verbs = self.look(seat)
+                self.assertEqual((rc, verbs), (0, ["send", "send-key", "read-screen", "send-key"]), out + err)
+                self.assertEqual(seat.calls[3][-1], "Return")
+                self.assertIn("one extra Return", out)
+
+    def test_anything_else_in_the_composer_gets_no_key(self):
+        seen = [("a dialog is open", {"composer": {"modal": True}}), ("the dialog state is not known", {"composer": {"modal": None}}),
+                ("a person typed", {"composer": {"human_bytes": 3}}), ("a count that is no number", {"composer": {"human_bytes": False}}),
+                ("the count is missing", {"composer": {"human_bytes": "absent"}}),
+                ("the input is empty", {"composer": {"before_cursor_empty": True}}),
+                ("the input state is missing", {"composer": {"before_cursor_empty": "absent"}}),
+                ("another line was typed", {"screen": "%(rule)s\n\u203a something else\n%(rule)s\n"}),
+                ("more text after the line", {"screen": "%(rule)s\n\u203a %(line)s and more\n%(rule)s\n"}),
+                ("an echo in the transcript", {"screen": "\u203a %(line)s\nworking\n%(rule)s\n"}),
+                ("a draft of two rows", {"screen": "%(rule)s\n\u203a %(line)s\n  second row\n%(rule)s\n"}),
+                ("no input line on the screen", {"screen": "plain output\n"}),
+                ("an answer that cannot be read", {"raw": "not json"}), ("an answer of another shape", {"raw": "[1]"})]
+        for why, kw in seen:
+            with self.subTest(why):
+                seat = self.Stuck(**kw)
+                rc, out, err, verbs = self.look(seat)
+                self.assertEqual((rc, verbs), (1, ["send", "send-key", "read-screen"]), why + out + err)
+                self.assertIn("no extra Return", err)
+
+    def test_an_ack_that_comes_during_the_look_gets_no_key(self):
+        seat = self.Stuck(ack_on_read=True)
+        rc, out, err, verbs = self.look(seat)
+        self.assertEqual((rc, verbs), (0, ["send", "send-key", "read-screen"]), out + err)
+
+
 class ReviewPromptWording(unittest.TestCase):
     def test_review_prompt_names_the_helper_and_the_ack_first(self):
         import javis_orchestra as O
@@ -216,7 +304,8 @@ class ReviewPromptWording(unittest.TestCase):
         self.assertIn("javis_review_send.py", text)
         self.assertIn("--to reviewer-codex", text)
         self.assertIn("[review-request <id>]", text)
-        self.assertIn("확인(ack) 파일을 먼저", text)
+        self.assertRegex(text, r"^\[Review-request [0-9a-f]{8} — strict constraints, specified scope only\]\n")
+        self.assertIn("acknowledgement (ack) file first", text)
 
     def test_reviewer_directive_says_the_ack_comes_first(self):
         with open(os.path.join(BIN, "..", "directives", "REVIEWER_DIRECTIVE.md"), encoding="utf-8") as f:

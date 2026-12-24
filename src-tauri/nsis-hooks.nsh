@@ -877,6 +877,13 @@ cys_post_nomarker:
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
+  ; A4578 A5 P5: the task `cysd` goes with a real uninstall only, before the kills. An update says so; an installer started by hand does
+  ; not, but then this uninstaller runs in place, beside cysd.exe (a real one runs from its own temp copy). Any doubt: the task stays.
+  ${If} $UpdateMode <> 1
+  ${AndIfNot} ${FileExists} "$EXEDIR\cysd.exe"
+    nsExec::Exec 'schtasks /Delete /TN cysd /F'
+    Pop $R0
+  ${EndIf}
   ; A product update retains the current PATH receipt. Explicit uninstall may undo it.
   StrCmp $UpdateMode 1 cys_un_path_done
   !insertmacro CYS_PATH_REPAIR_HOOK undo

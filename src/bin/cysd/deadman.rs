@@ -97,6 +97,7 @@ pub fn claim_lock(file: &mut std::fs::File, state_dir: &Path) {
     let _ = file.seek(SeekFrom::Start(0));
     let _ = write!(file, "{pid}");
     let _ = file.flush();
+    crate::governance::waiting_while_off(state_dir, std::fs::metadata(heartbeat_path(state_dir)).and_then(|m| m.modified()).ok());
     touch_heartbeat(&heartbeat_path(state_dir));
 }
 

@@ -113,8 +113,9 @@ pub fn pick_marker_leading_on_screen<'a>(cands: &'a [String], screen: &str) -> O
 
 /// 알려진 옛 vendor 기본값 표 (agent, key, 옛 값). 정확히 이 문자열일 때만 옛 기본값이다.
 /// 문자열 `›` 는 항상 vendor 옛 기본값으로 취급한다 — 구버전 codex 에 고정하려면 목록 `["›"]` 로 선언(보존됨).
+/// A7135 C: gemini's `--continue` takes the last conversation of whichever seat; an installed pack keeps it on disk, no start uses it.
 pub const STALE_VENDOR_MARKER_DEFAULTS: &[(&str, &str, &str)] =
-    &[("codex", "prompt_marker", "\u{203A}")];
+    &[("codex", "prompt_marker", "\u{203A}"), ("gemini", "resume_arg", "--continue")];
 
 pub fn is_stale_vendor_marker_default(agent: &str, key: &str, v: &Value) -> bool {
     STALE_VENDOR_MARKER_DEFAULTS

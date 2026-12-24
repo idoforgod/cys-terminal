@@ -29,6 +29,16 @@
       "const": 120000,
       "description": "시간 격자(선택·문서화용). 생략 시 120000 가정."
     },
+    "frame": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["width", "height"],
+      "properties": {
+        "width": { "type": "integer", "minimum": 1 },
+        "height": { "type": "integer", "minimum": 1 }
+      },
+      "description": "프레임 크기(픽셀·선택). split-demo 창이 프레임 안에 있는지 검증기가 이 값으로 잰다. 생략 시 1920x1080 가정."
+    },
     "tracks": {
       "type": "array",
       "minItems": 1,
@@ -40,7 +50,7 @@
         "properties": {
           "kind": {
             "enum": ["avatar", "broll", "graphic", "caption", "audio", "music"],
-            "description": "트랙 종류(닫힌 enum). graphic=HyperFrames 모션그래픽."
+            "description": "트랙 종류(닫힌 enum). graphic은 모션그래픽을 담는 트랙이다."
           },
           "elements": {
             "type": "array",
@@ -56,6 +66,13 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["id", "in_ticks", "out_ticks"],
+      "allOf": [
+        {
+          "if": { "required": ["mode"], "properties": { "mode": { "const": "split-demo" } } },
+          "then": { "required": ["windows"] },
+          "else": { "not": { "required": ["windows"] } }
+        }
+      ],
       "properties": {
         "id": {
           "type": "string",
@@ -78,8 +95,8 @@
           "description": "의도 진입 큐(틱) — 타이밍 게이트(check_timeline.py check) 대상. 생략 시 그 element는 타이밍 검증 미대상(자막 등)."
         },
         "mode": {
-          "enum": ["fullscreen", "left-card", "rounded-crop-pip"],
-          "description": "구간 컴포지팅 모드(FFmpeg 실행 가능). left-card=좌측 카드 슬라이드인, rounded-crop-pip=드롭섀도 둥근 크롭 코너 오버레이. avatar/broll/graphic 용(선택)."
+          "enum": ["fullscreen", "left-card", "rounded-crop-pip", "split-demo"],
+          "description": "구간 컴포지팅 모드(FFmpeg 실행 가능). left-card=좌측 카드 슬라이드인, rounded-crop-pip=드롭섀도 둥근 크롭 코너 오버레이, split-demo=좌우 나란히 두 창(windows 필수). avatar/broll/graphic 용(선택)."
         },
         "transition": {
           "enum": ["cut", "dissolve", "slide"],
@@ -88,7 +105,31 @@
         "source": {
           "type": "string",
           "description": "소스 참조(파일 경로 또는 id) — 무거운 미디어는 디스크에 두고 id로 가볍게 참조(FrameDescriptor 'heavy data crosses once' 패턴)."
+        },
+        "windows": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["left", "right"],
+          "properties": {
+            "left": { "$ref": "#/$defs/window" },
+            "right": { "$ref": "#/$defs/window" }
+          },
+          "description": "mode=split-demo 일 때만 있고 split-demo 이면 반드시 있다(스키마의 allOf 조건): 좌우 나란히 두 창. 기하 규칙(프레임 안·겹침 0·left 가 완전히 왼쪽·같은 가로 띠)은 JSON Schema 로 표현할 수 없어 check_timeline.py validate 가 잰다."
         }
+      }
+    },
+    "window": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["x", "y", "w", "h"],
+      "anyOf": [{ "required": ["source"] }, { "required": ["clip"] }],
+      "properties": {
+        "x": { "type": "integer", "minimum": 0 },
+        "y": { "type": "integer", "minimum": 0 },
+        "w": { "type": "integer", "minimum": 1 },
+        "h": { "type": "integer", "minimum": 1 },
+        "source": { "type": "string", "minLength": 1, "pattern": "\\S", "description": "이 창에 넣을 클립(경로 또는 id) — 공백만으로는 안 된다." },
+        "clip": { "type": "string", "minLength": 1, "pattern": "\\S", "description": "source 의 별칭 — 공백만으로는 안 된다." }
       }
     }
   }

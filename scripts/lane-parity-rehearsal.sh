@@ -141,7 +141,7 @@ _BASELINE = ("0.14.31 이전부터 0레인이던 격차의 기준선 등재(2026
              "로컬 rc=0) — 정당한 무관함이 아니라 미해소 기록 · 편입 커밋이 이 항목을 지운다")
 UNREGISTERED_OK = {n: _BASELINE for n in (
     "test_atomic_bundle", "test_ceo_pending_gate", "test_cli_probe", "test_completion_guard_notice",
-    "test_contracts_ct", "test_deploy_gate_bundle_swap", "test_dept_creds_seed", "test_dept_doctrine_v1",
+    "test_contracts_ct", "test_deploy_gate_bundle_swap", "test_dept_doctrine_v1",
     "test_dept_list_unregistered", "test_dept_ticket_deficit_zero", "test_dept_ticket_request",
     "test_distill_fx", "test_formation", "test_hud_bridge_master_idle",
     "test_lane_isolation_v1", "test_memory_desc_drift", "test_mission_boot_command_filter",
@@ -166,6 +166,12 @@ UNREGISTERED_OK["test_cysd_dispatch_storm_e2e"] = (
     "FATAL-1(0.14.42) 로컬 수용 검체 — debug cysd 빌드·실데몬·soft 256·동시 영속 연결 500·10s 폭주 필요"
     "(ci-branch 에 cargo build 0건 · pack-release 는 cys 만 빌드) · CI 몫은 cysd fatal1_admission_tests 가 "
     "cargo test --bin cysd 에서 잰다")
+# C-S9-1 (0.15.6): the gate these three control runs on the release machine only, before a tag, with html5lib from the retained offline wheels
+#   (scripts/requirements-known-issue-carry.txt, pinned by hash, --no-index). A runner has neither the wheels nor the retained archive, and
+#   without the parser the gate answers PARSER-UNMEASURED = a refusal, never a pass. The release battery runs them beside the gate itself.
+for _n in ("test_known_issue_carry", "test_known_issue_profile", "test_known_issue_stage"):
+    UNREGISTERED_OK[_n] = ("C-S9-1: needs the pinned parser wheels and the retained archive of the release machine - the release battery runs it "
+                           "beside the gate it controls")
 
 SB, SE = "LANE-GATE-SELF-BEGIN", "LANE-GATE-SELF-END"
 

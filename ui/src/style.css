@@ -43,7 +43,7 @@ html, body {
 #brand { font-weight: 700; color: var(--accent); }
 #daemon-info { color: #8b949e; font-size: 11px; }
 /* P2 버전 스큐 배지 — lame-duck 데몬(세션 보존) 안내. 경고색이되 위협적이지 않게(불안 방지가 목적).
-   클릭 = 데몬 교대(manualRotateSkewed — 메인+부서 순차). */
+   클릭 = 부서 목록 「작업」을 연다, 재시작하지 않는다(A4578 S7). */
 .ver-skew-badge {
   margin-left: 8px; padding: 1px 8px; border-radius: 8px;
   background: rgba(210,153,34,.15); border: 1px solid rgba(210,153,34,.4);
@@ -640,10 +640,11 @@ body.ws-reordering { cursor: grabbing; -webkit-user-select: none; user-select: n
 body.pane-dragging { cursor: grabbing; -webkit-user-select: none; user-select: none; }
 body.pane-dragging .pane .pane-title { cursor: grabbing; }
 .pane.focused .pane-title { color: var(--accent); }
-.pane .term-host { flex: 1; min-height: 0; padding: 2px; }
+/* MINCOLS: the terminal has at least 80 columns (panecols.ts); a narrower pane shows its left part and scrolls sideways. */
+.pane .term-host { flex: 1; min-height: 0; padding: 2px; overflow: auto hidden; }
 /* 터미널 뷰포트 스크롤바 숨김 — 마우스 휠 스크롤은 그대로 동작(overflow 유지, 시각 스크롤바만 제거). */
-.xterm-viewport::-webkit-scrollbar { width: 0; height: 0; }
-.xterm-viewport { scrollbar-width: none; -ms-overflow-style: none; }
+.xterm-viewport::-webkit-scrollbar, .term-host::-webkit-scrollbar { width: 0; height: 0; }
+.xterm-viewport, .term-host { scrollbar-width: none; -ms-overflow-style: none; }
 .pane.focused { outline: 1px solid var(--accent); outline-offset: -1px; }
 
 #ft-panel {

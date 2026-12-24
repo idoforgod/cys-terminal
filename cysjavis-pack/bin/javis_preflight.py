@@ -314,6 +314,15 @@ SERENA_PKG     = "serena-agent"
 SERENA_PIN     = "serena-agent==1.5.3"   # server.json 공개판(uvx 해석). 1.5.4.dev0(로컬 dev·PyPI 미배포) 금지
 SERENA_PYTHON  = "3.13"                   # server.json runtimeArguments -p 3.13 (requires-python >=3.11,<3.15)
 SERENA_CONTEXT = "claude-code"            # Claude 노드용 shipped context(무료 심볼-tool steering). desktop-app 디폴트는 오답
+def _task_root():
+    """태스크 저장소의 루트 — 쓰는 쪽(javis_task)의 정의 하나를 쓴다. 그 정의가 없는 옛 javis_task 면 그 판의 규칙(env → cwd)."""
+    try:
+        import javis_task
+        return javis_task.task_root()
+    except (Exception, SystemExit):  # noqa: BLE001 - 팩이 찢겨도 preflight 는 돈다(그 결함은 C75 가 따로 말한다)
+        return os.environ.get("JAVIS_ROOT") or os.getcwd()
+
+
 def _work_folder():
     """S1-HOME: the ONE resolver of the owner's work folder (recorded path, else Desktop/cysjavis or the existing one)."""
     # The resolver is NOT boot-critical (DROPPED_CANDIDATES): missing, broken (a syntax error is not an ImportError),
@@ -425,6 +434,12 @@ GRILL_AGENTS_PINS = ["AskUserQuestion", "grill_gate", "20 distinct", "30 for com
 # C28 자기교정·영속성 hook(외부 메모리 아키텍처 접목 이관) — (스크립트, [(event, matcher)…]).
 # inject/save 는 .config 구체계에서 패키지로 이관, reflect-scan·commit-nudge 는 신규.
 SELFCORR_HOOKS = [
+    # R3 living rules: one hook per part of a start, and the check whether they arrived (data only; the decisions are in Rust)
+    ("rules-1.sh", [("SessionStart", None)]),
+    ("rules-2.sh", [("SessionStart", None)]),
+    ("rules-3.sh", [("SessionStart", None)]),
+    ("rules-4.sh", [("SessionStart", None)]),
+    ("rules-look.sh", [("PreToolUse", None), ("UserPromptSubmit", None), ("Stop", None)]),
     ("restore-card.sh", [("SessionStart", None)]),
     # REFL F6: the open-order ledger (capture on every prompt, list at a session start - registered before inject-context.sh,
     # ingest at Stop) and the work map block. Both fail open; neither is a boot lifeline (not in AWAKENING_HOOKS).
@@ -511,8 +526,7 @@ def _unrecorded_copies_part(unrecorded, incomplete=None):
                 tags.append("원본 없음")
             out.append("%s(%s)" % (r, " · ".join(tags)) if tags else r)
         return ", ".join(out) + (" 외 %d건" % (len(items) - 8) if len(items) > 8 else "")
-    route = ("다시 입히기 = 워커가 승인 절차로 `cys repair begin --files <파일> --trigger update` · 다시 입히지 않으려면 그 사본을 "
-             "다른 이름으로 옮긴다(지우지 않는다)")
+    route = _guide("reapply-unrecorded") + " · 다시 입히지 않으려면 그 사본을 다른 이름으로 옮긴다(지우지 않는다)"
     none = [c for c in unrecorded if not c[2]]
     other = [c for c in unrecorded if c[2]]
     parts = []
@@ -540,6 +554,9 @@ def _unrecorded_copies_part(unrecorded, incomplete=None):
 # 어떤 훅 묘비도 적용하지 않는다(지금 동작). 상태줄 훅(`cys-statusline.sh`)은 그 목록에서 빠지지만
 # (O-C4-4) 그 등록기(C32)는 묘비를 아예 보지 않으므로 언제나 등록된다(구조로 생명줄).
 TOMBSTONE_QUERY_TIMEOUT_S = 5
+RULES_SILENT_LINE = "규칙 파일 확인이 답을 주지 않았습니다(재지 못함 — 규칙 파일이 틀렸다는 뜻이 아닙니다)."
+_RULES_SILENT_RUN = []     # rules_check: 한 실행은 한 번만 오래(20초) 기다린다
+_CYS_UNKNOWN = set()       # 이 cys 가 "그런 명령은 없다"고 답한 명령 — 옛 본체이지 침묵이 아니다(0156-SILENTPASS)
 # ★0.15.0 M10(T6): `cys repair sweep` 는 데몬이 곧바로 답한다(started|busy|not_ready) — 일은 데몬 스레드가 한다.
 REPAIR_SWEEP_TIMEOUT_S = 10
 _REG_TOMBSTONED = "__registration-refused-by-tombstone__"   # 등록기 반환 표식(실패 아님)
@@ -559,11 +576,34 @@ def _cys_local_json(args, timeout=TOMBSTONE_QUERY_TIMEOUT_S):
     except Exception:
         return None
     if r.returncode != 0:
+        if r.returncode == 2 and "unrecognized subcommand '%s'" % args[0] in r.stderr:
+            _CYS_UNKNOWN.add(args[0])
         return None
     try:
         return json.loads(r.stdout or "null")
     except ValueError:
         return None
+
+
+def rules_check():
+    """`cys rules check` 의 답(0156-GUARDMARK). 답이 없는데 승인된 판이 디스크에 있으면 더 길게 한 번 더 묻고, 그래도 없으면 state = "silent":
+    승인된 새 판에는 0.15.5 의 문구가 없으니 아무도 찾지 않는다. base = 자기 규칙 파일이 없는 부서가 읽는 본부 팩. 승인된 판이 없으면 {} (종전 동작)."""
+    ask, pack, base = ["rules", "check", "--json"], pack_dir(), base_pack_dir()
+    said = None if _RULES_SILENT_RUN else _cys_local_json(ask)
+    if said is None and any(os.path.lexists(os.path.join(p, ".rules-approved.json")) for p in (pack, base)):
+        said = None if _RULES_SILENT_RUN else _cys_local_json(ask, timeout=20)
+        if said is None:
+            _RULES_SILENT_RUN.append(True)
+            own = base == os.path.normpath(pack) or os.path.lexists(os.path.join(pack, "directives", "CSO_DIRECTIVE.md"))
+            return {"state": "silent", "line": RULES_SILENT_LINE, "base": None if own or ask[0] in _CYS_UNKNOWN else base}
+    return said or {}
+
+
+def _guide(key):
+    """A5795(규칙 0 · CEO A5840): 기동 필수 파일의 길을 말하는 문장은 본체가 정한다(이 운영체제에서 되는 것만 — src/pack.rs
+    script_guide). 여기서는 받은 그대로 찍고, 문장이 안 오면(옛 cys · 부재) 아무것도 약속하지 않는다."""
+    said = _cys_local_json(["pack-ownership", "<파일>", "--guide", key, "--json"])
+    return said if isinstance(said, str) and said else "기동 필수 파일의 길은 `cys pack-merge` 목록이 말한다"
 
 
 # 컴파일된 목록이 생명줄로 답해야 할 다섯 이름(여섯 중 상태줄은 목록 밖 — O-C4-4 · 상태줄은 아래 이름 검사가 따로 지킨다).
@@ -1000,6 +1040,14 @@ HOOK_TIMEOUT_S = {
     ("owner-orders.sh", "SessionStart"): 15,
     ("owner-orders.sh", "Stop"): 15,
     ("inject-work-map.sh", "SessionStart"): 10,
+    # R3: a part waits at most 25 s for the hook that settles the role
+    ("rules-1.sh", "SessionStart"): 40,
+    ("rules-2.sh", "SessionStart"): 40,
+    ("rules-3.sh", "SessionStart"): 40,
+    ("rules-4.sh", "SessionStart"): 40,
+    ("rules-look.sh", "PreToolUse"): 10,
+    ("rules-look.sh", "UserPromptSubmit"): 10,
+    ("rules-look.sh", "Stop"): 10,
 }
 
 # ★U-21 롤백 스위치(축 1지점) — Rust `pack::hook_timeout_axis_legacy_from` 의 파이썬 미러.
@@ -1804,10 +1852,39 @@ def _settings_rmw(settings_path, mutate, indent=2):
             # 최초 백업만 보존 — 재실행이 정상 백업을 손상 상태로 덮어쓰는 것을 차단.
             backup = settings_path + ".bak-preflight"
             if not os.path.exists(backup):
+                # A4578 S0: the backup holds what settings.json holds - 0600 from its first byte (copy2 copied 0644). Head
+                # ruling S0-R1 F6: written whole under a temporary name (mkstemp: 0600, same folder), synced, then published
+                # without overwriting, so a partial copy never carries the final name; on any error our temporary file goes
+                # and nothing is written. S0-R2 L3: what then carries the final name must be a real file that can be read.
+                tmp = None
                 try:
-                    shutil.copy2(settings_path, backup)
+                    fd, tmp = tempfile.mkstemp(dir=d or ".", prefix=".tmp-bak-preflight-")
+                    with os.fdopen(fd, "wb") as out, open(settings_path, "rb") as src:
+                        shutil.copyfileobj(src, out)
+                        out.flush()
+                        os.fsync(out.fileno())
+                    try:
+                        os.link(tmp, backup)
+                    except FileExistsError:
+                        pass            # another writer made the first backup a moment ago: it is kept
+                    except OSError:
+                        # no hard links in this folder (Windows; some POSIX folders, where v0.15.5 still registered the
+                        # hooks): rename while no backup exists - the settings lock is held; on Windows it never overwrites
+                        if not os.path.lexists(backup):
+                            with contextlib.suppress(FileExistsError):
+                                os.rename(tmp, backup)
+                    if not os.path.isfile(backup):
+                        raise OSError("no readable file carries the backup name")
+                    with open(backup, "rb"):
+                        pass
                 except OSError as e:
                     return "백업 생성 실패(쓰기 중단): %s (%s)" % (backup, e)
+                finally:
+                    if tmp is not None and os.path.lexists(tmp):
+                        try:
+                            os.unlink(tmp)
+                        except OSError:
+                            pass
         err = mutate(data)
         if err:
             return err
@@ -2031,6 +2108,24 @@ class Preflight:
     def c02_directives(self):
         cid = "C02.directives"
         if self.skipped(cid):
+            return
+        # 규칙 파일을 본부에서 읽는 부서면 base = 본부 팩 폴더 · lacks = 본부가 잃은 파일을 말하는 한 줄 · own = 쓰이지 않는 이 부서의
+        # 파일을 말하는 한 줄. 답은 `cys rules check`(Rust) 하나가 정한다. 답이 없으면(옛 본체) 종전대로 이 팩을 본다.
+        said = rules_check()
+        base, lacks, own = said.get("base"), said.get("lacks"), said.get("own")
+        if base:  # 이 팩의 init-pack 은 본부 파일을 되살리지 못한다 — 말만 한다
+            paths = [(f, os.path.join(base, "directives", f)) for f in DIRECTIVES]
+            empty = [f for f, p in paths if os.path.isfile(p) and os.path.getsize(p) == 0]
+            gone = ["directives/" + f for f, p in paths if not os.path.isfile(p)] if said.get("state") == "silent" else []
+            if gone:  # 답이 없어 아무도 말해 주지 않았다 — 직접 보고, src/living_rules 의 문장 그대로 말한다
+                lacks = ("본부에 규칙 파일 %s 이 없습니다. 이 부서는 본부의 규칙을 함께 씁니다. 본부 탭에서 새 창을 열고 cys init-pack 을 "
+                         "실행하면 다시 생깁니다." % ", ".join(gone))
+            words = [lacks] if lacks else []
+            if empty:
+                words.append("본부의 규칙 파일이 비어 있음: %s" % ", ".join(empty))
+            state = FAIL if words else WARN if own else PASS
+            words += [own] if own else []
+            self.add(cid, state, " · ".join(words) or "4종 디렉티브 존재·비공백 — 본부의 규칙을 함께 쓴다(%s)" % base)
             return
         missing = []
         for f in DIRECTIVES:
@@ -2419,7 +2514,7 @@ class Preflight:
         return (FAIL, "MASTER_DIRECTIVE.md에서 소실된 조항: %s — %s"
                 % ("; ".join(lost_md), cause or _C03_RESTORE_GUIDE))
 
-    def _c03_demote_guard(self, st):
+    def _c03_demote_guard(self, st, pins):
         """[건전성 축] C03.demote-guard — 승격 표지 시 항상 (status, detail)|None 반환 +
         st['guard_bits'] 기록. 핀 축 결과와 독립이다(R2 E2).
 
@@ -2474,8 +2569,7 @@ class Preflight:
                     % ("" if rstate == "valid"
                        else " · 영수증 없음 — 다음 승격 확인 때 %s" % next_step))
         # ★CB1: 구분선 없는 옛 형상의 승격 표지는 언제나 .pre-ceo 를 동반한다(종전 '.pre-ceo 부재 — 강등 불능' 갈래 소멸).
-        pins_lost = [(pin, label) for pin, label in CONTENT_PINS["MASTER_DIRECTIVE.md"]
-                     if pin not in st["pre_text"]]
+        pins_lost = [(pin, label) for pin, label in pins if pin not in st["pre_text"]]
         st["guard_bits"] = [1, 1 if st["degenerate"] else 0, 0 if pins_lost else 1]
         if st["degenerate"]:
             return (WARN, "승격 백업 파괴 — cmp(.pre-ceo, CEO_TEMPLATE.md) 바이트 등가(퇴화)"
@@ -2523,10 +2617,27 @@ class Preflight:
                 pass
         return same
 
+    def _c03_approved(self):
+        """[승인된 판 축] C03.approved (R3) — 규칙 파일이 승인된 판과 같은가. 판정은 `cys rules check`(Rust)가 하고 여기서는 그 한 줄만
+        옮긴다. 다르면 WARN — 시작은 그대로 간다. 참 = 승인된 판의 목록이 있다(고정된 옛 문구를 묻지 않는다: 승인된 새 판에는 그
+        문구가 없을 수 있다). 거짓 = 아직 없거나 잴 수 없다(옛 문구를 묻는다)."""
+        said = rules_check()
+        state = said.get("state")
+        if not self.skipped("C03.approved"):
+            self.add("C03.approved", PASS if state == "approved" else WARN if state in ("differs", "unreadable", "silent") else SKIP,
+                     said.get("line") or "규칙 파일을 승인된 판과 비교하지 못했다(통과가 아니다): cys 가 답하지 않았다",
+                     unmeasured=state not in ("approved", "differs"))
+        for cid in ["C03.pin.%s" % f.split("_")[0].lower() for f in CONTENT_PINS] if state == "silent" and not is_dept_pack() else []:
+            self.skipped(cid) or self.add(cid, WARN, said["line"], unmeasured=True)
+        return state in ("approved", "differs", "unreadable", "silent")
+
     def c03_content_pins(self):
-        # ★dept 면제 early-return 선행 불변(멀티마스터 F1) — 어떤 신설 로직도 이 가드보다
-        #   앞서지 않는다(부서/CEO 커스텀 디렉티브에 표준 핀·승격 판정을 들이대지 않는다).
+        # ★dept 면제 early-return 선행 불변(멀티마스터 F1) — 부서/CEO 커스텀 디렉티브에 표준 핀·승격 판정을
+        #   들이대지 않는다. 그 앞에 오는 것은 승인된 판과의 비교뿐이다(부서도 같은 한 벌을 읽는다).
+        approved = self._c03_approved()
         if is_dept_pack():
+            if approved:
+                return
             self.add("C03.pin", WARN,
                      "부서/CEO pack(%s) — 표준 디렉티브 핀 검사 면제(CEO/부서장 커스텀 디렉티브가 정상)"
                      % pack_dir())
@@ -2535,11 +2646,11 @@ class Preflight:
         mcid, gcid = "C03.pin.master", "C03.demote-guard"
         st = self._c03_promotion_state()
         mrow = None
-        if not self.skipped(mcid):
+        if not approved and not self.skipped(mcid):
             mrow = self._c03_master_axis(st, CONTENT_PINS["MASTER_DIRECTIVE.md"])
         grow = None
         if not self.skipped(gcid):
-            grow = self._c03_demote_guard(st)
+            grow = self._c03_demote_guard(st, [] if approved else CONTENT_PINS["MASTER_DIRECTIVE.md"])
         if mrow is not None:
             fp = [st["md_sha"] or "unreadable", st["classification"],
                   st["pre_sha"] or "absent", st["guard_bits"]]
@@ -2562,7 +2673,7 @@ class Preflight:
         # [교체 축] C03.ceo-intent — 끝나지 않은 본부 지침 교체(EY2).
         self._c03_ceo_intent_row()
         # [핀 축 — 그 외 역할 + CEO 템플릿] (master 는 위 승격 축 판정이 대체)
-        for f, pins in CONTENT_PINS.items():
+        for f, pins in () if approved else CONTENT_PINS.items():
             if f == "MASTER_DIRECTIVE.md":
                 continue
             cid = "C03.pin.%s" % f.split("_")[0].lower()
@@ -2842,7 +2953,12 @@ class Preflight:
         cid = "C04.soul"
         if self.skipped(cid):
             return
-        p = os.path.join(pack_dir(), "soul.md")
+        said = rules_check()
+        base, lacks = said.get("base"), said.get("lacks")
+        p = os.path.join(base or pack_dir(), "soul.md")
+        if base and not os.path.isfile(p):
+            self.add(cid, FAIL, lacks or "본부에 soul.md 없음(%s)" % base)
+            return
         if not os.path.isfile(p) and not os.path.exists(p) and tombstoned_file("soul.md"):
             self.add(cid, WARN, self._tomb_note([("soul.md", tombstoned_file("soul.md"))]))
             return
@@ -2922,6 +3038,7 @@ class Preflight:
             else:
                 self.add(cid, FAIL, "agents.json 파싱 실패: %s — --fix로 백업·복원 가능" % e)
                 return
+        base = rules_check().get("base")
         problems = []
         for a in ("claude", "gemini", "codex"):
             if not isinstance(data.get(a), dict) or "cmd" not in data[a]:
@@ -2931,8 +3048,8 @@ class Preflight:
             f = roles.get(r)
             if not f:
                 problems.append("_roles.%s 매핑 누락" % r)
-            elif not os.path.isfile(os.path.join(pack_dir(), f)):
-                problems.append("_roles.%s → %s 파일 없음" % (r, f))
+            elif not any(os.path.isfile(os.path.join(d, f)) for d in (pack_dir(), base) if d):
+                problems.append("_roles.%s → %s 파일 없음%s" % (r, f, " (본부에도 없음)" if base else ""))
         if problems:
             self.add(cid, FAIL, "; ".join(problems))
         elif fixed_broken:
@@ -4078,6 +4195,12 @@ class Preflight:
             self.add(cid, PASS, "5분 보고 job 존재: %s (every_minutes=%s ≤5, %s)"
                      % (j.get("id"), j.get("every_minutes"), mode))
             return
+        policy = _read_json_tolerant(os.path.join(_SELF_DIR, "schedule_ownership.json"))
+        prefix = policy.get("c16_exempt_prefix") if isinstance(policy, dict) else None
+        if not isinstance(prefix, str): return self.add(cid, FAIL, "schedule_ownership.json 판독 불가")
+        name = os.path.basename(os.path.normpath(pack_dir()))
+        if prefix and name.startswith(prefix) and name != prefix:
+            return self.add(cid, PASS, "부서에는 본부 전용 보고 작업이 필요하지 않습니다.")
         if too_slow and not self.fix:
             j = too_slow[0]
             self.add(cid, FAIL, "보고 주기가 너무 김: %s (every_minutes=%s > 5) — 절대지침 5분 위반"
@@ -5719,6 +5842,10 @@ class Preflight:
         d = os.path.join(pack_dir(), "directives", "CSO_DIRECTIVE.md")
         text = _read_text_tolerant(d)
         if text is None:
+            # 자기 규칙 파일이 없는 부서는 본부의 것을 읽는다. 그 표지는 등록만 시킨다 — 표지가 없어도 해제하지 않는다(판정 불능 그대로).
+            base = os.path.join(base_pack_dir(), "directives", "CSO_DIRECTIVE.md")
+            if not os.path.lexists(d) and capgate_marker_ok(_read_text_tolerant(base) or ""):
+                return True, "본부 CSO_DIRECTIVE 신판 표지 확인(이 부서는 본부의 규칙을 읽는다)"
             return None, "설치본 CSO_DIRECTIVE 판독 불가(%s) — 판정 불능" % d
         if not text.strip():
             # ★설치·병합이 제자리에서 갱신하는 **찰나의 0바이트**를 '구판' 으로 읽으면
@@ -7076,10 +7203,8 @@ class Preflight:
         if vendor_first:
             # ★T2g(RULINGS CN2 · CR3): 다시 입히는 두 길과 그 조건 — `reapply` 는 수리가 만든 수정만 받는다.
             parts.append("★기동 필수 vendor 우선(vendor-first) %d건 — vendor 본을 먼저 살리고 내 수정본은 "
-                         "<파일>.user 에 보관(다시 입히기 = 워커가 승인 절차로: 수리로 고친 파일이면 "
-                         "`cys repair reapply <수리번호>`, 직접 고친 파일이면 "
-                         "`cys repair begin --files <파일> --trigger update`): %s%s"
-                         % (len(vendor_first), ", ".join(vendor_first[:8]),
+                         "<파일>.user 에 보관(%s): %s%s"
+                         % (len(vendor_first), _guide("reapply-vendor-first"), ", ".join(vendor_first[:8]),
                             " 외 %d건" % (len(vendor_first) - 8) if len(vendor_first) > 8 else ""))
         if unrecorded or incomplete:
             parts.append(_unrecorded_copies_part(unrecorded, incomplete))
@@ -7115,13 +7240,12 @@ class Preflight:
     #    차 "주인에게 목록을 한 번 보여 주고 … 과제는 부서당 하나") ──
     # master 의 wakeup 큐에 **멱등 키**로 적재한다(키 = 레인 + 보관 집합 지문 — 같은 집합이면 몇 번 돌아도 1건,
     # 부록 A-2 #15 깨우기 묶기). 집합이 바뀌어야 새 키가 생긴다. master 는 직접 병합하지 않고 워커에게
-    # 위임한다(지침). `--fix`(부트 ⓪ 표준 호출) ∧ 워크스페이스 루트 확정일 때만 — C68 과 같은 조건.
+    # 위임한다(지침). `--fix`(부트 ⓪ 표준 호출)일 때만 — C68 과 같은 조건(A4578 S2b: the queue is the lane's own pack).
     def _parked_merge_wakes(self, pending):
         if not self.fix:
             return
         wakeup = os.path.join(pack_dir(), "bin", "javis_wakeup.py")
-        wk_root = os.environ.get("JAVIS_ROOT") or os.getcwd()
-        if not (os.path.isfile(wakeup) and os.path.isdir(os.path.join(wk_root, "_round"))):
+        if not os.path.isfile(wakeup):
             return
         lane = os.path.basename(os.path.normpath(pack_dir())) or "pack"
         parked = sorted("%s:%s:%s" % (r, v.get("kind"), v.get("version", ""))
@@ -7137,10 +7261,8 @@ class Preflight:
             fps["parked-merge"] = fp
             jobs.append(("parked-merge",
                          "업데이트가 보관한 수정 %d건(%s) — 워커 1명에게 부서당 과제 하나로 배정하라: "
-                         "user-kept 는 합치기(cys pack-merge), vendor-first 는 승인 절차로 다시 입히기"
-                         "(수리로 고친 파일이면 cys repair reapply <수리번호>, 직접 고친 파일이면 "
-                         "cys repair begin --files <파일> --trigger update · 주인 승인). master 직접 병합 금지"
-                         % (len(parked), lane),
+                         "user-kept 는 합치기(cys pack-merge), %s. master 직접 병합 금지"
+                         % (len(parked), lane, _guide("wake-parked")),
                          "parked-merge-%s-%s" % (lane, fp)))
         if legacy:
             fp = hashlib.sha1("\n".join(legacy).encode("utf-8")).hexdigest()[:16]
@@ -7148,8 +7270,8 @@ class Preflight:
             jobs.append(("legacy-user-list",
                          "예전 업데이트가 .user 로 밀어낸 수정 %d건(%s) — 주인에게 목록(`cys pack-adopt`)을 "
                          "한 번 보여 주고, 워커 1명에게 부서당 과제 하나로 평가를 맡겨라(진짜 수정만 수리 흐름으로 "
-                         "다시 입힘 · 기동 필수는 승인 절차 · 판독 불가는 UTF-8 로 바꿔서 · 무조건 되살리기 금지)"
-                         % (len(legacy), lane),
+                         "다시 입힘 · %s · 판독 불가는 UTF-8 로 바꿔서 · 무조건 되살리기 금지)"
+                         % (len(legacy), lane, _guide("wake-legacy")),
                          "legacy-user-list-%s-%s" % (lane, fp)))
         # ★RULINGS AC7: 같은 집합은 **한 번만** 보인다 — 배달한 지문을 레인 상태(`<팩>/state/`)에 둔다. 큐의 멱등 키는
         #   대기 중일 때만 묶으므로, 지문 기록 없이는 배달 뒤 다음 점검이 같은 목록을 다시 적재한다. 집합이 바뀌면 새로
@@ -7175,7 +7297,7 @@ class Preflight:
                          "(payload: file, line, new line)" % (len(left), lane, ", ".join(os.path.basename(f) for f in files)),
                          "line-swap-left-%s-%s" % (lane, fp)))
         for task, reason, key in jobs:
-            _notice_once(task, fps[task],
+            _notice_once(task, NOTICE_GEN + fps[task],
                          lambda reason=reason, key=key, task=task: _wakeup_enqueue(
                              wakeup, task, reason, key, payloads.get(task)))
 
@@ -7240,19 +7362,13 @@ class Preflight:
         fingerprint = "%d-%d" % (len(stale), int(oldest))
         enq = "관찰만(--fix 에서 master 큐 적재)"
         wakeup = os.path.join(pack_dir(), "bin", "javis_wakeup.py")
-        # ★cwd 의존 방어(launchd cwd=/ 오염 사고 계열 · 2026-07-15 실측): javis_wakeup 의 큐 루트는
-        # `JAVIS_ROOT or os.getcwd()` 라, 부트가 워크스페이스 밖(cwd=/ 등)에서 실행되면 엉뚱한 곳에
-        # 큐를 만든다. 루트가 결정론으로 확정될 때만 적재하고, 아니면 WARN 관찰만(무해측).
-        wk_root = os.environ.get("JAVIS_ROOT") or os.getcwd()
-        root_ok = os.path.isdir(os.path.join(wk_root, "_round"))
-        if self.fix and not root_ok:
-            enq = "큐 적재 보류(워크스페이스 루트 미확정: %s — JAVIS_ROOT 미설정·cwd 에 _round 부재)" % wk_root
-        if self.fix and root_ok and os.path.isfile(wakeup):
+        # A4578 S2b: the queue root is the lane's own pack (_wakeup_enqueue), never the process folder.
+        if self.fix and os.path.isfile(wakeup):
             # ★T2h(RULINGS CW4 · 검토자 B4): 같은 잔존 상태(지문)는 **한 번만** 알린다 — 큐의 멱등키는 대기 중일 때만 묶어
             #   배달 뒤에는 같은 과제가 다시 왔다. 배달 기록은 적재 전에 남기고, 남길 수 없으면 데몬 기동당 한 번만.
             reason = ("병합 원장 기한 초과 %d건(최장 %.0f일) — 워커에 pack-merge 검토 위임 필요"
                       % (len(stale), oldest))
-            outcome = _notice_once("merge-review", fingerprint,
+            outcome = _notice_once("merge-review", NOTICE_GEN + fingerprint,
                                    lambda: _wakeup_enqueue(wakeup, "merge-review", reason,
                                                            "merge-review-" + fingerprint))
             enq = NOTICE_RESULT_SENTENCES[outcome]
@@ -7603,7 +7719,7 @@ class Preflight:
             return
         # 찢김 없음 — 운영 마커 표면화(WARN 층): guard-disarmed·stale CYCLE(TTL 초과).
         warns = []
-        root = os.environ.get("JAVIS_ROOT") or os.getcwd()
+        root = _task_root()
         tasks_dir = os.path.join(root, "_round", "tasks")
         try:
             names = os.listdir(tasks_dir)
@@ -7822,7 +7938,7 @@ class Preflight:
         cid = "C75.verify-spec-rescan"
         if self.skipped(cid):
             return
-        root = os.environ.get("JAVIS_ROOT") or os.getcwd()
+        root = _task_root()
         tasks_dir = os.path.join(root, "_round", "tasks")
         if not os.path.isdir(tasks_dir):
             self.add(cid, SKIP, "%s 부재 — 태스크 보드 없는 환경" % tasks_dir)
@@ -9414,6 +9530,9 @@ def _open_nofollow(path, flags, mode=0o600):
 NOTICE_PENDING_STALE_S = 120
 NOTICE_RETRY_MAX = 2
 NOTICE_MARK_MAX_AGE_S = 30 * 86400
+# A4578 S2b: the marks' generation. Before it, "sent" meant a queue below the process folder took it, shared by the lanes
+# (lost there). Now it means the lane's own queue took it, which keeps it until that lane's master got it (drain --keep-on-fail).
+NOTICE_GEN = "b"
 _notice_now = time.time   # 시험이 바꾸는 시계(EA2 — 실제 잠 없음)
 
 NOTICE_RESULT_SENTENCES = {
@@ -9595,8 +9714,8 @@ def _wakeup_enqueue(wakeup, task, reason, key, payload=None):
     try:
         r = subprocess.run(
             [sys.executable, wakeup, "enqueue", "--to", "master", "--task", task,
-             "--reason", reason, "--idempotency-key", key] + extra,
-            capture_output=True, text=True, timeout=10, env=_utf8_env())
+             "--reason", reason, "--idempotency-key", key, "--retain"] + extra,
+            capture_output=True, text=True, timeout=10, env=_utf8_env({"JAVIS_ROOT": pack_dir()}))
         return r.returncode == 0
     except Exception:
         return False

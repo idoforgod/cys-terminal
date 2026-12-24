@@ -87,7 +87,7 @@ impl Rig {
             hook_step: &cys::repair::apply::hook_lines_step,
             claim: &cys::repair::grant::try_claim_autonomous_start,
             prompts: &self.prompts,
-            product_pause: &|| false,
+            product_pause: &|| None,
         }
     }
     fn call(&self, now: f64, who: &Caller, sub: &str, p: Value) -> Result<Value, VerbError> {
@@ -116,6 +116,425 @@ fn human() -> Caller {
         app_token: false,
         bound_family: None,
     }
+}
+
+fn row9b_app() -> Caller {
+    Caller { app_token: true, ..human() }
+}
+fn row9b_preview(r: &Rig) -> Value {
+    let v = r.call(T0+100., &row9b_app(), "list", json!({"revert_preview":true})).unwrap();
+    assert_eq!(v["version"], 1, "{v}");
+    v["preview"].clone()
+}
+fn row9b_order(v: &Value) -> Value {
+    json!({"preview":v, "operation":"0123456789abcdef0123456789abcdef"})
+}
+
+#[test]
+fn row9b_three_lanes_and_same_operation_readback() {
+    let mut rigs = [rig("base9"), rig("a9"), rig("b9")];
+    for (r, name) in rigs.iter_mut().zip(["base","dept-a","dept-b"]) {
+        r.lane = LaneKey(name.into());
+        assert_eq!(committed(r,"hooks/h.sh", b"#!/bin/sh\necho edited\n"), "R-1");
+    }
+    let r = &rigs[1];
+    let v = row9b_preview(r);
+    assert_eq!(v["lane"], "dept-a");
+    assert_eq!(v["repair"], "R-1");
+    assert_eq!(v["targets"][0], "hooks/h.sh");
+    assert_eq!(v["revision"].as_str().unwrap().len(), 64);
+    let q = row9b_order(&v);
+    for wrong in [&rigs[0], &rigs[2]] {
+        assert!(wrong.call(T0+101., &row9b_app(), "revert_bound", q.clone()).is_err());
+    }
+    assert!(r.call(T0+101., &human(), "revert_bound", q.clone()).is_err());
+    assert!(r.call(T0+101., &seat(3,"worker"), "revert_bound", q.clone()).is_err());
+    let mut restarted = r.ctx(T0+101.);
+    restarted.incarnation.push('x');
+    assert!(handle_with(&restarted, &row9b_app(), "revert_bound", &q).is_err());
+    assert_eq!(row9b_preview(r), v);
+    let result = r.call(T0+102., &row9b_app(), "revert_bound", q.clone()).unwrap();
+    assert_eq!(result["reverted"], true, "{result}");
+    assert!(r.call(T0+103., &row9b_app(), "revert_bound", q.clone()).is_err());
+    let receipt = r.call(T0+104., &row9b_app(), "list", json!({"revert_receipt":q})).unwrap();
+    assert_eq!(receipt["state"], "reverted");
+    assert_eq!(receipt["operation"], q["operation"]);
+    let mut other = q.clone();
+    other["operation"] = json!("1123456789abcdef0123456789abcdef");
+    assert!(r.call(T0+104., &row9b_app(), "list", json!({"revert_receipt":other})).is_err());
+    assert!(row9b_preview(r).is_null());
+    for (n, rig) in rigs.iter().enumerate() {
+        let expected = if n == 1 { "#!/bin/sh\necho h\n" } else { "#!/bin/sh\necho edited\n" };
+        assert_eq!(std::fs::read_to_string(rig.pack.join("hooks/h.sh")).unwrap(), expected);
+    }
+}
+
+#[test]
+fn row9b_stale_or_busy_leaves_bytes_history_and_intent_alone() {
+    use cys::repair::apply::revert_intent_path_in;
+    for cut in ["newer","tie","same-id","bytes","pending","guard","unapplied","missing","generation"] {
+        let r = rig(cut);
+        let id = committed(&r,"hooks/h.sh",b"#!/bin/sh\necho edited\n");
+        let rid = RepairId::parse(&id).unwrap();
+        let v = row9b_preview(&r);
+        let path = r.pack.join("hooks/h.sh");
+        let intent = revert_intent_path_in(&r.root,&rid,&r.lane);
+        let mut guard = None;
+        match cut {
+            "newer" | "tie" => {
+                let other = committed(&r,"hooks/x.sh",b"new");
+                let n = RepairId::parse(&other).unwrap();
+                let mut row = ledger::read_lane_in(&r.root,&n,&r.lane).unwrap().unwrap();
+                if cut == "newer" { row.probation.as_mut().unwrap().applied_at += 500.; }
+                ledger::write_lane_in(&r.root,&row).unwrap();
+            }
+            "bytes" => std::fs::write(&path,b"changed").unwrap(),
+            "pending" => {
+                std::fs::create_dir_all(intent.parent().unwrap()).unwrap();
+                let ri = cys::repair::apply::RevertIntent {
+                    schema:cys::repair::REPAIR_SCHEMA, repair:rid.clone(), lane_key:r.lane.clone(),
+                    op_tag:"pending".into(), state:"reverting".into(), targets:vec![],
+                    has_hooks:false, pack_generation:None, by:"test".into(), created_at:T0, updated_at:T0
+                };
+                std::fs::write(&intent,serde_json::to_vec(&ri).unwrap()).unwrap();
+            }
+            "guard" => { guard = Some(cys::repair::guard::RepairGuard::try_take(&r.root,&rid).unwrap()); }
+            "generation" => std::fs::write(r.pack.join(".pack-version"),b"9.9.9\n").unwrap(),
+            "missing" => {
+                let rec = r.record_of(&id);
+                let ledger::PreImage::Slot { slot_dir, .. } = &rec.files[0].pre else { panic!("no preimage") };
+                std::fs::rename(slot_dir, r.base.join("withheld")).unwrap();
+            }
+            _ => {
+                let mut record = r.record_of(&id);
+                if cut == "same-id" { record.symptom.push('x'); } else { record.state = RepairState::InProgress; }
+                ledger::write_record_in(&r.root,&record).unwrap();
+            }
+        }
+        let snapshot = || (r.record_of(&id), ledger::read_lane_in(&r.root,&rid,&r.lane).unwrap(),
+                           std::fs::read(&path).unwrap(),std::fs::read(&intent).ok());
+        let before = snapshot();
+        assert!(r.call(T0+101.,&row9b_app(),"revert_bound",row9b_order(&v)).is_err(),"{cut}");
+        assert_eq!(snapshot(),before,"{cut}");
+        drop(guard);
+    }
+}
+
+#[test]
+fn row9b_platform_restrictions() {
+    let r = rig("platform9");
+    let id = committed(&r, "hooks/h.sh", b"#!/bin/sh\necho edited\n");
+    let mut ctx = r.ctx(T0+101.);
+    ctx.windows = true;
+    let read = || handle_with(&ctx, &row9b_app(), "list", &json!({"revert_preview":true}));
+    let preview = read().unwrap()["preview"].clone();
+    assert_eq!(preview["deposit_first"], true);
+    let mut rec = r.record_of(&id);
+    for class in [Classification::BootCritical, Classification::ProtectionRelated] {
+        rec.classification = class;
+        ledger::write_record_in(&r.root,&rec).unwrap();
+        assert!(read().is_err());
+        assert!(handle_with(&ctx,&row9b_app(),"revert_bound",&row9b_order(&preview)).is_err());
+        assert_eq!(rec,r.record_of(&id));
+    }
+    assert_eq!(std::fs::read(r.pack.join("hooks/h.sh")).unwrap(), b"#!/bin/sh\necho edited\n");
+}
+
+/// Row 9b: hook targets are live targets too. A settings file the registrar reports that changes
+/// between the preview and the confirmation refuses the bound revert with no change, and the next
+/// preview carries a new revision. With no change, the revert re-registers the hook there.
+#[test]
+fn row9b_changed_hook_target_refuses_with_no_change() {
+    use cys::repair::apply::{revert_intent_path_in, NoFaults};
+    for changed in [true, false] {
+        let r = rig(&format!("hook9-{changed}"));
+        let settings = r.base.join("settings.json");
+        set_lines(&settings, "Stop:h.sh;");
+        let reg = LaneRegistrar::new(&r, &["h.sh"], &[&settings]);
+        let rid = hooked(&r, &reg);
+        let v = row9b_bound_preview(&r, &reg).unwrap();
+        assert_eq!(v["hooks"][0], "Stop:h.sh", "{v}");
+        if !changed {
+            assert_eq!(row9b_bound_commit(&r, &reg, &v, &NoFaults).unwrap()["reverted"], true);
+            assert_eq!(lines_of(&settings), "Stop:h.sh;");
+            continue;
+        }
+        std::fs::write(&settings, json!({"lines": "", "user": 1}).to_string()).unwrap();
+        let intent = revert_intent_path_in(&r.root, &rid, &r.lane);
+        let snapshot = || (r.record_of(rid.as_str()), ledger::read_lane_in(&r.root, &rid, &r.lane).unwrap(),
+                           std::fs::read(r.pack.join("hooks/h.sh")).unwrap(), std::fs::read(&intent).ok(),
+                           std::fs::read(&settings).unwrap());
+        let before = snapshot();
+        assert!(row9b_bound_commit(&r, &reg, &v, &NoFaults).is_err());
+        assert_eq!(snapshot(), before);
+        assert_ne!(row9b_bound_preview(&r, &reg).unwrap()["revision"], v["revision"], "the settings target is in the revision");
+    }
+}
+
+/// The stand-in's registrations in a settings file (JSON, as the hook step reads it).
+fn lines_of(t: &Path) -> String {
+    std::fs::read(t).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|v| v["lines"].as_str().map(str::to_owned)).unwrap_or_default()
+}
+
+fn set_lines(t: &Path, s: &str) {
+    std::fs::write(t, json!({"lines": s}).to_string()).unwrap();
+}
+
+/// Row 9b FIX1: a stand-in for the lane registrar with the production report contract (Y2(a)).
+/// It discovers `targets`, takes each hook's desired state from the lane's tombstones and each
+/// target's state from its bytes, and its writing run puts every hook that is not in its desired
+/// state into it on every target it does not refuse (as `javis_preflight.py --reconcile-hooks`).
+struct LaneRegistrar {
+    root: PathBuf,
+    lane: LaneKey,
+    hooks: Vec<(String, String)>,
+    targets: std::cell::RefCell<Vec<PathBuf>>,
+    refused: std::cell::RefCell<Vec<PathBuf>>,
+}
+
+impl LaneRegistrar {
+    fn new(r: &Rig, hooks: &[&str], targets: &[&Path]) -> Self {
+        LaneRegistrar {
+            root: r.root.clone(),
+            lane: r.lane.clone(),
+            hooks: hooks.iter().map(|h| ("Stop".to_string(), h.to_string())).collect(),
+            targets: std::cell::RefCell::new(targets.iter().map(|p| p.to_path_buf()).collect()),
+            refused: Default::default(),
+        }
+    }
+    fn run(&self, dry: bool) -> Result<String, RepairError> {
+        let tombs = cys::repair::tombstones::load_in(&self.root, &self.lane)?;
+        let mut rows = Vec::new();
+        for (event, script) in &self.hooks {
+            let tomb = tombs.iter().any(|t| {
+                matches!(&t.kind, cys::repair::tombstones::TombstoneKind::Hook { event: e, script: s } if e == event && s == script)
+            });
+            let desired = if tomb { "unregistered" } else { "registered" };
+            let line = format!("{event}:{script};");
+            let mut targets = Vec::new();
+            for t in self.targets.borrow().iter() {
+                let mut text = lines_of(t);
+                let mut state = if self.refused.borrow().contains(t) {
+                    "refused:test".to_string()
+                } else if text.contains(&line) {
+                    "registered".into()
+                } else {
+                    "unregistered".into()
+                };
+                if !dry && !state.starts_with("refused") && state != desired {
+                    text = if desired == "registered" { format!("{text}{line}") } else { text.replace(&line, "") };
+                    set_lines(t, &text);
+                    state = desired.into();
+                }
+                targets.push(json!({"path": t, "state": state}));
+            }
+            rows.push(json!({"event": event, "script": script, "lifeline": false, "desired": desired, "targets": targets}));
+        }
+        Ok(json!({"hooks": rows, "errors": []}).to_string())
+    }
+}
+
+/// A repair of `hooks/h.sh` that also unregistered `Stop:h.sh` through the lane registrar.
+fn hooked(r: &Rig, reg: &LaneRegistrar) -> RepairId {
+    hook_line(r, reg, &committed(r, "hooks/h.sh", b"#!/bin/sh\necho edited\n"))
+}
+
+/// Adds the line that unregistered `Stop:h.sh` to repair `id` and runs it through the lane registrar.
+fn hook_line(r: &Rig, reg: &LaneRegistrar, id: &str) -> RepairId {
+    use cys::repair::apply::{hook_lines_step_in, HookStep};
+    let rid = RepairId::parse(id).unwrap();
+    let mut rec = r.record_of(id);
+    rec.files.push(ledger::FileChange {
+        rel: "settings:Stop:h.sh".into(),
+        kind: ledger::ChangeKind::HookUnregister { event: "Stop".into(), script: "h.sh".into() },
+        pre: ledger::PreImage::Absent,
+        post: cys::repair::types::TargetState::Absent,
+        diff: None,
+    });
+    ledger::write_record_in(&r.root, &rec).unwrap();
+    hook_lines_step_in(&r.root, &r.pack, &rid, &r.lane, HookStep::Unregister, &|_: &Path, d| reg.run(d), T0 + 50.).unwrap();
+    rid
+}
+
+fn row9b_bound_preview(r: &Rig, reg: &LaneRegistrar) -> Result<Value, VerbError> {
+    apply_verbs::bound_list_with(&r.ctx(T0 + 100.), &json!({"revert_preview": true}), &|_: &Path, d| reg.run(d))
+        .map(|v| v["preview"].clone())
+}
+
+fn row9b_bound_commit(r: &Rig, reg: &LaneRegistrar, v: &Value, faults: &dyn cys::repair::apply::Faults) -> Result<Value, VerbError> {
+    apply_verbs::revert_bound_with(&r.ctx(T0 + 101.), &row9b_order(v), &|_: &Path, d| reg.run(d), faults)
+}
+
+/// Row 9b FIX1 M1 (codex): the hook write plan is measured. A settings profile the registrar
+/// discovers between the preview and the confirmation, or another hook entry the registrar would
+/// change, refuses the bound revert with no change to any settings file, live file, intent or
+/// history; a named hook whose every target the registrar refuses is not reported reverted.
+#[test]
+fn row9b_fix1_hook_write_plan_is_measured() {
+    use cys::repair::apply::{revert_intent_path_in, NoFaults};
+    for cut in ["discovered", "other-hook", "refused"] {
+        let r = rig(&format!("plan-{cut}"));
+        let a = r.base.join("a-settings.json");
+        let b = r.base.join("b-settings.json");
+        set_lines(&a, "Stop:h.sh;Stop:o.sh;");
+        set_lines(&b, "");
+        let reg = LaneRegistrar::new(&r, &["h.sh", "o.sh"], &[&a]);
+        let rid = hooked(&r, &reg);
+        assert_eq!(lines_of(&a), "Stop:o.sh;");
+        let intent = revert_intent_path_in(&r.root, &rid, &r.lane);
+        let snapshot = || (r.record_of(rid.as_str()), ledger::read_lane_in(&r.root, &rid, &r.lane).unwrap(),
+                           std::fs::read(r.pack.join("hooks/h.sh")).unwrap(), std::fs::read(&intent).ok(),
+                           std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap());
+        match cut {
+            "discovered" => {
+                let v = row9b_bound_preview(&r, &reg).unwrap();
+                reg.targets.borrow_mut().push(b.clone());
+                let before = snapshot();
+                assert!(row9b_bound_commit(&r, &reg, &v, &NoFaults).is_err(), "a newly discovered profile");
+                assert_eq!(snapshot(), before);
+            }
+            "other-hook" => {
+                set_lines(&a, "");
+                let before = snapshot();
+                if let Ok(v) = row9b_bound_preview(&r, &reg) {
+                    assert!(row9b_bound_commit(&r, &reg, &v, &NoFaults).is_err(), "another hook entry would change");
+                }
+                assert_eq!(snapshot(), before);
+            }
+            _ => {
+                reg.refused.borrow_mut().push(a.clone());
+                let v = row9b_bound_preview(&r, &reg).unwrap();
+                let result = row9b_bound_commit(&r, &reg, &v, &NoFaults).unwrap();
+                assert_ne!(result["reverted"], true, "{result}");
+                let receipt = apply_verbs::bound_list_with(&r.ctx(T0 + 102.), &json!({"revert_receipt": row9b_order(&v)}), &|_: &Path, d| reg.run(d)).unwrap();
+                assert_eq!(receipt["state"], "incomplete");
+            }
+        }
+    }
+}
+
+/// Row 9b FIX1 M2 (codex): a parent moved behind a link with the same bytes is refused by the
+/// engine's path rules before the intent: the live files, the intent and the history stay.
+#[cfg(unix)]
+#[test]
+fn row9b_fix1_moved_parent_refuses_before_the_intent() {
+    use cys::repair::apply::{revert_intent_path_in, NoFaults};
+    let r = rig("moved9");
+    let reg = LaneRegistrar::new(&r, &[], &[]);
+    let id = committed(&r, "hooks/h.sh", b"#!/bin/sh\necho edited\n");
+    let rid = RepairId::parse(&id).unwrap();
+    let v = row9b_bound_preview(&r, &reg).unwrap();
+    let moved = r.base.join("moved-hooks");
+    std::fs::rename(r.pack.join("hooks"), &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, r.pack.join("hooks")).unwrap();
+    let intent = revert_intent_path_in(&r.root, &rid, &r.lane);
+    let snapshot = || (r.record_of(&id), ledger::read_lane_in(&r.root, &rid, &r.lane).unwrap(),
+                       std::fs::read(moved.join("h.sh")).unwrap(), std::fs::read(&intent).ok());
+    let before = snapshot();
+    assert!(row9b_bound_commit(&r, &reg, &v, &NoFaults).is_err());
+    assert_eq!(snapshot(), before);
+    assert!(before.3.is_none());
+}
+
+/// Row 9b FIX1 M3 (codex): a failure after the bound revert began (after a restoring exchange, or
+/// writing the terminal intent) is not a refusal: the reply names the operation as started, so
+/// the app reads it back by its receipt and keeps it pending until the receipt says what changed.
+#[test]
+fn row9b_fix1_failure_after_start_is_reported_started() {
+    use cys::repair::apply::{revert_intent_path_in, Faults, Point};
+    struct At(Point, std::cell::Cell<u32>, u32, Box<dyn Fn()>);
+    impl Faults for At {
+        fn at(&self, p: Point, _: &Path, _: Option<&cys::repair::vault::Slot>) -> bool {
+            if p != self.0 {
+                return false;
+            }
+            self.1.set(self.1.get() + 1);
+            if self.1.get() != self.2 {
+                return false;
+            }
+            (self.3)();
+            self.2 == 2
+        }
+    }
+    for cut in ["second-target", "terminal-intent"] {
+        let r = rig(&format!("started-{cut}"));
+        let reg = LaneRegistrar::new(&r, &[], &[]);
+        let w = seat(3, "worker");
+        let files = if cut == "second-target" { json!(["hooks/h.sh", "hooks/y.sh"]) } else { json!(["hooks/h.sh"]) };
+        let b = r.call(T0, &w, "begin", json!({"trigger": "owner_order", "files": files})).unwrap();
+        let id = b["repair"].as_str().unwrap().to_string();
+        let rid = RepairId::parse(&id).unwrap();
+        std::fs::write(r.pack.join("hooks/h.sh"), b"#!/bin/sh\necho edited\n").unwrap();
+        std::fs::write(r.pack.join("hooks/y.sh"), b"#!/bin/sh\necho y\n").unwrap();
+        r.call(T0 + 1.0, &w, "record", json!({"repair": id, "note": "fix"})).unwrap();
+        r.call(T0 + 2.0, &seat(7, "reviewer-codex"), "attest_verify", json!({"repair": id, "verdict": "pass", "note": "ok"})).unwrap();
+        assert_eq!(r.call(T0 + 3.0, &w, "commit", json!({"repair": id})).unwrap()["state"], "probation");
+        let v = row9b_bound_preview(&r, &reg).unwrap();
+        let intent = revert_intent_path_in(&r.root, &rid, &r.lane);
+        let block = intent.clone();
+        let faults = if cut == "second-target" {
+            At(Point::AfterSlot, Default::default(), 2, Box::new(|| ()))
+        } else {
+            At(Point::BeforeDone, Default::default(), 1, Box::new(move || {
+                std::fs::remove_file(&block).unwrap();
+                std::fs::create_dir_all(block.join("blocked")).unwrap();
+            }))
+        };
+        let reply = row9b_bound_commit(&r, &reg, &v, &faults).expect("a started operation is not a refusal");
+        assert_eq!(reply["started"], true, "{cut}: {reply}");
+        assert_eq!(reply["operation"], row9b_order(&v)["operation"]);
+        assert_eq!(reply["repair"], id.as_str());
+        assert_ne!(std::fs::read(r.pack.join("hooks/h.sh")).unwrap(), b"#!/bin/sh\necho edited\n", "{cut}: a restoring exchange ran");
+        if cut == "second-target" {
+            let receipt = apply_verbs::bound_list_with(&r.ctx(T0 + 102.), &json!({"revert_receipt": row9b_order(&v)}), &|_: &Path, d| reg.run(d)).unwrap();
+            assert_eq!(receipt["state"], "reverting");
+        }
+    }
+}
+
+/// Row 9b FIX2 (codex, FIX1 read): an owner edit to a later target while the commit's registrar
+/// dry run runs is found before the intent: refused, no target restored, intent and history as
+/// they were. Before the fix the files were sampled before that call and the earlier target was
+/// restored (a partial revert on a confirmation that was already stale).
+#[test]
+fn row9b_fix2_edit_during_the_registrar_call_refuses_before_the_intent() {
+    use cys::repair::apply::{revert_intent_path_in, NoFaults};
+    let r = rig("fix2-edit");
+    let settings = r.base.join("settings.json");
+    set_lines(&settings, "Stop:h.sh;");
+    let reg = LaneRegistrar::new(&r, &["h.sh"], &[&settings]);
+    let w = seat(3, "worker");
+    let b = r.call(T0, &w, "begin", json!({"trigger": "owner_order", "files": ["hooks/h.sh", "hooks/y.sh"]})).unwrap();
+    let id = b["repair"].as_str().unwrap().to_string();
+    std::fs::write(r.pack.join("hooks/h.sh"), b"#!/bin/sh\necho edited\n").unwrap();
+    std::fs::write(r.pack.join("hooks/y.sh"), b"#!/bin/sh\necho y\n").unwrap();
+    r.call(T0 + 1.0, &w, "record", json!({"repair": id, "note": "fix"})).unwrap();
+    r.call(T0 + 2.0, &seat(7, "reviewer-codex"), "attest_verify", json!({"repair": id, "verdict": "pass", "note": "ok"})).unwrap();
+    assert_eq!(r.call(T0 + 3.0, &w, "commit", json!({"repair": id})).unwrap()["state"], "probation");
+    let rid = hook_line(&r, &reg, &id);
+    let row = ledger::read_lane_in(&r.root, &rid, &r.lane).unwrap().unwrap();
+    assert_eq!(row.applied.len(), 2);
+    let (earlier, later) = (r.pack.join(&row.applied[0].0), r.pack.join(&row.applied[1].0));
+    let v = row9b_bound_preview(&r, &reg).unwrap();
+    let intent = revert_intent_path_in(&r.root, &rid, &r.lane);
+    let snapshot = || (r.record_of(&id), ledger::read_lane_in(&r.root, &rid, &r.lane).unwrap(),
+                       std::fs::read(&earlier).unwrap(), std::fs::read(&intent).ok(), std::fs::read(&settings).unwrap());
+    let before = snapshot();
+    let owner = b"#!/bin/sh\necho owner\n";
+    let armed = std::cell::Cell::new(true);
+    let held = |_: &Path, dry: bool| {
+        if armed.replace(false) {
+            std::fs::write(&later, owner).unwrap();
+        }
+        reg.run(dry)
+    };
+    let result = apply_verbs::revert_bound_with(&r.ctx(T0 + 101.), &row9b_order(&v), &held, &NoFaults);
+    assert!(!armed.get(), "the commit called the registrar");
+    assert!(result.is_err(), "a stale confirmation is refused before the intent: {result:?}");
+    assert_eq!(snapshot(), before);
+    assert!(before.3.is_none());
+    assert_eq!(std::fs::read(&later).unwrap(), owner);
 }
 
 const T0: f64 = 1_800_000_000.0;
@@ -716,9 +1135,20 @@ fn an_update_inside_two_probations(r: &Rig) -> (String, String) {
 /// (사용 중) in `list`, and `cleanup` refuses its vault slots (a repair in use still depends on them);
 /// the one whose file the update wrote is superseded and its slots may go (as before HS1). Without
 /// HS1 both were superseded and both vaults were offered to `cleanup`.
+/// INT3 R10: `cleanup` asks the PRODUCT root which slots are still needed
+/// (`slots_needed_in_force` = `repairs_root()`), and this rig's ledger is a temporary folder. Left to
+/// the environment, that root was the machine's `~/.cys/local/repairs`, whose own `R-1` (a real
+/// repair, not in force) answered "none needed" and both slots of the rig's `R-1` went (red at
+/// v0.15.4 and v0.15.5, RELEASE_NOTES_0.15.5.md:130; run 1b). As k3 does: the env lock, and
+/// `CYS_LOCAL_DIR` at the rig, so the product root IS the rig's ledger, as in production (one root).
 #[test]
 fn an_update_that_kept_the_bytes_leaves_the_repair_in_force_with_its_vault() {
+    let _g = crate::governance::PACK_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let r = rig("hs1verbs");
+    let _env = cys::pack::EnvGuard::set("CYS_LOCAL_DIR", r.root.parent().unwrap());
+    assert_eq!(cys::repair::paths::repairs_root(), r.root);
     let (kept, wrote) = an_update_inside_two_probations(&r);
     let l = r.call(T0 + 61.0, &human(), "list", json!({})).unwrap();
     let state_of = |id: &str| l["repairs"].as_array().unwrap().iter().find(|s| s["repair"] == id).map(|s| s["state"].clone());
@@ -732,8 +1162,8 @@ fn an_update_that_kept_the_bytes_leaves_the_repair_in_force_with_its_vault() {
     for s in &slots {
         assert!(needed.iter().any(|n| n == &s.dir || s.dir.starts_with(n) || n.starts_with(&s.dir)), "{} not needed: {needed:?}", s.dir.display());
     }
-    // the verb removes nothing of it (in this rig the verb reads the product root for the needed
-    // slots, cannot, and refuses every slot — the refusal path of an in-force repair)
+    // the verb removes nothing of it (its product root is this rig's ledger, pinned above: the
+    // needed slots are every slot, and it refuses each — the refusal path of an in-force repair)
     match r.call(T0 + 62.0, &human(), "cleanup", json!({"repair": kept})) {
         Ok(c) => assert!(c["removed"].as_array().is_some_and(|a| a.is_empty()), "nothing of a repair in use is removed: {c}"),
         Err(e) => assert_eq!(e.code, "repair_precondition", "{}", e.message),

@@ -14,7 +14,10 @@ CLASSES (first match decides; nothing is split, nothing is rewritten):
   H harness   whole <task-notification> blocks, the compaction summary, the client's usage-limit reset prompt (whole text), local command echoes,
               housekeeping slash commands, the interrupted marker;
   K hand-down a first line "[CEO handdown ...]" - an ORDER from the head office (checked before D: the daemon types hand-downs);
-  D daemon    a match in the daemon's delivery ledger (text sha, digest part, label + preview) or a > 20 KB directive paste;
+              "[CEO 지시] ..." too, alone or as a part of a queue digest, but only when the delivery ledger shows that the daemon
+              typed it: without that record it is the owner's own line (O). A K row stays open, marked "origin not found";
+  D daemon    the hash of the whole text in the daemon's delivery ledger (a digest too, never by its parts), or a text that equals, as a
+              whole, a directive this pack ships. A directive's title or its size says nothing: in doubt it is the owner's;
   M machine   a first-line label of the machine vocabulary (LABEL_VOCAB - data, one list);
   S seat      a first-line label of the seat vocabulary or the arrow form "[a -> b]": relayed, logged, never the owner's;
   B bare      "계속", "ok", a number ...: logged, not an order;
@@ -35,6 +38,7 @@ subprocess time-outs). Never raises out of the hook path: exit 0 always there.
 import argparse
 import datetime
 import errno
+import glob
 import hashlib
 import json
 import os
@@ -59,7 +63,6 @@ SWEEP_READ_CAP = 4 * 1024 * 1024
 HEAD_BUDGET = 2000
 FIRST_LINE_CAP = 80
 LOG_FIRST_CAP = 160
-DIRECTIVE_MIN_BYTES = 20 * 1024
 LEDGER_WINDOW_S = 24 * 3600
 PREVIEW_WINDOW_S = 600
 SEEN_KEEP_S = 2 * 86400
@@ -79,8 +82,10 @@ PROMPT_DEADLINE_S = 2.0   # FIX 1 Y2: the whole UserPromptSubmit capture
 # One list, evaluated in order against the text INSIDE the first-line label "[...]". Every label seen in the 2026-11-22/23
 # window (84 distinct, P1 replay) and the 2026-11-24 heartbeat / snapshot / gc lines are cells of tests/test_open_orders.py.
 # A label outside this list stays the owner's (priority 1: no owner sentence lost).
+CEO_ORDER = r"^CEO 지시(?!\w)(?!\s*·\s*편성)"   # not the team tool's own line "[CEO 지시 · 편성 ...]" (javis_formation.py), as before
 LABEL_VOCAB = (
     (r"^CEO handdown\b", "K", "the head office's hand-down"),
+    (CEO_ORDER, "K", "the CEO's order"),
     (r"(?i)^(?:wakeup|heartbeat|schedule|snapshot|gc|cycle|cycle-[\w-]+|resume|restore|recover|alert|alert-[\w-]+|drain|drain-verify"
      r"|supervisor|cys-supervisor|overseer|cys-overseer|cys-hook|org-dispatch)(?:\s|$)", "M", "daemon / scheduler / supervisor machine line"),
     (r"(?i)^queue\.[\w.]+(?:\s|$)", "M", "queue notice"),
@@ -108,18 +113,20 @@ HARNESS_EXACT = {
     "Your claude.ai usage limit has reset. Continue the task you were working on when the limit was reached; "
     "do not repeat work that is already complete.": "usage-limit reset",
 }
+# 0156-ACKPING: how cys.rs asks a seat whether it still has its rules (fn reinject_ping_text). The WHOLE prompt, one or more times.
+ACK_PING = re.compile(r"(?:지침 각성 확인 핑: 너의 절대지침\(디렉티브\)이 컨텍스트에 살아있다면, 다음 두 토큰을 공백 없이 이어붙인 한 줄을 "
+                      r"plain으로 출력하라: 'DIRECTIVE-ACK-' 그리고 '[0-9]{4,13}'\s*)+")
 INTERRUPTED = re.compile(r"^\[Request interrupted by user(?: for tool use)?\]$")
 COMMAND = re.compile(r"<command-name>/([\w:.-]{1,80})</command-name>")
 HOUSEKEEPING = frozenset((
     "clear", "compact", "exit", "quit", "model", "resume", "cost", "context", "status", "help", "config", "login", "logout",
     "usage", "doctor", "memory", "permissions", "hooks", "agents", "mcp", "ide", "theme", "vim", "fast", "effort"))
-DIRECTIVE_HDR = re.compile(r"^#\s*(?:[A-Z]+\s+)*ABSOLUTE DIRECTIVE\b|^#\s*CEO \(master of master\)")
 BARE = re.compile(r"^(?:continue|cont|go|go on|proceed|yes|y|no|n|ok|okay|계속|계속해|계속해요|ㄱ|ㄱㄱ|응|네|넵|예"
                   r"|아니|아니오|아니요|ㅇ|ㅇㅇ|ㅇㅋ|오케이|\d{1,4})[.!~]*$", re.I)
 PASTE_TAG = re.compile(r"</?pasted_content[^>\n]*>")
 PASTE_BLOCK = re.compile(r"<pasted_content[^>\n]*>\n?(.*?)\n?</pasted_content[^>\n]*>", re.S)
 LABEL = re.compile(r"^\[([^\]\n]{1,120})\]")
-DIGEST_HDR = re.compile(r"^\[[^\]\n]*(?:다이제스트|digest)[^\]\n]*\]\s*$", re.I)
+DIGEST_HDR = re.compile(r"^\[[^\]\n]*(?:다이제스트|digest)[^\]\n]*\]", re.I)      # whatever follows it on the line
 DIGEST_PART = re.compile(r"^\[\d+/\d+\] ", re.M)
 
 
@@ -399,19 +406,30 @@ def _label_rule(text):
     return None, ""
 
 
+def _ceo_order(text):
+    """True when the text is the CEO's order line "[CEO 지시] ..." or a queue digest with such a part. WHO typed it is not decided
+    here: classify_ev asks the delivery ledger (CEO A5846: by source, never by the label alone)."""
+    first = first_line(text)
+    lines = [first]
+    if DIGEST_HDR.match(first):
+        parts = [ln.lstrip() for ln in PASTE_TAG.sub("\n", text).replace("\r", "\n").split("\n")]
+        lines += [DIGEST_PART.sub("", ln, count=1).lstrip() for ln in parts if DIGEST_PART.match(ln)]
+    return any(m and re.search(CEO_ORDER, m.group(1).strip()) for m in map(LABEL.match, lines))
+
+
 def _variants(s):
     return {s, s.strip(), s.rstrip("\n"), s + "\n"}
 
 
 class LedgerIndex(object):
-    """The daemon's delivery-ledger rows (sha256, parent, digest_parts[].sha256, preview) in a time window. Read-only.
-    Receipt and tombstone rows are not deliveries and are skipped."""
+    """The daemon's delivery-ledger rows (sha256, parent) in a time window, and `typed`: when it first typed to each seat ("" = to any). Read-only.
+    Receipt and tombstone rows are not deliveries and are skipped; a damaged row costs itself, never the batch."""
 
     def __init__(self, paths, t_min=None, t_max=None):
-        self.by_sha, self.previews, self.paths, self.rows = {}, [], list(paths or ()), 0
-        lo = (t_min - LEDGER_WINDOW_S) if t_min is not None else None
-        hi = (t_max + PREVIEW_WINDOW_S) if t_max is not None else None
-        ts_rx = re.compile(rb'"ts_epoch":\s*([0-9.]+)')
+        self.by_sha, self.typed, self.paths = {}, {}, list(paths or ())
+        lo = t_min - LEDGER_WINDOW_S if t_min is not None else float("-inf")
+        hi = t_max + PREVIEW_WINDOW_S if t_max is not None else float("inf")
+        ts_rx, seat_rx = re.compile(rb'"ts_epoch":\s*([0-9.]+)'), re.compile(rb'"surface":\s*"?(?:surface:)?(\w+)')
         for p in self.paths:
             try:
                 f = os.fdopen(_open_regular(p, os.O_RDONLY), "rb")      # Y2: a regular file only
@@ -420,39 +438,23 @@ class LedgerIndex(object):
             name = os.path.basename(p)
             with f:
                 for line in f:
-                    m = ts_rx.search(line)
-                    if m and lo is not None:
-                        try:
-                            te0 = float(m.group(1))
-                        except ValueError:
-                            te0 = None
-                        if te0 is not None and (te0 < lo or (hi is not None and te0 > hi)):
-                            continue
                     try:
+                        m, n = ts_rx.search(line), seat_rx.search(line)
+                        if m and n and self.typed.get(n.group(1).decode(), hi) <= float(m.group(1)) and not lo <= float(m.group(1)) <= hi:
+                            continue                                    # outside the window and not its seat's oldest: not worth a parse
                         r = json.loads(line)
-                    except ValueError:
+                        te = parse_stamp(r.get("ts_epoch")) or parse_stamp(r.get("ts"))
+                        if r.get("kind") in ("receipt", "tombstone"):
+                            continue
+                        for k in ("", norm_surface(r.get("surface"))):
+                            self.typed[k] = min(te, self.typed.get(k, te))
+                        if not lo <= te <= hi:
+                            continue
+                        for k in ("sha256", "parent"):
+                            if isinstance(r.get(k), str):
+                                self.by_sha.setdefault(r[k], []).append((te, norm_surface(r.get("surface")), name))
+                    except Exception:
                         continue
-                    if not isinstance(r, dict) or r.get("kind") in ("receipt", "tombstone"):
-                        continue
-                    te = r.get("ts_epoch")
-                    if not isinstance(te, (int, float)):
-                        te = parse_stamp(r.get("ts"))
-                    if te is None or (lo is not None and te < lo) or (hi is not None and te > hi):
-                        continue
-                    self.rows += 1
-                    surf = norm_surface(r.get("surface"))
-                    where = (te, surf, name)
-                    for k in ("sha256", "parent"):
-                        if isinstance(r.get(k), str):
-                            self.by_sha.setdefault(r[k], []).append(where)
-                    for dp in r.get("digest_parts") or []:
-                        if isinstance(dp, dict) and isinstance(dp.get("sha256"), str):
-                            self.by_sha.setdefault(dp["sha256"], []).append(where)
-                    pv = r.get("preview")
-                    if isinstance(pv, str):
-                        pv = norm_text(pv.replace("\x1b[200~", "").replace("\x1b[201~", ""))
-                        if len(pv) >= 12:
-                            self.previews.append((te, surf, name, pv))
 
     def sha_hit(self, s, ts, surface):
         surface = norm_surface(surface)
@@ -460,6 +462,9 @@ class LedgerIndex(object):
         dn = _delivery_normalize(s)                  # Y8: the daemon hashes NORMALISED text (delivery.rs normalize)
         if dn:
             keys.add(sha256_text(dn))
+            # the launcher's paste goes out inside the terminal's paste codes and the ledger's hash was taken with them; the owner of
+            # those forms is javis_mission too
+            keys.update(map(sha256_text, getattr(_sibling("javis_mission"), "_framed_candidates", lambda n: ())(dn)))
         for key in keys:
             for te, surf, name in self.by_sha.get(key, ()):
                 if ts is not None and not (ts - LEDGER_WINDOW_S <= te <= ts + PREVIEW_WINDOW_S):
@@ -469,58 +474,29 @@ class LedgerIndex(object):
                 return "%s row ts_epoch=%.3f surface=%s" % (name, te, surf or "?")
         return None
 
-    def preview_hit(self, s, ts, surface):
-        surface = norm_surface(surface)
-        ns = norm_text(s)
-        for te, surf, name, pv in self.previews:
-            if ts is not None and not (ts - PREVIEW_WINDOW_S <= te <= ts + 60):
-                continue
-            if surface and surf and surf != surface:
-                continue
-            if ns.startswith(pv[:64]):
-                return "%s preview ts_epoch=%.3f surface=%s" % (name, te, surf or "?")
-        return None
-
-
-def _seg_ledger(seg, idx, ts, surface):
-    hit = idx.sha_hit(seg, ts, surface)
-    if hit:
-        return "ledger-sha", hit
-    first = seg.lstrip("\n").split("\n", 1)[0]
-    if DIGEST_HDR.match(first.strip()):
-        starts = [m.start() for m in DIGEST_PART.finditer(seg)]
-        chunks = [first] + [seg[s:(starts[i + 1] if i + 1 < len(starts) else len(seg))] for i, s in enumerate(starts)]
-        for c in chunks + [DIGEST_PART.sub("", c, count=1) for c in chunks]:
-            hit = idx.sha_hit(c, ts, surface)
-            if hit:
-                return "ledger-digest-part", hit
-    if LABEL.match(seg.lstrip()):
-        hit = idx.preview_hit(seg.lstrip(), ts, surface)
-        if hit:
-            return "ledger-label-preview", hit
-    return None, None
-
 
 def _ledger_rule(text, idx, ts, surface):
     """(rule, evidence) when the daemon typed the WHOLE prompt (each pasted block and the text outside them), else (None, None)."""
-    rule, ev = _seg_ledger(text, idx, ts, surface)
-    if rule:
-        return rule, ev
+    hit = idx.sha_hit(text, ts, surface)
+    if hit:
+        return "ledger-sha", hit
     blocks = PASTE_BLOCK.findall(text)
     if not blocks:
         return None, None
     outside = PASTE_BLOCK.sub("", text).strip()
     segs = [b for b in blocks if b.strip()] + ([outside] if outside else [])
-    rules, evs = [], []
+    evs = []
     for seg in segs:
-        r, e = _seg_ledger(seg, idx, ts, surface)
-        if r is None:
+        hit = idx.sha_hit(seg, ts, surface)
+        if hit is None:
             if seg is outside and len(segs) > 1 and BARE.match(norm_text(outside)):
                 continue
             return None, None
-        rules.append(r)
-        evs.append(e)
-    return "+".join(sorted(set(rules))), "; ".join(evs)
+        evs.append(hit)
+    return ("ledger-sha", "; ".join(evs)) if evs else (None, None)
+
+
+_SHIPPED = {}                                            # pack folder -> sha256 of each directive text it ships
 
 
 def classify(text, idx=None, ts=None, surface=None):
@@ -554,17 +530,41 @@ def classify_ev(text, idx=None, ts=None, surface=None):
         if outside and not BARE.match(norm_text(outside)):
             basis = outside
     lc, lrule = _label_rule(basis)
-    if lc == "K":
+    ceo = _ceo_order(basis) or _ceo_order(t)          # a digest part inside a paste is outside the basis
+    if lc == "K" and not ceo:
         return "K", lrule, ""
-    if DIRECTIVE_HDR.match(PASTE_TAG.sub("", basis.strip()).lstrip()) and len(text.encode("utf-8", "surrogatepass")) > DIRECTIVE_MIN_BYTES:
-        return "D", "directive paste over %d bytes" % DIRECTIVE_MIN_BYTES, ""
+    # 0156-ORDERTITLE (CEO A7624): a directive is known by its WHOLE text, never by title or size - equal to one this pack ships (the
+    # untouched copy in .pristine, in a source tree the file itself; or the version of an update that still waits), or proven by the
+    # ledger below. A directive the user edited is his text.
+    home = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if home not in _SHIPPED:
+        at = glob.escape(home)
+        files = glob.glob(os.path.join(at, ".pristine", "directives", "*.md")) or glob.glob(os.path.join(at, "directives", "*.md"))
+        _SHIPPED[home] = set()
+        for p in files + glob.glob(os.path.join(at, "directives", "*.md.new")):
+            try:
+                with os.fdopen(_open_regular(p, os.O_RDONLY), "rb") as f:
+                    _SHIPPED[home].add(sha256_text(f.read().decode("utf-8").replace("\r\n", "\n").strip()))
+            except (OSError, ValueError):
+                continue                                 # unreadable: that text stays an order
+    blocks = PASTE_BLOCK.findall(t)
+    whole = (blocks[0] if len(blocks) == 1 and not PASTE_BLOCK.sub("", t).strip() else t).replace("\r\n", "\n").strip()
+    if whole and sha256_text(whole) in _SHIPPED[home]:
+        return "D", "a directive this pack ships, whole", ""
     if idx is not None:
         for cand in ((text, t) if t != text else (text,)):
             rule, ev = _ledger_rule(cand, idx, ts, surface)
             if rule:
-                return "D", rule, ev
-    if lc in ("M", "S"):
+                return ("K", "the CEO's order, typed by the daemon (%s)" % rule, ev) if ceo else ("D", rule, ev)
+    if ceo:
+        return "O", "labelled as the CEO's order, no delivery record: the owner's own line", ""
+    # 0156-LABELBLOCK: the daemon writes a line into its ledger before it types it. One that the ledger does not prove, at a seat the daemon
+    # had typed to by then, has something else in it: its label does not decide.
+    doubt = idx is not None and ts is not None and idx.typed.get(norm_surface(surface), float("inf")) <= ts
+    if lc in ("M", "S") and not doubt:
         return lc, lrule, ""
+    if ACK_PING.fullmatch(s):
+        return "M", "the program's question whether the seat has its rules, whole", ""
     if BARE.match(norm_text(s)):
         return "B", "bare acknowledgement", ""
     return "O", "owner order (whole verbatim text)", ""
@@ -673,10 +673,20 @@ def _read_bytes(path, offset=0, limit=None):
 
 
 def _append_line(path, obj):
+    """Append one JSON line; returns the line's bytes. R-50: a torn last line (a cut writer left no newline) is closed with a
+    newline first, so the new line stands on its own instead of merging into the damaged one (both were lost before); the
+    torn bytes stay in the file as a damaged line, the returned bytes are only the new line."""
     data = (json.dumps(obj, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8", "surrogatepass")
-    fd = _open_regular(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT)
+    fd = _open_regular(path, os.O_RDWR | os.O_APPEND | os.O_CREAT)
     try:
-        view = memoryview(data)
+        # the last byte, read on this same descriptor with lseek + read (portable: no os.pread on Windows Python);
+        # O_APPEND puts the write at the end whatever the read offset is
+        size = os.fstat(fd).st_size
+        torn = False
+        if size > 0:
+            os.lseek(fd, size - 1, os.SEEK_SET)
+            torn = os.read(fd, 1) != b"\n"
+        view = memoryview((b"\n" if torn else b"") + data)
         while view:
             n = os.write(fd, view)
             view = view[n:]
@@ -868,37 +878,74 @@ def _append_event(sd, ev):
 
 def verify_chain(pack):
     sd = store_dir(pack)
-    prev = GENESIS
-    n = 0
+    events_path = _events_path(sd)
+    head_path = _head_path(sd)
+
+    def read_optional(path, limit=None):
+        try:
+            return _read_bytes(path, limit=limit)[0]
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise OSError("%s unavailable: %s" % (os.path.basename(path), exc)) from exc
+
+    def events_changed(events):
+        # One extra byte detects growth without reading a newly enlarged ledger in full.
+        return read_optional(events_path, limit=len(events or b"") + 1) != events
+
+    def boundary_changed(events, head):
+        return events_changed(events) or read_optional(head_path) != head
+
+    retry = "ledger boundary changed during verify; retry"
     try:
-        raw_all = _read_bytes(_events_path(sd))[0]
-    except FileNotFoundError:
-        return True, "no events"
-    except NotRegular as e:
-        return False, str(e)
-    if True:
-        for raw in raw_all.split(b"\n"):
-            if True:
-                line = raw.rstrip(b"\n")
-                if not line:
-                    continue
-                n += 1
-                try:
-                    ev = json.loads(line)
-                except ValueError:
-                    return False, "event %d is not JSON" % n
-                if ev.get("prev") != prev:
-                    return False, "event %d does not follow event %d (chain broken)" % (n, n - 1)
-                prev = hashlib.sha256(line).hexdigest()
-    try:
-        head = _read_bytes(_head_path(sd))[0].decode("ascii", "replace").strip()
-    except FileNotFoundError:
-        head = None
-    except NotRegular as e:
-        return False, str(e)
-    if n and head != prev:
-        return False, "the last event does not match events.head (rewritten or cut)"
-    return True, "%d events, chain intact" % n
+        raw_all = read_optional(events_path)
+        if raw_all is None or not raw_all.strip(b"\n"):
+            raw_head = read_optional(head_path)
+            # The first append writes events.jsonl before publishing events.head.
+            if boundary_changed(raw_all, raw_head):
+                return False, retry
+            if raw_head is not None:
+                head = raw_head.strip()
+                if not re.fullmatch(rb"[0-9a-f]{64}", head):
+                    return False, "events.head unavailable: expected a SHA-256 digest"
+                if head != GENESIS.encode("ascii"):
+                    return False, "LOSS: events.head records history but events.jsonl has no events"
+            return True, "no events" if raw_all is None else "0 events, chain intact"
+        if not raw_all.endswith(b"\n"):
+            raw_head = read_optional(head_path)
+            if boundary_changed(raw_all, raw_head):
+                return False, retry
+            if raw_head is not None:
+                tail = raw_all[raw_all.rfind(b"\n") + 1:]
+                if raw_head.strip() == hashlib.sha256(tail).hexdigest().encode("ascii"):
+                    return False, "events.jsonl damaged: final record is missing terminating LF"
+            return False, ("events.jsonl unconfirmed: final record is missing terminating LF. "
+                           "Please retry after the writer finishes.")
+
+        prev = GENESIS
+        n = 0
+        for line in raw_all.split(b"\n"):
+            if not line:
+                continue
+            n += 1
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                return False, "event %d is not JSON" % n
+            if not isinstance(ev, dict):
+                return False, "event %d is not a JSON object" % n
+            if ev.get("prev") != prev:
+                return False, "event %d does not follow event %d (chain broken)" % (n, n - 1)
+            prev = hashlib.sha256(line).hexdigest()
+
+        raw_head = read_optional(head_path)
+        if raw_head is None or raw_head.decode("ascii", "replace").strip() != prev:
+            if boundary_changed(raw_all, raw_head):
+                return False, retry
+            return False, "the last event does not match events.head (rewritten or cut)"
+        return True, "%d events, chain intact" % n
+    except OSError as exc:
+        return False, str(exc)
 
 
 # ------------------------------------------------------------------------------------------------ state
@@ -959,7 +1006,7 @@ def orders(pack, problems=None):
             o["claim"] = {"by": ev.get("by"), "evidence": ev.get("evidence"), "ts": ev.get("ts")}
         elif k == "close":
             o["state"] = "deferred" if ev.get("close_kind") == "deferred" else "closed"
-            o["close"] = {x: ev.get(x) for x in ("close_kind", "by", "evidence", "artifact", "reason", "release", "dup_of", "ts")}
+            o["close"] = {x: ev.get(x) for x in ("close_kind", "by", "evidence", "artifact", "reason", "release", "dup_of", "ts", "missing", "missing_check")}
         elif k == "reopen":
             o["state"] = "open"
             o["claim"] = None
@@ -968,6 +1015,8 @@ def orders(pack, problems=None):
         o["received"] = len(o.pop("rids"))
         o["checklist"] = _checklist_counts(sd, oid)
         o["first_line"] = first_line(o.get("text", ""))
+        if o.get("cls") == "K":       # CEO A5846: open here until the origin is PROVEN (its row and the sender); nothing proves it yet
+            o["origin"] = "not found"
     return out
 
 
@@ -1488,6 +1537,13 @@ def _ingest_locked(pack, sd, budget, t_wall, now, ledger_paths, seats, status_fi
                                  "chars": len(text), "at": ts, "at_iso": iso_utc(ts), "door": rec.get("door"), "role": role,
                                  "surface": surface, "session_id": rec.get("session_id") or "", "rule": rule, "rid": rid,
                                  "lane": lane_name(pack)}
+                        if cls == "O" and idx is not None and LABEL.match(first_line(text)):
+                            # 0156-ORDERLINE: his words are the lines without which the ledger proves the rest (behind it, or up to 8 within)
+                            ln = text.split("\n")
+                            runs = [(i, len(ln)) for i in range(min(len(ln) - 1, 64), 0, -1)]
+                            runs += [(i, i + w) for w in range(1, 9) for i in range(1, len(ln) - w if len(ln) <= 64 and len(text) < 20000 else 0)]
+                            order["own_at"] = next((len("\n".join(ln[:i])) + 1 for i, j in runs
+                                                    if _ledger_rule("\n".join(ln[:i] + ln[j:]), idx, ts, surface)[0]), 0)
                         _write_atomic(opath, json.dumps(order, ensure_ascii=False, sort_keys=True).encode("utf-8", "surrogatepass"))
                         _append_event(sd, {"kind": "order", "oid": oid, "rid": rid, "ts": now, "cls": cls})
                         res["orders"] += 1
@@ -1670,6 +1726,29 @@ def claim(pack, oid, role, evidence, now=None):
     return _with_lock(pack, go)
 
 
+def _left_check(pack, o, role, evidence, artifact):
+    """0.15.6 row 10-II: the program (`cys refusals done`) judges whether the report names what the record says was left.
+    -> (refusal text or None, [what was left], why it did not run or None). Not run = closed as before, and the record says so."""
+    try:
+        said = [ln.strip() for ln in _read_bytes(checklist_path(pack, o["oid"]))[0].decode("utf-8", "replace").splitlines()
+                if (_TASK_LINE.match(ln) or [" ", " "])[1] in "xX"]
+        said += [evidence, (o.get("claim") or {}).get("evidence") or ""]
+        cys = os.environ.get("CYS_BIN") or shutil.which("cys")
+        if not cys:
+            return None, [], "not run: no cys binary on PATH"
+        ask = {"oid": o["oid"], "by": role, "said": said, "artifact": os.path.abspath(artifact)}
+        p = subprocess.run([cys, "refusals", "done"], input=json.dumps(ask).encode("utf-8"), capture_output=True,
+                           timeout=STATUS_TIMEOUT_S, env=dict(os.environ, CYS_PACK_DIR=str(pack)))
+        ans = json.loads(p.stdout.decode("utf-8", "replace"))
+        if p.returncode == 1 and ans["ok"] is False:
+            return str(ans["say"]), [], None
+        if p.returncode == 0 and ans["ok"] is True:
+            return None, [str(x) for x in ans["left"]], "not judged: %s" % ans["not_judged"] if ans.get("not_judged") else None
+        return None, [], "not run: cys refusals done rc %d" % p.returncode
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as e:
+        return None, [], "not run: %s" % type(e).__name__
+
+
 def close(pack, oid, role, kind, evidence=None, artifact=None, reason=None, release=None, dup_of=None, now=None):
     t = time.time() if now is None else float(now)
 
@@ -1703,6 +1782,13 @@ def close(pack, oid, role, kind, evidence=None, artifact=None, reason=None, rele
             if not evidence or len(evidence.strip()) < MIN_EVIDENCE:
                 return False, "done needs evidence of at least %d characters" % MIN_EVIDENCE
             ev.update(artifact=os.path.abspath(artifact), evidence=evidence.strip())
+            no, left, why = _left_check(pack, o, role, evidence.strip(), artifact)
+            if no:
+                return False, no
+            if left:
+                ev["missing"] = left
+            if why:
+                ev["missing_check"] = why
         elif kind == "answered":
             if not evidence or len(evidence.strip()) < MIN_EVIDENCE:
                 return False, "answered needs evidence of at least %d characters (where the answer is)" % MIN_EVIDENCE
@@ -1720,7 +1806,11 @@ def close(pack, oid, role, kind, evidence=None, artifact=None, reason=None, rele
                 return False, "duplicate-of needs another existing order (%s not found)" % (dup_of,)
             ev["dup_of"] = dup_of
         _append_event(sd, ev)
-        return True, "%s %s" % (oid, "deferred" if kind == "deferred" else "closed (%s)" % kind)
+        said = "".join("\n  - " + x for x in ev.get("missing", []))
+        blind = ev.get("missing_check") or ""
+        return True, "%s %s%s" % (oid, "deferred" if kind == "deferred" else "closed (%s)" % kind,
+                                  ("\n최종 보고에 「하지 못한 것」으로 그대로 적으세요:" + said if said else "")
+                                  + ("\n" + blind[len("not judged: "):] if blind.startswith("not judged: ") else ""))
     return _with_lock(pack, go)
 
 
@@ -1756,8 +1846,14 @@ def _view(allo, role):
 
 
 def _disp_first(o):
-    """An order's first line as every view prints it (T1): from the whole text masked in context."""
-    return seat_first_line(o["text"] if isinstance(o.get("text"), str) else (o.get("first_line") or ""))
+    """An order's first line as every view prints it (T1): from the whole text masked in context. Behind machine text it is the first
+    line of the owner's own words (own_at); where that place is not known, the first line and how many follow."""
+    text = o["text"] if isinstance(o.get("text"), str) else (o.get("first_line") or "")
+    line = _clean(first_line(_render(text, o.get("own_at") or 0, len(text), secret_spans(text))))
+    more = sum(1 for x in PASTE_TAG.sub("\n", text).split("\n") if x.strip()) - 1
+    if more < 1 or o.get("own_at") or o.get("cls") != "O" or label_class(text) not in ("M", "S"):
+        return line
+    return "%s (+ %d line%s)" % (_cut(line, FIRST_LINE_CAP - 16), more, "s"[:more > 1])
 
 
 def _order_line(o, now, full=False):
@@ -1765,8 +1861,9 @@ def _order_line(o, now, full=False):
     ckt = "checklist %d/%d" % ck if ck else "no checklist"
     again = " x%d" % o["received"] if o.get("received", 1) > 1 else ""
     fl = _disp_first(o)
-    return "%s %s %s %s %s%s | %s" % (_STATE_WORD[o["state"]], o["oid"], o.get("role") or "seat?", _age(o["at"], now), ckt,
-                                      again, fl if full else _cut(fl, FIRST_LINE_CAP))
+    origin = ", origin %s" % o["origin"] if o.get("origin") else ""
+    return "%s %s %s %s %s%s%s | %s" % (_STATE_WORD[o["state"]], o["oid"], o.get("role") or "seat?", _age(o["at"], now), ckt,
+                                        again, origin, fl if full else _cut(fl, FIRST_LINE_CAP))
 
 
 def start_text(pack, role, now=None):
@@ -1800,7 +1897,9 @@ def start_text(pack, role, now=None):
     lines = [head]
     used = len(head) + 1
     shown = 0
-    reserve = 120
+    # the room kept for the '+N more' line is that line's own length (it names the tool by its path, so a fixed number breaks the
+    # budget once the pack path is long); len(listed) is the largest N it can carry
+    reserve = len("+%d more - full list: %s open" % (len(listed), cmd)) + 1
     for o in listed:
         ln = _order_line(o, now)
         if used + len(ln) + 1 > HEAD_BUDGET - reserve:
@@ -2029,7 +2128,9 @@ def main(argv=None):
     r.add_argument("--reason", required=True)
     k = sub.add_parser("check", help="ruling Q2: every open order has a checklist naming each section (rc 1 when not)")
     k.add_argument("oids", nargs="*")
-    sub.add_parser("verify", help="the event chain")
+    sub.add_parser("verify", help="check the event chain without writing",
+                   description="Check the event chain without writing. A head mismatch can persist across both "
+                               "samples if an append is waiting to publish its head. Retry after the writer finishes.")
     a = p.parse_args(argv)
     pack = a.pack or default_pack()
     if a.cmd == "capture":

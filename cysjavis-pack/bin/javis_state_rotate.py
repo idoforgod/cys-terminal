@@ -18,7 +18,7 @@
 ## 무엇을 남기는가 (규율 12)
 **제목 존치 · 본문 삭제**: 머리말 선언 줄(`<!-- javis:todo ... -->`)·마크다운 제목(`#`)·체크박스 줄은
 남기고, 그 밖의 본문 줄을 **위에서부터**(오래된 것부터) 버린다. 체크박스를 지우지 않으므로 진행% 집계가
-흔들리지 않는다.
+흔들리지 않는다. 복원 카드(시작 표지~끝 표지)는 본문까지 통째로 남긴다.
 
 사용:
     javis_state_rotate.py <파일> [--target-bytes N] [--archive-dir D] [--dry-run] [--self-test]
@@ -48,6 +48,15 @@ def plan_keep(text, target):
     """남길 텍스트(순수 함수) — 제목·선언·체크박스는 보존, 본문은 오래된 것부터 버린다."""
     lines = text.splitlines(keepends=True)
     keep_flags = [any(l.lstrip().startswith(p) for p in KEEP_PREFIXES) for l in lines]
+    # ★0156-ROSTER(B-165): 복원 카드는 맨 위에 서므로 '오래된 것부터' 가 카드 본문을 먼저 버렸다(제목만 남음).
+    #   시작 표지부터 끝 표지까지는 통째로 남긴다. 바로 다음 카드 표지가 끝 표지가 아니면 깨진 카드다 —
+    #   보통 글로 본다(끝을 모르는 블록이 파일 전체를 붙잡지 않는다 · javis_restore_card 의 쓰는 쪽과 같은 규칙).
+    marks = [i for i, l in enumerate(lines) if l.strip().startswith("<!-- restore-card v1 ")]
+    for a, b in zip(marks, marks[1:]):
+        if (lines[a].strip().startswith("<!-- restore-card v1 begin saved=")
+                and lines[b].strip() == "<!-- restore-card v1 end -->"):
+            keep_flags[a:b + 1] = [True] * (b + 1 - a)
+            break
     out = list(lines)
     for i, l in enumerate(lines):
         if len("".join(x for x in out if x is not None).encode("utf-8")) <= target:

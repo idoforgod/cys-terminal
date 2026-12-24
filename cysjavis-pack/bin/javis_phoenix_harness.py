@@ -50,6 +50,7 @@ import signal
 import socket as _socket
 import subprocess
 import sys
+import tempfile
 sys.dont_write_bytecode = True  # SEAL-1 층4: 호출자 env 와 무관하게 형제 import 의 __pycache__ 기록 차단(D-pyc 2026-09-21)
 import time
 
@@ -464,8 +465,32 @@ def guard_isolation():
 
 
 
+_daemon_homes = {}
+
+
 def _daemon_env():
+    # A5660: socket/state overrides do not redirect the daemon's startup pack install.
+    # Keep one private home across restarts of this harness, never one inherited from the caller.
+    _harness_paths()
+    root = os.path.realpath(HARN_DIR)
+    os.makedirs(root, mode=0o700, exist_ok=True)
+    if root not in _daemon_homes:
+        _daemon_homes[root] = tempfile.mkdtemp(prefix="home-", dir=root)
+    home = _daemon_homes[root]
     env = dict(os.environ)
+    for key in ("JAVIS_PACK_DIR", "AITERM_PACK_DIR", "AITERM_JARVIS_DIR", "CYS_LANE_REDIRECT", "CYS_LANE_REDIRECTED"):
+        env.pop(key, None)
+    for key, suffix in (("HOME", ""), ("CYS_PACK_DIR", ".cys/pack"),
+                        ("CYS_LOCAL_DIR", ".cys/local"), ("CYS_CONFIG_DIR", ".cys/config"),
+                        ("CYS_PACK_CAPTURES_DIR", ".cys/pack-captures"), ("TMPDIR", "tmp"),
+                        ("XDG_CONFIG_HOME", ".config"), ("XDG_STATE_HOME", ".local/state"),
+                        ("XDG_DATA_HOME", ".local/share"), ("XDG_CACHE_HOME", ".cache")):
+        path = os.path.normpath(os.path.join(home, suffix))
+        if os.path.realpath(path) != path or not _inside(path, root):
+            raise _HarnessError("aliased harness " + key)
+        os.makedirs(path, mode=0o700, exist_ok=True)
+        env[key] = path
+    env["USERPROFILE"] = env["ZDOTDIR"] = home
     env["CYS_SOCKET"] = HARN_SOCK       # ← 데몬 bind 경로 오버라이드(실측 확정)
     # ★CYS_STATE_DIR 필수(2026-09-04 실사고 수리). 소켓만 격리하면 원장·표식은 격리되지 않는다:
     #   데몬의 레인 판정(`socket_is_base`)은 **basename 만** 보므로 `state-harness/cys.sock` 도
@@ -492,7 +517,7 @@ def cys(*args, timeout=20, socket=True):
     if socket:
         cmd += ["--socket", HARN_SOCK]
     cmd += list(args)
-    env = dict(os.environ)
+    env = _daemon_env() if socket else dict(os.environ)
     for k in ("AITERM_SOCKET",):  # 클라이언트가 실수로 라이브로 새지 않게
         env.pop(k, None)
     try:
@@ -625,8 +650,11 @@ def _annihilate():
 def start_daemon(wait=12.0):
     """격리 cysd를 자기 프로세스 그룹 리더로 기동하고 ping OK까지 대기."""
     global _tracked_daemon
-    _harness_paths()  # refuse an aliased/live scratch path before any spawn or write
+    _endpoint, token = _harness_paths()  # refuse an aliased/live scratch path before any spawn or write
     os.makedirs(HARN_DIR, exist_ok=True)
+    os.makedirs(os.path.dirname(token), exist_ok=True)
+    with open(os.path.join(os.path.dirname(token), "any-app"), "w"):
+        pass    # CEO A5990: this scratch daemon takes its token from us, not only from the app (cys::app_only)
     lf = open(DAEMON_LOG, "ab")
     _tracked_daemon = subprocess.Popen(
         [CYSD], env=_daemon_env(), stdout=lf, stderr=lf,

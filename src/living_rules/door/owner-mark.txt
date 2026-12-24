@@ -1,0 +1,12 @@
+# R5 owner's mark. Its first line that starts with O- is one of:
+# (a) O-<id>.<item> - an item the owner TYPED in the base ledger whose text holds, as one word, the first 12 hex characters of the sha256 of drops.tsv (any case);
+# (b) O-<id>.<item> delegation base, or O-<id> delegation dept-<n> - an order the owner TYPED (in the base ledger, or in that lane's open-orders ledger) after
+#     drops.tsv was written, by which he handed the confirmation to the head, together with the head's line below naming that order and the whole sha256.
+# Only the owner can make such an order; the release gate asks the ledger's own tool. A head or CEO entry alone is no mark. No O- line = no mark = red.
+# The truth, 2026-12-20 PST (head 712, ruling TO-719-MARKDELEG-712.txt): under the order the owner typed at 2026-12-21T03:03:27Z (947ba2f377, dept-5 ledger),
+# which handed his two R5 confirmations to the head, head 712 confirmed the drop list 4db8ede70c3e.
+# The truth, 2026-12-23 PST (head 745): since then ONE row changed (6ceac72e0, which button restarts what; reason "same" before and after). The owner typed the
+# order below at 2026-12-23T18:03:53Z, after that change: his final yes for the release is given by the head's judgement. Under it head 745 confirms today's list.
+# Not the owner's typing of the sum, and he was not shown the list row by row.
+O-20261223T180353Z-16b77d4f3c delegation dept-5
+confirmed by head 745 under O-20261223T180353Z-16b77d4f3c: drops.tsv sha256 74653b6f9a95cd28311d80facd4d87decb1b30c9bd2d0722c0923643270bc7e4 (2026-12-23 PST)

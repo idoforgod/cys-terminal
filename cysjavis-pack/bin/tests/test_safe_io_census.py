@@ -450,7 +450,10 @@ def scan(root, scope, units=None, stats=None):
 
 
 # RULING-SAFEIO-FIX1-CLOSE item 2(c): javis_safe_io reads with NO owned_dir. owned_dir's positional index per call.
-READ_CALLS = {"read_regular": 3, "read_regular_supervised": 3, "open_regular": 2, "connect_sqlite_ro": 2}
+READ_CALLS = {
+    "read_regular": 3, "read_regular_supervised": 3, "open_regular": 2, "connect_sqlite_ro": 2,
+    "read_regular_snapshot": None, "read_feed_snapshot": None,
+}
 
 
 def _read_calls(tree):
@@ -468,7 +471,8 @@ def _read_calls(tree):
                 name = f.attr if isinstance(f, ast.Attribute) else f.id if isinstance(f, ast.Name) else None
                 if name in READ_CALLS:
                     kws = [k.arg for k in ch.keywords]
-                    owned = ("owned_dir" in kws or None in kws or len(ch.args) > READ_CALLS[name]
+                    index = READ_CALLS[name]
+                    owned = ("owned_dir" in kws or None in kws or (index is not None and len(ch.args) > index)
                              or any(isinstance(a, ast.Starred) for a in ch.args))
                     out.append((".".join(path) or TOP, name, ch.lineno, owned))
             walk(ch, path)
@@ -546,9 +550,9 @@ def check(root, units=None, scope=None, stats=None):
     for key, r in rows_rl.items():
         if key[0] in rscanned and key not in rootless and (units is None or r.get("unit") in units):
             fails.append(failure("read-stale", key, []))
-    for r in scope.get("conditional_roots", []):  # reads whose owned_dir can be None: the row must still name one
+    for r in scope.get("conditional_roots", []) + scope.get("required_roots", []):
         key = (r["file"], r["func"], r["call"])
-        if not str(r.get("none_when", "")).strip():
+        if not str(r.get("none_when") or r.get("reason", "")).strip():
             fails.append(failure("read-no-reason", key, []))
         if key[0] in rscanned and key not in owned and (units is None or r.get("unit") in units):
             fails.append(failure("read-stale", key, []))
@@ -778,6 +782,31 @@ class CensusControls(unittest.TestCase):
                      "    return javis_safe_io.read_regular(p, 10)\n", "javis_safe_io.read_regular(p, 10)\n")
         added = sorted(set(render(f) for f in check(self.tmp, None, self.scope)) - before)
         self.assertEqual(["READ-UNLISTED %s _census_probe_rootless L%d read_regular" % (rel, line)], added)
+        feed_line = plant(os.path.join(self.tmp, rel), "", "\n\ndef _census_probe_feed(p):\n"
+                          "    javis_safe_io.read_feed_snapshot(p, 10, accept_complete_eof=True, owned_dir=ROOT_P)\n"
+                          "    return javis_safe_io.read_feed_snapshot(p, 10, accept_complete_eof=True)\n",
+                          "javis_safe_io.read_feed_snapshot(p, 10, accept_complete_eof=True)\n")
+        after = {render(f) for f in check(self.tmp, None, self.scope)}
+        self.assertEqual(["READ-UNLISTED %s _census_probe_feed L%d read_feed_snapshot" % (rel, feed_line)],
+                         sorted(after - before - set(added)))
+
+    def test_feed_root_pin_rejects_the_previous_optional_reader(self):
+        rel = "cysjavis-pack/bin/javis_cycle_verifier.py"
+        scope_units = ["s1-restore"]
+        before = {render(f) for f in check(self.tmp, scope_units, self.scope)}
+        expected = "READ-STALE %s read_feed_records L- read_feed_snapshot" % rel
+        self.assertNotIn(expected, before)
+        stable = '''    return javis_safe_io.read_feed_snapshot(
+        path, FEED_READ_CAP, accept_complete_eof=True,
+        owned_dir=_safeio_owned_root(path, state_socket_dir()) or os.path.dirname(os.path.abspath(path)),
+    )'''
+        reverted = '''    return javis_safe_io.read_regular(
+        path, FEED_READ_CAP, owned_dir=_safeio_owned_root(path, state_socket_dir())
+    )'''
+        plant(os.path.join(self.tmp, rel), stable, reverted,
+              "path, FEED_READ_CAP, owned_dir=_safeio_owned_root(path, state_socket_dir())")
+        after = {render(f) for f in check(self.tmp, scope_units, self.scope)}
+        self.assertEqual([expected], sorted(after - before))
 
     def test_i_rows_are_exact(self):
         """A removed rootless_reads row fails READ-UNLISTED, a row naming no rootless call fails READ-STALE, a row

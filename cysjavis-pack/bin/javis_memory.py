@@ -63,6 +63,7 @@ VALID_OUTCOMES = ("success", "failure", "neutral")  # ⑥ V사례 — feedback�
 BLOAT_BYTES = 6144  # 단일 사실 메모리 비대 임계 — 초과 시 분할 후보(health·audit가 리포트만)
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 INDEX_FILE = "MEMORY.md"
+START_CAP = 16384   # bytes of MEMORY.md the start hook injects - mirrors hooks/session-start.sh M_CAP=16384
 INDEX_LINK_RE = re.compile(r"\]\(([^)\s]+\.md)\)")
 HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
 FENCED_CODE_RE = re.compile(r"```.*?```", re.S)
@@ -256,6 +257,16 @@ def cmd_add(mdir, args):
             new_index = existing_index
             if new_index and not new_index.endswith("\n"):
                 new_index += "\n"
+            # The start hook injects only the first START_CAP bytes of MEMORY.md. If the full line would
+            # push the index past it, write a name-only line (the note file keeps the full description; `update` can put
+            # the hook back) and warn with the room left. Existing lines are never cut.
+            cap_warn = None
+            full_len = len((new_index + index_line).encode("utf-8"))
+            if full_len > START_CAP:
+                short_line = "- [%s](%s) — \n" % (args.name, fname)   # trailing space: `update` then writes "— desc"
+                short_len = len((new_index + short_line).encode("utf-8"))
+                cap_warn = (full_len, short_len)
+                index_line = short_line
             new_index += index_line
             try:
                 _write_text_atomic(index_path, new_index)
@@ -268,6 +279,16 @@ def cmd_add(mdir, args):
     except TimeoutError as e:
         return fail(3, str(e))
 
+    if cap_warn:
+        full_len, short_len = cap_warn
+        if short_len <= START_CAP:
+            print("⚠ MEMORY.md start cap: the full index line would make the index %d B > %d B (the start hook injects only "
+                  "the first %d B); wrote a name-only line instead - %s keeps the full description. Room left: %d B."
+                  % (full_len, START_CAP, START_CAP, fname, START_CAP - short_len), file=sys.stderr)
+        else:
+            print("⚠ MEMORY.md start cap: the index is %d B > %d B even with a name-only line - at start this line may be "
+                  "cut short or left out (the start hook injects only the first %d B; no line was cut here). Room left: 0 B; "
+                  "%s keeps the full description." % (short_len, START_CAP, START_CAP, fname), file=sys.stderr)
     print("distill-check(비차단): ①구글 5분 검색으로 얻을 수 있는 내용이면 저장 불요 "
           "②이 시스템 특정적인가 ③진짜 시행착오의 산물인가 — 아니면 삭제를 고려하라(W2-4)",
           file=sys.stderr)

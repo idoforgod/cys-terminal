@@ -37,6 +37,32 @@ def t_session_reuse_same_key():
     print(f"  ✓ session reuse (same key→same, diff impersonate→new): {p.stats()}")
 
 
+def t_certificate_list_certifi_unless_the_user_named_one():
+    """R07: on macOS the system's list may lack a signer that certifi's list has. The user's own list wins; elsewhere the
+    system's list stays, a company may have put its certificate there. Checking is never off."""
+    from unittest import mock
+    try:
+        import certifi
+        from curl_cffi import requests as cffi_requests
+    except ImportError:
+        print("  ⚠ curl_cffi unavailable — skipped certificate list check")
+        return
+    names = ("SSL_CERT_FILE", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE")
+    clean = {k: v for k, v in os.environ.items() if k not in names}
+    cases = [("darwin", {}, certifi, certifi.where())]                          # macOS: certifi's list
+    cases += [("darwin", {name: __file__}, certifi, True) for name in names]    # the user named a list
+    cases += [("darwin", {}, None, True)]                                       # no certifi: as before
+    cases += [(other, {}, certifi, True) for other in ("linux", "win32")]       # the system's list stays
+    for platform, named, module, want in cases:
+        made = []
+        with mock.patch.dict(os.environ, dict(clean, **named), clear=True), mock.patch.object(sys, "platform", platform), \
+                mock.patch.dict(sys.modules, {"certifi": module}), \
+                mock.patch.object(cffi_requests, "Session", side_effect=lambda **k: made.append(k)):
+            SessionPool().get("www.x.com", "chrome")
+        assert made[0].get("verify", "nothing named") == want, (platform, named, module, made)
+    print(f"  ✓ certificate list: {len(cases)} cases, macOS only, the user's list wins, never off")
+
+
 def t_inject_cookies_then_present():
     p = SessionPool()
     ok = p.inject_cookies("www.x.com", "chrome",
@@ -171,6 +197,7 @@ def t_fetch_many_reuses_pool_online():
 ALL = [
     ("host_and_root_helpers", t_host_and_root_helpers),
     ("session_reuse_same_key", t_session_reuse_same_key),
+    ("certificate_list", t_certificate_list_certifi_unless_the_user_named_one),
     ("inject_cookies_then_present", t_inject_cookies_then_present),
     ("cred_roundtrip_adversarial", t_cred_roundtrip_adversarial),
     ("parse_envelope_json", t_parse_envelope_json),

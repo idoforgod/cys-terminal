@@ -267,6 +267,10 @@ jobs:
                       "0.15.2 AUTOCONT ruling C (INTEG-CIROWS3): the Rust client-autocont table must equal the python dict on Windows too - the only Windows run of it.",
                   "--lib mission_gate::tests::mission_extract_matches_python_corpus":
                       "0.15.2 AUTOCONT (INTEG-CIROWS3): the Rust mission extractor against the python corpus - the only Windows run of it.",
+                  "--bin cys a4578_red_tests::a4578_s1_m1_5_windows_reconnect_refuses_a_pane_injected_with_another_folder":
+                      "A4578 S1 R10: the Windows in-seat reconnect refuses a pane injected with another login folder - cfg(windows), the only run of it anywhere.",
+                  "--bin cys a4578_red_tests::a4578_s6_b3_windows_codex_tool_child_carries_the_lane_binding":
+                      "A4578 S6 B3-2: the codex tool child carries the lane binding on Windows - cfg(windows), the only run of it anywhere.",
               },
           }
 
@@ -493,6 +497,21 @@ jobs:
                   "pack-release entry would only repeat the same verdict on the same SHA.",
               ),
           }
+          # C-S9-1 (0.15.6): 34 suites of 0.15.6 that no lane ran. One step of the macOS job runs them (by name, both folders).
+          ALLOWED.update({n: ({"ci-branch"}, "0.15.6 suites (C-S9-1), one step of the macOS job. They rest on macOS (launchd lanes, codesign, "
+                              "ps and path forms) or read the release tools and workflows, which are not shipped. ci-branch is the gate before a "
+                              "tag: pre-tag-ci-check.py requires a successful ci-branch run at the tag SHA, so a release or pack-release entry "
+                              "would only repeat the same verdict on the same SHA.") for n in (
+              "test_a4578_a5", "test_a4578_a5_cys_dept", "test_a4578_a5_f_launch", "test_a4578_a5_p5_remove",
+              "test_a4578_m1_red", "test_a4578_s0_red", "test_a4578_s2", "test_a4578_s2b", "test_a4578_s9_r1",
+              "test_a4578_s9_r2", "test_a4578_s9_red", "test_binary_release_entry", "test_bound_release_promotion",
+              "test_copy_drift_pre_tag", "test_download_page_v2", "test_homepage_kit", "test_homepage_kit_forward",
+              "test_homepage_kit_guarded", "test_homepage_kit_peer", "test_homepage_kit_receipt",
+              "test_javis_redirect_census", "test_p10_feed_readers", "test_p16b_boot_ab", "test_p16b_fix_pass",
+              "test_p7_recall", "test_p7_recall_eval", "test_promotion_sidecars", "test_release_input_pins",
+              "test_release_writer_lock", "test_rotate_refusal_guidance", "test_s6_census_tools",
+              "test_saved_v2_replay_gate", "test_u9_english_frames", "test_u9_task_frame_en",
+          )})
           # (2026-08-12 편입 완료: test_bootstrap_chain 을 3레인 전부에 배선 — 위계 폴백의 유일
           #  회귀 핀 세트가 CI 0회 실행이던 격차를 봉합. ALLOWED 예외도 함께 제거 — 대칭이 정본.)
 
@@ -1200,7 +1219,7 @@ jobs:
                    test_dept_create_progress \
                    test_capgate_surrogate_deny test_hud_bridge_0144_bootjs \
                    test_evalbox test_step_odds test_brief_lint_materials test_inject_budget test_smart_work_skill \
-                   test_javis_taskgraph test_mgrloop test_javis_review_send test_restore_card test_overseer test_context_invariants test_open_orders test_u2_owner_orders test_javis_home test_safeio_s1_restore test_safeio_s1_taskgraph \
+                   test_javis_taskgraph test_mgrloop test_javis_review_send test_restore_card test_overseer test_overseer_r36 test_context_invariants test_open_orders test_u2_owner_orders test_javis_home test_safeio_s1_restore test_safeio_s1_taskgraph \
                    test_rules_13b_placed test_rules_13c_hooks test_rules_13c_pins test_rules_13c_release test_inject_context_size test_mission_harness_filter \
                    test_hud_bridge_0144_specimen test_hud_bridge_0144_unit test_intake_exit_contract test_mission_anomaly_emit test_resource_gate_bg_class test_computer_use_audit; do
             f="cysjavis-pack/bin/tests/$t.py"
@@ -1401,6 +1420,35 @@ jobs:
             [ $r -eq 0 ] || { echo "::error::$t rc=$r (D3 수용 검체 회귀)"; rc=$r; }
           done
           exit $rc
+
+      # C-S9-1 (0.15.6): the suites of 0.15.6 that no lane ran (scripts/lane-parity-rehearsal.sh, part 3, named 37; the three others need
+      #   the pinned parser wheels and are listed there with that reason). All run, then one verdict.
+      - name: Suites of 0.15.6 (pack and release tools, macOS)
+        shell: bash
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          ran=0; failed=0
+          for t in test_a4578_a5 test_a4578_a5_cys_dept test_a4578_a5_f_launch test_a4578_a5_p5_remove \
+                   test_a4578_m1_red test_a4578_s0_red test_a4578_s2 test_a4578_s2b test_a4578_s9_r1 test_a4578_s9_r2 \
+                   test_a4578_s9_red test_binary_release_entry test_bound_release_promotion test_copy_drift_pre_tag \
+                   test_download_page_v2 test_homepage_kit test_homepage_kit_forward test_homepage_kit_guarded \
+                   test_homepage_kit_peer test_homepage_kit_receipt test_javis_redirect_census test_p10_feed_readers \
+                   test_p16b_boot_ab test_p16b_fix_pass test_p7_recall test_p7_recall_eval test_promotion_sidecars \
+                   test_release_input_pins test_release_writer_lock test_rotate_refusal_guidance test_s6_census_tools \
+                   test_saved_v2_replay_gate test_u9_english_frames test_u9_task_frame_en; do
+            f="cysjavis-pack/bin/tests/$t.py"; [ -f "$f" ] || f="scripts/tests/$t.py"
+            [ -f "$f" ] || { echo "::error::$t: no such file"; failed=$((failed+1)); continue; }
+            echo "== $t =="
+            rc=0
+            env -u CYS_SOCKET -u CYS_GATE_LANE_SOCKET -u CYS_SOUL -u CYS_ROLE HOME="$(mktemp -d)" CYS_PACK_DIR="$(mktemp -d)" CYS_STATE_DIR="$(mktemp -d)" \
+                JAVIS_ROOT="$(mktemp -d)" python3 -B "$f" > "$RUNNER_TEMP/s9-$t.log" 2>&1 || rc=$?
+            ran=$((ran+1))
+            tail -3 "$RUNNER_TEMP/s9-$t.log"
+            [ "$rc" -eq 0 ] || { tail -60 "$RUNNER_TEMP/s9-$t.log"; echo "::error::$t rc=$rc"; failed=$((failed+1)); }
+          done
+          echo "suites of 0.15.6: ran=$ran failed=$failed"
+          [ "$failed" -eq 0 ] && [ "$ran" -eq 34 ]
 
       - name: verify_win_crt 게이트 도구 밀폐 스위트 (macOS)
         shell: bash
@@ -1854,22 +1902,22 @@ jobs:
                 src-tauri/resources/pack.tar.gz src-tauri/resources/pack-manifest.json
           CYS_PACK_DIR="$(mktemp -d)" cargo test -p cys-app --bins -- --test-threads=1
 
-      # D5 allows only the approved 0.15.6 row 6 installer hook at this exact blob.
-      # The historic v0.14.56 hook blob was 6493613dad28e71c9c4dcd1a5bc38c5734e2abc3.
-      # Check both the canonical blob and the CRLF bytes makensis reads. The Windows bundle config stays pinned to v0.14.56.
-      - name: Windows installer hook identity (0.15.6 row 6 · D5 · macOS)
+      # D5 checks the 0.15.6 row 6 PATH hook plus A5248 real-uninstall task cleanup.
+      # A5248 requires a real-template CI compile and a Windows run. CEO A5457 approved these combined pins after independent verification.
+      # Check both the Git blob and CRLF checkout. Windows bundle config stays at v0.14.56.
+      - name: Windows installer hook identity (0.15.6 row 6 + A5248 · D5 · macOS)
         shell: bash
         run: |
           set -euo pipefail
-          want_nsh=3ee67a878df464ecccd9d2ea9a2427bfd364b9d7
+          want_nsh=74dbc2cf150082eb2bf65ea5001b21c427098ca2
           want_win=3ba81752b26ee9ba34eb8e757efb0dd6dd070d5fd5d49ec516f2ce0101ec1953
-          want_nsh_tree=b9b0c9697f0fad4838b0af390604e9d55388b1f835080ea3495d2fe99a7f798c
+          want_nsh_tree=1371e79f158b74f2e7f6a2af8e85523d324175c605d49b9a076eb597a2f9160f
           got_nsh="$(git rev-parse HEAD:src-tauri/nsis-hooks.nsh)"
           got_nsh_tree="$(shasum -a 256 src-tauri/nsis-hooks.nsh | cut -d' ' -f1)"
           got_win="$(git show HEAD:src-tauri/tauri.windows.conf.json | shasum -a 256 | cut -d' ' -f1)"
           echo "nsis-hooks.nsh blob=$got_nsh (want $want_nsh) · tauri.windows.conf.json sha256=$got_win (want $want_win)"
-          [ "$got_nsh" = "$want_nsh" ] || { echo "::error::D5 permits only the approved 0.15.6 row 6 NSIS hook at the pinned blob" >&2; exit 1; }
-          [ "$got_nsh_tree" = "$want_nsh_tree" ] || { echo "::error::D5 hook checkout differs from the approved 0.15.6 row 6 CRLF bytes (sha256 $got_nsh_tree)" >&2; exit 1; }
+          [ "$got_nsh" = "$want_nsh" ] || { echo "::error::D5 permits only the combined 0.15.6 row 6 + A5248 NSIS hook at the pinned blob" >&2; exit 1; }
+          [ "$got_nsh_tree" = "$want_nsh_tree" ] || { echo "::error::D5 hook checkout differs from the combined 0.15.6 row 6 + A5248 CRLF bytes (sha256 $got_nsh_tree)" >&2; exit 1; }
           [ "$got_win" = "$want_win" ] || { echo "::error::D5 Windows bundle configuration differs from the v0.14.56 pin" >&2; exit 1; }
 
       # ★윈도우 교차 타입체크(2026-09-11 · v0.14.34 윈도우 빌드 파손 재발 방지 · W-2-e/P1 · CEO 승인).
@@ -2159,7 +2207,7 @@ jobs:
                    test_dept_create_progress \
                    test_capgate_surrogate_deny test_hud_bridge_0144_bootjs \
                    test_evalbox test_step_odds test_brief_lint_materials test_inject_budget test_smart_work_skill \
-                   test_javis_taskgraph test_mgrloop test_javis_review_send test_restore_card test_overseer test_context_invariants test_open_orders test_u2_owner_orders test_javis_home test_safeio_s1_restore test_safeio_s1_taskgraph \
+                   test_javis_taskgraph test_mgrloop test_javis_review_send test_restore_card test_overseer test_overseer_r36 test_context_invariants test_open_orders test_u2_owner_orders test_javis_home test_safeio_s1_restore test_safeio_s1_taskgraph \
                    test_rules_13b_placed test_rules_13c_hooks test_rules_13c_pins test_rules_13c_release test_inject_context_size test_mission_harness_filter \
                    test_hud_bridge_0144_specimen test_hud_bridge_0144_unit test_intake_exit_contract test_mission_anomaly_emit test_resource_gate_bg_class test_computer_use_audit; do
             f="cysjavis-pack/bin/tests/$t.py"
@@ -2217,6 +2265,44 @@ jobs:
           if [ "${pipeline_status[0]}" -ne 0 ]; then exit "${pipeline_status[0]}"; fi
           if [ "${pipeline_status[1]}" -ne 0 ]; then exit "${pipeline_status[1]}"; fi
           exit "$gate_status"
+
+      # 0.15.6: what release.yml pack-artifacts (ubuntu) runs and no branch job ran on Linux: the build of cys, seven test
+      # files and four self-tests. Same commands and isolation as there; every one runs, a red one fails the step at its end.
+      - name: Build cys (Linux, blocking)
+        if: always()
+        run: cargo build --bin cys
+
+      - name: Pack tests that ran on Linux only at the tag (blocking)
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          failed=0
+          run() {
+            local n="$1" rc=0
+            shift
+            echo "== [pack][ubuntu] $n =="
+            "$@" || rc=$?
+            echo "$n rc=$rc"
+            [ "$rc" -eq 0 ] || { echo "::error::[pack][ubuntu] $n rc=$rc"; failed=$((failed+1)); }
+          }
+          iso() {
+            env -u CYS_SOCKET -u CYS_GATE_LANE_SOCKET -u CYS_SOUL -u CYS_ROLE -u CYS_SURFACE_ID \
+              CYS_PACK_DIR="$(mktemp -d)" CYS_STATE_DIR="$(mktemp -d)" JAVIS_ROOT="$(mktemp -d)" "$@"
+          }
+          b="cysjavis-pack/bin"
+          run parity_todo_decl python3 "$b/tests/parity_todo_decl.py" --fuzz 1024 --list-mismatch 20
+          run parity_todo_scan python3 "$b/tests/parity_todo_scan.py"
+          for t in test_wp7_gate_triage test_session_start_hook test_formation_gate_label \
+                   test_review_prompt_verdict_path test_dept_teardown_atomicity; do
+            run "$t" iso python3 "$b/tests/$t.py"
+          done
+          run "javis_detect self-test" iso python3 "$b/javis_detect.py" --self-test
+          run "javis_resource_gate self-test" iso python3 "$b/javis_resource_gate.py" --self-test
+          for c in javis_cycle_autopilot javis_cycle_verifier; do
+            run "$c self-test" iso env HOME="$(mktemp -d)" python3 "$b/$c.py" self-test
+          done
+          [ "$failed" -eq 0 ] || { echo "failed=$failed"; exit 1; }
 
   # ═══════════════════════════════════════════════════════════════════════════
   # 잡5 — UI 회귀 테스트 + 타입체크 (macos-latest · 0.14.41 U4 C4-⑧ · 2026-09-23)

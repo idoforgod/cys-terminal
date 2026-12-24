@@ -252,17 +252,20 @@ fn owner_need_only_the_opener_closes_and_the_operator_token_changes_nothing() {
     seat(&d, "worker", 730_051);
     let tok = d.operator_token.clone().expect("a test daemon issues an operator token");
     let rid = rid_of(&open(&d, Some(730_050), "who may close this"));
-    let callers: [(Option<u32>, Option<&str>, &str); 4] = [
-        (Some(730_051), None, "a worker"),
-        (None, None, "a no-pane process"),
-        (Some(730_051), Some(tok.as_str()), "a worker pane holding the operator token"),
-        (None, Some(tok.as_str()), "a no-pane process holding the operator token (the old GUI path)"),
+    // CEO A5990: whoever shows the app's token from inside a window is refused for that, before the record is looked at.
+    let callers: [(Option<u32>, Option<&str>, &str, &str); 4] = [
+        (Some(730_051), None, "owner_need_close_denied", "a worker"),
+        (None, None, "owner_need_close_denied", "a no-pane process"),
+        (Some(730_051), Some(tok.as_str()), "token_from_a_window", "a worker pane holding the operator token"),
+        (None, Some(tok.as_str()), "owner_need_close_denied", "a no-pane process holding the operator token (the old GUI path)"),
     ];
-    for (pid, token, who) in callers {
+    for (pid, token, code, who) in callers {
         for dec in ["answered", "withdrawn", "answered-by-owner", "allow", "deny", "dismissed"] {
             let r = close(&d, pid, &rid, dec, token);
             assert_eq!(r["ok"], json!(false), "{who} closed another seat's record with `{dec}`: {r}");
-            assert_eq!(r["error"]["code"], json!("owner_need_close_denied"), "{who} / {dec}: {r}");
+            assert_eq!(r["error"]["code"], json!(code), "{who} / {dec}: {r}");
+            let now = item(&d, &rid).expect("a refused close took the record away");
+            assert_eq!((now.status.as_str(), now.decision.as_deref()), ("pending", None), "{who} / {dec}: the record did not stay open");
         }
     }
     assert_eq!(item(&d, &rid).unwrap().status, "pending", "a refused close changed the record");
@@ -385,8 +388,9 @@ fn owner_need_flag_is_the_only_new_org_status_seat_key() {
     have.sort();
     let mut want: Vec<String> = ORG_STATUS_SEAT_KEYS_BEFORE.iter().map(|s| s.to_string()).collect();
     want.push("needs_owner".into());
+    want.push("order_list_gap".into()); // A5838 R2: why what is typed at the seat reaches no order list (receipts.rs `gap`; rs8 pins it)
     want.sort();
-    assert_eq!(have, want, "org.status seat row keys differ from the golden set (+ needs_owner)");
+    assert_eq!(have, want, "org.status seat row keys differ from the golden set (+ needs_owner, + A5838 R2's order_list_gap)");
 }
 
 #[test]

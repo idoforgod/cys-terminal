@@ -1,0 +1,25 @@
+--- a.txt
++++ b.txt
+@@ -673,10 +673,20 @@
+ 
+ 
+ def _append_line(path, obj):
++    """Append one JSON line; returns the line's bytes. R-50: a torn last line (a cut writer left no newline) is closed with a
++    newline first, so the new line stands on its own instead of merging into the damaged one (both were lost before); the
++    torn bytes stay in the file as a damaged line, the returned bytes are only the new line."""
+     data = (json.dumps(obj, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8", "surrogatepass")
+-    fd = _open_regular(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT)
++    fd = _open_regular(path, os.O_RDWR | os.O_APPEND | os.O_CREAT)
+     try:
+-        view = memoryview(data)
++        # the last byte, read on this same descriptor with lseek + read (portable: no os.pread on Windows Python);
++        # O_APPEND puts the write at the end whatever the read offset is
++        size = os.fstat(fd).st_size
++        torn = False
++        if size > 0:
++            os.lseek(fd, size - 1, os.SEEK_SET)
++            torn = os.read(fd, 1) != b"\n"
++        view = memoryview((b"\n" if torn else b"") + data)
+         while view:
+             n = os.write(fd, view)
+             view = view[n:]

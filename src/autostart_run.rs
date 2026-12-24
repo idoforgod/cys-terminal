@@ -12,9 +12,9 @@
 //! 4. if Claude is usable and the user said yes to it: write `skipDangerousModePermissionPrompt` BEFORE the first
 //!    start, pick the first plain terminal, and only if it is idle and empty claim the marker and type the line ONCE,
 //!    directly (never queued: a queued line could be typed hours later) and only after the daemon's pane writer proves,
-//!    immediately before its write, that the pane has no role or agent and its shell itself is in the foreground, and
-//!    answers that it WROTE the line (FIX1 bar 2, FIX2 F2); a missing binary gets one plain failure line. Windows has no such
-//!    proof: nothing is typed there, the user gets one notice naming the manual command.
+//!    immediately before its write, that the pane has no role or agent and its shell itself is in the foreground (Windows,
+//!    0.15.6 CEO A5899: that its shell has no living child), and answers that it WROTE the line (FIX1 bar 2, FIX2 F2); a
+//!    missing binary gets one plain failure line. A refused proof types nothing: one notice names the manual command.
 
 use std::path::PathBuf;
 
@@ -219,10 +219,7 @@ pub fn run(host: &dyn Host) -> RunReport {
             r.lines.push(l);
         }
     }
-    // FIX1 bar 2: on Windows nothing is typed (no foreground proof), so no terminal is chosen; the user gets a notice.
-    let windows = host.is_windows();
-    let (target, pane) = match if windows { Ok(Vec::new()) } else { host.surfaces() } {
-        Ok(_) if windows => (None, PaneState::IdleEmpty),
+    let (target, pane) = match host.surfaces() {
         Ok(list) => match pick_first_plain_pane(&list) {
             Some(s) => (Some(s.surface_id), pane_state(s)),
             None => (None, PaneState::Unknown),
@@ -252,19 +249,12 @@ pub fn run(host: &dyn Host) -> RunReport {
             r.lines.push(format!("Claude not started now: {reason:?}"));
         }
         Action::Type { line, run_id } => {
-            let Some(id) = target.or(windows.then_some(0)) else {
+            let Some(id) = target else {
                 return r;
             };
             // Claim first, type second: the line is typed at most once, even if the app dies in between.
             match claim_typed(&typed_marker, &run_id, &host.now_stamp()) {
-                // FIX1 bar 2: Windows has no proof that the shell itself reads the terminal - nothing is typed there.
-                Ok(true) if windows => {
-                    r.notice = Some(format!(
-                        "Claude was not started automatically: on Windows cys cannot check that a terminal is free to \
-                         type into. Start it yourself in a terminal: {line}"
-                    ));
-                }
-                // The daemon types only after proving the pane's shell is in the foreground; Ok means proof + write.
+                // The daemon types only after proving that the pane's shell reads the keys; Ok means proof + write.
                 Ok(true) => match host.send_text(id, &format!("{line}\r")) {
                     Ok(()) => {
                         r.typed = true;
@@ -282,15 +272,11 @@ pub fn run(host: &dyn Host) -> RunReport {
             }
         }
         Action::ShowFailure { line, text, run_id } => {
-            let Some(id) = target.or(windows.then_some(0)) else {
+            let Some(id) = target else {
                 return r;
             };
             if let Err(e) = record_failure(&failure_marker, &run_id, &host.now_stamp()) {
                 r.lines.push(format!("{e} - the failure line is not shown (it would repeat)"));
-                return r;
-            }
-            if windows {
-                r.notice = Some(text);
                 return r;
             }
             match host.send_text(id, &format!("{line}\r")) {
@@ -554,30 +540,122 @@ mod tests {
         assert!(run(&h).typed);
     }
 
-    /// FIX1 bar 2, Windows: no proof that the shell itself is in the foreground exists there, so nothing is typed in
-    /// 0.15.3 (neither the launch line nor the failure line). The user gets one notice naming the manual command, once.
-    #[test]
-    fn windows_types_nothing_and_names_the_manual_command_once() {
-        let mut h = fake("win", vec![plain(1)]);
+    /// A Windows machine after the installation, with the user's yes (CEO A5899).
+    fn windows_ready(tag: &str, surfaces: Vec<SurfaceInfo>) -> Fake {
+        let mut h = fake(tag, surfaces);
         h.windows = true;
         h.pane_shell = String::new();
         write_install(&h, "done", "present", true, "run-1");
         write_consent(&h, "install_selected", &["claude"]);
+        h
+    }
+
+    /// CEO A5899 (owner order 2026-12-01): Windows takes the same path as the Mac - the daemon proves that the shell is
+    /// alone in its terminal and types the line, once. (0.15.3 typed nothing there: it had no proof.)
+    #[test]
+    fn windows_types_the_line_once() {
+        let h = windows_ready("win", vec![plain(1)]);
         let r = run(&h);
-        assert!(h.sent.borrow().is_empty(), "typed on Windows: {:?}", h.sent.borrow());
-        assert!(!r.typed && !r.waiting_for_terminal);
-        let n = r.notice.expect("one notice");
-        assert!(n.contains("--dangerously-skip-permissions") && n.contains(".local") && !n.contains('\n'), "{n}");
+        assert_eq!(h.sent.borrow().len(), 1, "typed on Windows through the daemon's proof: {:?}", h.sent.borrow());
+        let (id, line) = h.sent.borrow()[0].clone();
+        assert!(id == 1 && line.contains("--dangerously-skip-permissions") && line.contains(".local") && line.ends_with('\r'), "{line}");
+        assert!(r.typed && r.notice.is_none() && !r.waiting_for_terminal, "{r:?}");
         let r2 = run(&h);
-        assert!(r2.notice.is_none() && h.sent.borrow().is_empty(), "once: {r2:?}");
-        // A missing binary on Windows is not typed either.
-        let mut h = fake("win-missing", vec![plain(1)]);
-        h.windows = true;
-        write_install(&h, "done", "present", true, "run-1");
-        write_consent(&h, "install_selected", &["claude"]);
+        assert!(r2.notice.is_none() && h.sent.borrow().len() == 1, "once: {r2:?}");
+        // A missing binary: the one failure line goes the same way, and is not called a start.
+        let h = windows_ready("win-missing", vec![plain(1)]);
         *h.binary.borrow_mut() = Err("it cannot be read".into());
         let r = run(&h);
-        assert!(h.sent.borrow().is_empty() && !r.failure_line_shown && r.notice.is_some(), "{r:?}");
+        assert!(h.sent.borrow().len() == 1 && r.failure_line_shown && !r.typed && r.notice.is_none(), "{r:?}");
+    }
+
+    /// CEO A5912 (owner order 2026-12-01): the ONE thing typed is the command that starts Claude, with one Enter. Nothing
+    /// follows it - no second line, no "너는 마스터다", no login - however often the app starts again. Mac and Windows.
+    #[test]
+    fn only_the_claude_command_is_typed_on_mac_and_windows() {
+        for (tag, windows, shell) in
+            [("only-mac", false, "/bin/zsh"), ("only-ps", true, "powershell.exe"), ("only-win-default", true, ""), ("only-cmd", true, "cmd.exe")]
+        {
+            let mut h = fake(tag, vec![plain(1)]);
+            h.windows = windows;
+            h.pane_shell = shell.into();
+            write_install(&h, "done", "installed", true, "run-1");
+            write_consent(&h, "install_selected", &["claude", "codex"]);
+            for _ in 0..3 {
+                run(&h);
+            }
+            let home = h.home.display();
+            let (dir, exe) = (format!("{home}/.cys/claude"), format!("{home}/.local/bin/claude"));
+            let want = match (windows, shell) {
+                (false, _) => format!("CLAUDE_CONFIG_DIR='{dir}' '{exe}' --dangerously-skip-permissions\r"),
+                (true, "cmd.exe") => format!("set \"CLAUDE_CONFIG_DIR={dir}\" && \"{exe}\" --dangerously-skip-permissions\r"),
+                (true, _) => format!("$env:CLAUDE_CONFIG_DIR='{dir}'; & '{exe}' --dangerously-skip-permissions\r"),
+            };
+            assert_eq!(*h.sent.borrow(), vec![(1, want)], "{tag}: the whole of what was typed in three starts");
+        }
+    }
+
+    /// CEO A5918: the install window says that Claude starts in the mode that skips every permission question, and its
+    /// Claude box can be unticked (ui/src/agentinstall.test.ts pins the text). Only that window writes the answer. Window
+    /// never answered, closed, "not now" or Claude unticked = NOTHING is typed, on the Mac and on Windows.
+    #[test]
+    fn without_the_notice_or_with_claude_unticked_nothing_is_typed_on_mac_and_windows() {
+        use crate::agent_install::{record_consent, Cli, ConsentAction};
+        const BOTH: &[Cli] = &[Cli::Claude, Cli::Codex];
+        const CODEX: &[Cli] = &[Cli::Codex];
+        type Answer = (ConsentAction, &'static [Cli]);
+        // (case, the window's answers in order, Claude selected in the last install run, is the line typed)
+        let cases: [(&str, &[Answer], bool, bool); 6] = [
+            ("never answered", &[], true, false),
+            ("closed", &[(ConsentAction::Closed, BOTH)], true, false),
+            ("not now", &[(ConsentAction::NotNow, BOTH)], true, false),
+            ("unticked", &[(ConsentAction::InstallSelected, CODEX)], true, false),
+            ("unticked the second time", &[(ConsentAction::InstallSelected, BOTH), (ConsentAction::InstallSelected, CODEX)], false, false),
+            ("ticked", &[(ConsentAction::InstallSelected, BOTH)], true, true),
+        ];
+        for windows in [false, true] {
+            for (case, answers, selected, typed) in cases {
+                let mut h = fake("untick", vec![plain(1)]);
+                h.windows = windows;
+                h.pane_shell = if windows { "powershell.exe" } else { "/bin/zsh" }.into();
+                write_install(&h, "done", "present", selected, "run-1");
+                for (action, ticked) in answers {
+                    record_consent(&h.home, *action, ticked, "2026-12-20T00:00:00Z").unwrap();
+                }
+                let notices: Vec<_> = (0..3).filter_map(|_| run(&h).notice).collect();
+                let at = format!("{case}, windows={windows}");
+                assert_eq!(h.sent.borrow().len(), usize::from(typed), "{at}: {:?}", h.sent.borrow());
+                assert!(notices.is_empty(), "{at}: {notices:?}");
+                assert_eq!(h.home.join(TYPED_MARKER).exists(), typed, "{at}: the one start");
+                assert_eq!(settings_text(&h).is_some(), typed, "{at}: the setting that accepts the mode's warning");
+            }
+        }
+    }
+
+    /// CEO A5899: whenever nothing is typed on Windows, the user still gets the one notice naming the manual command.
+    #[test]
+    fn windows_refused_proof_keeps_the_notice_and_is_not_retried() {
+        let h = windows_ready("win-noproof", vec![plain(1)]);
+        *h.send_result.borrow_mut() = Err("not_idle_shell: zero bytes written: another program runs in this terminal".into());
+        let r = run(&h);
+        assert_eq!(h.sent.borrow().len(), 1, "the daemon was asked once");
+        assert!(!r.typed && !r.waiting_for_terminal, "{r:?}");
+        let n = r.notice.expect("one notice");
+        assert!(n.contains("another program runs in this terminal") && n.contains("--dangerously-skip-permissions") && !n.contains('\n'), "{n}");
+        assert!(run(&h).notice.is_none() && h.sent.borrow().len() == 1, "not retried");
+    }
+
+    /// CEO A5899: a terminal that is still printing is waited for, and the one start is not used up meanwhile.
+    #[test]
+    fn windows_busy_terminal_waits_and_claims_nothing() {
+        let mut busy = plain(1);
+        busy.idle_secs = 0;
+        let h = windows_ready("win-busy", vec![busy]);
+        let r = run(&h);
+        assert!(r.waiting_for_terminal && r.notice.is_none() && h.sent.borrow().is_empty(), "a busy terminal waits: {r:?}");
+        assert!(!h.home.join(TYPED_MARKER).exists(), "the one start is kept");
+        *h.surfaces.borrow_mut() = Ok(vec![plain(1)]);
+        assert!(run(&h).typed, "typed when the terminal is quiet");
     }
 
     /// FIX1 bar 2, Unix: the daemon refuses the line unless the pane's shell is itself in the foreground (zero bytes).
@@ -727,7 +805,7 @@ mod tests {
     }
 
     #[test]
-    fn windows_shows_the_powershell_form_as_a_notice_and_writes_no_path() {
+    fn windows_types_the_powershell_form_and_writes_no_path() {
         let mut h = fake("win", vec![plain(1)]);
         h.windows = true;
         h.pane_shell = "powershell.exe".into();
@@ -743,9 +821,10 @@ mod tests {
         .unwrap();
         write_consent(&h, "install_selected", &["claude"]);
         let r = run(&h);
-        // FIX1 bar 2: nothing is typed on Windows; the PowerShell form is shown to the user instead.
-        assert!(!r.typed && h.sent.borrow().is_empty(), "{:?}", r.lines);
-        let line = r.notice.expect("one notice");
+        // CEO A5899: the PowerShell form is typed (0.15.3 only showed it).
+        assert_eq!(h.sent.borrow().len(), 1, "typed on Windows through the daemon's proof: {:?}", h.sent.borrow());
+        assert!(r.typed && r.notice.is_none(), "{r:?}");
+        let line = h.sent.borrow()[0].1.clone();
         assert!(line.contains("$env:CLAUDE_CONFIG_DIR='") && line.contains("& 'C:\\Users\\user\\.local\\bin\\claude.exe' --dangerously-skip-permissions"), "{line}");
         assert!(h.home.join(PATH_MARKER).exists(), "the PATH step ran once (marker only)");
         assert!(profile_text(&h).is_none(), "no shell profile on Windows");

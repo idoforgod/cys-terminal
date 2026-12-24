@@ -85,6 +85,14 @@ impl Rig {
         sub: &str,
         p: Value,
     ) -> Result<Value, VerbError> {
+        self.with_ctx(now, classify, |ctx| handle_with(ctx, who, sub, &p))
+    }
+    fn with_ctx<T>(
+        &self,
+        now: f64,
+        classify: &dyn Fn(&str) -> Result<Classification, RepairError>,
+        ask: impl FnOnce(&Ctx<'_>) -> T,
+    ) -> T {
         let clock = move || now;
         let today = || DAY.to_string();
         let claim = |o: &LockOwner, id: &RepairId| {
@@ -120,26 +128,28 @@ impl Rig {
             prompts: &self.prompts,
             product_pause: &product_pause,
         };
-        handle_with(&ctx, who, sub, &p)
+        ask(&ctx)
     }
     fn call(&self, now: f64, who: &Caller, sub: &str, p: Value) -> Result<Value, VerbError> {
         self.call_with(now, &general, who, sub, p)
     }
     /// What `hook.machine_origin` records for a prompt to seat `sid` (T3's own pure function). With
     /// `origin = "human"` this is the hook request ALONE — Level 1 (RULINGS CI1), never an answer or
-    /// a naming unless the seat's typing mark was set first ([`Rig::typed`]).
+    /// a naming unless the owner typed and entered it first ([`Rig::typed`]).
     fn prompt(&self, sid: u64, text: &str, origin: &str, at: f64) {
         let mut m = self.prompts.lock().unwrap();
         let e = m.entry(sid).or_default();
         apply_prompt(e, &cys::mission_gate::digest_normalized(text), text, origin, at);
     }
-    /// RULINGS CI1 test seam — the owner's own typing (Level 2): the app-typing mark the send path
-    /// sets for the seat (`mark_app_typing`, as `grant_note_app_typing` does for a `human_verified`
-    /// send whose operator token did not come from a pane), then the prompt through the hook path
-    /// with a Level-1 origin.
+    /// RULINGS CI1 test seam — the owner's own typing (Level 2): the text and his Enter as the app sends
+    /// them (`note_app_keys`, as `grant_note_app_typing` does for a `human_verified` send whose operator
+    /// token did not come from a pane), then the prompt through the hook path with a Level-1 origin.
     fn typed(&self, sid: u64, text: &str, at: f64) {
-        mark_app_typing(&self.prompts, sid, at);
+        self.enters(sid, text, at);
         self.prompt(sid, text, "human", at);
+    }
+    fn enters(&self, sid: u64, text: &str, at: f64) {
+        note_app_keys(&self.prompts, &self.pack, sid, &format!("{text}\r"), at);
     }
     fn decision(&self) -> Option<GrantDecision> {
         grant::read_decision_in(&self.root).unwrap()
@@ -443,7 +453,7 @@ fn grant_on_needs_the_registered_question_and_an_owner_typed_yes() {
     let d = r.decision().unwrap();
     assert_eq!((d.state, d.daily_cap, d.decided_seat), (GrantState::On, 3, MASTER));
     assert_eq!(d.decided_lane, r.lane);
-    assert_eq!(d.prompt_excerpt, "네");
+    assert_eq!(d.prompt_excerpt, oo::ANSWERED_YES, "not his words");
     assert_eq!(d.prompt_digest, cys::mission_gate::digest_normalized("네"));
     // CI5 (a): the pause is dated from the decision (NOW), not from the answer's time
     assert_eq!(d.paused_at, Some(t + 2_002.0), "the answer is an owner input (B4), dated now");
@@ -931,9 +941,9 @@ impl Rig {
         self.prompt(sid, text, origin, at);
         origin
     }
-    /// RULINGS CI1 test seam: the seat's app-typing mark, then [`Rig::hook_prompt`].
+    /// RULINGS CI1 test seam: the owner types what stands outside the harness's blocks, then [`Rig::hook_prompt`].
     fn hook_typed(&self, sid: u64, text: &str, verdict: Value, at: f64) -> &'static str {
-        mark_app_typing(&self.prompts, sid, at);
+        self.enters(sid, &owner_free_text(text), at);
         self.hook_prompt(sid, text, verdict, at)
     }
 }
@@ -976,7 +986,7 @@ fn ch2_strict_origin_feeds_the_prompt_record() {
         .message
         .contains("기계"));
     // unknown origin / absent ledger / bad lines / machine: no token, no grant — even with the
-    // seat's typing mark set (CI1: the mark never lifts a prompt that is not Level 1)
+    // line typed and entered (CI1: typing never lifts a prompt that is not Level 1)
     for (v, want) in [
         (verdict("unknown", "unreadable", &[]), "unknown"),
         (verdict("human", "absent", &["ledger_absent"]), "unknown"),
@@ -1032,14 +1042,14 @@ fn ch2_ch3_handler_wiring_pins() {
     let send = &handlers[handlers.find("let human_verified = human && !machine_origin").unwrap()..];
     let send = &send[..send.find("if !human_verified {").unwrap()];
     // CI1: the send path calls the app-typing entry (pause for every `human_verified` send + the
-    // seat's typing mark when the token did not come from a pane) with the TARGET seat
-    // CJ1: … and the sent text (what arms the mark is decided from it)
+    // reader of the owner's line when the token did not come from a pane) with the TARGET seat
+    // CJ1: … and the sent text (what the owner typed is read from it)
     assert!(send.contains(
         "if human_verified { crate::repair::grant_note_app_typing(daemon, sid, verified_from, &text); }"
     ));
     assert_eq!(handlers.matches("crate::repair::grant_note_owner_input(daemon)").count(), 1);
     assert_eq!(handlers.matches("crate::repair::grant_note_app_typing(").count(), 1);
-    assert_eq!(handlers.matches("crate::repair::mark_app_typing(").count(), 0);
+    assert_eq!(handlers.matches("crate::repair::note_app_keys(").count(), 0);
 }
 
 /// CH3: with the grant ON, owner input in the lane pauses NEW autonomous starts at once — and
@@ -1148,7 +1158,7 @@ fn ch4_grant_off_after_a_machine_prompt() {
 /// mark is per seat, survives a non-Level-1 prompt, and is taken by ONE Level-1 prompt (stated
 /// limit (iii): of two prompts typed before either reached the hook, only the first is Level 2).
 /// (CJ2 rewrite: the old order "mark → machine → unknown → `grant ask` → '예' = the answer" no longer
-/// holds — registering a question clears the mark — so the survival is shown with a naming, and the
+/// holds — registering a question clears what was entered — so the survival is shown with a naming, and the
 /// answer is typed after the question.)
 #[test]
 fn ci1_hook_request_alone_is_not_level_2() {
@@ -1167,27 +1177,31 @@ fn ci1_hook_request_alone_is_not_level_2() {
         assert!(q.machine_seen && q.first_human.is_none(), "Level 1 only = not the owner's answer");
     }
     assert!(on(t + 2.0).unwrap_err().message.contains("기계"));
-    // a mark for ANOTHER seat does not count for this one
+    // a line entered in ANOTHER seat does not count for this one
     r.call(t + 3.0, &master(), "grant_ask", json!({})).unwrap();
-    mark_app_typing(&r.prompts, 2, t + 3.5);
+    r.enters(2, "예", t + 3.5);
     r.prompt(MASTER, "예", "human", t + 4.0);
     assert!(on(t + 5.0).is_err());
-    // the mark survives machine / unknown prompts; the next Level-1 prompt takes it (here: a naming)
-    mark_app_typing(&r.prompts, MASTER, t + 6.0);
+    // the entered line survives machine / unknown prompts; the next Level-1 prompt takes it (here: a naming)
+    r.enters(MASTER, "고쳐라 soul.md", t + 6.0);
     r.prompt(MASTER, "[worker] 보고", "machine", t + 6.1);
     r.prompt(MASTER, "?", "unknown", t + 6.2);
-    assert_eq!(r.prompts.lock().unwrap()[&MASTER].typing_mark, Some(t + 6.0), "machine / unknown prompts leave it");
+    assert_eq!(
+        r.prompts.lock().unwrap()[&MASTER].entered.as_ref().map(|e| e.at),
+        Some(t + 6.0),
+        "machine / unknown prompts leave it"
+    );
     r.prompt(MASTER, "고쳐라 soul.md", "human", t + 6.3);
     {
         let m = r.prompts.lock().unwrap();
-        assert_eq!(m[&MASTER].typing_mark, None, "taken");
+        assert_eq!(m[&MASTER].entered, None, "taken");
         assert_eq!(m[&MASTER].named_docs, ["soul.md"], "that prompt was Level 2");
     }
     // the answer: typed after the question
     r.call(t + 7.0, &master(), "grant_ask", json!({})).unwrap();
-    mark_app_typing(&r.prompts, MASTER, t + 7.5);
+    r.enters(MASTER, "예", t + 7.5);
     r.prompt(MASTER, "예", "human", t + 8.0);
-    assert_eq!(r.prompts.lock().unwrap()[&MASTER].typing_mark, None, "taken");
+    assert_eq!(r.prompts.lock().unwrap()[&MASTER].entered, None, "taken");
     assert_eq!(on(t + 9.0).unwrap()["grant"], "on");
     // the next prompt with no new typing is Level 1 only: it names nothing …
     r.prompt(MASTER, "고쳐라 soul.md", "human", t + 10.0);
@@ -1202,9 +1216,41 @@ fn ci1_hook_request_alone_is_not_level_2() {
     );
 }
 
+/// 0156-OWNERMARK: every line he entered is good for half an hour after its own Enter; the next one does not make it young again.
+#[test]
+fn om_each_entered_line_has_its_own_half_hour() {
+    let r = rig("om-own-time");
+    let t = now0();
+    r.enters(MASTER, "고쳐라 soul.md 3건", t);
+    r.enters(MASTER, "고쳐라 CLAUDE.md 4건", t + 1_700.0);
+    r.prompt(MASTER, "고쳐라 soul.md CLAUDE.md 3건 4건", "human", t + 1_900.0);
+    {
+        let m = r.prompts.lock().unwrap();
+        assert_eq!((&m[&MASTER].named_docs[..], &m[&MASTER].named_numbers[..]), (&["claude.md".to_string()][..], &[4][..]), "an old line");
+    }
+    r.enters(MASTER, "고쳐라 soul.md 3건", t + 2_000.0);
+    r.enters(MASTER, "고쳐라 CLAUDE.md 4건", t + 2_100.0);
+    r.prompt(MASTER, "고쳐라 soul.md CLAUDE.md 3건 4건", "human", t + 2_200.0);
+    assert_eq!(r.prompts.lock().unwrap()[&MASTER].named_docs, ["soul.md", "claude.md"], "two fresh lines before one record");
+}
+
+/// 0156-OWNERMARK: after the question lapsed 「soul.md 승인」 is an approval of the text and no order to repair it. Since R7 it is worth a
+/// ticket, but one for the approval alone; that such a one repairs nothing is tested in `ownermark_tests`.
+#[test]
+fn om_an_approval_after_the_question_lapsed_is_no_order_to_repair() {
+    let r = rig("om-lapsed");
+    let t = now0();
+    for (wait, given) in [(1_801.0, "approve"), (1_700.0, "repair")] {
+        r.call(t, &master(), "owner_token_ask", json!({"path": "soul.md"})).unwrap();
+        r.typed(MASTER, "soul.md 승인", t + wait);
+        let got = r.call(t + wait + 1.0, &master(), "owner_token", json!({"path": "soul.md"})).unwrap();
+        assert_eq!(got["purpose"], given, "{wait} seconds after the question");
+    }
+}
+
 /// CI1: what Level 2 reads is the FREE TEXT outside every tag block and code fence — a name inside
-/// a reminder or a fence names nothing; the answer test runs on the free text and the excerpt is
-/// taken from it, while the digest stays the whole prompt's; a notification block with free text
+/// a reminder or a fence names nothing; the answer test runs on the free text, and nothing of it is
+/// kept, while the digest stays the whole prompt's; a notification block with free text
 /// around it is not even Level 1.
 #[test]
 fn ci1_level_2_reads_the_free_text_only() {
@@ -1231,7 +1277,7 @@ fn ci1_level_2_reads_the_free_text_only() {
     assert_eq!(r.hook_typed(MASTER, ans, ok.clone(), t + 5.0), "human");
     r.call(t + 6.0, &master(), "grant", json!({"mode": "on"})).unwrap();
     let d = r.decision().unwrap();
-    assert_eq!(d.prompt_excerpt, "예, 켜줘", "the excerpt comes from the free text");
+    assert_eq!(d.prompt_excerpt, oo::ANSWERED_YES, "his answer is judged, not kept");
     assert_eq!(d.prompt_digest, cys::mission_gate::digest_normalized(ans), "the digest is the whole prompt's");
     // a code fence after a yes is not a bare yes (the fence stays visible as ▯)
     r.call(t + 7.0, &master(), "grant_ask", json!({})).unwrap();
@@ -1254,8 +1300,8 @@ fn ci1_level_2_reads_the_free_text_only() {
 }
 
 /// CI1 / CJ1 wiring: the send path's entry pauses the grant for every `human_verified` send, and
-/// sets the TARGET seat's typing mark only when the operator token did not come from a pane AND the
-/// text is typed text; the record the hook writes takes it (and is Level 2 then).
+/// reads the TARGET seat's line only when the operator token did not come from a pane; his Enter closes
+/// the line, and the record the hook writes takes it (and is Level 2 then).
 #[test]
 fn ci1_app_typing_entry_marks_only_app_sends() {
     let daemon = crate::team_gate_tests::tmp_daemon("t4-ci1", false);
@@ -1270,23 +1316,25 @@ fn ci1_app_typing_entry_marks_only_app_sends() {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&seat)
-            .is_some_and(|p| p.typing_mark.is_some())
+            .is_some_and(|p| p.entered.is_some())
     };
-    grant_note_app_typing(&daemon, 5, Some(9), "고쳐라 soul.md");
+    grant_note_app_typing(&daemon, 5, Some(9), "고쳐라 soul.md\r");
     assert!(grant::pause_path_in(&r.root, &r.lane).exists(), "a pane's verified send still pauses");
-    assert!(!marked(5), "a token from a pane sets no typing mark");
-    // CJ1: a focus report from the app pauses (the throttle may skip the rewrite) but arms nothing
-    grant_note_app_typing(&daemon, 5, None, "\u{1b}[I");
-    assert!(!marked(5), "a focus report arms no typing mark");
-    // without the mark the hook's record is Level 1 only
+    assert!(!marked(5), "a token from a pane types nothing for the owner");
+    // CJ1: a focus report from the app pauses (the throttle may skip the rewrite) but is no key of his
+    grant_note_app_typing(&daemon, 5, None, "\u{1b}[I\r");
+    assert!(!marked(5), "a focus report and an Enter on an empty line enter nothing");
+    // without an entered line the hook's record is Level 1 only
     record_prompt_origin(&daemon, 5, "고쳐라 soul.md", None, Some("human"));
     assert!(daemon.repair_prompt_origin.lock().unwrap()[&5].named_docs.is_empty());
     grant_note_app_typing(&daemon, 5, None, "고쳐라 soul.md");
+    assert!(!marked(5), "typed, not entered");
+    grant_note_app_typing(&daemon, 5, None, "\r");
     assert!(marked(5) && !marked(6), "the target seat only");
     record_prompt_origin(&daemon, 5, "고쳐라 soul.md", None, Some("human"));
     {
         let m = daemon.repair_prompt_origin.lock().unwrap();
-        assert!(m[&5].typing_mark.is_none(), "taken by the Level-2 prompt");
+        assert!(m[&5].entered.is_none(), "taken by the Level-2 prompt");
         assert_eq!(m[&5].named_docs, ["soul.md"]);
     }
     release_locks_for_seat(&daemon, 5);
@@ -1468,7 +1516,7 @@ fn ci6b_grant_status_reads_the_state() {
 /// typed text, then the hook request → Level 2. A test daemon with a boot-sentinel delivery ledger
 /// (so the hook's verdict is `human` with the ledger `ok`), one master seat.
 #[test]
-fn cj1_the_real_send_line_arms_only_on_typed_text() {
+fn cj1_the_real_send_line_counts_only_what_he_typed_and_entered() {
     use crate::handlers::{dispatch, Reply};
     let d = crate::team_gate_tests::tmp_daemon("t4-cj1-line", false);
     let tok = d.operator_token.clone().expect("the test daemon issues an operator token");
@@ -1510,54 +1558,56 @@ fn cj1_the_real_send_line_arms_only_on_typed_text() {
     };
     // a click into the pane: the focus report arrives on the keyboard path — no mark
     send("\u{1b}[I");
-    assert_eq!(rec().typing_mark, None, "a focus report arms nothing");
+    assert_eq!(rec().entered, None, "a focus report is no line of his");
     hook("고쳐라 soul.md");
     let r = rec();
     assert_eq!(r.origin, "human", "the hook alone is Level 1");
     assert!(r.last_typed.is_none() && r.named_docs.is_empty(), "… and not Level 2");
-    // the owner types the words and presses Enter: typed text arms the mark, the CR alone does not
+    // the owner types the words: a record before his Enter is not his
     send("고쳐라 soul.md");
-    assert!(rec().typing_mark.is_some(), "typed text arms the mark");
+    hook("고쳐라 soul.md");
+    assert!(rec().last_typed.is_none() && rec().named_docs.is_empty(), "typed, not entered");
     send("\r");
+    assert!(rec().entered.is_some(), "his Enter closes the line");
     hook("고쳐라 soul.md");
     let r = rec();
-    assert!(r.typing_mark.is_none(), "taken by the prompt");
+    assert!(r.entered.is_none(), "taken by the prompt");
     assert!(r.last_typed.is_some(), "Level 2");
     assert_eq!(r.named_docs, ["soul.md"]);
-    // a cursor-position answer after that arms nothing either
+    // a cursor-position answer after that is nothing either
     send("\u{1b}[12;40R");
-    assert_eq!(rec().typing_mark, None);
+    assert_eq!(rec().entered, None);
     let _ = std::fs::remove_dir_all(production_root(&d));
 }
 
-/// CJ2: the mark is good for 30 minutes; registering a question (`grant ask`, `owner-token ask`)
+/// CJ2: an entered line is good for 30 minutes; registering a question (`grant ask`, `owner-token ask`)
 /// clears it — the typing that answers a question comes after the question.
 #[test]
-fn cj2_the_mark_has_a_time_and_a_question_clears_it() {
+fn cj2_an_entered_line_has_a_time_and_a_question_clears_it() {
     let t = now0();
     // typing → 31 minutes → the hook request: not Level 2
     let r = rig("cj2-age");
-    mark_app_typing(&r.prompts, MASTER, t);
+    r.enters(MASTER, "고쳐라 soul.md", t);
     r.prompt(MASTER, "고쳐라 soul.md", "human", t + 31.0 * 60.0);
     {
         let m = r.prompts.lock().unwrap();
         assert!(m[&MASTER].named_docs.is_empty() && m[&MASTER].last_typed.is_none());
-        assert_eq!(m[&MASTER].typing_mark, None, "the stale mark is taken too");
+        assert_eq!(m[&MASTER].entered, None, "the stale line is taken too");
     }
     // … 29 minutes is still good
-    mark_app_typing(&r.prompts, MASTER, t);
+    r.enters(MASTER, "고쳐라 soul.md", t);
     r.prompt(MASTER, "고쳐라 soul.md", "human", t + 29.0 * 60.0);
     assert_eq!(r.prompts.lock().unwrap()[&MASTER].named_docs, ["soul.md"]);
-    // a mark dated after the prompt (a clock set back) does not count
+    // a line dated after the prompt (a clock set back) does not count
     let r = rig("cj2-clock");
-    mark_app_typing(&r.prompts, MASTER, t + 100.0);
+    r.enters(MASTER, "고쳐라 master_directive.md", t + 100.0);
     r.prompt(MASTER, "고쳐라 master_directive.md", "human", t + 50.0);
     assert!(r.prompts.lock().unwrap()[&MASTER].named_docs.is_empty());
     // typing → `grant ask` → the hook request with "예" (no new typing): no answer
     let r = rig("cj2-ask");
-    mark_app_typing(&r.prompts, MASTER, t);
+    r.enters(MASTER, "예", t);
     r.call(t + 1.0, &master(), "grant_ask", json!({})).unwrap();
-    assert_eq!(r.prompts.lock().unwrap()[&MASTER].typing_mark, None, "the question cleared it");
+    assert_eq!(r.prompts.lock().unwrap()[&MASTER].entered, None, "the question cleared it");
     r.prompt(MASTER, "예", "human", t + 2.0);
     assert!(r
         .call(t + 3.0, &master(), "grant", json!({"mode": "on"}))
@@ -1566,17 +1616,17 @@ fn cj2_the_mark_has_a_time_and_a_question_clears_it() {
         .contains("기계"));
     // `grant ask` → typing → "예": the answer
     r.call(t + 4.0, &master(), "grant_ask", json!({})).unwrap();
-    mark_app_typing(&r.prompts, MASTER, t + 5.0);
+    r.enters(MASTER, "예", t + 5.0);
     r.prompt(MASTER, "예", "human", t + 6.0);
     assert_eq!(
         r.call(t + 7.0, &master(), "grant", json!({"mode": "on"})).unwrap()["grant"],
         "on"
     );
     // `owner-token ask` clears it as well
-    mark_app_typing(&r.prompts, MASTER, t + 8.0);
+    r.enters(MASTER, "네", t + 8.0);
     r.call(t + 9.0, &master(), "owner_token_ask", json!({"path": "soul.md"}))
         .unwrap();
-    assert_eq!(r.prompts.lock().unwrap()[&MASTER].typing_mark, None);
+    assert_eq!(r.prompts.lock().unwrap()[&MASTER].entered, None);
     r.prompt(MASTER, "네", "human", t + 10.0);
     assert!(r
         .call(t + 11.0, &master(), "owner_token", json!({"path": "soul.md"}))
@@ -1584,8 +1634,8 @@ fn cj2_the_mark_has_a_time_and_a_question_clears_it() {
 }
 
 /// CJ4: Level 2 only when every harness marker tag is part of a closed block — an UNCLOSED reminder
-/// that names a rule document, followed by owner text, with the mark armed → no naming and no
-/// answer (it stays Level 1: `origin = human`, the mark is taken); the same prompt with the reminder
+/// that names a rule document, followed by owner text that he typed and entered → no naming and no
+/// answer (it stays Level 1: `origin = human`, the entered line is taken); the same prompt with the reminder
 /// closed → the owner text is read.
 #[test]
 fn cj4_unclosed_marker_tag_is_not_level_2() {
@@ -1599,7 +1649,7 @@ fn cj4_unclosed_marker_tag_is_not_level_2() {
     {
         let m = r.prompts.lock().unwrap();
         assert!(m[&MASTER].named_docs.is_empty() && m[&MASTER].last_typed.is_none(), "no naming");
-        assert_eq!(m[&MASTER].typing_mark, None, "the mark is taken (fail closed)");
+        assert_eq!(m[&MASTER].entered, None, "the entered line is taken (fail closed)");
     }
     // answer
     r.call(t + 1.0, &master(), "grant_ask", json!({})).unwrap();
@@ -1615,7 +1665,7 @@ fn cj4_unclosed_marker_tag_is_not_level_2() {
     assert!(r.prompts.lock().unwrap()[&MASTER].named_docs.is_empty());
     let v = r.call(t + 6.0, &master(), "grant", json!({"mode": "on"})).unwrap();
     assert_eq!(v["grant"], "on");
-    assert_eq!(r.decision().unwrap().prompt_excerpt, "예, 켜줘");
+    assert_eq!(r.decision().unwrap().prompt_excerpt, oo::ANSWERED_YES);
     // an unclosed reminder in front of a naming: no naming; closed: the naming counts
     r.hook_typed(MASTER, "<system-reminder>x\n고쳐라 soul.md", ok.clone(), t + 7.0);
     assert!(r.prompts.lock().unwrap()[&MASTER].named_docs.is_empty());
@@ -2058,6 +2108,7 @@ fn hp1_route_f1_the_token_write_is_refused_and_begin_finds_none() {
     let token = oo::token_from_bytes(&[7u8; 16]);
     let sha = oo::token_sha256(&token);
     let forged = oo::OwnerToken {
+        purpose: oo::TokenPurpose::Repair,
         schema: 1,
         token_sha256: sha.clone(),
         lane_key: r.lane.clone(),
@@ -2069,6 +2120,8 @@ fn hp1_route_f1_the_token_write_is_refused_and_begin_finds_none() {
         issued_at: t,
         expires_at: t + 3_600.0,
         used_by_repair: None,
+        text_sha256: None,
+        used_at: None,
     };
     let body = serde_json::to_string(&forged).unwrap();
     let target = oo::token_path_in(&r.root, &sha);
@@ -2202,6 +2255,62 @@ fn hp2_an_autonomous_start_respects_the_product_pause() {
     assert_eq!(e.message, format!("repair.record: {id2}: {PRODUCT_PAUSE_ROUND_KO}"));
 }
 
+#[test]
+fn hp2_missing_pack_explains_the_hold_and_restoration_allows_round_two() {
+    let _lock = crate::governance::PACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut r = rig("hp2-restore");
+    let _env = cys::pack::EnvGuard::set("CYS_LOCAL_DIR", r.root.parent().unwrap());
+    assert_eq!(cys::repair::paths::repairs_root(), r.root);
+    let daemon = crate::team_gate_tests::tmp_daemon("hp2-restore", false);
+    daemon.paused.store(false, Ordering::SeqCst);
+    r.daemon = Some(daemon);
+    r.grant_on(1);
+    let t = now0();
+    let w = seat(3, "worker");
+    let away = r.pack.with_file_name("preserved-pack");
+    let begin = |at| r.call(at, &w, "begin", json!({"trigger":"grant","files":["bin/a.py"]}));
+    assert!(!r.pack.join("AUTOPILOT_PAUSED").exists());
+    std::fs::rename(&r.pack, &away).unwrap();
+    let start = begin(t - 1.0).unwrap_err();
+    assert_eq!(start.code, cys::repair::types::ERR_PRECONDITION);
+    assert_eq!(r.claims(), 0);
+    std::fs::rename(&away, &r.pack).unwrap();
+    let id = begin(t).unwrap()["repair"].as_str().unwrap().to_string();
+    let record = |at| r.call(at, &w, "record", json!({"repair":id,"note":"try"}));
+    record(t + 1.0).unwrap();
+    r.call(t + 2.0, &seat(7, "reviewer-codex"), "attest_verify",
+        json!({"repair":id,"verdict":"fail","note":"again"})).unwrap();
+
+    std::fs::rename(&r.pack, &away).unwrap();
+    let error = record(t + 3.0).unwrap_err();
+    assert_eq!(error.code, cys::repair::types::ERR_PRECONDITION);
+    std::fs::write(&r.pack, b"file").unwrap();
+    assert_eq!(record(t + 3.5).unwrap_err().message, error.message);
+    std::fs::remove_file(&r.pack).unwrap();
+    assert_eq!(r.rec(&id).attempt, 1);
+    std::fs::rename(&away, &r.pack).unwrap();
+    assert_eq!(record(t + 4.0).unwrap()["attempt"], json!(2));
+    assert_eq!(r.claims(), 1);
+    let explains = |s: &str| s.contains("팩 폴더") && s.contains("복구") && s.contains("다음 확인")
+        && s.contains("AUTOPILOT_PAUSED") && !s.contains("일시정지") && !s.contains("cys pause");
+    assert!(explains(&start.message) && explains(&error.message), "{}\n{}", start.message, error.message);
+}
+
+#[test]
+fn hp2_missing_marker_requires_a_valid_pack_and_recovers() {
+    let r = rig("hp2-parent");
+    let root = r.pack.join("returning-pack");
+    assert!(matches!(pause_mark_present(&root), Some(ProductPause::PackUnavailable)), "a missing pack cannot establish an absent marker");
+    std::fs::create_dir(&root).unwrap();
+    assert!(pause_mark_present(&root).is_none(), "an empty pack directory must allow recovery");
+    std::fs::remove_dir(&root).unwrap();
+    std::fs::write(&root, b"not a directory").unwrap();
+    assert!(matches!(pause_mark_present(&root), Some(ProductPause::PackUnavailable)), "an invalid pack cannot establish an absent marker");
+    std::fs::remove_file(&root).unwrap();
+    std::fs::create_dir(&root).unwrap();
+    assert!(pause_mark_present(&root).is_none(), "restoring the directory clears the hold");
+}
+
 /// RULINGS HP2 (T4e) — the pack's mark is read the bounded way: absent → not paused; present (a file, an empty
 /// directory, a dangling link — nothing is followed or read) → paused; not judgeable (the pack path is a file, or
 /// the pack cannot be searched) → paused. The daemon's kill-switch alone pauses too; production passes the daemon
@@ -2209,21 +2318,21 @@ fn hp2_an_autonomous_start_respects_the_product_pause() {
 #[test]
 fn hp2_the_pause_mark_is_read_the_bounded_way() {
     let r = rig("hp2-mark");
-    assert!(!pause_mark_present(&r.pack));
+    assert!(pause_mark_present(&r.pack).is_none());
     let mark = r.pack.join("AUTOPILOT_PAUSED");
     std::fs::write(&mark, b"").unwrap();
-    assert!(pause_mark_present(&r.pack));
+    assert!(matches!(pause_mark_present(&r.pack), Some(ProductPause::Paused)));
     std::fs::remove_file(&mark).unwrap();
     std::fs::create_dir(&mark).unwrap();
-    assert!(pause_mark_present(&r.pack), "a directory of that name counts");
+    assert!(pause_mark_present(&r.pack).is_some(), "a directory of that name counts");
     std::fs::remove_dir(&mark).unwrap();
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(r.pack.join("no-such-target"), &mark).unwrap();
-        assert!(pause_mark_present(&r.pack), "a dangling link counts (never followed)");
+        assert!(pause_mark_present(&r.pack).is_some(), "a dangling link counts (never followed)");
         std::fs::remove_file(&mark).unwrap();
     }
-    assert!(pause_mark_present(&r.pack.join("soul.md")), "not judgeable (the pack path is a file) → paused");
+    assert!(pause_mark_present(&r.pack.join("soul.md")).is_some(), "not judgeable (the pack path is a file) → paused");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -2233,14 +2342,14 @@ fn hp2_the_pause_mark_is_read_the_bounded_way() {
         let unjudgeable = std::fs::symlink_metadata(shut.join("AUTOPILOT_PAUSED"))
             .is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound);
         if unjudgeable {
-            assert!(pause_mark_present(&shut), "a pack that cannot be searched → paused");
+            assert!(pause_mark_present(&shut).is_some(), "a pack that cannot be searched → paused");
         }
         std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     let daemon = crate::team_gate_tests::tmp_daemon("t4e-hp2-mark", false);
-    assert!(!product_pause_in_force(&daemon, &r.pack));
+    assert!(product_pause_in_force(&daemon, &r.pack).is_none());
     daemon.paused.store(true, Ordering::SeqCst);
-    assert!(product_pause_in_force(&daemon, &r.pack));
+    assert!(matches!(product_pause_in_force(&daemon, &r.pack), Some(ProductPause::Paused)));
     let src = include_str!("repair.rs");
     // T5b joined (rebase onto batch 7 — old expectation 2 and 2: `handle` and the seat release): T5b's
     // `with_daemon_ctx` is the third production context and reads the kill-switch the same way
@@ -2251,3 +2360,11 @@ fn hp2_the_pause_mark_is_read_the_bounded_way() {
     );
     assert_eq!(src.matches("product_pause: &product_pause,").count(), 3);
 }
+
+/// 0156-OWNERMARK: only the owner's own keys give his permission.
+#[path = "repair_ownermark_tests.rs"]
+mod ownermark_tests;
+
+/// A7372-1, R7: the own approved set (RED, NOT RUN).
+#[path = "repair_rules_tests.rs"]
+mod rules_tests;

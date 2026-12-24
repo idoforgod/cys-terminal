@@ -568,10 +568,17 @@ fn shell_seats_and_human_keys_keep_the_existing_path() {
     let h = rpc(&fx, "surface.send_text", json!({"surface_id": ag.id, "text": "abc", "human": true, "quiet": true}));
     assert!(h["result"].get("held").is_none() && h["result"].get("request_id").is_none(), "{h}");
     assert_eq!(ag.pending_input_bytes.load(Ordering::Relaxed), 3, "human keys counted at once");
-    // The owner's Enter (GUI sendRaw "\r", human) stays a raw human key: no agent request, submitted at once.
+    // The owner's Enter (GUI sendRaw "\r", human) stays a raw human key: no agent request. Ghost g5 (head ruling D2 (b)) +
+    //   FIX1 M3 (head approval of ask fb7383e569bae4c7): where the D1 composer verdict governs this Claude seat (a turn source)
+    //   the Enter is line content until a consumed turn - count 3 + CR = 4; elsewhere it keeps today's reset - 0 (C-GHOST-1).
+    let kept = crate::governance::d1_governs(&ag);
     let enter = rpc(&fx, "surface.send_text", json!({"surface_id": ag.id, "text": "\r", "human": true, "quiet": true}));
     assert!(enter["result"].get("request_id").is_none(), "a human Enter is not an agent write: {enter}");
-    assert_eq!(ag.pending_input_bytes.load(Ordering::Relaxed), 0, "the human Enter submitted the line at once");
+    assert_eq!(
+        ag.pending_input_bytes.load(Ordering::Relaxed),
+        if kept { 4 } else { 0 },
+        "Ghost g5 + FIX1 M3: a D1 Claude seat keeps the owner's Enter as line content until a consumed turn; elsewhere it resets"
+    );
     assert!(written_ids(&fx).is_empty());
 }
 

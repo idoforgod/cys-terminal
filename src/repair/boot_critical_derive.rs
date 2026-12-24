@@ -514,6 +514,7 @@ pub const BY_CONSTRUCTION_DROPS: &[(&str, &str)] = &[(
 /// `javis_formation.py`, `cys-dept`) — none obeys this file's answer as a stop. Stated limit (not
 /// measured): a file that hangs.
 pub const DROPPED_CANDIDATES: &[(&str, &str)] = &[
+    ("bin/schedule_ownership.json", "(i) Missing or invalid JSON: C16 reports an unreadable policy, bootstrap completes with the same eight hook events in normal and team-deficit replay. (ii) C16 only governs the five-minute report. Bootstrap continues after preflight failure. Department creation warns on a failed schedule seed and keeps the original schedule (cys-dept seed_schedule)."),
     ("bin/javis_brief_lint.py", "(i) never read by the boot (tripwire, both scenes); broken with every unlisted file -> the boot completes · (ii) no stop branch: only preflight consults it, and the boot does not stop on preflight's answer (bootstrap 3594-3597) (C74 checks it exists)"),
     ("bin/javis_channels.py", "(i) read by the boot; broken alone -> the boot completes and the hooks are registered (bootstrap replay, both scenes) (orchestra's optional import with a fallback) · (ii) no stop branch: `orchestra check` does not consult it (only `channel-health`, orchestra 4858)"),
     ("bin/javis_cleanroom.py", "(i) read by the boot; broken alone -> the boot completes and the hooks are registered (bootstrap replay, both scenes) (a preflight check's tool) · (ii) no stop branch: only preflight consults it, and the boot does not stop on preflight's answer (bootstrap 3594-3597)"),
@@ -886,37 +887,37 @@ pub struct Registration {
     pub source: &'static str,
 }
 
-/// `src/pack.rs` `AWAKENING_HOOKS` → registrations (script, event, timeout).
-pub fn awakening_hooks(pack_rs: &str) -> Result<Vec<Registration>, String> {
-    let head = "pub const AWAKENING_HOOKS: [DesiredHook; ";
+/// `src/pack.rs` `AWAKENING_HOOKS` or `RULE_PART_HOOKS` (`name`) → registrations (script, event, timeout).
+pub fn rust_hooks(pack_rs: &str, name: &str) -> Result<Vec<Registration>, String> {
+    let head = format!("pub const {name}: [DesiredHook; ");
     let at = pack_rs
-        .find(head)
-        .ok_or_else(|| format!("anchor {PACK_RS} `AWAKENING_HOOKS` not found"))?;
+        .find(&head)
+        .ok_or_else(|| format!("anchor {PACK_RS} `{name}` not found"))?;
     let after = &pack_rs[at + head.len()..];
     let n: usize = after
         .chars()
         .take_while(|c| c.is_ascii_digit())
         .collect::<String>()
         .parse()
-        .map_err(|_| format!("anchor {PACK_RS} `AWAKENING_HOOKS`: array length unreadable"))?;
+        .map_err(|_| format!("anchor {PACK_RS} `{name}`: array length unreadable"))?;
     let body_start = after
         .find("= [")
-        .ok_or_else(|| format!("anchor {PACK_RS} `AWAKENING_HOOKS`: no `= [`"))?;
+        .ok_or_else(|| format!("anchor {PACK_RS} `{name}`: no `= [`"))?;
     let body_end = after
         .find("\n];")
-        .ok_or_else(|| format!("anchor {PACK_RS} `AWAKENING_HOOKS`: no closing `];`"))?;
+        .ok_or_else(|| format!("anchor {PACK_RS} `{name}`: no closing `];`"))?;
     let body = strip_rust_line_comments(&after[body_start..body_end]);
     let mut out = Vec::new();
     for blk in body.split("DesiredHook {").skip(1) {
         let blk = &blk[..blk.find('}').unwrap_or(blk.len())];
         let script = quoted_after(blk, "script: ").ok_or_else(|| {
-            format!("anchor {PACK_RS} `AWAKENING_HOOKS`: an entry without `script`")
+            format!("anchor {PACK_RS} `{name}`: an entry without `script`")
         })?;
         let event = quoted_after(blk, "event: ").ok_or_else(|| {
-            format!("anchor {PACK_RS} `AWAKENING_HOOKS`: `{script}` without `event`")
+            format!("anchor {PACK_RS} `{name}`: `{script}` without `event`")
         })?;
         let t_at = blk.find("timeout:").ok_or_else(|| {
-            format!("anchor {PACK_RS} `AWAKENING_HOOKS`: `{script}` without `timeout`")
+            format!("anchor {PACK_RS} `{name}`: `{script}` without `timeout`")
         })?;
         let t = blk[t_at + "timeout:".len()..].trim_start();
         let timeout = if t.starts_with("None") {
@@ -935,7 +936,7 @@ pub fn awakening_hooks(pack_rs: &str) -> Result<Vec<Registration>, String> {
             }
         } else {
             return Err(format!(
-                "anchor {PACK_RS} `AWAKENING_HOOKS`: `{script}` timeout unreadable"
+                "anchor {PACK_RS} `{name}`: `{script}` timeout unreadable"
             ));
         };
         out.push(Registration {
@@ -947,11 +948,22 @@ pub fn awakening_hooks(pack_rs: &str) -> Result<Vec<Registration>, String> {
     }
     if out.len() != n {
         return Err(format!(
-            "anchor {PACK_RS} `AWAKENING_HOOKS`: declared {n} entries, read {}",
+            "anchor {PACK_RS} `{name}`: declared {n} entries, read {}",
             out.len()
         ));
     }
     Ok(out)
+}
+
+/// 0156-PARTHOOKS, 0156-LOOKHOOK: every rule hook (`rules-*.sh`) is registered by Rust (an install, a launch) and by the preflight: the same rows.
+fn rule_parts_agree(rust: &[Registration], pf: &PreflightAnchors) -> Option<String> {
+    type Row = (String, String, Option<u32>);
+    let part = |s: &str| s.starts_with("rules-") && s.ends_with(".sh");
+    let key = |r: &Registration| (r.script.clone(), r.event.clone());
+    let rs: BTreeSet<Row> = rust.iter().map(|r| (r.script.clone(), r.event.clone(), r.timeout)).collect();
+    let py: BTreeSet<Row> = pf.registrations.iter().filter(|r| part(&r.script))
+        .map(|r| (r.script.clone(), r.event.clone(), pf.timeouts.get(&key(r)).copied())).collect();
+    (rs != py).then(|| format!("census: `RULE_PART_HOOKS` ({PACK_RS}) and the rule hooks of {PREFLIGHT} differ: {rs:?} / {py:?}"))
 }
 
 /// `src/agy_statusline.rs` `SCRIPT` / `SCRIPT_CMD` (excluded statusline hooks, O-C4-4).
@@ -1001,6 +1013,39 @@ pub struct PreflightAnchors {
     /// (rel, owner script)
     pub hook_bodies: Vec<(String, String)>,
     pub statusline: Vec<String>,
+}
+
+#[derive(Debug)]
+pub struct SlotHook {
+    pub script: String,
+    pub event: String,
+    pub matcher: String,
+    pub timeout: Option<u64>,
+}
+
+pub fn governed_slot_hooks(pf: &str) -> Result<Vec<SlotHook>, String> {
+    let anchors = preflight_anchors(pf)?;
+    let start = anchors.registrations.iter().find(|reg| reg.source == "javis_preflight.py _register_hook (C08)")
+        .ok_or("missing C08 SessionStart registration")?;
+    let mut required = vec![SlotHook { script: start.script.clone(), event: start.event.clone(), matcher: String::new(), timeout: None }];
+    let regular = py_const(pf, "SELFCORR_HOOKS")?;
+    let capability = py_const(pf, "CAPGATE_HOOK")?;
+    for row in regular.items().iter().chain(std::iter::once(&capability)) {
+        let [script, events] = row.items() else { return Err("malformed C28 hook row".into()); };
+        let script = script.as_str().ok_or("missing C28 hook script")?;
+        for spec in events.items() {
+            let [event, matcher] = spec.items() else { return Err("malformed C28 hook event".into()); };
+            let event = event.as_str().ok_or("missing C28 hook event")?;
+            let matcher = match matcher {
+                Py::Name(name) if name == "None" => "",
+                Py::Str(matcher) => matcher,
+                _ => return Err("unmeasurable C28 matcher".into()),
+            };
+            required.push(SlotHook { script: script.into(), event: event.into(), matcher: matcher.into(),
+                timeout: anchors.timeouts.get(&(script.into(), event.into())).copied().map(u64::from) });
+        }
+    }
+    Ok(required)
 }
 
 fn events_of(v: &Py, what: &str) -> Result<Vec<String>, String> {
@@ -1391,7 +1436,7 @@ pub fn settings_writer_census(src: &Sources) -> Vec<String> {
 }
 
 /// Census of the Rust hook writer: every `merge_desired_hooks(` call in `src/pack.rs` production
-/// text passes `AWAKENING_HOOKS`, and `DesiredHook {` literals are only the array's.
+/// text passes `AWAKENING_HOOKS`, `start_hooks(…)` or `missing_start_hooks` (all from these two lists), and `DesiredHook {` literals are only the two arrays'.
 pub fn rust_census(pack_rs: &str, declared: usize) -> Vec<String> {
     let mut errs = Vec::new();
     let prod = rust_production(pack_rs);
@@ -1424,7 +1469,7 @@ pub fn rust_census(pack_rs: &str, declared: usize) -> Vec<String> {
                     _ => {}
                 }
             }
-            if !call[..end].contains("AWAKENING_HOOKS") {
+            if !call[..end].contains("AWAKENING_HOOKS") && !call[..end].contains("start_hooks") {
                 errs.push(format!(
                     "census {PACK_RS}:{}: `merge_desired_hooks` called with a hook set other than `AWAKENING_HOOKS`",
                     no + 1
@@ -1434,7 +1479,7 @@ pub fn rust_census(pack_rs: &str, declared: usize) -> Vec<String> {
     }
     if literals != declared {
         errs.push(format!(
-            "census {PACK_RS}: {literals} `DesiredHook {{ … }}` literals in production code, `AWAKENING_HOOKS` declares {declared} — a hook set outside the anchors"
+            "census {PACK_RS}: {literals} `DesiredHook {{ … }}` literals in production code, `AWAKENING_HOOKS` and `RULE_PART_HOOKS` declare {declared} — a hook set outside the anchors"
         ));
     }
     errs
@@ -2428,11 +2473,15 @@ pub fn derive(src: &Sources) -> Result<Vec<GenEntry>, String> {
     errs.extend(preflight_census(&pf));
     errs.extend(settings_writer_census(src));
     // anchor readers: every failure is reported together with the census findings
-    let awakening = awakening_hooks(&pack_rs).map_err(|e| errs.push(e)).ok();
-    if let Some(a) = &awakening {
-        errs.extend(rust_census(&pack_rs, a.len()));
+    let awakening = rust_hooks(&pack_rs, "AWAKENING_HOOKS").map_err(|e| errs.push(e)).ok();
+    let parts = rust_hooks(&pack_rs, "RULE_PART_HOOKS").map_err(|e| errs.push(e)).ok();
+    if let (Some(a), Some(p)) = (&awakening, &parts) {
+        errs.extend(rust_census(&pack_rs, a.len() + p.len()));
     }
     let pfa = preflight_anchors(&pf).map_err(|e| errs.push(e)).ok();
+    if let (Some(p), Some(pfa)) = (&parts, &pfa) {
+        errs.extend(rule_parts_agree(p, pfa));
+    }
     let agy = agy_statusline_scripts(&agy_rs)
         .map_err(|e| errs.push(e))
         .ok();

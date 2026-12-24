@@ -99,6 +99,11 @@ HINTS = (
 CARD_CAP = 3500          # characters of the card body (ruling 5.1)
 HOOK_CAP = 9000          # characters the printer may emit; the hook output stays under 10,000 (ruling 5.2)
 HISTORY_KEEP = 3         # previous cards kept at the end of the same file
+# HISTORY ARCHIVE: a history block past HISTORY_KEEP is never just dropped - save first appends it verbatim to
+#   <card dir>/_restore-card-archive/<card name>.<stamp>.<pid>.<rand>.dropped.md (a new file per drop, nothing rewritten);
+#   if that write fails, nothing is dropped this time and the check says so. A save holds a per-card lock from read to replace.
+ARCHIVE_DIR = "_restore-card-archive"
+SAVE_LOCK_WAIT_S = 15.0  # HISTORY ARCHIVE: the longest wait for another save of the same card
 READ_CAP = 4 * 1024 * 1024
 # SAFEIO (integration-0.15.2): bytes check_file may read before the READ_CAP characters are taken. Card files are the seats'
 #   SESSION_STATE.md / <ROLE>_TODO.md; largest measured on the dev host 2026-11-25: 4,522,211 B
@@ -459,7 +464,13 @@ def _normalize_card(card_text):
 
 
 def build_text(old_text, card_text, now=None):
-    """Pure: the new file text. Preamble (TODO declaration, title) stays first; the new card follows; the rest of the file is
+    """Pure: (new file text, stamp) - see build_parts."""
+    new, stamp, _dropped = build_parts(old_text, card_text, now=now)
+    return new, stamp
+
+
+def build_parts(old_text, card_text, now=None, keep=HISTORY_KEEP):
+    """Pure: (new file text, stamp, dropped history blocks as line lists). Preamble (TODO declaration, title) stays first; the new card follows; the rest of the file is
     kept in order; the previous card becomes the newest history block at the end; at most HISTORY_KEEP history blocks.
     Only a complete block (its own end line) is replaced or moved to the history; a damaged one stays as ordinary text."""
     stamp = _stamp_now(now)
@@ -468,7 +479,8 @@ def build_text(old_text, card_text, now=None):
     if active is not None:
         prev = parse_block(active)
         history.insert(0, [PREV_FMT % (prev["stamp"] or "unknown")] + prev["body"].split("\n") + [PREV_END])
-    history = history[:HISTORY_KEEP]
+    dropped = history[keep:] if keep is not None else []
+    history = history[:keep] if keep is not None else history
     while rest and not rest[-1].strip():
         rest.pop()
     while rest and not rest[0].strip():
@@ -483,7 +495,45 @@ def build_text(old_text, card_text, now=None):
         out += [""] + rest
     for h in history:
         out += [""] + h
-    return "\n".join(out) + "\n", stamp
+    return "\n".join(out) + "\n", stamp, dropped
+
+
+def archive_dir(path):
+    return os.path.join(os.path.dirname(os.path.abspath(path)), ARCHIVE_DIR)
+
+
+def _archive_dropped(path, dropped, stamp):
+    """Write the dropped history blocks verbatim to a NEW file of their own:
+    <card dir>/_restore-card-archive/<card name>.<stamp>.<pid>.<random>.dropped.md (no existing file is read or rewritten).
+    -> (archive path, None) on success, else (None, one line why)."""
+    import javis_safe_io  # SAFEIO: imported where used
+    import secrets as _secrets
+    adir = archive_dir(path)
+    apath = os.path.join(adir, "%s.%s.%d.%s.dropped.md" % (os.path.basename(path), re.sub(r"[^0-9A-Za-z]", "", stamp),
+                                                         os.getpid(), _secrets.token_hex(4)))
+    add = ["## dropped from %s by the save of %s (%d block(s), verbatim)" % (os.path.abspath(path), stamp, len(dropped))]
+    for h in dropped:
+        add += [""] + list(h)
+    data = ("\n".join(add) + "\n").encode("utf-8")
+    try:
+        os.makedirs(adir, exist_ok=True)
+        if os.path.lexists(apath):
+            return None, "archive name already taken: %s" % apath
+        try:
+            javis_safe_io.write_atomic(apath, data, card_root(path) or adir, mode=0o666)
+            back = javis_safe_io.read_regular(apath, len(data) + 1, owned_dir=card_root(path) or adir)
+        except javis_safe_io.Refused as e:
+            if not javis_safe_io.is_platform_unsupported(e):
+                return None, "archive not written: %s" % e
+            javis_safe_io.warn_unsupported_once("cycle log / card")
+            _legacy_card_write(apath, data)
+            with open(apath, "rb") as f:
+                back = f.read()
+        if back != data:
+            return None, "archive read-back differs: %s" % apath
+    except OSError as e:
+        return None, "archive not written: %s: %s" % (type(e).__name__, e)
+    return apath, None
 
 
 def _legacy_card_write(path, data):
@@ -502,9 +552,63 @@ def _legacy_card_write(path, data):
             os.remove(tmp)
 
 
+def _link_on_card_path(path):
+    """SAFEIO: the first folder from the card's stable root (card_root) down to the card's own folder that is a link or
+    reparse point -> (that folder, the refusal), else (None, None). With no stable root (a card named by hand outside both
+    layouts) only the card's own folder is checked. A folder that does not exist yet is not a link, nor is anything below it.
+    Lexical and read-only: it runs before the save creates anything."""
+    import javis_safe_io  # SAFEIO: imported where used (see the sys.path line at the top)
+    d = os.path.dirname(os.path.normpath(os.path.abspath(path)))
+    root = card_root(path)
+    chain = [d]
+    if root is not None:
+        chain, cur = [root], root
+        rel = os.path.relpath(d, root)
+        for part in ([] if rel == os.curdir else rel.split(os.sep)):
+            cur = os.path.join(cur, part)
+            chain.append(cur)
+    for p in chain:
+        try:
+            st = os.lstat(p)
+        except FileNotFoundError:
+            break
+        except OSError as e:
+            return p, "%s cannot be checked for a link: %s" % (p, e)
+        try:
+            javis_safe_io.check_not_link(st, p)
+        except javis_safe_io.Refused as e:
+            return p, str(e)
+    return None, None
+
+
 def save(path, card_text, now=None):
-    """Write the card as the top block. -> (rc, info dict). rc 1 = existing file unreadable, or the write refused by
-    javis_safe_io (left untouched either way)."""
+    """Write the card as the top block. -> (rc, info dict). rc 1 = existing file unreadable, a link on the card's path, or the
+    write refused by javis_safe_io (left untouched in every case)."""
+    # HISTORY ARCHIVE: one save of a card at a time, from the first read to the last replace (two overlapping saves lost a card body)
+    #   The lock is '.<card name>.lock' beside the card (the same O_NOFOLLOW lock the session record uses), so a broken archive
+    #   folder never stops a save.
+    #   SAFEIO: before ANYTHING is created (folder, lock, card), every folder from the stable root down to the card's folder
+    #   is checked: a link or reparse point there refuses the save at once - no lock file and no folder is ever made past a
+    #   link, and no save runs unlocked. Then the card's folder is made (a new card in a new folder - gemini r2 major).
+    bad, why = _link_on_card_path(path)
+    if bad is not None:
+        return 1, {"error": "not written, the file is not touched, nothing created: %s" % why}
+    d = os.path.dirname(os.path.abspath(path))
+    try:
+        os.makedirs(d, exist_ok=True)
+    except OSError as e:
+        return 1, {"error": "card folder cannot be made, not touched: %s: %s" % (type(e).__name__, e)}
+    lfd = _lock_record(path, SAVE_LOCK_WAIT_S)
+    if lfd is None:
+        return 1, {"error": "card lock '.%s.lock' not taken within %.0f s (another save running, or the lock cannot be opened)"
+                            " - not touched, save again" % (os.path.basename(path), SAVE_LOCK_WAIT_S)}
+    try:
+        return _save_locked(path, card_text, now)
+    finally:
+        _unlock_record(lfd)
+
+
+def _save_locked(path, card_text, now):
     old = ""
     if os.path.exists(path):
         try:
@@ -513,7 +617,13 @@ def save(path, card_text, now=None):
             old = raw.decode("utf-8")
         except (OSError, UnicodeDecodeError) as e:
             return 1, {"error": "existing file unreadable, not touched: %s" % e}
-    new, stamp = build_text(old, card_text, now=now)
+    new, stamp, dropped = build_parts(old, card_text, now=now)
+    archived, kept_all = None, None
+    if dropped:  # archive before the card file loses them; a failed archive keeps every block this time
+        archived, why = _archive_dropped(path, dropped, stamp)
+        if why:
+            kept_all = why
+            new, stamp, dropped = build_parts(old, card_text, now=now, keep=None)
     d = os.path.dirname(os.path.abspath(path))
     os.makedirs(d, exist_ok=True)
     # SAFEIO (integration-0.15.2): temp + fsync + replace through javis_safe_io.write_atomic - its temp is random and opened
@@ -542,8 +652,14 @@ def save(path, card_text, now=None):
         res["warn"].append("%d card marker line(s) stand without its end line (damaged or missing) - the text there is kept "
                            "as ordinary text, nothing was moved or dropped; repair or delete it by hand: %s"
                            % (len(loose), loose[0][:80]))
-    return 0, {"path": path, "stamp": stamp, "old_bytes": len(old.encode("utf-8")),
-               "new_bytes": len(new.encode("utf-8")), "check": res}
+    if kept_all:
+        res["ok"] = False             # the CLI then prints the warning (the save itself succeeded: exit 0)
+        res["warn"].append("history past %d blocks kept in the file - %s" % (HISTORY_KEEP, kept_all))
+    info = {"path": path, "stamp": stamp, "old_bytes": len(old.encode("utf-8")),
+            "new_bytes": len(new.encode("utf-8")), "check": res}
+    if archived:
+        info["archived"] = archived
+    return 0, info
 
 
 # ── SessionStart printer ─────────────────────────────────────────────────────────────────────────────────────────
@@ -1240,7 +1356,11 @@ def orders_lines(res, stamp, card_epoch, room):
 
     while shown and sum(len(x) + 1 for x in block()) > room:
         shown.pop()
-    return block()
+    lines = block()
+    if not shown and sum(len(x) + 1 for x in lines) > room:   # not even the counting lines fit (a long folder name stands in them)
+        lines = ["RECEIVED AFTER THIS CARD: %s%d more, not in the card below - no room to list them."
+                 % ("INCOMPLETE - " if warn or bad else "", len(rows))]
+    return lines
 
 
 def hook_text(role, source, pack=None, cwd=None, now=None, sessions=None, cur_path=None, orders=None, deadline=None,
@@ -1304,22 +1424,24 @@ def hook_text(role, source, pack=None, cwd=None, now=None, sessions=None, cur_pa
     fixed = sum(len(x) + 1 for x in lines) + len(HOOK_NOTE) + 2
     # R7 (gemini m2): the room is computed from the body length the printer will REALLY print. A card that fits is never cut
     # for the block (15a-2 rule: fewer orders instead); a card too long to print whole is cut anyway, so the block keeps
-    # ORDERS_MIN_ROOM instead of being emptied by the uncut length.
-    body_fit = HOOK_CAP - 200 - fixed - 1
-    room = body_fit - len(body) if len(body) <= body_fit else ORDERS_MIN_ROOM
+    # ORDERS_MIN_ROOM instead of being emptied by the uncut length. A card fits when it leaves room for the block in its
+    # shortest form; the lengths are those of the real lines, for the folder's name stands in them.
+    room = HOOK_CAP - fixed - 1 - len(body)
     own = None
     if res.get("state") == "absent":             # U2: no explicit source -> the pack's own ledger, nothing for a user to set
         own = ledger_lines(role, pack, deadline, ep, t)
     try:
+        if room < sum(len(x) + 1 for x in orders_lines(res, stamp, ep, 0)):
+            room = ORDERS_MIN_ROOM
         lines += own if own is not None else orders_lines(res, stamp, ep, room)
     except Exception as e:  # noqa: BLE001 - R2: the card and the age line print whatever the ledger holds
         lines.append("RECEIVED AFTER THIS CARD: the order block could not be built (%s) - orders after %s are not shown."
                      % (_clean(str(e))[:120], stamp or "an unreadable stamp"))
     head = "\n".join(lines + [HOOK_NOTE]) + "\n\n"
-    room = HOOK_CAP - len(head) - 200
-    if len(body) > room:
-        body = body[:max(room, 0)] + ("\n[... card cut at %d of %d characters - read the rest in %s]"
-                                      % (max(room, 0), len(card["body"]), path))
+    if len(head) + len(body) + 1 > HOOK_CAP:
+        cut = "\n[... card cut at %d of %d characters - read the rest in %s]"
+        room = max(HOOK_CAP - len(head) - 1 - len(cut % (HOOK_CAP, len(body), path)), 0)
+        body = body[:room] + cut % (room, len(body), path)
     return head + body + "\n"
 
 

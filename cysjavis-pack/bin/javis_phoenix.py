@@ -105,6 +105,7 @@ PHOENIX_EXIT_FAILED = 1    # FAILED · INCOMPLETE(재시도 소진 후 미부활
 PHOENIX_EXIT_DEGRADED = 3  # UNVERIFIED · DEGRADED(부활은 됐으나 세션 미검증) — 재시도 가치 있음
 PHOENIX_EXIT_BREAKER = 5   # BREAKER_OPEN(크래시루프 정지) — 재시도 금지(폭주 방지·사람 승인)
 PHOENIX_EXIT_CORRUPT = 6   # 손상 감지 / cys identity 불일치 — 재시도 금지(사람 개입)
+CYS_RESTORE_EXIT_BUSY = 75  # A4578 S2 m0: `cys restore` = cys::EXIT_BOOT_BUSY (lib.rs): busy, nothing started, try later
 
 
 def restore_exit_code(result):
@@ -259,6 +260,16 @@ def cli_fresh_roles(text):
     return {m.group(1) for m in _CLI_FRESH_LINE_RE.finditer(text or "")}
 
 
+_RESTORE_OUTCOME_RE = re.compile(r"(?m)^\[restore\] role=(\S+) outcome=(\w+)$")
+# A5816: role, conversation, project folder of a seat `cys restore` resumes elsewhere than its record says (lib.rs restore_resume_label)
+_RESTORE_RESUME_RE = re.compile(r"(?m)^\[restore\] role=(\S+) resume=(\S+) in=(.+)$")
+
+
+def restore_outcomes(text):
+    """A4578 S2 r2 (codex M4, M5): role -> the word `cys restore` printed for it (cys.rs restore_outcome); a role it did not name is not in it."""
+    return dict(_RESTORE_OUTCOME_RE.findall(text or ""))
+
+
 def legacy_verify_outcome(exp, obs, resume_mode=None):
     """비-F1(재개 예상) 역할의 topology 축 판정 — 순수 함수(진리표 검체 대상) → (outcome, reason).
 
@@ -295,7 +306,7 @@ def fresh_expected(entry):
     #   ★리뷰 R1b: CLI 는 이제 placeholder 없는 어댑터(`resume_arg: "--continue"`)에도 같은 파일 검사를 **앞**에서
     #   한다(파일 없음 → 접미 0 · fresh) — 그래서 이 예상은 어댑터 설정을 모르고도 CLI 와 갈리지 않는다.
     path = "%s/%s.jsonl" % (_session_project_dir(entry), sid)
-    missing = not os.path.exists(path)   # Rust `Path::exists` 와 동일(isfile 아님)
+    missing = not os.path.isfile(path)   # Rust `Path::is_file` 와 동일 (A4578 S1 R4: a directory is no transcript)
     if missing:
         return True, "no_session_file"
     # ★리뷰 R3(codex major): 세션 파일이 있어도 **어댑터가 효력 있는 접미를 못 내면** CLI 는 fresh 로 띄운다
@@ -1458,6 +1469,8 @@ def desired_roster_path(socket):
 
 def load_desired_roster(socket):
     p = desired_roster_path(socket)
+    if not os.path.exists(p) and _roster_file_status(p + ".bak") == "valid":
+        p += ".bak"   # 0156-ROSTER: gone beside its last good copy = damage, not a fresh install (_desired_view says it and holds)
     if os.path.exists(p):
         try:
             d = json.load(open(p, encoding="utf-8"))
@@ -1857,6 +1870,32 @@ def observe_and_persist_roster(socket, rebase=False):
         _release_lease(_lock)
 
 
+def one_record_per_role(entries, socket=None):
+    """A4578 S2: the record of each role that `cys restore` starts - the twin of cys.rs one_record_per_role (same order of choice, same
+    file of cases: tests/fixtures/a4578_s2_records.json). Its cwd is the folder `cys restore` starts it in (codex S2 r2 M3); saved_cwd keeps its own."""
+    entries = [e for e in entries or [] if isinstance(e, dict) and isinstance(e.get("role"), str) and e["role"]]
+    try:
+        with open(_dept_discovery_roots()[1], encoding="utf-8-sig") as f:
+            row = next((r for r in json.load(f)["depts"].values() if r.get("socket") == socket), {})
+    except (OSError, ValueError, KeyError, AttributeError):
+        row = {}
+    pack, own = row.get("pack_dir") or os.path.join(HOME, ".cys", "pack"), row.get("cwd") or HOME
+    own = own if isinstance(own, str) and os.path.isdir(own) else HOME   # A4578 S2 D1: a registered folder that is gone = home, as cys.rs lane_folder
+    ours = lambda e: e.get("cwd") == own or (str(e.get("cwd") or "") + os.sep).startswith(pack.rstrip(os.sep) + os.sep)  # noqa: E731
+    out = {}
+    for role in dict.fromkeys(e["role"] for e in entries):
+        every = [e for e in entries if e["role"] == role]
+        pool = [e for e in every if e.get("unknown_kept") is not True] or every
+        talk = any(e.get("session_id") for e in pool)
+        marked = [e for e in pool if e.get("holder") is True and (e.get("session_id") or not talk)]
+        answered = [e for e in pool if isinstance(e.get("answered_at"), (int, float))]   # UPDATE4-2: the newest answer comes first, as cys.rs
+        marked = [max(answered, key=lambda e: e["answered_at"])] if answered else marked
+        pick = (marked[:1] or [e for e in pool if ours(e)][-1:] or pool[-1:])[0]
+        mine = (marked or len(pool) == 1 or ours(pick)) and os.path.isdir(str(pick.get("cwd") or ""))
+        out[role] = pick if mine else dict(pick, cwd=own, saved_cwd=pick.get("cwd"))
+    return list(out.values())
+
+
 def _desired_view(socket, rebase=False, intents=None, intents_truncated=False):
     """desired 로스터의 관측 병합(A-S1 replace · 스냅샷 · topology · live · ephemeral · C3 판정)만 한다 —
     intent 재동기 RPC·C3 이벤트·영속(write)은 하지 않는다(0.14.56 plan 과 restore 가 공유하는 한 경로).
@@ -1870,6 +1909,17 @@ def _desired_view(socket, rebase=False, intents=None, intents_truncated=False):
         _dp = desired_roster_path(socket)
         if os.path.exists(_dp):
             prev = json.load(open(_dp, encoding="utf-8"))
+        elif _roster_file_status(_dp + ".bak") == "valid":
+            # 0156-ROSTER: the copy may be older than the last closing of a seat, so the mark of a recovered file goes with it:
+            #   seats are held until a healthy topology settles the closed ones (as after a torn file), and the next write puts the file back.
+            with open(_dp + ".bak", encoding="utf-8") as f:
+                prev = dict(json.load(f), recovered_from={"source": "bak", "ts": _now()})
+            log("★C2 폴백: desired_roster.json 부재 — 직전 유효본 %s 을 쓴다(역할 %d개)." % (_dp + ".bak", len(prev.get("roster") or {})))
+        else:
+            _left = sorted(os.path.basename(f) for f in glob.glob(glob.escape(_dp) + ".*"))
+            if _left:
+                log("★C2 경고: desired_roster.json 부재 · 쓸 수 있는 .bak 없음 — 이전 파일의 흔적 %s. 대장을 topology·세대 스냅샷·"
+                    "생존 좌석으로만 다시 세운다: 그 파일에만 있던 역할은 복원되지 않는다." % _left)
     except Exception:
         prev = {}
     last_seen_rev = prev.get("tombstones_rev")
@@ -1943,8 +1993,8 @@ def _desired_view(socket, rebase=False, intents=None, intents_truncated=False):
     for role, e in _snap.items():
         if not _is_ephemeral_role(role, e):
             roster[role] = e
-    for e in topo.get("entries", []):
-        if e.get("role") and not _is_ephemeral_role(e["role"], e):
+    for e in one_record_per_role(topo.get("entries", []), socket):   # A4578 S2 (and S1 H5: a held record only if no other is left)
+        if not _is_ephemeral_role(e["role"], e):
             roster[e["role"]] = e
     # ★Phase 7: 라이브 role 직접 병합 — claim-role 즉시 자동 등재(topology 영속 지연/침식 무관).
     for role, _surfs in live_role_surfaces(socket).items():
@@ -1959,6 +2009,11 @@ def _desired_view(socket, rebase=False, intents=None, intents_truncated=False):
         elif v == "ambiguous":
             tombstones.add(role)  # 부활 보류(엔트리 보존·target 제외)
             log("★P2-1 escalation: 비표준 ephemeral 변형(%s) 판정 애매 — 부활 보류(사람 판단·untomb 로 재편입)." % role)
+    # A4578 S1 1d + H5: a role is held here (kept, not started) only if every record of it is held - its login folder is
+    #   unknown and no decided record is left (the daemon holds the same set and refuses the rest).
+    _decided = {e.get("role") for e in topo.get("entries", []) if e.get("unknown_kept") is not True}
+    tombstones.update(e["role"] for e in topo.get("entries", [])
+                      if e.get("role") and e.get("unknown_kept") is True and e["role"] not in _decided)
     # ★codex W2 BLOCKING: 묘비 역할의 **roster 엔트리는 보존**한다(pop 금지). 배제는 부활 target 산정 시점에
     #   tombstones 대조로 수행(run_restore·cmd_reconcile). 엔트리·메타(session/cwd/agent)가 남아 있어야 데몬이
     #   묘비를 해제(untomb)하면 즉시 부활 가능하다 — 과거 pop 은 untomb 를 무의미하게 만드는 함정(false-green).
@@ -2460,12 +2515,8 @@ def restore_workload_units(topo, live_view, include_master=False):
     과대 방향(안전)만 남긴다 — Windows 의 env 미주입 빈 좌석(in-seat 생략)도 +1 로 센다."""
     tombs = set(t for t in (topo.get("tombstones") or []) if isinstance(t, str))
     units = 0
-    for e in topo.get("entries") or []:
-        if not isinstance(e, dict):
-            continue
-        role = e.get("role")
-        if not isinstance(role, str) or not role:
-            continue
+    for e in one_record_per_role(topo.get("entries")):   # A4578 S2: one start per role
+        role = e["role"]
         if role in tombs:
             continue
         if role == "master" and not include_master:
@@ -2569,15 +2620,18 @@ def spawn_production(socket, pending_roles, include_master=False, units=None, ha
     return {"backend": "production(cys restore)", "rc": r.returncode,
             "timeout_s": budget, "units": n, "stall_s": stall, "stalled": stalled,
             "out": (r.stdout or r.stderr or "").strip()[:800],
-            "fresh_observed": sorted(cli_fresh_roles(streams))}
+            "fresh_observed": sorted(cli_fresh_roles(streams)), "outcomes": restore_outcomes(streams),
+            "resumes": {r: [sid, d] for r, sid, d in _RESTORE_RESUME_RE.findall(streams)}}
 
 
-def spawn_fresh_production(socket, role, agent):
+def spawn_fresh_production(socket, role, agent, cwd=None, config_dir=None):
     """★Phase11 독약세션 fresh-fallback(prod): 무 resume 로 새 세션 기동(cys launch-agent).
     cys restore 는 topology 의 session_id 를 resume 하므로 독약 세션이면 계속 실패한다 → 세션핀을 버리고
     launch-agent 로 fresh 기동한다. launch-agent 는 역할 디렉티브를 자동 주입한다(각성). 세션 보존은 포기하지만
     (원 세션이 독약이므로 불가피) 노드는 부활한다. 원장(SESSION_STATE/TODO) 재주입은 후행 reinject 단계가 담당."""
-    r = cys("launch-agent", "--role", role, "--agent", agent or "claude", socket=socket, timeout=60)
+    # A4578 M1-k: the fresh seat starts in its saved cwd, on its recorded claude folder (one effective folder).
+    extra = (["--cwd", cwd] if cwd else []) + (["--config-dir", config_dir] if config_dir else [])
+    r = cys("launch-agent", "--role", role, "--agent", agent or "claude", "--fresh", *extra, socket=socket, timeout=60)
     return {"rc": r.returncode, "out": (r.stdout or r.stderr or "").strip()[:400]}
 
 
@@ -3188,6 +3242,9 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
     #   topology 를 읽으므로 단위가 준다). 한 번이라도 상한에 걸리면(rc=124) 이후 회차는 종전 90s(행 의심).
     _units_view = live
     _restore_hang = False
+    held_now = set()   # A4578 S1 D2: roles the daemon held at spawn (launch-agent exit 92)
+    held_off, said_all = {}, {}   # A4578 S2 r2: role -> the word of `cys restore` that left it alone this run; every word it printed
+    resumes = {}   # A5816: role -> [conversation, project folder] `cys restore` said it resumes (not its record's)
     # ★D1: 스폰 **전** 자료는 재시도 회차가 아니라 **이 실행**에 한 번만 찍는다(회차 스냅샷이 덮으면
     #   귀속 판정이 중간 상태를 보고 '새 pane' 을 선언한다). 출처·신뢰·열거는 같은 파싱의 것이다(:1856-1878).
     _d1_pre_prov = _last_liveness_provenance()
@@ -3250,17 +3307,22 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
             fresh_observed.update(res.get("fresh_observed") or [])
             jevent(j, "*", "spawn", "ok" if res["rc"] == 0 else "fail",
                    "attempt %d · %s" % (attempt, json.dumps(res, ensure_ascii=False)))
+            # A4578 S2 r2 (codex M4, M5): left alone (busy, unreadable, closed; exit 75 without a line = an older cys) = no retry, no fresh start
+            said = res.get("outcomes") or {}; said_all.update(said); resumes.update(res.get("resumes") or {})
+            held_off.update({r: said.get(r, "busy") for r in need if said.get(r) in ("busy", "unreadable", "closed", "waiting", "held") or (res["rc"] == CYS_RESTORE_EXIT_BUSY and not said)})
             time.sleep(SPAWN_SETTLE)  # surface 등장 정착 대기(readiness 경합 완화)
             live2 = live_role_surfaces(socket)
             _units_view = live2
             still = []
             for role in need:
+                if role in held_off:
+                    continue   # A4578 S2 M1 (codex r3): left alone, nothing typed - no spawn mark; the next restore of this ticket tries it again
                 alive = [s for s in live2.get(role, []) if not s["exited"]]
                 if alive:
                     ref = alive[0]["surface"]
                     role_surface[role] = ref
                     j["roles"].setdefault(role, {"stages": {}})["surface"] = ref
-                    j["roles"][role]["expected_sid"] = entries.get(role, {}).get("session_id", "")
+                    j["roles"][role]["expected_sid"] = resumes[role][0] if role in resumes else entries.get(role, {}).get("session_id", "")
                     # ★D1: 재개 판정의 입력 — 스폰 전 스냅샷(출처·신뢰·열거·ref 집합) · 스폰 후 ref 집합 ·
                     #   스폰 전 좌석 결속 신원(실측 여부까지) · 프로젝트 디렉터리(F-1 전용 게이트 밖에서).
                     _rr = j["roles"][role]
@@ -3275,13 +3337,13 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
                     _rr["registered_before_surface"] = _ref_b
                     _rr["surface_ref"] = ref
                     if entries.get(role, {}).get("agent") in RESUME_SEAT_BOUND_AGENTS:
-                        _rr["resume_project_dir"] = (fresh_pre[role][1] if role in fresh_pre
+                        _rr["resume_project_dir"] = (resumes[role][1] if role in resumes else fresh_pre[role][1] if role in fresh_pre
                                                       else _session_project_dir(entries.get(role, {})))
                     if role in resume_mode:
                         j["roles"][role]["resume_mode"] = resume_mode[role]
                     # ★F-1(0.14.31 · 리뷰 R1): cys restore 입력상 fresh **예상** — 결과 플래그(fresh_fallback)가 아니라
                     #   `fresh_expected` 에만 기록한다. 성공(outcome 'fresh')은 verify 가 각성 증거로 확정한다.
-                    if role in fresh_pre and (fresh_pre[role][3] or role in fresh_observed):
+                    if role in fresh_pre and ((fresh_pre[role][3] and role not in resumes) or role in fresh_observed):
                         why, pre_dir, pre_sids, predicted = fresh_pre[role]
                         if not predicted:
                             # 예상은 '재개' 였는데 CLI 가 무 resume 로 띄웠다 — **관측이 이긴다**(승격 전용).
@@ -3327,11 +3389,16 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
                 ref, msg = spawn_surrogate(socket, role, fresh_sid, attempt=attempt, mode="fresh")
             else:
                 agent = entries.get(role, {}).get("agent", "claude")
-                res = spawn_fresh_production(socket, role, agent)
+                res = spawn_fresh_production(socket, role, agent, cwd=entries.get(role, {}).get("cwd") or None,
+                                             config_dir=entries.get(role, {}).get("claude_config_dir") or None)
                 time.sleep(SPAWN_SETTLE)
                 alive = [s for s in live_role_surfaces(socket).get(role, []) if not s["exited"]]
                 ref = alive[0]["surface"] if alive else None
                 msg = "cys launch-agent(fresh·rc=%s) → %s" % (res["rc"], ref or res["out"])
+                if res["rc"] == 92:   # A4578 S1 R1: held_login_folder - the seat is held, not failed
+                    jevent(j, role, "spawn", "held", "login folder unknown - not started: %s" % res["out"])
+                    held_now.add(role)
+                    continue
             if ref:
                 role_surface[role] = ref
                 rr = j["roles"].setdefault(role, {"stages": {}})
@@ -3364,6 +3431,12 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
     #   restore 끼리의 배타는 `restore.run.lock` 이 이 함수 끝까지 잇는다(이중 스폰·후행 쓰기 경합 0).
     #   고지: ②③ 도중에 **이미 Defer 로 끝난** 훅은 이 해제로 되살아나지 않는다 — reclaim 쪽 유계 재시도의 몫.
     _release_shared_restore_lease("spawn 완료 · 이후는 관측/재주입/재검증")
+    # A4578 S1 D2 (head S1-R2 final, codex M1): a role the daemon held leaves pending and the judged roles - it neither fails
+    #   the run nor gets the later stages; the journal keeps its "held" event and the result lists it.
+    pending = [r for r in pending if r not in held_now]
+    target_roles = [r for r in target_roles if r not in held_now]
+    pending = [r for r in pending if r not in held_off]   # A4578 S2 r2: roles `cys restore` left alone (busy, unreadable, closed)
+    target_roles = [r for r in target_roles if r not in held_off]
     for role in pending:
         surface = role_surface.get(role)
         if not surface:
@@ -3414,6 +3487,8 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
                 jevent(j, role, "resume", "ok" if sid else "fail", "observed_sid=%s" % sid)
                 save_journal(socket, ticket, j)
             # reinject
+            if not stage_done(j, role, "reinject") and said_all.get(role) == "unknown":   # A4578 S2 r2 (head D3): 91 is observed, never replayed
+                mark_stage(j, role, "reinject", True, "skip: cys restore said its write's outcome is unknown (91), it may still land - observe it: cys read-screen")
             if not stage_done(j, role, "reinject"):
                 # ★리뷰 R2(codex): 주입 증거를 **그 순간 좌석에 결속된 세션**에 귀속시킨다 — verify 는 관측 세션·지금 결속·
                 #   주입 직후 결속 셋이 같을 때만 fresh 다(세션이 바뀌면 이전 세션의 ACK 로 새 세션을 확정하지 않는다).
@@ -3549,6 +3624,8 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
     final = restore_final_enum({r: outcomes.get(r, "failed") for r in target_roles})
     if final in ("VERIFIED", "VERIFIED_FRESH", "VERIFIED_SEAT_ONLY"):
         breaker_reset(socket)       # 성공 부활(세션 보존 실패·미측정 포함)은 차단기 창 리셋
+    if any(word != "waiting" for word in held_off.values()) and final in ("VERIFIED", "VERIFIED_FRESH", "VERIFIED_SEAT_ONLY", "NOOP"):
+        final = "LEASE_HELD"   # A4578 S2 r2: a role was left alone - the daemon's one re-check (cysd main.rs lease_recheck) tries it again
     seat_only_roles = sorted(r for r in target_roles if outcomes.get(r) == "seat_only")
 
     # ── ★Phase 10: readiness 기반 완결성 판정 (프로세스 존재 아닌 실 ready_marker + surface 생존) ──
@@ -3646,6 +3723,8 @@ def _run_restore_locked(socket, ticket="default", stub=False, no_breaker=False, 
         "epoch_gate": EPOCH_GATE,
         "backend": "surrogate(stub)" if stub else "production(cys restore)",
         "target_roles": target_roles,
+        "held_roles": sorted(held_now),   # A4578 S1 D2
+        "held_off": held_off,   # A4578 S2 r2: roles `cys restore` left alone this run, with its word
         "per_role_outcome": outcomes,
         **_c6_result_fields(c6),
         "cys_identity": _CYS_IDENTITY,     # ★gate2: 해석된 cys 의 3중 identity 검증 상태(verified|degraded-unverified|None)
@@ -3796,6 +3875,8 @@ def _plan_compute(socket, compare_plan=None):
         _st = _roster_file_status(_p)
         if _st == "corrupt":
             reasons.append("retention_corrupt:" + _kind)
+        elif _st == "missing" and _kind == "desired_roster" and glob.glob(glob.escape(_p) + ".*"):
+            reasons.append("retention_missing:" + _kind)   # 0156-ROSTER: gone, but not a fresh install - the restore must run and say it
         elif _st == "valid" and _recovered_provenance(_p):
             reasons.append("retention_degraded:" + _kind)
     if not live_known:                                                    # P4 (W9)
@@ -4240,8 +4321,8 @@ def cmd_launchd_ensure(args):
 #   · macOS: 기존 launchd_* 함수를 그대로 위임(무변경 동작 보장 — launchctl 경로·fake launchctl drill 불변).
 #   · Windows: schtasks(작업 스케줄러) 기반. supervisor_status=schtasks /Query, supervisor_ensure=`cys daemon install`
 #     (기존 Rust 로직 재사용 — schtasks 직접 조립 금지), 재시작=identify→taskkill /T /F→파이프 해제 폴링→재기동 유발.
-# ★Windows 데몬은 사망 시 자동 respawn 이 없다(schtasks ONLOGON — KeepAlive 대응 없음). 재기동 유발은
-#   managed 면 `schtasks /Run`, 비관리/실패면 `cys list`(CLI lazy-spawn 보완). 진짜 KeepAlive 패리티는 후속 사이클.
+# ★Windows 작업은 RestartOnFailure(PT1M×10 · cys.rs cysd_task_xml)로 사망 시 다시 뜬다(구버전 등록은 없음). 재기동 유발은
+#   managed 면 `schtasks /Run`, 비관리/실패면 `cys daemon start`(A4578 A5: 클라이언트 명령은 데몬을 띄우지 않는다).
 
 def _schtasks(*args, timeout=10):
     try:
@@ -4356,16 +4437,17 @@ def _win_restart_daemon(socket, timeout):
             break
         time.sleep(0.3)
     res["socket_death_observed"] = death
-    # ★재기동 유발: managed=schtasks /Run(등록 태스크 기동) · 비관리/실패=cys list(형제 cysd lazy-spawn 보완).
+    # ★재기동 유발: managed=schtasks /Run(등록 태스크 기동) · 비관리/실패=`cys daemon start` (A4578 A5: no other client
+    #   starts a daemon; it registers the task if missing, runs it, or makes the one direct start, and waits).
     if sdst.get("state") == "managed":
         rr = _schtasks("/Run", "/TN", SUPERVISOR_LABEL, timeout=10)
         res["retrigger"] = "schtasks /Run /TN %s rc=%s" % (SUPERVISOR_LABEL, getattr(rr, "returncode", None))
-        if getattr(rr, "returncode", 1) != 0:  # /Run 실패 시 CLI lazy-spawn 폴백
-            lr = cys("list", socket=socket, timeout=15)
-            res["retrigger"] += " → 폴백 cys list rc=%s" % getattr(lr, "returncode", None)
+        if getattr(rr, "returncode", 1) != 0:  # /Run 실패 시 폴백
+            lr = cys("daemon", "start", socket=socket, timeout=30)
+            res["retrigger"] += " → 폴백 cys daemon start rc=%s" % getattr(lr, "returncode", None)
     else:
-        lr = cys("list", socket=socket, timeout=15)   # list=lazy-spawn(형제 cysd 자동기동)
-        res["retrigger"] = "cys list(lazy-spawn) rc=%s" % getattr(lr, "returncode", None)
+        lr = cys("daemon", "start", socket=socket, timeout=30)
+        res["retrigger"] = "cys daemon start rc=%s" % getattr(lr, "returncode", None)
     return res
 
 
@@ -4460,7 +4542,7 @@ def _render_deploy_runbook(roster):
         "else",
         '  echo "  !! plist 부재($PLIST) — cys daemon install 로 재생성 후 재시도"',
         "fi",
-        'echo "데몬 소켓 응답 대기..."; for i in $(seq 1 40); do cys ping 2>/dev/null | grep -q pong && { echo "  pong OK"; break; }; sleep 0.5; done',
+        'echo "데몬 소켓 응답 대기..."; for i in $(seq 1 120); do cys ping 2>/dev/null | grep -q pong && { echo "  pong OK"; break; }; sleep 0.5; [ "$i" = 120 ] && echo "  60초 동안 응답 없음 — cys daemon start 로 다시 기동하라"; done',
         "",
         "# 2) 역할별 노드 순차 재기동(동시 resume 폭주 방지 §10.4 — 한 줄씩 확인 후 실행):",
     ]
@@ -4479,9 +4561,10 @@ def _render_deploy_runbook(roster):
 
 def _render_deploy_runbook_ps1(roster):
     """★Windows 독립 수동 복원 runbook(MANUAL_RESTORE.ps1) — 집행 계층(phoenix/데몬/hook) 비의존 자기완결 평문 PowerShell.
-    cys.exe + schtasks(작업 스케줄러)만으로 사람이 그대로 실행: 로그온 자동기동 토대 재등록 → cys list 로 데몬 기동
+    cys.exe + schtasks(작업 스케줄러)만으로 사람이 그대로 실행: 로그온 자동기동 토대 재등록 → cys daemon start 로 데몬 기동
     → cys ping 대기 → 역할별 순차 launch-agent + reinject 나열(§11.1 하한2 독립성 · §10.4 첫 행동=원장 대조).
-    ★Windows 데몬은 사망 시 자동 respawn 이 없다 — schtasks 등록은 '로그온 자동기동' 토대이고, CLI lazy-spawn(cys list)이 보완."""
+    A4578 A5: 클라이언트 명령(cys list 등)은 데몬을 띄우지 않는다(exit 69) — 기동은 `cys daemon start` 하나다
+    (작업이 없으면 등록·실행, 안 되면 직접 기동 1회, 응답 대기)."""
     lines = [
         "# MANUAL_RESTORE.ps1 — 불사조 deploy '독립 수동 복원' 경로 (Windows · M1 출하 조건 · §11.1 하한2 독립성)",
         "# 자동 부활(cys phoenix)이 불능일 때, 사람이 이 스냅샷 세대 안에서 직접 조직을 재건한다.",
@@ -4492,7 +4575,7 @@ def _render_deploy_runbook_ps1(roster):
         "$Task = '%s'" % SUPERVISOR_LABEL,
         'Write-Host "== 불사조 수동 복원 (deploy runbook · Windows · 세대 $Here) =="',
         "",
-        "# 1) 데몬 로그온 자동기동 토대(작업 스케줄러) 재등록(§15 발견3). 사망 시 자동 respawn 은 미지원 — CLI 자동기동이 보완:",
+        "# 1) 데몬 로그온 자동기동 토대(작업 스케줄러) 재등록(§15 발견3):",
         "schtasks /Query /TN $Task 2>$null | Out-Null",
         "if ($LASTEXITCODE -ne 0) {",
         '  Write-Host "  작업 스케줄러 미등록 → cys daemon install"; cys daemon install',
@@ -4500,8 +4583,8 @@ def _render_deploy_runbook_ps1(roster):
         '  Write-Host "  (이미 등록됨) schtasks /Run 으로 기동 시도"; schtasks /Run /TN $Task 2>$null | Out-Null',
         "}",
         "",
-        "# 2) 데몬 기동 유발(cys list = 형제 cysd lazy-spawn) + named pipe 응답 대기:",
-        "cys list 2>$null | Out-Null",
+        "# 2) 데몬 기동(cys daemon start — 이미 응답하면 그대로 둔다; cys list 는 데몬을 띄우지 않는다) + named pipe 응답 대기:",
+        "cys daemon start",
         'Write-Host "데몬 named pipe 응답 대기..."',
         "for ($i = 0; $i -lt 40; $i++) { if ((cys ping 2>$null) -match 'pong') { Write-Host '  pong OK'; break }; Start-Sleep -Milliseconds 500 }",
         "",
@@ -4730,7 +4813,7 @@ def cmd_deploy(args):
                                      % (sdst.get("state"), plist)})
             elif sdst.get("keepalive") is not True:
                 # ★managed 지만 KeepAlive(win=RestartOnFailure·mac=KeepAlive) 부재 — 구버전 install 호환. hard fail 금지·경고만.
-                #   사망 시 감시자 자동 재기동이 없어 CLI lazy-spawn/사람 개입에 의존. `cys daemon install` 재실행 권장.
+                #   사망 시 감시자 자동 재기동이 없어 `cys daemon start`/사람 개입에 의존. `cys daemon install` 재실행 권장.
                 _dmark(j, "preflight", "keepalive_warn",
                        "supervisor managed 이나 KeepAlive(자동 재기동) 부재(구버전 install 의심). 배포는 계속(경고) — "
                        "`cys daemon install` 재실행으로 RestartOnFailure 갱신 권장.",

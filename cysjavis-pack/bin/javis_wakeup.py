@@ -35,12 +35,15 @@ exit codes: 0 ok · 2 usage · **4 paused(kill-switch 로 배달 거부)** · 5 
 - `cancel` 은 pending 을 실제로 취소·삭제한다(종전에는 취소 인터페이스 자체가 없었다).
 """
 import argparse
+import contextlib
 import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
+import threading
 sys.dont_write_bytecode = True  # SEAL-1 층4: 호출자 env 와 무관하게 형제 import 의 __pycache__ 기록 차단(D-pyc 2026-09-21)
 import time
 import uuid
@@ -129,6 +132,7 @@ _SEV_RANK = {"info": 0, "warn": 1, "critical": 2}
 # digest 항목 근거의 표시 상한. 요약(뭉개기)이 아니라 **절단 + 절단 표시**다 — 설계 I6 는
 # "task·key·근거 1줄씩 병기"를 계약으로 못 박았으므로 근거를 없애는 축약은 금지다.
 _DIGEST_REASON_MAX = 300
+_CALL_S = {"list": 10, "send": 15}   # A4578 S2b: timeouts of `cys list` and `cys send`; drain --hard-limit shortens them
 
 
 def _now():
@@ -249,7 +253,7 @@ def _target_alive(target):
         #   라이벌 데몬으로 띄운다. 죽은 데몬은 dead/unknown 판정이 정답이지 부활 트리거가
         #   아니다(javis_org.dept_status 의 동형 봉인 · 회귀 핀 = lib.rs
         #   pack_wakeup_liveness_probe_seals_autostart).
-        proc = subprocess.run([cys, "list"], capture_output=True, text=True, timeout=10,
+        proc = subprocess.run([cys, "list"], capture_output=True, text=True, timeout=_CALL_S["list"],
                               env={**os.environ, "CYS_NO_AUTOSTART": "1"})
         out = proc.stdout
         # ★★측정 실패 fail-safe(R1 라운드1 2026-08-29 · 드리프트 fail-safe 의 나머지 반쪽):
@@ -313,7 +317,7 @@ def _max_severity(a, b):
 def cmd_enqueue(a):
     payload = json.loads(a.payload) if a.payload else {}
     path = _pending_path(a.to, a.task)
-    lock = _FileLock(path + ".lock")
+    lock = _QueueLock(os.path.dirname(PENDING_DIR), 8.0)   # A4578 S2b r2: the one queue lock (was this record's own)
     with lock:
         cur = _load_pending(path)
         if cur:
@@ -323,6 +327,14 @@ def cmd_enqueue(a):
                                 "idempotency_key": a.idempotency_key, "wakeup_id": cur["id"]})
                 print(json.dumps({"result": "suppressed", "id": cur["id"]}, ensure_ascii=False))
                 return EXIT_OK
+        if a.idempotency_key and os.path.isdir(PENDING_DIR):   # A4578 S2b r5 M1: the key also across this task's other generations and claims
+            for n in _record_names(os.path.basename(path)[:-len(".json")]):   # r6: the shared filter (no temp, lock or other entry)
+                sib = _load_pending(os.path.join(PENDING_DIR, n))
+                if sib and (sib.get("target"), sib.get("task_key")) == (a.to, a.task) and a.idempotency_key in (sib.get("idempotency_keys") or []):
+                    _ledger_append({"event": "suppressed", "target": a.to, "task_key": a.task,
+                                    "idempotency_key": a.idempotency_key, "wakeup_id": sib.get("id")})
+                    print(json.dumps({"result": "suppressed", "id": sib.get("id")}, ensure_ascii=False))
+                    return EXIT_OK
         if cur and cur.get(PARK_MARK):
             # ★(0.14.31 · 성찰 Q4) 이 슬롯의 레코드는 이미 **수락된 세대**다 — 데몬이 exit 0 으로
             #   받았고 내구만 미확정이며, 보관 이동이 실패해 표식만 남았다. 종전에는 후속 요청이
@@ -355,6 +367,8 @@ def cmd_enqueue(a):
             if a.idempotency_key:
                 cur.setdefault("idempotency_keys", []).append(a.idempotency_key)
             cur["updated_at"] = _now()
+            if getattr(a, "retain", False):
+                cur["retain"] = True
             _write_json_atomic(path, cur)
             _ledger_append({"event": "coalesced", "target": a.to, "task_key": a.task,
                             "wakeup_id": cur["id"], "coalesced_count": cur["coalesced_count"],
@@ -373,8 +387,11 @@ def cmd_enqueue(a):
             "idempotency_keys": [a.idempotency_key] if a.idempotency_key else [],
             "coalesced_count": 0,
             "queued_at": _now(),
+            "queued_ns": time.time_ns(),   # 0.15.6 G1 (R4 M3): orders a task's generations inside one second
             "updated_at": _now(),
         }
+        if getattr(a, "retain", False):
+            rec["retain"] = True   # A4578 S2b M3: kept on a dead target and on fast-fail by every drain; removed only when delivered
         _write_json_atomic(path, rec)
         _ledger_append({"event": "queued", "target": a.to, "task_key": a.task,
                         "wakeup_id": rec["id"], "reason": a.reason, "severity": rec["severity"]})
@@ -504,12 +521,27 @@ def _split_accepted_generation(path, rec):
         return "failed", path
 
 
+_REC_TAIL = r"(?:\+[A-Za-z0-9._-]+\+\d+|\.accepted-[0-9a-f]{8})?\.json(?:\.inflight-\d+)?"
+
+
+def _record_names(stem=None):
+    """A4578 S2b r6: the ONE candidate filter of enqueue's key scan, drain and recovery - regular files (lstat: no link followed) named
+    <name>.json, <name>+<W-id>+<n>.json, <name>.accepted-<hex>.json, or one of these + .inflight-<pid>; temp, lock, stale-lock and other
+    entries are skipped. `stem`: only that <name>'s records."""
+    pat, out = re.compile((re.escape(stem) if stem else ".+?") + _REC_TAIL), []
+    for n in sorted(os.listdir(PENDING_DIR)) if os.path.isdir(PENDING_DIR) else []:
+        try:
+            if pat.fullmatch(n) and stat.S_ISREG(os.lstat(os.path.join(PENDING_DIR, n)).st_mode):
+                out.append(n)
+        except OSError:
+            continue
+    return out
+
+
 def _iter_pending():
-    if not os.path.isdir(PENDING_DIR):
-        return []
     out = []
-    for name in sorted(os.listdir(PENDING_DIR)):
-        if name.endswith(".json"):
+    for name in _record_names():
+        if name.endswith(".json"):   # A4578 S2b r6: published records only (a claim, <name>.json.inflight-<pid>, is not pending)
             rec = _load_pending(os.path.join(PENDING_DIR, name))
             if rec:
                 out.append((os.path.join(PENDING_DIR, name), rec))
@@ -539,13 +571,17 @@ def _fold_reason(reason):
     return s if len(s) <= _DIGEST_REASON_MAX else s[:_DIGEST_REASON_MAX] + "…"
 
 
-def _digest_sort_key(rec):
+def _digest_sort_key(rec, top=None):
     """digest 항목 정렬 — severity 내림차순(critical 먼저) → task_key 오름차순.
 
     결정론이 목적이다: 같은 pending 집합은 언제 접어도 같은 본문을 내야 데몬 에코·원장 대조·
     회귀 테스트가 성립한다. 심각한 것을 먼저 읽히게 두는 것은 수신자(사람·LLM) 배려다.
+    0.15.6 G1 (R4 M3, HEAD-RULING-S2B-R4-PLAN-712.md Q1): a task ranks by the highest severity among its generations in
+    this digest (`top`: task_key -> rank); inside a task the generations go oldest first (queued_at, then queued_ns, then id).
     """
-    return (-_SEV_RANK[_severity_of(rec)], rec.get("task_key") or "")
+    ns = rec.get("queued_ns")
+    rank = (top or {}).get(rec.get("task_key"), _SEV_RANK[_severity_of(rec)])
+    return (-rank, rec.get("task_key") or "", rec.get("queued_at") or "", ns if isinstance(ns, int) else 0, rec.get("id") or "")
 
 
 def _build_digest_message(target, recs):
@@ -567,7 +603,7 @@ def _build_digest_message(target, recs):
         return _build_send_message(recs[0])
     lines = [f"[wakeup digest {len(recs)}건] target={target}"]
     for rec in recs:
-        line = (f"- [{rec['id']}] sev={_severity_of(rec)} task={rec.get('task_key')} "
+        line = (f"- [{rec['id']}] sev={_severity_of(rec)} task={rec.get('task_key')} queued={rec.get('queued_at')} "
                 f"reason={_fold_reason(rec.get('reason'))}")
         payload = rec.get("payload") or {}
         if payload:
@@ -612,6 +648,19 @@ def cmd_cancel(a):
         print("usage: cancel 은 --target / --task / --idempotency-key 중 하나 이상, 또는 "
               "--all 을 명시해야 한다(전량 오삭제 차단).", file=sys.stderr)
         return EXIT_USAGE
+    wk = os.path.dirname(PENDING_DIR)
+    if not os.path.isdir(wk):   # A4578 S2b r5 M4: no queue folder = nothing to cancel; nothing scanned, locked or made
+        print("nothing to cancel")
+        return EXIT_EMPTY
+    try:   # A4578 S2b r4 M0: select AND remove under the one queue lock
+        with _QueueLock(wk, 8.0):
+            return _cancel_locked(a)
+    except TimeoutError as e:
+        print("cancel failed: %s" % e, file=sys.stderr)
+        return EXIT_EMPTY
+
+
+def _cancel_locked(a):
     hit = []
     for path, rec in _iter_pending():
         if a.target and rec.get("target") != a.target:
@@ -641,7 +690,171 @@ def cmd_cancel(a):
     return EXIT_OK if cancelled else EXIT_EMPTY
 
 
+def _cut_at_hard_limit():
+    print("[wakeup] drain cut at its hard limit", file=sys.stderr, flush=True)
+    os._exit(1)   # the locks go with the process; its claims are put back by the next drain (_Claims.recover)
+
+
+class _QueueLock:
+    """A4578 S2b r2 F1: the ONE lock of a queue - flock (POSIX) or msvcrt.locking (Windows) on <queue>/queue.lock; r4: held only for a short
+    write (enqueue, cancel, a drain's claim and acknowledgement), never across `cys list` or `cys send`; also a drain's drain-<pid>.alive. The
+    kernel drops it with the process (no stale reclaim). Busy past `timeout` s = TimeoutError."""
+
+    def __init__(self, wk, timeout, name="queue.lock"):
+        self.path, self.timeout, self.f = os.path.join(wk, name), timeout, None
+
+    def __enter__(self):
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        self.f, deadline = open(self.path, "a+b"), time.time() + self.timeout
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    self.f.seek(0)
+                    msvcrt.locking(self.f.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(self.f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return self
+            except OSError:
+                if time.time() >= deadline:
+                    self.f.close()
+                    raise TimeoutError("queue lock busy: %s" % self.path)
+                time.sleep(0.02)
+
+    def __exit__(self, *exc):
+        self.f.close()   # closing the handle drops the lock
+
+
+class _Claims:
+    """A4578 S2b r4 (way A, HEAD-RULING-S2B-R4-A-712.md): claim() renames <name>.json to <name>.json.inflight-<pid> under the queue lock; the send
+    runs unlocked; ack() removes a claim under the lock; close() puts back what is still claimed - to <name>.json, or beside a newer record as
+    <name>+<W-id>+<n>.json (never over any file, never merged). drain-<pid>.alive, locked for the drain's life, tells a crashed drain's claims (recover()
+    puts them back) from a running one's. A crash after the daemon took a send and before its ack sends it again (carried, S3)."""
+
+    def __init__(self, wk):
+        self.wk, self.held, self.alive = wk, {}, None
+
+    def recover(self):   # under the queue lock, before this drain's own alive lock
+        for name in _record_names():   # r6: the shared filter
+            m = re.match(r"(.+\.json)\.inflight-(\d+)$", name)
+            if not m:
+                continue
+            try:
+                probe = _QueueLock(self.wk, 0, "drain-%s.alive" % m.group(2)).__enter__()
+            except TimeoutError:
+                continue   # its drain still runs
+            probe.__exit__(None, None, None)
+            c = os.path.join(PENDING_DIR, name)
+            back = self._back(c, os.path.join(PENDING_DIR, m.group(1)), _load_pending(c) or {})
+            with contextlib.suppress(OSError):
+                os.remove(probe.path)
+            if back != c:   # 0.15.6 G3: a put-back that failed is logged as put_back_failed (the claim stays), never as recovered
+                _ledger_append({"event": "claim_recovered", "claim": name})
+
+    def claim(self, path, rec):   # under the queue lock
+        if self.alive is None:
+            self.alive = _QueueLock(self.wk, 0, "drain-%d.alive" % os.getpid()).__enter__()
+        c = "%s.inflight-%d" % (path, os.getpid())
+        os.replace(path, c)
+        self.held[c] = (path, rec)
+        return c
+
+    def ack(self, c):   # delivered, or skipped (dead target, fast-fail); a dry run holds no claim
+        with _QueueLock(self.wk, 8.0):
+            if self.held.pop(c, None):
+                os.remove(c)
+
+    def _back(self, c, path, rec):   # r5 M2, under the queue lock: never over an occupied path; a generation has its own namespace ("+" is never
+        dest, n = path, 0            # in a task's file name, _safe); the real path is logged when it is not <name>.json
+        while True:                  # 0.15.6 G3 (R5 M3): published with no replace - any entry, a dangling link included, is never replaced
+            try:
+                if os.name == "nt":
+                    os.rename(c, dest)           # Windows: rename refuses an existing name
+                else:
+                    os.link(c, dest)             # POSIX: link refuses any existing entry and follows no link
+                    try:
+                        os.remove(c)
+                    except OSError:
+                        os.remove(dest)          # one record, one name
+                        raise
+                break
+            except FileExistsError:
+                dest, n = "%s+%s+%d.json" % (path[:-len(".json")], _safe(rec.get("id") or "w"), n), n + 1
+            except OSError as e:             # the claim stays; a later drain's recovery puts it back
+                _ledger_append({"event": "put_back_failed", "wakeup_id": rec.get("id"), "claim": os.path.basename(c), "error": str(e)[:200]})
+                return c
+        if dest != path:
+            _ledger_append({"event": "put_back_beside", "wakeup_id": rec.get("id"), "restored": os.path.basename(dest)})
+        return dest
+
+    def close(self):
+        if self.held or self.alive:
+            with _QueueLock(self.wk, 8.0):
+                for c, (path, rec) in sorted(self.held.items()):
+                    self._back(c, path, rec)
+                self.held.clear()
+                if self.alive:
+                    self.alive.__exit__(None, None, None)
+                    with contextlib.suppress(OSError):
+                        os.remove(self.alive.path)
+
+
+def _detach_nt(argv, popen=subprocess.Popen):
+    """Windows (S2B-WIN-DRAIN): the same drain in a child without a window, in its own group, that holds none of the hook's handles (it writes to
+    this run's log); this process ends at once. If the harness kills the child, its claims are put back by the next drain."""
+    rest = [x for x in argv if x != "--detach-session"]
+    child = popen([sys.executable, "-I", "-B", os.path.abspath(__file__)] + rest, stdin=subprocess.DEVNULL, stdout=sys.stdout, stderr=sys.stderr,
+                  close_fds=True, creationflags=0x08000000 | 0x00000200)   # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+    print("detached %d" % child.pid, flush=True)
+    return EXIT_OK
+
+
+def _lane_pipe(pack, home, p=os.path):
+    """Windows: the pipe of the lane whose pack this is (lib.rs default_socket_path, dept_socket_path), None = no lane's pack."""
+    pack = p.normcase(p.normpath(pack))
+    name, head = p.basename(pack), "pack-dept-"
+    if p.dirname(pack) != p.normcase(p.join(home, ".cys")) or not (name == "pack" or name.startswith(head) and name != head):
+        return None
+    return "\\\\.\\pipe\\cys" + ("" if name == "pack" else "-dept-" + name[len(head):])
+
+
+def _lane_binding(pack, sock):
+    """A4578 S2b M2 (r2): "same" only on a POSITIVE match (samefile, else the exact path) with the lane's own socket - pack-dept-<n>:
+    ~/.local/state/cys-dept-<n>/cys.sock (lib.rs dept_socket_path); base pack ~/.cys/pack: the base default (lib.rs default_socket_path:
+    ~/.local/state/cys/cys.sock; $XDG_STATE_HOME/cys/cys.sock on Linux). "other" or "unknown" = not this lane's."""
+    home, pack = os.path.expanduser("~"), os.path.normpath(pack)
+    if os.name == "nt":
+        own = _lane_pipe(pack, home)
+        return "unknown" if not sock or not own else "same" if os.path.normcase(sock) == own else "other"
+    name = os.path.basename(pack)
+    if not sock or os.path.dirname(pack) != os.path.join(home, ".cys"):
+        return "unknown"
+    if name.startswith("pack-dept-"):
+        own = os.path.join(home, ".local", "state", "cys-dept-" + name[len("pack-dept-"):], "cys.sock")
+    elif name == "pack":
+        state = sys.platform.startswith("linux") and os.environ.get("XDG_STATE_HOME") or os.path.join(home, ".local", "state")
+        own = os.path.join(state, "cys", "cys.sock")
+    else:
+        return "unknown"
+    try:
+        return "same" if os.path.samefile(sock, own) else "other"
+    except OSError:
+        return "same" if os.path.normpath(sock) == own else "other"
+
+
 def cmd_drain(a):
+    """A4578 S2b r4: no drain holds the queue lock across `cys list` or `cys send` (_Claims); drains share a queue by claims. No queue folder =
+    nothing is locked, scanned or made."""
+    wk = os.path.dirname(PENDING_DIR)
+    cl = _Claims(wk)
+    try:
+        return _drain_locked(a, wk if os.path.isdir(wk) else None, cl)
+    finally:
+        cl.close()
+
+
+def _drain_locked(a, wk, cl):
     """★T-0147-2 층1 I6 — **target 별 digest 배달**(종전: pending 1건당 cys send 1회).
 
     종전 루프는 pending N건이면 master stdin 에 N개의 메시지를 꽂았다. 그 자체가 wakeup
@@ -653,50 +866,86 @@ def cmd_drain(a):
         게이트(`javis_report_gate.Runner.drain`)가 이 숫자로 배달 성공을 판정하므로 의미를
         바꾸면 배달 성공이 실패로 뒤집힌다.
       · zombie 가드(G27)·fast-fail 임계(G13)·원장 마스킹(G2)·exit code 전부 유지.
+    A4578 S2b flags (the master's SessionStart hook), help in main(); a run cut by --hard-limit may send an item again next start.
     """
+    keep, cap = getattr(a, "keep_on_fail", False), getattr(a, "max", None)
+    if getattr(a, "detach_session", False) and os.name == "nt":
+        return _detach_nt(sys.argv[1:])
+    if getattr(a, "detach_session", False):
+        if hasattr(os, "setsid") and os.getpgid(0) != os.getpid():   # a group leader cannot setsid (EPERM), and is out of the group
+            os.setsid()
+        print("detached %d" % os.getpid(), flush=True)
+    if getattr(a, "hard_limit", None):
+        _CALL_S.update(list=3, send=5)
+        cut = threading.Timer(a.hard_limit, _cut_at_hard_limit)
+        cut.daemon = True
+        cut.start()
+    sock = os.environ.get("AITERM_SOCKET", "")
+    if getattr(a, "require_lane", False) and _lane_binding(ROOT, sock) != "same":
+        print("pack %s and endpoint %s are not one lane (%s) - notices kept" % (ROOT, sock or "-", _lane_binding(ROOT, sock)))
+        return EXIT_EMPTY
     # ★운영계약 §9-7 항목 11(a): 배달 **전에** kill-switch 2경로를 확인한다.
     #   드라이런(--deliver 없음)은 관측이므로 정지 중에도 허용한다(§9-4 허용 범위).
     if getattr(a, "deliver", False):
         paused, evidence = paused_evidence()
         if paused:
-            _ledger_append({"event": "deliver_refused_paused",
-                            "target": getattr(a, "target", None), "evidence": evidence})
+            if wk:   # A4578 S2b r2 M1a: no queue folder = no ledger line (it would make the folder)
+                _ledger_append({"event": "deliver_refused_paused",
+                                "target": getattr(a, "target", None), "evidence": evidence})
             print("refused: AUTOPILOT_PAUSED — 정지 중에는 wake 를 배달하지 않는다"
                   "(자율 루프 재점화 차단 · 운영계약 §9-4·§9-7-11). 근거: %s"
                   % "; ".join(evidence), file=sys.stderr)
             print(json.dumps({"delivered": 0, "skipped": 0, "refused": "paused",
                               "evidence": evidence}, ensure_ascii=False))
             return EXIT_PAUSED
+    if wk is None:
+        print("nothing pending")   # A4578 S2b r2 M1a: no queue folder = an empty snapshot, before any scan
+        return EXIT_EMPTY
     fastfail_max = int(os.environ.get("JAVIS_FASTFAIL_MAX", "3"))
     # ★(0.14.31 · 수렴 R2 · reviewer-codex F2) 이미 수락됐으나 내구 미확정으로 표식된 레코드는
     #   **재전송 대상이 아니다**. 큐에 멱등 키가 없어 재전송은 곧 중복 배달이다(정본 §7 위험 ①).
     #   `cancel`·`list` 는 종전대로 이 레코드도 본다(사람이 처분할 수 있어야 한다).
-    pending = [(pp, rr) for pp, rr in _iter_pending() if not rr.get(PARK_MARK)]
-    if a.target:
-        pending = [(p, r) for p, r in pending if r["target"] == a.target]
-    if not pending:
-        print("nothing pending")
-        return EXIT_EMPTY
-    # target 별 그룹. 삽입 순서 = `_iter_pending` 의 파일명 정렬 순서라 그룹 순회도 결정론이다.
-    groups = {}
-    for path, rec in pending:
-        groups.setdefault(rec["target"], []).append((path, rec))
+    with _QueueLock(wk, 8.0):   # A4578 S2b r4: recover, snapshot and claim under the queue lock (milliseconds); list and send run unlocked
+        if a.deliver:
+            cl.recover()
+        pending = [(pp, rr) for pp, rr in _iter_pending() if not rr.get(PARK_MARK)]
+        if a.target:
+            pending = [(p, r) for p, r in pending if r["target"] == a.target]
+        if not pending:
+            print("nothing pending")
+            return EXIT_EMPTY
+        # target 별 그룹. 삽입 순서 = `_iter_pending` 의 파일명 정렬 순서라 그룹 순회도 결정론이다.
+        groups = {}
+        for path, rec in pending:
+            groups.setdefault(rec["target"], []).append((path, rec))
+        for target, items in groups.items():   # r4: --max before the claim (a drain claims only what it may send); a dry run claims nothing
+            if cap:
+                items = sorted(items, key=lambda pr: (pr[1].get("queued_at") or "", pr[0]))[:cap]
+            groups[target] = [(cl.claim(p, r), r) for p, r in items] if a.deliver else items
     delivered = skipped = 0
     for target, items in groups.items():
         # 생존 판정은 **target 당 1회**(종전 pending 당 1회) — 판정 기준·강등 규칙은 그대로이고
         # 같은 target 을 같은 순간에 두 번 묻지 않을 뿐이다(`cys list` 호출도 N→1).
         alive = _target_alive(target)
         durable = None  # 이 target 의 내구 표식(True·False·None=미상) — 그룹마다 새로 판정한다
+        if keep and alive != "alive":
+            print(f"kept {len(items)} pending: {target} is {alive}")
+            continue
         if alive == "dead":
             # zombie 가드: 죽은 대상에 배달/병합 유지 금지 → skipped로 종결(pending 제거)
             for path, rec in items:
-                os.remove(path)
+                if rec.get("retain") or not a.deliver:
+                    continue   # A4578 S2b M3 (r2: a dry run too): a retained or previewed notice stays (r4: put back by close)
+                cl.ack(path)
                 _ledger_append({"event": "skipped", "target": target, "wakeup_id": rec["id"],
                                 "why": "target_dead(zombie guard)"})
                 print(f"skipped (대상 사망): {rec['id']} → {target}")
                 skipped += 1
             continue
-        items.sort(key=lambda pr: _digest_sort_key(pr[1]))
+        top = {}
+        for _p, r in items:
+            top[r.get("task_key")] = max(top.get(r.get("task_key"), 0), _SEV_RANK[_severity_of(r)])
+        items.sort(key=lambda pr: _digest_sort_key(pr[1], top))
         msg = _build_digest_message(target, [rec for _p, rec in items])
         cmd = ["cys", "send", "--queued", "--to", target, msg]
         if a.deliver:
@@ -712,17 +961,19 @@ def cmd_drain(a):
                 # ★(0.14.31 · 성찰 Q9) **바이트**로 받는다 — `text=True` 는 로캘(cp949 등)로
                 #   디코딩하다 `UnicodeDecodeError` 를 `run()` 안에서 올렸고, 그것은 아래 except 에
                 #   잡히지 않아 drain 이 죽었다(전송은 이미 성공 → pending 잔존 → 재전송 = 중복).
-                cp = subprocess.run(cmd, check=True, timeout=15, capture_output=True)
+                cp = subprocess.run(cmd, check=True, timeout=_CALL_S["send"], capture_output=True)
                 if _load_failcount().get(target):
                     _bump_failcount(target, reset=True)  # 성공 = 연속실패 해소
             except (subprocess.SubprocessError, OSError, FileNotFoundError) as e:
                 # ★digest 는 배달 **1회**다 — 실패도 1회로 센다(항목 수만큼 세면 pending 이 많은
                 #   target 이 첫 실패에서 곧장 임계를 넘어 전 항목을 잃는다).
                 streak = _bump_failcount(target)
-                if streak >= fastfail_max:
+                if streak >= fastfail_max and not keep:
                     # ★G13 fast-fail: 임계 도달 — pending 종결(무한 재시도 차단)·카운터 리셋
                     for path, rec in items:
-                        os.remove(path)
+                        if rec.get("retain"):
+                            continue   # A4578 S2b r4: put back by close
+                        cl.ack(path)
                         _ledger_append({"event": "skipped", "target": target,
                                         "wakeup_id": rec["id"],
                                         "why": f"fast-fail(연속 {streak}회 배달실패)"})
@@ -752,7 +1003,13 @@ def cmd_drain(a):
                 # 다음 drain 이 다시 보내면 큐에 멱등 키가 없어 중복 배달이 된다).
                 # ★(수렴 R2) 보관이 실패하면 그 사실을 `delivered_unconfirmed` 로 덮지 않는다 —
                 #   `park_failed` 로 갈라 적고, 재전송이 예정돼 있는지까지 한 줄에 남긴다.
-                state, parked = _park_unconfirmed(path, rec)
+                with _QueueLock(wk, 8.0):   # A4578 S2b r4: the claim (this drain's own generation) is parked; marked or failed = put back here
+                    state, parked = _park_unconfirmed(path, rec)
+                    if state == "parked":
+                        cl.held.pop(path, None)
+                    else:   # 0.15.6 G2 (R4 m2): put back now, under this lock, so park_failed names the file that really holds it
+                        parked = cl._back(path, cl.held[path][0], rec)
+                        cl.held.pop(path, None)
                 if state == "parked":
                     _ledger_append({"event": "delivered_unconfirmed", "target": target,
                                     "wakeup_id": rec["id"], "durable": False,
@@ -775,10 +1032,11 @@ def cmd_drain(a):
                           file=sys.stderr)
                 delivered += 1
                 continue
-            os.remove(path)
+            if a.deliver:   # A4578 S2b r2 M3: a dry run removes nothing and counts nothing
+                cl.ack(path)
+                delivered += 1
             _ledger_append({"event": "delivered" if a.deliver else "delivered_dryrun",
                             "target": target, "wakeup_id": rec["id"]})
-            delivered += 1
         if len(items) > 1:
             # 접힘 사실 자체를 원장에 남긴다(M1 계수의 근거 — "N건을 1 push 로 접었다").
             _ledger_append({"event": "digest", "target": target, "count": len(items),
@@ -797,6 +1055,7 @@ def main(argv=None):
     c.add_argument("--reason", required=True)
     c.add_argument("--payload", help="JSON 문자열")
     c.add_argument("--idempotency-key", dest="idempotency_key")
+    c.add_argument("--retain", action="store_true", help="kept on a dead target and on fast-fail by every drain; removed only when delivered")
     # ★T-0147-2 I6 — 기본 warn(구 호출부는 무변경으로 종전 등급 유지). 코얼레싱 시 상승만.
     c.add_argument("--severity", choices=tuple(_SEV_RANK), default=_SEV_DEFAULT,
                    help="심각도(기본 warn) — 병합 시 최대치로 상승만 한다")
@@ -810,6 +1069,11 @@ def main(argv=None):
     c.add_argument("--deliver", action="store_true",
                    help="실제 cys send 실행(기본 드라이런). "
                         "AUTOPILOT_PAUSED 2경로 중 하나라도 존재하면 배달을 거부한다(exit 4)")
+    c.add_argument("--max", type=int, help="per target, only the N oldest items; the rest stay pending")
+    c.add_argument("--keep-on-fail", action="store_true", help="only to a live target; nothing removed on a failure")
+    c.add_argument("--hard-limit", type=float, help="seconds: short call limits, the run ends by then")
+    c.add_argument("--detach-session", action="store_true", help="leave the caller's session, print 'detached <pid>'")
+    c.add_argument("--require-lane", action="store_true", help="send only through this pack's own lane endpoint (AITERM_SOCKET); else keep all, rc 5")
     c.set_defaults(fn=cmd_drain)
 
     # ★운영계약 §9-7 항목 11(b) — pending 을 실제로 취소·삭제한다.

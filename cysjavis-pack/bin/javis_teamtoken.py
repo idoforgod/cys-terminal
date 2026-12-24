@@ -126,6 +126,7 @@ import unicodedata
 _SELF_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SELF_DIR not in sys.path:
     sys.path.append(_SELF_DIR)
+import javis_safe_io  # noqa: E402
 
 # ★로케일 비의존 I/O(선례 javis_mission) — cp949·LC_ALL=C 파이프에서 한글 JSON 이 죽지 않게.
 for _s in (sys.stdout, sys.stderr):
@@ -677,34 +678,18 @@ def _publisher(item):
     return _surface_key(pub) if pub is not None else ""
 
 
-def read_team_proposals(path=None):
-    """(팀 제안 항목 목록|None, 사유) — feed.jsonl last-wins. 부재·상한 초과·손상 줄 = None(판독 불가).
+def _team_proposals(path):
+    records = javis_safe_io.read_feed_snapshot(
+        path, FEED_MAX_BYTES, accept_complete_eof=False, owned_dir=os.path.dirname(os.path.abspath(path)),
+    )
+    rows = None if records.read_error else [row for row in records.values() if row["kind"] == TEAM_KIND]
+    return rows, records.problem_for_kind(TEAM_KIND), records.changed
 
-    개행 없는 마지막 조각은 데몬이 지금 쓰는 중일 수 있어 건너뛴다(데몬 락 밖에서 읽는다).
-    """
-    p = path or feed_jsonl_path()
-    if not os.path.isfile(p):
-        return None, "feed.jsonl 부재: %s" % p
-    try:
-        if os.path.getsize(p) > FEED_MAX_BYTES:
-            return None, "feed.jsonl 이 상한 %d 바이트 초과: %s" % (FEED_MAX_BYTES, p)
-        with open(p, "rb") as f:
-            text = f.read().decode("utf-8")
-    except (OSError, UnicodeDecodeError) as e:
-        return None, "feed.jsonl 판독 실패(%s): %s" % (e, p)
-    lines = text.split("\n")
-    lines.pop()                                  # 개행으로 끝나면 "" · 아니면 쓰는 중인 조각
-    last = {}
-    for i, ln in enumerate(lines):
-        if not ln.strip():
-            continue
-        try:
-            r = json.loads(ln)
-        except ValueError:
-            return None, "feed.jsonl %d행 해석 불가: %s" % (i + 1, p)
-        if isinstance(r, dict) and isinstance(r.get("request_id"), str):
-            last[r["request_id"]] = r
-    return [r for r in last.values() if r.get("kind") == TEAM_KIND], ""
+
+def read_team_proposals(path=None):
+    """Return complete proposals for inspection and a nonempty reason if authority is unavailable."""
+    rows, problem, _ = _team_proposals(path or feed_jsonl_path())
+    return rows, problem
 
 
 def _pending(items):
@@ -977,8 +962,9 @@ def _now(now):
 
 def _feed(feed_items):
     if feed_items is not None:
-        return list(feed_items), ""
-    return read_team_proposals()
+        return list(feed_items), "", False
+    proposals, problem, changed = _team_proposals(feed_jsonl_path())
+    return (None if problem else proposals), problem, changed
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1017,7 +1003,7 @@ def open_ask(proposal_id, surface=None, now=None, feed_items=None):
     _deliv, lstatus, ldetail = m.read_delivery(now=now)
     if lstatus != m.LEDGER_OK:
         return refuse("ledger_absent" if lstatus == m.LEDGER_ABSENT else "ledger_unreadable", ldetail)
-    items, ferr = _feed(feed_items)
+    items, ferr, _ = _feed(feed_items)
     if items is None:
         return refuse("feed_unreadable", ferr)
     pend = _pending(items)
@@ -1131,15 +1117,15 @@ def _judge(prompt, surf, now, feed_items, ask, meta, audits=()):
         # ★만료와 미개설을 구분한다(§10 끝 구현 주의) — 만료 고지는 1회(사람의 첫 발화), 질문은 여기서 닫힌다.
         return refuse("ask_expired", "질문 TTL %ds 경과(%.0fs 초과)" % (ASK_TTL_S, now - float(a["expires_at"])),
                       close_why="expired")
-    # ── 여기부터 '사람의 답' — 승인이든 아니든 이 답이 질문을 1회 소비한다 ──
+    # A human answer consumes the ask once adjudicated. A changing feed leaves it unadjudicated.
     verdict, vwhy = approval_verdict(prompt)
     if verdict == "reject":
         return refuse("utterance_rejected", vwhy, close_why="answered_rejected")
     if verdict != "approve":
         return refuse("utterance_ambiguous", vwhy, close_why="answered_ambiguous")
-    items, ferr = _feed(feed_items)
+    items, ferr, changed = _feed(feed_items)
     if items is None:
-        return refuse("feed_unreadable", ferr, close_why="feed_unreadable")
+        return refuse("feed_unreadable", ferr, close_why="" if changed else "feed_unreadable")
     pend = _pending(items)
     if not pend:
         return refuse("no_pending", "대기 중인 팀 제안 0건", close_why="proposal_gone")
@@ -1188,7 +1174,7 @@ def _no_ask(prompt, surf, feed_items, tokens=None, now=None):
             t["issued"]["surface"] == surf and now - float(t["issued"]["issued_at"]) <= TOKEN_TTL_S
             for t in tokens.values()):
         return quiet
-    items, _e = _feed(feed_items)
+    items, _e, _ = _feed(feed_items)
     if items is None:
         return quiet
     mine = [i for i in _pending(items) if _publisher(i) == surf]

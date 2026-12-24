@@ -22,18 +22,15 @@ import json
 import os
 import sys
 import tempfile
+sys.dont_write_bytecode = True  # SEAL-1 layer 4: the sibling import below writes no __pycache__, whatever the caller's env
 
 DOC = ("부서 데몬 schedule — owner/CEO 스코프 잡만 제외. "
        "레인 지역 builtin(경보·사이클·스냅샷)은 데몬이 넣은 그대로 보존.")
 
 # 최상위(owner/CEO) 데몬 전용 — 부서마다 돌면 중복 보고·자원 낭비다.
-OWNER_SCOPE = frozenset({
-    "owner-progress-gate-5min",
-    "fleet-adoption-cost-digest",
-    "fleet-digest",
-    "learn-ttl-audit",
-    "content-channel-health-watch",
-})
+sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+from javis_safe_io import read_regular
+OWNER_SCOPE = frozenset(json.loads(read_regular(os.path.join(os.path.dirname(__file__), "schedule_ownership.json"), 4096))["owner_only"])
 
 # 레인 지역 기계장치 — 부서마다 자기 것이 돌아야 한다(결재 13 의 보존 대상).
 LANE_LOCAL = ("cso-alert-inbox-check-60m", "cycle-autopilot-tick",

@@ -1029,5 +1029,143 @@ shutil.rmtree(tmp)
 check("25a 보통의 시작 %d 레그(역할 전부 × startup·clear × claim 응답 전부, 레그마다 3회 + 역할 없음): cys send · cys feed 호출 0" % _legs25a,
       _legs25a >= 2 * len(_R24) * len(_CLAIM) + 1 and not _pushes25a, repr(_pushes25a[:3]))
 
+# ── 26. 0156-DEPTRULES: a department made after head office switched over has no rule file of its own ──
+_CEO_LINE = "# [본문 — 표준 MASTER 운영 계약 전문]"
+
+
+def setup_dept(tmp, name="pack-dept-dept-1", claim="ok"):
+    """setup() makes head office's pack; beside it stands a department's folder without a rule file. Returns env, head office, department."""
+    env = setup(tmp, claim)
+    office = env["CYS_PACK_DIR"]
+    dept = os.path.join(tmp, name)
+    os.makedirs(os.path.join(dept, "directives"))
+    env["CYS_PACK_DIR"] = dept
+    return env, office, dept
+
+
+# 26a to 26d: the notice. Neither folder holds the whole set (head office has no soul.md) and the department has a piece of its own,
+#   so nothing can be chosen: the notice must then name head office's file for this role and say read it whole before any work.
+tmp = tempfile.mkdtemp(prefix="hook t26a-")   # a blank in the path, as in the home of a user with two names
+env, _office, _dept = setup_dept(tmp)
+open(os.path.join(_dept, "soul.md"), "w", encoding="utf-8").write("SOUL-OF-THE-DEPARTMENT\n")
+code, out, _ = run_hook(env, role="worker")
+_named = os.path.join(_office, "directives", "WORKER_DIRECTIVE.md")
+check("26a 부서에 지침이 없고 본부에는 있다 → 고지가 본부의 그 파일을 끝까지 읽으라고 한다",
+      code == 0 and "역할 지침을 주입하지 못했다" in out and _named in out and "끝까지 읽어라" in out, out[-500:])
+code, out, _ = run_hook(env, role="master")
+_named = os.path.join(_office, "directives", "MASTER_DIRECTIVE.md")
+check("26b 부서장에게는 구분선 아래만 읽으라고 한다(본부장의 글은 그의 것이 아니다)",
+      code == 0 and _named in out and _CEO_LINE in out and "아래만" in out, out[-500:])
+os.rename(_dept, os.path.join(tmp, "pack-other"))
+env["CYS_PACK_DIR"] = os.path.join(tmp, "pack-other")
+code, out, _ = run_hook(env, role="worker")
+check("26c 부서 폴더가 아니면 옆 폴더를 말하지 않는다",
+      code == 0 and "역할 지침을 주입하지 못했다" in out and "끝까지 읽어라" not in out, out[-500:])
+os.remove(os.path.join(_office, "directives", "WORKER_DIRECTIVE.md"))
+env["CYS_PACK_DIR"] = _office
+code, out, _ = run_hook(env, role="worker")
+check("26d 본부 자신의 고지는 종전 그대로다",
+      code == 0 and "역할 지침을 주입하지 못했다" in out and "끝까지 읽어라" not in out, out[-500:])
+shutil.rmtree(tmp)
+
+# 26e: which folder: one table for the program and the hooks (src/living_rules/update_tests.rs reads the same file).
+import json as _json26
+_LIB26 = os.path.join(os.path.dirname(HOOK), "_lib.sh")
+_T26 = _json26.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "rules-root-cases.json"), encoding="utf-8"))
+
+
+def _fill26(folder, has, start):
+    has = {"whole": {}, "none": {"only": []}}.get(has, has) if isinstance(has, str) else has
+    os.makedirs(os.path.join(folder, "directives"), exist_ok=True)
+    for rel in start:
+        if rel in has.get("only", start) and rel not in has.get("lacks", []):
+            with open(os.path.join(folder, rel), "w", encoding="utf-8") as f:
+                f.write("" if rel in has.get("empty", []) else "one line\n")
+
+
+def _root26(pack, shell):
+    r = subprocess.run([shell, "-c", '_CYS_LIB_DEFINE_ONLY=1; . "$1"; cys_rules_root "$2"; printf %s "$CYS_RULES_ROOT"', "_", _LIB26, pack],
+                       capture_output=True, text=True, encoding="utf-8")
+    return r.stdout
+
+
+for _c in _T26["cases"]:
+    tmp = tempfile.mkdtemp(prefix="hook-t26e-")
+    _own, _base = os.path.join(tmp, _c["pack"]), os.path.join(tmp, "pack")
+    _fill26(_own, _c["own_has"], _T26["start"])
+    _fill26(_base, _c["base_has"], _T26["start"])
+    _want = _own if _c["reads"] == "own" else _base
+    _got = [_root26(_own, sh) for sh in ("sh", shutil.which("bash") or "/bin/bash", shutil.which("dash") or "sh")]
+    check("26e %s → %s" % (_c["name"], _c["reads"]), _got == [_want] * 3, repr(_got))
+    shutil.rmtree(tmp)
+if os.name != "nt":   # a path as Windows writes it; here the backslash is a letter of the name
+    tmp = tempfile.mkdtemp(prefix="hook-t26f-")
+    _own = tmp + "/D:\\Homes\\Two Names\\.cys\\pack-dept-a"
+    _fill26(_own, "none", _T26["start"])
+    _fill26(tmp + "/D:\\Homes\\Two Names\\.cys/pack", "whole", _T26["start"])
+    check("26f backslashes and a blank in the path", _root26(_own, "sh") == tmp + "/D:\\Homes\\Two Names\\.cys/pack" == _root26(_own + "\\", "sh"),
+          repr(_root26(_own, "sh")))
+    shutil.rmtree(tmp)
+
+# 26g to 26m: the start itself while the program gives no answer.
+_SHEETS26 = {"worker": "WORKER", "cso": "CSO", "reviewer-codex": "REVIEWER", "overseer": "OVERSEER", "master": "MASTER"}
+_SEP26 = "\n---\n\n" + _CEO_LINE + "\n\n"
+
+
+def _office26(office, master=None, newline="\n"):
+    for rel in _T26["start"]:
+        with open(os.path.join(office, rel), "w", encoding="utf-8", newline="") as f:
+            text = "# %s\nOFFICE-%s\n" % (rel, rel.split("/")[-1][:-3])
+            f.write((master if master and rel.endswith("MASTER_DIRECTIVE.md") else text).replace("\n", newline))
+
+
+def _start26(role, master=None, newline="\n", pre=None, own=None):
+    """one start in a department beside a whole head office; returns (rc, output, office, department)"""
+    tmp = tempfile.mkdtemp(prefix="hook t26g-")
+    env, office, dept = setup_dept(tmp)
+    _office26(office, master, newline)
+    if pre is not None:
+        with open(os.path.join(office, "directives", "MASTER_DIRECTIVE.md.pre-ceo"), "w", encoding="utf-8") as f:
+            f.write(pre)
+    for rel in own or []:
+        with open(os.path.join(dept, rel), "w", encoding="utf-8") as f:
+            f.write("DEPARTMENT-%s\n" % rel.split("/")[-1][:-3])
+    os.makedirs(os.path.join(dept, "memory"))
+    os.makedirs(os.path.join(office, "memory"), exist_ok=True)
+    open(os.path.join(dept, "memory", "MEMORY.md"), "w", encoding="utf-8").write("MEMORY-OF-THE-DEPARTMENT\n")
+    open(os.path.join(office, "memory", "MEMORY.md"), "w", encoding="utf-8").write("MEMORY-OF-HEAD-OFFICE\n")
+    code, out, _ = run_hook(env, role=role)
+    shutil.rmtree(tmp)
+    return code, out, office, dept
+
+
+_CEO26 = "# CEO\nTHE-CEO-PART\n" + _SEP26 + "# MASTER\nOFFICE-MASTER_DIRECTIVE\n"
+for _role, _sheet in _SHEETS26.items():
+    code, out, _office, _dept = _start26(_role, master=_CEO26)
+    _file = os.path.join(_office, "directives", _sheet + "_DIRECTIVE.md")
+    check("26g %s: 부서에 규칙이 없으면 본부의 지침과 soul 로 시작한다" % _role,
+          code == 0 and "역할 각성" in out and "OFFICE-%s_DIRECTIVE" % _sheet in out and "OFFICE-soul" in out and "THE-CEO-PART" not in out, out[-400:])
+    _guid = next((l for l in out.split("\n") if "Read 도구로 끝까지" in l), "")
+    check("26h %s: 안내 줄은 본부의 폴더를 말하고(절대 경로 없음) 경로 줄은 파일이 있는 곳이다" % _role,
+          "본부 팩 폴더" in _guid and _office not in _guid and "■ 지침 경로: " + _file in out and os.path.join(_office, "soul.md") in out
+          and len("\n".join(out.split("\n")[:2])) < 700, _guid)
+    check("26i %s: 장기메모리는 부서의 것이다" % _role, "MEMORY-OF-THE-DEPARTMENT" in out and "MEMORY-OF-HEAD-OFFICE" not in out, out[-300:])
+code, out, _, _ = _start26("master", master=_CEO26, newline="\r\n")
+check("26j 줄 끝이 CRLF 여도 부서장은 구분선 아래만 받는다", "OFFICE-MASTER_DIRECTIVE" in out and "THE-CEO-PART" not in out, out[-400:])
+check("26k 부서장의 안내 줄과 경로 줄은 몇 째 줄 다음부터인지 말한다", out.count("7줄 다음부터") == 2, out[:900])
+code, out, _, _ = _start26("master", master=_CEO26, pre="AN-OLDER-SHEET\n")
+check("26l .pre-ceo 가 있어도 구분선 아래의 글을 받는다(그 파일은 오래된 글이다)",
+      "OFFICE-MASTER_DIRECTIVE" in out and "AN-OLDER-SHEET" not in out and "THE-CEO-PART" not in out, out[-400:])
+code, out, _, _ = _start26("master", master="THE-CEO-PART\n", pre="THE-SHEET-BEFORE\n")
+code, out2, _, _ = _start26("master", master="# CEO\nTHE-CEO-PART\n" + _SEP26 + _CEO26)
+check("26p 구분선이 두 번 있으면(두 번 승격된 글) 마지막 구분선 아래만 받는다", "OFFICE-MASTER_DIRECTIVE" in out2 and "THE-CEO-PART" not in out2, out2[-400:])
+check("26m 구분선이 없는 승격본이면 승격 전 파일을 받는다", "THE-SHEET-BEFORE" in out and "THE-CEO-PART" not in out, out[-400:])
+code, out, _, _ = _start26("worker", own=[_T26["start"][0], _T26["start"][7]])
+check("26n 부서의 규칙이 모자라면 본부의 한 벌만 쓴다(섞지 않는다)", "OFFICE-WORKER_DIRECTIVE" in out and "DEPARTMENT-" not in out, out[-400:])
+code, out, _, _dept = _start26("worker", own=_T26["start"])
+check("26o 부서에 한 벌이 다 있으면 종전처럼 부서의 것이다",
+      "DEPARTMENT-WORKER_DIRECTIVE" in out and "DEPARTMENT-soul" in out and "OFFICE-" not in out and "본부 팩 폴더" not in out
+      and "■ 지침 경로: " + os.path.join(_dept, "directives") in out, out[-400:])
+
 print("\n%d FAIL" % len(fails) if fails else "\nALL PASS")
 sys.exit(1 if fails else 0)

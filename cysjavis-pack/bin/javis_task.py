@@ -16,7 +16,7 @@
 
 exit codes: 0 ok · 1 self-test 실패 · 2 usage · 3 not found · 4 blocked ·
             5 no evidence(W0-3·E1 artifact) · 6 verify-spec missing(T1 게이트) ·
-            8 duplicate origin · 9 conflict(409)
+            7 busy(쓰기락 미획득 — 아무것도 바뀌지 않음) · 8 duplicate origin · 9 conflict(409)
 
 T0a(2026-07-13 · attention-p0 승인): W0-3 evidence 게이트·W2-1 전이표·W1-2 handoff 리마인더를
 omc-w2 라인에서 이식 복원 — 문서화된 운영 계약(CLAUDE.md)과 라이브 코드의 분기 봉합.
@@ -166,8 +166,7 @@ _SELF_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SELF_DIR not in sys.path:
     sys.path.append(_SELF_DIR)
 
-ROOT = os.environ.get("JAVIS_ROOT") or os.getcwd()  # 개인경로 하드코딩 금지(pack scan gate) — env 또는 CWD(워크스페이스 루트에서 호출)
-TASKS_DIR = os.path.join(ROOT, "_round", "tasks")
+# ROOT 은 아래 task_root() 로 정한다(PACK_DIR_ENV_KEYS 정의 뒤) — cwd 를 따르지 않는다.
 
 # ★0.14.56 PACKTOOLS Phase 4 (D-b · CEO ruling 4eeea43f Part B) — 티켓 루트를 정하는 코드(위 두 줄)가 그 루트를
 #   **스스로 공표**한다. 게이트(javis_report_gate)는 이 공표 대장만 읽는다 — 읽는 쪽이 루트 목록을 따로 들고 있으면
@@ -176,6 +175,50 @@ TASKS_DIR = os.path.join(ROOT, "_round", "tasks")
 #   CSO 를 깨운다(B-3: 정확성 결함이지 장부 정리가 아니다).
 #   팩 env 키 목록·순서는 javis_report.PACK_DIR_ENV_KEYS 와 같다(tests/test_todo_shared_constants.py 가 대조한다).
 PACK_DIR_ENV_KEYS = ("CYS_PACK_DIR", "JAVIS_PACK_DIR", "AITERM_PACK_DIR", "AITERM_JARVIS_DIR")
+
+
+def task_root(environ=None):
+    """The ONE root of the `_round/` tree shared by javis_task, javis_completion_guard, javis_radio and the readers of the
+    task store. JAVIS_ROOT if set; else the seat's pack when it is a department pack (basename `pack-dept-*`); else the
+    home folder. Never the cwd: a cwd root splits the records silently into a store per folder."""
+    env = os.environ if environ is None else environ
+    home = os.path.expanduser("~")
+
+    def _anchored(p):
+        # a RELATIVE value must not resolve against the cwd (writer and guard in different
+        # folders would split again) - it is anchored to the home folder, the same from every folder.
+        p = os.path.expanduser(p)
+        return os.path.normpath(p if os.path.isabs(p) else os.path.join(home, p))
+
+    if env.get("JAVIS_ROOT"):
+        return _anchored(env["JAVIS_ROOT"])
+    for key in PACK_DIR_ENV_KEYS:
+        p = env.get(key) or ""
+        if p:
+            if os.path.basename(os.path.normpath(p)).startswith("pack-dept-"):
+                return _anchored(p)
+            break
+    return home
+
+
+def cwd_store_warning(tasks_dir=None):
+    """One warning line when JAVIS_ROOT is unset and the cwd holds a different `_round/tasks` (a store of the time when the
+    cwd was the root); None otherwise. The store used is never changed by this - it names both and the way back."""
+    if os.environ.get("JAVIS_ROOT"):
+        return None
+    try:
+        here = os.path.join(os.getcwd(), "_round", "tasks")
+    except OSError:
+        return None
+    used = tasks_dir or TASKS_DIR
+    if os.path.isdir(here) and os.path.realpath(here) != os.path.realpath(used):
+        return ("WARNING javis_task: store is %s (task_root); this folder also has a different store %s - "
+                "it is NOT used. To work with that one: JAVIS_ROOT=%s" % (used, here, os.getcwd()))
+    return None
+
+
+ROOT = task_root()
+TASKS_DIR = os.path.join(ROOT, "_round", "tasks")
 TASK_ROOTS_FILE = "task-roots.json"
 #   임시 경로 아래의 루트는 공표하지 않는다 — 테스트·self-test 가 live CYS_PACK_DIR 을 상속한 채 tmp 루트에 쓰면
 #   내일이면 없는 루트가 대장에 영구히 남아 게이트가 매 주기 INSTRUMENT-FAIL 을 읽는다. 시험 seam 만 연다.
@@ -283,6 +326,7 @@ TERMINAL_FROM = ("in_progress", "in_review")  # W2-1 전이표: 터미널 전이
 
 EXIT_OK, EXIT_USAGE, EXIT_NOTFOUND, EXIT_BLOCKED, EXIT_DUP, EXIT_CONFLICT = 0, 2, 3, 4, 8, 9
 EXIT_NO_EVIDENCE = 5  # W0-3: done 전이에 증거 부재(T0a 이식 · 기존 exit 체계와 무충돌)
+EXIT_BUSY = 7  # 쓰기락 미획득: 기록하지 않고 거절한다(종전: 5초 뒤 무락 진행 — 두 기록자 중 하나의 기록이 조용히 사라졌다)
 EXIT_VERIFY = 6  # T1: verify_spec 게이트 거부(D9 — 6·7 빈 슬롯 실측 후 배정 · 조건 28)
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -813,16 +857,14 @@ def _wlock(task_id, timeout=5.0, stale=30.0):
     소유권 락(<id>.lock)과 별개의 '쓰기 직렬화' 뮤텍스다 — set-status·checkout·release·create가
     같은 <id>.json 을 동시에 read-modify-write 하며 갱신을 서로 덮어쓰던 경로(이중 락 비배제)를
     닫는다. 임계구역은 JSON 갱신뿐(수 ms)이라 stale(30s) 회수가 산 소유자를 탈취하지 않는다 —
-    긴 완료-하한선 sleep 은 이 락 '밖'에 둔다. 과경합으로 획득 실패 시 하드 실패 대신 경고 후
-    무락 진행(기존 exit-code 계약 불변·최악의 경우 현행 무락 동작으로 degrade)."""
+    긴 완료-하한선 sleep 은 이 락 '밖'에 둔다. 획득 실패는 EXIT_BUSY 로 프로세스를 끝낸다: 호출자는 이 락 앞에서
+    아무것도 바꾸지 않는다(소유권 락도 이 안에서 잡고 푼다). 죽은 소유자의 락은 stale 뒤 회수되므로 영구 거절은 없다."""
     os.makedirs(TASKS_DIR, exist_ok=True)
     path = _wlock_dir(task_id)
     deadline = time.time() + timeout
-    acquired = False
     while True:
         try:
             os.mkdir(path)  # ← 원자적: 경쟁 시 1명만 성공
-            acquired = True
             break
         except FileExistsError:
             try:  # 죽은 소유자가 남긴 만료 락은 원자적으로 회수(rename→rmdir, 빈 디렉터리)
@@ -835,15 +877,15 @@ def _wlock(task_id, timeout=5.0, stale=30.0):
             except OSError:
                 pass
             if time.time() > deadline:
-                print(f"warn: wlock 획득 실패(과경합) — 무락 진행: {task_id}", file=sys.stderr)
-                break
+                print(f"busy({EXIT_BUSY}): {task_id} — 다른 기록자가 쓰기락을 쥐고 있다. 아무것도 바꾸지 않았다. "
+                      f"{stale:.0f}초 뒤 같은 명령을 한 번 더 실행하라.", file=sys.stderr)
+                sys.exit(EXIT_BUSY)
             time.sleep(0.02)
     try:
         yield
     finally:
-        if acquired:
-            with contextlib.suppress(OSError):
-                os.rmdir(path)
+        with contextlib.suppress(OSError):
+            os.rmdir(path)
 
 
 def _write_json_atomic(path, obj):
@@ -1194,12 +1236,12 @@ def cmd_checkout(a):
         print("verify-gate WARN: calibrated 강등 상태(demoted_at=%s — 조건 07② quick 상한 "
               "위반 반복) — 재캘리브레이션 전 신뢰 강등(비차단·재게이트 권고)"
               % _spec_b2.get("demoted_at"), file=sys.stderr)
-    verdict, holder = _acquire_lock(a.id, a.owner, pid=a.pid)
-    if verdict == "conflict":
-        who = (holder or {}).get("owner_id", "unknown")
-        print(f"conflict(409): 살아있는 소유자 {who} — 재시도 금지, 다른 태스크로 이동", file=sys.stderr)
-        return EXIT_CONFLICT
     with _wlock(a.id):  # ★WP-8(P-ORCH): JSON 갱신 직렬화 — 동시 set-status 와의 lost-update 차단
+        verdict, holder = _acquire_lock(a.id, a.owner, pid=a.pid)  # 쓰기락 안에서: busy 거절이 소유를 남기지 않는다
+        if verdict == "conflict":
+            who = (holder or {}).get("owner_id", "unknown")
+            print(f"conflict(409): 살아있는 소유자 {who} — 재시도 금지, 다른 태스크로 이동", file=sys.stderr)
+            return EXIT_CONFLICT
         task = _read_task(a.id)          # 락 안 재독 — 대기 중 갱신 반영
         if not task:
             print(f"not found: {a.id}", file=sys.stderr)
@@ -1242,11 +1284,11 @@ def cmd_release(a):
         print("error: --force는 --force-reason '<사유>' 필수 — 무검증 탈취 금지(G11)",
               file=sys.stderr)
         return EXIT_USAGE
-    if not _release_lock(a.id, a.owner, force=a.force):
-        holder = _read_owner(a.id)
-        print(f"conflict(409): 락 소유자 불일치 (holder={(holder or {}).get('owner_id')})", file=sys.stderr)
-        return EXIT_CONFLICT
-    with _wlock(a.id):  # ★WP-8(P-ORCH): JSON 갱신 직렬화
+    with _wlock(a.id):  # ★WP-8(P-ORCH): JSON 갱신 직렬화 · 소유권 락도 이 안에서 푼다(busy 거절이 소유를 풀지 않는다)
+        if not _release_lock(a.id, a.owner, force=a.force):
+            holder = _read_owner(a.id)
+            print(f"conflict(409): 락 소유자 불일치 (holder={(holder or {}).get('owner_id')})", file=sys.stderr)
+            return EXIT_CONFLICT
         task = _read_task(a.id)          # 락 안 재독
         if not task:
             print(f"not found: {a.id}", file=sys.stderr)
@@ -1505,7 +1547,7 @@ def _radio_gate_mode():
 
 
 def _radio_meta_path(task_id):
-    root = os.environ.get("JAVIS_ROOT") or os.getcwd()
+    root = task_root()   # same root as the task store
     return os.path.join(root, "_round", "radio", task_id, "META.json")
 
 
@@ -2957,6 +2999,9 @@ def main(argv=None):
     # preflight 호환: `--self-test`는 subcommand 없이도 동작해야 한다(orchestra 관례 준용·가로채기).
     if "--self-test" in (sys.argv if argv is None else argv):
         return cmd_self_test(None)
+    _w = cwd_store_warning()
+    if _w:
+        print(_w, file=sys.stderr)
     p = argparse.ArgumentParser(description="원자적 태스크 체크아웃 (P0-1)")
     sub = p.add_subparsers(dest="cmd", required=True)
 

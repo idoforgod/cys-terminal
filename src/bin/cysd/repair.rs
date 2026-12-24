@@ -38,7 +38,19 @@ mod t7b_tests;
 // Track T5b — the CM3 pin of `production_check` (a rel with a folder).
 #[cfg(test)]
 #[path = "repair_t5b_check_tests.rs"]
-mod t5b_check_tests;
+pub(crate) mod t5b_check_tests;
+
+#[cfg(not(test))]
+pub(crate) use cys::repair::rehearsal::run_check_observed;
+#[cfg(test)]
+pub(crate) use t5b_check_tests::run_check_observed;
+
+#[path = "repair_rules.rs"]
+mod rules_verbs;
+pub(crate) use rules_verbs::unsaid as rules_unsaid;
+#[path = "repair_typed_line.rs"]
+mod typed_line;
+use typed_line::{Entered, TypedLine};
 
 use crate::handlers::Reply;
 use crate::state::Daemon;
@@ -51,7 +63,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 /// The daemon sub-verbs of `repair.` (O-C3-1, N-4; `recheck` H5/H8, `grant_ask` Q1,
-/// `owner_token_ask` Q2, `grant_status` CI6 (b); `close_defect` / `merge_defect` ADD-SMALL3) — 26.
+/// `owner_token_ask` Q2, `grant_status` CI6 (b); `close_defect` / `merge_defect` ADD-SMALL3;
+/// `revert_bound` row 9b, app-only; `rules_approve`, `rules_off` R7) — 29.
 pub(crate) const REPAIR_SUBVERBS: &[&str] = &[
     "report",
     "begin",
@@ -79,6 +92,9 @@ pub(crate) const REPAIR_SUBVERBS: &[&str] = &[
     "grant_status",
     "close_defect",
     "merge_defect",
+    "revert_bound",
+    "rules_approve",
+    "rules_off",
 ];
 
 /// The sub-verbs whose bodies are track T3's (the rest answer `repair_not_implemented` after the
@@ -105,16 +121,22 @@ pub(crate) const T4_VERBS: &[&str] = &[
     "owner_token_ask",
     "rule_doc_allowed",
     "grant_status",
+    "rules_approve",
+    "rules_off",
 ];
 
 /// The sub-verbs whose bodies are track T6's (C3 `revert` / `reapply`, C7 `tick` / `sweep`).
-pub(crate) const T6_VERBS: &[&str] = &["revert", "reapply", "tick", "sweep"];
+pub(crate) const T6_VERBS: &[&str] = &["revert", "reapply", "tick", "sweep", "revert_bound"];
 /// The sub-verb whose body is track T7b's (H8).
 pub(crate) const T7B_VERBS: &[&str] = &["recheck"];
 
 /// M4 (★OWNER-REPORT with the other Windows limits): on Windows a seatless command line is not a
-/// human in 0.15.0 — the app's button is the path.
-pub(crate) const WINDOWS_SEATLESS_REFUSAL_KO: &str = "윈도우에서는 좌석이 아닌 명령줄의 `cys repair revert`·`cleanup`을 받지 않습니다 — 앱의 '직전 수리 되돌리기' 버튼을 쓰세요.";
+/// human in 0.15.0 — the app's command-palette action is the path (A5795: there is no such button), and
+/// it reverts ordinary repairs only.
+pub(crate) const WINDOWS_SEATLESS_REFUSAL_KO: &str = concat!(
+    "윈도우에서는 좌석이 아닌 명령줄의 `cys repair revert`·`cleanup`을 받지 않습니다 — 일반 수리는 앱의 명령 팔레트에서 '직전 수리 되돌리기'로 되돌리세요. ",
+    cys::windows_repair_truth_ko!()
+);
 
 /// Who is calling — decided from the operating system only (M1): the kernel peer pid's ancestry
 /// or controlling terminal, the app's operator token. No request field, flag or environment
@@ -242,6 +264,12 @@ pub(crate) fn left_role_family(lane: &str, incarnation: &str, sid: u64) -> bool 
 pub(crate) fn note_role_claim(daemon: &Daemon, sid: u64, previous: Option<&str>, claimed: &str) {
     let lane = LaneKey::of_socket(&daemon.socket_path).0;
     record_role_claim(&lane, &daemon.incarnation, sid, previous, claimed);
+}
+
+/// Whether the first role of this window was a reviewer's (CEO A5982 a). Reads only.
+pub(crate) fn first_role_was_reviewer(daemon: &Daemon, sid: u64) -> bool {
+    let lane = LaneKey::of_socket(&daemon.socket_path).0;
+    bind_role_family(&lane, &daemon.incarnation, sid, None) == Some(RoleFamily::Reviewer)
 }
 
 /// The body of [`note_role_claim`] (pure over the binding map): the earlier role binds first, else
@@ -384,24 +412,44 @@ pub(crate) struct Ctx<'a> {
     pub prompts: &'a Mutex<HashMap<u64, PromptOrigin>>,
     /// RULINGS HP2 (T4e): the product's pause is in force — the daemon's own kill-switch (`cys pause`)
     /// or the pack's `AUTOPILOT_PAUSED` mark ([`product_pause_in_force`] in production).
-    pub product_pause: &'a dyn Fn() -> bool,
+    pub product_pause: &'a dyn Fn() -> Option<ProductPause>,
+}
+
+pub(crate) enum ProductPause {
+    Paused,
+    PackUnavailable,
+}
+
+impl ProductPause {
+    fn message(self, paused: &'static str) -> &'static str {
+        match self {
+            Self::Paused => paused,
+            Self::PackUnavailable => "팩 폴더가 없거나 해당 경로가 폴더가 아니어서 자동 수리를 보류합니다. AUTOPILOT_PAUSED 표시가 없는 팩 폴더를 복구하면 다음 확인 때 보류가 풀립니다.",
+        }
+    }
 }
 
 /// RULINGS HP2 (T4e) — the product's pause, as the pack's tools honour it: the daemon's own kill-switch
 /// (`cys pause` → `system.pause`, `Daemon::paused`) or the file-convention mark `<pack>/AUTOPILOT_PAUSED`
 /// (the wake queue's rule, its `paused_evidence`; the convention's setter writes it in the
 /// pack and in the project's `_round/` together, and the daemon knows the pack).
-pub(crate) fn product_pause_in_force(daemon: &Daemon, pack_dir: &Path) -> bool {
-    daemon.paused.load(std::sync::atomic::Ordering::Relaxed) || pause_mark_present(pack_dir)
+pub(crate) fn product_pause_in_force(daemon: &Daemon, pack_dir: &Path) -> Option<ProductPause> {
+    if daemon.paused.load(std::sync::atomic::Ordering::Relaxed) {
+        return Some(ProductPause::Paused);
+    }
+    pause_mark_present(pack_dir)
 }
 
-/// The pack's `AUTOPILOT_PAUSED` mark (RULINGS HP2), read the bounded way: one look at the name, no link
-/// followed, no content read; present → paused, and anything but "not found" (it cannot be judged) →
-/// paused too.
-pub(crate) fn pause_mark_present(pack_dir: &Path) -> bool {
+/// HP2: never follow or read the marker. Windows can return NotFound for an
+/// invalid parent too. Only a missing marker in a directory permits repair.
+pub(crate) fn pause_mark_present(pack_dir: &Path) -> Option<ProductPause> {
+    use std::io::ErrorKind;
     match std::fs::symlink_metadata(pack_dir.join("AUTOPILOT_PAUSED")) {
-        Ok(_) => true,
-        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            (!pack_dir.is_dir()).then_some(ProductPause::PackUnavailable)
+        }
+        Err(e) if e.kind() == ErrorKind::NotADirectory => Some(ProductPause::PackUnavailable),
+        _ => Some(ProductPause::Paused),
     }
 }
 
@@ -685,8 +733,11 @@ pub(crate) fn handle_with(
     sub: &str,
     params: &Value,
 ) -> Result<Value, VerbError> {
-    role_check(sub, caller, ctx.windows)?;
+    // Row 9b: the app's preview and receipt reads are `list` variants with the bound revert's class
+    let bound_list = sub == "list" && apply_verbs::bound_list_asked(params);
+    role_check(if bound_list { "revert_bound" } else { sub }, caller, ctx.windows)?;
     let r = match sub {
+        "list" if bound_list => apply_verbs::bound_list(ctx, params),
         "report" => ledger_verbs::report(ctx, caller, params),
         "begin" => ledger_verbs::begin(ctx, caller, params),
         "record" => ledger_verbs::record(ctx, caller, params),
@@ -703,10 +754,13 @@ pub(crate) fn handle_with(
         "grant_ask" => grant_verbs::grant_ask(ctx, caller, params),
         "owner_token" => grant_verbs::owner_token(ctx, caller, params),
         "owner_token_ask" => grant_verbs::owner_token_ask(ctx, caller, params),
+        "rules_approve" => rules_verbs::rules_approve(ctx, caller, params),
+        "rules_off" => rules_verbs::rules_off(ctx, caller),
         "rule_doc_allowed" => grant_verbs::rule_doc_allowed(ctx, caller, params),
         "grant_status" => grant_verbs::grant_status(ctx, params),
         // T6 (C3, design §4-9): revert by rule one; reapply starts R′ (RULINGS AQ5 / AR1)
         "revert" => apply_verbs::revert(ctx, caller, params),
+        "revert_bound" => apply_verbs::revert_bound(ctx, params),
         "reapply" => apply_verbs::reapply(ctx, caller, params),
         // T7b (H8): the lane's re-evaluation after its worker's merge
         "recheck" => propagate_verbs::recheck(ctx, caller, params),
@@ -738,12 +792,36 @@ fn not_implemented(sub: &str) -> Result<Value, VerbError> {
     ))
 }
 
+/// A5795: the refusal of an owner-approval verb to every seat and command line, per OS form.
+pub(crate) fn owner_approval_refusal(windows: bool) -> String {
+    if windows {
+        return format!("최종 승인은 주인만 합니다 — 어떤 좌석·명령줄도 받지 않습니다. {}", cys::repair::platform::WINDOWS_REPAIR_TRUTH_KO);
+    }
+    "최종 승인은 앱의 카드에서 주인만 합니다 — 어떤 좌석·명령줄도 받지 않습니다".to_string()
+}
+
+/// A5795: `cys repair commit` on a boot-critical or protection-related repair, per OS form.
+pub(crate) fn protected_commit_refusal(id: &str, windows: bool) -> String {
+    if windows {
+        return format!("{id}: 기동 필수·보호장치 관련 수리는 `cys repair commit` 으로 확정하지 않습니다 — {}", cys::repair::platform::WINDOWS_REPAIR_TRUTH_KO);
+    }
+    format!("{id}: 기동 필수·보호장치 관련 수리는 `cys repair submit` 과 주인의 최종 승인으로 적용됩니다")
+}
+
+/// A5795: how a kept copy that `reapply` does not take comes back, per OS form.
+pub(crate) fn kept_copy_way(rels: &str, windows: bool) -> String {
+    if windows {
+        return format!("그 사본을 살리는 길은 수리입니다: cys repair begin --files {rels} --trigger update (작업 사본에서 <파일>.user 를 합친 뒤 검증·감사 서명까지). {}", cys::repair::platform::WINDOWS_REPAIR_TRUTH_KO);
+    }
+    format!("그 사본을 살리는 길은 수리입니다: cys repair begin --files {rels} --trigger update (작업 사본에서 <파일>.user 를 합친 뒤 검증·감사 서명 → 주인 최종 승인)")
+}
+
 /// THE per-verb role table (C3 · RULINGS J1 deny by default · P4 · B2 · F10 · O2 · N2 · M4).
 /// Verb-level conditions that need the ledger (the repair's lock for `record`/`commit`, "a lane
 /// holding a row" for `revert`/`cleanup`, never the fixer / never both by one seat) are checked by
 /// the bodies.
 pub(crate) fn role_check(sub: &str, caller: &Caller, windows: bool) -> Result<(), VerbError> {
-    let Some(class) = verb_class(sub) else {
+    let Some(class) = class_here(sub) else {
         return Err(VerbError::refused(format!(
             "`{sub}` 에는 역할 등급이 없습니다 — 어떤 좌석도 받지 않습니다"
         )));
@@ -786,9 +864,7 @@ pub(crate) fn role_check(sub: &str, caller: &Caller, windows: bool) -> Result<()
             if caller.kind == CallerKind::Human && caller.app_token {
                 Ok(())
             } else {
-                Err(VerbError::refused(
-                    "최종 승인은 앱의 카드에서 주인만 합니다 — 어떤 좌석·명령줄도 받지 않습니다",
-                ))
+                Err(VerbError::refused(owner_approval_refusal(windows)))
             }
         }
         // B2: reviewer1 = codex slot (attest_verify), reviewer2 = gemini slot (attest_audit).
@@ -840,6 +916,16 @@ pub(crate) fn role_check(sub: &str, caller: &Caller, windows: bool) -> Result<()
                 CallerKind::Detached => "좌석도 터미널도 없는 호출자는 수리 작업을 할 수 없습니다(예약 작업·분리된 프로세스)",
             }))
         }
+    }
+}
+
+/// The class of a daemon sub-verb. Row 9b's `revert_bound` is the app's owner approval; it is kept
+/// here, outside the shared table, which the CLI and the local verbs also read.
+fn class_here(sub: &str) -> Option<VerbClass> {
+    if sub == "revert_bound" {
+        Some(VerbClass::OwnerApproval)
+    } else {
+        verb_class(sub)
     }
 }
 
@@ -1197,7 +1283,7 @@ pub(crate) fn production_check_with(
     };
     let (r, cmp) = cys::repair::rehearsal::compared_runs(&pack_root, &home, || {
         // RULINGS GA3: complete only when the check ran to a result observed whole
-        cys::repair::rehearsal::run_check_observed(&req)
+        run_check_observed(&req)
     });
     // RULINGS GR6: what the comparison found is written first; a finding whose row could not be
     // written is never "passed" — the answer names the finding and why it was not recorded
@@ -1484,12 +1570,30 @@ mod ledger_verbs {
         (Value::Object(map), complete, why)
     }
 
+    /// UPDATE4-1: what this lane's pack holds of `rec` (a row that cannot be read: only the origin lane is compared — `status <R>`
+    /// lists the unreadable row).
+    fn standing_of(ctx: &Ctx<'_>, rec: &RepairRecord) -> cys::pack::RepairStanding {
+        let row = match ledger::read_lane_in(&ctx.root, &rec.id, &ctx.lane) {
+            Ok(row) => row,
+            Err(_) => None,
+        };
+        cys::pack::repair_standing(&ctx.pack_dir, &ctx.lane, rec, row.as_ref())
+    }
+
+    /// UPDATE4-1 (ticket: no printed state says 사용 중 for a file whose bytes are not the repaired ones): the state label a person
+    /// reads — the record's own, unless this lane's file says otherwise. The stored `state` is not changed.
+    fn state_label_of(ctx: &Ctx<'_>, rec: &RepairRecord) -> String {
+        standing_of(ctx, rec)
+            .label(rec.id.as_str())
+            .unwrap_or_else(|| rec.state.label_ko().to_string())
+    }
+
     fn reply(ctx: &Ctx<'_>, rec: &RepairRecord, extra: Value) -> Value {
         let (lanes, complete, why) = lanes_map(ctx, rec);
         let mut v = json!({
             "repair": rec.id.as_str(),
             "state": rec.state,
-            "state_label": rec.state.label_ko(),
+            "state_label": state_label_of(ctx, rec),
             "lanes": lanes,
             "attempt": rec.attempt,
             "max_rounds": MAX_ROUNDS,
@@ -2514,6 +2618,11 @@ mod ledger_verbs {
         let refuse = |why: String| -> Result<Option<Value>, VerbError> {
             Err(VerbError::new(ERR_PRECONDITION, why))
         };
+        if files.iter().any(|f| cys::living_rules::is_rule(f)) {
+            if let Err(why) = cys::living_rules::own::of_this_pack(&ctx.pack_dir) {
+                return refuse(why);
+            }
+        }
         if joins.is_some() {
             return refuse(format!("규칙 문서는 병합 모드(--joins)로 합칠 수 없습니다: {list} — 이 부서에서 주인 지시 표를 받아 `--owner-token` 으로 새 수리를 시작하세요(C10)"));
         }
@@ -2816,8 +2925,8 @@ mod ledger_verbs {
         use cys::repair::grant::StartVerdict;
         // RULINGS HP2 (T4e): the product's pause (`cys pause` or AUTOPILOT_PAUSED) refuses an autonomous start
         // before the grant is asked — in addition to the grant's own pause (B4)
-        if (ctx.product_pause)() {
-            return Err(VerbError::new(cys::repair::types::ERR_PRECONDITION, super::PRODUCT_PAUSE_START_KO));
+        if let Some(reason) = (ctx.product_pause)() {
+            return Err(VerbError::new(cys::repair::types::ERR_PRECONDITION, reason.message(super::PRODUCT_PAUSE_START_KO)));
         }
         match (ctx.claim)(owner, id)? {
             StartVerdict::Allowed { claim } => Ok(Some(claim)),
@@ -3067,10 +3176,10 @@ mod ledger_verbs {
                 }
                 if rec.trigger == Trigger::Grant && rec.resolves.is_none() {
                     // RULINGS HP2 (T4e): the product's pause refuses a new round as the grant's own does (B4)
-                    if (ctx.product_pause)() {
+                    if let Some(reason) = (ctx.product_pause)() {
                         return Err(VerbError::new(
                             cys::repair::types::ERR_PRECONDITION,
-                            format!("{}: {}", id.as_str(), super::PRODUCT_PAUSE_ROUND_KO),
+                            format!("{}: {}", id.as_str(), reason.message(super::PRODUCT_PAUSE_ROUND_KO)),
                         ));
                     }
                     // B4 / K3: a new round of a grant-triggered repair asks T4 (paused → refused).
@@ -3390,7 +3499,7 @@ mod ledger_verbs {
                 Classification::BootCritical | Classification::ProtectionRelated => {
                     return Err(VerbError::new(
                         cys::repair::types::ERR_PRECONDITION,
-                        format!("{}: 기동 필수·보호장치 관련 수리는 `cys repair submit` 과 주인의 최종 승인으로 적용됩니다", id.as_str()),
+                        super::protected_commit_refusal(id.as_str(), ctx.windows),
                     ))
                 }
                 Classification::DaemonSource => {
@@ -3527,6 +3636,7 @@ mod ledger_verbs {
                     ));
                 }
             }
+            super::rules_verbs::may_commit(ctx, &rec, &states)?; // R7
             let before = rec.clone();
             rec.committed = canon_list(&states);
             rec.checks = checks.clone();
@@ -3620,6 +3730,7 @@ mod ledger_verbs {
                     warnings.push(format!("{rel}: 삭제 표식 파일을 읽을 수 없어 이 수리의 표식을 지우지 못했습니다 — {}", VerbError::from(e).message));
                 }
             }
+            warnings.extend(super::rules_verbs::publish(ctx, &written, &states)); // R7
             let (version, pro) = pack_generation(&ctx.pack_dir);
             // DA5: read again — a row that became unreadable since step (3a) is left as it is
             let previous = match ledger::read_lane_in(&ctx.root, &id, &ctx.lane) {
@@ -3827,11 +3938,11 @@ mod ledger_verbs {
 
     // ─────────────────────────────── list / status (READ) ───────────────────────────────
 
-    fn summary(rec: &RepairRecord) -> Value {
+    fn summary(ctx: &Ctx<'_>, rec: &RepairRecord) -> Value {
         json!({
             "repair": rec.id.as_str(),
             "state": rec.state,
-            "state_label": rec.state.label_ko(),
+            "state_label": state_label_of(ctx, rec),
             "classification": rec.classification,
             "classification_label": rec.classification.label_ko(),
             "trigger": rec.trigger,
@@ -3925,7 +4036,7 @@ mod ledger_verbs {
         let (defects, open, broken) = defects_json(&recs, ctx, include_core);
         Ok(json!({
             "lane": ctx.lane.0,
-            "repairs": recs.iter().map(summary).collect::<Vec<_>>(),
+            "repairs": recs.iter().map(|r| summary(ctx, r)).collect::<Vec<_>>(),
             "corrupt": corrupt,
             "defects": defects,
             "open_defects": open,
@@ -3948,7 +4059,10 @@ mod ledger_verbs {
         let (_, open, broken) = defects_json(&recs, ctx, false);
         let mut by_state = serde_json::Map::new();
         for r in &recs {
-            let k = r.state.label_ko().to_string();
+            // UPDATE4-1: counted by what this lane's file says (a repair an update laid aside is not counted 사용 중)
+            let k = standing_of(ctx, r)
+                .short_label()
+                .unwrap_or_else(|| r.state.label_ko().to_string());
             let n = by_state.get(&k).and_then(|v| v.as_u64()).unwrap_or(0);
             by_state.insert(k, json!(n + 1));
         }
@@ -4095,7 +4209,9 @@ mod ledger_verbs {
                 "intake_signatures": rec.intake_signatures,
             }),
         );
-        if let Some(sentence) = update_sentence {
+        // UPDATE4-1: the closure sentence speaks of the record; when this lane's file no longer holds the repaired bytes, the
+        // standing (already in the label) is what is true here
+        if let Some(sentence) = update_sentence.filter(|_| standing_of(ctx, &rec).label(rec.id.as_str()).is_none()) {
             v["state_label"] = json!(sentence);
         }
         Ok(v)
@@ -4433,8 +4549,9 @@ pub(crate) mod propagate_verbs {
 mod apply_verbs {
     use super::{Caller, Ctx, VerbError};
     use cys::repair::apply::{
-        end_unapplied_in, never_applied_blocker_in, revert_in, ApplyOutcome, EndUnapplied,
-        NoFaults, OpEnv, RevertCaller,
+        end_unapplied_in, never_applied_blocker_in, read_revert_intent_checked_in, revert_bound_in,
+        revert_in, revert_preview_in, run_registrar, ApplyOutcome, BoundRevert, EndUnapplied, Faults,
+        NoFaults, OpEnv, RegistrarFn, RevertCaller, RevertPreview, RevertReport,
     };
     use cys::repair::ledger::{self, RepairRecord};
     use cys::repair::lock::{self, LockView};
@@ -4457,6 +4574,125 @@ mod apply_verbs {
             ApplyOutcome::Superseded(m) => json!({"outcome": "superseded", "why": m}),
             ApplyOutcome::Declined(m) => json!({"outcome": "declined", "why": m}),
         }
+    }
+
+    fn revert_json(id: &RepairId, report: &RevertReport) -> Value {
+        json!({
+            "repair": id.as_str(),
+            "reverted": report.outcome == ApplyOutcome::Applied,
+            "result": outcome_json(&report.outcome),
+            "files": report.files.iter().map(|(rel, o)| { let mut v = outcome_json(o); v["rel"] = json!(rel); v }).collect::<Vec<_>>(),
+            "hook_step": match &report.hook_step { None => Value::Null, Some(Ok(())) => json!("ok"), Some(Err(e)) => json!({"error": e}) },
+        })
+    }
+
+    fn form_of(ctx: &Ctx<'_>) -> ApplyForm {
+        if ctx.windows {
+            ApplyForm::DepositFirst
+        } else {
+            cys::repair::platform::apply_form()
+        }
+    }
+
+    fn bound_env<'a>(ctx: &'a Ctx<'_>) -> OpEnv<'a> {
+        OpEnv {
+            root: &ctx.root,
+            pack: &ctx.pack_dir,
+            lane: &ctx.lane,
+            now: ctx.now,
+            form: form_of(ctx),
+            faults: &NoFaults,
+            own_check: &crate::repair_job::own_check,
+        }
+    }
+
+    /// Row 9b: `repair.list` with `revert_preview` or `revert_receipt` is the app's read of the
+    /// bound revert (OWNER-APPROVAL class); every other `list` is the ordinary READ.
+    pub(crate) fn bound_list_asked(p: &Value) -> bool {
+        p.get("revert_preview").is_some() || p.get("revert_receipt").is_some()
+    }
+
+    /// The preview and the operation number of one app order (`{"preview", "operation"}`).
+    fn bound_order(order: &Value) -> Result<(RevertPreview, String), VerbError> {
+        let preview: RevertPreview = serde_json::from_value(order["preview"].clone())
+            .map_err(|_| VerbError::invalid("되돌리기 미리 보기가 올바르지 않습니다"))?;
+        let operation = order["operation"]
+            .as_str()
+            .filter(|s| s.len() == 32 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+            .ok_or_else(|| VerbError::invalid("작업 번호가 올바르지 않습니다"))?;
+        Ok((preview, operation.to_owned()))
+    }
+
+    /// Row 9b — the app's two reads. `{"revert_preview": true}`: the preview of the repair most
+    /// recently applied in this lane (`null` when none). `{"revert_receipt": order}`: the state of
+    /// that exact operation of that repair in this lane, from its durable intent.
+    pub(crate) fn bound_list(ctx: &Ctx<'_>, p: &Value) -> Result<Value, VerbError> {
+        bound_list_with(ctx, p, &run_registrar)
+    }
+
+    /// [`bound_list`] with the lane's registrar (the production one in [`bound_list`]).
+    pub(crate) fn bound_list_with(ctx: &Ctx<'_>, p: &Value, registrar: &RegistrarFn<'_>) -> Result<Value, VerbError> {
+        if let Some(order) = p.get("revert_receipt") {
+            let (preview, operation) = bound_order(order)?;
+            let unknown = || VerbError::not_found("요청한 되돌리기 작업의 기록을 찾을 수 없습니다");
+            let id = RepairId::parse(&preview.repair).map_err(|_| unknown())?;
+            let intent = read_revert_intent_checked_in(&ctx.root, &id, &ctx.lane)
+                .map_err(RepairError::Corrupt)?
+                .filter(|r| {
+                    preview.lane == ctx.lane.0
+                        && r.repair == id
+                        && r.lane_key == ctx.lane
+                        && r.op_tag == format!("revert-{operation}")
+                })
+                .ok_or_else(unknown)?;
+            return Ok(json!({"operation": operation, "repair": id.as_str(), "state": intent.state}));
+        }
+        if p["revert_preview"] != true {
+            return Err(VerbError::invalid("미리 보기 요청은 {\"revert_preview\": true} 입니다"));
+        }
+        let preview = revert_preview_in(&bound_env(ctx), &ctx.incarnation, registrar)?;
+        Ok(json!({"version": 1, "preview": preview}))
+    }
+
+    /// Row 9b — `repair.revert_bound` (app-only): reverts the previewed repair only when a new
+    /// measurement under the pack apply lock and the repair's guard equals the preview exactly.
+    /// The apply lock is tried, never waited for; a refusal changes nothing.
+    pub(crate) fn revert_bound(ctx: &Ctx<'_>, p: &Value) -> Result<Value, VerbError> {
+        revert_bound_with(ctx, p, &run_registrar, &NoFaults)
+    }
+
+    /// [`revert_bound`] with the lane's registrar and the operations' fault points (production:
+    /// [`run_registrar`] and none). A bound revert that began and then failed is no refusal: its
+    /// reply says `started`, and the app reads that operation back by its receipt (M3).
+    pub(crate) fn revert_bound_with(
+        ctx: &Ctx<'_>,
+        p: &Value,
+        registrar: &RegistrarFn<'_>,
+        faults: &dyn Faults,
+    ) -> Result<Value, VerbError> {
+        let (preview, operation) = bound_order(p)?;
+        let env = OpEnv { faults, ..bound_env(ctx) };
+        let locked = |rid: &RepairId, f: &mut dyn FnMut() -> Result<(), RepairError>| {
+            ctx.locked(rid.as_str(), f)
+        };
+        let lock_file = cys::pack_apply_lock::pack_apply_lock_path_for(&ctx.pack_dir);
+        let ran = cys::pack_apply_lock::try_with_apply_lock(&lock_file, || {
+            revert_bound_in(&env, &ctx.incarnation, &preview, &operation, registrar, &locked)
+        })
+        .map_err(|e| VerbError::new("io", e))?;
+        let Some(result) = ran else {
+            return Err(VerbError::new(
+                cys::repair::types::ERR_LOCKED,
+                "다른 적용이나 업데이트가 팩을 바꾸는 중이라 지금은 되돌리지 않습니다(아무것도 바꾸지 않았습니다) — 그 작업이 끝난 뒤 다시 하세요",
+            ));
+        };
+        let id = RepairId::parse(&preview.repair).map_err(|_| VerbError::invalid("수리 번호 오류"))?;
+        let mut v = match result? {
+            BoundRevert::Done(report) => revert_json(&id, &report),
+            BoundRevert::Started(e) => json!({"repair": id.as_str(), "started": true, "error": format!("{e:?}")}),
+        };
+        v["operation"] = json!(operation);
+        Ok(v)
     }
 
     /// `cys repair revert <R-id>` / the app's "직전 수리 되돌리기" — a human (M4 per OS, the app's
@@ -4489,20 +4725,7 @@ mod apply_verbs {
             Some(seat) => RevertCaller::TicketedWorker { seat },
             None => RevertCaller::Human,
         };
-        let form = if ctx.windows {
-            ApplyForm::DepositFirst
-        } else {
-            cys::repair::platform::apply_form()
-        };
-        let env = OpEnv {
-            root: &ctx.root,
-            pack: &ctx.pack_dir,
-            lane: &ctx.lane,
-            now: ctx.now,
-            form,
-            faults: &NoFaults,
-            own_check: &crate::repair_job::own_check,
-        };
+        let env = bound_env(ctx);
         let locked = |rid: &RepairId, f: &mut dyn FnMut() -> Result<(), RepairError>| {
             ctx.locked(rid.as_str(), f)
         };
@@ -4570,13 +4793,7 @@ mod apply_verbs {
             }
             v
         })?;
-        Ok(json!({
-            "repair": id.as_str(),
-            "reverted": report.outcome == ApplyOutcome::Applied,
-            "result": outcome_json(&report.outcome),
-            "files": report.files.iter().map(|(rel, o)| { let mut v = outcome_json(o); v["rel"] = json!(rel); v }).collect::<Vec<_>>(),
-            "hook_step": match &report.hook_step { None => Value::Null, Some(Ok(())) => json!("ok"), Some(Err(e)) => json!({"error": e}) },
-        }))
+        Ok(revert_json(&id, &report))
     }
 
     /// CT11 / DX1: the repair whose apply in THIS lane is the most recent (its row's `applied_at`)
@@ -4678,8 +4895,9 @@ mod apply_verbs {
             return Err(VerbError::new(
                 cys::repair::types::ERR_PRECONDITION,
                 format!(
-                    "{id}: 보관 사본 {copies} 은 {id} 의 수정본이 아닙니다(내용이 다릅니다) — 다시 입히기(reapply)로는 입히지 않습니다. 그 사본을 살리는 길은 수리입니다: cys repair begin --files {rels} --trigger update (작업 사본에서 <파일>.user 를 합친 뒤 검증·감사 서명 → 주인 최종 승인)",
-                    id = r_id.as_str()
+                    "{id}: 보관 사본 {copies} 은 {id} 의 수정본이 아닙니다(내용이 다릅니다) — 다시 입히기(reapply)로는 입히지 않습니다. {way}",
+                    id = r_id.as_str(),
+                    way = super::kept_copy_way(&rels, ctx.windows)
                 ),
             ));
         }
@@ -4693,8 +4911,9 @@ mod apply_verbs {
             return Err(VerbError::new(
                 cys::repair::types::ERR_PRECONDITION,
                 format!(
-                    "{id}: 보관 사본 {copies} 는 그대로 있지만 그 사본을 가리키는 vendor-first 기록이 없어 다시 입히기(reapply)로는 입히지 않습니다 — 그 사본을 살리는 길은 수리입니다: cys repair begin --files {rels} --trigger update (작업 사본에서 <파일>.user 를 합친 뒤 검증·감사 서명 → 주인 최종 승인)",
-                    id = r_id.as_str()
+                    "{id}: 보관 사본 {copies} 는 그대로 있지만 그 사본을 가리키는 vendor-first 기록이 없어 다시 입히기(reapply)로는 입히지 않습니다 — {way}",
+                    id = r_id.as_str(),
+                    way = super::kept_copy_way(&rels, ctx.windows)
                 ),
             ));
         }
@@ -4724,7 +4943,7 @@ mod apply_verbs {
                         r = r_id.as_str(),
                         o = o.id.as_str(),
                         s = o.state.label_ko(),
-                        reach = cys::repair::apply::reach_of_other_departments(o.classification, o.id.as_str())
+                        reach = cys::repair::apply::reach_of_other_departments_on(o.classification, o.id.as_str(), ctx.windows)
                     ),
                 ));
             }
@@ -4786,14 +5005,14 @@ mod apply_verbs {
                     "{r}: 이미 {o} 가 {r} 의 수정본을 다시 입히고 있습니다(상태: {s}) — 두 번 입히지 않습니다. {reach}",
                     r = r_id.as_str(),
                     o = holder.as_str(),
-                    reach = cys::repair::apply::reach_of_other_departments(class, holder.as_str())
+                    reach = cys::repair::apply::reach_of_other_departments_on(class, holder.as_str(), ctx.windows)
                 ))
             }
             // T6b · RULINGS IL2: the winner is not at hand — R's own class (the edit it re-applies) is
             Err(cys::repair::reapply_claim::ClaimRefused::LostRace) | Err(cys::repair::reapply_claim::ClaimRefused::ClosedAfterPlacement { .. }) => Some(format!(
                 "{r}: 다른 부서가 방금 {r} 의 수정본을 다시 입히기 시작했습니다 — 두 번 입히지 않습니다. {reach}",
                 r = r_id.as_str(),
-                reach = cys::repair::apply::reach_of_other_departments(r.classification, "<그 수리 번호 — cys repair status>")
+                reach = cys::repair::apply::reach_of_other_departments_on(r.classification, "<그 수리 번호 — cys repair status>", ctx.windows)
             )),
             Err(cys::repair::reapply_claim::ClaimRefused::Io(e)) => Some(format!("{}: 다시 입히기 주장을 남기지 못했습니다 — {e}", r_id.as_str())),
         };
@@ -4864,7 +5083,7 @@ mod grant_verbs {
             first_human: q
                 .first_human
                 .as_ref()
-                .map(|(d, e, at)| (d.as_str(), e.as_str(), *at)),
+                .map(|(d, yes, at)| (d.as_str(), *yes, *at)),
             machine_seen: q.machine_seen,
         }
     }
@@ -4895,10 +5114,34 @@ mod grant_verbs {
         false
     }
 
-    /// RULINGS CI3: takes the naming of `base` out of the seat's latest Level-2 prompt — only while
-    /// that prompt is still the one judged (`typed` = its digest and time) and still names `base`;
+    /// The rule documents a bare name can mean (ruling G3): those of that name in the pack folder and in `directives`, and `rel`.
+    fn same_name(ctx: &Ctx<'_>, rel: &str) -> Vec<String> {
+        let mut out = vec![rel.to_string()];
+        for dir in ["", "directives/"] {
+            for e in std::fs::read_dir(ctx.pack_dir.join(dir)).into_iter().flatten().flatten() {
+                let path = format!("{dir}{}", e.file_name().to_string_lossy());
+                if oo::folded_base(&path) == oo::folded_base(rel) && !oo::same_rel(&path, rel) {
+                    out.push(path);
+                }
+            }
+        }
+        out
+    }
+
+    /// What he typed means `rel`: its whole path, or its bare name when no other rule document has it (`alone`).
+    /// `?path` = he answered the question on `path` with the bare name (`apply_prompt`; no typed name holds a `?`).
+    fn means(ctx: &Ctx<'_>, typed: &str, rel: &str, alone: bool) -> bool {
+        if let Some(path) = typed.strip_prefix('?') {
+            alone && oo::same_rel(path, rel)
+        } else {
+            (alone || typed.contains('/')) && super::names_file(&ctx.pack_dir, typed, rel)
+        }
+    }
+
+    /// RULINGS CI3: takes the naming (`approval`: the approval) of a document (`is_it`) out of the seat's latest Level-2 prompt — only
+    /// while that prompt is still the one judged (`typed` = its digest and time) and still names it;
     /// `true` = this call took it (one naming, one token — a concurrent second call gets `false`).
-    fn take_naming(ctx: &Ctx<'_>, sid: u64, base: &str, typed: (&str, f64)) -> bool {
+    fn take_naming(ctx: &Ctx<'_>, sid: u64, approval: bool, is_it: &dyn Fn(&str) -> bool, typed: (&str, f64)) -> bool {
         let mut map = ctx.prompts.lock().unwrap_or_else(|e| e.into_inner());
         let Some(r) = map.get_mut(&sid) else {
             return false;
@@ -4906,18 +5149,20 @@ mod grant_verbs {
         if r.last_typed.as_ref().map(|(d, at)| (d.as_str(), *at)) != Some(typed) {
             return false;
         }
-        let before = r.named_docs.len();
-        r.named_docs.retain(|n| oo::folded_base(n) != base);
-        r.named_docs.len() != before
+        let docs = if approval { &mut r.approved_docs } else { &mut r.named_docs };
+        let before = docs.len();
+        docs.retain(|n| !is_it(n));
+        docs.len() != before
     }
 
     /// Registers ONE open question for the seat (a newer one replaces an older one — Q1); a grant
-    /// question carries its daily limit (CI4). The seat's typing mark is cleared (CJ2: the typing that
-    /// answers a question comes after the question).
+    /// question carries its daily limit (CI4). What the owner entered or began to type before it does not
+    /// count (CJ2: the typing that answers a question comes after the question).
     fn register(ctx: &Ctx<'_>, sid: u64, path: Option<String>, daily_cap: Option<u32>) -> Value {
         let mut map = ctx.prompts.lock().unwrap_or_else(|e| e.into_inner());
         let r = map.entry(sid).or_default();
-        r.typing_mark = None;
+        r.entered = None;
+        r.line.question_asked();
         let replaced = r.question.is_some();
         r.question = Some(OpenQuestion {
             asked_at: ctx.now,
@@ -5008,7 +5253,7 @@ mod grant_verbs {
         }
         if super::rule_document_name(&rel).is_none() {
             return Err(VerbError::invalid(format!(
-                "{rel}: 규칙 문서(soul.md·CLAUDE.md·*_DIRECTIVE.md·CEO_TEMPLATE.md·VIBECODING_*·ROUTE_CONTRACT)가 아닙니다 — 주인 지시 표는 규칙 문서에만 씁니다"
+                "{rel}: 규칙 문서가 아닙니다. 규칙 문서는 soul.md, CLAUDE.md, 그리고 directives 폴더 바로 안에 있는 .md 파일입니다(파일 이름은 영문자, 숫자, _, - 만). 주인 지시 표는 규칙 문서에만 씁니다."
             )));
         }
         Ok(rel)
@@ -5178,7 +5423,7 @@ mod grant_verbs {
     ) -> Result<Value, VerbError> {
         let sid = seat(caller)?;
         let raw = param_str(p, "path").ok_or_else(|| VerbError::invalid("`path` 가 필요합니다"))?;
-        let rel = doc_rel(ctx, raw)?;
+        let mut rel = doc_rel(ctx, raw)?;
         let repair = match param_str(p, "repair") {
             None => None,
             Some(r) => {
@@ -5209,15 +5454,43 @@ mod grant_verbs {
                 Some(id)
             }
         };
-        let record = record_of(ctx, sid);
+        let mut record = record_of(ctx, sid);
+        let twins = same_name(ctx, &rel);
+        let alone = twins.len() == 1;
+        let is_it = |typed: &str| means(ctx, typed, &rel, alone);
+        let (mut unclear, mut approved, mut text) = (false, false, None);
+        let approves = record.as_ref().is_some_and(|r| r.named_docs.is_empty() && !r.approved_docs.is_empty());
+        if let Some(r) = record.as_mut() {
+            unclear = !alone && r.named_docs.iter().chain(&r.approved_docs).any(|n| means(ctx, n, &rel, true));
+            let named = r.named_docs.iter().any(|n| is_it(n));
+            approved = !named && r.approved_docs.iter().any(|n| is_it(n));
+            if approved {
+                text = r.approved_texts.iter().find(|(file, _)| oo::same_rel(file, &rel)).map(|(f, sha)| (f.clone(), sha.clone()));
+            }
+            r.named_docs = (named || text.is_some()).then(|| oo::folded_base(&rel)).into_iter().collect();
+        }
         let view = record.as_ref().map(prompt_view);
-        let (basis, a) = oo::judge_owner_token(view.as_ref(), &rel, ctx.now)
-            .map_err(|m| VerbError::new(ERR_PRECONDITION, m))?;
+        let (basis, a) = oo::judge_owner_token(view.as_ref(), &rel, ctx.now).map_err(|m| {
+            let path = |p: &String| if alone || p.contains('/') { p.clone() } else { format!("./{p}") };
+            let say = path(&rel);
+            let m = if unclear {
+                let all: Vec<String> = twins.iter().map(path).collect();
+                let words = if approves { format!("{say} 승인") } else { format!("고쳐라 {say}") };
+                format!("이름만으로는 어느 문서인지 알 수 없습니다({}) — 주인이 '{words}'처럼 경로까지 쳐서 말해야 합니다", all.join(" · "))
+            } else if approved && text.is_none() {
+                format!("주인의 말은 이 글({say})의 승인이지 고치라는 지시가 아닙니다. 그런데 이 글은 승인하는 규칙 파일이 아니거나, 주인이 말할 때 규칙 파일을 다 읽지 못했습니다 — 고치려면 주인이 '고쳐라 {say}'라고 말해야 합니다")
+            } else {
+                m
+            };
+            VerbError::new(ERR_PRECONDITION, m)
+        })?;
         // CI3: the basis is TAKEN before the token exists (one naming / one answer → one token, also
         // for two concurrent requests); a failure after this point costs the basis (fail closed)
+        // his approval of the text is worth a token for that alone (ruling G2)
+        let approval = text.filter(|_| matches!(basis, oo::TokenBasis::NamedInPrompt));
         let taken = match basis {
             oo::TokenBasis::NamedInPrompt => {
-                take_naming(ctx, sid, &oo::folded_base(&rel), (a.digest.as_str(), a.at))
+                take_naming(ctx, sid, approval.is_some(), &is_it, (a.digest.as_str(), a.at))
             }
             oo::TokenBasis::AnsweredQuestion => record
                 .as_ref()
@@ -5240,7 +5513,17 @@ mod grant_verbs {
                 .ok_or_else(|| VerbError::new("io", "난수 형식 오류"))?;
         }
         let token = oo::token_from_bytes(&bytes);
+        let (purpose, text_sha256) = match approval {
+            Some((file, sha)) => {
+                rel = file;
+                (oo::TokenPurpose::Approve, Some(sha))
+            }
+            None => (oo::TokenPurpose::Repair, None),
+        };
         let record_t = oo::OwnerToken {
+            purpose,
+            text_sha256,
+            used_at: None,
             schema: cys::repair::REPAIR_SCHEMA,
             token_sha256: oo::token_sha256(&token),
             lane_key: ctx.lane.clone(),
@@ -5262,8 +5545,12 @@ mod grant_verbs {
                 oo::TokenBasis::NamedInPrompt => "named_in_owner_prompt",
                 oo::TokenBasis::AnsweredQuestion => "answered_question",
             },
+            "purpose": purpose,
             // O-C10-3: the fixed ticket line (the delegation tool prints it — T7b)
-            "ticket_line": format!("주인 지시 표: {token} (규칙 문서 {rel})"),
+            "ticket_line": match purpose {
+                oo::TokenPurpose::Repair => format!("주인 지시 표: {token} (규칙 문서 {rel})"),
+                oo::TokenPurpose::Approve => format!("주인 승인 표: {token} (규칙 문서 {rel}) — `cys rules approve --owner-token {token}`"),
+            },
         }))
     }
 
@@ -5381,21 +5668,24 @@ pub(crate) fn grant_note_owner_input(daemon: &Daemon) {
 }
 
 /// T4 (RULINGS CH3 (b), CI1, CJ1) — an operator-verified send into `seat` (`human_verified` in
-/// `handlers.rs`): the pause, for EVERY such send (the safe direction); and the typing mark of Level
-/// 2 only when the operator token did not come from a pane (`verified_from` is none) AND the sent
-/// text is typed or pasted text (`owner_origin::arms_typing_mark` — printable characters plus CR, LF,
-/// TAB only; a focus / mouse report or a terminal's answer to a query arms nothing).
+/// `handlers.rs`): the pause, for EVERY such send (the safe direction); and, only when the operator token
+/// did not come from a pane (`verified_from` is none), the reader of the owner's line ([`note_app_keys`]).
 pub(crate) fn grant_note_app_typing(
     daemon: &Daemon,
     seat: u64,
     verified_from: Option<u64>,
     text: &str,
 ) {
+    if let Some(s) = daemon.surfaces.lock().unwrap_or_else(|e| e.into_inner()).get(&seat) {
+        s.typed_marks.lock().unwrap_or_else(|e| e.into_inner()).app_at = crate::state::now_epoch(); // A5838
+    }
     grant_note_owner_input(daemon);
-    if verified_from.is_none() && cys::repair::owner_origin::arms_typing_mark(text) {
-        mark_app_typing(
+    if verified_from.is_none() {
+        note_app_keys(
             &daemon.repair_prompt_origin,
+            &cys::pack::pack_dir(),
             seat,
+            text,
             cys::repair::ledger::now_epoch(),
         );
     }
@@ -5449,17 +5739,19 @@ pub(crate) fn strict_origin(norm: &str, reply: &Value) -> &'static str {
 /// The pending final-approval requests (C5; memory only — void after a restart) — T5b's table.
 pub(crate) use crate::repair_approval::ApprovalTable;
 
-/// The per-seat owner-prompt record (T3 writes, T4 reads). `named_docs` = rule-document base names,
+/// The per-seat owner-prompt record (T3 writes, T4 reads). `named_docs` = rule documents as he typed them,
 /// lower-cased, found in the seat's latest owner-typed prompt (RULINGS U4(a)); no prompt text kept.
+/// `approved_docs` = the same when his line was an approval of their text: no order to repair them (G2); `approved_texts` = the digest of
+/// each of these files at the Enter of the line that names it: what he approved. `decides` = his latest line was one of `oo::HIS_LINES`, not used yet.
 /// `digest` / `origin` / `at` describe the seat's LATEST prompt (any origin). `origin` is LEVEL 1 of
 /// the owner judgment (RULINGS CH2 / CI1 — `strict_origin`): `human` = "may be the owner".
 /// `last_human` = (digest, at) of the latest Level-1 prompt (CH4). LEVEL 2 (CI1, CJ1, CJ2, CJ4) =
-/// Level 1 AND `typing_mark` — the time the daemon last saw the owner's typed or pasted text arrive
-/// from the app into this seat (not from a pane), younger than 30 minutes, not cleared by a question
-/// registered since — AND every harness marker tag of the prompt inside a closed block. The next
-/// Level-1 prompt takes the mark (whether or not it becomes Level 2). `last_typed`, `named_docs`
-/// (U4(a), read from the prompt's free text only) and `named_numbers` (CI4) belong to the latest
-/// Level-2 prompt (T4).
+/// Level 1 AND `entered` — the owner typed or pasted a line in the app into this seat (not from a pane)
+/// and pressed Enter, less than 30 minutes ago and after the last registered question — AND every harness
+/// marker tag of the prompt inside a closed block. The next Level-1 prompt takes `entered` (whether or
+/// not it becomes Level 2). `last_typed`, `named_docs` (U4(a), read from the prompt's free text only) and
+/// `named_numbers` (CI4) belong to the latest Level-2 prompt (T4); a name, a number and a yes count only
+/// when his keys held them too (0156-OWNERMARK, row 83).
 #[derive(Default, Clone)]
 pub(crate) struct PromptOrigin {
     pub digest: String,
@@ -5467,19 +5759,23 @@ pub(crate) struct PromptOrigin {
     pub at: f64,
     pub question: Option<OpenQuestion>,
     pub named_docs: Vec<String>,
+    pub approved_docs: Vec<String>,
+    pub approved_texts: cys::living_rules::Files,
+    pub decides: Option<cys::repair::owner_origin::HisLine>,
     pub last_human: Option<(String, f64)>,
-    pub typing_mark: Option<f64>,
+    pub line: TypedLine,
+    pub entered: Option<Entered>,
     pub last_typed: Option<(String, f64)>,
     pub named_numbers: Vec<u32>,
 }
 
-/// An open question of a master seat (RULINGS T3, Q1 / Q2): `first_human` = (digest, excerpt, at).
+/// An open question of a master seat (RULINGS T3, Q1 / Q2): `first_human` = (digest, was it a yes, at); his words are not kept.
 /// T4 registers it (`grant ask` / `owner-token ask`); T3 records the answer and `machine_seen`.
 #[derive(Default, Clone)]
 pub(crate) struct OpenQuestion {
     pub asked_at: f64,
     pub path: Option<String>,
-    pub first_human: Option<(String, String, f64)>,
+    pub first_human: Option<(String, bool, f64)>,
     pub machine_seen: bool,
     /// RULINGS CI4: the daily limit a grant question carries (`grant ask [--daily-cap N]`).
     pub daily_cap: Option<u32>,
@@ -5488,16 +5784,13 @@ pub(crate) struct OpenQuestion {
     pub asked_generation: u64,
 }
 
-/// Longest kept excerpt of an owner-typed answer (characters; memory only).
-pub(crate) const ANSWER_EXCERPT_CHARS: usize = 120;
-
 /// RULINGS T3 / U4(a): updates the per-seat prompt record from `hook.machine_origin`'s verdict.
 /// `origin` = `human` | `machine` | `unknown`. While a question is open: the FIRST owner-typed
 /// prompt after `asked_at` is kept once as the answer; any other prompt (machine OR unknown — fail
 /// closed) before that answer sets `machine_seen`. `named_docs` changes only on an owner-typed
-/// prompt. Memory only; no prompt text beyond the answer's short excerpt.
+/// prompt. Memory only; no prompt text.
 pub(crate) fn record_prompt_origin(
-    daemon: &Daemon,
+    daemon: &Arc<Daemon>,
     sid: u64,
     norm: &str,
     digest_in: Option<&str>,
@@ -5514,17 +5807,23 @@ pub(crate) fn record_prompt_origin(
         .unwrap_or_else(|e| e.into_inner());
     let entry = map.entry(sid).or_default();
     apply_prompt(entry, &digest, norm, origin.unwrap_or("unknown"), now);
+    if let Some(cys::repair::owner_origin::HisLine::Fitting(yes)) = entry.decides {
+        entry.decides = None;
+        drop(map);
+        crate::renewal_look::he_said(daemon, sid, yes); // row 82
+    }
 }
 
 /// Pure part of [`record_prompt_origin`]. RULINGS CI1 (T4): `origin == "human"` is LEVEL 1 ("may be
 /// the owner") and feeds `origin`, `last_human` (and, in `handlers.rs`, the pause); LEVEL 2 = Level 1
-/// AND this seat's typing mark, fresh (CJ2: armed at most 30 minutes ago, not cleared by a question
-/// since), AND no harness marker tag outside a closed block (CJ4). Level 2 feeds what carries
+/// AND a line the owner entered in this seat, fresh (CJ2: at most 30 minutes ago, after the last question),
+/// AND no harness marker tag outside a closed block (CJ4). Level 2 feeds what carries
 /// authority — a question's `first_human`, `named_docs`, `named_numbers`, `last_typed` — read from the
-/// prompt's FREE TEXT only ([`owner_free_text`]). Every Level-1 prompt TAKES the mark, fresh or not,
-/// Level 2 or not (fail closed: one typing, one prompt); machine / unknown prompts leave it. A
-/// Level-1-but-not-Level-2 prompt counts for an open question as a non-owner prompt
-/// (`machine_seen`). The digest stays the whole normalised prompt's.
+/// prompt's FREE TEXT only ([`owner_free_text`]), and of that only what his own keys held: any process below
+/// the seat can send a prompt record with any text (row 83). Every Level-1 prompt TAKES the entered line,
+/// fresh or not, Level 2 or not (fail closed: one typing, one prompt); machine / unknown prompts leave it. A
+/// Level-1-but-not-Level-2 prompt, and a yes he did not type, count for an open question as a non-owner
+/// prompt (`machine_seen`). The digest stays the whole normalised prompt's.
 pub(crate) fn apply_prompt(
     rec: &mut PromptOrigin,
     digest: &str,
@@ -5532,31 +5831,60 @@ pub(crate) fn apply_prompt(
     origin: &str,
     now: f64,
 ) {
+    use cys::repair::owner_origin as oo;
     let level1 = origin == "human";
-    let fresh = level1
-        && rec.typing_mark.take().is_some_and(|armed| {
-            now >= armed && now - armed <= cys::repair::owner_origin::TYPING_MARK_SECS as f64
-        });
-    let level2 = fresh && !cys::mission_gate::harness_tag_outside_closed_blocks(norm);
+    let entered = if level1 { rec.entered.take() } else { None };
+    let his = entered
+        .and_then(|e| e.good_at(now))
+        .filter(|_| !cys::mission_gate::harness_tag_outside_closed_blocks(norm));
     rec.digest = digest.to_string();
     rec.origin = origin.to_string();
     rec.at = now;
     if level1 {
         rec.last_human = Some((digest.to_string(), now)); // CH4 (T4)
     }
-    let free = if level2 { owner_free_text(norm) } else { String::new() };
-    if level2 {
-        rec.named_docs = named_rule_docs(&free);
-        rec.named_numbers = cys::repair::owner_origin::owner_numbers(&free);
+    let free = if his.is_some() { owner_free_text(norm) } else { String::new() };
+    if let Some(e) = &his {
+        rec.approved_texts.clone_from(&e.texts);
+        rec.decides = e.decides.filter(|d| oo::his_line(&free) == Some(*d));
+        // 「soul.md 승인」 approves a text; an order to repair it is only the answer to the open question on that very file
+        let asked = rec
+            .question
+            .as_ref()
+            .filter(|q| now > q.asked_at && now - q.asked_at <= oo::QUESTION_LAPSE_SECS as f64)
+            .filter(|q| q.first_human.is_none() && !q.machine_seen)
+            .and_then(|q| q.path.as_deref());
+        let answers = |n: &str, path: &str| {
+            if n.contains('/') {
+                oo::same_rel(n.strip_prefix("./").unwrap_or(n), path)
+            } else {
+                oo::folded_base(n) == oo::folded_base(path)
+            }
+        };
+        (rec.named_docs, rec.approved_docs) = (Vec::new(), Vec::new());
+        for n in named_rule_docs(&free) {
+            if e.names.contains(&n) {
+                rec.named_docs.push(n);
+            } else if e.approved.contains(&n) {
+                match asked.filter(|path| answers(&n, path)) {
+                    Some(_) if n.contains('/') => rec.named_docs.push(n),
+                    // his bare name: the file of the question, and only while no other rule document has that name (`means`)
+                    Some(path) => rec.named_docs.push(format!("?{path}")),
+                    None => rec.approved_docs.push(n),
+                }
+            }
+        }
+        rec.named_numbers = oo::owner_numbers(&free);
+        rec.named_numbers.retain(|n| e.numbers.contains(n));
         rec.last_typed = Some((digest.to_string(), now));
     }
     if let Some(q) = rec.question.as_mut() {
         if now > q.asked_at && q.first_human.is_none() {
-            if level2 {
-                let excerpt: String = free.chars().take(ANSWER_EXCERPT_CHARS).collect();
-                q.first_human = Some((digest.to_string(), excerpt, now));
-            } else {
-                q.machine_seen = true;
+            // decided here, once, on the whole answer; a yes that his own line was not is somebody else's
+            let yes = oo::is_affirmative(&free);
+            match his {
+                Some(e) if e.yes || !yes => q.first_human = Some((digest.to_string(), yes, now)),
+                _ => q.machine_seen = true,
             }
         }
     }
@@ -5571,18 +5899,32 @@ pub(crate) fn owner_free_text(norm: &str) -> String {
         .replace('\0', "▯")
 }
 
-/// RULINGS CI1 / CJ1 / CJ2 (T4) — the typing mark: the owner's typed or pasted text arrived from the
-/// app into `seat` at `at` (the target surface of a `human_verified` send whose operator token did
-/// not come from a pane and whose text `arms_typing_mark`). A later arming moves the time on. Daemon
-/// memory only (a restart loses it — fail closed); good for 30 minutes; cleared when a question is
-/// registered for the seat; taken by the seat's next Level-1 prompt.
-pub(crate) fn mark_app_typing(prompts: &Mutex<HashMap<u64, PromptOrigin>>, seat: u64, at: f64) {
-    prompts
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .entry(seat)
-        .or_default()
-        .typing_mark = Some(at);
+/// RULINGS CI1 / CJ1 / CJ2 (T4), 0156-OWNERMARK — one piece the app sent into `seat` at `at` (the target
+/// surface of a `human_verified` send whose operator token did not come from a pane) goes to the reader of
+/// the owner's line. His Enter puts what the line held into `entered`; a second line before the next record
+/// joins it. Daemon memory only (a restart loses it — fail closed); good for 30 minutes; cleared when a
+/// question is registered for the seat; taken by the seat's next Level-1 prompt. With his Enter behind an approval the rule files of
+/// `pack` are read once for their digests.
+pub(crate) fn note_app_keys(
+    prompts: &Mutex<HashMap<u64, PromptOrigin>>,
+    pack: &Path,
+    seat: u64,
+    piece: &str,
+    at: f64,
+) {
+    let mut map = prompts.lock().unwrap_or_else(|e| e.into_inner());
+    let rec = map.entry(seat).or_default();
+    if let Some(mut line) = rec.line.feed(piece, at) {
+        if !line.approved.is_empty() {
+            line.texts = cys::living_rules::own::digests(pack);
+            // of a file that this line does not name it says nothing
+            line.texts.retain(|rel, _| line.approved.iter().any(|typed| names_file(pack, typed, rel)));
+        }
+        rec.entered = Some(match rec.entered.take() {
+            Some(old) => line.after(old),
+            None => line,
+        });
+    }
 }
 
 /// RULINGS DA3: how many intake locks exist — a FIXED number, whatever the callers report.
@@ -5678,12 +6020,9 @@ fn protected_names(pack: &Path) -> Vec<String> {
         };
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
-            if rule_document_name(&name).is_some() {
-                out.push(if dir.is_empty() {
-                    name
-                } else {
-                    format!("{dir}/{name}")
-                });
+            let rel = if dir.is_empty() { name } else { format!("{dir}/{name}") };
+            if rule_document_name(&rel).is_some() {
+                out.push(rel);
             }
         }
     }
@@ -5945,8 +6284,18 @@ pub(crate) fn rule_document_name(rel: &str) -> Option<String> {
     let base = rel.rsplit(['/', '\\']).next().unwrap_or(rel);
     let folded = cys::repair::types::fold_name(base);
     let is_doc = RULE_DOC_NAMES.contains(&folded.as_str())
-        || (folded.ends_with("_directive.md") && folded.len() > "_directive.md".len());
+        || (folded.ends_with("_directive.md") && folded.len() > "_directive.md".len())
+        || is_shipped_rule(&folded)
+        || cys::living_rules::is_rule(&cys::repair::types::fold_name(&rel.replace('\\', "/")));
     is_doc.then_some(folded)
+}
+
+/// CEO row 76, F3: the folded base name of a rule file the product ships (`living_rules::is_rule`), so that a new one is a rule document
+/// without a line in the list above.
+fn is_shipped_rule(folded: &str) -> bool {
+    let base = |rel: &str| cys::repair::types::fold_name(rel.rsplit('/').next().unwrap_or(rel));
+    folded.ends_with(".md")
+        && cys::pack::PACK_ALL.iter().any(|(rel, _)| cys::living_rules::is_rule(rel) && base(rel) == folded)
 }
 
 /// RULINGS BJ3: the on-disk spelling of the file `rel` names in `pack` — the entry of its folder
@@ -5973,23 +6322,41 @@ pub(crate) fn is_windows_alias(rel: &str) -> bool {
     })
 }
 
-/// Rule-document base names in a prompt, lower-cased, `.md` form (C10's classification —
-/// `RULE_DOC_NAMES` + `*_directive.md`): `soul.md`, `claude.md`, `vibecoding_constitution.md`,
+/// The signs of a rule document's name or path (the rest ends it: 「soul.md를」).
+pub(crate) fn in_doc_name(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-' | '/' | '\\')
+}
+
+/// What he typed (a name as [`named_rule_docs`] gives it) names the file `rel` of `pack`: by its path, in the pack or whole, or by its bare name.
+fn names_file(pack: &Path, typed: &str, rel: &str) -> bool {
+    use cys::repair::owner_origin as oo;
+    if typed.contains('/') {
+        oo::same_rel(typed.strip_prefix("./").unwrap_or(typed), rel) || oo::same_rel(typed, &pack.join(rel).to_string_lossy())
+    } else {
+        oo::folded_base(typed) == oo::folded_base(rel)
+    }
+}
+
+/// Rule documents in a prompt as they stand there, with the path if one was typed (`/` for `\`), lower-cased, `.md` form (C10's classification —
+/// `RULE_DOC_NAMES` + `*_directive.md` + every shipped rule file): `soul.md`, `claude.md`, `vibecoding_constitution.md`,
 /// `vibecoding_enforcement.md`, `route_contract.md`, `ceo_template.md` (RULINGS JV4), any
-/// `<x>_directive.md`; a bare `<X>_DIRECTIVE` counts as `<x>_directive.md` (Q2's example).
+/// `<x>_directive.md`; a bare `<X>_DIRECTIVE` counts as `<x>_directive.md` (Q2's example). A rule file the user has added himself is known by
+/// its place, `directives/<x>.md`, which is how the line that tells him about it writes it.
 pub(crate) fn named_rule_docs(text: &str) -> Vec<String> {
     const NAMES: [&str; 6] = RULE_DOC_NAMES;
     let mut out: Vec<String> = Vec::new();
-    for tok in text.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))) {
-        let t = tok.trim_matches('.').to_ascii_lowercase();
-        if t.is_empty() {
-            continue;
-        }
-        let name = if NAMES.contains(&t.as_str())
-            || (t.ends_with("_directive.md") && t.len() > "_directive.md".len())
+    for tok in text.split(|c: char| !in_doc_name(c)) {
+        let t = tok.replace('\\', "/").to_ascii_lowercase();
+        let t = t.trim_end_matches(['.', '/']);
+        let t = if t.contains('/') { t } else { t.trim_start_matches('.') };
+        let base = t.rsplit('/').next().unwrap_or(t);
+        let name = if NAMES.contains(&base)
+            || (base.ends_with("_directive.md") && base.len() > "_directive.md".len())
+            || is_shipped_rule(base)
+            || t.rsplit('/').nth(1) == Some("directives") && cys::living_rules::is_rule(&format!("directives/{base}"))
         {
-            Some(t.clone())
-        } else if t.ends_with("_directive") && t.len() > "_directive".len() {
+            Some(t.to_string())
+        } else if base.ends_with("_directive") && base.len() > "_directive".len() {
             Some(format!("{t}.md"))
         } else {
             None
@@ -6067,17 +6434,18 @@ mod tests {
     /// `method_not_found`.
     #[test]
     fn every_subverb_is_not_implemented_and_never_panics() {
-        // ADD-SMALL3 K1: `close_defect` / `merge_defect` (T3's bodies) — 24 → 26 sub-verbs
-        assert_eq!(REPAIR_SUBVERBS.len(), 26);
+        // ADD-SMALL3 K1: `close_defect` / `merge_defect` (T3's bodies) — 24 → 26 sub-verbs;
+        // row 9b: `revert_bound` (app-only, a T6 body) — 27; R7: `rules_approve`, `rules_off` — 29
+        assert_eq!(REPAIR_SUBVERBS.len(), 29);
         let mut uniq = REPAIR_SUBVERBS.to_vec();
         uniq.sort_unstable();
         uniq.dedup();
-        assert_eq!(uniq.len(), 26, "REPAIR_SUBVERBS has duplicates");
+        assert_eq!(uniq.len(), 29, "REPAIR_SUBVERBS has duplicates");
         assert!(T3_VERBS.iter().all(|v| REPAIR_SUBVERBS.contains(v)));
         assert_eq!(T3_VERBS.len(), 11);
         assert!(T4_VERBS.iter().all(|v| REPAIR_SUBVERBS.contains(v)));
         assert!(T4_VERBS.iter().all(|v| !T3_VERBS.contains(v)));
-        assert_eq!(T4_VERBS.len(), 6);
+        assert_eq!(T4_VERBS.len(), 8);
         let daemon = crate::team_gate_tests::tmp_daemon("repair-t0-subverbs", false);
         let params_set = [
             json!({}),
@@ -6170,9 +6538,14 @@ mod tests {
     /// `grant_status`, RULINGS CI6 (b)).
     #[test]
     fn verb_class_census() {
-        for sub in REPAIR_SUBVERBS {
+        // Row 9b: `revert_bound` is classed by the daemon alone (`class_here`), never in the shared table
+        assert!(VERB_CLASSES.iter().all(|(v, _)| *v != "revert_bound"));
+        assert!(matches!(class_here("revert_bound"), Some(VerbClass::OwnerApproval)));
+        let shared: Vec<&str> = REPAIR_SUBVERBS.iter().copied().filter(|s| *s != "revert_bound").collect();
+        for sub in &shared {
             let n = VERB_CLASSES.iter().filter(|(v, _)| v == sub).count();
             assert_eq!(n, 1, "{sub} has {n} classes in VERB_CLASSES");
+            assert_eq!(class_here(sub), verb_class(sub), "{sub}");
         }
         let local = [
             "gate",
@@ -6183,13 +6556,13 @@ mod tests {
         ];
         let mut table: Vec<&str> = VERB_CLASSES.iter().map(|(v, _)| *v).collect();
         table.sort_unstable();
-        let mut expected: Vec<&str> = REPAIR_SUBVERBS.iter().copied().chain(local).collect();
+        let mut expected: Vec<&str> = shared.iter().copied().chain(local).collect();
         expected.sort_unstable();
         assert_eq!(
             table, expected,
-            "VERB_CLASSES must be exactly the 26 daemon verbs + the 5 local verbs"
+            "VERB_CLASSES must be exactly the 28 daemon verbs + the 5 local verbs"
         );
-        assert_eq!(VERB_CLASSES.len(), 31);
+        assert_eq!(VERB_CLASSES.len(), 33);
         let of = |c: VerbClass| -> Vec<&str> {
             let mut v: Vec<&str> = VERB_CLASSES
                 .iter()
@@ -6212,7 +6585,7 @@ mod tests {
         );
         assert_eq!(
             of(VerbClass::OwnerDecision),
-            sorted(vec!["grant", "owner_token", "grant_ask", "owner_token_ask"])
+            sorted(vec!["grant", "owner_token", "grant_ask", "owner_token_ask", "rules_approve", "rules_off"])
         );
         assert_eq!(
             of(VerbClass::OwnerApproval),

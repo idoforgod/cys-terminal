@@ -2103,3 +2103,21 @@ fn an_unreadable_job_state_is_left_byte_identical_by_the_tick() {
     tick();
     assert_eq!(std::fs::read(&p).unwrap(), b"{ not json");
 }
+
+// ───────────────────────────── A5795 — the way back per OS ─────────────────────────────
+
+#[test]
+fn a5795_b3_way_back_mac_bytes() {
+    let mac = "cys repair begin --files hooks/guard.sh --trigger <계기> → 예행·검토 서명 → 주인 최종 승인";
+    assert_eq!(m10_way_back_on("hooks/guard.sh", false), mac);
+    assert_eq!(m10_way_back("hooks/guard.sh"), m10_way_back_on("hooks/guard.sh", cfg!(windows)));
+}
+
+#[test]
+fn a5795_b3_way_back_windows() {
+    let t = m10_way_back_on("hooks/guard.sh", true);
+    crate::repair::platform::a5795_assert_says_the_facts("B3", &t);
+    assert!(t.starts_with("cys repair begin --files hooks/guard.sh --trigger <계기>"), "{t}");
+    assert!(t.contains("cys pack-heal hooks/guard.sh"), "the file is named in the way back: {t}");
+    assert!(!t.contains("→ 주인 최종 승인"), "{t}");
+}

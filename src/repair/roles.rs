@@ -74,10 +74,10 @@ pub enum VerbClass {
     Work,
 }
 
-/// The per-verb role table: the 26 daemon wire names + the 5 local verbs in CLI spelling, classes
+/// The per-verb role table: the 28 daemon wire names + the 5 local verbs in CLI spelling, classes
 /// exactly as the CONTRACTS C3 table (J1; `auth-helper` per interpretation 29; `grant_status` READ
 /// per RULINGS CI6 (b)).
-pub const VERB_CLASSES: [(&str, VerbClass); 31] = [
+pub const VERB_CLASSES: [(&str, VerbClass); 33] = [
     // READ (9)
     ("list", VerbClass::Read),
     ("status", VerbClass::Read),
@@ -93,11 +93,13 @@ pub const VERB_CLASSES: [(&str, VerbClass); 31] = [
     // TRIGGER (2)
     ("sweep", VerbClass::Trigger),
     ("tick", VerbClass::Trigger),
-    // OWNER-DECISION (4)
+    // OWNER-DECISION (6; `rules_approve` is `cys rules approve`, `rules_off` the question of `cys rules off`)
     ("grant", VerbClass::OwnerDecision),
     ("owner_token", VerbClass::OwnerDecision),
     ("grant_ask", VerbClass::OwnerDecision),
     ("owner_token_ask", VerbClass::OwnerDecision),
+    ("rules_approve", VerbClass::OwnerDecision),
+    ("rules_off", VerbClass::OwnerDecision),
     // OWNER-APPROVAL (3)
     ("approval_start", VerbClass::OwnerApproval),
     ("approval_reject", VerbClass::OwnerApproval),

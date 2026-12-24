@@ -1190,3 +1190,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 }
+
+/// A4578 S0-E E2 (head ruling S0-E; shared with S3): where the `claude` program is, found without a shell. In order: the
+/// seat's recorded agent_bin when it is a full path to a file; each PATH folder; the known install folders (Windows: the
+/// product's windows_user_bin_dirs, as claude.exe or claude.cmd; macOS and Linux: ~/.local/bin, /opt/homebrew/bin,
+/// /usr/local/bin). None = not found: the caller says "claude was not found".
+pub fn find_claude(agent_bin: Option<&str>) -> Option<PathBuf> {
+    let home = crate::home_dir();
+    let known = if cfg!(windows) {
+        let appdata = std::env::var_os("APPDATA").map(PathBuf::from);
+        let localappdata = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        crate::windows_user_bin_dirs(&home, appdata.as_deref(), localappdata.as_deref())
+    } else {
+        vec![home.join(".local").join("bin"), PathBuf::from("/opt/homebrew/bin"), PathBuf::from("/usr/local/bin")]
+    };
+    find_claude_in(agent_bin, std::env::var_os("PATH").as_deref(), &known, cfg!(windows))
+}
+
+/// The pure part of [`find_claude`]: the PATH value and the known folders are given (tests).
+pub fn find_claude_in(
+    agent_bin: Option<&str>,
+    path_var: Option<&std::ffi::OsStr>,
+    known: &[PathBuf],
+    windows: bool,
+) -> Option<PathBuf> {
+    if let Some(bin) = agent_bin.map(Path::new).filter(|b| b.is_absolute() && b.is_file()) {
+        return Some(bin.to_path_buf());
+    }
+    let names: &[&str] = if windows { &["claude.exe", "claude.cmd"] } else { &["claude"] };
+    let path_dirs: Vec<PathBuf> = path_var.map(|p| std::env::split_paths(p).collect()).unwrap_or_default();
+    path_dirs.iter().chain(known).flat_map(|d| names.iter().map(move |n| d.join(n))).find(|c| c.is_file())
+}

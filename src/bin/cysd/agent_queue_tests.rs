@@ -80,7 +80,7 @@ fn hold_kind(s: &Arc<Surface>) -> Option<QueueHoldKind> {
 /// Bounded wait until `cond` holds (10 s).
 pub(crate) fn wait_until(what: &str, cond: impl Fn() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !cond() {
+    while !cond() { // wallclock: guard it ends at the event itself; the 10 s only end a wait for one that never comes
         assert!(Instant::now() < deadline, "not within 10 s: {what}");
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -921,6 +921,7 @@ fn reconciliation_pages_100_rows_with_a_cursor() {
                 entry_ids: vec![format!("W-{i:03}")],
                 body_offset: 7,
                 held_at: crate::state::now_epoch() - 60.0,
+                handover: None,
             };
             w.insert(format!("W-{i:03}"), h);
         }
@@ -1806,6 +1807,50 @@ fn d9_pre_cr_t_w3_a_dialog_during_the_settle_withholds_the_cr_with_one_owner() {
     assert_eq!(events(&fx,"queue.delivered").len(),1);
 }
 
+/// Row 78 (codex 2 on 148b04ba1), the queued path: the window over a held master queue job is answered. A key bound to that
+/// window's frame is proven to have gone to the window, so the hold's own resume still writes its one CR. The owner's key in the
+/// app proves nothing here and stays foreign input: no resume.
+#[test]
+#[cfg_attr(not(unix), ignore = "좌석 명령이 POSIX 셸 문법")]
+fn w78_a_bound_answer_over_a_held_queue_job_is_not_foreign_input() {
+    for bound in [true, false] {
+        let fx = fx("w78-queue");
+        let mut recorder = p1_dialog_recorder(&fx, "w78q", true);
+        let s = recorder.surface.clone();
+        let body = "[보고] w78";
+        enqueue(&fx, &s, body);
+        assert!(hand_off(&fx, &s), "premise: handed off");
+        p1_wait_completion(p1_writer_idle(&s), P1_GUARD).expect("withheld terminal settled");
+        let want = queue_bytes(body);
+        let mut got = want[..want.len() - 1].to_vec();
+        assert_eq!(recorder.barrier(), got, "premise: the body only");
+        assert_eq!(hold_kind(&s), Some(QueueHoldKind::PartialExact), "premise: held byte-exact");
+        s.output_gen.store(2, Ordering::Release);
+        let (method, params) = if bound {
+            ("surface.send_key", serde_json::json!({"surface_id": s.id, "key": "Escape", "expect_output_gen": 2}))
+        } else {
+            let token = fx.daemon.operator_token.clone().expect("fixture owner");
+            ("surface.send_text", serde_json::json!({"surface_id": s.id, "text": "\x1b", "human": true, "quiet": true, "operator_token": token}))
+        };
+        let request = cys::Request { id: serde_json::json!(1), method: method.into(), params };
+        let crate::handlers::Reply::Single(r) = crate::handlers::dispatch(&fx.daemon, request, None) else { panic!("one answer") };
+        assert_eq!(r["ok"], serde_json::json!(true), "bound={bound}: {r}");
+        p1_wait_completion(p1_writer_idle(&s), P1_GUARD).expect("the key settled");
+        got.push(0x1b);
+        assert_eq!(recorder.barrier(), got, "bound={bound}: the key, no CR yet");
+        crate::governance::h_paint(&s, crate::governance::H_IDLE_SCREEN);
+        let since = s.queue_hold.lock().unwrap().as_ref().map(|h| h.since).expect("held");
+        let _ = crate::governance::queue_write_hold_block_at(&fx.daemon, &s, since + Duration::from_secs(1));
+        assert_eq!(events(&fx, "queue.write_resumed").len(), usize::from(bound), "bound={bound}: resumed");
+        p1_wait_completion(p1_writer_idle(&s), P1_GUARD).expect("settled");
+        if bound {
+            got.push(b'\r');
+        }
+        assert_eq!(recorder.barrier(), got, "bound={bound}: exactly one CR, and only after a proven answer");
+        assert_eq!(queue_len(&s), usize::from(!bound), "bound={bound}");
+    }
+}
+
 /// T-W3 scope control: the same dialog on a queue job OUTSIDE D9 scope (role-less agent seat) - the job's proof is the
 /// pin's, unchanged in this release (design r3 §10-5): no withhold. Mutant: arm the probe on every queue job.
 #[test]
@@ -1839,6 +1884,186 @@ pub(crate) fn recorder_file_ready(out: &std::path::Path) {
         std::thread::sleep(Duration::from_millis(5));
     };
     assert!(ready, "not within 30 s: recorder ready ({})", out.display());
+}
+
+/// The command of a seat that writes every byte its terminal hands it to `out` and answers nothing. With `head`, the first bytes
+/// go to their own file, which appears whole. POSIX: the shell lines these tests always used. Windows (CEO A5851): this test
+/// binary is the client (`stand_in_client`), so no login and no installed client is needed. It proves our side, not a stock client.
+pub(crate) fn raw_recorder_cmd(out: &std::path::Path, head: Option<(usize, &std::path::Path)>) -> String {
+    #[cfg(not(windows))]
+    return match head {
+        None => format!("stty raw -echo; exec cat > '{}'", out.display()),
+        Some((n, first)) => format!(
+            "stty raw -echo; /bin/dd bs=1 count={n} of='{0}.partial' 2>'{1}'; /bin/mv '{0}.partial' '{0}'; exec /bin/cat > '{2}'",
+            first.display(),
+            first.with_file_name("dd.log").display(),
+            out.display()
+        ),
+    };
+    #[cfg(windows)]
+    stand_in_cmd(out, head, 0)
+}
+
+/// `ack` = the port of a `P1Recorder` that wants the receiver's frames (0 = nobody listens).
+#[cfg(windows)]
+fn stand_in_cmd(out: &std::path::Path, head: Option<(usize, &std::path::Path)>, ack: u16) -> String {
+    let quoted = |p: &std::path::Path| p.display().to_string().replace('\'', "''");
+    let (n, first) = head.map_or((0, String::new()), |(n, p)| (n, quoted(p)));
+    format!(
+        "$env:CYS_STAND_IN_OUT='{}'; $env:CYS_STAND_IN_HEAD='{first}'; $env:CYS_STAND_IN_HEAD_LEN='{n}'; $env:CYS_STAND_IN_ACK='{ack}'; \
+         & '{}' --exact agent_queue_tests::stand_in_client --nocapture",
+        quoted(out),
+        quoted(&std::env::current_exe().expect("this test binary"))
+    )
+}
+
+/// What the shell and the client print at the start is on the seat's screen before a test paints its own.
+#[cfg(windows)]
+pub(crate) fn stand_in_on_screen(s: &Surface) {
+    wait_until("the stand-in client's line is on the screen", || s.parser.lock().unwrap().screen().contents().contains(STAND_IN_READY));
+}
+#[cfg(windows)]
+const STAND_IN_READY: &str = "[stand-in client ready]";
+
+/// What a receiver has read, cut at the barrier marks of `p1_marker`. A mark that has not arrived whole stays in `pending`.
+#[derive(Debug, PartialEq)]
+enum P1Heard {
+    Bytes(Vec<u8>),
+    Barrier(u64),
+}
+const P1_TEXT_MARK: &str = "<P1WC:";
+fn p1_text_marker(sequence: u64) -> Vec<u8> {
+    format!("{P1_TEXT_MARK}{sequence:016x}>").into_bytes()
+}
+fn p1_hear(pending: &mut Vec<u8>) -> Vec<P1Heard> {
+    let (mark, whole) = (P1_TEXT_MARK.as_bytes(), P1_TEXT_MARK.len() + 17);
+    let mut heard = Vec::new();
+    loop {
+        // the first place where a mark stands, or may still become one
+        let at = (0..pending.len()).find(|&i| {
+            let n = mark.len().min(pending.len() - i);
+            pending[i..i + n] == mark[..n]
+        });
+        let body: Vec<u8> = pending.drain(..at.unwrap_or(pending.len())).collect();
+        if !body.is_empty() {
+            heard.push(P1Heard::Bytes(body));
+        }
+        if pending.len() < whole {
+            return heard;
+        }
+        let one: Vec<u8> = pending.drain(..whole).collect();
+        let digits = std::str::from_utf8(&one[mark.len()..whole - 1]).expect("a barrier mark is text");
+        assert_eq!(one[whole - 1], b'>', "a barrier mark without its end");
+        heard.push(P1Heard::Barrier(u64::from_str_radix(digits, 16).expect("a barrier mark carries its number")));
+    }
+}
+fn p1_frame(kind: u8, sequence: u64, prefix: &[u8]) -> Vec<u8> {
+    let mut frame = vec![kind];
+    frame.extend(sequence.to_be_bytes());
+    frame.extend((prefix.len() as u64).to_be_bytes());
+    frame.extend(prefix);
+    frame
+}
+
+/// The Windows receiver's two halves that need no console run on every system: the marks are cut out wherever a read ends, and a
+/// frame is read back by the recorder's own reader.
+#[test]
+fn stand_in_receiver_cuts_the_marks_and_speaks_the_recorders_frames() {
+    let mut stream = b"typo\x15<P1 <P1WC".to_vec();
+    stream.extend(p1_text_marker(1));
+    stream.extend(p1_text_marker(0x2a));
+    stream.extend("끝\r".as_bytes());
+    for cut in 1..stream.len() {
+        let (mut pending, mut body, mut marks) = (Vec::new(), Vec::new(), Vec::new());
+        for part in stream.chunks(cut) {
+            pending.extend(part);
+            for heard in p1_hear(&mut pending) {
+                match heard {
+                    P1Heard::Bytes(b) => body.extend(b),
+                    P1Heard::Barrier(n) => marks.push((n, body.len())),
+                }
+            }
+        }
+        assert_eq!((body, pending), ("typo\x15<P1 <P1WC끝\r".as_bytes().to_vec(), vec![]), "reads of {cut}");
+        assert_eq!(marks, [(1, 14), (0x2a, 14)], "reads of {cut}");
+    }
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let mut near = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    std::io::Write::write_all(&mut near, &p1_frame(b'B', 7, b"typo")).unwrap();
+    assert_eq!(p1_read_frame(&mut listener.accept().unwrap().0), Ok((b'B', 7, b"typo".to_vec())));
+}
+
+/// The Windows half of `raw_recorder_cmd`: started by a seat's shell, it reads the console raw and records what arrives until
+/// the console closes. In an ordinary run of the suite (no CYS_STAND_IN_OUT) it has nothing to do.
+#[cfg(windows)]
+#[test]
+fn stand_in_client() {
+    use std::io::Write;
+    use windows_sys::Win32::System::Console::{
+        GetStdHandle, ReadConsoleW, SetConsoleMode, ENABLE_VIRTUAL_TERMINAL_INPUT, STD_INPUT_HANDLE,
+    };
+    let Some(out) = std::env::var_os("CYS_STAND_IN_OUT") else { return };
+    let head_len: usize = std::env::var("CYS_STAND_IN_HEAD_LEN").ok().and_then(|n| n.parse().ok()).unwrap_or(0);
+    let input = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+    // No line editing, echo or Ctrl+C handling; keys arrive as the sequences the terminal sent.
+    assert_ne!(unsafe { SetConsoleMode(input, ENABLE_VIRTUAL_TERMINAL_INPUT) }, 0, "the console input did not go raw");
+    print!("{STAND_IN_READY}"); // `stand_in_on_screen` waits for this line: from here on no key is lost to the shell
+    std::io::stdout().flush().unwrap();
+    let mut cut: Option<u16> = None; // the first half of a UTF-16 pair at the end of a read
+    let mut next = move || -> Option<Vec<u8>> {
+        let mut buf = [0u16; 512];
+        let mut got = 0u32;
+        if unsafe { ReadConsoleW(input, buf.as_mut_ptr().cast(), buf.len() as u32, &mut got, std::ptr::null()) } == 0 {
+            return None;
+        }
+        let mut units: Vec<u16> = cut.take().into_iter().chain(buf[..got as usize].iter().copied()).collect();
+        if units.last().is_some_and(|u| (0xD800..0xDC00).contains(u)) {
+            cut = units.pop();
+        }
+        Some(String::from_utf16_lossy(&units).into_bytes())
+    };
+    let mut seen = Vec::new();
+    if head_len > 0 {
+        let head = std::path::PathBuf::from(std::env::var_os("CYS_STAND_IN_HEAD").expect("the file of the first bytes"));
+        while seen.len() < head_len {
+            let Some(bytes) = next() else { return };
+            seen.extend(bytes);
+        }
+        let rest = seen.split_off(head_len);
+        let partial = head.with_extension("partial");
+        std::fs::write(&partial, &seen).unwrap();
+        std::fs::rename(&partial, &head).unwrap();
+        seen = rest;
+    }
+    let mut file = std::fs::File::create(&out).unwrap(); // `recorder_file_ready` waits for this file
+    let port: u16 = std::env::var("CYS_STAND_IN_ACK").ok().and_then(|n| n.parse().ok()).unwrap_or(0);
+    if port == 0 {
+        file.write_all(&seen).unwrap();
+        while let Some(bytes) = next() {
+            file.write_all(&bytes).unwrap();
+        }
+        return;
+    }
+    // The receiver of a `P1Recorder`: the same frames as its Python twin, the marks as text (`p1_text_marker`).
+    let mut ack = std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).expect("the recorder listens");
+    let (mut prefix, mut pending) = (Vec::<u8>::new(), seen);
+    ack.write_all(&p1_frame(b'R', 0, &prefix)).unwrap();
+    while let Some(bytes) = next() {
+        pending.extend(bytes);
+        for heard in p1_hear(&mut pending) {
+            let frame = match heard {
+                P1Heard::Bytes(body) => {
+                    file.write_all(&body).unwrap();
+                    prefix.extend(body);
+                    p1_frame(b'D', 0, &prefix)
+                }
+                P1Heard::Barrier(sequence) => p1_frame(b'B', sequence, &prefix),
+            };
+            if ack.write_all(&frame).is_err() {
+                return; // the test is over
+            }
+        }
+    }
 }
 
 pub(crate) fn d9_role_recorder(daemon: &Arc<Daemon>, dir: &std::path::Path, tag: &str, role: &str) -> (Arc<Surface>, std::path::PathBuf) {
@@ -2685,7 +2910,7 @@ fn p1_completion_reservation_registration_restores_outer_scope() {
     assert!(std::thread::spawn(|| P1_QUEUE_RESERVATION.with(|slot| slot.borrow().is_none())).join().unwrap());
 }
 
-const P1_GUARD: Duration = Duration::from_secs(60);
+pub(crate) const P1_GUARD: Duration = Duration::from_secs(60);
 const P1_BARRIER_MAGIC: &[u8] = b"\0P1WC:";
 
 /// One private receiver. ACKs carry complete prefixes; bytes travel only through the PTY writer.
@@ -2737,8 +2962,10 @@ impl P1Recorder {
                 let _ = tx.send(result);
             }));
             if let Some(sequence) = barrier {
-                let mut marker = P1_BARRIER_MAGIC.to_vec();
-                marker.extend(sequence.to_be_bytes()); marker.push(0xff);
+                // A Windows console hands its reader text: a NUL or 0xff would not arrive, so the mark is text there.
+                let marker = if cfg!(windows) { p1_text_marker(sequence) } else {
+                    [P1_BARRIER_MAGIC, &sequence.to_be_bytes(), &[0xff]].concat()
+                };
                 // This is the actual admission, before waiting for this exact marker's ACK.
                 self.surface.write_tx.send(crate::state::WriteReq::P1ReceiverBarrier(marker)).map_err(|_| "barrier writer enqueue refused".to_string())?;
                 if let Some(notify) = self.barrier_admitted.take() { let _ = notify.send(()); }
@@ -2779,11 +3006,15 @@ pub(crate) fn p1_recorder(
     use std::io::Write;
     assert!(tag.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
     let output = dir.join(format!("p1-rx-{tag}.bin"));
-    let script = dir.join(format!("p1-rx-{tag}.py"));
     // An ephemeral loopback ACK endpoint avoids Unix path limits and fixed-port collisions.
     let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
     let address = listener.local_addr().unwrap();
-    std::fs::write(&script, r#"import os,socket,struct,sys,tty
+    #[cfg(windows)]
+    let command = stand_in_cmd(&output, None, address.port());
+    #[cfg(not(windows))]
+    let command = {
+        let script = dir.join(format!("p1-rx-{tag}.py"));
+        std::fs::write(&script, r#"import os,socket,struct,sys,tty
 out=open(sys.argv[1],'wb',buffering=0)
 tty.setraw(0)
 ack=socket.create_connection(('127.0.0.1',int(sys.argv[2])))
@@ -2814,7 +3045,8 @@ while True:
             append(pending[:take]); del pending[:take]
             break
 "#).unwrap();
-    let command = format!("exec python3 -B -u '{}' '{}' {}", script.display(), output.display(), address.port());
+        format!("exec python3 -B -u '{}' '{}' {}", script.display(), output.display(), address.port())
+    };
     let mut surface = None;
     let mut worker = None;
     let active = Arc::new(Mutex::new(None::<std::net::TcpStream>));
@@ -2843,6 +3075,8 @@ while True:
     if let Some(worker) = worker { worker.join().expect("ready observer joined"); }
     let ack = result.expect("recorder readiness guard").expect("recorder initialized");
     let s = surface.expect("recorder admission");
+    #[cfg(windows)]
+    stand_in_on_screen(&s);
     if let Some(role) = role { daemon.roles.lock().unwrap().insert(role.into(), s.id); }
     *s.agent_meta.lock().unwrap() = Some(("claude".into(), "claude".into()));
     P1Recorder { surface: s, output, ack, sequence: 0, barrier_admitted: None }
@@ -3097,6 +3331,12 @@ fn p1_completion_wc1_each_case_delayed_and_missing_actual_receipt() {
         ("row13", d9_bound_t_s0h_a_human_key_time_between_judgment_and_hand_off_refuses_the_claim, "writer operation leases released"),
         ("row15", d9_pre_cr_t_w1_a_write_ahead_inside_the_r1_window_refuses_the_claim, "queue reservation action completed"),
         ("row16", d9_pre_cr_t_w2_a_human_key_inside_the_r1_window_refuses_the_claim, "queue reservation action completed"),
+        // A5860: callers of the shared teardown `test_stop_daemon` - a late receipt changes nothing, a missing one fails by name.
+        ("stop-seat-queue", crate::a4578_red_tests::a4578_s1_b2_a_held_record_of_a_live_role_is_carried_while_no_backup_exists, "stopped reader released daemon"),
+        #[cfg(unix)]
+        ("stop-seat-mailbox", crate::channel_mailbox_tests::a1_12_unbound_body_uses_the_normal_waiting_path_without_inherited_rows, "stopped reader released daemon"),
+        #[cfg(unix)]
+        ("stop-writer", crate::channel_mailbox_tests::q26_status_distinguishes_unclassified_alert_sources_from_no_alerts, "stopped transcript writer ended"),
     ];
     for &(name, case, event) in cases {
         for fault in [P1CompletionFault::Delayed, P1CompletionFault::Missing] {
@@ -3121,6 +3361,32 @@ fn p1_completion_wc1_each_case_delayed_and_missing_actual_receipt() {
             println!("P1-CONTROL {name} {fault:?}: {event}");
         }
     }
+}
+
+/// A5860: a reader that dies on the way to its exit event is named at once by the shared teardown; it does not cost the guard's 60 s.
+/// The poisoned `agent_meta` makes the real reader panic at its own `lock().unwrap()` before it publishes `surface.exited`.
+#[test]
+#[cfg_attr(not(unix), ignore = "좌석 명령이 POSIX 셸 문법")]
+fn a5860_a_panicking_reader_still_sends_its_receipt() {
+    crate::delivery::tests::isolate_state_dir_for_thread("a5860-reader-panic");
+    let root = std::env::temp_dir().join(format!("cys-a5860-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let daemon = Daemon::new(root.join("cysd.sock"));
+    let seat = daemon.create_surface(None, Some("sleep 30".into()), None, None, 24, 80).unwrap();
+    let poisoned = seat.clone();
+    let _ = std::thread::spawn(move || {
+        let _held = poisoned.agent_meta.lock().unwrap();
+        panic!("a5860: poison on purpose");
+    }).join();
+    assert!(seat.agent_meta.is_poisoned(), "fixture: the lock is poisoned");
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::state::test_stop_daemon(&daemon)));
+    let panic = outcome.expect_err("a reader that never published its exit must fail the teardown");
+    let message = panic.downcast_ref::<String>().cloned()
+        .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
+    assert!(message.contains("surface.exited") && !message.contains("CompletionTimeout"),
+        "the missing exit event must be named, not the guard: {message}");
+    drop(daemon);
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -3186,6 +3452,8 @@ impl WinDiag {
     pub(crate) fn dump(&self) -> String { format!("{:?}", *self.0.lock().unwrap_or_else(|e| e.into_inner())) }
 }
 pub(crate) fn win_diag(s: &Surface, route: &str, detail: impl std::fmt::Debug) {
+    #[cfg(all(test, windows))]
+    if s.push4.is_some() { crate::conpty_exit::measure::site(route); }
     s.inject_track.win_diag.record(|| format!(
         "route={route} detail={detail:?} branch_sample(output={}, input={}, pending={}, wrote={}, block={:?})",
         s.output_gen.load(Ordering::Acquire), s.input_gen.load(Ordering::Acquire),
@@ -3610,4 +3878,120 @@ fn dsr_resume_successor_proof_cannot_write_after_original_prefix() {
     let hold = s.queue_hold.lock().unwrap(); let h = hold.as_ref().unwrap();
     assert_eq!(h.request_id, request); assert_eq!(h.envelope.unwrap().body_offset, offset); assert_eq!(h.since, since);
     assert!(s.inject_reserved()); assert_eq!(queue_len(&s), 1); assert!(events(&fx, "queue.delivered").is_empty());
+}
+
+mod ghost_pending { include!("ghost_pending_tests.rs"); }
+
+/// Ghost g3 queue pair (GO: "the 360-degree queue auto-submit pair kept ... with one test each way"), on a real master
+/// recorder seat with a drawn idle prompt. Owner keys reach the pane through `surface.send_text` with the operator token.
+mod ghost_queue_pair {
+    use super::*;
+    use crate::governance::DirectSendKind;
+    use serde_json::json;
+
+    fn owner_send(f: &Fx, s: &Surface, text: &str) -> Value {
+        let request = cys::Request {
+            id: json!(1),
+            method: "surface.send_text".into(),
+            params: json!({"surface_id": s.id, "text": text, "quiet": true, "human": true, "machine_origin": false,
+                "operator_token": f.daemon.operator_token.as_ref().expect("fixture owner")}),
+        };
+        match crate::handlers::dispatch(&f.daemon, request, None) {
+            crate::handlers::Reply::Single(r) => r,
+            _ => panic!("unexpected stream"),
+        }
+    }
+
+    fn settled(s: &Surface) -> (u64, u64) {
+        (s.pending_input_bytes.load(Ordering::Acquire), s.pending_input.lock().unwrap().human)
+    }
+
+    /// Way 1 - flood blocked. While an owner draft is admitted but not yet written (settled counters still 0), every decider
+    /// sees it through `pending_view` and the queue types nothing; after the write settles the draft still blocks the queue.
+    /// Mutant: a decider reads the settled counters only -> the direct draft gate passes in the window.
+    #[test]
+    fn ghost_pair_queue_flood_is_blocked_while_an_owner_draft_is_in_flight_and_after_it_lands() {
+        let f = fx("ghost-pair-flood");
+        let _queue_env = crate::governance::ReapEnvGuard::set(&[("CYS_QUEUE_QUIET_SECS", "0")]);
+        let mut recorder = p1_master_recorder(&f, "ghost-pair-flood");
+        let s = recorder.surface.clone();
+        crate::governance::h_paint(&s, crate::governance::H_IDLE_SCREEN);
+        enqueue(&f, &s, "[Q] flood item");
+        let unblock = hold_writer(&s);
+        let sender = {
+            let (daemon, sid) = (f.daemon.clone(), s.id);
+            let token = f.daemon.operator_token.clone().expect("fixture owner");
+            std::thread::spawn(move || {
+                let request = cys::Request {
+                    id: json!(2),
+                    method: "surface.send_text".into(),
+                    params: json!({"surface_id": sid, "text": "draft", "quiet": true, "human": true, "machine_origin": false,
+                        "operator_token": token}),
+                };
+                matches!(crate::handlers::dispatch(&daemon, request, None), crate::handlers::Reply::Single(r) if r["ok"] == true)
+            })
+        };
+        wait_until("the owner draft is admitted behind the held writer", || s.write_tx.gate().pending() >= 2);
+        assert_eq!(settled(&s), (0, 0), "premise: nothing is charged before the native write");
+        let view = s.pending_view();
+        assert_eq!((view.count, view.human, view.in_flight), (5, 5, 5), "the decider view carries the in-flight draft");
+        assert!(
+            crate::governance::draft_gate(&f.daemon, &s, DirectSendKind::Text).is_some(),
+            "a machine send would type onto the in-flight owner draft"
+        );
+        crate::governance::h_queue_tick(&f.daemon);
+        assert_eq!(queue_len(&s), 1, "the queue delivered over an in-flight owner draft");
+        unblock.send(()).unwrap();
+        assert!(sender.join().unwrap(), "the owner draft was refused");
+        wait_until("the owner draft settled", || s.write_tx.gate().pending() == 0);
+        assert_eq!(settled(&s), (5, 5));
+        assert_eq!(s.pending_view().in_flight, 0, "the in-flight share is released by the settlement");
+        *s.last_human_input.lock().unwrap() = None; // the typing guard is not what blocks here
+        for _ in 0..3 {
+            crate::governance::h_queue_tick(&f.daemon);
+        }
+        assert_eq!(queue_len(&s), 1, "the queue delivered onto the owner draft");
+        assert!(events(&f, "queue.delivered").is_empty());
+        let bytes = recorder.barrier();
+        assert_eq!(bytes, b"draft", "only the owner's draft reached the pane: {}", String::from_utf8_lossy(&bytes));
+    }
+
+    /// Way 2 - machine auto-submit still delivers. A counted owner write lands and the owner cancels the line (Ctrl-U): the
+    /// in-flight share is gone and the settled line is empty, so the queue's next tick delivers and submits its item.
+    /// Mutant: a leaked in-flight token (never released) -> the queue stays blocked forever.
+    #[test]
+    fn ghost_pair_machine_auto_submit_still_delivers_after_a_counted_write_settles() {
+        let f = fx("ghost-pair-deliver");
+        let _queue_env = crate::governance::ReapEnvGuard::set(&[("CYS_QUEUE_QUIET_SECS", "0")]);
+        let mut recorder = p1_master_recorder(&f, "ghost-pair-deliver");
+        let s = recorder.surface.clone();
+        crate::governance::h_paint(&s, crate::governance::H_IDLE_SCREEN);
+        // A refused admission (closed writer) charges nothing and leaves no in-flight share.
+        let transition = s.write_tx.gate().try_transition().expect("fixture writer idle");
+        assert_eq!(owner_send(&f, &s, "lost")["ok"], false);
+        drop(transition);
+        assert_eq!((settled(&s), s.pending_view().in_flight), ((0, 0), 0));
+        assert_eq!(owner_send(&f, &s, "typo")["ok"], true);
+        wait_until("the owner write settled", || s.write_tx.gate().pending() == 0 && settled(&s) == (4, 4));
+        assert_eq!(owner_send(&f, &s, "\u{15}")["ok"], true);
+        wait_until("the owner cancel settled", || s.write_tx.gate().pending() == 0 && settled(&s) == (0, 0));
+        assert_eq!(s.pending_view(), crate::state::PendingView { count: 0, human: 0, human_raw: 0, in_flight: 0 });
+        *s.last_human_input.lock().unwrap() = None; // the owner stopped typing long ago
+        let id = enqueue(&f, &s, "[Q] auto submit");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while queue_len(&s) != 0 {
+            let why = s.queue_blocked.lock().unwrap().clone();
+            assert!(Instant::now() < deadline, "the queue did not deliver (blocked by {why:?})");
+            crate::governance::h_queue_tick(&f.daemon);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let bytes = recorder.barrier();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(bytes.starts_with(b"typo\x15"), "the owner bytes come first: {text}");
+        assert!(text.contains("[Q] auto submit"), "the queue item was typed: {text}");
+        assert!(bytes.ends_with(b"\r"), "the queue item was submitted: {text}");
+        let delivered = events(&f, "queue.delivered");
+        assert_eq!(delivered.len(), 1, "{delivered:?}");
+        assert_eq!(delivered[0]["payload"]["queue_entry_id"], Value::from(id));
+    }
 }

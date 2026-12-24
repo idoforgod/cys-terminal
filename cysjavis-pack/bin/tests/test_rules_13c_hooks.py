@@ -152,6 +152,51 @@ def counts(r):
     return text, ptr
 
 
+class ADepartmentWithoutRulesOfItsOwn(unittest.TestCase):
+    """0156-DEPTRULES: made after head office switched over, a department has no rule file. No answer of the program: head office's set."""
+    def seat(self, own=()):
+        seat = Seat()
+        self.addCleanup(seat.cleanup)
+        office, seat.pack = seat.pack, os.path.join(seat.tmp, "pack-dept-a b")
+        for n in ("OVERSEER_DIRECTIVE", "RSI_LEARNING_DIRECTIVE"):
+            with open(os.path.join(office, "directives", n + ".md"), "w", encoding="utf-8") as fh:
+                fh.write("# %s\n" % n)
+        os.makedirs(os.path.join(seat.pack, "directives"))
+        os.makedirs(os.path.join(seat.home, ".claude"))
+        with open(os.path.join(seat.home, ".claude", "soul.md"), "w", encoding="utf-8") as fh:
+            fh.write("## AN-OLD-SOUL\n")
+        for rel in own:
+            with open(os.path.join(seat.pack, rel), "w", encoding="utf-8") as fh:
+                fh.write("## OF-THE-DEPARTMENT\n")
+        return seat, office
+
+    def test_the_absolute_rules_and_the_soul_come_from_head_office_and_every_path_is_where_the_file_is(self):
+        for own in ((), ("soul.md",)):
+            for degraded in (False, True):
+                for role in ("worker", "master", "scan-bot"):
+                    with self.subTest(own=own, degraded=degraded, role=role):
+                        seat, office = self.seat(own)
+                        out = seat.run("inject-context.sh", role, "startup", degraded).stdout
+                        self.assertIn(core_text().rstrip("\n"), out)
+                        self.assertNotIn(LOUD, out)
+                        self.assertIn("cat '%s'" % os.path.join(office, "soul.md"), out)
+                        self.assertIn(os.path.join(office, "directives", "ABSOLUTE_RULES_FULL.md"), out)
+                        for word in ("AN-OLD-SOUL", "OF-THE-DEPARTMENT", BOTH_FILES, seat.pack + "/soul.md", seat.pack + "/directives"):
+                            self.assertNotIn(word, out)
+
+    def test_the_pointer_and_the_line_over_the_cap_name_head_offices_file(self):
+        seat, office = self.seat()
+        law = os.path.join(office, "directives", "ABSOLUTE_RULES.md")
+        seat.mark("clear")
+        self.assertIn("read %s whole now" % law, seat.run("inject-context.sh", "worker", "clear").stdout)
+        self.assertIn("read %s whole now" % law, seat.run("session-start.sh", "scan-bot", "clear").stdout)
+        with open(law, "a", encoding="utf-8") as fh:
+            fh.write("one more line of a user\n" * 200)
+        out = seat.run("inject-context.sh", "worker", "startup").stdout
+        self.assertIn("read the whole file: %s" % law, out)
+        self.assertNotIn(seat.pack + "/directives", out)
+
+
 class PredicateMatchesTheSharedFixture(unittest.TestCase):
     def test_every_fixture_row(self):
         with open(FIXTURE, encoding="utf-8") as fh:
@@ -352,7 +397,7 @@ class PointerTextsMatchTheRustOnes(unittest.TestCase):
             lib = fh.read()
         with open(os.path.join(REPO, "src", "bin", "cys.rs"), encoding="utf-8") as fh:
             rs = fh.read()
-        sh_core = re.search(r'_ccpl="(.*?)"\n', lib).group(1).replace('\\"', '"').replace("${1%/}", "{}")
+        sh_core = re.search(r'_ccpl="(.*?)"\n', lib).group(1).replace('\\"', '"').replace("${CYS_RULES_ROOT}", "{}")  # the folder of the rules: the pack's own, or head office's (0156-DEPTRULES)
         sh_detail = re.search(r"cys_master_detail_line\(\) \{.*?printf '%s' \"(.*?)\"\n", lib, re.S).group(1).replace("${1%/}", "{}")
         rs_core = re.search(r'fn core_pointer_line\(.*?format!\(\s*"(.*?)",', rs, re.S).group(1).replace('\\"', '"')
         rs_detail = re.search(r'fn master_detail_line\(.*?format!\(\s*"(.*?)",', rs, re.S).group(1)

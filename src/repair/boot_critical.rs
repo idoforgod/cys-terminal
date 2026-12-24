@@ -14,10 +14,16 @@ use std::path::{Path, PathBuf};
 // group in the same order.
 include!(concat!(env!("OUT_DIR"), "/boot_critical.rs"));
 
-/// The derivation itself, compiled again for the tests (census, anchors, freshness pin).
-#[cfg(test)]
+/// The same anchor reader serves the live pack's governed hook policy and the census tests.
 #[path = "boot_critical_derive.rs"]
 mod derive;
+
+pub use derive::SlotHook;
+
+/// Extract C08 and C28 registrations from the preflight in the current lane's pack.
+pub fn governed_slot_hooks(preflight: &str) -> Result<Vec<SlotHook>, String> {
+    derive::governed_slot_hooks(preflight)
+}
 
 /// Entry category (O-C4-3 spellings).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -904,6 +910,14 @@ pub fn run_query(
             v["base_pack"] = serde_json::json!(base.to_string_lossy());
             v["resolved_path"] = serde_json::json!(used.to_string_lossy());
         }
+        // A5795: what a worker can do with this file on this system — the capability gate prints it as it came
+        if let (Decision::Yes, Some(rel)) = (a.decision, &a.rel) {
+            v["worker_way"] = serde_json::json!(crate::pack::script_guide(
+                "gate-worker",
+                rel,
+                crate::repair::platform::on_windows()
+            ));
+        }
         let _ = writeln!(out, "{v}");
     } else {
         let line = match (a.decision, &a.rel, &a.lane_pack) {
@@ -1358,6 +1372,50 @@ mod tests {
             "PreToolUse",
             Some(15),
             true,
+        ),
+        // Head 712 (52 vs 47): the living rules' five hooks (R3). rules-1..4.sh: a broken one does not stop the start (a SessionStart
+        // hook's failure is not blocking) but the seat starts without that part of its rules. rules-look.sh: a broken one (a shell's
+        // syntax error ends with 2) holds every tool call and prompt of the seat and keeps it from ending a turn - exit 2 blocks these
+        // three events. All five pinned; none left out.
+        (
+            "hooks/rules-1.sh",
+            C::Hook,
+            K::HookReplay,
+            "SessionStart",
+            Some(40),
+            false,
+        ),
+        (
+            "hooks/rules-2.sh",
+            C::Hook,
+            K::HookReplay,
+            "SessionStart",
+            Some(40),
+            false,
+        ),
+        (
+            "hooks/rules-3.sh",
+            C::Hook,
+            K::HookReplay,
+            "SessionStart",
+            Some(40),
+            false,
+        ),
+        (
+            "hooks/rules-4.sh",
+            C::Hook,
+            K::HookReplay,
+            "SessionStart",
+            Some(40),
+            false,
+        ),
+        (
+            "hooks/rules-look.sh",
+            C::Hook,
+            K::HookReplay,
+            "PreToolUse,Stop,UserPromptSubmit",
+            Some(10),
+            false,
         ),
         (
             "hooks/save-state.sh",
@@ -2571,6 +2629,12 @@ mod tests {
         assert_eq!(v["rel"], "hooks/session-start.sh");
         assert_eq!(v["resolved_path"], serde_json::json!(used.to_string_lossy()), "{jo}");
         assert_eq!(v["base_pack"], serde_json::json!(t.to_string_lossy()), "{jo}");
+        // A5795 B12: the gate's sentence for a worker comes with the answer, in the host's form
+        assert_eq!(
+            v["worker_way"],
+            serde_json::json!(crate::pack::script_guide("gate-worker", "hooks/session-start.sh", cfg!(windows))),
+            "{jo}"
+        );
         assert_eq!(no_code, 1, "{no_out}");
         assert!(no_out.contains(&*t.to_string_lossy()), "{no_out}");
         assert_eq!(out_code, 2, "{out_out}");
@@ -3500,9 +3564,22 @@ mod tests {
                             .map(|l| l.chars().take(120).collect())
                             .collect()
                     };
+                    // CEO A4683 (head 12-16): also WHAT differs outside the region - the lines only in the healthy or
+                    // only in the broken output, at most 3 each, cut as in the BM1 rows (140 characters)
+                    let (ol, nl): (Vec<&str>, Vec<&str>) =
+                        (a.split('\n').collect(), b.split('\n').collect());
+                    let out_only = |x: &[&str], y: &[&str]| -> Vec<String> {
+                        x.iter()
+                            .filter(|l| !y.contains(l))
+                            .take(3)
+                            .map(|l| l.chars().take(140).collect())
+                            .collect()
+                    };
                     format!(
-                        " · outside the checklist region same={} · region healthy-only {:?} · region broken-only {:?}",
+                        " · outside the checklist region same={} (healthy-only {:?} · broken-only {:?}) · region healthy-only {:?} · region broken-only {:?}",
                         a == b,
+                        out_only(&ol, &nl),
+                        out_only(&nl, &ol),
                         only(&br, &rr),
                         only(&rr, &br)
                     )
@@ -3716,6 +3793,24 @@ mod tests {
                             checklist_region(&base.stdout),
                             checklist_region(&r.stdout),
                         ) else {
+                            // head 12-16 after full2 (test only): WHY a run had no checklist region - for each run without
+                            // one, its exit code, the first 6 and last 3 lines of its stdout and the tail of its stderr
+                            for (who, run) in [("healthy", base), ("broken", &r)] {
+                                if checklist_region(&run.stdout).is_none() {
+                                    let out: Vec<String> =
+                                        run.stdout.lines().map(|l| cut(l)).collect();
+                                    let err: Vec<String> =
+                                        run.stderr.lines().map(|l| cut(l)).collect();
+                                    matrix.push(format!(
+                                        "BM1 {mode} {c} -> {label}: the {who} run has no region: exit={:?} stdout lines={} first 6={:?} last 3={:?} stderr tail={:?}",
+                                        run.code,
+                                        out.len(),
+                                        &out[..out.len().min(6)],
+                                        &out[out.len().saturating_sub(3)..],
+                                        &err[err.len().saturating_sub(5)..]
+                                    ));
+                                }
+                            }
                             matrix.push(format!(
                                 "BM1 {mode} {c} -> {label}: a checklist-region anchor is missing"
                             ));
@@ -4269,6 +4364,25 @@ mod tests {
         )
         .unwrap_err();
         assert!(e.contains("merge_desired_hooks"), "{e}");
+    }
+
+    /// 0156-PARTHOOKS: the rule hooks of a start stand in Rust (an install, a launch) and in Python (the preflight). One changed alone = red.
+    #[test]
+    fn census_fails_when_the_rule_hooks_of_rust_and_python_differ() {
+        const PF: &str = "cysjavis-pack/bin/javis_preflight.py";
+        let changed: [(&str, fn(String) -> String); 6] = [
+            (PF, |t| t.replacen("(\"rules-4.sh\", \"SessionStart\"): 40", "(\"rules-4.sh\", \"SessionStart\"): 41", 1)),
+            (PF, |t| t.replacen("(\"rules-3.sh\", [(\"SessionStart\", None)]),", "(\"rules-3.sh\", [(\"SessionStart\", None), (\"Stop\", None)]),", 1)),
+            ("src/pack.rs", |t| t.replacen("script: \"rules-2.sh\"", "script: \"rules-look.sh\"", 1)),
+            // 0156-LOOKHOOK: every rules-*.sh row, not the numbered ones alone
+            (PF, |t| t.replacen("(\"rules-look.sh\", \"Stop\"): 10", "(\"rules-look.sh\", \"Stop\"): 11", 1)),
+            (PF, |t| t.replacen("    (\"rules-1.sh\", [(\"SessionStart\", None)]),", "    (\"rules-1.sh\", [(\"SessionStart\", None)]),\n    (\"rules-new.sh\", [(\"Stop\", None)]),", 1)),
+            ("src/pack.rs", |t| t.replacen("script: \"rules-look.sh\", event: \"Stop\"", "script: \"rules-look.sh\", event: \"SessionEnd\"", 1)),
+        ];
+        for (n, (file, f)) in changed.into_iter().enumerate() {
+            let e = derive_edited(&edit_one(file, f), &[]).expect_err(&format!("change {n} in {file} went unseen"));
+            assert!(e.contains("RULE_PART_HOOKS"), "{e}");
+        }
     }
 
     #[test]

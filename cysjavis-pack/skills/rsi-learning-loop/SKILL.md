@@ -72,7 +72,7 @@ description: RSI(재귀적 자기개선) 5단계 학습 루프의 운영 플레�
   (+ `skillscan-semantic`) 통과 → **오너 승인** 후에만 팩 레지스트리 진입. skillscan **CRITICAL
   BLOCK = 자율주행 정지 경계**(skillscan-gate-policy 준수).
 - **게이트**: `javis_learn harness --round <id> --pattern <p> [--evolve <skill>] --gate-input
-  <bundle>` — 채택(keep)은 봉쇄 통과 필수, baseline 못 이기면 `javis_rsi rollback` 권고.
+  <bundle> --approved` — `--approved` 는 사람이 채택을 승인한 뒤에만 붙인다(keep 에만 필요), 채택(keep)은 봉쇄 통과 필수, baseline 못 이기면 `javis_rsi rollback` 권고.
 - **루프 폐쇄**: 채택된 skill을 **차기 사이클의 베이스라인으로 재기록**한다 — 학습 티켓 done 시
   그 skill 버전을 eval 하니스 픽스처에 재베이스라인(baseline = LOCKED ref 기준·drift 차단).
 

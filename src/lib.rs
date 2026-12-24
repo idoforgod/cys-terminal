@@ -10,6 +10,8 @@ pub mod agent_install;
 /// agy(Antigravity CLI) 상태줄 자동 연결(0.14.42 · 오너 승인 2026-09-24) — 설정 칸이 비었거나 없을 때만 넣고,
 /// 사용자 설정은 덮지 않으며, 표지 달린 cys 연결만 뺀다. 윈도우는 자동 연결 끔(안내만).
 pub mod agy_statusline;
+/// A7135 C: the own conversation of an agy seat - never `--continue`.
+pub mod agy_own;
 pub mod settings_surgery;
 /// Windows 좌석 Claude Code classic 렌더러 보장(0.14.45 휠 스크롤 수리) — 좌석 설정 폴더 settings.json 에
 /// `tui` 키가 없을 때만 `"default"` 를 넣는다(사용자 값 불가침 · 실패는 기동을 막지 않는다).
@@ -41,16 +43,27 @@ pub mod inject_guard;
 /// 레인 판정·경로 규약의 **단일 소유자**(2026-09-04 B2-c e-1) — 데몬(원장·표식)·훅 CLI(임무 대장)·
 /// python(`javis_lane`) 셋이 같은 규칙을 써야 하고, 사본이 갈리면 층1 판정이 조용히 무력화된다.
 pub mod lane;
+#[cfg(all(test, unix))]
+mod a4578_a5_p5_tests;
 pub mod license;
 /// U15(0.14.41) — 개발자 도구(CLT) 없는 맥의 `/usr/bin/python3` 셔임 회피 SOT. 판정은 파일 존재만
 /// 보고(셔임 실행 0), 소비자 셋(스폰 env ⑦ · 부트 감독 자식 PATH · 회수 자식 PATH)이 같은 한 판정을
 /// 거친다 — CLT 있는 맥·윈도우·리눅스는 출력이 종전과 바이트 동일하다(조건부 쌍 규율).
 pub mod macos_devtools;
 pub mod merge3;
+pub mod hidden;
+#[cfg_attr(not(test), allow(dead_code))]
+mod owner_orders;
 pub mod pack;
+pub mod living_rules;
+pub mod rules_approved;
 /// The pack-apply lock (RULINGS B7 — moved from the CLI by a pure move; the repair mechanism's only lock).
 pub mod pack_apply_lock;
 pub mod repair;
+/// A4264: the reviewed-result reader (crate 406a30a2, moved verbatim). macOS only, as the crate was
+/// (`reviewed_result/PLATFORMS.md`). Its one entry is [`reviewed_result::main`], called by `cys reviewed-result` (A4264 W2).
+#[cfg(target_os = "macos")]
+pub mod reviewed_result;
 /// @generated C-07 previous-vendor hash table (scripts/gen_prev_vendor_hashes.py).
 pub mod pack_prev_vendor;
 pub mod pack_line_swap;
@@ -85,6 +98,17 @@ pub mod work_folder;
 #[cfg(target_os = "macos")]
 pub mod launchd;
 pub mod seat_lines;
+/// 0.15.6 rows 10-II and 11: the checks that refuse a step, their one way out and their count by name (`cys refusals`).
+pub mod refusing_checks;
+/// 0.15.6, CEO A5963: which connector tool (`mcp__*`) a seat may use (`cys connector`; the role gate asks it).
+pub mod connector_gate;
+pub mod script_gate;
+/// 0.15.6, CEO A5982: what the window of a reviewer may ask of the daemon.
+pub mod reviewer_fence;
+pub mod shell_sign;
+pub mod app_only;
+pub mod approval_key;
+pub mod seat_fence;
 
 pub const ENV_SOCKET: &str = "CYS_SOCKET";
 pub const ENV_SURFACE_ID: &str = "CYS_SURFACE_ID";
@@ -407,8 +431,64 @@ pub trait SpawnPolicy {
     fn no_autostart(&mut self) -> &mut Self;
 }
 
+#[cfg(unix)]
+enum UnixChildSetup {
+    NewSession,
+    TerminalSignals,
+    #[cfg(target_os = "linux")]
+    Landlock(std::os::fd::OwnedFd),
+}
+
+#[cfg(unix)]
+trait PrepareUnixChild {
+    fn prepare(&mut self, setup: UnixChildSetup);
+}
+
+// The reviewer stays in the terminal's foreground group. Its parent waits
+// for it and ignores the terminal signals that the child must receive.
+#[cfg(unix)]
+fn attach_reviewer(cmd: &mut std::process::Command) {
+    cmd.spawn_policy(ChildLifetime::Attached)
+        .prepare(UnixChildSetup::TerminalSignals);
+}
+
+#[cfg(target_os = "linux")]
+fn restrict_reviewer(cmd: &mut std::process::Command, rules: std::os::fd::OwnedFd) {
+    cmd.spawn_policy(ChildLifetime::Attached)
+        .prepare(UnixChildSetup::Landlock(rules));
+}
+
 macro_rules! impl_spawn_policy {
     ($t:ty) => {
+        #[cfg(unix)]
+        impl PrepareUnixChild for $t {
+            fn prepare(&mut self, setup: UnixChildSetup) {
+                // SAFETY: Between fork and exec use only the signal/session
+                // primitives and direct kernel calls, with no allocation or locks.
+                unsafe {
+                    self.pre_exec(move || {
+                        match &setup {
+                            UnixChildSetup::NewSession => { libc::setsid(); }
+                            UnixChildSetup::TerminalSignals => {
+                                libc::signal(libc::SIGINT, libc::SIG_DFL);
+                                libc::signal(libc::SIGQUIT, libc::SIG_DFL);
+                            }
+                            #[cfg(target_os = "linux")]
+                            UnixChildSetup::Landlock(rules) => {
+                                use std::os::fd::AsRawFd;
+                                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+                                    || libc::syscall(446, rules.as_raw_fd(), 0) != 0
+                                {
+                                    return Err(std::io::Error::last_os_error());
+                                }
+                            }
+                        }
+                        Ok(())
+                    });
+                }
+            }
+        }
+
         impl SpawnPolicy for $t {
             fn spawn_policy(&mut self, class: ChildLifetime) -> &mut Self {
                 if class.detach_stdio() {
@@ -419,15 +499,7 @@ macro_rules! impl_spawn_policy {
                 #[cfg(unix)]
                 {
                     if class.unix_setsid() {
-                        // SAFETY: 클로저는 fork 후 exec 전에 돈다 — async-signal-safe 호출만 한다
-                        // (`setsid` 는 async-signal-safe). 할당·락·I/O 금지 계약을 지킨다.
-                        #[allow(unused_unsafe)]
-                        unsafe {
-                            self.pre_exec(|| {
-                                libc::setsid();
-                                Ok(())
-                            });
-                        }
+                        self.prepare(UnixChildSetup::NewSession);
                     }
                 }
                 #[cfg(windows)]
@@ -1174,6 +1246,14 @@ pub fn gate_pending_close_from(env_val: Option<&str>) -> bool {
 /// `CYS_LAUNCH_EXIT_GATE_PENDING` ↔ GUI `src-tauri` 분기. 구 바이너리는 78 을 내지 않으므로
 /// (0/1 만) 이 분기는 신 바이너리에서만 발동한다 — 스큐 안전.
 pub const EXIT_GATE_PENDING: i32 = 78;
+
+/// A4578 S1-R1 R1: `cys launch-agent` exit when the daemon holds the role (its login folder is unknown): no seat was made and
+/// nothing is closed. Callers count it held, not failed (restore, javis_boot_node, phoenix). (`cys repair` uses 92 for its own
+/// role refusal - another command, no caller reads both.)
+pub const EXIT_HELD_LOGIN_FOLDER: i32 = 92;
+
+/// `cys` did nothing: no department was named, and the processes above it do not say which one is meant (A4578 S6).
+pub const EXIT_NO_LANE: i32 = 93;
 
 /// 동봉 runtime PATH 선두 주입(RC-5 · 공용 — cysd PTY 자식·GUI 직스폰이 공유, 중복 구현 금지).
 /// `exe_dir`(바이너리 폴더) + Windows 자기완결 설치의 `<install>\runtime\{python, git\cmd, git\usr\bin}`
@@ -2403,6 +2483,32 @@ pub fn resolve_claude_config_dir() -> String {
         .unwrap_or_else(|| home_dir().join(".cys").join("claude").to_string_lossy().into_owned())
 }
 
+/// A4578 M1: expand one agents.json env template - `${VAR:-default}` (one level; the default is expanded
+/// again), then `$HOME`, then a leading `~/` - with the given lookup and home. The CLI passes its own
+/// environment (the Windows render); the daemon passes the seat's environment, so the folder it records
+/// is the folder the pane shell would expand (one effective folder for launch and record).
+pub fn expand_env_template(v: &str, get: &dyn Fn(&str) -> Option<String>, home: &str) -> String {
+    let mut s = v.to_string();
+    if let (Some(a), Some(b)) = (s.find("${"), s.find('}')) {
+        if a < b {
+            let inner = &s[a + 2..b];
+            let resolved = if let Some((name, default)) = inner.split_once(":-") {
+                get(name)
+                    .filter(|x| !x.is_empty())
+                    .unwrap_or_else(|| expand_env_template(default, get, home))
+            } else {
+                get(inner).unwrap_or_default()
+            };
+            s.replace_range(a..=b, &resolved);
+        }
+    }
+    s = s.replace("$HOME", home);
+    if let Some(rest) = s.strip_prefix("~/") {
+        s = format!("{home}/{rest}");
+    }
+    s
+}
+
 /// ★D5(v4 수리 — 문제2 env 방어층): claude 가 alternate screen(fullscreen TUI)으로 뜨면 휠
 /// 보고가 앱으로 들어가 프롬프트 히스토리를 오염시킨다(스펙 §D5). 이 키를 "1" 로 주입해
 /// fullscreen 진입 자체를 막되, **사용자가 agents.json env 에 이미 값을 적었으면(특히
@@ -2675,6 +2781,170 @@ pub fn claude_project_component(cwd: &str) -> String {
         .collect()
 }
 
+/// A5816 gap 2 + row j: what a restore resumes for a saved topology entry - (session, login folder, working folder). The
+/// seat's own witness (`launch_witness` = folder, session id and working folder its top Claude registered) gives a null pin
+/// its session id; its folder and working folder win when `<folder>/projects/<component(working folder)>/<session>.jsonl` is a
+/// file there. Otherwise the record (`session_id`, `claude_config_dir`, `cwd`), as before. A7135 B: with that file in neither folder the login
+/// folder is still the witness's, the one the seat really ran on. A witness of another session never counts.
+pub fn restore_resume_target(entry: &serde_json::Value) -> (Option<String>, Option<String>, Option<String>) {
+    let w = &entry["launch_witness"];
+    let ws = w["session_id"].as_str().filter(|s| {
+        (1..=128).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    });
+    let pin = entry["session_id"].as_str();
+    let sess = match pin {
+        Some(p) if !p.trim().is_empty() => Some(p),
+        _ => ws.or(pin),
+    };
+    let rec = (entry["claude_config_dir"].as_str().map(String::from), entry["cwd"].as_str().map(String::from));
+    let cwd = w["cwd"].as_str().or(entry["cwd"].as_str()).unwrap_or("");
+    let holds = |f: &str, cwd: &str| {
+        std::path::Path::new(f).join("projects").join(claude_project_component(cwd)).join(format!("{}.jsonl", ws.unwrap_or(""))).is_file()
+    };
+    let (folder, cwd) = match w["folder"].as_str().filter(|_| ws.is_some() && ws == sess) {
+        Some(f) if holds(f, cwd) => (Some(f.to_string()), Some(cwd.to_string())),
+        Some(f) if !rec.0.as_deref().is_some_and(|r| holds(r, rec.1.as_deref().unwrap_or(""))) => (Some(f.to_string()), rec.1),
+        _ => rec,
+    };
+    (sess.map(String::from), folder, cwd)
+}
+
+/// A7135 B (head ruling): the ONE login folder a start, a restore and node-recover put a Claude seat on = `restore_resume_target`'s. Err = the line
+/// of a seat that is held: a conversation is on record and its folder is gone or not known. (A record of before 0.14 has no such key: as before.)
+pub fn seat_folder(role: &str, entry: &serde_json::Value) -> Result<Option<String>, String> {
+    let (sess, folder, _) = restore_resume_target(entry);
+    let Some(sess) = sess.filter(|s| !s.trim().is_empty()) else { return Ok(folder) };
+    let what = match &folder {
+        Some(f) if std::path::Path::new(f).is_dir() => return Ok(folder),
+        Some(f) => format!("its login folder {f} is gone"),
+        None if entry.get("claude_config_dir").is_none() || saved_conversation_file(entry).is_some() => return Ok(None),
+        None => "its login folder is not known".to_string(),
+    };
+    Err(held_folder_line(role, &format!("{what} (its conversation is {sess})")))
+}
+
+/// A7135 B: a Claude seat that is not started because nobody can say on which login.
+pub fn held_folder_line(role: &str, what: &str) -> String {
+    format!("{role}: hold - {what}; not started. Start it on the folder you choose: cys launch-agent --role {role} --agent claude --config-dir <folder>")
+}
+
+/// A5834 u1: the Claude seats a restore would bring back on another conversation than the one they write - each saved pin
+/// (`system.topology` saved) against the stem of the seat's own statusline file (`org.status`; 0.15.5 sends both). A listed
+/// seat: role, pin (null = none), file, and cwd = the first working folder (live, the seat's, the record's) whose project
+/// holds the file (null = unknown, never a guess). A seat with no statusline file is only named as not measured.
+pub fn update_listed_seats(topo: &serde_json::Value, status: &serde_json::Value) -> (Vec<serde_json::Value>, Vec<String>) {
+    let (mut listed, mut unmeasured) = (Vec::new(), Vec::new());
+    for e in topo["saved"].as_array().into_iter().flatten().filter(|e| e["agent"] == "claude" || e["agent_bin"] == "claude") {
+        let Some(role) = e["role"].as_str() else { continue };
+        let rows = status["surfaces"].as_array().into_iter().flatten().filter(|s| s["role"] == role);
+        let Some(row) = rows.min_by_key(|s| s["exited"] == true) else { continue };
+        let usage = &row["usage"];
+        let Some(file) = usage["session_file"].as_str().filter(|f| usage["source"] == "statusline" && f.ends_with(".jsonl")) else {
+            unmeasured.push(role.to_string());
+            continue;
+        };
+        let p = std::path::Path::new(file);
+        let pin = e["session_id"].as_str().filter(|s| !s.trim().is_empty());
+        if pin.is_some() && pin == p.file_stem().and_then(|s| s.to_str()) {
+            continue;
+        }
+        let project = p.parent().and_then(|d| d.file_name()).and_then(|n| n.to_str()).unwrap_or("");
+        let cwd = [&row["live_cwd"], &row["cwd"], &e["cwd"]].into_iter().filter_map(|c| c.as_str()).find(|c| claude_project_component(c) == project);
+        listed.push(serde_json::json!({"role": role, "pin": pin, "file": file, "cwd": cwd}));
+    }
+    (listed, unmeasured)
+}
+
+/// A5834: the one line of a listed seat, before the update (`hold` false) and after it (the daemon holds the seat, CEO A5840):
+/// the kept conversation file and the ONE command that starts the seat on it. CEO A5877: neither /clear nor cycle-agent puts
+/// a wrong pin right, so both lines name that command; before the restart it is not to be run yet (the seat still writes).
+/// `socket` (the seat's own daemon) goes with it: from a plain terminal the command would reach the base daemon instead.
+pub fn update_listed_line(seat: &serde_json::Value, hold: bool) -> String {
+    update_listed_line_on(seat, hold, cfg!(windows))
+}
+
+/// The command that starts a seat on a conversation file (`role`, `file`, `cwd`, `socket`). It is built on the computer it is pasted on:
+/// PowerShell quotes on Windows (an apostrophe is doubled; cmd.exe does not read them), shell quotes elsewhere.
+fn seat_on_conversation_command(seat: &serde_json::Value, windows: bool) -> String {
+    let quote: fn(&str) -> String = if windows { claude_launch::ps_quote } else { claude_launch::sh_quote };
+    let (role, file) = (seat["role"].as_str().unwrap_or("?"), seat["file"].as_str().unwrap_or("?"));
+    let p = std::path::Path::new(file);
+    let folder = p.ancestors().nth(3).map_or_else(|| "<FILL IN the Claude login folder of that conversation file>".to_string(), |d| quote(&d.to_string_lossy()));
+    let project = p.parent().and_then(|d| d.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    // not quoted: a line pasted without the folder is refused by the shell, it never starts a seat in a wrong folder
+    let cwd = seat["cwd"].as_str().map_or_else(|| format!("<FILL IN the full path of the folder this seat works in, project {project}>"), quote);
+    let sid = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let lane = seat["socket"].as_str().map_or_else(String::new, |s| format!(" --socket {}", quote(s)));
+    format!("cys launch-agent --role {role} --agent claude --resolve-hold --config-dir {folder} --cwd {cwd} --session {sid}{lane}")
+}
+
+/// `update_listed_line` for a named host.
+pub fn update_listed_line_on(seat: &serde_json::Value, hold: bool, windows: bool) -> String {
+    let (role, file) = (seat["role"].as_str().unwrap_or("?"), seat["file"].as_str().unwrap_or("?"));
+    let pin = seat["pin"].as_str().unwrap_or("no conversation (no pin)");
+    let cmd = seat_on_conversation_command(seat, windows);
+    if !hold {
+        return format!("{role}: a restore would bring back {pin}, but the seat writes {file} (kept, nothing deleted). Way out: \
+                        the update or restart holds the seat; only after it, start it on that conversation: {cmd}");
+    }
+    format!("{role}: hold - not resumed into {pin}; its conversation is {file} (kept, nothing deleted). Start it on that \
+             conversation: {cmd}")
+}
+
+/// A5877: the after-the-restart line of a STORED row. A row without `socket` (a build before 12-20 wrote it) names the daemon of
+/// its reader, `own`: from a plain terminal the command would reach the base daemon instead.
+pub fn update_listed_line_stored(seat: &serde_json::Value, own: &std::path::Path) -> String {
+    let mut seat = seat.clone();
+    if !seat["socket"].is_string() {
+        seat["socket"] = serde_json::json!(own.to_string_lossy());
+    }
+    update_listed_line(&seat, true)
+}
+
+/// A5816: the saved conversation of a record that can be brought back - session, login folder, working folder, its file. None = there is
+/// none, or no file of it.
+pub fn saved_conversation_file(entry: &serde_json::Value) -> Option<(String, String, String, std::path::PathBuf)> {
+    let (sess, folder, cwd) = restore_resume_target(entry);
+    let (sess, folder, cwd) = (sess.filter(|s| !s.trim().is_empty())?, folder.unwrap_or_else(resolve_claude_config_dir), cwd?);
+    let file = std::path::Path::new(&folder).join("projects").join(claude_project_component(&cwd)).join(format!("{sess}.jsonl"));
+    file.is_file().then_some((sess, folder, cwd, file))
+}
+
+/// A5816 (CEO A5955 2): the one line of a seat that stands in `surface` on an empty conversation although `older` is on record.
+pub fn started_empty_line(role: &str, surface: &str, older: &serde_json::Value, socket: &std::path::Path) -> String {
+    let Some((sess, _, cwd, file)) = saved_conversation_file(older) else { return format!("{role}: started empty") };
+    let quote: fn(&str) -> String = if cfg!(windows) { claude_launch::ps_quote } else { claude_launch::sh_quote };
+    let seat = serde_json::json!({"role": role, "file": file, "cwd": cwd, "socket": socket});
+    format!("{role}: started empty, the old conversation is {sess}, this brings it back: cys close-surface {surface} --reap --socket {}; {}",
+            quote(&socket.to_string_lossy()), seat_on_conversation_command(&seat, cfg!(windows)))
+}
+
+/// A5816 24-hour split (CEO A5955; head 712): the seat's window has been gone for more than 24 hours of Javis running (`waiting_since`; the
+/// daemon moves it forward by the time it was off).
+pub fn gone_for_a_day(entry: &serde_json::Value, now: f64) -> bool {
+    entry["waiting_since"].as_f64().is_some_and(|t| now - t > 86_400.0)
+}
+
+/// The one line of such a seat: an automatic restore does not start it, this command does.
+pub fn gone_for_a_day_line(entry: &serde_json::Value, socket: &std::path::Path) -> String {
+    let quote: fn(&str) -> String = if cfg!(windows) { claude_launch::ps_quote } else { claude_launch::sh_quote };
+    let (role, agent) = (entry["role"].as_str().unwrap_or("?"), entry["agent"].as_str().unwrap_or("claude"));
+    format!("{role}: its window has been gone for more than 24 hours of Javis running - not started by itself; bring it back: \
+             cys launch-agent --role {role} --agent {agent} --socket {}", quote(&socket.to_string_lossy()))
+}
+
+/// A5816 (CEO A5840 2): the line phoenix reads (javis_phoenix.py _RESTORE_RESUME_RE) for a seat `cys restore` resumes elsewhere
+/// than its record says: the conversation and the project folder that holds it. None = as the record says, or the file is not
+/// there (the restore starts new, cys.rs `resolve_resume_suffix`).
+pub fn restore_resume_label(role: &str, entry: &serde_json::Value) -> Option<String> {
+    let (sess, folder, cwd) = restore_resume_target(entry);
+    let same = [(&sess, "session_id"), (&folder, "claude_config_dir"), (&cwd, "cwd")].iter().all(|(v, key)| v.as_deref() == entry[*key].as_str());
+    let (sess, folder, cwd) = (sess?, folder?, cwd?);
+    let project = std::path::Path::new(&folder).join("projects").join(claude_project_component(&cwd));
+    let there = project.join(format!("{sess}.jsonl")).is_file();
+    (!same && there).then(|| format!("[restore] role={role} resume={sess} in={}", project.display()))
+}
+
 /// 부서 데몬 소켓/파이프 경로(RC-4 · 공용 — GUI(src-tauri)·cys fleet가 공유, 규약 단일화).
 /// Windows: named pipe `\\.\pipe\cys-dept-<name>`(기본 데몬 `\\.\pipe\cys`와 대칭 · RC-13 state_dir
 /// 슬러그 `cys-dept-<name>`과 정합). unix: `~/.local/state/cys-dept-<name>/cys.sock`(cys-dept 규약).
@@ -2705,6 +2975,23 @@ pub fn is_dept_socket(socket_path: &std::path::Path) -> bool {
         .split(|c| c == '/' || c == '\\')
         .any(|comp| comp.starts_with("cys-dept-"))
 }
+
+/// Is this the base daemon's socket (CEO A6848, B-056)? Read from the path alone: a daemon that only is "not a
+/// department" is not the base. On Windows any spelling of the base pipe counts; the real base is never silenced.
+pub fn is_base_socket(socket_path: &std::path::Path) -> bool {
+    let base = default_socket_path();
+    #[cfg(windows)]
+    {
+        let name = |p: &std::path::Path| p.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+        name(socket_path) == name(&base)
+    }
+    #[cfg(not(windows))]
+    {
+        socket_path == base
+            || matches!((std::fs::canonicalize(socket_path), std::fs::canonicalize(&base)), (Ok(a), Ok(b)) if a == b)
+    }
+}
+
 
 /// ★(0.14.44 · A3) 승인의 "폴더 건너뛰기"·CLI 숫자 토큰 떼기가 다루는 **대상 동사 7종** — 대상을 하나만 받거나 받지 않는 cys 명령.
 /// 게이트 훅(`role-capability-gate.sh`)의 `CSO_CYS_TTL_VERBS`(6종) + `CSO_CYS_OPT_TTL` 의 열쇠(`cycle-agent`)의 합집합과 같아야 한다(데몬 시험이 대조한다).
@@ -3242,6 +3529,15 @@ pub mod mousereport {
                         && ascii_at(u, from + 3) == Some(b';');
                     match ascii_at(u, i)? {
                         b'R' if n == 2 => Some(i + 1),
+                        // Codex 0.177.3 requests ANSI mode 8 (CSI 8 $ p).
+                        // The native xterm reply CSI 8 ; 0 $ y is DECRPM
+                        // without '?'. Only an exact mode/status reply is
+                        // exempt, and only on the measured Mac route.
+                        b'$' if cfg!(target_os = "macos")
+                            && n == 2
+                            && ascii_at(u, i - 2) == Some(b';')
+                            && matches!(ascii_at(u, i - 1), Some(b'0'..=b'4'))
+                            && ascii_at(u, i + 1) == Some(b'y') => Some(i + 2),
                         b't' if size_report => Some(i + 1),
                         _ => None,
                     }
@@ -3325,7 +3621,8 @@ pub mod mousereport {
     ///
     /// 인식 목록: 마우스 보고(기존 매처 위임) · 포커스 `ESC[I`/`ESC[O` · CPR `ESC[<n>;<n>R` ·
     /// DECXCPR `ESC[?<n>;<n>[;<n>]R` · DA1 `ESC[?<n>(;<n>)*c` · DA2 `ESC[><n>(;<n>)*c` ·
-    /// DA3 `ESC P!|<hex>ESC\` · XTVERSION `ESC P>|<텍스트>ESC\` · DECRPM `ESC[?<n>;<n>$y` ·
+    /// DA3 `ESC P!|<hex>ESC\` · XTVERSION `ESC P>|<텍스트>ESC\` · DEC DECRPM `ESC[?<n>;<n>$y` ·
+    /// macOS: ANSI DECRPM `ESC[<mode>;<0..4>$y` (Codex 0.177.3 startup, A3821) ·
     /// kitty 키보드 플래그 `ESC[?<n>u` · OSC 10/11/12 색 응답 `ESC]1[012];<본문>(BEL|ESC\)` ·
     /// ★ADD-EMPTYDRAFT: 색 구성 보고 `ESC[?997;<1|2>n` · DSR `ESC[0n` · 창 크기 보고 `ESC[<4|6|8>;<h>;<w>t` · DECRQSS `ESC P<0|1>$r…ESC\`.
     pub fn is_pure_terminal_autoreply(text: &str) -> bool {
@@ -3373,6 +3670,26 @@ mod tests {
         for on in [None, Some("1"), Some("on"), Some(""), Some("no")] {
             assert!(!super::send_settle_env_off(on), "{on:?}");
         }
+    }
+
+    #[test]
+    fn a3821_ansi_mode_report_exempts_only_the_exact_native_reply() {
+        use super::mousereport::is_pure_terminal_autoreply;
+
+        let measured_platform = cfg!(target_os = "macos");
+        for reply in ["\x1b[8;0$y", "\x1b[4;1$y", "\x1b[20;2$y", "\x1b[8;3$y", "\x1b[8;4$y"] {
+            assert_eq!(is_pure_terminal_autoreply(reply), measured_platform, "{reply:?}");
+        }
+        for chunk in [
+            "1234567", "\x1b[8$p", "\x1b[8;0$p", "\x1b[8;$y", "\x1b[;0$y",
+            "\x1b[8;0;0$y", "\x1b[8;5$y", "\x1b[8;00$y", "\x1b[8;0$",
+            "draft\x1b[8;0$y", "\x1b[8;0$ydraft",
+            "\x1b[200~\x1b[8;0$y\x1b[201~",
+        ] {
+            assert!(!is_pure_terminal_autoreply(chunk), "{chunk:?}");
+        }
+        assert!(is_pure_terminal_autoreply("\x1b[O\x1b[?1007;0$y\x1b[?1;2c\x1b[63;3R"));
+        assert_eq!(is_pure_terminal_autoreply("\x1b[O\x1b[8;0$y\x1b[63;3R"), measured_platform);
     }
 
     /// 소켓 환경변수 변경은 --test-threads=1 로 직렬 실행하며, 실패해도 원래 값을 복원한다.
@@ -4015,15 +4332,19 @@ mod tests {
         //   src-tauri/src/main.rs          3곳 — orchestra/resource-gate/boot · inject_runtime_path
         //   src-tauri/src/stale_role_tests.rs 1곳 — 테스트(0.15.3 ROTATE-STALE-ROLE 리그 ii) · apply_orchestra_boot_env
         //                                  안의 inject_runtime_path 로 봉인
+        //   src/bin/cys/row25_carrier_tests.rs 1 site — test fixture (host `python3 -I -B`, env_clear); sealed
+        //                                  by `-B`. Hidden by a `Command as Process` alias until INT red pins.
         // (python_command 팩토리 경유 호출부는 구조상 봉인이라 여기 셈에 안 들어간다. 0.15.3: org destroy 는
         //  gui_lifecycle_command("python3") 조립 지점 경유 — 그 안에서 inject_runtime_path 로 봉인되므로 같은 이유로 빠진다.)
         let expected: &[(&str, usize)] = &[
             ("src/bin/cys.rs", 1),
+            ("src/bin/cys/row25_carrier_tests.rs", 1), // test fixture spawn, sealed by `python3 -B`
             ("src/bin/cysd/boot_supervisor.rs", 1),
             ("src/bin/cysd/main.rs", 2),
             ("src/bin/cysd/native_publication_transition_tests.rs", 1), // sealed isolated fixture supervisor
             ("src-tauri/src/main.rs", 3),
             ("src-tauri/src/stale_role_tests.rs", 1), // test rig spawn, sealed by apply_orchestra_boot_env
+            ("src/pack_update4_tests.rs", 1), // UPDATE4 fixture spawn, sealed by `python3 -I -B`
         ];
 
         let mut found: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
@@ -4064,6 +4385,8 @@ mod tests {
             ("src/bin/cysd/boot_supervisor.rs", "ENV_PY_NO_BYTECODE"),
             ("src/bin/cysd/main.rs", "ENV_PY_NO_BYTECODE"),
             ("src/bin/cysd/native_publication_transition_tests.rs", "PYTHONDONTWRITEBYTECODE"),
+            ("src/bin/cys/row25_carrier_tests.rs", "\"-B\""),
+            ("src/pack_update4_tests.rs", "\"-B\""),
             ("src-tauri/src/main.rs", "inject_runtime_path"),
         ] {
             let src = std::fs::read_to_string(root.join(rel)).unwrap();
@@ -7950,12 +8273,14 @@ mod spawn_policy_tests {
     }
 
     /// census 판정 대상 = 콘솔 없는 두 바이너리(cysd = `src/bin/cysd/**` · cys-app = `src-tauri/src/**`)
-    /// 와 그 공용 lib(`src/*.rs`). **`src/bin/cys.rs` 는 제외**한다 — 콘솔 CLI 라 자식이 부모 콘솔을
+    /// 와 그 공용 lib(`src/*.rs`). 콘솔 CLI 와 전용 Claude slot 모듈은 제외한다 — 자식이 부모 콘솔을
     /// 물려받고(pane 이면 ConPTY), `run_scoped`(`ConsoleScoped`)는 사용자 명령 출력을 가리지 않으려
     /// 창 정책을 **일부러 걸지 않는다**(`ChildLifetime::ConsoleScoped` 문서).
     fn consoleless_scan_files() -> Vec<(String, String)> {
-        let mut out: Vec<(String, String)> =
-            spawn_scan_files().into_iter().filter(|(n, _)| n != "src/bin/cys.rs").collect();
+        let mut out: Vec<(String, String)> = spawn_scan_files()
+            .into_iter()
+            .filter(|(n, _)| !matches!(n.as_str(), "src/bin/cys.rs" | "src/bin/cys/claude_slot_cli.rs"))
+            .collect();
         out.extend(rs_files_under("src-tauri/src"));
         out.sort();
         out
@@ -8015,6 +8340,12 @@ mod spawn_policy_tests {
     /// 창 정책 없이 통과했다 — U-7 핀은 flag 를 **직접 거는 것**만 막고 **빠뜨린 것**은 초록이었다.
     #[test]
     fn consoleless_spawns_carry_window_policy() {
+        // This file belongs only to the cys console CLI. Its private Windows
+        // child inherits the already-open ConPTY console.
+        assert!(include_str!("bin/cys.rs").contains("#[path = \"cys/claude_slot_cli.rs\"]\nmod claude_slot_cli;"));
+        let slot_child = mask_code(include_str!("bin/cys/claude_slot_cli.rs"));
+        assert!([".creation_flags(", ".hide_console(", ".no_console(", ".spawn_policy("].iter()
+            .all(|policy| !slot_child.contains(*policy)));
         let files = consoleless_scan_files();
         let names: Vec<&str> = files.iter().map(|(n, _)| n.as_str()).collect();
         for must in [
@@ -8286,8 +8617,8 @@ mod spawn_policy_tests {
             ),
             (
                 "src/bin/cysd/schedule.rs",
-                "c.arg(flag).arg(command).hide_console();",
-                "c.arg(flag).arg(command);",
+                "c.arg(flag).arg(&line).envs(vars).hide_console();",
+                "c.arg(flag).arg(&line).envs(vars);",
                 "1분 tick 루트(fire_command) 창 정책 제거",
             ),
             (
@@ -8601,6 +8932,55 @@ mod job_name_binding_tests;
 // ★0.15.3 ROTATE-STALE-ROLE — seat identity scrub pins (test-only module).
 #[cfg(test)]
 mod seat_identity_scrub_tests;
+
+// ★A5795 (CEO A5876) — the census of what a Windows user is promised about the owner's approval (test-only module).
+#[cfg(test)]
+mod windows_approval_promises_tests;
+
+// A4578 M3 (head ruling 5): the shared base bootstrap; slice code since A5 P1 (was a RED stub).
+/// A4578 M3: the base service task as found before a first start.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BaseTaskState {
+    Missing,
+    Stale,
+    Present,
+}
+/// A4578 M3: one step of the base bootstrap that the app and the CLI share.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq)]
+pub enum BootstrapStep {
+    Register,
+    Repair,
+    Run,
+    WaitBase,
+    DirectStart,
+    Line(String),
+}
+/// A4578 M3 (ruling 5; A5 P1): register or repair the base task BEFORE its first run, run it, wait for the base. A failed
+/// registration gives one line and ONE direct start, and never runs a task that is not there. `cys daemon start` and the
+/// app's first start (src-tauri main.rs `bootstrap_start`) follow this plan.
+#[doc(hidden)]
+pub fn base_bootstrap_plan(task: BaseTaskState, registration_failed: bool) -> Vec<BootstrapStep> {
+    if registration_failed {
+        let service = if cfg!(target_os = "macos") {
+            "its own macOS service (launchd)"
+        } else if cfg!(windows) {
+            "its scheduled task"
+        } else {
+            "a service"
+        };
+        let fix = if cfg!(any(target_os = "macos", windows)) { " - fix: cys daemon install" } else { "" };
+        let line = format!("cysd starts without {service}: it will not come back by itself after a crash or a logout{fix}");
+        return vec![BootstrapStep::Line(line), BootstrapStep::DirectStart, BootstrapStep::WaitBase];
+    }
+    let first = match task {
+        BaseTaskState::Missing => Some(BootstrapStep::Register),
+        BaseTaskState::Stale => Some(BootstrapStep::Repair),
+        BaseTaskState::Present => None,
+    };
+    first.into_iter().chain([BootstrapStep::Run, BootstrapStep::WaitBase]).collect()
+}
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 #[path = "cli_path_bridge/tests.rs"]

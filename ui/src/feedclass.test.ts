@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import {
   classifyPendingFeed,
+  isNoticeFeedKind,
   CYCLE_VERIFY_NOTE,
   CYCLE_VERIFY_DISMISS_TITLE,
   feedCreatedToastTitle,
@@ -114,4 +115,13 @@ describe("feedCreatedToastTitle — 정보성 알림 vs 승인 요청", () => {
     expect(branch).toContain("feedCreatedToastTitle(payload.kind)");
     expect(branch).not.toContain('"📥 승인 요청"');
   });
+});
+
+test("A6946 permission notice is answered on the seat only when daemon-issued", () => {
+  const kind = "permission-notice";
+  expect(classifyPendingFeed({ kind, request_id: "r", daemon_issued: true })).toBe("daemon-detected");
+  expect(classifyPendingFeed({ kind, request_id: "daemon-7" })).toBe("daemon-detected");
+  expect(classifyPendingFeed({ kind, request_id: "daemon-7", daemon_issued: false })).toBe("standard");
+  expect(classifyPendingFeed({ kind, request_id: "r" })).toBe("standard");
+  expect(isNoticeFeedKind(kind)).toBe(false);
 });

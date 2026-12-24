@@ -8,7 +8,8 @@
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 // ── 자료구조 ────────────────────────────────────────────────────────────────
 
@@ -455,17 +456,159 @@ fn records_path() -> PathBuf {
     store_root().join(".cys").join("approvals.json")
 }
 
-/// 우선순위: ① env override(B64, 로깅 금지) → ② 0600 파일 → ③ 생성·0600 저장.
-/// 파일 쓰기 실패해도 in-memory secret 반환(세션 한정 — 재시작 시 재생성).
-pub fn signing_secret() -> Option<Vec<u8>> {
-    // ① env override(B64) — 로깅·이벤트 payload에 절대 미포함.
-    if let Ok(b64) = std::env::var(ENV_SECRET_B64) {
-        if let Some(d) = b64_decode(&b64) {
-            if !d.is_empty() {
-                return Some(d);
+// ── CEO A5990 B: whose key it is, and which rows a daemon signed itself ─────────────
+
+/// Where the key stands in a file (`cys::approval_key`), every program of the user could write himself a valid row. There a row counts only when a daemon of this user wrote
+/// down here that it signed it: one line per row, the sha256 of what was signed without the time of the last use. All departments share it, as they share the rows.
+fn signed_path() -> PathBuf {
+    store_root().join(".cys").join("approvals-signed")
+}
+
+/// Stands before the signature of a row nobody signed through a daemon, in memory only: so it is valid nowhere, and the answer can say why.
+const NOT_SIGNED_HERE: &str = "not signed by a daemon: ";
+
+/// The store this daemon keeps the record for, and the pack whose ledger gets the refusals. `None` = the record does not count (the key is in the keychain).
+static RECORD: Mutex<Option<(PathBuf, PathBuf)>> = Mutex::new(None);
+
+fn record_counts() -> Option<PathBuf> {
+    let record = RECORD.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    record.filter(|(root, _)| *root == store_root()).map(|(_, pack)| pack)
+}
+
+fn core(r: &ApprovalRecord) -> String {
+    let mut r = r.clone();
+    r.updated_at = 0.0;
+    cys::pack::sha256_hex(&r.signing_payload())
+}
+
+fn read_signed() -> Result<std::collections::HashSet<String>, String> {
+    match std::fs::read_to_string(signed_path()) {
+        Ok(t) => Ok(t.lines().map(str::to_string).collect()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
+        Err(e) => Err(format!("{}: 읽기 실패: {e}", signed_path().display())),
+    }
+}
+
+fn write_signed(cores: &[String]) -> Result<(), String> {
+    use std::io::Write;
+    let path = signed_path();
+    let text: String = cores.iter().map(|c| format!("{c}\n")).collect();
+    std::fs::create_dir_all(store_root().join(".cys")).map_err(|e| e.to_string())?;
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    set_owner_only(&path);
+    f.write_all(text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn count(pack: &Path, name: &str, outcome: &str, why: &str) {
+    if let Err(e) = cys::refusing_checks::count(pack, cys::refusing_checks::APPROVAL_KEY, name, outcome, "daemon", why) {
+        eprintln!("cysd: the row for {name} could not be written: {e}");
+    }
+}
+
+/// Once per daemon, before the first use of a key: takes the approvals out of the old key file (key in the keychain), or begins the record (key in the file).
+/// `Err` = the key could not be read or a file could not be written; nothing is approved wrongly then, and the next use tries again.
+pub fn start(pack: &Path) -> Result<(), String> {
+    let base = store_root().join(".cys");
+    match cys::approval_key::key(&base) {
+        cys::approval_key::Key::Closed(code) => Err(cys::approval_key::closed_line(code, &base)),
+        cys::approval_key::Key::Kept(key) => take_over(&key, pack),
+        cys::approval_key::Key::InFile => {
+            if base.join(cys::approval_key::SWITCH).exists() {
+                count(pack, "switch", "allowed", &format!("{} is there", base.join(cys::approval_key::SWITCH).display()));
+            }
+            // From here on nothing unrecorded counts, also when the lines below fail.
+            let first = !signed_path().exists();
+            let rows = if first { try_load_records() } else { Ok(Vec::new()) };
+            *RECORD.lock().unwrap_or_else(|e| e.into_inner()) = Some((store_root(), pack.to_path_buf()));
+            if first {
+                let rows = rows?;
+                let key = if rows.is_empty() { None } else { file_secret() };
+                let valid: Vec<String> = rows.iter().filter(|r| key.as_ref().is_some_and(|k| r.has_valid_signature(k))).map(core).collect();
+                write_signed(&valid)?;
+                count(pack, "record begins", "allowed", &format!("{} approvals that were valid before", valid.len()));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// The approvals that are valid under the key of the old file are signed with the new key; then that file is emptied and never counts again.
+fn take_over(key: &[u8], pack: &Path) -> Result<(), String> {
+    let old_path = secret_path();
+    let old = match std::fs::read(&old_path) {
+        Ok(d) => d,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(format!("{}: 읽기 실패: {e}", old_path.display())),
+    };
+    if cys::approval_key::taken_over() {
+        if !old.is_empty() {
+            count(pack, "old key file", "refused", "a key stands in the old file again; it counts for nothing");
+        }
+        return Ok(());
+    }
+    if !old.is_empty() {
+        let taken = sign_again(&old, key)?;
+        std::fs::write(&old_path, b"").map_err(|e| format!("{}: {e}", old_path.display()))?;
+        count(pack, "key taken over", "allowed", &format!("{taken} approvals signed with the key in the keychain; the old file is empty"));
+    }
+    cys::approval_key::set_taken_over().map_err(|code| cys::approval_key::closed_line(code, &store_root().join(".cys")))
+}
+
+/// Only what is valid under the old key gets the new signature; every other row stays as it is.
+fn sign_again(old: &[u8], key: &[u8]) -> Result<usize, String> {
+    let (taken, saved) = mutate_records(|rows| rows.iter_mut().filter(|r| r.has_valid_signature(old)).map(|r| r.sign(key)).count());
+    saved?;
+    Ok(taken.unwrap_or(0))
+}
+
+/// [`start`], until it went through. Tests call `start` themselves: they must never touch the store of the user.
+pub fn started() {
+    #[cfg(not(test))]
+    {
+        static DONE: Mutex<bool> = Mutex::new(false);
+        static SAID: std::sync::Once = std::sync::Once::new();
+        let mut done = DONE.lock().unwrap_or_else(|e| e.into_inner());
+        if !*done && env_secret().is_none() {
+            match start(&cys::pack::pack_dir()) {
+                Ok(()) => *done = true,
+                Err(e) => SAID.call_once(|| {
+                    eprintln!("cysd: {e}");
+                    count(&cys::pack::pack_dir(), "key closed", "refused", &e);
+                }),
             }
         }
     }
+}
+
+/// Why there is no key right now.
+pub fn no_key_line() -> String {
+    let base = store_root().join(".cys");
+    match cys::approval_key::key(&base) {
+        cys::approval_key::Key::Closed(code) => cys::approval_key::closed_line(code, &base),
+        _ => format!("승인 열쇠를 읽을 수 없습니다: {}", secret_path().display()),
+    }
+}
+
+/// env override(B64) — 로깅·이벤트 payload에 절대 미포함.
+fn env_secret() -> Option<Vec<u8>> {
+    std::env::var(ENV_SECRET_B64).ok().and_then(|b64| b64_decode(&b64)).filter(|d| !d.is_empty())
+}
+
+/// 우선순위: ① env override(B64, 로깅 금지) → ② 키체인(`cys::approval_key` · 서명된 맥 데몬) → ③ 0600 파일 → ④ 생성·0600 저장.
+/// 파일 쓰기 실패해도 in-memory secret 반환(세션 한정 — 재시작 시 재생성).
+pub fn signing_secret() -> Option<Vec<u8>> {
+    if let Some(d) = env_secret() {
+        return Some(d);
+    }
+    started();
+    match cys::approval_key::key(&store_root().join(".cys")) {
+        cys::approval_key::Key::Kept(key) => Some(key),
+        cys::approval_key::Key::Closed(_) => None,
+        cys::approval_key::Key::InFile => file_secret(),
+    }
+}
+
+fn file_secret() -> Option<Vec<u8>> {
     // ② 0600 파일(pack 밖 ~/.cys/ 하위) — Keychain crate 부재라 1차 경로.
     let path = secret_path();
     match std::fs::read(&path) {
@@ -625,7 +768,25 @@ pub fn try_load_records() -> Result<Vec<ApprovalRecord>, String> {
         .filter(|r| !ttl_ids.contains(r.id.as_str()))
         .collect();
     out.extend(ttl);
+    if let Some(pack) = record_counts() {
+        let signed = read_signed()?;
+        for r in out.iter_mut().filter(|r| !signed.contains(&core(r))) {
+            say_not_signed(&pack, &r.id);
+            r.signature.insert_str(0, NOT_SIGNED_HERE);
+        }
+    }
     Ok(out)
+}
+
+/// One row in the ledger per approval and daemon. The id comes from the file: only the letters of an id are written.
+fn say_not_signed(pack: &Path, id: &str) {
+    static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let id: String = id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(60).collect();
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if said.len() < 1000 && !said.contains(&id) {
+        count(pack, &id, "refused", "no daemon wrote down that it signed this approval");
+        said.push(id);
+    }
 }
 
 /// atomic write: tmp 작성·0600 부여 후 rename. 디렉토리 자동 생성.
@@ -633,6 +794,17 @@ fn save_records_to(path: &PathBuf, records: &[&ApprovalRecord]) -> Result<(), St
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
+    // The mark of a row nobody signed here is of this memory only; the row stays in the file as it was.
+    let records: Vec<ApprovalRecord> = records
+        .iter()
+        .map(|r| {
+            let mut r = (*r).clone();
+            if let Some(s) = r.signature.strip_prefix(NOT_SIGNED_HERE) {
+                r.signature = s.to_string();
+            }
+            r
+        })
+        .collect();
     let body = serde_json::to_string_pretty(&serde_json::json!({"records": records}))
         .map_err(|e| e.to_string())?;
     // ★(독립 재유도 · codex major #5 ②) tmp 이름에 **pid** 를 넣어 writer 를 분리한다.
@@ -706,9 +878,19 @@ pub fn mutate_records<R>(
         }
     };
     let before = fingerprint(&records);
+    let known: Vec<String> = if record_counts().is_some() { records.iter().map(core).collect() } else { Vec::new() };
     let out = f(&mut records);
     if before.is_some() && fingerprint(&records) == before {
         return (Some(out), Ok(())); // 변경 없음 = 쓸 이유 없음(경합 반경 0).
+    }
+    if record_counts().is_some() {
+        // What this daemon adds is written down first: a row without its line would be refused, a line without its row is nothing.
+        let new: Vec<String> = records.iter().map(core).filter(|c| !known.contains(c)).collect();
+        if !new.is_empty() {
+            if let Err(e) = write_signed(&new) {
+                return (Some(out), Err(e));
+            }
+        }
     }
     let saved = save_records(&records);
     (Some(out), saved)
@@ -1222,6 +1404,7 @@ pub fn explain_no_match(
     let mut expired: Option<&ApprovalRecord> = None;
     let mut target_opt: Option<&ApprovalRecord> = None;
     let mut other_lane: Option<&ApprovalRecord> = None;
+    let mut not_signed: Option<&ApprovalRecord> = None;
     for r in records {
         if r.command_prefix.is_empty() || toks.len() < r.command_prefix.len() {
             continue;
@@ -1230,6 +1413,9 @@ pub fn explain_no_match(
             continue;
         }
         if !r.has_valid_signature(secret) {
+            if r.signature.starts_with(NOT_SIGNED_HERE) {
+                not_signed = newer(not_signed, r);
+            }
             continue;
         }
         let ours = match (r.lane_value(), ctx) {
@@ -1319,6 +1505,9 @@ pub fn explain_no_match(
         return serde_json::json!({
             "code": "lane_mismatch", "record_id": r.id, "requested_cwd": requested_cwd,
         });
+    }
+    if let Some(r) = not_signed {
+        return serde_json::json!({"code": "not_signed_here", "record_id": r.id, "requested_cwd": requested_cwd});
     }
     serde_json::json!({"code": "no_record", "requested_cwd": requested_cwd})
 }
@@ -2497,4 +2686,100 @@ pub(crate) mod tests {
         );
     }
 
+    // ── CEO A5990 B ───────────────────────────────────────────────────────────
+
+    /// A store of its own with the key in the file, as on Windows, Linux and a build without a maker.
+    fn key_rig(name: &str) -> (PathBuf, PathBuf, StoreRootGuard) {
+        let root = std::env::temp_dir().join(format!("cys-a5990-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".cys")).unwrap();
+        std::fs::write(root.join(".cys/.approval-secret"), SECRET).unwrap();
+        let guard = with_store_root(&root);
+        (root.clone(), root.join("pack"), guard)
+    }
+
+    fn signed_row(id: &str, verb: &str) -> ApprovalRecord {
+        let mut r = rec(&["git", verb], Some("/w"), &[]);
+        r.id = id.into();
+        r.sign(SECRET);
+        r
+    }
+
+    /// What `cys approval check` would say: yes, or the code of the reason.
+    fn asked(command: &str) -> String {
+        let rows = load_records();
+        match best_match(&rows, SECRET, command, Some("/w"), &[]) {
+            Some(_) => "yes".into(),
+            None => explain_no_match(&rows, SECRET, command, Some("/w"), &[], 5.0, false, None)["code"].as_str().unwrap().into(),
+        }
+    }
+
+    #[test]
+    fn a5990_b_a_row_written_by_hand_does_not_count_and_is_written_down() {
+        let (root, pack, _g) = key_rig("hand");
+        save_records(&[signed_row("ap-old", "fetch")]).unwrap();
+        start(&pack).unwrap();
+        assert_eq!(asked("git fetch"), "yes", "an approval from before the update must go on");
+        // What a program of the same user can do: read the key, sign a row, put it into the file.
+        let mut rows = load_records();
+        rows.push(signed_row("ap-hand", "push"));
+        save_records(&rows).unwrap();
+        assert_eq!(asked("git push"), "not_signed_here");
+        assert_eq!(asked("git fetch"), "yes");
+        // The daemon signs one itself: that one counts, also after a use and in every other daemon of the same user.
+        let (ran, saved) = mutate_records(|rows| rows.push(signed_row("ap-own", "pull")));
+        assert!(ran.is_some() && saved.is_ok(), "{saved:?}");
+        let (_, saved) = mutate_records(|rows| {
+            let r = rows.iter_mut().find(|r| r.id == "ap-own").unwrap();
+            r.updated_at = 7.0;
+            r.sign(SECRET);
+        });
+        assert!(saved.is_ok());
+        start(&root.join("another pack")).unwrap();
+        assert_eq!((asked("git pull").as_str(), asked("git push").as_str()), ("yes", "not_signed_here"));
+        // Refused, not deleted, and the mark of the memory is in no file.
+        let text = std::fs::read_to_string(root.join(".cys/approvals.json")).unwrap();
+        assert!(text.contains("ap-hand") && !text.contains(NOT_SIGNED_HERE), "{text}");
+        let ledger = std::fs::read_to_string(cys::refusing_checks::ledger_path(&pack)).unwrap();
+        assert_eq!(ledger.lines().filter(|l| l.contains("ap-hand") && l.contains("refused")).count(), 1, "{ledger}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a5990_b_a_lost_or_broken_record_closes_and_never_opens() {
+        let (root, pack, _g) = key_rig("lost");
+        save_records(&[signed_row("ap-old", "fetch")]).unwrap();
+        start(&pack).unwrap();
+        std::fs::remove_file(signed_path()).unwrap();
+        assert_eq!(asked("git fetch"), "not_signed_here", "without its line no row counts while the daemon runs");
+        std::fs::create_dir(signed_path()).unwrap();
+        assert!(try_load_records().err().unwrap().contains("approvals-signed"));
+        let before = std::fs::read(root.join(".cys/approvals.json")).unwrap();
+        assert!(mutate_records(|rows| rows.clear()).0.is_none(), "nothing runs on a store that could not be read");
+        assert_eq!(std::fs::read(root.join(".cys/approvals.json")).unwrap(), before);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a5990_b_no_key_is_made_where_there_is_nothing_to_take_over() {
+        let (root, pack, _g) = key_rig("new");
+        std::fs::remove_file(secret_path()).unwrap();
+        start(&pack).unwrap();
+        assert!(!secret_path().exists() && std::fs::read(signed_path()).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a5990_b_the_new_key_signs_only_what_the_old_key_had_signed() {
+        let (root, _pack, _g) = key_rig("again");
+        let mut foreign = signed_row("ap-foreign", "push");
+        foreign.sign(b"another key");
+        save_records(&[signed_row("ap-old", "fetch"), foreign.clone()]).unwrap();
+        assert_eq!(sign_again(SECRET, b"the new key"), Ok(1));
+        let rows = load_records();
+        let valid: Vec<&str> = rows.iter().filter(|r| r.has_valid_signature(b"the new key")).map(|r| r.id.as_str()).collect();
+        assert_eq!(valid, ["ap-old"]);
+        assert!(rows.iter().any(|r| r.id == "ap-foreign" && r.signature == foreign.signature), "a row that was not valid stays as it was");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

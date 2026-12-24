@@ -2620,6 +2620,18 @@ mod defect_intake_tests {
         assert_eq!(negatives.len(), 22 + 67 + 26 + 1);
     }
 
+    // A Windows temp name can contain backslashes, spaces or an embedded
+    // 8.3 tilde. Keep the Bash word literal and use the native path for lstat.
+    fn bash_pack_fixture(home: &std::path::Path, pack: &std::path::Path) -> (PackRoots, String) {
+        if cfg!(windows) {
+            let p = "C:/test-home/.cys/pack";
+            (PackRoots::new(Some(p), Some("C:/test-home")).on_disk(pack), p.into())
+        } else {
+            let p = pack.to_string_lossy();
+            (PackRoots::new(Some(&p), Some(&home.to_string_lossy())), p.into_owned())
+        }
+    }
+
     /// RULINGS CC2 — the named script must be a REAL file of this lane's pack when the call is
     /// classified: one `lstat` (a regular file — not a link, not a directory). A mistyped name through an
     /// interpreter, a link as the script and a script deleted since get no identity: not counted as a
@@ -2634,8 +2646,12 @@ mod defect_intake_tests {
             std::fs::write(&f, b"#\n").unwrap();
         }
         std::fs::create_dir_all(pack.join("bin/dir.py")).unwrap();
-        let roots = PackRoots::new(Some(&pack.to_string_lossy()), Some(&home.to_string_lossy()));
-        let p = pack.to_string_lossy().to_string();
+        let (roots, p) = bash_pack_fixture(&home, &pack);
+        let drive = PackRoots::new(Some("C:/test-home/.cys/pack"), Some("C:/test-home")).on_disk(&pack);
+        for prefix in ["C:/test-home", "/c/test-home"] {
+            let cmd = bash(&format!("python3 {prefix}/.cys/pack/bin/javis_x.py check"));
+            assert_eq!(pack_call(&cmd, &drive), one("bin/javis_x.py", Some("check")));
+        }
         // existing regular files: unchanged
         let x = bash("python3 ~/.cys/pack/bin/javis_x.py check");
         assert_eq!(pack_call(&x, &roots), one("bin/javis_x.py", Some("check")));
@@ -2689,8 +2705,7 @@ mod defect_intake_tests {
             std::fs::create_dir_all(f.parent().unwrap()).unwrap();
             std::fs::write(&f, b"#\n").unwrap();
         }
-        let roots = PackRoots::new(Some(&pack.to_string_lossy()), Some(&home.to_string_lossy()));
-        let p = pack.to_string_lossy().to_string();
+        let (roots, p) = bash_pack_fixture(&home, &pack);
         let negatives = [
             // the verdict's two sequences, verbatim
             format!("python3 {p}/bin/javis_task.py/"),
@@ -4167,23 +4182,27 @@ mod defect_intake_tests {
     }
 
     /// H-04-N1-01 (design §6-4 "큐 상한 100은 올리지 않는다" · TESTPLAN_RULINGS Part 3 OQ-H-04 · RULINGS HN3): the cap
-    /// 100 at EACH of its six sites, one assertion per site — the `contains` check above stays green when one site is
+    /// 100 at EACH of its seven sites (six until row 78 added tell_withheld_sender), one assertion per site — the `contains` check above stays green when one site is
     /// raised while another keeps the literal. A site is named by the enqueue it guards (its producer call, unique in its
     /// file); the cap is the last `q.len() >= N` before it, in the same critical section (no other lock or enqueue in
-    /// between). The census: the grep of `q.len() >= ` over the two files returns exactly these six sites (at the tag
+    /// between). The census: the grep of `q.len() >= ` over the two files returns exactly these sites (the first six at the tag
     /// 31f87878: governance.rs 2610 · 13056 · 13382, handlers.rs 4142 · 7183 · 8025; at d00f4075: governance.rs 2610 ·
     /// 13058 · 13384, handlers.rs 4160 · 7211 · 8054). This file holds neither, so its own text cannot satisfy a needle.
     #[test]
     fn queue_cap_100_at_each_of_its_six_sites() {
-        let governance = include_str!("governance.rs");
-        let handlers = include_str!("handlers.rs");
-        let sites: [(&str, &str, &str); 6] = [
-            ("governance.rs enqueue_master_wakeup (approval wake)", governance, "daemon.next_queue_entry(text.to_string(), None, \"governance-approval\")"),
-            ("governance.rs queue_expiry_pass (expired-entry notice)", governance, "daemon.next_queue_entry(text, None, QUEUE_NOTICE_ORIGIN)"),
-            ("governance.rs revive_queue_entry", governance, "return Err(QueueOpDenied::QueueFull);"),
-            ("handlers.rs enqueue_bound_body (send)", handlers, "daemon.next_queue_entry(body.text.clone(), entry_from, \"send\")"),
-            ("handlers.rs dispatch_method send --queued / converted send", handlers, "daemon.next_queue_entry(text.clone(), entry_from, \"send\")"),
-            ("handlers.rs dispatch_method send-key --queued", handlers, "daemon.next_queue_entry(String::new(), entry_from, \"send-key\")"),
+        // One slot-aware enqueue spans several lines. The cap and its producer
+        // still have to be in the same critical section.
+        let compact = |source: &str| source.split_whitespace().collect::<Vec<_>>().join(" ");
+        let governance = compact(include_str!("governance.rs"));
+        let handlers = compact(include_str!("handlers.rs"));
+        let sites: [(&str, &str, &str); 7] = [
+            ("governance.rs enqueue_master_wakeup (approval wake)", &governance, "daemon.try_next_surface_queue_entry(&s, text.to_string(), None, \"governance-approval\", None)"),
+            ("governance.rs enqueue_queue_notice (expired-entry notice, waiting-role notice)", &governance, "daemon.try_next_surface_queue_entry(to, text, None, QUEUE_NOTICE_ORIGIN, None)"),
+            ("governance.rs revive_queue_entry", &governance, "return Err(QueueOpDenied::QueueFull);"),
+            ("governance.rs tell_withheld_sender (row 78)", &governance, "daemon.try_next_surface_queue_entry(&sender, text, None, QUEUE_NOTICE_ORIGIN, None)"),
+            ("handlers.rs enqueue_bound_body (send)", &handlers, "daemon.try_next_surface_queue_entry(surface, body.text.clone(), entry_from, \"send\", None)"),
+            ("handlers.rs dispatch_method send --queued / converted send", &handlers, "daemon.try_next_surface_queue_entry(&surface, text.clone(), entry_from, \"send\", None)"),
+            ("handlers.rs dispatch_method send-key --queued", &handlers, "daemon.try_next_surface_queue_entry(&surface, String::new(), entry_from, \"send-key\", None)"),
         ];
         let probe = "q.len() >= ";
         for (site, src, guarded) in sites {
@@ -4192,7 +4211,8 @@ mod defect_intake_tests {
             let k = src[..at].rfind(probe).unwrap_or_else(|| panic!("{site}: no queue cap before the enqueue"));
             let between = &src[k..at];
             assert!(
-                between.len() < 1_000 && !between.contains(".lock()") && !between.contains("next_queue_entry("),
+                between.len() < 1_000 && !between.contains(".lock()")
+                    && !between.contains("next_queue_entry(") && !between.contains("next_surface_queue_entry("),
                 "{site}: the nearest cap is not the one guarding this enqueue:\n{between}"
             );
             let value: String = between[probe.len()..].chars().take_while(|c| c.is_ascii_digit()).collect();
@@ -4200,8 +4220,8 @@ mod defect_intake_tests {
         }
         assert_eq!(
             (governance.matches(probe).count(), handlers.matches(probe).count()),
-            (3, 3),
-            "the queue-cap sites changed in number — the census of H-04-N1-01 is six (governance ×3, handlers ×3)"
+            (4, 3),
+            "the queue-cap sites changed in number — the census of H-04-N1-01 is seven (governance ×4, handlers ×3)"
         );
     }
 

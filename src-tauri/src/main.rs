@@ -13,6 +13,12 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWrite
 
 // ★S1 수정2: 걷어낸 기능이 사용자 홈에 남긴 폴더의 정리(그 폴더 하나 · 정확한 경로). 계약은 모듈 머리말.
 mod retired_feedback;
+mod init_pack_words;
+mod p12rest;
+#[cfg(target_os = "macos")]
+mod dept_recovery;
+#[cfg(all(test, target_os = "macos"))]
+mod dept_recovery_tests;
 
 type Stream = Box<dyn AsyncReadWrite>;
 trait AsyncReadWrite: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -34,6 +40,8 @@ fn sock_slug(socket: &std::path::Path) -> String {
 /// 기본 소켓 — env(CYS_SOCKET) 누수 방지를 위해 명시적 기본 경로를 쓴다(멀티마스터 F3:
 /// 앱이 CYS_SOCKET 걸린 셸에서 런칭돼도 단일 데몬 사용자 하위호환이 깨지지 않게).
 fn default_socket() -> std::path::PathBuf {
+    #[cfg(all(test, target_os = "macos"))]
+    if let Some(root) = dept_recovery_tests::rig_root() { return root.join("hq"); }
     cys::socket_path()
 }
 /// UI workspace의 socket(Option) → 실제 경로. None = 기본 데몬(하위호환의 단일 결정요인).
@@ -623,7 +631,7 @@ async fn send_input(
 /// Thin `Host` over the daemon for `cys::autostart_run::run` (all decisions and tests live there). Runs on a blocking
 /// thread (settings merge, profile syntax check); never fails the caller - every problem is a line in `lines`.
 /// The line is typed DIRECTLY (`queued:false`) through `surface.send_text_to_idle_shell` (FIX1: shell-foreground proof at
-/// write time; never on Windows): a queued line could be typed hours later. `human:false` keeps the daemon's
+/// write time; Windows: no living child of the shell): a queued line could be typed hours later. `human:false` keeps the daemon's
 /// typing guard on, and the daemon's draft gate refuses when the input line already holds unsent bytes.
 struct AutostartHost {
     sock: std::path::PathBuf,
@@ -1190,6 +1198,7 @@ fn spawn_seal_selfdiag(handle: tauri::AppHandle) {
         else {
             return;
         };
+        mac_update::confirmed_launch(&handle, &bundle);
         let marker = seal_selfdiag_marker();
         if seal_selfdiag_skips(std::fs::read_to_string(&marker).ok().as_deref()) {
             return;
@@ -2474,19 +2483,34 @@ fn path_shadow_note(
     }
 }
 
-#[cfg(target_os = "macos")]
-fn managed_cli_bridge() -> Result<Option<(cys::cli_path_bridge::installer::Installer, std::path::PathBuf)>, String> {
-    use cys::cli_path_bridge::installer::{protected_install_record_present, Installer};
-    let home = cys::home_dir();
-    let path = match Installer::managed_user_command(&home).map_err(|error| error.to_string())? {
-        Some(path) => path,
-        None if protected_install_record_present().map_err(|error| error.to_string())?
-            && std::fs::symlink_metadata("/usr/local/bin/cys").is_ok() => "/usr/local/bin/cys".into(),
-        None => return Ok(None),
-    };
-    let executable = std::env::current_exe().map_err(|error| error.to_string())?.with_file_name("cys");
-    let installer = Installer::user(&home, &executable).map_err(|error| error.to_string())?;
-    Ok(Some((installer, path)))
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn managed_cli_bridge() -> Result<
+    Option<(impl Fn() -> std::io::Result<String>, std::path::PathBuf)>,
+    String,
+> {
+    #[cfg(target_os = "macos")]
+    {
+        use cys::cli_path_bridge::installer::{protected_install_record_present, Installer};
+        let home = cys::home_dir();
+        let path = match Installer::managed_user_command(&home).map_err(|error| error.to_string())? {
+            Some(path) => path,
+            None if protected_install_record_present().map_err(|error| error.to_string())?
+                && std::fs::symlink_metadata("/usr/local/bin/cys").is_ok() =>
+            {
+                "/usr/local/bin/cys".into()
+            }
+            None => return Ok(None),
+        };
+        let executable = std::env::current_exe()
+            .map_err(|error| error.to_string())?
+            .with_file_name("cys");
+        let installer = Installer::user(&home, &executable).map_err(|error| error.to_string())?;
+        Ok(Some((move || installer.undo_message(), path)))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(None::<(fn() -> std::io::Result<String>, std::path::PathBuf)>)
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -3145,8 +3169,8 @@ async fn uninstall_cli_from_path() -> Result<UninstallCliReport, String> {
     }
     #[cfg(target_os = "macos")]
     {
-        if let Some((installer, path)) = managed_cli_bridge()? {
-            let message = installer.undo_message().map_err(|error| error.to_string())?;
+        if let Some((undo_message, path)) = managed_cli_bridge()? {
+            let message = undo_message().map_err(|error| error.to_string())?;
             return Ok(UninstallCliReport {
                 ok: true,
                 removed: if std::fs::symlink_metadata(&path).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) {
@@ -4037,7 +4061,7 @@ fn gui_onboard_notices(
 static ONBOARD_NOTICES: Mutex<Vec<(&'static str, String)>> = Mutex::new(Vec::new());
 
 #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
-fn push_onboard_notice(app: &AppHandle, kind: &'static str, message: String) {
+fn push_onboard_notice(app: &impl init_pack_words::StartWindow, kind: &'static str, message: String) {
     if let Ok(mut v) = ONBOARD_NOTICES.lock() {
         v.retain(|(k, _)| *k != kind);
         v.push((kind, message.clone()));
@@ -4106,13 +4130,22 @@ fn maybe_push_devtools_notice(handle: &AppHandle) {
     let _ = std::fs::write(&marker, "shown");
 }
 
-/// 프런트 pull — 이번 기동에 쌓인 온보딩 안내(없으면 빈 목록).
+/// 프런트 pull — 이번 기동에 쌓인 온보딩 안내(없으면 빈 목록). 읽기만 한다: 실패한 업데이트는 창이 띄운 뒤에 빠진다(아래 명령).
 #[tauri::command]
 fn onboard_notices() -> Vec<Value> {
     ONBOARD_NOTICES
         .lock()
         .map(|v| v.iter().map(|(k, m)| json!({"kind": k, "message": m})).collect())
         .unwrap_or_default()
+}
+
+/// A6682: the window has put the notice of a failed update up. Until then the app keeps it: an answer to a fetch can be lost
+/// when the window reloads.
+#[tauri::command]
+fn onboard_notice_shown(message: String) {
+    if let Ok(mut v) = ONBOARD_NOTICES.lock() {
+        init_pack_words::shown(&mut v, &message);
+    }
 }
 
 /// ★(0.14.41 · U14) macOS 폴더 접근 경고 저장소 — 온보딩 안내(ONBOARD_NOTICES)와 **같은 기제**를
@@ -4351,6 +4384,16 @@ fn decide_pending_update(
     }
 }
 
+/// A6682: the update stays unfinished and the seats stay back. The notice is kept first and then sent, so it is seen as well
+/// when the window does not listen yet.
+fn tell_update_withheld(app: &impl init_pack_words::StartWindow, said: Option<String>) {
+    push_onboard_notice(
+        app,
+        init_pack_words::UPDATE_FAILED,
+        init_pack_words::above(said, "새 팩 반영(init-pack) 실패 — 새 팩은 반영되지 않았습니다.\n· 노드(좌석) 복원을 의도적으로 보류했습니다: 새 바이너리와 맞지 않을 수 있는 디렉티브로 노드가 조용히 각성하는 것을 막기 위함입니다.\n· 팩이 지금 어떤 상태인지는 이 알림이 판정하지 않습니다. 읽기 전용으로 확인하십시오:\n\x20    python3 \"$CYS_PACK_DIR/bin/javis_preflight.py\" --safe\n\x20    cys pack-plan   (쓰기 0 · 업데이트가 무엇을 할지 미리보기)\n· 다음 재시작에 자동으로 다시 시도합니다(마커·스탬프를 보존했습니다)."),
+    );
+}
+
 /// 업데이트(인앱 재시작 OR 홈페이지 수동설치로 인한 버전변경)이면 두 가지를 한다:
 ///  ① 새 기능 배포 — 새 cys 바이너리에 embed된 팩(pack.rs include_str! + build.rs PACK_SKILLS)을
 ///     `cys init-pack --no-install-hook`으로 ~/.cys/pack에 반영한다. --no-install-hook: hook 등록은
@@ -4391,10 +4434,15 @@ fn maybe_apply_pending_update(app: &AppHandle) {
     // ★W3(2026-08-29): 봉인 조립점 경유 — 업데이트 적용 창에서 소켓이 죽어 있으면 그 순간의
     //   디스크 바이트(반추출 가능)가 라이벌 cysd 로 autostart 되는 경로를 봉쇄한다.
     let mut init_cmd = sealed_sidecar_cys(&["init-pack", "--no-install-hook"]);
+    // A6682: the whole output goes to this file and is read from there; the verdict below stays the exit code alone.
+    let init_log = cys::home_dir().join(".cys/state/init-pack.log");
+    let log = init_pack_words::log_to(&mut init_cmd, &init_log);
     let pack_ok = init_cmd
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
+    let output = log.map(init_pack_words::Log::keep).unwrap_or_default();
+    let said = init_pack_words::words(&String::from_utf8_lossy(&output), pack_ok);
     if !pack_ok {
         // 실패 — 마커·스탬프를 보존(다음 재시작에 재시도)하고 노드 복원을 보류한다. 구 디렉티브로
         // 조용히 각성하는 것을 막고 사용자에게 알린다.
@@ -4404,42 +4452,74 @@ fn maybe_apply_pending_update(app: &AppHandle) {
         //   세대 증인(generation witness)은 이 판에 없다(이관: D5H-20261027-P3-RESTORE-WITNESS).
         //   바뀌는 것은 **문면뿐**이다.
         // ★문면 규칙(reviewer1 r3 m1): ⛔"잃은 것 없음 / 이전 팩 그대로"를 **단정하지 않는다**.
-        //   위 호출은 `.status()` 로 **종료코드만** 받는다 — init-pack 의 stderr 도, 교체가 어디서
-        //   멈췄는지도, 디스크에 어느 세대가 남았는지도 이 자리에서는 **알 수 없다**. 아는 것만 적는다:
+        //   위 판정은 **종료코드만** 본다 — 교체가 어디서 멈췄는지도, 디스크에 어느 세대가 남았는지도
+        //   이 자리에서는 **알 수 없다**. init-pack 이 스스로 한 말은 맨 앞에 그대로 싣고(A6682), 아는 것만 적는다:
         //   ①새 팩이 반영되지 않았다 ②좌석 복원을 **의도적으로** 보류했고 그 이유 ③팩의 현재 상태는
         //   여기서 판정하지 않는다(읽기 전용 점검 명령을 안내) ④다음 재시작에 자동 재시도한다.
-        let _ = app.emit(
-            "update-error",
-            "새 팩 반영(init-pack) 실패 — 새 팩은 반영되지 않았습니다.\n· 노드(좌석) 복원을 의도적으로 보류했습니다: 새 바이너리와 맞지 않을 수 있는 디렉티브로 노드가 조용히 각성하는 것을 막기 위함입니다.\n· 팩이 지금 어떤 상태인지는 이 알림이 판정하지 않습니다. 읽기 전용으로 확인하십시오:\n\x20    python3 \"$CYS_PACK_DIR/bin/javis_preflight.py\" --safe\n\x20    cys pack-plan   (쓰기 0 · 업데이트가 무엇을 할지 미리보기)\n· 다음 재시작에 자동으로 다시 시도합니다(마커·스탬프를 보존했습니다).",
-        );
+        // ★A6682: 창이 듣기 전에 실패해도 보이도록 온보딩 안내와 같은 저장소에 쌓고 emit 한다(맨 emit 은 그때 유실됐다).
+        tell_update_withheld(app, said);
         return;
     }
     // 성공 후에만 마커 제거 + 스탬프 전진 + 조직 복원. (마커 없는 버전변경 경로면 remove_file은 no-op.)
     let _ = std::fs::remove_file(&marker);
     let _ = std::fs::write(&stamp_path, current);
+    if let Some(said) = said {
+        push_onboard_notice(app, "rules-filled", said);
+    }
     spawn_org_restore(app.clone());
 }
 
-/// (T2) `cys restore --include-master`를 사이드카로 1회 실행한다. socket=Some이면 그 부서 소켓
-/// 대상(CYS_SOCKET), None이면 기본(본부) 소켓. CYS_NO_AUTOSTART=1로 죽은 소켓에 빈 cysd가
-/// autostart되는 것을 막는다(살아있는 대상에만 호출하므로 평시 무영향인 심층방어). 반환=성공 여부.
-async fn run_sidecar_restore(socket: Option<std::path::PathBuf>) -> bool {
-    run_sidecar_restore_using(socket, resolve_sidecar(if cfg!(windows) { "cys.exe" } else { "cys" })).await
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RestoreAttempt {
+    CommandCompleted,
+    Failed,
+    Unverified,
+}
+
+impl RestoreAttempt {
+    fn from_exit(code: Option<i32>) -> Self {
+        match code {
+            Some(0) => Self::CommandCompleted,
+            // cys restore's exit contract distinguishes an unknown write (91) from failure.
+            Some(91) | None => Self::Unverified,
+            Some(_) => Self::Failed,
+        }
+    }
+
+    fn event_value(self) -> &'static str {
+        match self {
+            Self::CommandCompleted => "command-completed",
+            Self::Failed => "failed",
+            Self::Unverified => "unverified",
+        }
+    }
+}
+
+/// Run the same restore command while retaining its result for the organization progress event.
+async fn run_sidecar_restore(socket: Option<std::path::PathBuf>) -> RestoreAttempt {
+    restore_sidecar_attempt(socket, resolve_sidecar(if cfg!(windows) { "cys.exe" } else { "cys" })).await
 }
 
 async fn run_sidecar_restore_using(socket: Option<std::path::PathBuf>, cys: std::path::PathBuf) -> bool {
+    restore_sidecar_attempt(socket, cys).await == RestoreAttempt::CommandCompleted
+}
+
+async fn restore_sidecar_attempt(socket: Option<std::path::PathBuf>, cys: std::path::PathBuf) -> RestoreAttempt {
+    let sock = socket.unwrap_or_else(default_socket); // 0156-WIN5 S1b: always named, else `cys` may refuse on Windows (cys::EXIT_NO_LANE)
     tokio::task::spawn_blocking(move || {
         let mut cmd = std::process::Command::new(cys);
         cmd.arg("restore").arg("--include-master");
+        cmd.env("CYS_RESTORE_AUTO", "1"); // A5816: started by the app, not typed by a person (cys::gone_for_a_day)
         cmd.env("CYS_NO_AUTOSTART", "1"); // 죽은 소켓에 빈 데몬 autostart 금지(사이드카 CLI 가드)
-        if let Some(sock) = socket {
-            cmd.env(cys::ENV_SOCKET, sock);
-        }
+        cmd.env(cys::ENV_SOCKET, sock);
         no_console(&mut cmd);
-        cmd.status().map(|s| s.success()).unwrap_or(false)
+        let Ok(mut child) = cmd.spawn() else {
+            return RestoreAttempt::Failed;
+        };
+        RestoreAttempt::from_exit(child.wait().ok().and_then(|status| status.code()))
     })
     .await
-    .unwrap_or(false)
+    .unwrap_or(RestoreAttempt::Unverified)
 }
 
 /// ★TCC 처방(오너 2026-07-15 — EPERM 실사고 구조 수리): 서명이 바뀌는 업그레이드마다 macOS가
@@ -4469,6 +4549,104 @@ fn nudge_folder_permissions(app: &AppHandle) {
     });
 }
 
+const RESTORE_OUTCOME_CAP: usize = 8;
+
+#[derive(Default)]
+struct RestoreOverflow {
+    through: String,
+    omitted: u64,
+    failed: u64,
+}
+
+impl RestoreOverflow {
+    fn id(&self) -> String {
+        format!("overflow:{}", self.through)
+    }
+
+    fn include(&mut self, outcome: &Value) {
+        self.through = outcome["attempt_id"].as_str().unwrap_or_default().to_owned();
+        self.omitted += 1;
+        if outcome["phase"] == "error"
+            || outcome["hq_result"] == "failed"
+            || outcome["fail"].as_u64().is_some_and(|count| count > 0)
+        {
+            self.failed += 1;
+        }
+    }
+
+    fn event(&self) -> Value {
+        json!({
+            "phase": "overflow",
+            "attempt_id": self.id(),
+            "omitted": self.omitted,
+            "omitted_failures": self.failed,
+        })
+    }
+}
+
+#[derive(Default)]
+struct RestoreOutcomes {
+    next_id: u64,
+    pending: Vec<Value>,
+    overflow: Option<RestoreOverflow>,
+}
+
+impl RestoreOutcomes {
+    fn retain(&mut self, mut payload: Value) -> Value {
+        self.next_id += 1;
+        payload["attempt_id"] = json!(self.next_id.to_string());
+        if self.pending.len() == RESTORE_OUTCOME_CAP {
+            let oldest = self.pending.remove(0);
+            self.overflow.get_or_insert_with(RestoreOverflow::default).include(&oldest);
+        }
+        self.pending.push(payload.clone());
+        payload
+    }
+
+    fn replay(&self) -> Vec<Value> {
+        self.overflow.iter().map(RestoreOverflow::event)
+            .chain(self.pending.iter().cloned())
+            .collect()
+    }
+
+    fn ack(&mut self, attempt_id: &str) {
+        self.pending.retain(|payload| payload["attempt_id"].as_str() != Some(attempt_id));
+        // A reply for a previous summary cannot remove later evictions.
+        if self.overflow.as_ref().is_some_and(|overflow| overflow.id() == attempt_id) {
+            self.overflow = None;
+        }
+    }
+}
+
+static RESTORE_OUTCOMES: Mutex<RestoreOutcomes> = Mutex::new(RestoreOutcomes {
+    next_id: 0,
+    pending: Vec::new(),
+    overflow: None,
+});
+
+fn restore_outcomes() -> std::sync::MutexGuard<'static, RestoreOutcomes> {
+    RESTORE_OUTCOMES.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+fn publish_restore_outcome(app: &AppHandle, payload: Value) {
+    // Retain the terminal result before emitting so a late subscriber can read it.
+    let payload = restore_outcomes().retain(payload);
+    let _ = app.emit("restore-progress", payload);
+}
+
+#[tauri::command]
+fn replay_pending_restore_outcomes(app: AppHandle) {
+    let outcomes = restore_outcomes().replay();
+    if !outcomes.is_empty() {
+        let _ = app.emit("restore-progress", json!({"phase": "replay", "outcomes": outcomes}));
+    }
+}
+
+#[tauri::command]
+fn ack_restore_outcome(attempt_id: String) {
+    restore_outcomes().ack(&attempt_id);
+}
+
 /// (T2) 업데이트 후 조직 전체 복원 — setup 완료를 막지 않도록 백그라운드 태스크로 순차 실행하며
 /// restore-progress를 emit한다(update-progress emit 스타일 동형). 본부=기본 소켓 사이드카 restore →
 /// list_depts() 순회: 부서 데몬이 살아있으면 사이드카 restore(부서 소켓), 죽었으면 기존 launch 경로
@@ -4482,7 +4660,7 @@ fn spawn_org_restore(app: AppHandle) {
         let _boot_guard = boot_guard;
         let _ = app.emit("restore-progress", json!({"phase": "start"}));
         // 본부(기본 소켓) — setup의 ensure_daemon으로 이미 가동 확정.
-        let hq_ok = run_sidecar_restore(None).await;
+        let hq_result = run_sidecar_restore(None).await;
         // ★WP-3 리바이버 게이트: base 데몬 dept 묘비 — 삭제-의도 부서는 재기동에서 제외(+생존 시 reap).
         //
         // ★fail-closed 전환(2026-09-17 · v0.14.37 성찰 3회). 종전 주석은 "RPC 실패=빈 집합(보수적
@@ -4513,7 +4691,7 @@ fn spawn_org_restore(app: AppHandle) {
         }
         let tombs = tombs.unwrap_or_default();
         // 부서 순회 — 등록 부서(depts.json)만 대상(유령 부서 재-launch 차단).
-        let mut ok = 0usize;
+        let mut unverified = 0usize;
         let mut fail = 0usize;
         // ★D5-b(2026-09-17 4라운드): 레지스트리 판독 실패(cp949·손상 JSON — C2 정책으로 Err)는 종전 `if let Ok` 로
         // 부서 0개를 **무음** 순회했다. 데이터 손실은 없으나 '왜 부서가 하나도 복원되지 않았는지'가 어디에도 남지
@@ -4588,33 +4766,34 @@ fn spawn_org_restore(app: AppHandle) {
                         );
                         continue;
                     }
-                    let dept_ok = if alive {
+                    let attempt = if alive {
                         run_sidecar_restore(Some(sock.clone())).await
+                    } else if launch_dept_daemon(app.clone(), name.clone(), None).await.is_ok() {
+                        // Daemon identification is available before cold-boot seat restore completes.
+                        RestoreAttempt::Unverified
                     } else {
-                        // 죽은 부서 → 기존 launch 경로 재사용(콜드부트 auto-restore가 노드 부활).
-                        launch_dept_daemon(app.clone(), name.clone()).await.is_ok()
+                        RestoreAttempt::Failed
                     };
-                    if dept_ok {
-                        ok += 1;
-                    } else {
-                        fail += 1;
+                    match attempt {
+                        RestoreAttempt::Failed => fail += 1,
+                        RestoreAttempt::CommandCompleted | RestoreAttempt::Unverified => unverified += 1,
                     }
                 }
             }
         }
-        if !hq_ok && ok == 0 && fail == 0 {
+        if hq_result == RestoreAttempt::Failed && unverified == 0 && fail == 0 {
             // 본부 복원조차 못 돌고 부서도 없음 = 복원 경로 자체 실패 → 가시화(UI health 토스트).
-            let _ = app.emit(
-                "restore-progress",
+            publish_restore_outcome(
+                &app,
                 json!({"phase": "error", "detail": "본부 노드 복원 실행 실패"}),
             );
             return;
         }
-        // hq_ok를 done에 실어 부서가 있을 때도 본부(HQ) 복원 실패가 묻히지 않게 한다(침묵 실패 차단 —
-        // 이 작업의 목적). error 페이즈는 '본부 실패 + 부서 없음' 전면 실패만 담당(위).
-        let _ = app.emit(
-            "restore-progress",
-            json!({"phase": "done", "hq_ok": hq_ok, "ok": ok, "fail": fail}),
+        // This event reports attempts. A command exit or daemon startup never establishes
+        // a department's restored seats.
+        publish_restore_outcome(
+            &app,
+            json!({"phase": "done", "hq_result": hq_result.event_value(), "fail": fail, "unverified": unverified}),
         );
     });
 }
@@ -5108,24 +5287,99 @@ fn feed_reply_socket_allowed_with(
     }
 }
 
-/// 부서 등록부(depts.json)의 소켓 목록 — `(이름, 소켓 경로, 표시명)`. 소켓이 비어 있는 등재는 canonical 경로로 채워져 있다(list_depts).
-fn registered_dept_sockets() -> Vec<(String, std::path::PathBuf, Option<String>)> {
-    let mut out = Vec::new();
-    if let Ok(reg) = list_depts() {
-        if let Some(depts) = reg.get("depts").and_then(|d| d.as_object()) {
-            for (name, meta) in depts {
-                let sock = meta
-                    .get("socket")
-                    .and_then(|s| s.as_str())
-                    .map(std::path::PathBuf::from)
-                    .unwrap_or_else(|| dept_socket_path(name));
-                let display = meta.get("display_name").and_then(|d| d.as_str()).map(|s| s.to_string());
-                out.push((name.clone(), sock, display));
+type ApprovalDept = (String, std::path::PathBuf, Option<String>);
+
+// The approval view distinguishes a known empty roster from any failed or malformed read.
+// Other list_depts consumers intentionally keep their existing startup semantics.
+fn read_approval_registry(path: &std::path::Path) -> Result<Vec<ApprovalDept>, String> {
+    let mut registry = read_json_or_empty("depts.json", path, Value::Null)?;
+    let valid = registry.get("depts").and_then(Value::as_object).is_some_and(|depts| {
+        depts.iter().all(|(name, row)| !name.is_empty() && row.is_object() &&
+            row.get("socket").is_none_or(|value| value.is_string() || value.is_null()))
+    });
+    if !valid {
+        return Err("department registry unavailable".into());
+    }
+    fill_canonical_dept_sockets(&mut registry);
+    let depts = registry["depts"].as_object().ok_or("department registry unavailable")?;
+    let mut out = depts.iter().map(|(name, row)| {
+        let socket = row["socket"].as_str().map(std::path::PathBuf::from).ok_or("department socket unavailable")?;
+        let label = row["display_name"].as_str().map(str::to_owned);
+        Ok((name.clone(), socket, label))
+    }).collect::<Result<Vec<_>, &str>>()?;
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ApprovalSocket { Allowed, NotAllowed, RegistryUnknown }
+
+fn approval_socket_with(
+    sock: &std::path::Path,
+    head: &std::path::Path,
+    registered: Option<&[std::path::PathBuf]>,
+    dir_of: &dyn Fn(&std::path::Path) -> Option<std::path::PathBuf>,
+) -> ApprovalSocket {
+    if sock == head { return ApprovalSocket::Allowed; }
+    let Some(registered) = registered else { return ApprovalSocket::RegistryUnknown; };
+    if feed_reply_socket_allowed_with(sock, head, registered, dir_of) {
+        ApprovalSocket::Allowed
+    } else {
+        ApprovalSocket::NotAllowed
+    }
+}
+
+fn approval_scope_rows(depts: &[ApprovalDept], head: &std::path::Path) -> Vec<Value> {
+    #[cfg(target_os = "macos")]
+    let local = dept_recovery::local_removals(head, &depts_registry_path());
+    let registered: Vec<_> = depts.iter().map(|(_, path, _)| path.clone()).collect();
+    depts.iter().filter(|(_, socket, _)| socket != head).map(|(dept, socket, label)| {
+        let replyable = feed_reply_socket_allowed_with(socket, head, &registered, &|p| canonical_dir(operator_token_dir_for(p)));
+        #[cfg(target_os = "macos")]
+        let replyable = replyable && local.as_ref().is_ok_and(|names| dept_recovery::clear_for(names, dept, socket));
+        let row = json!({"socket": socket.to_string_lossy(), "dept": dept, "display_name": label, "replyable": replyable});
+        #[cfg(target_os = "macos")]
+        let row = {
+            let mut value = row;
+            value["incarnation"] = json!(dept_recovery::socket_stamp(socket));
+            value
+        };
+        row
+    }).collect()
+}
+
+#[tauri::command]
+async fn approval_scope() -> Value {
+    let head = default_socket();
+    #[cfg(target_os = "macos")]
+    let revision = dept_recovery::roster(&depts_registry_path());
+    let registry = read_approval_registry(&depts_registry_path());
+    let lanes = registry.as_ref().map(|depts| approval_scope_rows(depts, &head)).unwrap_or_default();
+    #[cfg(target_os = "macos")]
+    {
+        let mut lanes = lanes;
+        if lanes.iter().any(|row| row["replyable"] == true) {
+            let base = dept_recovery::removals().await;
+            for row in &mut lanes {
+                if !base.as_ref().is_ok_and(|names| dept_recovery::clear_for(names,
+                    row["dept"].as_str().unwrap_or_default(), std::path::Path::new(row["socket"].as_str().unwrap_or_default()))) {
+                    row["replyable"] = json!(false);
+                }
             }
         }
+        let known = registry.is_ok() && revision.is_some() && revision == dept_recovery::roster(&depts_registry_path());
+        return json!({"base_socket":head.to_string_lossy(),"known":known,"revision":revision,"lanes":lanes});
     }
-    out.sort_by(|a, b| a.0.cmp(&b.0));
-    out
+    #[cfg(not(target_os = "macos"))]
+    json!({"base_socket": head.to_string_lossy(), "known": registry.is_ok(), "lanes": lanes})
+}
+
+#[tauri::command]
+async fn review_department_registration(name: String, expected: Option<String>) -> Result<Value, String> {
+    #[cfg(target_os = "macos")]
+    return dept_recovery::review(name, expected).await;
+    #[cfg(not(target_os = "macos"))]
+    { let _ = (name, expected); Err("unavailable".into()) }
 }
 
 /// 파이프 이름의 마지막 요소가 슬러그 허용 글자(영숫자 · `-` · `_`)로만 이루어졌는가(순수).
@@ -5139,9 +5393,17 @@ fn canonical_dir(dir: Option<std::path::PathBuf>) -> Option<std::path::PathBuf> 
     dir?.canonicalize().ok()
 }
 
+fn check_approval_socket(sock: &std::path::Path) -> ApprovalSocket {
+    let head = default_socket();
+    if sock == head { return ApprovalSocket::Allowed; }
+    let registered = read_approval_registry(&depts_registry_path()).ok().map(|depts| {
+        depts.into_iter().map(|(_, path, _)| path).collect::<Vec<_>>()
+    });
+    approval_socket_with(sock, &head, registered.as_deref(), &|p| canonical_dir(operator_token_dir_for(p)))
+}
+
 fn feed_reply_socket_allowed(sock: &std::path::Path) -> bool {
-    let registered: Vec<std::path::PathBuf> = registered_dept_sockets().into_iter().map(|(_, p, _)| p).collect();
-    feed_reply_socket_allowed_with(sock, &default_socket(), &registered, &|p| canonical_dir(operator_token_dir_for(p)))
+    check_approval_socket(sock) == ApprovalSocket::Allowed
 }
 
 /// ★0.14.44 C2 — 본부와 등록된 부서의 승인 Feed 를 한꺼번에 묻는다(소켓당 2초 · 동시 · 응답 없는 부서는 빼지 않고 오류 행으로).
@@ -5153,7 +5415,7 @@ async fn feed_list_all(status: Option<String>) -> Result<Value, String> {
     use std::time::Duration;
     let head = default_socket();
     let mut targets: Vec<(Option<String>, std::path::PathBuf, Option<String>)> = vec![(None, head.clone(), None)];
-    let depts = registered_dept_sockets();
+    let depts = read_approval_registry(&depts_registry_path()).unwrap_or_default();
     let registered: Vec<std::path::PathBuf> = depts.iter().map(|(_, p, _)| p.clone()).collect();
     for (name, sock, display) in depts {
         targets.push((Some(name), sock, display));
@@ -5301,12 +5563,48 @@ async fn trash_delete(
     }
 }
 
+const DEPARTMENT_REMOVED: &str = "department_removed: 삭제한 부서입니다 — 이 요청은 처리하지 않았습니다.";
+
+/// Is the removal of this department on record? Head office's daemon writes that record; its files speak only when it does not answer.
+/// A record that nobody can read says no: it must not stop the owner's answers to a department that runs (head ruling 2026-12-14).
+async fn department_removed(sock: &std::path::Path) -> bool {
+    let head = default_socket();
+    let asked = rpc_oneshot(&head, "dept_tombstone.list", json!({}));
+    let base = tokio::time::timeout(std::time::Duration::from_millis(800), asked).await.ok().and_then(Result::ok)
+        .and_then(|v| serde_json::from_value::<Vec<String>>(v["dept_tombstones"].clone()).ok());
+    #[cfg(target_os = "macos")]
+    let base = base.or_else(|| dept_recovery::local_removals(&head, &depts_registry_path()).ok());
+    let rows = read_approval_registry(&depts_registry_path()).unwrap_or_default();
+    let mut names: Vec<String> = rows.into_iter().filter(|(_, socket, _)| socket == sock).map(|(name, _, _)| name).collect();
+    names.extend(dept_name_from_socket(&sock.to_string_lossy()));
+    base.unwrap_or_default().iter().any(|removed| names.iter().any(|name| name.eq_ignore_ascii_case(removed)))
+}
+
+/// The connection for one click on a department's request (None = head office, on its old way). It is opened for that click: the one the
+/// pool keeps may still lead to a department that is gone. The removals are read behind it, so one that came in that moment counts.
+async fn department_stream(sock: &std::path::Path) -> Result<Option<Stream>, String> {
+    if sock == default_socket() {
+        return Ok(None);
+    }
+    #[cfg(target_os = "macos")]
+    let stream: Stream = Box::new(p12rest::mac::checked_stream(sock, false).await.map_err(|_| "cannot connect to the department")?.0);
+    #[cfg(not(target_os = "macos"))]
+    let stream = connect_to(sock).await?;
+    if department_removed(sock).await {
+        return Err(DEPARTMENT_REMOVED.into());
+    }
+    Ok(Some(stream))
+}
+
 /// `socket` — 부서 항목에 응답할 때만(없으면 종전처럼 본부). 허용 소켓은 `feed_reply_socket_allowed` 가 가른다(본부 · 세 조건을 채우는 부서).
 /// 그 소켓의 조작자 토큰을 **매번 새로** 읽어 붙인다(데몬을 다시 띄우면 바뀐다). 토큰은 이 백엔드에서만 다루고 화면으로 내보내지 않는다.
 #[tauri::command]
 async fn feed_reply(request_id: String, decision: String, socket: Option<String>) -> Result<(), String> {
     let sock = resolve_socket(&socket);
     if socket.is_some() && !feed_reply_socket_allowed(&sock) {
+        if department_removed(&sock).await {
+            return Err(DEPARTMENT_REMOVED.into());
+        }
         return Err("socket_not_allowed: 이 소켓의 항목은 앱에서 처리할 수 없습니다(부서 등록부에 없거나 토큰 폴더가 본부와 같습니다)".to_string());
     }
     // ★GUI 오퍼레이터 승인(오너 2026-07-15): operator.token을 첨부해 §3.2 자기승인 가드의 GUI 오탐
@@ -5314,11 +5612,20 @@ async fn feed_reply(request_id: String, decision: String, socket: Option<String>
     // 단 한 곳 — 공용 cys CLI 무첨부는 워커의 **우발적** 면제만 차단한다(의도적 동일사용자
     // 프로세스는 토큰 파일을 읽어 raw RPC로 우회 가능 — M11 수준·사고 방지용).
     async fn call(sock: &std::path::Path, request_id: &str, decision: &str) -> Result<Value, String> {
+        let department = department_stream(sock).await?;
         let mut params = json!({"request_id": request_id, "decision": decision});
         if let Some(tok) = read_operator_token_for(sock) {
             params["operator_token"] = json!(tok);
         }
-        rpc_full(sock, "feed.reply", params).await
+        let Some(stream) = department else {
+            return rpc_full(sock, "feed.reply", params).await;
+        };
+        let mut line = serde_json::to_vec(&json!({"id": 1, "method": "feed.reply", "params": params})).map_err(|e| e.to_string())?;
+        line.push(b'\n');
+        match rpc_once(sock, &mut Some(BufReader::new(stream)), &line).await {
+            Ok(reply) => serde_json::from_str(reply.trim()).map_err(|e| e.to_string()),
+            Err(RpcErr::BeforeSend(e) | RpcErr::AfterSend(e)) => Err(e),
+        }
     }
     let mut resp = call(&sock, &request_id, &decision).await?;
     // ★REVIEW1 m4: `owner_gui_required` 도 같은 좁은 창(토큰 회전 경합)에서 난다 — 팀 제안
@@ -5378,14 +5685,57 @@ async fn repair_approval_list_read(sock: &std::path::Path, params: Value) -> Res
 }
 
 /// 수리 최종 승인 요청 RPC 하나 — 소켓 관문 → 그 소켓의 조작자 토큰(매번 새로) → 호출.
-async fn repair_approval_rpc(socket: &Option<String>, method: &str, mut params: Value) -> Result<Value, String> {
+fn repair_approval_params(
+    access: ApprovalSocket,
+    mut params: Value,
+    token: impl FnOnce() -> Option<String>,
+) -> Result<Value, String> {
+    match access {
+        ApprovalSocket::Allowed => {},
+        ApprovalSocket::NotAllowed => return Err("socket_not_allowed: 이 소켓의 수리 승인 요청은 앱에서 처리할 수 없습니다".into()),
+        ApprovalSocket::RegistryUnknown => return Err("registry_unavailable: 부서 등록부를 확인할 수 없습니다".into()),
+    }
+    if let Some(token) = token() {
+        params["operator_token"] = json!(token);
+    }
+    Ok(params)
+}
+
+async fn repair_approval_rpc(socket: &Option<String>, method: &str, params: Value, binding: Option<&str>) -> Result<Value, String> {
     let sock = resolve_socket(socket);
-    if socket.is_some() && !feed_reply_socket_allowed(&sock) {
-        return Err("socket_not_allowed: 이 소켓의 수리 승인 요청은 앱에서 처리할 수 없습니다(부서 등록부에 없거나 토큰 폴더가 본부와 같습니다)".to_string());
+    let access = if socket.is_some() { check_approval_socket(&sock) } else { ApprovalSocket::Allowed };
+    #[cfg(target_os = "macos")]
+    if socket.is_some() {
+        // Open one connection. Check the kernel peer on that connection before
+        // attaching anything. Never consult the path-keyed pool or reconnect.
+        let listing = method == "repair.approval_list";
+        let (stream, epoch) = dept_recovery::approval_stream(&sock, !listing).await?;
+        if !listing {
+            let id = params["request_id"].as_str().ok_or("invalid_request")?;
+            if binding != Some(dept_recovery::binding(&epoch, id).as_str()) {
+                return Err("socket_not_allowed: 부서 연결이 바뀌었습니다. 승인 목록을 다시 확인하세요.".into());
+            }
+        }
+        let params = repair_approval_params(access, params, || read_operator_token_for(&sock))?;
+        let send = dept_recovery::on_checked_stream(stream, method, params);
+        if !listing { return send.await; }
+        let mut value = tokio::time::timeout(std::time::Duration::from_secs(2), send)
+            .await.map_err(|_| "timeout")??;
+        if epoch != dept_recovery::approval_epoch(&sock).await? {
+            return Err("socket_not_allowed: department changed".into());
+        }
+        if let Some(cards) = value["requests"].as_array_mut() {
+            for card in cards {
+                if let Some(id) = card["request_id"].as_str() {
+                    card["binding"] = json!(dept_recovery::binding(&epoch, id));
+                }
+            }
+        }
+        return Ok(value);
     }
-    if let Some(tok) = read_operator_token_for(&sock) {
-        params["operator_token"] = json!(tok);
-    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = binding;
+    let params = repair_approval_params(access, params, || read_operator_token_for(&sock))?;
     if method == "repair.approval_list" {
         return repair_approval_list_read(&sock, params).await;
     }
@@ -5394,31 +5744,245 @@ async fn repair_approval_rpc(socket: &Option<String>, method: &str, mut params: 
 
 #[tauri::command]
 async fn repair_approval_list(socket: Option<String>) -> Result<Value, String> {
-    repair_approval_rpc(&socket, "repair.approval_list", json!({})).await
+    repair_approval_rpc(&socket, "repair.approval_list", json!({}), None).await
 }
 
 #[tauri::command]
-async fn repair_approval_decide(request_id: String, decision: String, socket: Option<String>) -> Result<(), String> {
+async fn repair_approval_decide(request_id: String, decision: String, socket: Option<String>, binding: Option<String>) -> Result<(), String> {
     let method = match decision.as_str() {
         "approve" => "repair.approval_start",
         "reject" => "repair.approval_reject",
         _ => return Err("invalid_decision: decision 은 approve 또는 reject 입니다".to_string()),
     };
-    repair_approval_rpc(&socket, method, json!({ "request_id": request_id })).await.map(|_| ())
+    #[cfg(all(test, target_os = "macos"))]
+    dept_recovery_tests::at_dispatch();
+    repair_approval_rpc(&socket, method, json!({ "request_id": request_id }), binding.as_deref()).await.map(|_| ())
 }
 
-/// 「스스로 해결」 T6 — 앱의 '직전 수리 되돌리기'(설계 §4-9 · §6-9 (7)): 이 레인에서 가장 최근의 시험 기간·사용 중
-/// 수리 한 건을 데몬이 규칙 하나(맞바꾸기)로 되돌린다. 모든 창이 죽어 있어도 동작한다 — 좌석·창을 거치지 않고 데몬
-/// 소켓에 직접 두 요청(`repair.list` → `repair.revert`)만 보낸다. 데몬을 띄우지 않는다(부록 A 1-16: `rpc_full` 은
-/// 소켓에 붙기만 한다 — 죽은 소켓이면 그 사실을 문장으로 돌려준다). 되돌리기 요청에는 그 소켓의 조작자 토큰을 매번
-/// 새로 읽어 붙인다(해석 36 — 사람의 버튼; 토큰은 이 백엔드에서만 다루고 화면으로 내보내지 않는다).
+const REVERT_CHANGED: &str = "대상 또는 등록이 바뀌었습니다. 다시 확인하세요.";
+const REVERT_UNKNOWN: &str = "처리 결과를 확인할 수 없습니다. 같은 작업의 수리 상태를 확인하세요.";
+
+struct RevertView {
+    reference: String,
+    socket: String,
+    roster: String,
+    preview: Value,
+    issued: std::time::Instant,
+}
+
+#[derive(Default)]
+struct RevertBook {
+    views: HashMap<String, RevertView>,
+    // No operator material here. An uncertain reply permits only a receipt lookup.
+    pending: HashMap<String, Value>,
+}
+
+impl RevertBook {
+    fn issue(&mut self, window: &str, socket: &str, roster: &str, preview: Value, now: std::time::Instant) -> String {
+        let reference = cys::repair::replay::random_hex(16);
+        self.views.insert(window.into(), RevertView {
+            reference: reference.clone(), socket: socket.into(), roster: roster.into(), preview, issued: now,
+        });
+        reference
+    }
+
+    fn take(&mut self, window: &str, socket: &str, roster: &str, key: &str, now: std::time::Instant) -> Result<Value, String> {
+        let entry = self.views.values().find(|v| v.reference == key).ok_or(REVERT_CHANGED)?;
+        let same = self.views.get(window).is_some_and(|v| v.reference == entry.reference);
+        if !same {
+            self.views.retain(|_, v| v.reference != key);
+            return Err(REVERT_CHANGED.into());
+        }
+        let v = self.views.remove(window).ok_or(REVERT_CHANGED)?;
+        if v.socket != socket || v.roster != roster || now.duration_since(v.issued).as_secs() >= 120 {
+            return Err(REVERT_CHANGED.into());
+        }
+        Ok(v.preview)
+    }
+}
+
+fn revert_member(requested: Option<&str>) -> Result<(String, String, String), String> {
+    let Some(raw) = requested else {
+        return Ok(("base".into(), "본부".into(), "base".into()));
+    };
+    let path = std::path::Path::new(raw);
+    if raw.is_empty() || path == default_socket() || !feed_reply_socket_allowed(path) {
+        return Err(REVERT_CHANGED.into());
+    }
+    let registry = depts_registry_path();
+    let read = || std::fs::read(&registry).map_err(|_| REVERT_CHANGED);
+    let bytes = read()?;
+    let rows = read_approval_registry(&registry)?;
+    let mut members = rows.iter().filter(|(_, socket, _)| socket == path);
+    let (id, _, label) = members.next().ok_or(REVERT_CHANGED)?;
+    if members.next().is_some() || read()? != bytes || cys::dept_socket_path(id) != path {
+        return Err(REVERT_CHANGED.into());
+    }
+    #[cfg(target_os = "macos")]
+    let revision = format!("{}:{}", dept_recovery::roster(&registry).ok_or(REVERT_CHANGED)?,
+        dept_recovery::socket_stamp(path).ok_or(REVERT_CHANGED)?);
+    #[cfg(not(target_os = "macos"))]
+    let revision = cys::pack::sha256_hex(&bytes);
+    Ok((id.clone(), label.clone().unwrap_or_else(|| id.clone()), revision))
+}
+
+fn checked_revert_reply(resp: Value) -> Result<Value, String> {
+    if resp["ok"] != true {
+        return Err(resp["error"]["message"].as_str().unwrap_or(REVERT_UNKNOWN).to_string());
+    }
+    Ok(resp["result"].clone())
+}
+
+// Whether the commit's reply settles the order; any other reply is read back by its receipt.
+// A refusal settles it. A started operation does not: its receipt says what changed.
+fn revert_reply_settles(order: &Value, reply: &Value) -> bool {
+    reply["ok"] == false
+        || (reply["result"]["operation"] == order["operation"] && reply["result"]["repair"] == order["preview"]["repair"]
+            && reply["result"]["started"] != true)
+}
+
+fn revert_receipt(order: &Value, reply: Value) -> Result<Value, String> {
+    let result = checked_revert_reply(reply)?;
+    if result["operation"] != order["operation"] || result["repair"] != order["preview"]["repair"]
+        || !matches!(result["state"].as_str(), Some("reverted" | "superseded" | "incomplete")) {
+        return Err(REVERT_UNKNOWN.into());
+    }
+    Ok(result)
+}
+
+// One request per connection. The Mac department path inherits the removal
+// checks and the exact stream identity of the approval view.
+async fn revert_connection(requested: Option<&str>, sock: &std::path::Path, decision: bool) -> Result<(Stream, String), String> {
+    #[cfg(target_os = "macos")]
+    if requested.is_some() {
+        let (stream, epoch) = dept_recovery::approval_stream(sock, decision).await?;
+        return Ok((Box::new(stream), epoch));
+    }
+    let _ = (requested, decision);
+    Ok((connect_to(sock).await?, String::new()))
+}
+
+async fn revert_exchange(stream: Stream, method: &str, params: Value) -> Result<Value, String> {
+    // Even a partial write is uncertain. No reconnect or replay.
+    let mut line = serde_json::to_vec(&json!({"id":1,"method":method,"params":params})).map_err(|e| e.to_string())?;
+    line.push(b'\n');
+    let mut reader = BufReader::new(stream);
+    let exchange = async {
+        reader.get_mut().write_all(&line).await.map_err(|e| e.to_string())?;
+        reader.get_mut().flush().await.map_err(|e| e.to_string())?;
+        let mut reply = String::new();
+        reader.read_line(&mut reply).await.map_err(|e| e.to_string())?;
+        let response: Value = serde_json::from_str(&reply).map_err(|_| REVERT_UNKNOWN.to_owned())?;
+        if response["id"] != 1 || !response["ok"].is_boolean() {
+            return Err(REVERT_UNKNOWN.into());
+        }
+        Ok(response)
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(30), exchange)
+        .await.map_err(|_| REVERT_UNKNOWN.to_owned())?
+}
+
+// An older command would mutate immediately. Never call it, even on version skew.
 #[tauri::command]
-async fn repair_revert_last(socket: Option<String>) -> Result<Value, String> {
+async fn repair_revert_bound(window: tauri::Window, socket: Option<String>, action: String, reference: Option<String>) -> Result<Value, String> {
+    static BOOK: std::sync::LazyLock<Mutex<RevertBook>> = std::sync::LazyLock::new(Default::default);
+    let book = || BOOK.lock().map_err(|_| REVERT_CHANGED.to_owned());
+    let window = window.label().to_owned();
     let sock = resolve_socket(&socket);
-    let params = repair_revert_last_params(read_operator_token_for(&sock));
-    let resp = rpc_full(&sock, "repair.revert", params).await.map_err(|e| {
-        format!("데몬에 닿지 못했습니다(앱은 데몬을 띄우지 않습니다) — 되돌리지 않았습니다: {e}")
-    })?;
+    let key = sock.to_str().ok_or(REVERT_CHANGED)?;
+    if action == "cancel" {
+        book()?.views.retain(|w, v| w != &window || Some(&v.reference) != reference.as_ref());
+        return Ok(Value::Null);
+    }
+    let member = match revert_member(socket.as_deref()) {
+        Ok(m) => m,
+        Err(e) => { book()?.views.remove(&window); return Err(e); }
+    };
+    let (stream, epoch) = match revert_connection(socket.as_deref(), &sock, action == "commit").await {
+        Ok(pair) if revert_member(socket.as_deref()).as_ref() == Ok(&member) => pair,
+        _ => { book()?.views.remove(&window); return Err(REVERT_CHANGED.into()); }
+    };
+    let scope = format!("{}:{}", member.2, epoch);
+    let Some(token) = read_operator_token_for(&sock) else {
+        book()?.views.remove(&window);
+        return Err(REVERT_CHANGED.into());
+    };
+    if action == "preview" {
+        let unresolved = {
+            let mut b = book()?;
+            b.views.remove(&window);
+            b.pending.get(key).cloned()
+        };
+        if let Some(order) = unresolved {
+            let params = json!({"revert_receipt":order, "operator_token":token});
+            let receipt = revert_receipt(&order, revert_exchange(stream,"repair.list",params).await?)?;
+            book()?.pending.remove(key);
+            return Err(format!("이전 작업 {} · {}. 수리 상태를 확인하세요.", receipt["repair"], receipt["state"]));
+        }
+        let reply = revert_exchange(stream, "repair.list", json!({"revert_preview":true, "operator_token":token})).await?;
+        let result = checked_revert_reply(reply)?;
+        if result["version"] != 1 || result.get("preview").is_none() || revert_member(socket.as_deref())? != member {
+            return Err(REVERT_CHANGED.into());
+        }
+        let (department, label, _) = member;
+        let mut v = result["preview"].clone();
+        if v.is_null() {
+            return Ok(json!({"empty":true,"department":department,"label":label}));
+        }
+        if v["lane"] != cys::repair::types::LaneKey::of_socket(&sock).0
+            || !v["incarnation"].as_str().is_some_and(|s| !s.is_empty()) || !v["revision"].is_string()
+            || !v["repair"].is_string() || !v["targets"].is_array() || !v["hooks"].is_array() {
+            return Err(REVERT_CHANGED.into());
+        }
+        let reference = book()?.issue(&window, key, &scope, v.clone(), std::time::Instant::now());
+        v["reference"] = json!(reference);
+        v["label"] = json!(label);
+        v["department"] = json!(department);
+        v.as_object_mut().ok_or(REVERT_CHANGED)?.remove("incarnation");
+        return Ok(v);
+    }
+    if action != "commit" { return Err(REVERT_CHANGED.into()); }
+    let order = {
+        let mut b = book()?;
+        let preview = b.take(&window, key, &scope, reference.as_deref().ok_or(REVERT_CHANGED)?, std::time::Instant::now())?;
+        if b.pending.contains_key(key) { return Err(REVERT_UNKNOWN.into()); }
+        let order = json!({"preview":preview,"operation":cys::repair::replay::random_hex(16)});
+        b.pending.insert(key.to_owned(), order.clone());
+        order
+    };
+    let mut params = order.clone();
+    params["operator_token"] = json!(token);
+    let result = match revert_exchange(stream, "repair.revert_bound", params).await {
+        Ok(reply) if revert_reply_settles(&order, &reply) => checked_revert_reply(reply),
+        _ => {
+            let (lookup, _) = revert_connection(socket.as_deref(), &sock, false).await?;
+            if revert_member(socket.as_deref())? != member { return Err(REVERT_UNKNOWN.into()); }
+            let params = json!({"revert_receipt":order, "operator_token":read_operator_token_for(&sock).ok_or(REVERT_UNKNOWN)?});
+            let receipt = revert_receipt(&order, revert_exchange(lookup,"repair.list",params).await?)?;
+            Err(format!("처리 기록 {} · {}. 파일과 훅 결과는 수리 상태에서 확인하세요.", receipt["repair"], receipt["state"]))
+        }
+    };
+    book()?.pending.remove(key);
+    result
+}
+
+/// Ghost owner action "Reset pending-input record", step 1 (read only, no token): ONE composer frame of the pane from the
+/// daemon (`surface.read_text {composer:true}`) - the generations, counts, incarnation and geometry the confirmation shows.
+#[tauri::command]
+async fn pending_input_frame(socket: Option<String>, surface_id: u64) -> Result<Value, String> {
+    let sock = resolve_socket(&socket);
+    let r = rpc_on(&sock, "surface.read_text", json!({"surface_id": surface_id, "composer": true})).await?;
+    Ok(r["composer"].clone())
+}
+
+/// Ghost owner action "Reset pending-input record", step 2: after the owner confirmed in the app that the composer is empty
+/// (draft text scrolled or clipped out of view checked), the daemon resets ACCOUNTING ONLY for exactly the shown frame. The
+/// operator token is read fresh from that socket's daemon here and never shown to the page; the CLI never attaches it.
+#[tauri::command]
+async fn reset_pending_input(socket: Option<String>, surface_id: u64, frame: Value) -> Result<Value, String> {
+    let sock = resolve_socket(&socket);
+    let params = reset_pending_input_params(surface_id, &frame, read_operator_token_for(&sock))?;
+    let resp = rpc_full(&sock, "surface.reset_pending_input", params).await?;
     if resp["ok"].as_bool() == Some(true) {
         Ok(resp["result"].clone())
     } else {
@@ -5430,15 +5994,20 @@ async fn repair_revert_last(socket: Option<String>) -> Result<Value, String> {
     }
 }
 
-/// The request '직전 수리 되돌리기' sends (pure; RULINGS CT11): the DAEMON chooses the most recently
-/// applied repair of this lane by the lane's own application evidence (`{"latest": true}`) — the app
-/// no longer picks by repair number or by origin.
-fn repair_revert_last_params(operator_token: Option<String>) -> Value {
-    let mut params = json!({"latest": true});
+/// The request of [`reset_pending_input`] (pure): only the shown frame's fields, renamed to the daemon's keys, plus
+/// `confirmed_empty` and the token. A frame without a consistent output generation is refused here (nothing is sent).
+fn reset_pending_input_params(surface_id: u64, frame: &Value, operator_token: Option<String>) -> Result<Value, String> {
+    let n = |k: &str| frame[k].as_u64().ok_or_else(|| format!("the shown frame has no {k}; read the pane again"));
+    let created_at = frame["created_at"].as_f64().ok_or("the shown frame has no created_at; read the pane again")?;
+    let mut params = json!({
+        "surface_id": surface_id, "created_at": created_at, "input_gen": n("input_gen")?, "output_gen": n("output_gen")?,
+        "pending_input_bytes": n("pending_bytes")?, "pending_input_human_bytes": n("human_bytes")?,
+        "rows": n("rows")?, "cols": n("cols")?, "geometry_gen": n("geometry_gen")?, "confirmed_empty": true,
+    });
     if let Some(tok) = operator_token {
         params["operator_token"] = json!(tok);
     }
-    params
+    Ok(params)
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════════════════════
@@ -5839,7 +6408,9 @@ fn readiness_budget(attempts: u32) -> std::time::Duration {
 }
 
 /// ★C (row 4): the post-spawn wait, 40 x 100 ms = 4 s, as before. ★C (row 5): the launchd-owned boot wait, 5 s.
-const ROW4_ATTEMPTS: u32 = 40;
+/// A4578 A5 P1 (head ruling P1 M6): on Windows the first start is `cys daemon start` (task run, its own 15 s wait), so the
+/// wait after it is 45 s there; async, and it kills nothing.
+const ROW4_ATTEMPTS: u32 = if cfg!(windows) { 450 } else { 40 };
 const ROW5_ATTEMPTS: u32 = 50;
 
 /// ★C-LOUD: the head of every "accepts but does not answer" error. The boot keys on it (`is_not_answering`).
@@ -6058,6 +6629,36 @@ fn sealed_sidecar_cys(args: &[&str]) -> std::process::Command {
     cmd
 }
 
+/// A5834 u3: an update or a rotation does not start by itself over a seat a restore would bring back on another conversation.
+/// This bundle's `cys restore-check --json --record` (against the running daemon - a 0.15.5 one too) lists them and records
+/// the list the next boot step holds them by. Any listed seat refuses with "listed_seats:<n>" and one line per seat, an
+/// unreadable check with "listed_seats:unknown" - until the user was asked (`asked`; the check and its record still run).
+async fn listed_seats_gate(socket: Option<std::path::PathBuf>, asked: bool) -> Result<(), String> {
+    let sock = socket.unwrap_or_else(default_socket); // 0156-WIN5 S1b
+    let out = tokio::task::spawn_blocking(move || {
+        let mut cmd = sealed_sidecar_cys(&["restore-check", "--json", "--record"]);
+        cmd.env(cys::ENV_SOCKET, sock);
+        cmd.output()
+    })
+    .await;
+    let v = out.ok().and_then(Result::ok).and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok());
+    match v.as_ref().and_then(|v| v["listed"].as_array()) {
+        Some(s) if s.is_empty() || asked => Ok(()),
+        Some(s) => Err(format!("listed_seats:{}\n{}", s.len(), s.iter().map(|x| cys::update_listed_line(x, false)).collect::<Vec<_>>().join("\n"))),
+        None if asked => Ok(()),
+        None => Err("listed_seats:unknown".to_string()),
+    }
+}
+
+/// 0156-WIN5 S1b: may a restart go on after this end of `cys drain`? Refused (93), not started or killed (no code) = the seats were not asked to
+/// save: it stops here, nothing is ended yet. Every other end is best effort, as before.
+fn saving_was_refused(drain: Option<i32>) -> Result<(), String> {
+    if drain.is_none_or(|code| code == cys::EXIT_NO_LANE) {
+        return Err("좌석에 하던 일을 저장하라고 알리지 못해서 다시 시작하지 않았습니다. 닫힌 좌석은 없습니다. 버튼을 한 번 더 눌러 주세요. 또 이 글이 나오면 마스터에게 알려 주세요.".into());
+    }
+    Ok(())
+}
+
 /// RC-5: GUI 직스폰(bash/python3)에 동봉 runtime PATH 주입. GUI(Explorer/Finder) 프로세스 PATH엔
 /// runtime이 없어 순정 Windows서 bash/python3 lookup 실패 → ＋부서·티켓 무반응이었다(cysd PTY 자식만
 /// 주입 수혜). 타 OS는 exe_dir만 얹혀 사실상 무영향(제거 없음).
@@ -6176,7 +6777,38 @@ async fn ensure_daemon_on(
     match wait_for_readiness(socket, ROW4_ATTEMPTS).await {
         Readiness::Answers => Ok(()),
         Readiness::NotAnswering(why) => Err(not_answering_error(&why, readiness_budget(ROW4_ATTEMPTS), true)),
-        Readiness::Unreachable => Err("cysd did not come up within 4s".into()),
+        Readiness::Unreachable => Err(format!("cysd did not come up within {}s", readiness_budget(ROW4_ATTEMPTS).as_secs())),
+    }
+}
+
+/// A4578 M3 (ruling 5): the app's first start follows the plan of `cys daemon start` (`cys::base_bootstrap_plan`).
+/// Windows: the CLI runs it (registers the task if it is missing, `schtasks /Run`, waits; a failed registration or run =
+/// its line and one direct start). The app starts the CLI and does not wait for it here, on the async boot step (head
+/// ruling P1 M6): the caller waits for the daemon itself, async, 45 s on Windows (ROW4_ATTEMPTS), and kills nothing.
+/// macOS and other OSes: the plan's failed-registration branch here, its line on stderr and the one direct start; the
+/// caller waits (`ensure_daemon_on`). With `launchd_owns` the service exists and is only slow (S1): that is the line.
+fn bootstrap_start(launchd_owns: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let _ = launchd_owns;
+        let mut start = std::process::Command::new(resolve_sidecar("cys.exe"));
+        start.args(["daemon", "start"]);
+        no_console(&mut start);
+        start.spawn().map(drop).map_err(|e| format!("cys daemon start: {e}"))
+    }
+    #[cfg(not(windows))]
+    {
+        for step in cys::base_bootstrap_plan(cys::BaseTaskState::Missing, true) {
+            match step {
+                cys::BootstrapStep::Line(_) if launchd_owns => {
+                    eprintln!("[cys-app] cysd's macOS service (launchd) is there but has not answered yet: one direct start beside it")
+                }
+                cys::BootstrapStep::Line(text) => eprintln!("[cys-app] {text}"),
+                cys::BootstrapStep::DirectStart => spawn_bundled_cysd()?,
+                _ => {}
+            }
+        }
+        Ok(())
     }
 }
 
@@ -6192,6 +6824,9 @@ fn spawn_bundled_cysd() -> Result<(), String> {
         _ => std::path::PathBuf::from(daemon_name), // fall back to PATH
     };
     let mut command = bundled_cysd_command(&program);
+    // A4578 A5 P2 (head ruling P1 S3): the direct start says so; the base cysd then runs in place instead of handing
+    // itself to the service that could not run (cysd lane_start, R4-3 base rows).
+    command.env("CYS_DAEMON_DIRECT_START", "1");
     // ★W1-b: 앱-스폰 데몬의 stdout/stderr 를 기본 데몬 로그(launchd StandardErrorPath 와 동일 파일 규약)에
     // O_APPEND 로 잇는다 — 과거 Stdio::null() 로 버려, 락 경쟁 패배·데드맨 판정 등 앱-스폰 데몬의 부트
     // 진단이 통째로 증발했다(launchd-스폰 데몬만 로그가 남았다). open 실패 시 기존 null() 폴백 —
@@ -6319,7 +6954,11 @@ fn dept_socket_path(name: &str) -> std::path::PathBuf {
 /// 레지스트리·ACL 시드·CEO 승격을 일임한다(직접 cysd spawn 금지, 검증 mustFix). 성공 시
 /// 그 데몬용 이벤트 forwarder를 추가 spawn하고 socket·slug·identify를 반환한다.
 #[tauri::command]
-async fn launch_dept_daemon(app: AppHandle, name: String) -> Result<Value, String> {
+async fn launch_dept_daemon(app: AppHandle, name: String, confirmed: Option<Confirmed>) -> Result<Value, String> {
+    let _acting = DeptActing::take(&name)?; // R4 C
+    if let Some(c) = &confirmed {
+        check_confirmed(&dept_socket_path(&name), c, true).await?; // R4 A: confirmed down; a daemon that answers now is not started twice
+    }
     let tool = dept_tool();
     let n = name.clone();
     let out = tokio::task::spawn_blocking(move || {
@@ -6811,6 +7450,8 @@ fn read_json_or_empty(what: &str, path: &std::path::Path, empty: Value) -> Resul
 
 /// 부서 레지스트리(depts.json) 경로 — cys-dept 와 같은 규약(CYS_DEPTS_JSON 또는 $HOME/.cys/depts.json).
 fn depts_registry_path() -> std::path::PathBuf {
+    #[cfg(all(test, target_os = "macos"))]
+    if let Some(root) = dept_recovery_tests::rig_root() { return root.join("depts.json"); }
     std::env::var("CYS_DEPTS_JSON")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|_| cys::home_dir().join(".cys/depts.json"))
@@ -7043,7 +7684,7 @@ fn boot_json_fatal_message(stdout: &str) -> Option<String> {
         .map(|r| {
             let role = r.get("role").and_then(Value::as_str).unwrap_or("?");
             let outcome = r.get("outcome").and_then(Value::as_str).unwrap_or("?");
-            match r.get("install_hint").and_then(Value::as_str) {
+            match r.get("install_hint").or(r.get("hint")).and_then(Value::as_str) {
                 Some(h) => format!("{role}={outcome} → {h}"),
                 None => format!("{role}={outcome}"),
             }
@@ -8001,6 +8642,56 @@ async fn dept_live_session_count(sock: &std::path::Path) -> Result<u64, String> 
     Ok(n)
 }
 
+
+/// A4578 S7 R4 A (HEAD-RULING-S7-R4-A4994-707.md; R4-DESIGN-706.md): what the owner confirmed at the press - the daemon on the fields it had, the roles alive and
+/// the roles not readable, sorted. Only the press sends it; the other callers send none and keep today's behaviour.
+#[derive(serde::Deserialize, Debug)]
+struct Confirmed { pid: Option<Value>, started: Option<Value>, roster: Vec<String>, unread: Vec<String> }
+
+/// The list's rule (ui measureDept) on one org.status: alive = agent_alive true and not exited; not readable = no agent_alive. TICKET-BUTTON 1 (CEO A6178): each
+/// seat INSTANCE as role@surface_id (ids only count up, a restarted daemon starts above the highest: a seat replaced by another of its role is another seat), sorted
+/// as strings like the UI; "?" for a seat without its id (no supported daemon answers so; confirmed_differs refuses it).
+fn seat_roles(status: &Value) -> (Vec<String>, Vec<String>) {
+    let seats = status["surfaces"].as_array().cloned().unwrap_or_default();
+    let roles = |pick: &dyn Fn(&Value) -> bool| -> Vec<String> {
+        let id = |s: &Value| s["surface_id"].as_u64().map_or_else(|| "?".to_string(), |n| n.to_string());
+        let mut v: Vec<String> = seats.iter().filter(|s| pick(s)).map(|s| format!("{}@{}", s["role"].as_str().unwrap_or(""), id(s))).collect();
+        v.sort();
+        v
+    };
+    (roles(&|s| s["agent_alive"] == true && s["exited"] != true), roles(&|s| s["agent_alive"].is_null()))
+}
+
+/// The live department against what was confirmed: the daemon on the fields both carry; a field confirmed but not readable now is never "the same" (fail closed).
+fn confirmed_differs(c: &Confirmed, id: &Value, status: &Value) -> Option<String> {
+    let fields = [(&c.pid, &id["daemon_pid"]), (&c.started, &id["started_at"])];
+    // TICKET-BUTTON 2-3: a restart needs the daemon's identity, both fields, confirmed at the press AND read now (retries pass here too); a field missing on
+    // either side is not comparable = refused, never taken as the same daemon (unknown is not absent). Only restarts come here (check_confirmed).
+    if fields.iter().any(|(had, now)| had.is_none() || now.is_null()) {
+        return Some("dept_unread:identity".into());
+    }
+    if fields.iter().any(|(had, now)| had.as_ref().is_some_and(|h| h != *now)) {
+        return Some("dept_changed:daemon".into());
+    }
+    let (roster, unread) = seat_roles(status);
+    if roster.iter().chain(&unread).any(|s| s.ends_with("@?")) {
+        return Some("dept_unread:seat".into()); // TICKET-BUTTON 1: a seat without its id cannot be named as what was confirmed
+    }
+    if roster != c.roster { Some("dept_changed:roster".into()) } else if unread != c.unread { Some("dept_changed:unread".into()) } else { None }
+}
+
+/// Read right before anything is stopped or started (one-shot calls, 2 s each, as org_fleet): a restart needs both answers and the same department; a start
+/// needs that no daemon answers, as confirmed. Refusals: dept_changed:<what>, dept_unread:<what>.
+async fn check_confirmed(sock: &std::path::Path, c: &Confirmed, start: bool) -> Result<(), String> {
+    let ask = |method: &'static str, params: Value| tokio::time::timeout(std::time::Duration::from_secs(2), rpc_oneshot(sock, method, params));
+    let id = ask("system.identify", json!({"caller": "ui"})).await;
+    if start {
+        return if matches!(id, Ok(Ok(_))) { Err("dept_changed:daemon".into()) } else { Ok(()) };
+    }
+    let (Ok(Ok(id)), Ok(Ok(status))) = (id, ask("org.status", json!({})).await) else { return Err("dept_unread:live".into()) };
+    confirmed_differs(c, &id, &status).map_or(Ok(()), Err)
+}
+
 /// ★(0.14.53 WP12 · P2 · DESIGN-R2 G1.2) rotation pre-probe H. Before any rotation drains, writes the restore marker
 /// or stops a working daemon, the on-disk `cysd.exe` and `cys.exe` the next spawn would run (`resolve_sidecar`, the
 /// spawner's path rule) must start and print the F3 grammar for this build. Smart App Control can block an unsigned
@@ -8301,6 +8992,24 @@ fn spawn_rotation_cysd(program: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
+/// A4578 S7 ADD 2: the department tool writes into files, not into pipes of the app: if the app ends in the middle of a restart, a write into a closed pipe would end
+/// the tool between the stop and the start. The files are removed when they were read.
+/// S7 r1 F2: a new pair per call (app pid + a counter), created exclusively: nothing that exists is opened or truncated; a file this call did not
+/// make is never removed; a read error is returned, not an empty reason.
+fn tool_output_by_files(cmd: &mut std::process::Command, stem: &str) -> std::io::Result<std::process::Output> {
+    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let at = |kind: &str| std::env::temp_dir().join(format!("cys-{stem}-{}-{n}.{kind}", std::process::id()));
+    let (out, err) = (at("out"), at("err"));
+    let made = |p: &std::path::Path| std::fs::OpenOptions::new().write(true).create_new(true).open(p);
+    let out_file = made(&out)?;
+    let err_file = made(&err).inspect_err(|_| drop(std::fs::remove_file(&out)))?;
+    let status = cmd.stdin(std::process::Stdio::null()).stdout(out_file).stderr(err_file).status();
+    let (stdout, stderr) = (std::fs::read(&out), std::fs::read(&err));
+    let _ = (std::fs::remove_file(&out), std::fs::remove_file(&err));
+    Ok(std::process::Output { status: status?, stdout: stdout?, stderr: stderr? })
+}
+
 /// Preserve script refusals byte-for-byte, including the one machine-readable
 /// prefix consumed by the UI. Ordinary script failures remain ordinary errors.
 fn rotation_script_output(out: std::process::Output) -> Result<std::process::Output, String> {
@@ -8311,13 +9020,70 @@ fn rotation_script_output(out: std::process::Output) -> Result<std::process::Out
     }
 }
 
+/// A4578 S7 R4 C: one action per department at a time, for every caller (a press after the app's bound, restart-all, a second window); the second is refused.
+static DEPT_ACTING: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+struct DeptActing(String);
+impl DeptActing {
+    fn take(name: &str) -> Result<Self, String> {
+        let fresh = DEPT_ACTING.lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_string());
+        if fresh { Ok(Self(name.to_string())) } else { Err("dept_busy".into()) }
+    }
+}
+impl Drop for DeptActing {
+    fn drop(&mut self) {
+        DEPT_ACTING.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+    }
+}
+
+/// A4578 S7 R4 B: the save check's answer: all saved = None; unsaved = its report (the app shows the list in F3's question); no answer = F3's other question.
+fn save_refusal(report: Result<Value, String>) -> Option<String> {
+    match report {
+        Ok(v) if v["all_saved"].as_bool() == Some(true) => None,
+        Ok(v) => Some(format!("unsaved:{v}")),
+        Err(e) => Some(format!("unsaved_unknown:{e}")),
+    }
+}
+
+/// TICKET-BUTTON 4 (ITEM-0157 ADD1, 706 option B2): the owner's "restart anyway" holds for the save report he was shown, no further. The check ran again:
+/// all saved, or every seat not saved now was in the shown report (shown = its keys, ui shownKeys), goes on; one he was not shown = dept_changed:unsaved (the
+/// press asks again, nothing stopped). No answer now after a shown report = dept_unread:saves. shown = None: he was told the check gave no answer; the same
+/// no-answer goes on, a report with a seat not saved does not.
+fn anyway_refusal(report: Result<Value, String>, shown: Option<&[String]>) -> Option<String> {
+    let v = match report {
+        Ok(v) => v,
+        Err(_) => return shown.is_some().then(|| "dept_unread:saves".to_string()),
+    };
+    if v["all_saved"].as_bool() == Some(true) {
+        return None;
+    }
+    let covered = unsaved_keys(&v).is_some_and(|keys| shown.is_some_and(|s| keys.iter().all(|k| s.contains(k))));
+    (!covered).then(|| "dept_changed:unsaved".to_string())
+}
+
+/// What a save report names (ui drainVerifyReportText shows the same): each seat not saved by its surface, each department that did not answer as dept:<name>.
+/// None = a seat not saved without its surface or a department without its name: it cannot have been shown by name.
+fn unsaved_keys(v: &Value) -> Option<Vec<String>> {
+    let mut keys = Vec::new();
+    for n in v["nodes"].as_array().into_iter().flatten().filter(|n| n["outcome"].as_str() != Some("saved")) {
+        keys.push(n["surface"].as_str()?.to_string());
+    }
+    for u in v["unreachable"].as_array().into_iter().flatten().filter(|u| u["kind"].as_str() == Some("unresponsive")) {
+        keys.push(format!("dept:{}", u["dept"].as_str()?));
+    }
+    Some(keys)
+}
+
 /// 부서 데몬 버전 스큐 세대교체(재기동) — 메인 rotate_daemon의 부서판. `cys-dept rotate <name>`에 일임한다:
 /// 데몬 프로세스만 정지→새 on-disk cysd로 재기동하고 **레지스트리·phoenix 묘비·CEO는 건드리지 않는다**
 /// (down=폐기와 결정적 차이 — CSO 단일소유 부서 생성/폐기 권한 불침범·rotate=순수 재기동). force 가드는
 /// rotate_daemon 동형이되 대상이 부서 소켓이라 세션 카운트를 dept_live_session_count(부서소켓 surface.list)로
 /// 산출한다(live_session_count는 메인 전용이라 재사용 불가). 반환=새 데몬 identify(+rotate_log) — UI 스큐 해소 판정.
 #[tauri::command]
-async fn rotate_dept_daemon(app: AppHandle, name: String, force: bool, skip_drain: bool) -> Result<Value, String> {
+async fn rotate_dept_daemon(
+    app: AppHandle, name: String, force: bool, skip_drain: bool, confirmed: Option<Confirmed>, anyway: Option<bool>, listed_ok: Option<bool>,
+    shown: Option<Vec<String>>,
+) -> Result<Value, String> {
+    let _acting = DeptActing::take(&name)?; // R4 C: never twice, whoever calls
     let sock = dept_socket_path(&name);
     // 세션 가드(rotate_daemon 동형). ★F1(리뷰): force=false는 카운트 실패를 0으로 접지 않고
     // Err("live_sessions:unknown")로 보류한다 — 세션 보유 부서를 무확인 교대할 위험 차단(UI가 held 분류·다음
@@ -8331,15 +9097,24 @@ async fn rotate_dept_daemon(app: AppHandle, name: String, force: bool, skip_drai
     }
     // ★(0.14.53 WP12 · P2 · DESIGN-R2 G1.2) the new on-disk pair must start before anything is drained or stopped.
     //   Blocked = Err("new_daemon_blocked:…"); the department daemon and its sessions stay untouched.
+    listed_seats_gate(Some(sock.clone()), listed_ok == Some(true)).await?; // A5834 u3
     let pair = prepare_department_rotation_binaries().await?;
     let restore_cys = pair.as_ref().map(|p| p.cys.clone()).unwrap_or_else(|| resolve_sidecar("cys"));
+    // R4 B: a press's restart checks the save state of the seats alive NOW, here. TICKET-BUTTON 4: the owner's "restart anyway" (anyway = true) runs the same
+    // check again and holds only for what the shown report named (shown); never a bare yes
+    let verified = confirmed.is_some();
+    if verified {
+        let report = drain_verify_using(restore_cys.clone(), 20, Some(sock.to_string_lossy().into_owned())).await;
+        let refusal = if anyway == Some(true) { anyway_refusal(report, shown.as_deref()) } else { save_refusal(report) };
+        refusal.map_or(Ok(()), Err)?;
+    }
     // drain(best-effort): 교대 전 부서 노드에 저장 신호. 부서 소켓 대상(CYS_SOCKET)으로 cys drain 실행
     // (메인 rotate_daemon의 drain 동형·spawn_blocking 패턴 일치). cys drain 자체 watchdog로 hang 시에도 종료.
     // ★skip_drain: verified 재시작은 사전 `cys drain --verify`로 저장 확인됨 → 이중 drain 생략(회귀 0=false).
-    if !skip_drain {
+    if !skip_drain && !verified {
         let dsock = sock.to_string_lossy().into_owned();
         let cys = restore_cys.clone();
-        let _ = tokio::task::spawn_blocking(move || {
+        let drain = tokio::task::spawn_blocking(move || {
             let mut cmd = std::process::Command::new(cys);
             cmd.env(cys::ENV_SOCKET, &dsock);
             cmd.arg("drain");
@@ -8347,6 +9122,12 @@ async fn rotate_dept_daemon(app: AppHandle, name: String, force: bool, skip_drai
             cmd.status()
         })
         .await;
+        saving_was_refused(drain.ok().and_then(Result::ok).and_then(|s| s.code()))?;
+    }
+    // R4 A: the live department against what the press confirmed, right before the stop; different or unreadable = refused, nothing stopped. KNOWN (head 707):
+    // a seat launched between this read and the tool's stop is not in it; it started under a second ago and is of the same department (closing it: carry line).
+    if let Some(c) = &confirmed {
+        check_confirmed(&sock, c, false).await?;
     }
     // cys-dept rotate <name> — 프로세스 정지→새 바이너리 재기동(reg_upsert 메타보존·묘비 불변).
     // launch_dept_daemon의 bash+inject_runtime_path+no_console+spawn_blocking 패턴 동형.
@@ -8359,7 +9140,7 @@ async fn rotate_dept_daemon(app: AppHandle, name: String, force: bool, skip_drai
             cmd.arg("--rotation-pair").arg(&pair.cysd).arg(&pair.cys);
         }
         no_console(&mut cmd);
-        cmd.output()
+        tool_output_by_files(&mut cmd, &format!("rotate-{n}"))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -8687,6 +9468,8 @@ where
 
 // ★(0.15.0 · 「스스로 해결」 M16 · 설계 §4-16 · C12 12.8) 업데이트 직전 앱 안쪽(동봉 런타임) 수정 보관 — 아래 두 업데이트 처리부가 부른다.
 mod bundle_edits;
+#[cfg(target_os = "macos")]
+mod mac_update;
 
 /// ★(0.15.0 · M16 · RULINGS AG3) 지난 업데이트의 앱 안쪽 수정 보관 알림 pull — 윈도우 확인 실행 경로는 설치기를 띄우고 곧바로 닫혀 그 자리에서
 /// 알릴 수 없어 보관소 안(`bundle-edits/.notices/`)에 기록만 남긴다. UI 가 `update-error` 리스너를 붙인 **뒤** 한 번 부르고 각 항목을 기존 토스트로
@@ -8701,9 +9484,12 @@ async fn bundle_edits_pending_notices() -> Vec<Value> {
 /// ★재배선(오너 2026-07-15): 본체 패치(인앱) 설치 경로 재활성화 — UI promptBinaryPatch가 호출한다
 ///   (구 T5 홈페이지 전용 정책의 실험적 개정 · 실기기 검증 대상). 아래 app.restart() 레이스 경고 참조.
 #[tauri::command]
-async fn install_update(app: AppHandle, force: bool) -> Result<(), String> {
+async fn install_update(app: AppHandle, force: bool, listed_ok: Option<bool>) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let _update_guard = mac_update::begin()?;
     // 1) 세션 가드 (오너 정책: 없으면 자동·있으면 확인) — ★A1: force=true 면 묻지 않는다(update_session_guard).
     update_session_guard(force, live_session_count).await?;
+    listed_seats_gate(None, listed_ok == Some(true)).await?; // A5834 u3: a listed seat is asked about, even with force
     // 2) 업데이트 받아 설치 (.app 번들 교체 — 새 cysd/cys 동봉)
     let updater = build_updater(&app)?;
     let update = updater
@@ -8711,6 +9497,8 @@ async fn install_update(app: AppHandle, force: bool) -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())?
         .ok_or("no update available")?;
+    #[cfg(target_os = "macos")]
+    let update = mac_update::Checked::new(update);
     let _ = app.emit("update-progress", json!({"phase": "download"}));
     // ★(0.14.43 · J2) 설치 직전 시도 기록. 윈도우에서 `download_and_install` 은 설치기를 띄운 뒤 반환값을 버리고 프로세스를
     //   끝내므로(tauri-plugin-updater 2.10.1) 설치기가 차단돼도(스마트 앱 컨트롤 등) 이 아래 코드는 실행되지 않는다 —
@@ -8759,16 +9547,8 @@ async fn install_update(app: AppHandle, force: bool) -> Result<(), String> {
         }
         return Err(e.to_string());
     }
-    // 2-b) ★설치 후 검증(ATOMIC-1 계약 ④의 대체 집행 · 2026-08-01 실사고).
-    //   교체를 수행한 주체는 tauri-plugin-updater 이고 우리는 그 내부를 못 고친다. 실측된 결함:
-    //   ⓐ `rename(현재 .app → TempDir)` 후 최종 rename 이 실패해도 **되돌리는 코드가 없다**
-    //      (백업이 TempDir 이라 프로세스 종료와 함께 증발 → 앱 영구 소실),
-    //   ⓑ 권한상승 폴백은 `rm -rf '<app>' && mv …` 로 **삭제가 먼저**다(이동 실패 = 앱 전소),
-    //   ⓒ 교체 후 하는 일이 `touch` 뿐 — **검증이 0건**이다.
-    //   우리가 덮을 수 있는 건 ⓒ다. 여기서 완본이 아니면 **재시작하지 않고 큰 소리로 실패**한다:
-    //   깨진 번들로 재시작하면 다음 기동은 Gatekeeper 가 막아 사용자는 원인 없는 "손상되었기 때문에
-    //   열 수 없습니다"만 보게 된다(무증상 성공 금지). 구 프로세스는 계속 살아 있으므로 사용자는
-    //   최소한 안내를 읽고 재설치할 수 있다.
+    // The macOS adapter verifies the signed payload and the installed bundle.
+    // Keep this final structural check before drain and restart.
     #[cfg(target_os = "macos")]
     if let Some(msg) = bundle_integrity_guidance() {
         eprintln!("[cys-app] 업데이트 설치 후 검증 실패 — 재시작을 중단합니다\n{msg}");
@@ -8782,13 +9562,16 @@ async fn install_update(app: AppHandle, force: bool) -> Result<(), String> {
     // spawn_blocking으로 tokio 워커 점유를 막는다(파일 내 launch_dept_daemon 패턴과 일치). cys drain은
     // 자체 watchdog(12s)로 hang 시에도 종료되므로 별도 timeout 없이 await해도 업데이트가 멈추지 않는다.
     let _ = app.emit("update-progress", json!({"phase": "drain"}));
-    let _ = tokio::task::spawn_blocking(|| {
+    let sock = default_socket();
+    let drain = tokio::task::spawn_blocking(move || {
         // ★W3(2026-08-29): drain 은 살아있는 데몬에 저장 신호를 주는 협조 경로다 — 소켓이
         //   이미 죽어 있으면 실패(best-effort)가 정답이지, 그 순간의 $INSTDIR 바이트(설치
         //   중이면 반쯤 추출된 cysd)를 autostart 로 되살리는 트리거가 아니다(봉인 조립점 경유).
-        sealed_sidecar_cys(&["drain"]).status()
+        sealed_sidecar_cys(&["drain"]).env(cys::ENV_SOCKET, sock).status()
     })
     .await;
+    // here the new version lies on the disk already: words of its own, and a mark for the screen, which else calls it a failed install
+    saving_was_refused(drain.ok().and_then(Result::ok).and_then(|s| s.code())).map_err(|_| "installed_not_restarted:새 판은 설치되었습니다. 다만 좌석에 하던 일을 저장하라고 알리지 못해서 앱을 다시 시작하지 않았습니다. 닫힌 좌석은 없습니다. 앱을 직접 끄고 다시 켜시면 새 판이 열립니다.".to_string())?;
     let _ = app.emit("update-progress", json!({"phase": "handoff"}));
     // 재시작 후 자동복귀 예약 — 새 cys-app setup이 이 마커를 보고 cys restore로 노드를 resume 재런칭한다.
     let _ = std::fs::write(pending_restore_path(), "");
@@ -8896,7 +9679,7 @@ async fn install_update_checked_windows(
 /// 만드는데 이 경로엔 재시작이 없어 영구 잔류한다. 진행 표시는 UI(checkVersionSkew/manualRotateSkewed) 토스트 담당.
 /// force=false: 살아있는 세션이 있으면 거부(UI가 확인 후 force=true로 재호출) — install_update 가드 동형.
 #[tauri::command]
-async fn rotate_daemon(app: AppHandle, force: bool, skip_drain: bool) -> Result<(), String> {
+async fn rotate_daemon(app: AppHandle, force: bool, skip_drain: bool, listed_ok: Option<bool>) -> Result<(), String> {
     // ★F1(리뷰): force=false는 UI checkVersionSkew(무손실 자동 교대)만 호출한다 — 세션 카운트 실패를 0으로
     // 접으면 세션 보유 노드를 무확인 교대할 위험 → Err("live_sessions:unknown")로 보류(UI가 "held" 분류·다음
     // tick 재시도). Ok(0)만 진행. force=true(사용자 확인 완료 수동 경로)는 카운트 자체를 건너뛴다(무영향).
@@ -8909,19 +9692,23 @@ async fn rotate_daemon(app: AppHandle, force: bool, skip_drain: bool) -> Result<
     }
     // ★(0.14.53 WP12 · P2 · DESIGN-R2 G1.2) the new on-disk pair must start before the drain, the restore marker and
     //   stop_running_daemon(). Blocked = Err("new_daemon_blocked:…"); the working daemon and its sessions stay.
+    listed_seats_gate(None, listed_ok == Some(true)).await?; // A5834 u3
     let pair = prepare_native_rotation_binaries().await?;
     // drain(best-effort): 교대 전 살아있는 노드에 저장 신호 + 유예 (install_update 3단계 동형).
     // ★skip_drain: verified 재시작 경로는 사전에 `cys drain --verify`로 저장을 확인했으므로 여기서
     // 이중 drain을 생략한다. 기존 무손실 자동교대·수동 '바로 재시작'은 skip_drain=false로 거동 불변(회귀 0).
     if !skip_drain {
         let cys = pair.as_ref().map(|p| p.cys.clone()).unwrap_or_else(|| resolve_sidecar("cys"));
-        let _ = tokio::task::spawn_blocking(move || {
+        let sock = default_socket();
+        let drain = tokio::task::spawn_blocking(move || {
             let mut cmd = std::process::Command::new(cys);
+            cmd.env(cys::ENV_SOCKET, sock);
             cmd.arg("drain");
             no_console(&mut cmd);
             cmd.status()
         })
         .await;
+        saving_was_refused(drain.ok().and_then(Result::ok).and_then(|s| s.code()))?;
     }
     let _ = std::fs::write(pending_restore_path(), "");
     stop_running_daemon().await;
@@ -8966,14 +9753,24 @@ fn classify_drain_verify_failure(exit_code: Option<i32>, stderr: &str) -> String
 /// 양쪽 모두 plain drain 폴백(거동 동일). ★재시작하지 않는다(저장 검증만) — 재시작은 UI가 결과를 보고
 /// rotate_daemon(skip_drain=true)로 진행.
 #[tauri::command]
-async fn drain_verify(timeout: u64) -> Result<Value, String> {
+async fn drain_verify(timeout: u64, socket: Option<String>) -> Result<Value, String> {
+    drain_verify_using(resolve_sidecar(if cfg!(windows) { "cys.exe" } else { "cys" }), timeout, socket).await
+}
+
+/// A4578 S7 R4 B: the same check with a given CLI (a department's restart passes the checked one it drains and restores with).
+async fn drain_verify_using(cys: std::path::PathBuf, timeout: u64, socket: Option<String>) -> Result<Value, String> {
+    let one = socket.is_some();
+    let sock = resolve_socket(&socket); // 0156-WIN5 S1b: the base is named too
     let out = tokio::task::spawn_blocking(move || {
-        let mut cmd =
-            std::process::Command::new(resolve_sidecar(if cfg!(windows) { "cys.exe" } else { "cys" }));
+        let mut cmd = std::process::Command::new(cys);
         cmd.arg("drain")
             .arg("--verify")
             .arg("--timeout")
             .arg(timeout.to_string());
+        cmd.env(cys::ENV_SOCKET, sock);
+        if one {
+            cmd.arg("--here"); // A4578 S7 E: one department is restarted, the others are not asked
+        }
         no_console(&mut cmd);
         cmd.output()
     })
@@ -9415,7 +10212,10 @@ async fn stop_running_daemon() {
             no_console(&mut kill);
             let _ = kill.output();
         }
+        #[cfg(unix)]
+        wait_daemon_exit(pid as u32, { let t = std::time::Instant::now(); move || t.elapsed() }).await;
         // 종료·소켓 unlink 대기 (최대 3초)
+        #[cfg(not(unix))]
         for _ in 0..30 {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             if connect().await.is_err() {
@@ -9423,6 +10223,22 @@ async fn stop_running_daemon() {
             }
         }
     }
+}
+
+/// A4578 A5 P4 A1: the old daemon gives its seats up to 30 s to exit and removes its socket first, so only its own exit says
+/// that it is gone: the pid no longer exists, or it is our own exited child (`spawn_bundled_cysd` drops the handle; such a
+/// zombie still answers `kill(pid, 0)`). At 45 s on the caller's clock the caller goes on as before. true = gone.
+#[cfg(unix)]
+async fn wait_daemon_exit(pid: u32, mut elapsed: impl FnMut() -> std::time::Duration) -> bool {
+    let p = pid as libc::pid_t;
+    while elapsed() < std::time::Duration::from_secs(45) {
+        if unsafe { libc::waitpid(p, std::ptr::null_mut(), libc::WNOHANG) == p || libc::kill(p, 0) != 0 } {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    eprintln!("[cys-app] the old daemon (pid {pid}) is still there after 45 s; going on");
+    false
 }
 
 /// ★(0.14.53 WP12 · P1 · DESIGN D2.3/F3) The installer's pre-swap run check runs `cys-app.exe --cys-probe <file>`
@@ -9519,6 +10335,7 @@ fn main() {
             start_surface_stream,
             feed_list,
             feed_list_all,
+            approval_scope,
             feed_reply,
             office_health,
             repair_office_assets,
@@ -9579,6 +10396,9 @@ fn main() {
             // ATOMIC-1 짝: 설치본이 '반쪽 번들'인지 기동 시 스스로 확인해 복구 절차를 준다.
             bundle_integrity,
             onboard_notices,
+            onboard_notice_shown,
+            replay_pending_restore_outcomes,
+            ack_restore_outcome,
             perm_warnings,
             open_privacy_settings,
             // INST-1(P4-4): claude CLI 미설치 온보딩 카드 pull(agent-detect 단일 오라클 소비).
@@ -9586,7 +10406,12 @@ fn main() {
             // 「스스로 해결」(0.15.0 · TRACKS §6.4) — T0 골격 명령 셋(본문 T5b·T6).
             repair_approval_list,
             repair_approval_decide,
-            repair_revert_last,
+            repair_revert_bound,
+            // Ghost owner action "Reset pending-input record" (frame read, then the owner reset).
+            pending_input_frame,
+            reset_pending_input,
+            p12rest::repair_registration_notice,
+            review_department_registration,
         ])
         .setup(|app| {
             let handle = app.handle().clone();
@@ -9671,7 +10496,7 @@ fn main() {
                     &default_socket(),
                     launchd_owns,
                     cys::factory_reset::reset_in_progress,
-                    spawn_bundled_cysd,
+                    move || bootstrap_start(launchd_owns),
                     |m| {
                         let _ = handle.emit("daemon-error", m);
                     },
@@ -9810,6 +10635,103 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn row21_terminal_restore_paths_publish_for_late_listeners() {
+        let src = include_str!("main.rs");
+        let (_, restore) = src.split_once("fn spawn_org_restore(").unwrap();
+        let (terminal, _) = restore
+            .split_once("if hq_result == RestoreAttempt::Failed && unverified == 0 && fail == 0 {")
+            .unwrap();
+        assert!(terminal.contains("let hq_result = run_sidecar_restore(None).await;"));
+        let terminal = restore
+            .split_once("if hq_result == RestoreAttempt::Failed && unverified == 0 && fail == 0 {")
+            .unwrap().1.split_once("\n}\n").unwrap().0;
+        assert_eq!(terminal.matches("publish_restore_outcome(").count(), 2,
+            "both terminal branches must retain their outcome for an absent renderer");
+    }
+
+    #[test]
+    fn row21_no_ack_rotations_bound_restore_backlog() {
+        let mut store = RestoreOutcomes::default();
+        for _ in 0..8 {
+            store.retain(json!({"phase": "error"}));
+        }
+        assert_eq!(store.pending.len(), 8, "retain each result at the cap");
+        store.retain(json!({"phase": "done", "hq_result": "failed"}));
+        let after_ninth = store.pending.len();
+        for _ in 9..201 {
+            store.retain(json!({"phase": "error"}));
+        }
+        assert_eq!((after_ninth, store.pending.len()), (8, 8),
+            "rotations with no ACK must stop accumulating raw outcomes at the cap");
+    }
+
+    #[test]
+    fn row21_replay_summarizes_older_failures_and_stale_ack_cannot_hide_them() {
+        let mut store = RestoreOutcomes::default();
+        store.retain(json!({"phase": "error"}));
+        store.retain(json!({"phase": "done", "fail": 1}));
+        store.retain(json!({"phase": "done", "hq_result": "failed"}));
+        for _ in 3..11 {
+            store.retain(json!({"phase": "done", "hq_result": "command-completed"}));
+        }
+        let replay = store.replay();
+        assert_eq!(replay.len(), RESTORE_OUTCOME_CAP + 1);
+        assert_eq!(replay.iter().filter(|outcome| outcome["phase"] == "overflow").count(), 1);
+        assert_eq!(replay[0]["omitted"], 3);
+        assert_eq!(replay[0]["omitted_failures"], 3);
+        assert_eq!(replay[1]["attempt_id"], "4");
+
+        let old_id = replay[0]["attempt_id"].as_str().unwrap();
+        store.retain(json!({"phase": "error"}));
+        store.ack(old_id);
+        let replay = store.replay();
+        assert_eq!(replay[0]["omitted"], 4);
+        assert_eq!(replay[0]["omitted_failures"], 3);
+        store.ack(replay[0]["attempt_id"].as_str().unwrap());
+        assert_eq!(store.replay().len(), RESTORE_OUTCOME_CAP);
+    }
+
+    #[test]
+    fn row21_retained_outcomes_are_consumed_by_id() {
+        let mut store = RestoreOutcomes::default();
+        let error = json!({"phase": "error", "detail": "본부 노드 복원 실행 실패"});
+        let first = store.retain(error.clone());
+        let second = store.retain(error);
+        let done = store.retain(json!({"phase": "done", "hq_result": "failed", "fail": 1, "unverified": 1}));
+        assert_ne!(first["attempt_id"], second["attempt_id"]);
+        assert_ne!(second["attempt_id"], done["attempt_id"]);
+        assert_eq!(store.pending, [first.clone(), second.clone(), done.clone()]);
+
+        let second_id = second["attempt_id"].as_str().unwrap();
+        store.ack(second_id);
+        store.ack(second_id);
+        assert_eq!(store.pending, [first.clone(), done.clone()]);
+        store.ack(first["attempt_id"].as_str().unwrap());
+        store.ack(done["attempt_id"].as_str().unwrap());
+        assert!(store.pending.is_empty());
+    }
+
+    #[test]
+    fn row21_restore_sidecar_spawn_failure_is_failed() {
+        // The current executable is a file, so a path beneath it cannot start a child.
+        let missing = std::env::current_exe().unwrap().join("missing-restore-sidecar");
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        assert_eq!(
+            runtime.block_on(restore_sidecar_attempt(None, missing)),
+            RestoreAttempt::Failed,
+        );
+    }
+
+    #[test]
+    fn row21_restore_attempt_exit_classifies_unknown_separately() {
+        assert_eq!(RestoreAttempt::from_exit(Some(0)), RestoreAttempt::CommandCompleted);
+        assert_eq!(RestoreAttempt::from_exit(Some(1)), RestoreAttempt::Failed);
+        assert_eq!(RestoreAttempt::from_exit(Some(90)), RestoreAttempt::Failed);
+        assert_eq!(RestoreAttempt::from_exit(Some(91)), RestoreAttempt::Unverified);
+        assert_eq!(RestoreAttempt::from_exit(None), RestoreAttempt::Unverified);
+    }
 
     /// ★(0.14.53 WP12 · P1 · BAR B14) `--cys-probe` takes the probe path only with exactly one file argument.
     #[test]
@@ -10044,6 +10966,80 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// 0156-WIN5 S1b: a call of the app without a name of its daemon leaves `cys` to look at the processes above it, and on Windows `cys` may refuse
+    /// then (93): the save request before a restart is lost and the daemon is ended all the same.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn win5_the_calls_for_the_base_name_its_daemon() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("win5-names-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let (cli, log) = (root.join("cli"), root.join("calls"));
+        std::fs::write(&cli, format!("#!/bin/sh\nprintf '%s|%s\\n' \"$*\" \"$CYS_SOCKET\" >> '{}'\necho '{{}}'\n", log.display())).unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        assert_eq!(runtime.block_on(restore_sidecar_attempt(None, cli.clone())), RestoreAttempt::CommandCompleted);
+        runtime.block_on(drain_verify_using(cli.clone(), 1, None)).unwrap();
+        runtime.block_on(drain_verify_using(cli, 1, Some("/x/dept.sock".into()))).unwrap();
+        let (calls, base) = (std::fs::read_to_string(log).unwrap(), default_socket());
+        std::fs::remove_dir_all(root).unwrap();
+        let base = base.display();
+        assert_eq!(calls, format!("restore --include-master|{base}\ndrain --verify --timeout 1|{base}\ndrain --verify --timeout 1 --here|/x/dept.sock\n"));
+    }
+
+    /// 0156-WIN5 S1b: the three calls that cannot be given another CLI, by their text; and the end of a drain that was refused.
+    #[test]
+    fn win5_a_refused_drain_stops_every_restart_before_anything_is_ended() {
+        let source = include_str!("main.rs");
+        let production = source.split("#[cfg(test)]\nmod tests {").next().unwrap();
+        let body = |head: &str| {
+            let at = production.find(head).unwrap();
+            &production[at..at + production[at..].find("\n}\n").unwrap()]
+        };
+        let mut wrong = Vec::new();
+        for code in [Some(0), Some(1), Some(69), Some(91)] {
+            assert_eq!(saving_was_refused(code), Ok(()), "CONTROL: every other end is best effort, as before: {code:?}");
+        }
+        if saving_was_refused(Some(cys::EXIT_NO_LANE)).is_ok() { wrong.push("93: the restart goes on".to_string()); }
+        for (head, drain, stop) in [
+            ("async fn install_update(", "\"drain\"]", "stop_running_daemon()"),
+            ("async fn rotate_daemon(", ".arg(\"drain\")", "stop_running_daemon().await;"), // the comment above names it too
+            ("async fn rotate_dept_daemon(", ".arg(\"drain\")", ".arg(\"rotate\")"),
+        ] {
+            let b = body(head);
+            let (from, to) = (b.find(drain).unwrap(), b.find(stop).unwrap());
+            if !b[from..to].contains("saving_was_refused(") { wrong.push(format!("{head} does not look at the end of its drain")); }
+            if let Some(mark) = b.find("pending_restore_path()") {
+                if !b[from..mark].contains("saving_was_refused(") { wrong.push(format!("{head} leaves the restore mark behind")); }
+            }
+            if !b.contains("cmd.env(cys::ENV_SOCKET,") && !b.contains(".env(cys::ENV_SOCKET,") { wrong.push(format!("{head} does not name the daemon")); }
+        }
+        // after the update the new version lies on the disk already: the screen must not call that a failed install (ui/src/main.ts, promptBinaryPatch)
+        if !body("async fn install_update(").contains("installed_not_restarted:") { wrong.push("the update does not say that it is installed".into()); }
+        if !body("async fn listed_seats_gate(").contains("unwrap_or_else(default_socket)") { wrong.push("the check before a restart does not name the base".into()); }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// 0156-WIN5 S1b on the Mac's road (CEO A7460): `cys` gives up its look at the processes above it after 5 s and refuses (93), and the system can
+    /// keep `cys` from starting or kill it. Then nobody was asked to save, and the restart sent the daemon its TERM all the same. Real ends of real
+    /// processes, read as the restarts read them.
+    #[cfg(unix)]
+    #[test]
+    fn win5_a_drain_that_asked_nobody_stops_the_restart_on_the_mac_too() {
+        let end = |program: &str, script: &str| {
+            let ran = std::process::Command::new(program).args(["-c", script]).status();
+            saving_was_refused(ran.ok().and_then(|s| s.code()))
+        };
+        for script in ["exit 0", "exit 1", "exit 69"] {
+            assert_eq!(end("/bin/sh", script), Ok(()), "CONTROL: {script}: best effort, as before");
+        }
+        let mut wrong = Vec::new();
+        for (case, program, script) in [("refused", "/bin/sh", "exit 93"), ("killed", "/bin/sh", "kill -9 $$"), ("not started", "/nowhere/cys", "")] {
+            if end(program, script).is_ok() { wrong.push(case); }
+        }
+        assert!(wrong.is_empty(), "the restart goes on after a drain that was: {wrong:?}");
+    }
+
     #[test]
     fn wp12_r2_pair_binding_and_preflight_are_on_the_production_path() {
         let source = include_str!("main.rs");
@@ -10079,6 +11075,211 @@ mod tests {
         let targets = body("fn probe_rotation_targets(");
         assert!(targets.contains("if include_main { prepare_native_rotation_binaries_blocking()?; }"));
         assert!(targets.contains("if include_departments { prepare_department_rotation_binaries_blocking()?; }"));
+    }
+
+    /// RED-S7-ADD2: neither stream of the tool is a pipe, both are read back whole with the exit code, and no file is left; the restart of one department uses it.
+    #[cfg(unix)]
+    #[test]
+    fn a4578_s7_the_tools_output_goes_to_files_so_it_runs_to_its_end() {
+        let stem = format!("s7-add2-{}", std::process::id());
+        let mut c = std::process::Command::new("sh");
+        c.args(["-c", "[ -p /dev/stdout ] && echo pipe || echo file; { [ -p /dev/stderr ] && echo pipe || echo file; } >&2; exit 7"]);
+        let out = super::tool_output_by_files(&mut c, &stem).expect("the tool ran");
+        let text = |b: &[u8]| String::from_utf8_lossy(b).trim().to_string();
+        assert_eq!((text(&out.stdout), text(&out.stderr), out.status.code()), ("file".into(), "file".into(), Some(7)), "S7-ADD2");
+        let left = std::fs::read_dir(std::env::temp_dir()).expect("temp").flatten().filter(|e| e.file_name().to_string_lossy().contains(&stem)).count();
+        assert_eq!(left, 0, "S7-ADD2 files left behind");
+        let source = include_str!("main.rs");
+        let at = source.find("async fn rotate_dept_daemon(").expect("rotate_dept_daemon");
+        let body = &source[at..at + source[at..].find("\n}\n").expect("its end")];
+        assert!(body.contains("tool_output_by_files(&mut cmd,"), "S7-ADD2 the restart of a department still writes into pipes");
+    }
+
+    /// RED-S7-R4 A (HEAD-RULING-S7-R4-A4994-707.md; R4-DESIGN-706.md 2): the acting side compares what the owner confirmed with the live identify and org.status:
+    /// the list's rule for the roles, the daemon on the fields both carry, and a confirmed identity that cannot be read now is never "the same" (fail closed).
+    #[test]
+    fn a4578_s7_r4_the_acting_side_compares_what_was_confirmed() {
+        // changed for TICKET-BUTTON 1 (seat instances role@surface_id) and 2 (an identity-free confirmation is refused)
+        let live = json!({"surfaces": [{"role": "master", "surface_id": 1, "agent_alive": true}, {"role": "worker", "surface_id": 2, "agent_alive": true},
+                                       {"role": "cso", "surface_id": 3, "agent_alive": true, "exited": true}, {"role": "worker-2", "surface_id": 4}]});
+        assert_eq!(seat_roles(&live), (vec!["master@1".to_string(), "worker@2".to_string()], vec!["worker-2@4".to_string()]), "R4 the list's rule");
+        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let c = |pid: Option<u64>, roster: &[&str], unread: &[&str]| Confirmed {
+            pid: pid.map(Value::from), started: pid.map(|_| Value::from(1)), roster: names(roster), unread: names(unread) };
+        let id = json!({"daemon_pid": 100, "started_at": 1});
+        let rows = [
+            (c(Some(100), &["master@1", "worker@2"], &["worker-2@4"]), id.clone(), None),
+            (c(Some(300), &["master@1", "worker@2"], &["worker-2@4"]), id.clone(), Some("dept_changed:daemon")),
+            (c(Some(100), &["master@1"], &["worker-2@4"]), id.clone(), Some("dept_changed:roster")),
+            (c(Some(100), &["master@1", "worker@2"], &[]), id.clone(), Some("dept_changed:unread")),
+            (c(Some(100), &["master@1", "worker@2"], &["worker-2@4"]), json!({"version": "0.15.5"}), Some("dept_unread:identity")),
+            // TICKET-BUTTON 2 (was None, "the seats decide"): no identity confirmed = not comparable = refused; every supported daemon gives both fields
+            (c(None, &["master@1", "worker@2"], &["worker-2@4"]), json!({"version": "0.15.5"}), Some("dept_unread:identity")),
+        ];
+        for (conf, idv, want) in rows {
+            assert_eq!(confirmed_differs(&conf, &idv, &live).as_deref(), want, "R4 A");
+        }
+    }
+
+    /// TICKET-BUTTON 1 (CEO A6178; ITEM-0157 point 1, codex r4 M1): what was confirmed is seat INSTANCES, role@surface_id. A seat replaced by another of its role,
+    /// or a second seat of a role, is another department = refused, nothing stopped; a seat without its id cannot be named = refused. Roles alone pass all three.
+    #[test]
+    fn button_1_a_replaced_or_added_seat_of_the_same_role_is_refused() {
+        let at = |seats: &[(&str, u64)]| json!({"surfaces": seats.iter().map(|(r, n)| json!({"role": r, "surface_id": n, "agent_alive": true})).collect::<Vec<_>>()});
+        assert_eq!(seat_roles(&at(&[("worker", 3), ("master", 1), ("worker", 7)])).0, vec!["master@1", "worker@3", "worker@7"], "BUTTON 1 each seat once, sorted");
+        let id = json!({"daemon_pid": 100, "started_at": 1});
+        let shown = Confirmed { pid: Some(json!(100)), started: Some(json!(1)), roster: vec!["master@1".into(), "worker@3".into()], unread: vec![] };
+        assert_eq!(confirmed_differs(&shown, &id, &at(&[("master", 1), ("worker", 3)])), None, "BUTTON 1 the same seats");
+        assert_eq!(confirmed_differs(&shown, &id, &at(&[("master", 1), ("worker", 88)])).as_deref(), Some("dept_changed:roster"), "BUTTON 1 worker 3 replaced by worker 88");
+        assert_eq!(confirmed_differs(&shown, &id, &at(&[("master", 1), ("worker", 3), ("worker", 9)])).as_deref(), Some("dept_changed:roster"), "BUTTON 1 a second worker");
+        let no_id = json!({"surfaces": [{"role": "master", "surface_id": 1, "agent_alive": true}, {"role": "worker", "agent_alive": true}]});
+        assert_eq!(confirmed_differs(&shown, &id, &no_id).as_deref(), Some("dept_unread:seat"), "BUTTON 1 a seat without its id");
+        let unread = json!({"surfaces": [{"role": "master", "surface_id": 1, "agent_alive": true}, {"role": "worker", "surface_id": 3, "agent_alive": true},
+                                         {"role": "worker-2", "surface_id": 5}]});
+        let with_unread = Confirmed { unread: vec!["worker-2@4".into()], ..shown };
+        assert_eq!(confirmed_differs(&with_unread, &id, &unread).as_deref(), Some("dept_changed:unread"), "BUTTON 1 an unreadable seat replaced");
+    }
+
+    /// TICKET-BUTTON 2-3 (ITEM-0157 point 2, codex r4 M2): a restart needs the daemon's identity, both fields, in what was confirmed AND in the live identify
+    /// (retries pass here too); missing on either side = dept_unread:identity, never "the same daemon". No seats, so only the identity decides.
+    #[test]
+    fn button_2_a_restart_needs_the_daemon_identity_on_both_sides() {
+        let live = json!({"surfaces": []});
+        let c = |pid: Option<u64>, started: Option<u64>| Confirmed { pid: pid.map(Value::from), started: started.map(Value::from), roster: vec![], unread: vec![] };
+        let id = json!({"daemon_pid": 100, "started_at": 1});
+        assert_eq!(confirmed_differs(&c(Some(100), Some(1)), &id, &live), None, "BUTTON 2 the same daemon, both fields");
+        for (conf, now, why) in [
+            (c(None, None), id.clone(), "a confirmation without identity (both identifies failed at the press)"),
+            (c(Some(100), None), id.clone(), "a confirmation without the start"),
+            (c(None, Some(1)), id.clone(), "a confirmation without the pid"),
+            (c(Some(100), Some(1)), json!({"daemon_pid": 100}), "a live identify without the start"),
+            (c(Some(100), Some(1)), json!({"version": "0.15.5"}), "a live identify without either field"),
+        ] {
+            assert_eq!(confirmed_differs(&conf, &now, &live).as_deref(), Some("dept_unread:identity"), "BUTTON 2 {why}");
+        }
+    }
+
+    /// TICKET-BUTTON 4 (ITEM-0157 ADD1, 706 option B2): "restart anyway" holds for the save report that was shown, no further. The check runs again: every seat
+    /// not saved now must be among the shown ones (by surface; a daemon that did not answer as dept:<name>); else dept_changed:unsaved (the press asks again).
+    /// No answer now after a shown report = dept_unread:saves. shown = None (he was told the check gave no answer): the same no-answer goes on, a seat not saved not.
+    #[test]
+    fn button_4_restart_anyway_holds_for_the_report_that_was_shown() {
+        let report = |seats: &[(&str, &str)]| -> Result<Value, String> {
+            Ok(json!({"all_saved": false, "nodes": seats.iter().map(|(s, o)| json!({"surface": s, "outcome": o})).collect::<Vec<_>>()}))
+        };
+        let shown = vec!["surface:3".to_string()];
+        let seen = Some(&shown[..]);
+        assert_eq!(anyway_refusal(Ok(json!({"all_saved": true, "nodes": []})), seen), None, "BUTTON 4 all saved now");
+        assert_eq!(anyway_refusal(report(&[("surface:1", "saved"), ("surface:3", "timeout")]), seen), None, "BUTTON 4 the seat he was shown");
+        assert_eq!(anyway_refusal(report(&[("surface:3", "timeout"), ("surface:88", "timeout")]), seen).as_deref(), Some("dept_changed:unsaved"),
+                   "BUTTON 4 worker 88 was not shown");
+        assert_eq!(anyway_refusal(report(&[("surface:3", "saved"), ("surface:9", "delivery_failed")]), seen).as_deref(), Some("dept_changed:unsaved"),
+                   "BUTTON 4 another seat not saved now");
+        assert_eq!(anyway_refusal(Ok(json!({"all_saved": false, "nodes": [{"outcome": "timeout"}]})), seen).as_deref(), Some("dept_changed:unsaved"),
+                   "BUTTON 4 a seat without its surface cannot have been shown");
+        let mute = || -> Result<Value, String> { Ok(json!({"all_saved": false, "nodes": [], "unreachable": [{"dept": "dept-1", "kind": "unresponsive"}, {"dept": "dept-9", "kind": "down"}]})) };
+        assert_eq!(anyway_refusal(mute(), seen).as_deref(), Some("dept_changed:unsaved"), "BUTTON 4 a daemon that did not answer was not shown");
+        let told = vec!["dept:dept-1".to_string()];
+        assert_eq!(anyway_refusal(mute(), Some(&told[..])), None, "BUTTON 4 the daemon that did not answer was shown");
+        assert_eq!(anyway_refusal(Err("verify_failed: x".into()), seen).as_deref(), Some("dept_unread:saves"), "BUTTON 4 no answer now, a report was shown");
+        assert_eq!(anyway_refusal(Err("verify_failed: x".into()), None), None, "BUTTON 4 he was told the check gives no answer");
+        assert_eq!(anyway_refusal(report(&[("surface:3", "timeout")]), None).as_deref(), Some("dept_changed:unsaved"), "BUTTON 4 told no answer, now a seat not saved");
+    }
+
+    /// TICKET-BUTTON 4 in the acting side: with "restart anyway" the save check runs again (no bare yes), after H and before the live compare; the press sends
+    /// what it showed.
+    #[test]
+    fn button_4_restart_anyway_runs_the_save_check_again() {
+        let src = include_str!("main.rs");
+        let prod = &src[..src.find("#[cfg(test)]\nmod tests {").expect("test module boundary")];
+        let at = prod.find("async fn rotate_dept_daemon(").expect("rotate_dept_daemon");
+        let body = &prod[at..at + prod[at..].find("\n}\n").expect("fn end")];
+        let (check, anyway, compare) = (body.find("drain_verify_using("), body.find("anyway_refusal("), body.find("check_confirmed(&sock, c, false)"));
+        assert!(check.is_some() && anyway.is_some() && compare.is_some() && check < anyway && anyway < compare,
+                "BUTTON 4 the anyway path runs the save check again, before the live compare");
+        assert!(!body.contains("anyway != Some(true)"), "BUTTON 4 anyway no longer skips the save check");
+        assert!(body.contains("shown: Option<Vec<String>>"), "BUTTON 4 the press sends what it showed");
+    }
+
+    /// RED-S7-R4 C: one action per department at a time, for every caller (a press after the app's bound, restart-all, a second window): the second is refused;
+    /// the name is free again when the first ends; another department is free.
+    #[test]
+    fn a4578_s7_r4_one_action_per_department() {
+        let first = DeptActing::take("dept-r4-a").expect("first");
+        assert_eq!(DeptActing::take("dept-r4-a").err().as_deref(), Some("dept_busy"), "R4 never twice");
+        let other = DeptActing::take("dept-r4-b").expect("another department");
+        drop(first);
+        assert!(DeptActing::take("dept-r4-a").is_ok(), "R4 free again");
+        drop(other);
+    }
+
+    /// RED-S7-R4 B: the save check's answer inside the acting side: all saved = go on; unsaved = its list for F3's question; no answer = F3's other question.
+    #[test]
+    fn a4578_s7_r4_save_check_refusals() {
+        assert_eq!(save_refusal(Ok(json!({"all_saved": true, "nodes": []}))), None);
+        assert_eq!(save_refusal(Ok(json!({"all_saved": false, "nodes": [{"role": "worker-2"}]}))).as_deref(),
+                   Some(r#"unsaved:{"all_saved":false,"nodes":[{"role":"worker-2"}]}"#));
+        assert_eq!(save_refusal(Err("verify_failed: x".into())).as_deref(), Some("unsaved_unknown:verify_failed: x"));
+    }
+
+    /// RED-S7-R4 A: right before the stop the acting side reads the LIVE department (identify + org.status): a worker that joined = refused, nothing stopped;
+    /// a department that does not answer = refused (fail closed); a start is refused while a daemon answers and goes on where none listens.
+    #[cfg(unix)]
+    #[test]
+    fn a4578_s7_r4_the_live_department_is_read_before_the_stop() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+        let dir = std::env::temp_dir().join(format!("cys-s7-r4-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let (live, none) = (dir.join("live.sock"), dir.join("none.sock"));
+        let _ = (std::fs::remove_file(&live), std::fs::remove_file(&none));
+        tauri::async_runtime::block_on(async {
+            let l = tokio::net::UnixListener::bind(&live).unwrap();
+            tauri::async_runtime::spawn(async move {
+                while let Ok((mut s, _)) = l.accept().await {
+                    let (r, mut w) = s.split();
+                    let mut line = String::new();
+                    let _ = BufReader::new(r).read_line(&mut line).await;
+                    let result = if line.contains("system.identify") {
+                        json!({"daemon_pid": 100, "started_at": 1})
+                    } else {
+                        json!({"surfaces": [{"role": "master", "surface_id": 1, "agent_alive": true}, {"role": "worker", "surface_id": 2, "agent_alive": true},
+                                            {"role": "worker-2", "surface_id": 3, "agent_alive": true}]}) // surface ids: changed for TICKET-BUTTON 1
+                    };
+                    let _ = w.write_all(format!("{}\n", json!({"ok": true, "result": result})).as_bytes()).await;
+                }
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let shown = Confirmed { pid: Some(json!(100)), started: Some(json!(1)), roster: vec!["master@1".into(), "worker@2".into()], unread: vec![] };
+            assert_eq!(check_confirmed(&live, &shown, false).await.err().as_deref(), Some("dept_changed:roster"), "R4 a worker joined");
+            let now = Confirmed { roster: vec!["master@1".into(), "worker-2@3".into(), "worker@2".into()], ..shown }; // in seat_roles' (and the UI's) sorted order: '-' sorts before '@'
+            assert_eq!(check_confirmed(&live, &now, false).await, Ok(()), "R4 the same department");
+            assert_eq!(check_confirmed(&none, &now, false).await.err().as_deref(), Some("dept_unread:live"), "R4 nothing answers: refused");
+            assert_eq!(check_confirmed(&live, &now, true).await.err().as_deref(), Some("dept_changed:daemon"), "R4 a start while a daemon answers");
+            assert_eq!(check_confirmed(&none, &now, true).await, Ok(()), "R4 a start where none listens");
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// RED-S7-R4 order in the acting side: the guard first; in a department's restart H, then the save check on the live seats, then the live compare, then
+    /// the stop; in a start the compare before the tool; the KNOWN gap after the compare is said where it is.
+    #[test]
+    fn a4578_s7_r4_order_in_the_acting_side() {
+        let src = include_str!("main.rs");
+        let prod = &src[..src.find("#[cfg(test)]\nmod tests {").expect("test module boundary")];
+        let body = |head: &str| {
+            let at = prod.find(head).unwrap_or_else(|| panic!("{head} missing"));
+            &prod[at..at + prod[at..].find("\n}\n").expect("fn end")]
+        };
+        let ordered = |b: &str, parts: &[&str]| {
+            let at: Vec<usize> = parts.iter().map(|p| b.find(p).unwrap_or(usize::MAX)).collect();
+            at.windows(2).all(|w| w[0] < w[1] && w[1] != usize::MAX)
+        };
+        let rotate = body("async fn rotate_dept_daemon(");
+        assert!(ordered(rotate, &["DeptActing::take(&name)?", "prepare_department_rotation_binaries().await?;", "drain_verify_using(",
+                                  "check_confirmed(&sock, c, false)", ".arg(\"rotate\")"]), "R4 restart order");
+        assert!(rotate.contains("KNOWN"), "R4 the residual gap is said in the code");
+        let launch = body("async fn launch_dept_daemon(");
+        assert!(ordered(launch, &["DeptActing::take(&name)?", "check_confirmed(", ".arg(\"launch\")"]), "R4 start order");
     }
 
     #[test]
@@ -12561,6 +13762,83 @@ exit 0
         assert_eq!(decide_pending_update(false, Some("0.12.51"), "0.12.51", true), Skip, "동일 버전=Skip(prior_state 무관)");
     }
 
+    /// The window of ui/src/main.ts, as far as the failed update goes: it hears nothing before it listens, fetches the kept
+    /// notices right after, and says of the failed update that it was shown. One text per kind.
+    #[derive(Default)]
+    struct PretendWindow {
+        listens: std::cell::Cell<bool>,
+        toasts: std::cell::RefCell<std::collections::BTreeMap<String, String>>,
+    }
+
+    impl PretendWindow {
+        fn show(&self, notice: &Value) {
+            let part = |k: &str| notice[k].as_str().unwrap_or_default().to_string();
+            self.toasts.borrow_mut().insert(part("kind"), part("message"));
+            if notice["kind"] == init_pack_words::UPDATE_FAILED {
+                onboard_notice_shown(part("message"));
+            }
+        }
+
+        fn fetch(&self) {
+            onboard_notices().iter().for_each(|n| self.show(n));
+        }
+
+        fn begin(&self) {
+            self.listens.set(true);
+            self.fetch();
+        }
+
+        fn texts(&self) -> Vec<String> {
+            self.toasts.borrow().values().cloned().collect()
+        }
+    }
+
+    impl init_pack_words::StartWindow for PretendWindow {
+        fn emit(&self, event: &str, payload: Value) -> tauri::Result<()> {
+            match event {
+                "onboard-notice" if self.listens.get() => self.show(&payload),
+                "update-error" if self.listens.get() => self.show(&json!({"kind": event, "message": payload})),
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    /// The two tests of the kept notices use one list of the app.
+    static ONBOARD_TEST: Mutex<()> = Mutex::new(());
+
+    /// What the user sees of a failed update, and what a reloaded window shows afterwards.
+    fn failed_update_as_seen(listens: bool) -> (Vec<String>, Vec<String>) {
+        let _one = ONBOARD_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        ONBOARD_NOTICES.lock().unwrap().clear();
+        let (window, reloaded) = (PretendWindow::default(), PretendWindow::default());
+        if listens {
+            window.begin();
+        }
+        tell_update_withheld(&window, Some("No space left".into()));
+        if !listens {
+            window.begin();
+        }
+        reloaded.begin();
+        (window.texts(), reloaded.texts())
+    }
+
+    /// Addition 18, 5 (codex round 2, finding 5): the window reloads after the app has answered and before anything is on the
+    /// screen. The next window still shows the failed update, the one after that does not.
+    #[test]
+    fn a6682_a_failed_update_waits_until_it_was_shown() {
+        let _one = ONBOARD_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        ONBOARD_NOTICES.lock().unwrap().clear();
+        let (gone, next, last) = (PretendWindow::default(), PretendWindow::default(), PretendWindow::default());
+        tell_update_withheld(&gone, Some("No space left".into()));
+        let lost = onboard_notices();
+        assert_eq!(lost.len(), 1, "premise: the answer that nobody receives");
+        next.begin();
+        assert!(next.texts().iter().any(|t| t.starts_with("No space left")), "the notice went with the lost answer");
+        last.begin();
+        assert_eq!(last.texts(), Vec::<String>::new(), "it was shown, and a reload shows it again");
+    }
+
     /// ★(0.15.0 · S5-PINS 6/9) appendix A-1 #19 / A-2 #13 "업데이트 뒤 팩 반영 실패 시 표지 유지·좌석 복원 보류"
     /// (H-09-A2-13-01 · H-10-A1-19-01 · RULINGS HN3 · stage-5 map H2 "Nothing pins the app's `!pack_ok` withholding
     /// branch"): when `cys init-pack` did not succeed after an update — a non-zero exit, or the sidecar could not be
@@ -12587,7 +13865,14 @@ exit 0
         let b = f.find("if !pack_ok {").expect("팩 반영 실패 시 보류 분기 소실");
         let end = b + f[b..].find("\n        return;\n    }\n").expect("보류 분기가 return 으로 끝나지 않는다 — 실패해도 복원으로 흘러간다");
         let branch = &f[b..end];
-        assert!(branch.contains("app.emit(") && branch.contains("\"update-error\""), "보류 분기가 기존 알림을 내지 않는다");
+        assert!(branch.contains("tell_update_withheld(app, said);"), "보류 분기가 알림을 내지 않는다");
+        // A6682 (CEO A6910): the notice itself by behaviour, for a window that listens and for one that does not listen yet.
+        for listens in [true, false] {
+            let (seen, after_a_reload) = failed_update_as_seen(listens);
+            assert_eq!(seen.len(), 1, "창이 듣는 중 = {listens}: 실패한 업데이트가 화면에 한 번 보여야 한다: {seen:?}");
+            assert!(seen[0].starts_with("No space left\n\n새 팩 반영(init-pack) 실패"), "{seen:?}");
+            assert_eq!(after_a_reload, Vec::<String>::new(), "창이 듣는 중 = {listens}: 새로 고친 창에 다시 뜬다");
+        }
         for forbidden in ["spawn_org_restore(", "run_sidecar_restore", "run_restore(", "remove_file(", "std::fs::write(", "fs::rename("] {
             assert!(!branch.contains(forbidden), "팩 반영 실패 분기에 `{forbidden}` — 좌석 복원 보류·표지 유지가 깨진다");
         }
@@ -13023,7 +14308,8 @@ exit 0
             "return Err(e.to_string());",
             "#[cfg(target_os = \"macos\")]\n    if let Some(msg) = bundle_integrity_guidance() {",
             "return Err(msg);",
-            "sealed_sidecar_cys(&[\"drain\"]).status()",
+            "sealed_sidecar_cys(&[\"drain\"]).env(cys::ENV_SOCKET, sock).status()",
+            "saving_was_refused(",
             "std::fs::write(pending_restore_path(), \"\")",
             "stop_running_daemon().await;",
             "app.restart();",
@@ -14719,6 +16005,9 @@ exit 0
             ("async fn ensure_daemon(", &[("killwords", 0)]),
             // 0.15.3 ROTATE-STALE-ROLE moved the builder line, unchanged plus the identity scrub, into bundled_cysd_command.
             ("fn spawn_bundled_cysd(", &[("killwords", 0), (".spawn(", 1)]),
+            // A4578 M3 (A5 P1): the boot's first start follows the shared plan; Windows runs `cys daemon start`, spawned and
+            // not waited for (P1 ruling M6: the async boot step is never held). It starts a process; it stops none.
+            ("fn bootstrap_start(", &[("killwords", 0), ("Command::new", 1), (".spawn(", 1)]),
             ("fn bundled_cysd_command(", &[("killwords", 0), ("Command::new", 1)]),
             ("async fn rpc_oneshot(", &[("killwords", 0), ("rpc_oneshot(", 1)]),
             ("async fn install_update(", &[("killwords", 0)]),
@@ -14777,7 +16066,7 @@ exit 0
         assert_eq!(on.matches("spawn()").count(), 1, "ensure_daemon_on spawns at one place");
         assert!(row3 < reset && reset < spawn, "probe -> reset check -> spawn (the base order)");
         assert!(
-            on.contains("    match wait_for_readiness(socket, ROW4_ATTEMPTS).await {\n        Readiness::Answers => Ok(()),\n        Readiness::NotAnswering(why) => Err(not_answering_error(&why, readiness_budget(ROW4_ATTEMPTS), true)),\n        Readiness::Unreachable => Err(\"cysd did not come up within 4s\".into()),"),
+            on.contains("    match wait_for_readiness(socket, ROW4_ATTEMPTS).await {\n        Readiness::Answers => Ok(()),\n        Readiness::NotAnswering(why) => Err(not_answering_error(&why, readiness_budget(ROW4_ATTEMPTS), true)),\n        Readiness::Unreachable => Err(format!(\"cysd did not come up within {}s\", readiness_budget(ROW4_ATTEMPTS).as_secs())),"),
             "row 4 is REPLY-HEALTH and says which way it failed"
         );
         // ★C-LOUD-STICKY: rows 4 and 5 read `wait_for_readiness`, which must never let a later failed connect replace an
@@ -14802,7 +16091,7 @@ exit 0
         );
         let main_fn = wu_code(wu_seg("fn main() {"));
         let first = main_fn
-            .find("let mut result = boot_first_daemon_step(\n                    &default_socket(),\n                    launchd_owns,\n                    cys::factory_reset::reset_in_progress,\n                    spawn_bundled_cysd,\n                    |m| {\n                        let _ = handle.emit(\"daemon-error\", m);")
+            .find("let mut result = boot_first_daemon_step(\n                    &default_socket(),\n                    launchd_owns,\n                    cys::factory_reset::reset_in_progress,\n                    move || bootstrap_start(launchd_owns),\n                    |m| {\n                        let _ = handle.emit(\"daemon-error\", m);")
             .expect("the boot's first daemon step, emitting into daemon-error");
         let retry = main_fn.find("                if result.is_err() {").expect("the retry loop");
         let retry_arm = main_fn
@@ -14811,7 +16100,7 @@ exit 0
         let ready = main_fn.find("let _ = handle.emit(\"daemon-ready\", ());").expect("daemon-ready");
         assert!(first < retry && retry < retry_arm && retry_arm < ready, "first step -> retry loop -> daemon-ready");
         assert_eq!(main_fn.matches("boot_first_daemon_step(").count(), 1);
-        assert_eq!(prod.matches("spawn_bundled_cysd").count(), 3, "the spawner: its definition, ensure_daemon and the boot step");
+        assert_eq!(prod.matches("spawn_bundled_cysd").count(), 3, "the spawner: its definition, ensure_daemon and bootstrap_start");
         let install = wu_code(wu_seg("async fn install_update("));
         assert!(install.contains("update_session_guard(force, live_session_count).await?;"), "A1: the guard with the real counter");
         assert_eq!(install.matches("live_session_count").count(), 1, "install_update asks the count only through the guard");
@@ -17047,6 +18336,10 @@ echo {PROBE_BEGIN_MARK_D}; which -a cysd-no-such-binary-xyz; echo {PROBE_END_MAR
         assert!(msg.contains("winget install Anthropic.Claude"), "install_hint 미표출: {msg}");
         assert!(msg.contains("cso=missing"), "역할·판정 미표출: {msg}");
         assert!(matches!(cys_boot_signal(Some(1), fatal), BootSignal::Warn(_)));
+
+        // 0156-LOGINWORDS: a seat that is held says so in `hint`; that is no broken install, and its words are shown too
+        let held = r#"{"roles":[{"role":"cso","outcome":"failed","mandatory":true,"hint":"sign in to Claude once"}]}"#;
+        assert!(boot_json_fatal_message(held).unwrap().contains("cso=failed → sign in to Claude once"));
     }
 
     /// busy(exit 75)는 실패가 아니라 정보다 — 훅↔GUI 중첩 부트는 정상 시나리오다(G11·하드 제약 6-⑧).
@@ -18585,6 +19878,21 @@ osascript 를 실행할 수 없어 건너뜁니다({e}) — macOS 가 아닌 환
             "maybe_macos_onboard",
             "onboard_init_pack",
             "maybe_windows_onboard",
+            // A4578 A5 P4 A1 (12e983b27): its callers are stop_running_daemon's unix-only line (main.rs) and a4578_a5_tests (unix + test).
+            "wait_daemon_exit",
+            // A4578 A5 P4 (920e4f9a3): a unix-only test module; nothing calls a test module.
+            "a4578_a5_tests",
+            // ★(0.15.6 · INT bin reds 2b) 2732b75c's Mac department recovery: `mod dept_recovery` and its test module
+            //   `dept_recovery_tests`. Every caller was checked: each `dept_recovery::` use (approval_scope_rows,
+            //   approval_scope, review_department_registration, repair_approval_rpc, revert_member, revert_connection, department_removed)
+            //   sits under a statement- or block-level #[cfg(target_os = "macos")], and each `dept_recovery_tests::` use
+            //   (default_socket, repair_approval_decide, depts_registry_path) under #[cfg(all(test, target_os = "macos"))].
+            "dept_recovery",
+            "dept_recovery_tests",
+            // (0.15.6, 0156-WIN5) a42df35a2's Mac update swap, `mod mac_update`. Every caller was checked: spawn_seal_selfdiag is a macOS-only
+            //   item itself (above), and both uses in install_update sit under a statement-level #[cfg(target_os = "macos")]; the app
+            //   compiles for Windows (cargo check --target x86_64-pc-windows-msvc, 3a866b401).
+            "mac_update",
         ];
 
         // ★MINOR-4(2026-08-25 7R) **`fn` 만 보던 스캐너를 아이템 전반으로 넓힌다.**
@@ -19139,6 +20447,39 @@ osascript 를 실행할 수 없어 건너뜁니다({e}) — macOS 가 아닌 환
     }
 
     // ═════════ 0.14.44 WC — C2 부서 항목 응답(feed_list_all · feed_reply 의 socket 인자) ═════════
+    #[test]
+    fn p12a_approval_registry_preserves_unknown_and_refuses_before_token_or_rpc() {
+        let root = std::env::temp_dir().join(format!("p12a-registry-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&root).unwrap();
+        let registry = root.join("depts.json");
+        let head = std::path::PathBuf::from("/fixture/base/cys.sock");
+        let lane = std::path::PathBuf::from("/fixture/cys-dept-example/cys.sock");
+        let dir_of = |path: &std::path::Path| path.parent().map(std::path::Path::to_path_buf);
+        let classify = |registry: &std::path::Path| {
+            let paths = read_approval_registry(registry).ok().map(|rows| rows.into_iter().map(|(_, path, _)| path).collect::<Vec<_>>());
+            approval_socket_with(&lane, &head, paths.as_deref(), &dir_of)
+        };
+        assert_eq!(classify(&registry), ApprovalSocket::RegistryUnknown);
+        assert_eq!(classify(&root), ApprovalSocket::RegistryUnknown, "a directory cannot be read as a registry");
+        std::fs::write(&registry, b"{").unwrap();
+        assert_eq!(classify(&registry), ApprovalSocket::RegistryUnknown);
+        std::fs::write(&registry, br#"{"depts":[]}"#).unwrap();
+        assert_eq!(classify(&registry), ApprovalSocket::RegistryUnknown);
+        std::fs::write(&registry, br#"{"depts":{}}"#).unwrap();
+        assert_eq!(classify(&registry), ApprovalSocket::NotAllowed);
+        std::fs::write(&registry, serde_json::to_vec(&json!({"depts":{"dept-example":{"socket":lane}}})).unwrap()).unwrap();
+        assert_eq!(classify(&registry), ApprovalSocket::Allowed);
+        assert_eq!(approval_socket_with(&head, &head, None, &dir_of), ApprovalSocket::Allowed);
+        for (access, code) in [
+            (ApprovalSocket::NotAllowed, "socket_not_allowed:"),
+            (ApprovalSocket::RegistryUnknown, "registry_unavailable:"),
+        ] {
+            let blocked = repair_approval_params(access, json!({}), || panic!("refused route read token"))
+                .map(|_| -> Value { panic!("refused route reached the RPC boundary") });
+            assert!(blocked.unwrap_err().starts_with(code));
+        }
+    }
 
     fn pb(s: &str) -> std::path::PathBuf {
         std::path::PathBuf::from(s)
@@ -19402,8 +20743,10 @@ osascript 를 실행할 수 없어 건너뜁니다({e}) — macOS 가 아닌 환
                 // the OS user verification, decides); no deletion verb is sent by it.
                 "repair_approval_rpc".to_string(),
                 // 0.15.0 T6 (interpretation 36): the revert button is a human's — old expectation had no
-                // repair_revert_last in this set
-                "repair_revert_last".to_string(),
+                // repair_revert_bound in this set
+                "repair_revert_bound".to_string(),
+                // Ghost (0156): the owner's "Reset pending-input record" - accounting only, the shown frame validated by the daemon.
+                "reset_pending_input".to_string(),
                 "send_input".to_string(),
                 "trash_delete".to_string(),
                 "trash_preview_poll".to_string(),
@@ -19526,13 +20869,13 @@ mod repair_stub_tests {
         assert_eq!(prod.matches(head).count(), 1, "exactly one invoke_handler registration");
         let i = prod.find(head).expect("invoke_handler 소실");
         let reg = &prod[i..i + prod[i..].find("\n        ])").expect("핸들러 목록 끝")];
-        for name in ["repair_approval_list", "repair_approval_decide", "repair_revert_last", "repair_office_assets"] {
+        for name in ["repair_approval_list", "repair_approval_decide", "repair_revert_bound", "repair_office_assets"] {
             assert!(reg.lines().any(|l| l.trim() == format!("{name},")), "{name} 이 invoke_handler 에 등재되지 않았다");
         }
         for sig in [
             "async fn repair_approval_list(socket: Option<String>) -> Result<Value, String> {",
-            "async fn repair_approval_decide(request_id: String, decision: String, socket: Option<String>) -> Result<(), String> {",
-            "async fn repair_revert_last(socket: Option<String>) -> Result<Value, String> {",
+            "async fn repair_approval_decide(request_id: String, decision: String, socket: Option<String>, binding: Option<String>) -> Result<(), String> {",
+            "async fn repair_revert_bound(window: tauri::Window, socket: Option<String>, action: String, reference: Option<String>) -> Result<Value, String> {",
         ] {
             assert_eq!(prod.matches(&format!("#[tauri::command]\n{sig}")).count(), 1, "signature drifted: {sig}");
         }
@@ -19543,33 +20886,46 @@ mod repair_stub_tests {
             // token read; an unknown decision word is refused before any request. No call here reaches
             // a daemon (none of these sockets exists).
             let gate = repair_approval_list(Some("/x.sock".into())).await.unwrap_err();
-            assert!(gate.starts_with("socket_not_allowed:"), "{gate}");
-            let gate = repair_approval_decide("rq-1".into(), "approve".into(), Some("/x.sock".into())).await.unwrap_err();
-            assert!(gate.starts_with("socket_not_allowed:"), "{gate}");
-            let bad = repair_approval_decide("rq-1".into(), "allow".into(), Some("/x.sock".into())).await.unwrap_err();
+            assert!(gate.starts_with("socket_not_allowed:") || gate.starts_with("registry_unavailable:"), "{gate}");
+            let gate = repair_approval_decide("rq-1".into(), "approve".into(), Some("/x.sock".into()), None).await.unwrap_err();
+            assert!(gate.starts_with("socket_not_allowed:") || gate.starts_with("registry_unavailable:"), "{gate}");
+            let bad = repair_approval_decide("rq-1".into(), "allow".into(), Some("/x.sock".into()), None).await.unwrap_err();
             assert!(bad.starts_with("invalid_decision:"), "{bad}");
-            // T6 (rewrite — old expectation `Err(nyi)`): the body exists; with no daemon at the given
-            // socket it answers a sentence and never starts a daemon (appendix A 1-16)
-            let r = repair_revert_last(Some("/nonexistent-dir-t6/cys.sock".into())).await;
-            assert!(matches!(&r, Err(m) if m.contains("데몬에 닿지 못했습니다")), "{r:?}");
-            assert_ne!(r, Err(nyi.clone()));
+            assert!(revert_member(Some("/nonexistent-dir-t6/cys.sock")).is_err());
+            assert!(!nyi.is_empty());
         });
     }
 
-    /// T6 — '직전 수리 되돌리기' picks the newest repair in force of this lane (then of any lane), never
-    /// a closed one; none in force → no pick.
     #[test]
-    fn repair_revert_last_picks_newest_in_force() {
-        // RULINGS CT11 — REWRITTEN. Old expectation: the app picked from `repair.list` by repair NUMBER,
-        // this lane's own first — `{R-2 probation base, R-10 in_use base, R-11 reverted base,
-        // R-12 probation dept-x}` → "R-10". Now the daemon chooses by this lane's application
-        // evidence; the app sends `{"latest": true}` (+ the operator token when it has one) and names
-        // no repair itself.
-        assert_eq!(repair_revert_last_params(None), serde_json::json!({"latest": true}));
+    fn row9b_native_reference_is_scoped_and_single_use() {
+        let mut book = RevertBook::default();
+        let now = std::time::Instant::now();
+        let preview = serde_json::json!({"repair":"R-1"});
+        for changed in ["window", "socket", "roster", "expiry", "ok"] {
+            let key = book.issue("window","socket","roster",preview.clone(),now);
+            let pick = |s| if s == changed { "other" } else { s };
+            let taken = book.take(pick("window"),pick("socket"),pick("roster"),&key,
+                now + std::time::Duration::from_secs(if changed == "expiry" { 121 } else { 1 }));
+            assert_eq!(taken.is_ok(),changed == "ok","{changed}");
+            assert!(book.take("window","socket","roster",&key,now).is_err());
+        }
+    }
+
+    /// Ghost (0156): the owner reset sends exactly the shown frame (renamed to the daemon keys), `confirmed_empty` and the
+    /// token; a frame read while the pane was drawing (no output generation) sends nothing.
+    #[test]
+    fn reset_pending_input_sends_only_the_shown_frame() {
+        let frame = serde_json::json!({"input_gen": 7, "output_gen": 12, "pending_bytes": 5, "human_bytes": 5,
+            "created_at": 1.5, "rows": 24, "cols": 200, "geometry_gen": 0, "text": "screen", "verdict": "empty"});
         assert_eq!(
-            repair_revert_last_params(Some("tok".into())),
-            serde_json::json!({"latest": true, "operator_token": "tok"})
+            reset_pending_input_params(3, &frame, Some("tok".into())).unwrap(),
+            serde_json::json!({"surface_id": 3, "created_at": 1.5, "input_gen": 7, "output_gen": 12,
+                "pending_input_bytes": 5, "pending_input_human_bytes": 5, "rows": 24, "cols": 200, "geometry_gen": 0,
+                "confirmed_empty": true, "operator_token": "tok"})
         );
+        let mut drawing = frame.clone();
+        drawing["output_gen"] = serde_json::Value::Null;
+        assert!(reset_pending_input_params(3, &drawing, Some("tok".into())).is_err());
     }
 
     /// Appendix A 1-16: the button's command never starts a daemon — it talks to the socket only
@@ -19577,11 +20933,11 @@ mod repair_stub_tests {
     /// RULINGS CT11: the palette's confirmation says what each platform does — Windows: the two-move
     /// deposit-first form, never "원자적 맞바꾸기" — and names the most recently APPLIED repair.
     #[test]
-    fn repair_revert_last_sentences_are_platform_true() {
+    fn repair_revert_bound_sentences_are_platform_true() {
         let ui = include_str!("../../ui/src/main.ts");
         let at = ui.find("id: \"act:repair-revert-last\"").expect("the palette item");
-        let item = &ui[at..at + ui[at..].find("action:").unwrap()];
-        assert!(item.contains("body: IS_WINDOWS"), "the body depends on the platform");
+        assert!(ui[at..].contains("action: revertSelected"));
+        let item = &ui[ui.find("const effect = IS_WINDOWS").unwrap()..ui.find("// end bound revert").unwrap()];
         // DR8 (REWRITTEN — old expectation: the Windows text contains "두 번의 옮기기" for every
         // revert): each form is named for what it really does — changed files moved out then the
         // pre-image placed, created files only moved out, deleted files only placed, hooks re-registered
@@ -19598,14 +20954,42 @@ mod repair_stub_tests {
     }
 
     #[test]
-    fn repair_revert_last_never_autostarts() {
+    fn row9b_receipt_checks_operation_repair_and_terminal_state() {
+        let order = json!({"preview":{"repair":"R-1"},"operation":"one"});
+        for (op, repair, state, accepted) in [
+            ("one","R-1","reverted",true), ("other","R-1","reverted",false),
+            ("one","R-2","reverted",false), ("one","R-1","reverting",false),
+            ("one","R-1","incomplete",true), ("one","R-1","superseded",true),
+        ] {
+            let reply = json!({"ok":true,"result":{"operation":op,"repair":repair,"state":state}});
+            assert_eq!(revert_receipt(&order,reply).is_ok(),accepted);
+        }
+    }
+
+    /// Row 9b FIX1 M3: the daemon's started reply (`row9b_fix1_failure_after_start_is_reported_started`)
+    /// does not settle the order; it is read back by its receipt and stays pending until then.
+    #[test]
+    fn row9b_fix1_a_started_reply_is_read_back() {
+        let order = json!({"preview":{"repair":"R-1"},"operation":"one"});
+        let started = json!({"ok":true,"id":1,"result":{"operation":"one","repair":"R-1","started":true,"error":"x"}});
+        assert!(!revert_reply_settles(&order,&started));
+        assert!(revert_reply_settles(&order,&json!({"ok":false,"id":1,"error":{"code":"precondition","message":"m"}})));
+        assert!(revert_reply_settles(&order,&json!({"ok":true,"id":1,"result":{"operation":"one","repair":"R-1","reverted":true}})));
+        assert!(!revert_reply_settles(&order,&json!({"ok":true,"id":1,"result":{"operation":"two","repair":"R-1","reverted":true}})));
+    }
+
+    #[test]
+    fn repair_revert_bound_never_autostarts() {
         let src = include_str!("main.rs");
-        let at = src.find("async fn repair_revert_last(socket: Option<String>)").unwrap();
+        let at = src.find("async fn repair_revert_bound(window:").unwrap();
         let body = &src[at..at + src[at..].find("\n}\n").unwrap()];
         for forbidden in ["launchctl", "Command::new", "spawn", "start_daemon", "ensure_daemon", "sidecar"] {
-            assert!(!body.contains(forbidden), "{forbidden} in repair_revert_last");
+            assert!(!body.contains(forbidden), "{forbidden} in repair_revert_bound");
         }
-        assert!(body.contains("rpc_full(&sock, \"repair.revert\""));
+        assert!(body.contains("\"repair.revert_bound\""));
+        assert!(!body.contains("rpc_full") && body.contains("revert_connection("));
+        assert!(body.contains("\"repair.list\""));
+        assert!(!body.contains("\"latest\"") && !body.contains("\"repair.revert\""));
     }
 
     /// T5b (C5 O-C5-3 · guard rails "운영자 표를 매번 다시 읽기" and the lane-socket gate): the
@@ -19618,10 +21002,14 @@ mod repair_stub_tests {
         let prod = &src[..src.find("#[cfg(test)]\nmod tests {").expect("테스트 모듈 경계 소실")];
         let body = &prod[prod.find("async fn repair_approval_rpc(").expect("repair_approval_rpc")..];
         let body = &body[..body.find("\n}\n").expect("end")];
-        let gate = body.find("feed_reply_socket_allowed(&sock)").expect("lane-socket gate");
+        let gate = body.find("check_approval_socket(&sock)").expect("lane-socket gate");
         let token = body.find("read_operator_token_for(&sock)").expect("fresh token read");
         let call = body.find("rpc_full(&sock, method, params)").expect("the request");
         assert!(gate < token && token < call, "gate → token → request order");
+        let peer = body.find("dept_recovery::approval_stream(&sock, !listing)").unwrap();
+        let binding = body.find("dept_recovery::binding(&epoch, id)").unwrap();
+        let send = body.find("dept_recovery::on_checked_stream(stream, method, params)").unwrap();
+        assert!(gate < peer && peer < binding && binding < token && token < send && send < call);
         assert!(!prod.contains("static REPAIR_TOKEN") && !prod.contains("OnceLock<String>"), "a cached token");
         assert!(prod.contains("\"approve\" => \"repair.approval_start\""));
         assert!(prod.contains("\"reject\" => \"repair.approval_reject\""));
@@ -19749,3 +21137,5 @@ mod repair_stub_tests {
 // ★0.15.3 ROTATE-STALE-ROLE — census + scrub pins (test-only module, after the production boundary).
 #[cfg(test)]
 mod stale_role_tests;
+#[cfg(all(test, unix))]
+mod a4578_a5_tests;

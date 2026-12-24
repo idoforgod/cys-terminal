@@ -693,7 +693,7 @@ mod tests {
             .find("d.pending_input_bytes == 0 && d.draft_visible == Some(true)")
             .expect("the zero-count VISIBLE draft arm must exist");
         let bare = gov
-            .find("} else if input_line && d.pending_input_bytes == 0 {")
+            .find("} else if input_line && d.pending_input_bytes == 0 && !d.machine_text {")
             .expect("the bare zero-count arm must exist");
         assert!(
             visible < bare,

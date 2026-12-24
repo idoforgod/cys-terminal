@@ -49,6 +49,7 @@ cat >"$T/bin/cys" <<'STUB'
 case " $* " in
   *" usage-event-stdin "*) cat >/dev/null 2>&1; echo usage-event >> "$CYS_LOG"; exit 0 ;;
   *" approval "*) exit 1 ;;
+  *" repair "*) exit 1 ;; # guard.sh asks `repair rule-doc-allowed`: no owner's order here, so not allowed (A4578 INT1 R1)
   *) exit 0 ;;
 esac
 STUB

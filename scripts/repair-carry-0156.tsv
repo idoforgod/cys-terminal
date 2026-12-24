@@ -1,0 +1,28 @@
+# What becomes of every repair in force when a release is made (src/repair/release_list_tests.rs reads it; a file without a line here,
+# with other bytes than the release, stops the release). Columns: repair, file, verdict, text the release file must hold, reason.
+# contained = the release holds the cure; local = it belongs to the machine that builds; refused = a person decided not to ship it.
+R-4	bin/javis_cycle_autopilot.py	contained	new_sf = raw_sf if u.get("source") == "statusline" else None	carried without house words
+R-7	bin/check_timeline.py	contained	EL_MODES = ("fullscreen", "left-card", "rounded-crop-pip", "split-demo")	carried without house words
+R-8	schemas/edit_decisions.schema.json	contained	"then": { "required": ["windows"] }	carried; one description line of the release is newer and stays
+R-44	bin/javis_learn.py	contained	if retention == "keep" and not getattr(a, "approved", False):	carried without house words
+R-44	skills/rsi-learning-loop/SKILL.md	contained	<bundle> --approved	carried without house words
+R-48	bin/javis_review_send.py	contained	def stuck_line(run, cys, base, target, rid, line):	carried without house words
+R-49	bin/javis_restore_card.py	contained	def _archive_dropped(path, dropped, stamp):	carried, with a check of the whole card path before anything is written
+R-50	bin/javis_open_orders.py	contained	torn = os.read(fd, 1) != b"\n"	only the torn last line is carried; the release's own chain check is newer
+R-61	bin/javis_task.py	contained	ROOT = task_root()	carried, with the way back to an older store
+R-61	bin/javis_completion_guard.py	contained	ROOT = _task_root()	carried without house words
+R-61	bin/javis_radio.py	contained	from javis_task import task_root	carried without house words
+R-63	bin/javis_memory.py	contained	if full_len > START_CAP:	carried without house words
+R-2	hooks/oo_inject.py	local	-	a hook of that machine, never in the release and named by no shipped file
+R-22	bin/javis_re_doctor.py	local	-	a tool of one department, never in the release
+R-22	skills/reverse-engineering/SKILL.md	local	-	a skill of one department, never in the release
+R-31	hooks/codex-owner-order-bridge.rs	local	-	source of a hook built on that machine; the release has no build path for it
+R-32	hooks/codex-owner-order-policy.rs	local	-	source of a hook built on that machine; the release has no build path for it
+R-33	hooks/codex-role-policy.rs	local	-	source of a hook built on that machine; the release has no build path for it
+R-34	hooks/codex-null-redirect.rs	local	-	source of a hook built on that machine; the release has no build path for it
+R-35	hooks/codex-hook-parity.rs	local	-	source of a hook built on that machine; the release has no build path for it
+R-58	bin/javis_owner_orders.py	local	-	a tool of that machine; its shipped successor is bin/javis_open_orders.py
+R-30	directives/ABSOLUTE_RULES.md	refused	-	the rules of that machine's owner; no approval as product text is on record
+R-30	directives/ABSOLUTE_RULES_FULL.md	refused	-	the rules of that machine's owner; no approval as product text is on record
+R-39	directives/ABSOLUTE_RULES.md	refused	-	the rules of that machine's owner; no approval as product text is on record
+R-39	directives/ABSOLUTE_RULES_FULL.md	refused	-	the rules of that machine's owner; no approval as product text is on record

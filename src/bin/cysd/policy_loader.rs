@@ -765,6 +765,26 @@ mod tests {
         assert!(!serde_json::to_string(&p.public_summary()).unwrap().contains("/agents/a.js"));
     }
 
+    /// A7135 C: a changed command line is compared word by word: the daemon knows such an agy seat on its own conversation, also with the
+    /// resume line of an installed 0.15.5 pack. The shipped file is read, so its line is measured too.
+    #[test]
+    fn a7135_c_an_agy_seat_on_its_own_conversation_is_a_declared_start() {
+        let shipped:Value=serde_json::from_str(include_str!("../../../cysjavis-pack/agents.json")).unwrap();
+        let mut mine=shipped.clone();
+        mine["gemini"]["cmd"]=json!("/opt/fixture/.local/bin/agy --dangerously-skip-permissions --sandbox");
+        let mut old=mine.clone();
+        old["gemini"]["resume_arg"]=json!("--continue");
+        for (which,disk) in [("shipped line",&mine),("line of 0.15.5",&old)] {
+            let c=catalog(disk,&shipped);
+            let p=c.get(Some("gemini")).unwrap().policy.native_policy().unwrap();
+            for tail in [vec![],vec!["--conversation","a7135e2e-1111-4111-8111-111111111111"]] {
+                let mut argv=vec!["/opt/fixture/.local/bin/agy","--dangerously-skip-permissions","--sandbox"];argv.extend(&tail);
+                let slot=crate::receiver::match_slot(&p.recipe,&invocation("/opt/fixture/.local/bin/agy",&argv));
+                assert!(slot.is_some(),"{which}: agy {tail:?} is not known as a start of the seat");
+            }
+        }
+    }
+
     #[test]
     fn c8policy_custom_program_arguments_are_not_discarded_for_unenumerated_runtimes() {
         let c=catalog(&json!({"custom":{"cmd":"ruby /agents/a.rb --mode assist"}}),&json!({}));

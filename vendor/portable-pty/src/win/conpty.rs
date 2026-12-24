@@ -25,8 +25,8 @@ impl PtySystem for ConPtySystem {
 
         let master = ConPtyMasterPty {
             inner: Arc::new(Mutex::new(Inner {
-                con,
-                readable: stdout.read,
+                con: Some(con),
+                readable: Some(stdout.read),
                 writable: Some(stdin.write),
                 size,
             })),
@@ -44,8 +44,8 @@ impl PtySystem for ConPtySystem {
 }
 
 struct Inner {
-    con: PsuedoCon,
-    readable: FileDescriptor,
+    con: Option<PsuedoCon>,
+    readable: Option<FileDescriptor>,
     writable: Option<FileDescriptor>,
     size: PtySize,
 }
@@ -58,10 +58,13 @@ impl Inner {
         pixel_width: u16,
         pixel_height: u16,
     ) -> Result<(), Error> {
-        self.con.resize(COORD {
-            X: num_cols as i16,
-            Y: num_rows as i16,
-        })?;
+        self.con
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("ConPTY closed"))?
+            .resize(COORD {
+                X: num_cols as i16,
+                Y: num_rows as i16,
+            })?;
         self.size = PtySize {
             rows: num_rows,
             cols: num_cols,
@@ -81,7 +84,46 @@ pub struct ConPtySlavePty {
     inner: Arc<Mutex<Inner>>,
 }
 
+impl ConPtyMasterPty {
+    pub fn supports_release(&self) -> bool {
+        PsuedoCon::release_fn().is_some()
+    }
+
+    /// Transfer the only read end to a single-consumer host. Unlike cloning,
+    /// dropping the reader on failure then unblocks a flushing console close.
+    pub fn take_output(&self) -> anyhow::Result<Box<dyn std::io::Read + Send>> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(Box::new(
+            inner
+                .readable
+                .take()
+                .ok_or_else(|| anyhow::anyhow!("output already taken"))?,
+        ))
+    }
+
+    /// Release the host hold, retaining the session for still-attached clients.
+    pub fn release_console(&self) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.con.as_ref().is_some_and(PsuedoCon::release)
+    }
+
+    /// The caller must service output independently. Close may block on a final frame.
+    pub fn close_console(self) {
+        let con = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .con
+            .take();
+        drop(con);
+    }
+}
+
 impl MasterPty for ConPtyMasterPty {
+    fn conpty_control(&self) -> Option<ConPtyMasterPty> {
+        Some(self.clone())
+    }
+
     fn resize(&self, size: PtySize) -> anyhow::Result<()> {
         let mut inner = self.inner.lock().unwrap();
         inner.resize(size.rows, size.cols, size.pixel_width, size.pixel_height)
@@ -93,7 +135,14 @@ impl MasterPty for ConPtyMasterPty {
     }
 
     fn try_clone_reader(&self) -> anyhow::Result<Box<dyn std::io::Read + Send>> {
-        Ok(Box::new(self.inner.lock().unwrap().readable.try_clone()?))
+        let inner = self.inner.lock().unwrap();
+        Ok(Box::new(
+            inner
+                .readable
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("output already taken"))?
+                .try_clone()?,
+        ))
     }
 
     fn take_writer(&self) -> anyhow::Result<Box<dyn std::io::Write + Send>> {
@@ -110,8 +159,20 @@ impl MasterPty for ConPtyMasterPty {
 
 impl SlavePty for ConPtySlavePty {
     fn spawn_command(&self, cmd: CommandBuilder) -> anyhow::Result<Box<dyn Child + Send + Sync>> {
+        self.spawn_command_in_jobs(cmd, &[])
+    }
+
+    fn spawn_command_in_jobs(
+        &self,
+        cmd: CommandBuilder,
+        jobs: &[std::os::windows::io::BorrowedHandle<'_>],
+    ) -> anyhow::Result<Box<dyn Child + Send + Sync>> {
         let inner = self.inner.lock().unwrap();
-        let child = inner.con.spawn_command(cmd)?;
+        let con = inner
+            .con
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("ConPTY closed"))?;
+        let child = con.spawn_command(cmd, jobs)?;
         Ok(Box::new(child))
     }
 }

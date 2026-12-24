@@ -1,0 +1,41 @@
+{"ev": "row", "row": 1, "seat": "worker", "check": "I2", "dkey": "idle:worker:1796260804", "t": "2026-12-03T10:50:13+09:00", "r": 165, "detail": "neutral detail"}
+{"ev": "wake", "kind": "rows", "t": "2026-12-03T10:50:13+09:00", "r": 165, "rows": 1, "max_row": 1}
+{"ev": "seat", "gid": "g1", "t": "2026-12-03T11:00:13+09:00", "r": 166}
+{"ev": "row", "row": 2, "seat": "worker", "check": "I1", "dkey": "idle:worker:1796382457", "t": "2026-12-04T20:30:02+09:00", "r": 367, "detail": "neutral detail"}
+{"ev": "wake", "kind": "rows", "t": "2026-12-04T20:30:02+09:00", "r": 367, "rows": 1, "max_row": 2}
+{"ev": "seat", "gid": "g2", "t": "2026-12-04T20:40:03+09:00", "r": 368}
+{"ev": "row", "row": 3, "seat": "overseer", "check": "M0", "dkey": "model-unknown:overseer:1796382403", "t": "2026-12-04T21:30:04+09:00", "r": 373, "detail": "neutral detail"}
+{"ev": "wake", "kind": "rows", "t": "2026-12-04T21:30:04+09:00", "r": 373, "rows": 1, "max_row": 3}
+{"ev": "row", "row": 4, "seat": "worker", "check": "I2", "dkey": "idle:worker:1796640145", "t": "2026-12-07T22:10:29+09:00", "r": 809, "detail": "neutral detail"}
+{"ev": "wake", "kind": "rows", "t": "2026-12-07T22:10:29+09:00", "r": 809, "rows": 2, "max_row": 4}
+{"ev": "seat", "gid": "g3", "t": "2026-12-07T22:20:29+09:00", "r": 810}
+{"ev": "row", "row": 5, "seat": "worker", "check": "I2", "dkey": "idle:worker:1796668588", "t": "2026-12-08T04:10:06+09:00", "r": 845, "detail": "neutral detail"}
+{"ev": "wake", "kind": "rows", "t": "2026-12-08T04:10:06+09:00", "r": 845, "rows": 2, "max_row": 5}
+{"ev": "seat", "gid": "g4", "t": "2026-12-08T04:20:06+09:00", "r": 846}
+{"ev": "row", "row": 6, "seat": "worker-2", "check": "I2", "dkey": "idle:worker-2:1796716756", "t": "2026-12-08T17:30:07+09:00", "r": 925, "detail": "neutral detail"}
+{"ev": "row", "row": 7, "seat": "worker-3", "check": "I2", "dkey": "idle:worker-3:1796716792", "t": "2026-12-08T17:30:07+09:00", "r": 925, "detail": "neutral detail"}
+{"ev": "wake", "kind": "rows", "t": "2026-12-08T17:30:07+09:00", "r": 925, "rows": 3, "max_row": 7}
+{"ev": "open", "id": "F0009", "key": "worker-3", "seat": "worker-3", "check": "S2", "grade": "STOPPED", "cls": "NOW", "start": "2026-12-10T07:47:34+09:00", "t": "2026-12-10T08:10:17+09:00", "r": 1148, "to": "head", "file": "round/overseer/findings/20261210/F0009.md"}
+{"ev": "msg", "id": "F0009", "key": "worker-3", "n": 3, "t": "2026-12-10T09:40:18+09:00", "r": 1157, "to": "head", "result": "neutral result", "age": 6765}
+{"ev": "daily", "to": "head", "date": "2026-12-12", "n": 0, "t": "2026-12-12T08:00:28+09:00", "r": 1435, "file": null}
+{"ev": "daily", "to": "head-office", "date": "2026-12-12", "n": 0, "t": "2026-12-12T08:00:28+09:00", "r": 1435, "file": null}
+{"ev": "count", "check": "L6", "seat": "master", "n": 1, "to": "head-office", "t": "2026-12-12T09:50:00+09:00", "r": 1446, "file": "findings/20261212/counted-r001446-L6-master.jsonl"}
+{"ev": "count", "check": "L6", "seat": "master", "n": 2, "to": "head-office", "t": "2026-12-12T11:20:01+09:00", "r": 1455, "file": "findings/20261212/counted-r001455-L6-master.jsonl"}
+{"ev": "count", "check": "L6", "seat": "master", "n": 1, "to": "head-office", "t": "2026-12-12T17:20:06+09:00", "r": 1491, "file": "findings/20261212/counted-r001491-L6-master.jsonl"}
+{"ev": "count", "check": "L6", "seat": "master", "n": 1, "to": "head-office", "t": "2026-12-12T19:50:08+09:00", "r": 1506, "file": "findings/20261212/counted-r001506-L6-master.jsonl"}
+{"ev": "count", "check": "L6", "seat": "master", "n": 1, "to": "head-office", "t": "2026-12-12T20:00:08+09:00", "r": 1507, "file": "findings/20261212/counted-r001507-L6-master.jsonl"}
+{"ev": "count", "check": "L1", "seat": "master", "n": 2, "to": "head-office", "t": "2026-12-12T20:00:08+09:00", "r": 1507, "file": "findings/20261212/counted-r001507-L1-master.jsonl"}
+{"ev": "count", "check": "L6", "seat": "master", "n": 2, "to": "head-office", "t": "2026-12-12T20:20:08+09:00", "r": 1509, "file": "findings/20261212/counted-r001509-L6-master.jsonl"}
+{"ev": "row", "row": 8, "seat": "worker", "check": "I2", "dkey": "idle:worker:1797079337", "t": "2026-12-12T22:20:10+09:00", "r": 1521, "detail": "neutral detail"}
+{"ev": "wake", "kind": "rows", "t": "2026-12-12T22:20:10+09:00", "r": 1521, "rows": 4, "max_row": 8}
+{"ev": "count", "check": "L1", "seat": "cso", "n": 1, "to": "head", "t": "2026-12-12T22:30:10+09:00", "r": 1522, "file": "findings/20261212/counted-r001522-L1-cso.jsonl"}
+{"ev": "open", "id": "F0010", "key": "overseer", "seat": "overseer", "check": "S4", "grade": "STOPPED", "cls": "NOW", "start": "2026-12-12T22:20:10+09:00", "t": "2026-12-12T22:40:10+09:00", "r": 1523, "to": "head-office", "file": "round/overseer/findings/20261212/F0010.md", "origin": "rows"}
+{"ev": "row", "row": 9, "seat": "worker", "check": "I2", "dkey": "idle:worker:1797082060", "t": "2026-12-12T23:00:10+09:00", "r": 1525, "detail": "neutral detail"}
+{"ev": "wake", "kind": "rows", "t": "2026-12-12T23:00:10+09:00", "r": 1525, "rows": 5, "max_row": 9}
+{"ev": "row", "row": 10, "seat": "worker", "check": "I2", "dkey": "idle:worker:1797086191", "t": "2026-12-13T00:10:11+09:00", "r": 1532, "detail": "neutral detail"}
+{"ev": "wake", "kind": "rows", "t": "2026-12-13T00:10:11+09:00", "r": 1532, "rows": 6, "max_row": 10}
+{"ev": "msg", "id": "F0010", "key": "overseer", "n": 3, "t": "2026-12-13T00:30:12+09:00", "r": 1534, "to": "head-office", "result": "neutral result", "age": 7802}
+{"ev": "row", "row": 11, "seat": "worker", "check": "I2", "dkey": "idle:worker:1797098755", "t": "2026-12-13T03:40:15+09:00", "r": 1553, "detail": "neutral detail"}
+{"ev": "wake", "kind": "rows", "t": "2026-12-13T03:40:15+09:00", "r": 1553, "rows": 7, "max_row": 11}
+{"ev": "row", "row": 12, "seat": "worker", "check": "I2", "dkey": "idle:worker:1797103127", "t": "2026-12-13T04:50:16+09:00", "r": 1560, "detail": "neutral detail"}
+{"ev": "wake", "kind": "rows", "t": "2026-12-13T04:50:16+09:00", "r": 1560, "rows": 8, "max_row": 12}

@@ -1,0 +1,142 @@
+{
+ "_doc": "0156-DEPTRULES: from which folder the seats of a pack read their rules while the living rules are off or the program gives no answer. `own` = the pack itself, `base` = the folder `pack` beside it. Two readers, one table: src/living_rules/update_tests.rs (shared_root, both switches off) and bin/tests/test_session_start_hook.py (cys_rules_root in hooks/_lib.sh). own_has / base_has: whole = all of `start`, one line in each; none = the folder without any; lacks / only / empty = which of `start` are missing, the only ones there, or there with nothing in them. Not in the table: a pack that holds shipped rule files, but none of `start`, while head office is not whole (the program keeps the pack's own folder, the hooks take head office's: a seat gets its sheet).",
+ "start": [
+  "soul.md",
+  "directives/ABSOLUTE_RULES.md",
+  "directives/CSO_DIRECTIVE.md",
+  "directives/MASTER_DIRECTIVE.md",
+  "directives/OVERSEER_DIRECTIVE.md",
+  "directives/REVIEWER_DIRECTIVE.md",
+  "directives/RSI_LEARNING_DIRECTIVE.md",
+  "directives/WORKER_DIRECTIVE.md"
+ ],
+ "cases": [
+  {
+   "name": "a whole set of its own is its own",
+   "pack": "pack-dept-a",
+   "own_has": "whole",
+   "base_has": "whole",
+   "reads": "own"
+  },
+  {
+   "name": "a whole set of its own, no head office beside",
+   "pack": "pack-dept-a",
+   "own_has": "whole",
+   "base_has": "none",
+   "reads": "own"
+  },
+  {
+   "name": "made after head office switched over: none of its own",
+   "pack": "pack-dept-a",
+   "own_has": "none",
+   "base_has": "whole",
+   "reads": "base"
+  },
+  {
+   "name": "a blank in the name",
+   "pack": "pack-dept-a b",
+   "own_has": "none",
+   "base_has": "whole",
+   "reads": "base"
+  },
+  {
+   "name": "comes from 0.15.1: no absolute rules, no overseer's sheet",
+   "pack": "pack-dept-a",
+   "own_has": {
+    "lacks": [
+     "directives/ABSOLUTE_RULES.md",
+     "directives/OVERSEER_DIRECTIVE.md"
+    ]
+   },
+   "base_has": "whole",
+   "reads": "base"
+  },
+  {
+   "name": "one of its own is empty",
+   "pack": "pack-dept-a",
+   "own_has": {
+    "empty": [
+     "directives/WORKER_DIRECTIVE.md"
+    ]
+   },
+   "base_has": "whole",
+   "reads": "base"
+  },
+  {
+   "name": "its soul is missing",
+   "pack": "pack-dept-a",
+   "own_has": {
+    "lacks": [
+     "soul.md"
+    ]
+   },
+   "base_has": "whole",
+   "reads": "base"
+  },
+  {
+   "name": "neither is whole, it has some of its own",
+   "pack": "pack-dept-a",
+   "own_has": {
+    "lacks": [
+     "directives/ABSOLUTE_RULES.md"
+    ]
+   },
+   "base_has": {
+    "lacks": [
+     "directives/OVERSEER_DIRECTIVE.md"
+    ]
+   },
+   "reads": "own"
+  },
+  {
+   "name": "neither is whole, it has none of its own",
+   "pack": "pack-dept-a",
+   "own_has": "none",
+   "base_has": {
+    "lacks": [
+     "directives/OVERSEER_DIRECTIVE.md"
+    ]
+   },
+   "reads": "base"
+  },
+  {
+   "name": "only an empty one of its own, head office not whole",
+   "pack": "pack-dept-a",
+   "own_has": {
+    "only": [
+     "directives/WORKER_DIRECTIVE.md"
+    ],
+    "empty": [
+     "directives/WORKER_DIRECTIVE.md"
+    ]
+   },
+   "base_has": {
+    "lacks": [
+     "directives/OVERSEER_DIRECTIVE.md"
+    ]
+   },
+   "reads": "own"
+  },
+  {
+   "name": "no rules anywhere",
+   "pack": "pack-dept-a",
+   "own_has": "none",
+   "base_has": "none",
+   "reads": "own"
+  },
+  {
+   "name": "a folder that is no department's",
+   "pack": "pack-other",
+   "own_has": "none",
+   "base_has": "whole",
+   "reads": "own"
+  },
+  {
+   "name": "a department's name without a name",
+   "pack": "pack-dept-",
+   "own_has": "none",
+   "base_has": "whole",
+   "reads": "own"
+  }
+ ]
+}

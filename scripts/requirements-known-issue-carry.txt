@@ -1,0 +1,6 @@
+# Release runner: python3 -m pip install --no-index --find-links "$CYS_RELEASE_WHEELHOUSE" --require-hashes -r scripts/requirements-known-issue-carry.txt
+# The offline wheelhouse is built from the retained html5lib 1.1, six and webencodings cache.
+# These hashes identify those wheels. An absent wheel or failed install leaves the gate unmeasured.
+html5lib==1.1 --hash=sha256:39271364eb9e1744f27d0878971691a6abd6f422eb7318221154ecd1ea3a4ba2
+six==1.17.0 --hash=sha256:ece4a2c553f414e0e4160123878c0cf6d64c46474774b350d5fdd5e8fabdf4b9
+webencodings==0.6.1 --hash=sha256:8224320e3c84845acb21933870eecc181b44a23c05a2382659d31a6b280787fd

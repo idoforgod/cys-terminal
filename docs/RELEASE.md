@@ -57,7 +57,7 @@ pack_version은 빌드 시점 `CARGO_PKG_VERSION`에 용접돼 있어(`cys.rs bu
 1. 버전 범프(§0) → `cargo build --release --bin cys` (Tauri 빌드 불요 — cys 단독).
 2. pack 3종 생성 — release.yml `pack-artifacts` 잡과 동일 파라미터(스캔 게이트 2종 선행 포함):
    `cys pack-manifest --key-id … --signed-at … --expires-at … --min-binary-version $PACK_MIN_BINARY > pack-manifest.json`
-   (`$PACK_MIN_BINARY` = release.yml `PACK_MIN_BINARY` env 와 **동일값** — 현행 0.15.4 — 2026-12-06 0.15.4(앱 제품 항목 3: 새 CLI `cys owner-need` 를 팩이 가리키는데 0.15.3 본체에는 없다 · 기능 의존 하한 · AE3 그대로) 상향, 그 전 2026-12-04 0.15.3(본체 병합과 팩 파이썬을 함께 바꾼 판 · 0.15.2 본체 + 0.15.3 팩의 미시험 조합 차단 · 헤드 판정 RG1-FIX2) 상향, 그 전 2026-11-30 0.15.2(팩의 CSO 지침이 0.15.1 본체에 없는 `cys lines` · `cys send --class` 를 지시한다 · 아래 기능 의존 하한 · AE3 그대로) 상향. 수기 리터럴 금지:
+   (`$PACK_MIN_BINARY` = release.yml `PACK_MIN_BINARY` env 와 **동일값** — 현행 0.15.6 — 2026-12-22 0.15.6(팩이 0.15.5 본체에 없는 명령 11개를 부른다: `connector` · `lane-intent` · `path-repair` · `refusals` · `restore-check` · `reviewed-result` · `rules` · `script-gate` · `seat-fence` · `seat-fence-hook` · `seat-fence-news` · 본체가 `cys connector gate` 를 모르면 연결 도구가 모두 막힌다 · 기능 의존 하한 · AE3 그대로) 상향, 그 전 2026-12-06 0.15.4(앱 제품 항목 3: 새 CLI `cys owner-need` 를 팩이 가리키는데 0.15.3 본체에는 없다 · 기능 의존 하한 · AE3 그대로) 상향, 그 전 2026-12-04 0.15.3(본체 병합과 팩 파이썬을 함께 바꾼 판 · 0.15.2 본체 + 0.15.3 팩의 미시험 조합 차단 · 헤드 판정 RG1-FIX2) 상향, 그 전 2026-11-30 0.15.2(팩의 CSO 지침이 0.15.1 본체에 없는 `cys lines` · `cys send --class` 를 지시한다 · 아래 기능 의존 하한 · AE3 그대로) 상향. 수기 리터럴 금지:
    두 레인 값보다 낮게 서명하면 아래 불변 규칙이 막은 스큐가 이 수동 문으로 재개방된다.)
    → 결정론 tar(`--mtime` 고정) → minisign 서명.
 3. **직전 릴리스의 latest.json + 바이너리 업데이트 자산을 그대로 동봉**해 새 릴리스를 만들고
@@ -171,7 +171,7 @@ pack_version은 빌드 시점 `CARGO_PKG_VERSION`에 용접돼 있어(`cys.rs bu
    - 증명하지 않는 것: 링크·NSIS 번들·런타임 — 그건 `windows-build`·`release` 레인(윈도우 실기) 몫이다.
    - 사전: `rustup target add x86_64-pc-windows-msvc` (스크립트는 자동 설치하지 않고 rc=2 로 알린다).
    - 같은 스크립트가 `ci-branch.yml` 의 macOS 잡에서도 돈다(실패 = 잡 실패) — 아래 3번이 그 결과를 태그 조건으로 묶는다.
-3. **★같은 SHA 의 브랜치 CI 초록** — `python3 scripts/pre-tag-ci-check.py --wait 60`
+3. **★같은 SHA 의 브랜치 CI 초록** — `python3 scripts/pre-tag-ci-check.py --wait 130`
    - 태그할 SHA(기본 HEAD)에서 필수 워크플로 **셋** — `ci-branch` · `windows-build (feasibility)` · `windows-health (H-WIN 실기)` —
      이 **모두 success** 여야 한다(0.14.43 부터 `windows-health` 포함 — 태그 레인의 `windows-health-gate` 가 같은 SHA 의
      windows-health 완주 런을 요구하므로, 이 워크플로를 안 보면 4종이 rc=0 이어도 태그 레인이 죽는다).
@@ -189,12 +189,12 @@ pack_version은 빌드 시점 `CARGO_PKG_VERSION`에 용접돼 있어(`cys.rs bu
    - 알려진 차이: 태그 레인은 같은 SHA 의 완주 런 **전부**가 success 여야 하지만 이 점검은 워크플로마다 **가장 최근 런**만 본다 —
      같은 SHA 에 `windows-health` 런이 둘 이상(별도 dispatch)이고 옛 런이 붉으면 여기서는 초록·태그 레인에서는 적색이다
      (같은 런의 재실행은 해당 없음 · 스크립트 머리 주석).
-   - 순서: 브랜치를 먼저 push → 세 워크플로가 끝날 때까지(약 45분 — `ci-branch` 런이 실측 42~45분이다) 기다림 → 이 점검 rc=0 →
+   - 순서: 브랜치를 먼저 push → 세 워크플로가 끝날 때까지(`ci-branch` 런이 실측 42~45분 · `windows-health` 는 0.15.6 부터 60~70분, 상한 120분) 기다림 → 이 점검 rc=0 →
      그다음에 태그. **58초 태그 금지** — 태그 레인은 브랜치 CI 결과를 기다려 주지 않는다.
    - `windows-health` 잡에는 0.14.43 부터 화면 검체 `cd ui && bun test` 가 **차단** 단계로 들어 있다(Windows 에서의 첫 실행이
-     태그가 되지 않게 — 붉으면 `windows-health` 가 붉고 태그 레인이 막힌다). 잡 시간은 평상 약 14.5분이고, 데몬 전량 단계가
-     다시 30분 상한까지 멈추는 이론 최악이 44.3분으로 태그 레인 게이트의 45분 안이다(스텝·상한을 더하면 `windows-health.yml`
-     의 시간 표를 다시 계산한다).
+     태그가 되지 않게 — 붉으면 `windows-health` 가 붉고 태그 레인이 막힌다). 잡 시간은 0.15.6 부터 60~70분으로 본다
+     (데몬 전량 단계 상한 75분 · 잡 상한 120분). 태그 레인의 게이트는 그만큼 기다리지 않으므로 태그는 이 런이 **끝난 뒤에만** 단다
+     (스텝·상한을 더하면 `windows-health.yml` 의 시간 표를 다시 계산한다).
 4. **★팩 콘텐츠 발행 hard-gate** — `bash scripts/scan-pack-secrets.sh` (rc=0 = `OK`).
    - 증명하는 것: git-추적 `cysjavis-pack` 전 트리에 개인 홈경로(`/Users/<실유저>`·`/home/<user>`)·이메일·
      키/토큰 형태의 문자열이 **없다**. 그 트리는 build.rs 가 `cys` 바이너리에 통째로 임베드하고
@@ -546,6 +546,73 @@ gh release create v0.2.0 --draft --title "cys 0.2.0" --notes-file docs/RELEASE_N
   dist-win/cys-0.2.0-windows-x64.zip
 ```
 
+### Release writer cutover
+
+Before activating public promotion, record the reviewed cutover commit and the
+actual peeled tag and dispatch commits. Stop dispatching or rerunning older
+writer definitions, and drain any active or queued legacy writers. Reruns keep
+their original workflow SHA and ref. The new `release-write-lock` group cannot
+fence an old definition. A full queue or unsupported queue setting blocks
+dispatch readiness.
+
+Save the complete run inventories for this repository's four writer workflows.
+Use the workflow filenames as JSON keys (`release.yml`, `release-postprocess.yml`,
+`release-publish.yml`, `pack-release.yml`). For each key supply the endpoint's
+`total_count` and the combined `workflow_runs` from all pages. Each run needs
+its `id`, `status` and `head_sha`. If the source is incomplete, capped or changes
+while collecting pages, keep activation closed. Run the local checker with
+independently reviewed full commit SHAs and locally available Git objects:
+
+```sh
+python3 scripts/check-release-writer-cutover.py --repo . \
+  --cutover-commit "$REVIEWED_CUTOVER_SHA" --tag-commit "$PEELED_TAG_SHA" \
+  --dispatch-commit "$DISPATCH_SHA" writer-runs.json
+```
+
+Use a fresh census during the freeze. The checker reads saved data and local Git.
+An active or queued run with an old or unavailable workflow, an unaccounted-for
+writer, or a tag or dispatch definition that differs from the reviewed one
+keeps activation closed. A saved census cannot observe later admissions.
+
+The owner must freeze release edits made through the UI, CLI, personal tokens
+and raw API from draft capture through bound readback. An external writer could
+still change the draft between the final read and the publish call. Even with
+Immutable Releases enabled, the published title, notes, prerelease status and
+latest status remain editable. The public promotion entry remains disabled.
+
+### Mac draft preflight (read-only)
+
+Before the first real publish, obtain the passing **Mac draft preflight (read-only)**
+result for the reviewed draft tag, approved tooling ref and approved SHA-256 of
+SHA256SUMS.txt. With explicit authorization for the hosted run, dispatch
+`release-publish.yml` with `confirm=VERIFY`, the reviewed `tag` and
+`release_bundle_sha256`. Use a tooling ref allowed by the release-production
+environment.
+
+The preflight performs the Python checks, downloads the draft, and checks its
+digests and the Mac sidecar modes using both updater archives and both native DMG mounts and detaches.
+Retain the host, tooling SHA, reviewed manifest digest and test result. If the draft
+cannot be read with the workflow's read-only token, treat the preflight as failed.
+The public promotion entry is disabled. A passing preflight is verification evidence,
+and a real publication requires its own authorization.
+
+### ID-bound promotion and uncertain outcomes
+
+The offline FULL 2 policy accepts the independently reviewed seal digest and
+the matching read-only Mac preflight receipt. It compares the repository and
+numeric release IDs, peeled tag, full asset inventory, title, body and release
+state before making a single ID-bound transition through its supplied
+transport. The local policy has no hosted transport. The hosted promotion
+entry remains disabled.
+
+Keep the intent and outcome records with the reviewed seal. If a write loses
+its response, reconcile using the same numeric release ID. Confirm the sealed
+generation, public state and intended latest result together. If they cannot
+be proved, record the outcome as unknown and hold further release
+authorizations until reconciliation. An old request may still complete after
+its originating workflow releases the writer group. Never retry the public
+edit or switch to tag lookup after an uncertain outcome.
+
 ### 자동 업데이트 동작 요약 (사용자 입장)
 - 앱이 시작 시 + 6시간마다 `latest.json`을 조용히 확인 → 새 버전이면 상단 **Update** 버튼에 `!` 배지.
 - 버튼 클릭 → 세션이 0개면 자동 설치, 세션이 있으면 "N개 종료됩니다" 확인 후 설치.
@@ -560,10 +627,52 @@ gh release create v0.2.0 --draft --title "cys 0.2.0" --notes-file docs/RELEASE_N
 - 안전한 곳(암호 관리자·오프라인 백업)에 보관. git에 절대 커밋 금지.
 - 공개키(`tauri.conf.json`의 `pubkey`)는 이미 사용자 앱에 박혀 있어, 같은 private 키로만 새 업데이트를 서명할 수 있습니다.
 
+## 홈페이지 발행 키트
+
+저장소 루트의 `scripts/homepage-kit/kit.py`가 같은 트리의 페이지 검사기와
+`homepage-switch.py`를 사용한다. 로컬 클라이언트는 Python 3.7 이상이 필요하며 3.9.6에서 시험했다.
+이전 판의 키트 사본은 필요 없다. 먼저 새 작업 폴더에 로컬
+준비를 실행한다. `RUN_DIR`은 저장소 밖에 아직 존재하지 않는 경로다. `TS`는 이 작업의
+`YYYYMMDD-HHMMSS` 식별자다.
+
+```sh
+python3 scripts/homepage-kit/kit.py --dry-run --run-dir "$RUN_DIR" --ts "$TS" \
+  --version "$V" --previous "$PREV" --assets "$APPROVED_ASSETS" --sums-sha "$APPROVED_SUMS_SHA" \
+  --skeletons "$REVIEWED_SKELETONS" --js-dir "$REVIEWED_JS_ROOT" \
+  --before-dir "$SAVED_PREDECESSOR" --before-sums-sha "$APPROVED_PREDECESSOR_SUMS_SHA"
+```
+
+- 승인받은 자산 폴더에는 배포 자산과 `SHA256SUMS.txt`가 있어야 한다. 두 체크섬 매니페스트
+  자체의 SHA는 승인 기록에서 가져온다. 새 자산을 해시해서 그 값을 자기 승인값으로 쓰지 않는다.
+- 검토된 골격 폴더에는 `index.skeleton`과 `downloads-index.skeleton`이 있다.
+- 다운로드 페이지는 키트 경로로 만든다. `downloads-index.skeleton`은 검토된 템플릿과 승인된
+  릴리스 블록을 D5 골격 키트(`prepare_skeleton.py --block <승인 블록>`, 저장소 밖 릴리스 증거와
+  함께 보관)로 합성하고, 검토를 받은 뒤 `PROFILES`의 핀을 맞춘다. 페이지 캡처에서 골격을 뜨는
+  `download_page_check.py --pin-page --profile downloads`는 페이지를 읽기 전에 거부한다.
+  릴리스 본문이 버전을 고정 문자로 담고 있어 캡처에서는 슬롯을 가려낼 수 없기 때문이다.
+  JS 입력은 사이트 기준의 상대경로를 보존한다. 예를 들어 `REVIEWED_JS_ROOT/js/home.js`다.
+  이전 판 사본에는 `index.html`, `downloads/index.html`, `SHA256SUMS.txt`가 있어야 한다.
+  개인 자료가 들어 있는 골격과 실제 접속 설정은 저장소 밖에 둔다.
+- The repository kit supports offline preparation and render inspection. Review
+  the rendered pages, the predecessor checks, and the proposed sequence in
+  `release-plan.json` after a successful dry-run.
+- `--apply`, `--resume`, `--rollback`, and `--status` refuse before reading connection settings
+  or contacting a host. Use the approved predecessor website procedure and
+  predecessor switch for an authorized publication. Review the known-issues
+  carry before that procedure and run the public readback after publication.
+  Live rollback rehearsal requires its own authorization.
+- 실제 저장 증거의 축 ② 회귀는 아래 경로로 실행한다. 증거를 지정하지 않거나 실측에서 건너뛴
+  검체가 하나라도 있으면 종료 코드가 0이 아니다. 합격 로그는 실제 실행 건수와 건너뜀 0건을 남긴다.
+
+```sh
+CYS_SAVED_V2_EVIDENCE="$REVIEWED_RELEASE_EVIDENCE" \
+  python3 -I -B scripts/tests/test_download_page_v2.py --real-evidence
+```
+
 ## 4. 릴리스 전 체크리스트
 
 - [ ] `cargo build --release` 무오류 · `cargo clippy --bins` 0경고 · `cargo test` 통과
-- [ ] 신규 머신 시뮬레이션: 빈 HOME에서 `cys list` → 데몬 자동기동 + pack 자동설치 확인
+- [ ] 신규 머신 시뮬레이션: 빈 HOME에서 `cys list` → exit 69 + `cys daemon start` 를 가리키는 한 줄 → `cys daemon start` → 데몬 기동 + pack 자동설치 확인
 - [ ] DMG에서 설치 → 앱 실행 → `cys status` 동작
 - [ ] 버전 문자열 **8곳(수동 6 + `Cargo.lock` 2패키지)** 일치 — `sh scripts/version-check.sh vX.Y.Z` rc=0
 - [ ] **★Windows 스마트 앱 컨트롤(SAC) 고지 — 0.14.53 WP12 · 오너 상시 규칙 OWNER-20261023-WIN-SAC-STANDING-CHECK**
@@ -575,8 +684,15 @@ gh release create v0.2.0 --draft --title "cys 0.2.0" --notes-file docs/RELEASE_N
       · 태그 레인 Windows 레그 CRT 게이트 스텝 ④(`verify_win_crt.py --sac-census`)는 우리 파일(setup·cys·cysd·cys-app·uninstall)에
         서명이 있으면 업로드 전에 붉다. 같은 census 가 `windows-build` 에서 먼저 돈다(아티팩트 `windows-signing-report`).
       · `WINSIGN_MODE` 변수는 비워 두거나 `unsigned` — 다른 값은 Windows 레그 첫 스텝에서 붉다.
+- [ ] **WDSI 제출 시도 최대 1회** — 빌드된 후보에서 Windows Defender 탐지가 실제로 관측된 경우에만
+      탐지 근거를 보존하고, 양식에서 받을 수 있는 경우 탐지된 바로 그 파일을 WDSI에 한 번 제출 시도한다.
+      차단되면 사유와 실제 제출 여부를 릴리스 기록에 적고 멈춘다. 탐지가 관측되지 않으면 제출하지 않고
+      `탐지 관측 없음 · 제출 0건`으로 기록한다.
+      0.15.5에서는 익명 경로의 CAPTCHA와 개발자 경로의 Microsoft 로그인에서 막혔다. 기록은
+      `BLOCKED · 제출 0건 · 검사 결과 미확인`이다. 다운로드 페이지의 Defender 안내,
+      전체 자산의 SHA256SUMS 대조, 원격 검증 8/8은 각각 기존 절차로 확인한다.
 - [ ] **★태그 전 사전 게이트 4종 rc=0 — §0-C** (version-check · `sh scripts/win-typecheck.sh` ·
-      `python3 scripts/pre-tag-ci-check.py --wait 60` = 같은 SHA 의 ci-branch·windows-build·windows-health success ·
+      `python3 scripts/pre-tag-ci-check.py --wait 130` = 같은 SHA 의 ci-branch·windows-build·windows-health success ·
       `bash scripts/scan-pack-secrets.sh` = 팩 콘텐츠 clean)
       (범프 후 `cargo` 가 lock 을 다시 쓰게 하고 그 결과를
       범프 커밋에 함께 담아라. 손편집 금지 · S23)

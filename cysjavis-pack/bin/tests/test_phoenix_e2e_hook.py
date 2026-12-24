@@ -96,7 +96,7 @@ h.guard_isolation()
 
 LOG = os.path.join(h.HARN_DIR, "phoenix-restore.log")
 PHX = os.path.join(h.HARN_DIR, "phoenix")
-LOCAL = os.path.join(HOME, "e2e-hook-local")
+LOCAL = h._daemon_env()["CYS_LOCAL_DIR"]  # where the harness's daemon looks: it never takes the caller's (A5660)
 SCRIPTS = os.path.join(HOME, "e2e-hook-scripts")
 results = []
 
@@ -117,7 +117,6 @@ def wipe():
             pass
     shutil.rmtree(LOCAL, ignore_errors=True)
     os.makedirs(LOCAL)
-    os.environ["CYS_LOCAL_DIR"] = LOCAL
 
 
 def allow(name, body):

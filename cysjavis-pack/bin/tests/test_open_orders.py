@@ -4,7 +4,7 @@
 
 What it guards (design round/_evidence/S1-OPENITEMS/P1-NOTE.md section 3; head ruling RULING-S1-OPENITEMS-01, 2026-11-24):
   A classes     first match decides, nothing split, nothing rewritten: H harness, K CEO hand-down, D daemon (delivery-ledger sha,
-                digest part, label + preview; a > 20 KB directive paste), M machine label, S seat label, B bare, O owner (the whole
+                every part of a digest; a whole directive this pack ships), M machine label, S seat label, B bare, O owner (the whole
                 verbatim text). Q1: a pasted block IS the owner's unless D or S. The label vocabulary is DATA (one list) and is
                 tested with the label shapes below and with a heartbeat line (not the owner's).
   B sections    reference numbering of an order (§1..§n) is lossless: the parts joined again equal the text.
@@ -30,12 +30,15 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
 import time
+from pathlib import Path
+from unittest.mock import patch
 
 SELF = os.path.dirname(os.path.abspath(__file__))
 BIN = os.path.dirname(SELF)
@@ -212,7 +215,7 @@ check("A20 bare '계속' -> B", C("계속")[0] == "B")
 check("A21 bare 'ok' / '3' -> B", C("ok")[0] == "B" and C("3")[0] == "B")
 check("A22 image-only prompt is an owner action -> O", C("[Image #1]")[0] == "O")
 big = "# WORKER ABSOLUTE DIRECTIVE\n" + ("x" * 21000)
-check("A23 > 20 KB directive paste -> D", C(big)[0] == "D")
+check("A23 a directive title over 20 KB that nothing proves stays the owner's -> O (was D until A7624)", C(big)[0] == "O", C(big))
 check("A24 a short text with a directive header stays the owner's -> O", C("# WORKER ABSOLUTE DIRECTIVE\nread it again")[0] == "O")
 check("A25 an unknown bracket label stays the owner's -> O", C("[아이디어] 이걸 해보자")[0] == "O"
       and M.label_class("[아이디어] 이걸 해보자") is None)
@@ -233,11 +236,176 @@ check("A27 delivery-ledger sha match -> D", C(d_text, idx, T0, "603")[0] == "D")
 check("A28 the same text with no ledger -> O (labels only)", C(d_text)[0] == "O")
 check("A29 ledger match on another seat does not count -> O", C(d_text, idx, T0, "604")[0] == "O")
 check("A30 ledger row outside the time window does not count -> O", C(d_text, idx, T0 + 3 * 86400, "603")[0] == "O")
-check("A31 digest part match -> D", C("[큐 다이제스트 2건]\n" + d_digest_part, idx, T0, "603")[0] in ("D", "M"))
-check("A32 label + preview match -> D", C("[ops note] the build of 18:00 is done and tested", idx, T0, "603")[0] == "D")
+check("A31 a digest of which the ledger knows a part and not the whole is not proven -> O (was D or M until row 92)",
+      C("[큐 다이제스트 2건]\n" + d_digest_part, idx, T0, "603")[0] == "O")
+check("A32 a label line that only BEGINS as a delivered one is not proven by the ledger -> O (was D until 0156-ORDERDIGEST)",
+      C("[ops note] the build of 18:00 is done and tested", idx, T0, "603")[0] == "O", C("[ops note] the build of 18:00 is done and tested", idx, T0, "603"))
 check("A33 hand-down is checked before the ledger -> K", C("[CEO handdown r9] x", M.LedgerIndex([], None, None), T0, "603")[0] == "K")
 check("A34 receipt and tombstone rows are not deliveries (even when their sha field equals the text's)",
       C("receipt body", idx, T0, "603")[0] == "O" and C("tombstone body", idx, T0, "603")[0] == "O")
+# ---- 0156-ORDERTITLE (CEO A7624): a text is a directive only when its WHOLE content equals a shipped file or the delivery ledger
+# proves the machine as origin of the whole text; title and size decide nothing, in doubt it stays the owner's order.
+# The four mixed prompts are codex' (R-75: PROJECT / OVERSEER / WORKER title, a report, a request), here at 4, 22 and 273 KB.
+ASK, EXAMPLE = "Please summarize this document.", '<pasted_content id="a">\nExample\n</pasted_content id="a">\n'
+P_OPEN, P_CLOSE = '<pasted_content id="7f">\n', '\n</pasted_content id="7f">\n'
+TITLES = ("# PROJECT DIRECTIVE", "# OVERSEER DIRECTIVE", "# WORKER ABSOLUTE DIRECTIVE", "# CEO (master of master) DIRECTIVE")
+MIXED = (("codex 1: title and request typed, the report pasted", lambda h, r: h + "\n" + ASK + "\n" + P_OPEN + r + P_CLOSE),
+         ("codex 2: raw, the request after it", lambda h, r: h + "\n" + r + "\n" + ASK),
+         ("codex 3: raw, an example paste, the request after it", lambda h, r: h + "\n" + r + "\n" + EXAMPLE + ASK),
+         ("codex 4: raw, the request before it", lambda h, r: ASK + "\n" + h + "\n" + r),
+         ("raw, the request between", lambda h, r: h + "\n" + r + ASK + "\n" + r),
+         ("pasted, the request before it", lambda h, r: ASK + "\n" + P_OPEN + h + "\n" + r + P_CLOSE),
+         ("pasted, the request after it", lambda h, r: P_OPEN + h + "\n" + r + P_CLOSE + ASK),
+         ("two pastes, the request between", lambda h, r: P_OPEN + h + "\n" + r + P_CLOSE + ASK + "\n" + P_OPEN + h + "\n" + r + P_CLOSE),
+         ("the request inside the paste", lambda h, r: P_OPEN + h + "\n" + r + ASK + P_CLOSE),
+         ("no request, nothing proves it", lambda h, r: P_OPEN + h + "\n" + r + P_CLOSE))
+for form, make in MIXED:
+    lost = [(h, kb, C(make(h, "Report line.\n" * n), ix, T0, "603")[0]) for h in TITLES for kb, n in ((4, 320), (22, 1700), (273, 21000))
+            for ix in (None, idx) if C(make(h, "Report line.\n" * n), ix, T0, "603")[0] != "O"]
+    check("A39 (A7624) %s: stays the owner's order, 4 titles x 3 sizes, with and without a ledger" % form, not lost, "%d of 24 lost: %s" % (len(lost), lost[:3]))
+SHIPPED = sorted(Path(BIN).parent.joinpath("directives").glob("*.md"))
+texts = [(p.name, p.read_text(encoding="utf-8")) for p in SHIPPED]
+half = [(n, t[:t.index("\n", len(t) // 2)], t[t.index("\n", len(t) // 2):]) for n, t in texts]
+bad = [(n, w) for n, t in texts for w, x in (("raw", t), ("pasted", "\n\n" + P_OPEN + t.rstrip("\n") + P_CLOSE)) if C(x)[0] != "D"]
+check("A40 (A7624) every shipped directive whole (%d files, raw and pasted, any size, no ledger) is no order -> D" % len(texts), len(texts) > 10 and not bad,
+      "%d of %d are orders: %s" % (len(bad), 2 * len(texts), bad[:4]))
+bad = [(n, w, C(x)[0]) for (n, t), (_n, a, b) in zip(texts, half) for w, x in (
+    ("one line more in the middle", a + "\n" + ASK + b), ("the same, pasted", P_OPEN + a + "\n" + ASK + b + P_CLOSE), ("the end cut off", a),
+    ("a request after it", t + "\n" + ASK), ("a request after the paste", P_OPEN + t + P_CLOSE + ASK), ("a request before the paste", ASK + "\n" + P_OPEN + t + P_CLOSE))
+    if C(x)[0] != "O"]
+check("A41 (A7624) a shipped directive that somebody edited or wrote beside stays the owner's order -> O", not bad, "%d of %d lost: %s" % (len(bad), 6 * len(texts), bad[:4]))
+# An installed pack: shipped = the untouched copy (.pristine) and the version of an update that still waits (*.md.new). A directive the
+# user edited in his pack and a paper of his own beside it are his words, pasted as an order they stay one.
+box = os.path.join(TMP, "installed")
+paper = {k: "# WORKER ABSOLUTE DIRECTIVE\n" + "Rule line.\n" * 2200 + k + "\n" for k in ("shipped", "waiting", "edited", "charter")}
+for rel, k in ((".pristine/directives/WORKER_DIRECTIVE.md", "shipped"), ("directives/WORKER_DIRECTIVE.md.new", "waiting"),
+               ("directives/WORKER_DIRECTIVE.md", "edited"), ("directives/MY_CHARTER.md", "charter")):
+    os.makedirs(os.path.dirname(os.path.join(box, rel)), exist_ok=True)
+    Path(box, rel).write_text(paper[k], encoding="utf-8")
+with patch.object(M, "__file__", os.path.join(box, "bin", "javis_open_orders.py")):
+    got = {k: C(x)[0] for k, x in list(paper.items()) + [("shipped, Windows line ends", paper["shipped"].replace("\n", "\r\n"))]}
+check("A44 (A7624) installed pack: the shipped copy and the waiting version are no order, an edited one and the user's own paper are",
+      got == {"shipped": "D", "waiting": "D", "edited": "O", "charter": "O", "shipped, Windows line ends": "D"}, got)
+# Proven origin. The launcher pastes directive + rules + soul + indexes as ONE text that equals no shipped file, inside the terminal's paste
+# codes (paste_fence::wrap), and the daemon hashes what it typed: codes included, whitespace folded (delivery.rs normalize).
+launch = "# OVERSEER DIRECTIVE - the supervisor seat\n" + "Rule line.\n" * 2200 + "\n■ soul.md\nLast line."
+led2 = os.path.join(st, "delivery-launch.jsonl")
+jl(led2, [{"sha256": sha(" ".join(("\x1b[200~" + x + "\x1b[201~").split())), "ts_epoch": T0 - 2, "surface": "603", "origin": "send", "chars": len(x)}
+          for x in (launch, launch.replace("Last", "Next") + "\n")])
+idx2 = M.LedgerIndex([led2], T0 - 100, T0 + 100)
+seen = "\n\n" + P_OPEN + launch + P_CLOSE
+check("A42 (A7624) a launcher paste that the ledger knows with the paste codes around it -> D, whatever its title", C(seen, idx2, T0, "603") == ("D", "ledger-sha"),
+      C(seen, idx2, T0, "603"))
+check("A42b ... also when its text ends with a line end, and when it reaches the seat without the client's paste tags",
+      C(seen.replace("Last", "Next"), idx2, T0, "603")[0] == "D" and C(launch, idx2, T0, "603")[0] == "D",
+      (C(seen.replace("Last", "Next"), idx2, T0, "603"), C(launch, idx2, T0, "603")))
+bad = [(w, C(x, i, t, sf)[0]) for w, x, i, t, sf in (
+    ("a request after it", seen + ASK, idx2, T0, "603"), ("a request before it", ASK + seen, idx2, T0, "603"), ("one word changed", seen.replace("Last", "My"), idx2, T0, "603"),
+    ("a request inside", seen.replace("Last line.", "Last line.\n" + ASK), idx2, T0, "603"), ("another seat", seen, idx2, T0, "604"),
+    ("three days later", seen, idx2, T0 + 3 * 86400, "603"), ("no ledger", seen, None, T0, "603")) if C(x, i, t, sf)[0] != "O"]
+check("A43 (A7624) control: the same paste with a word of the owner, at another seat, too late or without a ledger stays an order -> O", not bad, bad)
+# ---- 0156-ORDERDIGEST (second part of the same rule): a queue digest is the daemon's only when the ledger proves all of it. The row is
+# written as the daemon writes it (governance.rs render_queue_digest): the hash of the whole body and of each item without its number.
+Q_HDR, Q1, Q2 = "[큐 다이제스트 2건 · 발신 surface:9]\n", "[head -> worker-4] part one text\nits second line", "second part text"
+q_all = "%s[1/2] %s\n[2/2] %s\n" % (Q_HDR, Q1, Q2)
+q_note = "[ops note] the build of 18:00 is done and every test of the long list in it was green"
+led3 = os.path.join(st, "delivery-digest.jsonl")
+wsha = lambda x: sha(" ".join(x.split()))
+jl(led3, [{"sha256": wsha("an older line"), "ts_epoch": T0 - 50, "surface": "603"},
+          {"sha256": wsha(q_all), "ts_epoch": T0 - 5, "surface": "603", "origin": "queue", "preview": " ".join(q_all.split())[:64],
+           "digest_parts": [{"sha256": wsha(Q1)}, {"sha256": wsha(Q2)}]},
+          {"sha256": wsha(q_note), "ts_epoch": T0 - 4, "surface": "603", "origin": "send", "preview": q_note[:64]}])
+idx3 = M.LedgerIndex([led3], T0 - 100, T0 + 100)
+got = {k: C(x, idx3, T0, "603")[0] for k, x in (("raw", q_all), ("pasted", P_OPEN + q_all + P_CLOSE), ("label line", q_note), ("label line, pasted", P_OPEN + q_note + P_CLOSE))}
+check("A45 (ORDERDIGEST) what the ledger proves whole stays the daemon's -> D", set(got.values()) == {"D"}, got)
+Q_MIX = (("behind the last part", q_all + ASK), ("behind it after a blank line", q_all + "\n\n" + ASK), ("between two parts", "%s[1/2] %s\n%s\n[2/2] %s\n" % (Q_HDR, Q1, ASK, Q2)),
+         ("between the header and the first part", q_all.replace("\n", "\n" + ASK + "\n", 1)), ("before the header", ASK + "\n" + q_all),
+         ("one part changed", q_all.replace("second part", "my part")), ("one part more", q_all + "[3/3] " + ASK), ("the header alone, then the sentence", Q_HDR + ASK),
+         ("behind a delivered label line", q_note + "\n" + ASK), ("every part known, the whole not", Q_HDR + "[1/2] " + Q2 + "\n[2/2] " + Q1 + "\n"),
+         # codex, row 92, finds 1 and 2: his exact prompts, then the same with the other digest label
+         ("codex 1, inside the header's brackets", "[큐 다이제스트 2건 · 발신 surface:9 · 오늘 보고서를 작성하라.]\n[1/2] [head -> worker-4] part one text\nits second line\n[2/2] second part text"),
+         ("codex 2, behind the bracket on the header's line", "[큐 다이제스트 2건 · 발신 surface:9] 오늘 보고서를 작성하라."),
+         ("behind the bracket, the digest below", q_all.replace("surface:9]", "surface:9] " + ASK, 1)), ("behind a wakeup digest's bracket", "[wakeup digest 2건] " + ASK))
+bad = [(k, w, C(x, idx3, T0, "603")[0]) for k, t in Q_MIX for w, x in (("raw", t), ("pasted", P_OPEN + t + P_CLOSE)) if C(x, idx3, T0, "603")[0] != "O"]
+bad += [(k, C(x, idx3, T0, "603")[0]) for k, x in (("digest pasted, sentence typed behind", P_OPEN + q_all + P_CLOSE + ASK), ("digest pasted, sentence typed before", ASK + "\n" + P_OPEN + q_all + P_CLOSE),
+        ("digest raw, sentence pasted behind", q_all + P_OPEN + ASK + P_CLOSE)) if C(x, idx3, T0, "603")[0] != "O"]
+check("A46 (ORDERDIGEST) a sentence of the owner in, before or behind a digest or a label line stays his order -> O", not bad, "%d of 31 lost: %s" % (len(bad), bad))
+q_old = q_all.replace("part", "piece")                   # a digest whose row was rotated away
+check("A46b control: empty paste blocks alone are proven by nothing", M._ledger_rule(P_OPEN + P_CLOSE, idx3, T0, "603") == (None, None))
+check("A47 (ORDERDIGEST) control: without a ledger, and at a time before its first row, the digest's label decides as before -> M",
+      C(q_all)[0] == "M" and C(q_old, idx3, T0 - 60, "603")[0] == "M", (C(q_all), C(q_old, idx3, T0 - 60, "603")))
+# codex, row 92, find 3: how far back the ledger reaches is asked before the window of the batch drops a row (his times and his prompt)
+C3, C4, T3 = "[큐 다이제스트 2건 · 발신 surface:9]\n오늘 보고서를 작성하라.", "오늘 보고서를 작성하라.", 1800000000.0
+led4 = os.path.join(st, "delivery-reach.jsonl")
+jl(led4 + ".1", [{"sha256": wsha("row one"), "ts_epoch": 1799913599, "surface": "603"}])
+jl(led4, [{"sha256": wsha("row two"), "ts_epoch": 1800000001, "surface": "603"}])
+got = [C(C3, M.LedgerIndex(order, t, t), t, "603")[0] for t in (T3, 1799913598.0) for order in ([led4 + ".1", led4], [led4, led4 + ".1"])]
+check("A48 (codex 3) a row from before the batch's window shows that the ledger reaches back -> O; a prompt older than the ledger stays -> M",
+      got == ["O", "O", "M", "M"], got)
+# codex, row 92, find 4: one damaged row costs itself, never the batch, and it does not stretch the ledger's reach
+DAMAGED = ['{"ts_epoch":1800000000,"digest_parts":1}', '{"ts_epoch":1800000000,"digest_parts":{"sha256":1},"sha256":["x"],"parent":7,"surface":{"a":1},"kind":["receipt"]}',
+           '{"ts_epoch":[1],"ts":{"x":1}}', '{"ts_epoch":"soon","ts":"0000-99-99"}', '{"ts_epoch":true,"sha256":"x"}', '{"ts_epoch":1e999,"sha256":"x"}', '{"ts_epoch":NaN,"sha256":"x"}',
+           '{"ts_epoch":1' + "0" * 400 + ',"sha256":"x"}', '{"ts_epoch":17', '{"ts_epoch":1.2.3}', '[1,2]', '"text"', 'null', "", "[" * 200000, '{"kind":"receipt"}']
+machine, lost4 = "please read the file and go on with the census", []
+for k, row in enumerate(DAMAGED + [None]):
+    led5 = os.path.join(st, "delivery-damaged-%d.jsonl" % k)
+    with open(led5, "w", encoding="utf-8") as f:
+        f.write("\n".join((DAMAGED if row is None else [row]) + [json.dumps({"sha256": wsha(machine), "ts_epoch": T3 - 1, "surface": "603"})]) + "\n")
+    pk = new_pack(TMP, "pack-dept-damaged-%d" % k)
+    for txt, t in ((C4, T3), (machine, T3 + 0.5), (C3, T3 - 5)):
+        M.capture(pk, payload(txt, "s-w4"), env_for("603", "worker-4"), now=t)
+    res = M.ingest(pk, budget=5.0, now=T3 + 10, ledger_paths=[led5], seats=[])
+    if [o["text"] for o in M.orders(pk).values()] != [C4] or res.get("state") != "ok":
+        lost4.append(((row or "all together")[:44], res.get("state"), len(M.orders(pk))))
+check("A49 (codex 4) a damaged ledger row beside a sound one: the order is taken, the machine's line is known, an older digest stays as it is",
+      not lost4, "%d of %d: %s" % (len(lost4), len(DAMAGED) + 1, lost4))
+# ---- 0156-LABELBLOCK: the same for every line with a machine's or a seat's label. The owner's words stand behind such a line when the daemon
+# typed it into the box he was writing in, so the ledger is asked wherever the daemon has typed to THIS seat by then. A seat it has not typed to
+# yet (a first order on the command line; a session moved to a new seat, whose old lines the sweep reads there) leaves the label its word.
+B_LINES = ("[wakeup] go on with the next step", "[리뷰] ACCEPT 0/0 a.json", "[head -> worker-4] read the ticket\nand begin", "[alert] watchdog.load_high load_1m=259.4")
+led6 = os.path.join(st, "delivery-labels.jsonl")
+jl(led6, [{"sha256": wsha(x), "ts_epoch": T0 - 9 + n, "surface": "603", "preview": x[:64]} for n, x in enumerate(B_LINES + (q_all,))]
+   + [{"sha256": wsha("body never typed"), "kind": "tombstone", "ts_epoch": T0 - 9, "surface": "605"}, {"sha256": wsha("the first line at its new seat"), "ts_epoch": T0 + 5, "surface": "604"}])
+idx6 = M.LedgerIndex([led6], T0 - 100, T0 + 100)
+B_MIX = [(x[:10], w, y) for x in B_LINES for w, y in (("next line", x + "\n" + ASK), ("same line", x + " " + ASK), ("a line before", ASK + "\n" + x), ("inside", x.replace(" ", " " + ASK + " ", 1)),
+         ("the line pasted, his words typed", P_OPEN + x + P_CLOSE + ASK), ("all pasted", P_OPEN + x + "\n" + ASK + P_CLOSE))]
+bad = [(k, w, C(y, idx6, T0, "603")[0]) for k, w, y in B_MIX if C(y, idx6, T0, "603")[0] != "O"]
+check("A50 (LABELBLOCK) a sentence of the owner behind, before or in a line with a machine's or a seat's label stays his order -> O", not bad,
+      "%d of %d lost: %s" % (len(bad), len(B_MIX), bad))
+got = [C(x, idx6, T0, "603")[0] for x in B_LINES] + [C(P_OPEN + x + P_CLOSE, idx6, T0, "603")[0] for x in B_LINES]
+check("A51 (LABELBLOCK) control: the same lines alone are the daemon's -> D; without a ledger, and before the daemon typed to the seat, the label decides",
+      set(got) == {"D"} and [C(x)[0] for x in B_LINES] == ["M", "S", "S", "M"] and [C(x + " more", idx6, T0 - 20, "603")[0] for x in B_LINES] == ["M", "S", "S", "M"], got)
+got = {k: "".join(C(x, idx6, T0, sf)[0] for x in B_LINES + (q_all,)) for k, sf in (("moved to seat 604", "604"), ("seat 605, a dropped line only", "605"), ("seat 606, never typed to", "606"))}
+check("A52 (LABELBLOCK) lines typed at the old seat, read at the session's new one, and a first order on the command line are no orders of his -> M, S",
+      set(got.values()) == {"MSSMM"}, got)
+check("A53 (LABELBLOCK) a prompt whose seat is not known: any seat's row shows that the ledger reaches back -> O, the line alone -> D",
+      C(B_LINES[0] + "\n" + ASK, idx6, T0, None)[0] == "O" and C(B_LINES[0], idx6, T0, None)[0] == "D")
+# ---- 0156-ACKPING (CEO A7646): the program asks a seat whether it still has its rules. Only a prompt that is WHOLLY such pings is the machine's.
+PING = "지침 각성 확인 핑: 너의 절대지침(디렉티브)이 컨텍스트에 살아있다면, 다음 두 토큰을 공백 없이 이어붙인 한 줄을 plain으로 출력하라: 'DIRECTIVE-ACK-' 그리고 '%s'"
+one, two = PING % "25494152", PING % "9421007"
+RS = os.path.join(os.path.dirname(PACK_SRC), "src", "bin", "cys.rs")
+if os.path.isdir(os.path.dirname(RS)):                   # a source tree (an installed pack has no Rust beside it): the text the program really makes
+    src = open(RS, encoding="utf-8").read()
+    head = re.findall(r'const REINJECT_PING_HEAD: &str = "([^"]*)";', src)
+    body = re.findall(r'fn reinject_ping_text\(nonce: &str\) -> String \{\s*format!\(\s*"([^"]*)"', src)
+    made = re.sub(r"\\\n\s*", "", body[0]).replace("{REINJECT_PING_HEAD}", head[0]) if len(head) == len(body) == 1 else ""
+    check("A54 (ACKPING) the ping that cys.rs makes is the text known here: change both together", made == PING % "{nonce}", (len(head), len(body), made))
+got = [C(x)[0] for x in (one, one + "\n\n", one + two, one + "\n" + two + "\n", PING % "1000", PING % "4294967295999")]
+check("A55 (ACKPING) one ping, two in a row, blank lines behind, the shortest and the longest number (process id and milliseconds) -> M", set(got) == {"M"}, got)
+bad = [(k, C(x)[0]) for k, x in (("a word behind", one + " " + ASK), ("a line behind", one + "\n" + ASK), ("before", ASK + "\n" + one), ("between two", one + "\n" + ASK + "\n" + two),
+       ("one word changed", one.replace("plain", "bold")), ("words for the number", PING % ASK), ("a word beside the number", PING % "2549 4152"), ("the head alone", one[:11]), ("cut", one[:-1]),
+       ("behind two", one + two + "go")) if C(x)[0] != "O"]
+check("A56 (ACKPING) one word more before, between, behind or in it is an order -> O", not bad, bad)
+P1, P2 = "[1/2] [head -> worker] part one", "[2/2] [head -> worker] part two"
+led7 = os.path.join(st, "delivery-a7646.jsonl")
+jl(led7, [{"sha256": wsha(x), "ts_epoch": T0 - 5, "surface": "603", "preview": x[:64], "digest_parts": [{"sha256": wsha(P1[6:])}, {"sha256": wsha(P2[6:])}]}
+          for x in ("[큐 다이제스트 2건 · 발신 surface:403]\n%s\n%s" % (P1, P2),)])
+idx7 = M.LedgerIndex([led7], T0 - 100, T0 + 100)
+got = [C(x, idx7, T0, "603")[0] for x in ("[큐 다이제스트 2건 · 발신 surface:403]\n%s\n%s" % (P1, P2), "[큐 다이제스트 2건 · 발신 surface:403]\n%s\n%s\n%s" % (P1, P2, ASK),
+       "[큐 다이제스트 2건 · 발신 surface:403 %s]\n%s\n%s" % (ASK, P1, P2), "[Queue digest: %s]\n%s\n%s" % (ASK, P1, P2), "[digest]\n%s\n%s" % (P1, P2),
+       "[큐 다이제스트 2건 · 발신 surface:403]\n%s\n[2/2] %s" % (P1, ASK))]
+check("A57 (A7646, the note's digest cases) the proven digest -> D; a request behind it with its preview on record, words in its header, a part no row proves -> O",
+      got == ["D", "O", "O", "O", "O", "O"], got)
 # the label vocabulary is DATA, one list, and covers every label seen in the window
 check("A35 label vocabulary is one data list of (pattern, class K/M/S, reason) rows",
       isinstance(getattr(M, "LABEL_VOCAB", None), (list, tuple)) and len(M.LABEL_VOCAB) > 0
@@ -290,6 +458,71 @@ os.chmod(os.path.join(ro, "round"), 0o700)
 check("C08 CLI capture with an unwritable store: rc 0, stdout empty", rc == 0 and out == "", (rc, out))
 
 # ---------------------------------------------------------------------------------------------------------- D ingest
+P00 = new_pack(TMP, "pack-dept-dept-71")
+for txt, t in ((q_all, T0), (q_all + ASK, T0 + 0.5)):
+    M.capture(P00, payload(txt, "s-w4"), env_for("603", "worker-4"), now=t)
+res = M.ingest(P00, budget=5.0, now=T0 + 10, ledger_paths=[led3], seats=[])
+got = [o["text"] for o in M.orders(P00).values()]
+check("D000 (ORDERDIGEST) end to end: the owner's sentence behind a queue digest is in the order list, the digest alone is not",
+      got == [q_all + ASK], (res, [len(x) for x in got]))
+PB = new_pack(TMP, "pack-dept-labelblock")
+trb = os.path.join(TMP, "moved-session.jsonl")
+jl(trb, [{"type": "user", "timestamp": M.iso_utc(T0 + n), "uuid": "u%d" % n, "promptId": "p%d" % n, "sessionId": "s-moved", "message": {"role": "user", "content": x}} for n, x in enumerate((B_LINES[0], B_LINES[2], q_all))])
+for n, (sf, txt) in enumerate((("603", B_LINES[0]), ("603", B_LINES[0] + "\n" + ASK), ("606", B_LINES[2]))):
+    M.capture(PB, payload(txt, "s-%d" % n), env_for(sf, "worker-4"), now=T0 + n / 10.0)
+res = M.ingest(PB, budget=5.0, now=T0 + 10, ledger_paths=[led6], seats=[{"role": "cso", "surface": "604", "agent": "claude", "session_file": trb}])
+got = [o["text"] for o in M.orders(PB).values()]
+check("D001 (LABELBLOCK) end to end, both doors: only the owner's sentence is in the order list; the daemon's line, a new seat's first order and three "
+      "lines of a moved session are not", got == [B_LINES[0] + "\n" + ASK] and res.get("records") == 6, (res, [x[:40] for x in got]))
+PP = new_pack(TMP, "pack-dept-ackping")
+trp = os.path.join(TMP, "ping-session.jsonl")
+jl(trp, [{"type": "attachment", "timestamp": M.iso_utc(T0 + 1), "uuid": "a1", "sessionId": "s-ping", "attachment": {"type": "queued_command", "prompt": two}},
+         {"type": "user", "timestamp": M.iso_utc(T0 + 2), "uuid": "a2", "promptId": "p-a2", "sessionId": "s-ping", "message": {"role": "user", "content": one}}])
+for n, txt in enumerate((one, one + "\n" + ASK)):
+    M.capture(PP, payload(txt, "s-%d" % n), env_for("603", "worker-4"), now=T0 + n / 10.0)
+res = M.ingest(PP, budget=5.0, now=T0 + 10, ledger_paths=[], seats=[{"role": "worker-5", "surface": "604", "agent": "claude", "session_file": trp}])
+got = [o["text"] for o in M.orders(PP).values()]
+check("D002 (ACKPING) end to end, both doors: a ping is in no order list, a ping with a sentence of the owner behind it is", got == [one + "\n" + ASK] and res.get("records") == 4, (res, [len(x) for x in got]))
+# 0156-ORDERLINE: the one line of an order that begins with machine text shows the owner's first words, not the machine's
+HDR, WORDS = Q_HDR.strip(), "use PASS" + "WORD=swordfish-77-blue for the upload"
+LINES = [(k, w, x, ASK) for k, t in Q_MIX if k in ("behind the last part", "behind it after a blank line", "between two parts", "between the header and the first part",
+          "before the header", "behind a delivered label line") for w, x in (("raw", t), ("pasted", P_OPEN + t + P_CLOSE))]
+LINES += [("digest pasted, sentence typed behind", "", P_OPEN + q_all + P_CLOSE + ASK, ASK), ("digest raw, sentence pasted behind", "", q_all + P_OPEN + ASK + P_CLOSE, ASK),
+          ("label line pasted, sentence typed behind", "", P_OPEN + "[wakeup] go on" + P_CLOSE + ASK, ASK), ("three lines between two parts", "", q_all.replace("\n[2/2]", "\n" + ASK + "\nsecond\nthird\n[2/2]"), ASK),
+          ("eighty lines behind it", "", q_all + ASK + "\nmore" * 80, ASK), ("one part more", "", q_all + "[3/3] " + ASK, "[3/3] " + ASK),
+          ("a secret in his words", "", q_all + WORDS, M.seat_text(WORDS)),
+          # the place is not known: the first line, and that more follows
+          ("one part changed", "", q_all.replace("second part", "my part"), HDR + " (+ 3 lines)"), ("the header alone, then the sentence", "", Q_HDR + ASK, HDR + " (+ 1 line)"),
+          # controls: as before
+          ("a hand-down of the CEO", "", "[CEO handdown A1] read the file\nand go on\nto the end", "[CEO handdown A1] read the file"), ("the CEO's label typed by the owner", "", "[CEO 지시] do it\nnow", "[CEO 지시] do it"),
+          ("a label of the owner's own", "", "[중요] first\nsecond", "[중요] first"), ("an order of three lines", "", "one\ntwo\nthree", "one")]
+jl(led3 + ".2", [json.loads(x) for x in open(led3, encoding="utf-8")] + [{"sha256": wsha("[wakeup] go on"), "ts_epoch": T0 - 3, "surface": "603"}])
+PL = new_pack(TMP, "pack-dept-orderline")
+for n, (k, w, x, want) in enumerate(LINES):
+    M.capture(PL, payload(x, "s-w4"), env_for("603", "worker-4"), now=T0 + n / 100.0)
+res = M.ingest(PL, budget=5.0, now=T0 + 10, ledger_paths=[led3 + ".2"], seats=[])
+by_text = {o["text"]: o for o in M.orders(PL).values()}
+since = {r["id"]: r["first_line"] for r in M.since_rows(PL, "master", 0)}
+bad = [(k, w, since.get(by_text.get(x, {}).get("oid"))) for k, w, x, want in LINES if since.get(by_text.get(x, {}).get("oid")) != want]
+check("D001 (ORDERLINE) the line of an order that begins with machine text shows the owner's first words, else how much follows",
+      len(by_text) == len(LINES) and not bad, "%d of %d: %s" % (len(bad), len(LINES), bad))
+o = by_text[q_all + ASK]
+check("D002 (ORDERLINE) the same in every view of one line: the list, the newest of the card and guard, open --json",
+      ASK in M._order_line(o, T0 + 60) and ASK in M._order_line(o, T0 + 60, full=True) and ASK in [r["head"] for r in M.open_summary(PL, "master", newest=99)["newest"]] and M._json_view(o)["first_line"] == ASK,
+      (M._order_line(o, T0 + 60), M._json_view(o)["first_line"]))
+old = dict(o)
+old.pop("own_at", None)
+long = M._order_line(dict(old, text=P_OPEN + "[wakeup] " + "look at it " * 20 + P_CLOSE + ASK), T0 + 60)
+check("D003 (ORDERLINE) an order filed before this version: the first line and how much follows, in sight behind a long line too",
+      M._disp_first(old) == HDR + " (+ 4 lines)" and long.endswith("(+ 1 line)") and M._disp_first({"first_line": "only a line"}) == "only a line", (M._disp_first(old), long[-90:]))
+P0 = new_pack(TMP, "pack-dept-dept-70")
+lost_text = "# WORKER ABSOLUTE DIRECTIVE\n" + "Report line.\n" * 1700 + "\n" + EXAMPLE + ASK
+for txt, t in ((lost_text, T0), (seen, T0 + 0.5)):
+    M.capture(P0, payload(txt, "s-w4"), env_for("603", "worker-4"), now=t)
+res = M.ingest(P0, budget=5.0, now=T0 + 10, ledger_paths=[led2], seats=[])
+got = [o["text"] for o in M.orders(P0).values()]
+check("D00 (A7624) end to end: the owner's sentence behind a directive title is in the order list word for word, the launcher's paste is not",
+      got == [lost_text], (res, [len(x) for x in got]))
 P2 = new_pack(TMP, "pack-dept-dept-8")
 S2 = M.store_dir(P2)
 for i, (txt, sid, surf, role, t) in enumerate((
@@ -494,6 +727,336 @@ wr(evp, raw.replace('"claim"', '"close"', 1))
 check("F14 a rewritten event breaks the chain", '"claim"' in raw and not M.verify_chain(P2)[0])
 wr(evp, raw)
 
+
+def test_p1_verify_empty_boundary():
+    env = sub_env(HOME)
+    for shape, events in (("missing", None), ("empty", ""), ("LF-only", "\n\n")):
+        for label, head, expected_rc, diagnostic in (
+            ("absent head", None, 0, "events"),
+            ("genesis", M.GENESIS, 0, "events"),
+            ("non-genesis head", "a" * 64, 1, "LOSS"),
+            ("malformed head", "not a digest", 1, "unavailable"),
+        ):
+            pack = new_pack(TMP, "p1-empty-" + shape + "-" + label.replace(" ", "-"))
+            store = Path(M.store_dir(pack))
+            store.mkdir()
+            if events is not None:
+                (store / "events.jsonl").write_bytes(events.encode("ascii"))
+            if head is not None:
+                (store / "events.head").write_text(head, encoding="ascii")
+            rc, out, err = run(["--pack", pack, "verify"], env)
+            check("test_p1_verify_empty_boundary: " + shape + " / " + label,
+                  rc == expected_rc and diagnostic in out and not err, (rc, out, err))
+
+    pack = new_pack(TMP, "p1-moving")
+    store = Path(M.store_dir(pack))
+    store.mkdir()
+    event_path = store / "events.jsonl"
+    event_path.write_bytes(b"")
+    real_read = M._read_bytes
+    first_read = True
+
+    def publish_after_empty_sample(path, *args, **kwargs):
+        nonlocal first_read
+        observed = real_read(path, *args, **kwargs)
+        if Path(path) == event_path and first_read:
+            first_read = False
+            # The shipped writer publishes E and then H. Pause verification at exactly this boundary.
+            M._append_event(str(store), {"kind": "order", "oid": "first"})
+        return observed
+
+    output = []
+    with patch.object(M, "_read_bytes", publish_after_empty_sample), patch.object(M, "_out", output.append):
+        rc = M.main(["--pack", pack, "verify"])
+    check("test_p1_verify_empty_boundary: first event arrives between samples",
+          rc == 1 and len(output) == 1 and "changed" in output[0] and "LOSS" not in output[0], (rc, output))
+    check("test_p1_verify_empty_boundary: retry sees the clean first event",
+          M.verify_chain(pack) == (True, "1 events, chain intact"))
+
+    for filename in ("events.jsonl", "events.head"):
+        pack = new_pack(TMP, "p1-permission-" + filename)
+        store = Path(M.store_dir(pack))
+        store.mkdir()
+        M._append_event(str(store), {"kind": "order", "oid": "permission-control"})
+        target = store / filename
+        original_mode = stat.S_IMODE(target.stat().st_mode)
+        target.chmod(0o000)
+        try:
+            try:
+                target.read_bytes()
+            except PermissionError:
+                rc, out, err = run(["--pack", pack, "verify"], env)
+                observed = (rc, out, err)
+                ok = rc == 1 and "unavailable" in out and filename in out and not err
+            else:
+                # Privileged and Windows runners may still read mode 000. Exercise their error path explicitly.
+                def read_with_denial(path, *args, **kwargs):
+                    if Path(path) == target:
+                        raise PermissionError("fixture read denied")
+                    return real_read(path, *args, **kwargs)
+
+                with patch.object(M, "_read_bytes", read_with_denial):
+                    try:
+                        observed = M.verify_chain(pack)
+                    except OSError as exc:
+                        observed = (None, str(exc))
+                ok = observed[0] is False and "unavailable" in observed[1] and filename in observed[1]
+        finally:
+            target.chmod(original_mode)
+        check("test_p1_verify_empty_boundary: unreadable " + filename, ok, observed)
+
+
+def test_p1_verify_empty_boundary_read_only():
+    def snapshot(root):
+        return {
+            str(path.relative_to(root)): (path.lstat().st_mode, path.read_bytes() if path.is_file() else None)
+            for path in root.rglob("*")
+        }
+
+    for shape in ("absent store", "stable loss", "healthy chain"):
+        pack = new_pack(TMP, "p1-read-only-" + shape.replace(" ", "-"))
+        store = Path(M.store_dir(pack))
+        if shape != "absent store":
+            store.mkdir()
+            (store / "spool.jsonl").write_bytes(b"retained input\n")
+        if shape == "stable loss":
+            (store / "events.head").write_text("a" * 64, encoding="ascii")
+        elif shape == "healthy chain":
+            M._append_event(str(store), {"kind": "order", "oid": "healthy-control"})
+        before = snapshot(Path(pack))
+        rc, out, err = run(["--pack", pack, "verify"], sub_env(HOME))
+        check("test_p1_verify_empty_boundary_read_only: " + shape + " result",
+              rc == (1 if shape == "stable loss" else 0) and not err, (rc, out, err))
+        check("test_p1_verify_empty_boundary_read_only: " + shape + " file names, bytes and modes",
+              snapshot(Path(pack)) == before)
+
+
+def test_p1_verify_event_tail():
+    pack = new_pack(TMP, "p1-event-tail")
+    store = Path(M.store_dir(pack))
+    events, head = store / "events.jsonl", store / "events.head"
+    env = sub_env(HOME)
+    M.capture(pack, payload("Keep the first order."), env_for(), now=T0)
+    M.ingest(pack, now=T0 + 1, ledger_paths=[], seats=[])
+    original = events.read_bytes()
+    witness = head.read_bytes()
+    initial_orders = set(M.orders(pack))
+    rc, out, err = run(["--pack", pack, "verify"], env)
+    check("P1-tail: healthy emitted row verifies", len(initial_orders) == 1 and original.endswith(b"\n")
+          and (rc, out, err) == (0, "1 events, chain intact\n", ""), (rc, out, err))
+
+    incomplete = original[:-1]
+    events.write_bytes(incomplete)
+    rc, out, err = run(["--pack", pack, "verify"], env)
+    check("P1-tail: stable missing LF is damaged", rc == 1 and "missing terminating LF" in out and not err, (rc, out, err))
+    check("P1-tail: verifier did not repair either file", events.read_bytes() == incomplete and head.read_bytes() == witness)
+
+    real_read = M._read_bytes
+
+    def finish_after_sample(path, *args, **kwargs):
+        sampled = real_read(path, *args, **kwargs)
+        if Path(path) == events and sampled[0] == incomplete:
+            with events.open("ab") as writer:
+                writer.write(b"\n")
+        return sampled
+
+    with patch.object(M, "_read_bytes", finish_after_sample):
+        ok, why = M.verify_chain(pack)
+    check("P1-tail: LF arrives between samples", not ok and "retry" in why and "damaged" not in why, (ok, why))
+    check("P1-tail: completed row verifies on retry", M.verify_chain(pack) == (True, "1 events, chain intact"))
+
+    # A separate writer acts on the torn fixture, never the verifier.
+    events.write_bytes(incomplete)
+    M.capture(pack, payload("Keep a second separate order."), env_for(), now=T0 + 2)
+    result = M.ingest(pack, now=T0 + 3, ledger_paths=[], seats=[])
+    joined = events.read_bytes()
+    # The appender closes a torn last line with LF before its own line (a cut writer left no LF): both records stand.
+    shown = (len(joined.splitlines()), len(M.orders(pack)), M.verify_chain(pack)[0])
+    check("P1-tail: next real append closes the torn tail first: both records stand, both orders listed, chain intact",
+          result["state"] == "ok" and result["orders"] == 1 and joined.startswith(incomplete + b"\n{")
+          and len(list((store / "orders").glob("*.json"))) == 2 and shown == (2, 2, True)
+          and M.verify_chain(pack) == (True, "2 events, chain intact"), (shown, result))
+    events.write_bytes(b'{"cut": 1')
+    M._append_line(str(events), {"next": 2})
+    check("P1-tail: a half-written line keeps its bytes, the new one stands alone",
+          events.read_bytes() == b'{"cut": 1\n{"next": 2}\n', events.read_bytes())
+
+    for value in ([], None, "text", True, 7):
+        events.write_bytes(json.dumps(value).encode("ascii") + b"\n")
+        rc, out, err = run(["--pack", pack, "verify"], env)
+        check("P1-tail: non-object event " + type(value).__name__,
+              rc == 1 and "event 1" in out and "not a JSON object" in out and not err, (rc, out, err))
+
+
+def test_p1_verify_head_publication():
+    pack = new_pack(TMP, "p1-head-publication")
+    store = Path(M.store_dir(pack))
+    store.mkdir()
+    M._append_event(str(store), {"kind": "order", "oid": "first"})
+    head = store / "events.head"
+    prior_head = head.read_bytes()
+    real_read, real_replace = M._read_bytes, M._write_atomic
+    observations = []
+
+    def check_before_head_replace(path, new_head):
+        # An unchanged mismatch has no positive proof of a concurrent writer.
+        observations.append(M.verify_chain(pack))
+
+        def publish_after_head_sample(read_path, *args, **kwargs):
+            sampled = real_read(read_path, *args, **kwargs)
+            if Path(read_path) == head and sampled[0] == prior_head:
+                real_replace(path, new_head)
+            return sampled
+
+        with patch.object(M, "_read_bytes", publish_after_head_sample):
+            observations.append(M.verify_chain(pack))
+
+    with patch.object(M, "_write_atomic", check_before_head_replace):
+        M._append_event(str(store), {"kind": "order", "oid": "second"})
+    stable, moving = observations
+    check("P1-head: unchanged mismatch retains the mismatch result",
+          stable[0] is False and "rewritten or cut" in stable[1], stable)
+    check("P1-head: head replacement between samples asks for retry",
+          moving[0] is False and "retry" in moving[1] and "rewritten or cut" not in moving[1], moving)
+    check("P1-head: settled two-record chain verifies", M.verify_chain(pack) == (True, "2 events, chain intact"))
+
+
+def test_p1_verify_short_append():
+    env = sub_env(HOME)
+    real_write = os.write
+
+    def snapshot(store):
+        return {path.name: (path.lstat().st_mode, path.read_bytes()) for path in store.iterdir()}
+
+    for existing in (0, 1):
+        pack = new_pack(TMP, "p1-short-append-%d" % existing)
+        store = Path(M.store_dir(pack))
+        store.mkdir()
+        if existing:
+            M._append_event(str(store), {"kind": "order", "oid": "earlier"})
+        prior = snapshot(store)
+        prefix = prior.get("events.jsonl", (None, b""))[1]
+        writes, observations = [], []
+
+        def leave_lf_for_second_write(fd, data):
+            if not writes and len(data) > 1 and data[-1] == 10:
+                writes.append((fd, bytes(data[:-1])))
+                return real_write(fd, data[:-1])
+            if writes and fd == writes[0][0] and bytes(data) == b"\n":
+                # The actual append loop has received the short return. Pause before it writes the remaining LF.
+                before = snapshot(store)
+                result = run(["--pack", pack, "verify"], env)
+                observations.append((before, result, snapshot(store)))
+            return real_write(fd, data)
+
+        with patch.object(M.os, "write", leave_lf_for_second_write):
+            M._append_event(str(store), {"kind": "order", "oid": "new"})
+
+        label = "P1-short-write: append %d " % (existing + 1)
+        before, result, after = observations[0] if len(observations) == 1 else ({}, (None, "", ""), {})
+        rc, out, err = result
+        check(label + "paused with old head and missing LF",
+              len(observations) == 1 and len(writes) == 1
+              and before["events.jsonl"][1] == prefix + writes[0][1]
+              and not before["events.jsonl"][1].endswith(b"\n")
+              and before.get("events.head") == prior.get("events.head"))
+        check(label + "asks for retry without damage", rc == 1 and "retry" in out and "damaged" not in out and not err,
+              result)
+        check(label + "preserves names, bytes and modes", bool(before) and before == after)
+        check(label + "verifies after LF and head publish",
+              run(["--pack", pack, "verify"], env) == (0, "%d events, chain intact\n" % (existing + 1), ""))
+
+
+def test_p1_verify_incomplete_tail_head():
+    pack = new_pack(TMP, "p1-incomplete-tail-head")
+    store = Path(M.store_dir(pack))
+    store.mkdir()
+    events, head = store / "events.jsonl", store / "events.head"
+    env = sub_env(HOME)
+    M._append_event(str(store), {"kind": "order", "oid": "prior"})
+    first_row = events.read_bytes()
+    M._append_event(str(store), {"kind": "order", "oid": "new"})
+    crlf_tail = events.read_bytes()[len(first_row):-1] + b"\r"
+
+    for label, tail, terminator, expected_rc, diagnostic in (
+        ("complete CRLF", crlf_tail, b"\n", 0, "chain intact"),
+        ("head-covered CRLF missing LF", crlf_tail, b"", 1, "damaged"),
+        ("head-covered truncated UTF-8", b'{"oid":"\xe2\x82', b"", 1, "damaged"),
+    ):
+        events.write_bytes(first_row + tail + terminator)
+        head.write_bytes(hashlib.sha256(tail).hexdigest().encode("ascii"))
+        rc, out, err = run(["--pack", pack, "verify"], env)
+        check("P1-incomplete-head: " + label, rc == expected_rc and diagnostic in out and not err, (rc, out, err))
+
+    events.write_bytes(first_row + crlf_tail)
+    matching_head = hashlib.sha256(crlf_tail).hexdigest().encode("ascii")
+    unrelated_head = b"a" * 64
+    head.write_bytes(unrelated_head)
+    rc, out, err = run(["--pack", pack, "verify"], env)
+    check("P1-incomplete-head: stable unrelated digest leaves tail unconfirmed",
+          rc == 1 and "missing terminating LF" in out and "retry" in out and "damaged" not in out and not err,
+          (rc, out, err))
+
+    head.write_bytes(matching_head)
+    real_read = M._read_bytes
+
+    def move_head_after_sample(path, *args, **kwargs):
+        sampled = real_read(path, *args, **kwargs)
+        if Path(path) == head and sampled[0] == matching_head:
+            head.write_bytes(unrelated_head)
+        return sampled
+
+    with patch.object(M, "_read_bytes", move_head_after_sample):
+        observed = M.verify_chain(pack)
+    check("P1-incomplete-head: head moves while events are unchanged",
+          observed == (False, "ledger boundary changed during verify; retry"), observed)
+
+    def refuse_head_read(path, *args, **kwargs):
+        if Path(path) == head:
+            raise PermissionError("fixture read denied")
+        return real_read(path, *args, **kwargs)
+
+    with patch.object(M, "_read_bytes", refuse_head_read):
+        observed = M.verify_chain(pack)
+    check("P1-incomplete-head: unreadable head stays unavailable",
+          observed[0] is False and "events.head unavailable" in observed[1], observed)
+
+
+def test_r50_torn_tail_append():
+    """A cut writer leaves a last line without LF; the next append must not merge into it (both lines were lost)."""
+    d = tempfile.mkdtemp(prefix="r50-torn-", dir=TMP)
+    p = os.path.join(d, "torn.jsonl")
+    Path(p).write_bytes(b'{"a": 1}')
+    got = M._append_line(p, {"b": 2})
+    raw = Path(p).read_bytes()
+    check("R50a a torn last line is closed with LF before the new line; the returned bytes are the new line only",
+          raw == b'{"a": 1}\n{"b": 2}\n' and got == b'{"b": 2}\n', (raw, got))
+    p = os.path.join(d, "whole.jsonl")
+    Path(p).write_bytes(b'{"a": 1}\n')
+    M._append_line(p, {"b": 2})
+    check("R50b control: a file that ends with LF gets no extra LF", Path(p).read_bytes() == b'{"a": 1}\n{"b": 2}\n',
+          Path(p).read_bytes())
+    p = os.path.join(d, "new.jsonl")
+    got = M._append_line(p, {"b": 2})
+    check("R50c control: a new (empty) file gets no leading LF", Path(p).read_bytes() == b'{"b": 2}\n' == got,
+          Path(p).read_bytes())
+    p = os.path.join(d, "cut.jsonl")
+    Path(p).write_bytes(b'{"a": "cut in the mid')
+    M._append_line(p, {"b": 2})
+    problems = []
+    recs = M._read_jsonl(p, problems)
+    check("R50d a line cut mid-object stays visible as damage; the new record after it is read",
+          recs == [{"b": 2}] and problems == ["cut.jsonl line 1 is not JSON"], (recs, problems))
+
+
+test_r50_torn_tail_append()
+test_p1_verify_empty_boundary()
+test_p1_verify_empty_boundary_read_only()
+test_p1_verify_event_tail()
+test_p1_verify_head_publication()
+test_p1_verify_short_append()
+test_p1_verify_incomplete_tail_head()
+
 # ---------------------------------------------------------------------------------------------------------- G check (Q2)
 P6 = new_pack(TMP, "pack-dept-dept-4")
 M.capture(P6, payload("첫째로 테스트를 써라. 둘째로 고쳐라.\n셋째, 보고하라.", "s-h"), env_for("605", "master"), now=T0)
@@ -540,12 +1103,39 @@ check("H03 open orders oldest first", open_ids == sorted(open_ids) and len(open_
 last = lines[-1] if lines else ""
 check("H04 '+N more' with the command", "more" in last and "javis_open_orders.py open" in last, last)
 check("H05 the header counts everything", bool(lines) and "41 open" in lines[0], lines[:1])
-check("H06 a line shows at most 80 characters of the order", len(lines) > 2 and all(len(ln) < 220 for ln in lines))
+# the order's part of each order line (after ' | '); the header and the '+N more' line carry the tool path and are not measured
+order_lines = [ln for ln in lines[1:] if not ln.startswith("+")]
+check("H06 a line shows at most 80 characters of the order",
+      len(order_lines) > 2 and all(" | " in ln and len(ln.split(" | ", 1)[1]) <= M.FIRST_LINE_CAP for ln in order_lines),
+      [len(ln.split(" | ", 1)[-1]) for ln in order_lines][:5])
 wtxt = M.start_text(P7, "worker-2", now=T0 + 5000)
 check("H07 a worker sees the order typed at its seat", w2o in wtxt and "지시 00" not in wtxt, wtxt[:200])
 check("H08 a worker with no order prints nothing", w2o in wtxt and M.start_text(P7, "worker-5", now=T0 + 5000) == "")
 P8 = new_pack(TMP, "pack-dept-dept-2")
-check("H09 head with no store prints one short line", 0 < len(M.start_text(P8, "master", now=T0)) < 200)
+t9 = M.start_text(P8, "master", now=T0)
+check("H09 head with no store prints one short line (the tool path, which depends on where the pack sits, not counted)",
+      0 < len(t9.replace(M.tool_cmd(P8), "<cmd>")) < 200, len(t9))
+
+
+def test_r50_reserve_long_pack_path():
+    """The head's list keeps HEAD_BUDGET whatever the pack path: the '+N more' line carries the tool path, so its room is the real
+    line's length, never a fixed reserve. ~244 characters of pack path: past ~190 the overrun shows whatever room the rows leave."""
+    seg = "long-folder-name-" + "x" * 33
+    pk = new_pack(os.path.join(TMP, "r50-reserve", seg, seg, seg), "pack-dept-dept-4")
+    for i in range(40):
+        M.capture(pk, payload("지시 %02d: 이 일을 해라. " % i + "내용 " * 40, "s-r"), env_for("605", "master"), now=T0 + i * 60)
+    M.ingest(pk, budget=10.0, now=T0 + 4000, ledger_paths=[], seats=[])
+    txt = M.start_text(pk, "master", now=T0 + 5000)
+    tl = txt.splitlines()
+    last = tl[-1] if tl else ""
+    check("R50e a head list stays within HEAD_BUDGET with a long pack path (the '+N more' line carries the path)",
+          0 < len(txt) <= M.HEAD_BUDGET, (len(pk), len(txt), len(last)))
+    check("R50f control: the list still ends with '+N more' and the full command, and the header counts all 40",
+          last.startswith("+") and (M.tool_cmd(pk) + " open") in last and "40 open" in (tl[0] if tl else ""),
+          ((tl[0] if tl else "")[:80], last[-40:]))
+
+
+test_r50_reserve_long_pack_path()
 
 # ---------------------------------------------------------------------------------------------------------- I since
 rows = M.since_rows(P7, "master", T0 + 39 * 60 - 1)
@@ -1484,6 +2074,97 @@ spec.loader.exec_module(PF)
 check("L06 neither hook is a boot lifeline (not in the awakening manifest, not in the expected lifelines)",
       not [x for x in ("owner-orders.sh", "inject-work-map.sh")
            if x in PF.EXPECTED_LIFELINES or x in PF.AWAKENING_SCRIPTS], PF.EXPECTED_LIFELINES)
+
+# ---- M: 0.15.6 row 10-II - "done" asks the program whether the report names what was left (`cys refusals done`); the rule itself is Rust
+def p13_close(name, answer, rc, cys=None):
+    """One order closed as done with a stand-in `cys` that answers `answer` and ends with `rc`. -> (ok, msg, close event, what it was asked)"""
+    pk = os.path.join(TMP, "p13-" + name)
+    os.makedirs(os.path.join(pk, "round"))
+    M.capture(pk, payload("정리해 주세요.", "s-p13"), {"CYS_ROLE": "master"}, now=T0)
+    M.ingest(pk, budget=5.0, ledger_paths=[], status_file=None, now=T0 + 1)
+    oid = first(M.orders(pk))
+    wr(M.checklist_path(pk, oid), "- [x] §1 clean up, one row skipped -> worker\n")
+    M.claim(pk, oid, "master", "the claim of the worker, long enough to count", now=T0 + 2)
+    asked, stub = os.path.join(pk, "asked.json"), os.path.join(pk, "cys-stub")
+    wr(stub, "#!/bin/sh\nprintf '%%s %%s %%s\\n' \"$1\" \"$2\" \"$CYS_PACK_DIR\" > '%s.args'\ncat > '%s'\ncat <<'EOF'\n%s\nEOF\nexit %d\n" % (asked, asked, answer, rc))
+    os.chmod(stub, 0o755)
+    with patch.dict(os.environ, {"CYS_BIN": cys or stub}):
+        ok, msg = M.close(pk, oid, "master", "done", evidence="the close evidence, long enough to count", artifact=MODULE, now=T0 + 3)
+    ev = [json.loads(x) for x in Path(M.store_dir(pk), "events.jsonl").read_text(encoding="utf-8").splitlines() if x.strip()]
+    got = json.loads(Path(asked).read_text(encoding="utf-8")) if os.path.exists(asked) else None
+    return ok, msg, next((e for e in ev if e.get("kind") == "close"), None), got, oid, pk
+
+
+if os.name != "nt":
+    ok, msg, cl, got, oid, pk = p13_close("no", json.dumps({"ok": False, "say": "보고서에는 없습니다"}, ensure_ascii=False), 1)
+    check("M01 done is refused with the program's own words, and no close is written", not ok and msg == "보고서에는 없습니다" and cl is None, (ok, msg, cl))
+    check("M02 the program is asked with the order, the ticked lines, the evidence, the claim and the report",
+          bool(got) and got.get("oid") == oid and got.get("by") == "master" and got.get("artifact") == MODULE
+          and [w for w in ("one row skipped", "the close evidence", "the claim of the worker") if not any(w in x for x in got.get("said", []))] == [], got)
+    ok, msg, cl, got, oid, pk = p13_close("yes", json.dumps({"ok": True, "left": ["one row skipped"]}), 0)
+    check("M03 what was left goes into the close record and is said for the final report",
+          ok and (cl or {}).get("missing") == ["one row skipped"] and "one row skipped" in msg, (ok, msg, cl))
+    check("M04 the closed order shows it", ((M.orders(pk)[oid].get("close") or {}).get("missing")) == ["one row skipped"], M.orders(pk)[oid].get("close"))
+    ok, msg, cl, got, oid, pk = p13_close("all", json.dumps({"ok": True, "left": []}), 0)
+    check("M05 nothing left: the close is as ever", ok and msg == "%s closed (done)" % oid and "missing" not in (cl or {"missing": 1})
+          and "missing_check" not in cl, (ok, msg, cl))
+    ok, msg, cl, got, oid, pk = p13_close("old", "error: unrecognized subcommand 'refusals'", 2)
+    check("M06 an older cys without the verb: closed as ever, and the record says the check did not run",
+          ok and msg == "%s closed (done)" % oid and "not run" in str((cl or {}).get("missing_check")), (ok, msg, cl))
+    ok, msg, cl, got, oid, pk = p13_close("none", "", 0, cys=os.path.join(TMP, "no-such-cys"))
+    check("M07 no cys at all: the same", ok and "not run" in str((cl or {}).get("missing_check")), (ok, msg, cl))
+    check("M08 the closed order shows that the check did not run", "not run" in str((M.orders(pk)[oid].get("close") or {}).get("missing_check")), M.orders(pk)[oid].get("close"))
+    ok, msg, cl, got, oid, pk = p13_close("blind", json.dumps({"ok": True, "left": ["one row skipped"], "not_judged": "보고서를 글로 읽을 수 없어"}, ensure_ascii=False), 0)
+    check("M09 the program could not judge: closed, recorded and said", ok and "보고서를 글로" in str((cl or {}).get("missing_check"))
+          and "보고서를 글로" in msg and (cl or {}).get("missing") == ["one row skipped"], (ok, msg, cl))
+
+# ---- Q: 0.15.6 (CEO A5846) - the CEO's order line "[CEO 지시]" of a customer's house. The label alone decides nothing: the daemon's
+# delivery record says who typed it. Either way the line is an OPEN row here until its origin is proven (the proof comes later).
+CEO_LINE = "[CEO 지시] 주간 보고서를 금요일까지 만들어라."
+CEO_DIGEST = "[큐 다이제스트 2건 · 발신 unknown]\n[1/2] [dept-3] 일정표를 보냈다\n[2/2] %s\n" % CEO_LINE
+TOOL_LINE = "[CEO 지시 · 편성 완료] 전원 각성 (편성 도구가 CEO 대신 1회 보낸 지시)"
+qled = os.path.join(TMP, "state", "delivery-q.jsonl")
+jl(qled, [{"sha256": sha(x), "ts_epoch": T0 - 5, "surface": "605", "preview": x[:40]}
+          for x in (CEO_LINE, CEO_DIGEST, TOOL_LINE, "[CEO 지시 · 긴급] 지금 멈춰라.")])
+qidx = M.LedgerIndex([qled], T0 - 100, T0 + 100)
+check("Q01 the CEO's order line the daemon typed -> K", C(CEO_LINE, qidx, T0, "605")[0] == "K", C(CEO_LINE, qidx, T0, "605"))
+check("Q02 the same daemon line with more words in its label -> K", C("[CEO 지시 · 긴급] 지금 멈춰라.", qidx, T0, "605")[0] == "K",
+      C("[CEO 지시 · 긴급] 지금 멈춰라.", qidx, T0, "605"))
+check("Q03 no delivery record: the owner typed it himself, it stays HIS order -> O", C(CEO_LINE)[0] == "O" and C(CEO_LINE, idx, T0, "605")[0] == "O",
+      (C(CEO_LINE), C(CEO_LINE, idx, T0, "605")))
+qpaste = "<pasted_content id=\"c1\">\n%s\n</pasted_content id=\"c1\">"
+check("Q04 a paste: the daemon's -> K, the owner's -> O", [C(qpaste % CEO_LINE, x, T0, "605")[0] for x in (qidx, idx)] == ["K", "O"],
+      [C(qpaste % CEO_LINE, x, T0, "605") for x in (qidx, idx)])
+check("Q05 the CEO's order inside a queue digest is not lost with the digest -> K", C(CEO_DIGEST, qidx, T0, "605")[0] == "K",
+      C(CEO_DIGEST, qidx, T0, "605"))
+check("Q06 the same digest without a delivery record is doubtful: it stays open -> O", C(CEO_DIGEST)[0] == "O", C(CEO_DIGEST))
+check("Q07 control: the team tool's own line stays a logged line, typed or not", [C(TOOL_LINE, x, T0, "605")[0] for x in (qidx, None)] in (["D", "S"], ["S", "S"]),
+      [C(TOOL_LINE, x, T0, "605") for x in (qidx, None)])
+qmore = ["[CEO 지시: 긴급] 지금 멈춰라.", "[CEO 지시·긴급] 지금 멈춰라."]
+qdig = ["[큐 다이제스트 2건 · 발신 unknown]\n[1/2] 일정표를 보냈다\n[2/2]  %s\n" % CEO_LINE,
+        "[큐 다이제스트 2건 · 발신 unknown]\n[1/2] 일정표를 보냈다\n<pasted_content id=\"c2\">[2/2] %s\n</pasted_content id=\"c2\">" % CEO_LINE]
+qled2 = os.path.join(TMP, "state", "delivery-q2.jsonl")
+jl(qled2, [{"sha256": sha(x), "ts_epoch": T0 - 5, "surface": "605", "preview": x[:40]} for x in qmore + qdig])
+qidx2 = M.LedgerIndex([qled2], T0 - 100, T0 + 100)
+check("Q11 a colon or a dot right after the words is the same order line -> K typed by the daemon, O without a record",
+      [C(x, i, T0, "605")[0] for x in qmore for i in (qidx2, None)] == ["K", "O"] * 2, [C(x, i, T0, "605") for x in qmore for i in (qidx2, None)])
+check("Q12 an extra space or a paste tag in front of a digest part does not hide the order -> K", [C(x, qidx2, T0, "605")[0] for x in qdig] == ["K", "K"],
+      [C(x, qidx2, T0, "605") for x in qdig])
+check("Q13 control: a longer word is another label, as before", C("[CEO 지시사항 수령] 확인했다", None)[0] == "S", C("[CEO 지시사항 수령] 확인했다", None))
+PQ = new_pack(TMP, "pack-dept-dept-q")
+for i, txt in enumerate((CEO_LINE, "[CEO handdown r500] 전 부서: 기록을 남겨라.", "오너 지시 하나: 보고서를 고쳐라.")):
+    M.capture(PQ, payload(txt, "s-q"), env_for("605", "master"), now=T0 + i)
+M.ingest(PQ, budget=5.0, now=T0 + 60, ledger_paths=[qled], seats=[])
+qo = {o["first_line"][:12]: o for o in M.orders(PQ).values()}
+check("Q08 all three are open orders here", sorted((o["cls"], o["state"]) for o in qo.values()) == [("K", "open"), ("K", "open"), ("O", "open")],
+      [(o["cls"], o["state"], o["first_line"]) for o in qo.values()])
+qstart = M.start_text(PQ, "master", now=T0 + 120)
+qmarks = {o["cls"] + str(n): ("origin not found" in next((l for l in qstart.split("\n") if o["oid"] in l), ""))
+          for n, o in enumerate(sorted(qo.values(), key=lambda o: o["at"]))}
+check("Q09 the start list marks both of the CEO's rows 'origin not found' and not the owner's", qmarks == {"K0": True, "K1": True, "O2": False}, (qmarks, qstart))
+qrc, qout, qerr = run(["open", "--json"], dict(sub_env(HOME), CYS_PACK_DIR=PQ))
+qjson = sorted((json.loads(l).get("cls"), json.loads(l).get("origin")) for l in qout.splitlines() if l.startswith("{"))
+check("Q10 `open --json` carries the same mark", qjson == [("K", "not found"), ("K", "not found"), ("O", None)], (qrc, qjson, qerr[:200]))
 
 shutil.rmtree(TMP, ignore_errors=True)
 if fails:

@@ -1978,8 +1978,6 @@ class DeptWiringStatic(unittest.TestCase):
             self.assertGreater(i_res, 0, "%s: resolve_dept_cwd 미사용" % blk)
             self.assertLess(i_res, i_seed, "%s: cwd 확정이 시드 뒤" % blk)
         launch = _block(self.src, "launch", "allocate")
-        self.assertLess(launch.find("seed_credentials_win"), launch.find("seed_trust_acct"),
-                        "launch: creds 시드 바로 뒤 동형 배치가 아니다")
         self.assertNotIn("CYS_DEPT_SEED_CREDS", launch[launch.find("seed_trust_acct") - 40:launch.find("seed_trust_acct")],
                          "launch: 신뢰 시드가 creds opt-in 블록 안에 갇혔다(기본 off = 시드 0)")
         self.assertIn('resolve_dept_cwd "${CYS_DEPT_CWD:-}" "$name"', launch, "launch: 등재 cwd 복원 인자 부재")

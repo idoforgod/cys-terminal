@@ -144,3 +144,19 @@ describe("P7 metadata evidence", () => {
     expect(MAIN).toContain("rt.titleEl.title = paneDetails(s)");
   });
 });
+
+describe("A5838 R2: the tile says when what is typed there reaches no order list", () => {
+  const gap = { title: "w", order_list_gap: "the order list reads Claude seats only, this is codex" };
+  it("adds an ASCII suffix to the seat's title, and nothing for anything else", () => {
+    expect(P7Titles.orderListSuffix(gap)).toBe(" [no order list]");
+    for (const bad of [null, undefined, 42, [], {}, { order_list_gap: null }, { order_list_gap: "" }, { order_list_gap: 1 }, { order_list_gap: ["x"] }])
+      expect(P7Titles.orderListSuffix(bad)).toBe("");
+  });
+  it("main.ts puts the suffix on a live seat's title (source pin)", () => {
+    expect(MAIN).toContain('(s.exited ? " [exited]" : orderListSuffix(s));');
+  });
+  it("says why in the details, and only for such a seat", () => {
+    expect(P7Titles.paneDetails(gap)).toContain("지시 목록: 여기에 친 말은 지시 목록에 오르지 않습니다 — the order list reads Claude seats only, this is codex");
+    expect(P7Titles.paneDetails({ title: "w" })).not.toContain("지시 목록");
+  });
+});

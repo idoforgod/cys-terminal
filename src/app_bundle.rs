@@ -41,6 +41,62 @@
 
 use std::path::{Path, PathBuf};
 
+#[cfg(target_os = "macos")]
+#[path = "mac_update_archive.rs"]
+mod mac_update_archive;
+
+/// Own only the new files. Once a swap leaves a different inode at the
+/// staging path, it is the old app and must survive any later error.
+#[cfg(target_os = "macos")]
+pub struct MacStage {
+    pub path: PathBuf,
+    root_id: (u64, u64),
+    staged_id: Option<(u64, u64)>,
+}
+
+#[cfg(target_os = "macos")]
+fn directory_id(path: &Path) -> std::io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = path.symlink_metadata()?;
+    if !m.is_dir() {
+        return Err(std::io::Error::from(std::io::ErrorKind::InvalidData));
+    }
+    Ok((m.dev(), m.ino()))
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for MacStage {
+    fn drop(&mut self) {
+        let Some(root) = self.path.parent() else { return };
+        if directory_id(root).ok() != Some(self.root_id) { return; }
+        match self.staged_id {
+            None => { let _ = std::fs::remove_dir_all(root); } // failed before unpack finished
+            Some(id) => {
+                if directory_id(&self.path).ok() == Some(id) {
+                    let _ = std::fs::remove_dir_all(&self.path);
+                }
+                let _ = std::fs::remove_dir(root); // empty only
+            }
+        }
+    }
+}
+/// Validate the entire signed byte stream before allocating or unpacking any entry.
+/// The caller owns the fresh parent and must retain it if a swap parks a backup.
+#[cfg(target_os = "macos")]
+pub fn stage_mac_update(bytes: &[u8], root: &Path) -> std::io::Result<MacStage> {
+    use flate2::read::MultiGzDecoder;
+    use std::os::unix::fs::DirBuilderExt;
+
+    mac_update_archive::validate(MultiGzDecoder::new(bytes))?;
+    std::fs::DirBuilder::new().mode(0o700).create(root)?;
+    let mut lease = MacStage { path: root.join("cys.app"), root_id: directory_id(root)?, staged_id: None };
+    let mut archive = tar::Archive::new(MultiGzDecoder::new(bytes));
+    archive.set_mask(0o022);
+    archive.unpack(root)?;
+    lease.staged_id = Some(directory_id(&lease.path)?);
+    Ok(lease)
+}
+
 /// Tauri 메인 실행물(cargo bin 이름) — `Contents/MacOS/cys-app`.
 pub const MAIN_EXECUTABLE: &str = "cys-app";
 /// `tauri.conf.json` `bundle.externalBin` 으로 동봉되는 사이드카 — 데몬과 CLI.
@@ -92,7 +148,7 @@ pub enum BundleDefect {
     /// 필수 리소스 부재(`Contents/<rel>`). 실사고의 실패 번들은 `Resources/pack.tar.gz`·
     /// `runtime/{uv,node,git}`·`runtime/python/share` 를 잃은 채 남아 있었다.
     ResourceMissing(String),
-    /// `codesign --verify --strict` 실패(요약 문구 동봉). 구조는 멀쩡한데 봉인만 깨진 경우도 있다.
+    /// `codesign --verify --deep --strict` 실패(요약 문구 동봉). 구조는 멀쩡한데 봉인만 깨진 경우도 있다.
     SealBroken(String),
 }
 
@@ -136,7 +192,7 @@ pub struct VerifySpec {
     pub executables: Vec<String>,
     /// `Contents/` 기준 상대 경로로 반드시 있어야 하는 리소스.
     pub resources: Vec<String>,
-    /// `codesign --verify --strict` 까지 볼 것인가(macOS + 도구 존재 시에만 실제 수행).
+    /// `codesign --verify --deep --strict` 까지 볼 것인가(macOS + 도구 존재 시에만 실제 수행).
     pub codesign: bool,
 }
 
@@ -269,9 +325,7 @@ pub fn verify(bundle: &Path, spec: &VerifySpec) -> Vec<BundleDefect> {
     defects
 }
 
-/// `codesign --verify --strict` 를 돌려 실패 요약을 돌려준다(통과·수행불가면 None).
-/// **수행 불가(도구 부재·비 macOS)를 실패로 적지 않는다** — 관측 부재는 판정이 아니다.
-/// 반대로 통과로도 적지 않는다: 호출부는 None 을 "봉인에 대해 아무 말도 안 함"으로 읽는다.
+/// On macOS a required release seal must be verifiable before replacement or cleanup.
 fn codesign_failure(bundle: &Path) -> Option<String> {
     if !cfg!(target_os = "macos") {
         return None;
@@ -279,13 +333,16 @@ fn codesign_failure(bundle: &Path) -> Option<String> {
     // PATH 하이재킹 회피 — stock macOS 상주 절대경로.
     let tool = Path::new("/usr/bin/codesign");
     if !tool.exists() {
-        return None;
+        return Some("codesign unavailable".into());
     }
-    let out = std::process::Command::new(tool)
-        .args(["--verify", "--strict", "--verbose"])
+    let out = match std::process::Command::new(tool)
+        .args(["--verify", "--deep", "--strict", "--verbose"])
         .arg(bundle)
         .output()
-        .ok()?;
+    {
+        Ok(out) => out,
+        Err(err) => return Some(format!("codesign unavailable: {err}")),
+    };
     if out.status.success() {
         return None;
     }
@@ -755,6 +812,11 @@ fn same_filesystem(a: &Path, b: &Path) -> bool {
 /// 대상 중 하나라도 없으면 ENOENT(신규 설치 경로에서는 이 함수를 부르지 않는다).
 #[cfg(target_os = "macos")]
 pub(crate) fn swap_paths(a: &Path, b: &Path) -> std::io::Result<()> {
+    rename_with_flags(a, b, libc::RENAME_SWAP)
+}
+
+#[cfg(target_os = "macos")]
+fn rename_with_flags(a: &Path, b: &Path, flags: u32) -> std::io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
     let ca = std::ffi::CString::new(a.as_os_str().as_bytes())
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
@@ -762,7 +824,7 @@ pub(crate) fn swap_paths(a: &Path, b: &Path) -> std::io::Result<()> {
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
     // SAFETY: 두 인자 모두 널종료 C 문자열 포인터이고, 호출 동안 살아 있다. 커널은 이 호출로
     // 우리 주소공간에 쓰지 않는다. 실패는 반환값 + errno 로만 보고된다.
-    let rc = unsafe { libc::renamex_np(ca.as_ptr(), cb.as_ptr(), libc::RENAME_SWAP) };
+    let rc = unsafe { libc::renamex_np(ca.as_ptr(), cb.as_ptr(), flags) };
     if rc == 0 {
         Ok(())
     } else {
@@ -792,8 +854,14 @@ fn two_step_replace(staged: &Path, dest: &Path) -> Result<PathBuf, InstallError>
         dest.file_name().and_then(|n| n.to_str()).unwrap_or("bundle.app"),
         std::process::id()
     ));
-    let _ = std::fs::remove_dir_all(&parked);
-    std::fs::rename(dest, &parked).map_err(|e| InstallError::SwapFailed {
+    #[cfg(target_os = "macos")]
+    let park = rename_with_flags(dest, &parked, libc::RENAME_EXCL);
+    #[cfg(not(target_os = "macos"))]
+    let park = match parked.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::rename(dest, &parked),
+        _ => Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists)),
+    };
+    park.map_err(|e| InstallError::SwapFailed {
         dest: dest.to_path_buf(),
         io: format!("기존 번들 대피 실패: {e}"),
     })?;
@@ -1414,6 +1482,20 @@ mod tests {
             residue(&install_dir, "cys.app")
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fallback_never_erases_an_existing_backup() {
+        let root = tmp_root("previous-collision");
+        let dest = make_bundle(&root, "cys.app", &["cys-app"], "OLD");
+        let name = format!("cys.app.previous-{}", std::process::id());
+        let parked = make_bundle(&root, &name, &["cys-app"], "KEEP");
+        let staged = make_bundle(&root, "stage.app", &["cys-app"], "NEW");
+        assert!(two_step_replace(&staged, &dest).is_err());
+        assert!(marker_of(&dest).contains("OLD"));
+        assert!(marker_of(&parked).contains("KEEP"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// ③-b 폴백(rename 2단) 경로의 실패·자동 원복. 원자 스왑을 못 쓰는 파일시스템에서 도는 코드라

@@ -1,0 +1,35 @@
+{"v": 1, "t": "2026-12-02T07:38:40+09:00", "by": "twin", "r": 1, "mode": "neutral mode", "seats": 4, "files": 2, "lines": 42, "new": 1, "open": 1, "to_seat": 0, "now": 1, "daily": 0, "wake": 0, "f_checked": 0, "f_match": 0, "f_other": 0, "f_changed": 0, "f_nofile": 0, "f_undecided": 0, "f_cloud": 0, "load_secs": 0.442, "secs": 0.805, "rc": 0, "off": ["neutral note"]}
+{"v": 1, "t": "2026-12-02T13:40:29+09:00", "by": "seat", "r": 38, "graded": 0, "checkin": true}
+{"v": 1, "t": "2026-12-02T19:40:32+09:00", "by": "seat", "r": 74, "graded": 0, "checkin": true}
+{"v": 1, "t": "2026-12-03T10:20:18+09:00", "by": "seat", "r": 162, "graded": 0, "checkin": true}
+{"v": 1, "t": "2026-12-03T16:20:23+09:00", "by": "seat", "r": 198, "graded": 0, "checkin": true}
+{"v": 1, "t": "2026-12-03T23:41:00+09:00", "by": "seat", "r": 234, "graded": 0, "checkin": true}
+{"v": 1, "t": "2026-12-04T04:50:07+09:00", "by": "seat", "r": 273, "graded": 0, "checkin": true}
+{"v": 1, "t": "2026-12-04T09:10:22+09:00", "by": "seat", "r": 299, "graded": 1}
+{"v": 1, "t": "2026-12-04T15:10:15+09:00", "by": "seat", "r": 335, "graded": 0, "checkin": true}
+{"v": 1, "t": "2026-12-04T19:01:03+09:00", "by": "seat", "r": 358, "graded": 1}
+{"v": 1, "t": "2026-12-05T05:40:23+09:00", "by": "seat", "r": 395, "graded": 0, "checkin": true}
+{"v": 1, "t": "2026-12-05T05:40:28+09:00", "by": "seat", "r": 422, "graded": 1}
+{"v": 1, "t": "2026-12-05T08:01:02+09:00", "by": "seat", "r": 435, "graded": 1}
+{"v": 1, "t": "2026-12-05T08:20:23+09:00", "by": "seat", "r": 438, "graded": 1}
+{"v": 1, "t": "2026-12-05T14:36:22+09:00", "by": "seat", "r": 474, "graded": 0, "checkin": true}
+{"v": 1, "t": "2026-12-05T20:40:24+09:00", "by": "seat", "r": 511, "graded": 0, "checkin": true}
+{"v": 1, "t": "2026-12-06T02:30:16+09:00", "by": "seat", "r": 547, "graded": 0, "checkin": true}
+{"v": 1, "t": "2026-12-06T08:50:23+09:00", "by": "seat", "r": 585, "graded": 0, "checkin": true}
+{"v": 1, "t": "2026-12-06T15:00:54+09:00", "by": "seat", "r": 621, "graded": 0, "checkin": true}
+{"v": 1, "t": "2026-12-06T21:10:26+09:00", "by": "seat", "r": 658, "graded": 0, "checkin": true}
+{"v": 1, "t": "2026-12-07T03:00:09+09:00", "by": "seat", "r": 694, "graded": 0, "checkin": true}
+{"v": 1, "t": "2026-12-07T10:50:20+09:00", "by": "seat", "r": 741, "graded": 0, "checkin": true}
+{"v": 1, "t": "2026-12-07T17:50:32+09:00", "by": "seat", "r": 783, "graded": 0, "checkin": true}
+{"v": 1, "t": "2026-12-07T23:50:33+09:00", "by": "seat", "r": 819, "graded": 0, "checkin": true}
+{"v": 1, "t": "2026-12-08T01:00:42+09:00", "by": "seat", "r": 826, "graded": 1}
+{"v": 1, "t": "2026-12-08T07:10:14+09:00", "by": "seat", "r": 863, "graded": 0, "checkin": true}
+{"v": 1, "t": "2026-12-08T19:20:10+09:00", "by": "seat", "r": 936, "graded": 0, "checkin": true}
+{"v": 1, "t": "2026-12-09T01:20:13+09:00", "by": "seat", "r": 972, "graded": 0, "checkin": true}
+{"v": 1, "t": "2026-12-10T09:00:19+09:00", "by": "seat", "r": 1162, "graded": 0, "checkin": true}
+{"v": 1, "t": "2026-12-10T15:00:25+09:00", "by": "seat", "r": 1198, "graded": 0, "checkin": true}
+{"v": 1, "t": "2026-12-10T21:00:28+09:00", "by": "seat", "r": 1234, "graded": 0, "checkin": true}
+{"v": 1, "t": "2026-12-11T05:30:09+09:00", "by": "seat", "r": 1285, "graded": 0, "checkin": true}
+{"v": 1, "t": "2026-12-12T01:48:16+09:00", "by": "seat", "r": 1290, "graded": 0, "checkin": true}
+{"v": 1, "t": "2026-12-12T17:00:41+09:00", "by": "seat", "r": 1382, "graded": 0, "checkin": true}
+{"v": 1, "t": "2026-12-13T06:00:02+09:00", "by": "twin", "r": 1460, "mode": "neutral mode", "seats": 9, "files": 2, "lines": 286, "new": 0, "open": 1, "to_seat": 0, "now": 0, "daily": 0, "wake": 0, "f_checked": 0, "f_match": 0, "f_other": 0, "f_changed": 0, "f_nofile": 0, "f_undecided": 0, "f_cloud": 0, "load_secs": 0.394, "secs": 0.434, "rc": 0, "off": ["neutral note"]}

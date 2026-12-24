@@ -1116,7 +1116,7 @@ fn rehearse_once(
         let own = Duration::from_secs(u64::from(cys::repair::boot_critical::clamp_check_timeout(
             declared,
         )));
-        let (r, whole) = rehearsal::run_check_observed(&CheckRequest {
+        let (r, whole) = crate::repair::run_check_observed(&CheckRequest {
             entry_rel: rel.clone(),
             scratch_root: layout.clone(),
             recorded_input: None,
@@ -1150,6 +1150,11 @@ fn rehearse_once(
     }
 }
 
+/// A5795: step 3's refusal on Windows.
+pub(crate) fn step3_windows_refusal() -> String {
+    format!("윈도우에서는 이 검사를 하지 않습니다 — {}", cys::repair::platform::WINDOWS_REPAIR_TRUTH_KO)
+}
+
 /// [`production_step3`] with the HOME whose real settings files the comparisons watch. RULINGS GA8:
 /// what a comparison finds is written to the intake ledger through `file` FIRST — when it is found,
 /// before any later step can fail — and every later error carries the found list (one exit).
@@ -1161,7 +1166,7 @@ pub(crate) fn production_step3_with(
     use cys::repair::rehearsal::{self, Comparison};
     use cys::repair::screen::{self, ScreenCandidate, ScreenVerdict};
     if s3.windows {
-        return Err("윈도우에서는 1차 출시에서 이 검사를 하지 않습니다".into());
+        return Err(step3_windows_refusal().into());
     }
     let started = std::time::Instant::now();
     let staging = ledger::staging_dir_in(&s3.root, &s3.repair);

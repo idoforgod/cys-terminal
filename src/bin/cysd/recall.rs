@@ -80,6 +80,35 @@ fn unhex(s: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
+/// Test only: says when a transcript writer thread has ended (database closed), without a clock.
+#[cfg(all(test))]
+#[derive(Clone, Default)]
+pub(crate) struct WriterEnd(std::sync::Arc<std::sync::Mutex<(bool, Vec<Sender<()>>)>>);
+#[cfg(all(test))]
+thread_local! { static LAST_WRITER: std::cell::RefCell<Option<WriterEnd>> = const { std::cell::RefCell::new(None) }; }
+#[cfg(all(test))]
+impl WriterEnd {
+    /// The receipt of the writer that this thread spawned last (the `recall_tx` line above each use).
+    pub(crate) fn of_last_spawn() -> Self {
+        LAST_WRITER.with(|slot| slot.borrow_mut().take()).expect("spawn_writer ran just before on this thread")
+    }
+    pub(crate) fn subscribe(&self, sender: Sender<()>) {
+        let mut end = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if end.0 { let _ = sender.send(()); } else { end.1.push(sender); }
+    }
+}
+/// Lives in the writer thread; its drop is the thread's last act, also after a panic or a database that did not open.
+#[cfg(all(test))]
+struct WriterEndOnDrop(WriterEnd);
+#[cfg(all(test))]
+impl Drop for WriterEndOnDrop {
+    fn drop(&mut self) {
+        let mut end = (self.0).0.lock().unwrap_or_else(|e| e.into_inner());
+        end.0 = true;
+        for sender in end.1.drain(..) { let _ = sender.send(()); }
+    }
+}
+
 /// 전용 writer 스레드: 채널로 받은 라인을 1초 배치로 insert (데몬 핫패스 비블로킹).
 /// T4-18: 삽입 순서대로 surface별 해시체인을 갱신 — 저장 트랜스크립트의 변조 증거성.
 /// T4-19: 주기 보존 정리(prune) — 무한 성장 차단. 정리된 prefix는 anchor로 봉인되어
@@ -87,7 +116,11 @@ fn unhex(s: &str) -> Option<[u8; 32]> {
 pub fn spawn_writer(daemon_socket: PathBuf) -> Sender<LineRecord> {
     let (tx, rx): (Sender<LineRecord>, Receiver<LineRecord>) = std::sync::mpsc::channel();
     let path = state_dir(&daemon_socket).join("transcripts.db");
+    #[cfg(all(test))]
+    let end = { let end = WriterEnd::default(); LAST_WRITER.with(|slot| *slot.borrow_mut() = Some(end.clone())); WriterEndOnDrop(end) };
     std::thread::spawn(move || {
+      #[cfg(all(test))]
+      let _end = end;
       // ★P0-5(D3/W5): recall 쓰기 스레드 본문을 catch_unwind 로 감싼다 — 어떤 panic 도 삼키지 않고 stderr 에
       //   기록하고 스레드 자연 종료(무한 재스폰 금지). last_prune Instant 언더플로(위 수리)처럼 부트 스레드가
       //   침묵사(P0-5)하던 클래스의 구조 방어. AssertUnwindSafe: 패닉 후 공유상태 재사용 없음(로그만).

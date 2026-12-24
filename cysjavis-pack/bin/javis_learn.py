@@ -37,7 +37,8 @@
       v2 필드를 선언하면 behavioral_claim·falsifier·maturity 전부 필수(v1=관용).
       C9: store 전 conflictscan 자동 — confirmed는 (v2 pattern 또는 충돌 후보>0) 시
       gate-input 번들 conflict_audit verdict 필수.
-  harness  --round <id> --pattern <pattern.json|-> [--evolve <skill>] [--refs <경로,…>] [--json]
+  harness  --round <id> --pattern <pattern.json|-> [--evolve <skill>] [--refs <경로,…>] [--approved] [--json]
+      keep (adoption) requires --approved, given only after a person approved; rollback needs none.
       ⑤ retention. 라운드 verdict=regressed면 javis_rsi rollback(dry-run) 권고. C1·C3·C8 동일.
   challenge --id <id> --evidence <path|-> [--resolve <upheld|rejected>] [--json]
       C4: 탄핵 — 증거 번들 프리스크린(부재/형식위반=exit 4)·동일 id 쿨다운 14d(exit 5)·
@@ -958,6 +959,11 @@ def cmd_harness(a):
         if miss:
             return fail(3, f"⑤ 채택 거부(역참조 마커 부재) — learn:{harness_ref} 마커 없는 경로: {miss}")
     retention = "keep" if verdict == "improved" else "rollback_recommended"
+    # step 5 adoption (keep) needs the person's approval, as store does (RSI_LEARNING_DIRECTIVE section 4);
+    # a rollback recommendation adopts nothing and needs none.
+    if retention == "keep" and not getattr(a, "approved", False):
+        return fail(2, "step 5 adoption refused - no human approval (--approved); adoption needs a person's approval "
+                       "(RSI_LEARNING_DIRECTIVE section 4)")
     # ★rsi-gate 강제 통합 — 채택(keep)은 봉쇄 통과 증명 필수. 폐기(rollback)는 게이트 무관.
     gate_passed = None
     if retention == "keep":
@@ -1347,7 +1353,7 @@ def main():
     e = sub.add_parser("extract"); e.add_argument("--from", required=True, dest="from"); e.add_argument("--pattern", required=True); e.add_argument("--json", action="store_true")
     ev = sub.add_parser("evaluate"); ev.add_argument("--round", required=True); ev.add_argument("--score", type=float, required=True); ev.add_argument("--baseline", action="store_true"); ev.add_argument("--note"); ev.add_argument("--evaluator-manifest", dest="evaluator_manifest", help="C5 evaluator 매니페스트(path|-) — components 실측 트리 해시"); ev.add_argument("--owner-approved", dest="owner_approved", action="store_true", help="C10 시도 상한(4회째 ESCALATE) 속행 승인"); ev.add_argument("--responds-to", dest="responds_to", help="C10 재제출 — 직전 REVISE evidence 참조"); ev.add_argument("--json", action="store_true")
     st = sub.add_parser("store"); st.add_argument("--round", required=True); st.add_argument("--pattern", required=True); st.add_argument("--type", required=True); st.add_argument("--approved", action="store_true"); st.add_argument("--state", default="provisional", choices=["provisional", "confirmed"]); st.add_argument("--fallback", action="store_true"); st.add_argument("--gate-input", dest="gate_input", help="rsi-gate 검증 증거 번들(path|-) — 강제 봉쇄 통과"); st.add_argument("--refs", help="C3 반영처 경로(콤마 구분) — 각 경로 learn:<id> 마커 실존 필수"); st.add_argument("--name"); st.add_argument("--desc"); st.add_argument("--json", action="store_true")
-    h = sub.add_parser("harness"); h.add_argument("--round", required=True); h.add_argument("--pattern", required=True); h.add_argument("--evolve"); h.add_argument("--state", default="provisional", choices=["provisional", "confirmed"]); h.add_argument("--fallback", action="store_true"); h.add_argument("--gate-input", dest="gate_input", help="rsi-gate 검증 증거 번들(path|-) — 채택 시 강제"); h.add_argument("--refs", help="C3 반영처 경로(콤마 구분)"); h.add_argument("--json", action="store_true")
+    h = sub.add_parser("harness"); h.add_argument("--approved", action="store_true", help="a person approved step 5 adoption (required for keep)"); h.add_argument("--round", required=True); h.add_argument("--pattern", required=True); h.add_argument("--evolve"); h.add_argument("--state", default="provisional", choices=["provisional", "confirmed"]); h.add_argument("--fallback", action="store_true"); h.add_argument("--gate-input", dest="gate_input", help="rsi-gate 검증 증거 번들(path|-) — 채택 시 강제"); h.add_argument("--refs", help="C3 반영처 경로(콤마 구분)"); h.add_argument("--json", action="store_true")
     ch = sub.add_parser("challenge"); ch.add_argument("--id", required=True); ch.add_argument("--evidence", help="C4 증거 번들(path|-) — {id, reason, evidence[{source_url, snapshot_path, snapshot_sha256, quote}]}"); ch.add_argument("--resolve", choices=["upheld", "rejected"]); ch.add_argument("--approved", action="store_true", help="P0-4 upheld(tombstone) 사람 서명"); ch.add_argument("--json", action="store_true")
     fz = sub.add_parser("freeze"); fz.add_argument("--round", required=True); fz.add_argument("--benchmarks", required=True, help="C6 {tasks, success_criteria, aux_metrics_protocol}(path|-)"); fz.add_argument("--proposer", required=True); fz.add_argument("--auditor-sig", dest="auditor_sig", help="reviewer2 감사 서명 — proposer=master면 필수"); fz.add_argument("--json", action="store_true")
     cs = sub.add_parser("conflictscan"); cs.add_argument("--pattern", required=True); cs.add_argument("--round"); cs.add_argument("--name"); cs.add_argument("--json", action="store_true")

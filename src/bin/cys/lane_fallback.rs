@@ -31,7 +31,7 @@ pub(super) fn bounded<T: Send + 'static>(budget: Duration,
     result
 }
 
-fn ancestry_with(mut pid: u32, deadline: Instant,
+pub(super) fn ancestry_with(mut pid: u32, deadline: Instant,
     mut parent: impl FnMut(u32) -> Option<u32>) -> Result<Vec<u32>, String> {
     let mut found = Vec::new();
     for _ in 0..32 {
@@ -45,13 +45,31 @@ fn ancestry_with(mut pid: u32, deadline: Instant,
     Ok(found)
 }
 
-fn ancestry(pid: u32, deadline: Instant) -> Result<Vec<u32>, String> {
+pub(super) fn ancestry(pid: u32, deadline: Instant) -> Result<Vec<u32>, String> {
     let mut sys = sysinfo::System::new();
-    ancestry_with(pid, deadline, |pid| {
+    ancestry_with(pid, deadline, |pid| parent_of(&mut sys, pid).or_else(|| kern_parent(pid).map(|(p, _)| p))) // F4: root's login, sudo
+}
+
+/// The parent of `pid` as both walks see it; `sys` is new for each walk, a process it holds is not asked for again.
+pub(super) fn parent_of(sys: &mut sysinfo::System, pid: u32) -> Option<u32> {
+    let mut read = |pid: u32| {
         let id = sysinfo::Pid::from_u32(pid);
-        sys.refresh_processes_specifics(sysinfo::ProcessesToUpdate::Some(&[id]), true,
-            sysinfo::ProcessRefreshKind::nothing());
-        sys.process(id).and_then(|p| p.parent()).map(|p| p.as_u32())
+        if sys.process(id).is_none() {
+            sys.refresh_processes_specifics(sysinfo::ProcessesToUpdate::Some(&[id]), true, sysinfo::ProcessRefreshKind::nothing());
+        }
+        sys.process(id).map(|p| (p.parent().map(|q| q.as_u32()), p.start_time()))
+    };
+    let (up, started) = read(pid)?;
+    own_parent(up, started, |p| read(p).map_or(0, |(_, at)| at), cfg!(windows))
+}
+
+/// 0156-WIN5 S1a (head 731): Windows keeps the number of a parent that ended and gives it to a new process. A parent is not younger than its
+/// child: who has the number now and started later (whole seconds) is a stranger, the parent is gone. A start that was not read proves
+/// nothing: 0, or beyond the year 2100 (sysinfo when Windows refuses the question, see DESC_START_MAX_PLAUSIBLE in cysd's governance.rs).
+pub(super) fn own_parent(up: Option<u32>, child: u64, started: impl FnOnce(u32) -> u64, windows: bool) -> Option<u32> {
+    up.filter(|&p| {
+        let at = if windows && child != 0 { started(p) } else { 0 };
+        !(at > child && at < 4_102_444_800)
     })
 }
 
@@ -60,7 +78,7 @@ fn ancestry(pid: u32, deadline: Instant) -> Result<Vec<u32>, String> {
 fn identify_before(socket: &Path, deadline: Instant) -> Result<Value, String> {
     remaining(deadline)?;
     #[cfg(unix)]
-    let mut stream = std::os::unix::net::UnixStream::connect(socket).map_err(|e| e.to_string())?;
+    let mut stream = std::os::unix::net::UnixStream::connect(cys::seat_fence::way(socket)).map_err(|e| e.to_string())?;
     #[cfg(windows)]
     let mut stream = loop {
         remaining(deadline)?;
@@ -149,10 +167,61 @@ pub(super) fn discover() -> Result<Binding, String> {
     })
 }
 
+/// codex S6 r1 M3 (F4), HEAD 707: the parent of a process sysinfo cannot read and whether it is ANOTHER user's, from the kernel's
+/// process table, as /bin/ps reads it: sysctl KERN_PROC_PID, a kinfo_proc of 648 bytes (p_pid @40, e_ucred.cr_uid @420, e_ppid @560).
+/// Any other size or pid = None: unread, never a guessed parent.
+#[cfg(target_os = "macos")]
+pub(super) fn kern_parent(pid: u32) -> Option<(u32, bool)> {
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid as libc::c_int];
+    let (mut buf, mut size) = ([0u8; 648], 648usize);
+    let rc = unsafe { libc::sysctl(mib.as_mut_ptr(), 4, buf.as_mut_ptr().cast(), &mut size, std::ptr::null_mut(), 0) };
+    let at = |o: usize| u32::from_ne_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]);
+    (rc == 0 && size == 648 && at(40) == pid).then(|| (at(560), at(420) != unsafe { libc::getuid() }))
+}
+#[cfg(not(target_os = "macos"))]
+pub(super) fn kern_parent(_pid: u32) -> Option<(u32, bool)> {
+    None // sysinfo reads every parent there
+}
+
+/// codex S6 r2 F4: a record says what runs there by its program or a word; one with neither counts as a record that was not read.
+pub(super) fn names_its_program(r: &(String, Vec<String>, Option<u32>)) -> bool {
+    !r.0.is_empty() || r.1.iter().any(|w| !w.is_empty())
+}
+
+/// One process of the walk: what sysinfo read, and its parent from the kernel table when sysinfo has none. A process only the table reads
+/// counts as read when it is ANOTHER user's (root's login, sudo: never our daemon, tool or hook); our own unread one stays unread.
+pub(super) fn walk_entry(read: Option<(String, Vec<String>, Option<u32>)>, kern: Option<(u32, bool)>) -> Option<(String, Vec<String>, Option<u32>)> {
+    match read.filter(names_its_program) {
+        Some((exe, cmd, up)) => Some((exe, cmd, up.or(kern.map(|(p, _)| p)))),
+        None => kern.filter(|&(_, other)| other).map(|(p, _)| (String::new(), Vec::new(), Some(p))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// HEAD 707 on F4: /bin/ps reads a root process's parent and owner as a normal user (sysctl KERN_PROC_PID), proc_pidinfo does not
+    /// (round1/probe-kern-proc-pid-708.txt). The walk reads it the same way. RED 2 (5f41d1f8+): nothing is read.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a4578_s6_the_kernel_table_reads_a_root_parent() {
+        assert_eq!(kern_parent(1), Some((0, true)), "launchd (root's): parent 0, another user's");
+        assert_eq!(kern_parent(std::process::id()), Some((unsafe { libc::getppid() } as u32, false)), "this process: its parent, our own");
+    }
+
+    /// HEAD 707 on F4: a process only the kernel table reads counts as read when it is ANOTHER user's (root's login or sudo: never our
+    /// daemon, tool or hook); our own process that sysinfo could not read stays unread. RED 2: the table is not asked.
+    #[test]
+    fn a4578_s6_a_process_only_the_kernel_table_reads() {
+        let login = |up: Option<u32>| Some(("/usr/bin/login".to_string(), vec!["login".to_string()], up));
+        assert_eq!(walk_entry(None, Some((60, true))), Some((String::new(), Vec::new(), Some(60))), "root's login, read by the table, says nothing");
+        assert_eq!(walk_entry(login(None), Some((60, true))), login(Some(60)), "its parent from the table");
+        assert_eq!(walk_entry(None, Some((60, false))), None, "our own process that could not be read stays unread");
+        assert_eq!(walk_entry(None, None), None, "gone");
+        assert_eq!(walk_entry(login(Some(5)), Some((60, true))), login(Some(5)), "CONTROL: what sysinfo read stands");
+    }
     fn run(candidates: &[&str], epoch: Value, reply: Value) -> Result<Binding, String> {
         resolve_with(candidates.iter().map(PathBuf::from).collect(), &[42], Instant::now()+BUDGET,
             |_, _| Ok(epoch.clone()), |_, _| Ok(true), |_, _| Ok(reply.clone()))

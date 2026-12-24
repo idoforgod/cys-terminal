@@ -204,6 +204,16 @@ def line_commands(line):
         text = re.sub(r"(^|\s)#.*$", "", line.replace("'", " ").replace('"', " "))
         return [part.split() for part in re.split(r"[;&|()]", text)]
 
+def calls_filter_count(body):
+    """Does this run body call cargo_filter_count - also indented, chained, in an if or a loop, behind an env prefix?"""
+    for line in logical_lines(re.sub(r"\bcargo_filter_count\s*\(\)", "", body)):
+        for tokens in line_commands(line):
+            while tokens and (tokens[0] in SHELL_PREFIX_WORDS or re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tokens[0])):
+                tokens = tokens[1:]
+            if tokens[:1] == ["cargo_filter_count"]:
+                return True
+    return False
+
 def cysd_test_runs(body):
     """(logical line, cargo args) for every simple command in a run body that executes cysd tests."""
     runs = []
@@ -601,6 +611,33 @@ class C8WorkflowReaderTests(ReaderFixture):
             header = source[start:source.index("        run: |", start)]
             self.assertIn("continue-on-error: true", header, "existing cargo policy changed")
         self.assertNotIn("scripts/c8_native_names.py", source, "Windows/cfg-disabled and hwmon-filtered legs must not demand native group")
+
+    def test_windows_run_blocks_define_the_cargo_filter_count_they_call(self):
+        # INT3 R14 (0.15.6): every run: block is its own bash; the A4861 step called cargo_filter_count without its
+        #   definition -> exit 127 on every Windows run. A block that calls it must define it itself.
+        checked = 0
+        for path in sorted((ROOT / ".github/workflows").glob("windows*.yml")):
+            for step, body in workflow_step_runs(path):
+                if not calls_filter_count(body):
+                    continue
+                checked += 1
+                self.assertRegex(body, r"(?m)^cargo_filter_count\(\) \{$", f"{path.name}: step {step!r} calls cargo_filter_count without defining it")
+        self.assertGreater(checked, 0, "no Windows step calls cargo_filter_count: the check reads nothing")
+
+    def test_the_filter_count_call_is_seen_in_every_shell_form(self):
+        call = "cargo_filter_count --lib x::"
+        for body in [call, "    " + call, "set -e; " + call, "true && " + call, "if " + call + "; then echo y; fi",
+                     "RUST_MIN_STACK=1 " + call, "! " + call, "for f in a b; do " + call + "; done", "( " + call + " )"]:
+            self.assertTrue(calls_filter_count(body), body)
+        for body in ["cargo_filter_count() {", "# " + call, "echo cargo_filter_count", "cargo test --lib x::"]:
+            self.assertFalse(calls_filter_count(body), body)
+
+    def test_the_windows_task_step_reads_a_failing_exit_code_itself(self):
+        # R2STEP (0.15.6): the step asks schtasks for a task that may be absent; the shell must not turn that answer into a stop.
+        body = extract_step(str(ROOT / ".github/workflows/windows-build.yml"), "R2 A5248 cysd task across update and uninstall")["run"]
+        line = "$PSNativeCommandUseErrorActionPreference = $false"
+        self.assertIn(line, body)
+        self.assertLess(body.index(line), body.index("schtasks"))
 
     def test_release_cargo_capture_keeps_its_exit_and_stops_following_tests(self):
         step = extract_step(str(ROOT / ".github/workflows/release.yml"), "phoenix host-level 로직 게이트 (macOS 네이티브)")

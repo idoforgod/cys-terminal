@@ -150,10 +150,16 @@ _REAL_FOLDER_ENV_VARS = tuple(dict.fromkeys((
     "PHOENIX_DEPT_STATE_ROOT",
     "MGRLOOP_FROZEN_DIR",
     "XDG_STATE_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
 )))
 _REAL_FOLDER_ENV_VARS_UPPER = frozenset(k.upper() for k in _REAL_FOLDER_ENV_VARS)
 _WIN_PROFILE_ENV_VARS = ("USERPROFILE", "APPDATA", "LOCALAPPDATA")
 _WIN_PROFILE_ENV_VARS_UPPER = frozenset(k.upper() for k in _WIN_PROFILE_ENV_VARS)
+_WIN_FALLBACK_KEYS = frozenset(("HOMEDRIVE", "HOMEPATH"))
+_WIN_SCRATCH_PROFILE_KEYS = _WIN_PROFILE_ENV_VARS_UPPER | _WIN_FALLBACK_KEYS
+_ACTIVE_WINDOWS_SCRATCH_HOME = None
 _INHERITED_REAL_FOLDER_ENV = {}
 
 
@@ -187,8 +193,84 @@ def _probe_save_restore_env(env, probe_keys, td, *, case_fold=None, on_populated
                 env[orig_k] = orig_v
 
 
+def _fold_windows_env(env):
+    folded = {}
+    for key, value in env.items():
+        name = key.upper()
+        if name in folded and folded[name] != value:
+            raise Fail("test-fence: conflicting Windows environment aliases for %s" % name)
+        folded[name] = value
+    return folded
+
+
+def _validate_windows_profile(env, home):
+    import ntpath
+
+    def canonical(value):
+        drive, tail = ntpath.splitdrive(value or "")
+        if not drive or not tail.startswith(("\\", "/")):
+            raise Fail("test-fence: Windows scratch profile paths must be absolute")
+        return ntpath.normcase(ntpath.realpath(value))
+
+    def within(value, directory):
+        try:
+            return ntpath.commonpath((value, directory)) == directory
+        except ValueError:
+            return False
+
+    root = canonical(tempfile.gettempdir())
+    scratch = canonical(home)
+    if scratch == root or not within(scratch, root):
+        raise Fail("test-fence: Windows scratch HOME is outside its test temporary directory")
+    if canonical(env.get("HOME")) != scratch:
+        raise Fail("test-fence: Windows child HOME differs from the selected scratch HOME")
+
+    profile = env.get("USERPROFILE")
+    if profile and canonical(profile) != scratch:
+        raise Fail("test-fence: Windows USERPROFILE is outside scratch HOME")
+    if _WIN_FALLBACK_KEYS & env.keys():
+        drive, tail = env.get("HOMEDRIVE") or "", env.get("HOMEPATH") or ""
+        if (not re.fullmatch(r"[a-zA-Z]:", drive) or not tail.startswith(("\\", "/"))
+                or tail.startswith(("\\\\", "//")) or canonical(drive + tail) != scratch):
+            raise Fail("test-fence: Windows HOMEDRIVE/HOMEPATH do not name scratch HOME")
+    elif not profile:
+        raise Fail("test-fence: Windows child has no scratch profile")
+
+    for key in ("APPDATA", "LOCALAPPDATA"):
+        value = env.get(key)
+        if value and not within(canonical(value), scratch):
+            raise Fail("test-fence: Windows %s is outside scratch HOME" % key)
+
+
+class _WindowsScratchEnv(dict):
+    def __init__(self, values, home):
+        super().__init__(values)
+        self.scratch_home = home
+
+    def copy(self):
+        return _WindowsScratchEnv(self, self.scratch_home)
+
+
+def _windows_scratch_env(inherited, extra):
+    env = _WindowsScratchEnv(
+        {key: val for key, val in _fold_windows_env(inherited).items() if key not in _WIN_SCRATCH_PROFILE_KEYS},
+        extra["HOME"],
+    )
+    if not (_WIN_FALLBACK_KEYS & extra.keys()) and "USERPROFILE" not in extra:
+        env["USERPROFILE"] = extra["HOME"]
+    for key, value in extra.items():
+        if value is None:
+            env.pop(key, None)
+        else:
+            env[key] = value
+    return env
+
+
 def _assert_test_env_fenced(env, *, temp_home=None, allowed=()):
     """Refuse to run when a real-folder env variable survives into a test env."""
+    windows_scratch = os.name == "nt" and temp_home
+    if windows_scratch:
+        _validate_windows_profile(_fold_windows_env(env), temp_home)
     allow_upper = {k.upper() for k in (allowed or ())}
     repo_pack_real = os.path.realpath(PACK_DIR)
     for k, val in env.items():
@@ -213,7 +295,7 @@ def _assert_test_env_fenced(env, *, temp_home=None, allowed=()):
                         "test-fence: env var %s=%r targets inherited real folder %s=%r"
                         % (k, val, inh_k, inh_v)
                     )
-        elif temp_home and ku in _WIN_PROFILE_ENV_VARS_UPPER and ku not in allow_upper:
+        elif temp_home and not windows_scratch and ku in _WIN_PROFILE_ENV_VARS_UPPER and ku not in allow_upper:
             raise Fail(
                 "test-fence: Windows profile env var %s=%r survived alongside temp HOME=%r"
                 % (k, val, temp_home)
@@ -426,6 +508,14 @@ def _w(path, body, mode=0o755):
 
 
 def _run(cmd, **kw):
+    supplied = kw.get("env")
+    if os.name == "nt" and (supplied is not None or _ACTIVE_WINDOWS_SCRATCH_HOME):
+        child_env = _fold_windows_env(os.environ if supplied is None else supplied)
+        home = getattr(supplied, "scratch_home", None) or _ACTIVE_WINDOWS_SCRATCH_HOME
+        if home is None and child_env.get("HOME") != os.environ.get("HOME"):
+            home = child_env.get("HOME")
+        if home:
+            _validate_windows_profile(child_env, home)
     kw.setdefault("capture_output", True)
     kw.setdefault("text", True)
     kw.setdefault("encoding", "utf-8")
@@ -573,13 +663,20 @@ def _base_env(extra=None, drop=()):
     for k in list(env):
         if k.upper() in extra_strip_upper:
             env.pop(k, None)
-    if extra and extra.get("HOME"):
+    if os.name == "nt" and extra:
+        extra = _fold_windows_env(extra)
+    windows_scratch = os.name == "nt" and extra and extra.get("HOME")
+    if extra and extra.get("HOME") and not windows_scratch:
         for k in list(env):
             if k.upper() in _WIN_PROFILE_ENV_VARS_UPPER:
                 env.pop(k, None)
-    for k in drop:
-        env.pop(k, None)
-    if extra:
+    drop_keys = set(drop) if os.name != "nt" else {key.upper() for key in drop}
+    for key in list(env):
+        if (key.upper() if os.name == "nt" else key) in drop_keys:
+            env.pop(key)
+    if windows_scratch:
+        env = _windows_scratch_env(env, extra)
+    elif extra:
         env.update(extra)
     _assert_test_env_fenced(
         env,
@@ -2485,6 +2582,60 @@ def h_exit_6():
             "boot-reviewers 영구 분기 · 계측검증=%s" % calib)
 
 
+@specimen("H-EXIT-6-HELD", "W2", "orchestra: boot_node exit 3(held_login_folder) = held · 재시도·대체 폴백 없음 · 각성도 실패도 아님", ["A4578-S1"])
+def h_exit_6_held():
+    """A4578 S1 review round 2 (head rulings: minor 1 into D; S1-R2 final D2): javis_boot_node exit 3 means the daemon HOLDS
+    the seat. Read as transient, boot-reviewers retried it and could start the Claude substitute for a held native reviewer.
+    The real path: a boot_node that exits 3 -> _boot_one_node gives (False, 3, permanent, a reason naming held_login_folder);
+    boot-reviewers with both native reviewers held boots no substitute, shows both as held and exits 0 (not short)."""
+    import contextlib
+    import io
+    sys.path.insert(0, BIN_DIR)
+    try:
+        import javis_orchestra as O
+        got, why = O.classify_call_exit(3, "boot_node(worker)")
+        need(got == O.EXIT_CLASS_PERMANENT, "exit 3 분류 %r(기대 permanent)" % got)
+        need("held_login_folder" in why and "재시도는 무의미" in why, "held 처방 누락: %r" % why)
+
+        class _R:
+            returncode = 3
+        saved = O.subprocess.run
+        try:
+            O.subprocess.run = lambda *a, **k: _R()
+            ok, rc, cls, why = O._boot_one_node("reviewer-codex", "codex")
+        finally:
+            O.subprocess.run = saved
+        need(ok is False and rc == 3 and cls == O.EXIT_CLASS_PERMANENT,
+             "held 가 영구로 분류되지 않음(재시도·대체 폴백): %r" % ((ok, rc, cls),))
+
+        calls = []
+
+        def _held_boot(role, agent, timeout=None):
+            calls.append(role)
+            cls, why = O.classify_call_exit(3, "boot_node(%s)" % role)
+            return False, 3, cls, why
+
+        class _A:
+            plan = False
+        natives = [n for (n, _a, _s, _g) in O.REVIEWER_SLOTS]
+        saved_b, saved_r = O._boot_one_node, O.reviewer_roster
+        buf = io.StringIO()
+        try:
+            O._boot_one_node = _held_boot
+            O.reviewer_roster = lambda: [{"role": n, "agent": a, "native": True, "substituted_for": None, "reason": ""}
+                                         for (n, a, _s, _g) in O.REVIEWER_SLOTS]
+            with contextlib.redirect_stdout(buf):
+                code = O.cmd_boot_reviewers(_A())
+        finally:
+            O._boot_one_node, O.reviewer_roster = saved_b, saved_r
+        need(calls == natives, "held 뒤 재시도·대체 기동: %r" % calls)
+        need(code == 0 and ("held %d" % len(natives)) in buf.getvalue(),
+             "held 가 실패·부족으로 셈: rc=%s %r" % (code, buf.getvalue()[-300:]))
+    finally:
+        sys.path.remove(BIN_DIR)
+    return "exit 3 = 영구(held_login_folder) · _boot_one_node 실경로 rc 3 영구 · boot-reviewers 대체 0 · held %d" % len(natives)
+
+
 @specimen("H-EXIT-7", "W2",
           "check exit 2 — `cys ping` 1회 재확인 분기(데몬 소실=즉시 이탈 / 팩 결손=유계)",
           ["G32", "A12"])
@@ -3001,7 +3152,10 @@ def h_conc_2():
     # ⓑ' LAUNCH 경로 락 참여(G12 핵심) — 별도 프로세스 `cys launch-agent`(boot_node 경유)가
     #    GUI/훅 `cys boot` 와 같은 소켓별 락에 참여한다 + 재진입 방어(자기 교착 0) + 유계 대기.
     need("fn acquire_launch_lock(" in src, "launch-agent 가 boot 락에 참여하지 않는다(G12 창 잔존)")
-    need("let _launch_lock = acquire_launch_lock();" in src,
+    # A4578 S2 (HEAD 707): launch-agent takes acquire_launch_lock(); a restore waits RESTORE_LOCK_TICKS and starts nothing after.
+    lab = src[src.find("fn run_launch_agent_opts("):]
+    lab = lab[:lab.find("\nfn ")]
+    need("acquire_launch_lock()" in lab and "launch_lock_within(RESTORE_LOCK_TICKS)" in lab,
          "run_launch_agent_opts 가 LAUNCH 락을 획득하지 않는다")
     need("fn boot_lock_already_held(" in src and "CYS_BOOT_LOCK_HELD" in src,
          "재진입 방어(프로세스 내부·env 전파)가 없다 — run_boot 이 자기 락에 막힌다")
@@ -3188,7 +3342,7 @@ def h_conc_3():
     mi = pk.find("pub fn merge_desired_hooks(")
     need(mi > 0, "Rust 병합기를 못 찾았다")
     mbody = pk[mi:pk.find("\n}\n", mi)]
-    need("write_atomic(settings_path" in mbody,
+    need("write_atomic_mode(settings_path" in mbody,
          "Rust 병합기가 원자 쓰기를 쓰지 않는다(반쪽 등록부 = 부트 발화 소실)")
     need("std::fs::write(settings" not in _code_lines(pk), "Rust 비원자 settings write 잔존")
     cy = _repo_file(os.path.join("src", "bin", "cys.rs"))
@@ -6446,6 +6600,10 @@ _U5_PACK_CREATIONFLAGS = {
     "javis_cycle_autopilot.py": 1,     # U5 캡처 전용 _CAPTURE_SPAWN_KW(nt NOWIN)
     "javis_hud_bridge.py": 1,          # NOWIN(브리지 = cysd 가 숨겨 띄운 장수 프로세스 · 0.12.44~)
     "javis_phoenix_win_smoke.py": 2,   # 윈도우 스모크 검체의 CREATE_NO_WINDOW
+    "javis_wakeup.py": 1,              # ★0.15.6 S2B-WIN-DRAIN: CREATE_NO_WINDOW|CREATE_NEW_PROCESS_GROUP in _detach_nt, the ONE root a master's
+                                       #   start leaves behind: its own hidden console, which cys.exe below it inherits (no flash); its own group;
+                                       #   stdin=DEVNULL, stdout/stderr = the drain's log (given, so nothing is lost); test_a4578_s2b b11w reads
+                                       #   the arguments. On a real Windows: NOT MEASURED.
     "_owned_process.py": 1,            # ★0.14.55 C-03: CREATE_NEW_PROCESS_GROUP|CREATE_NO_WINDOW —
                                        #   소유 실행기가 **낳는 루트 1곳**(_owned_process.py:293) · 캡처 전용
                                        #   확인(같은 kw 에 stdout=PIPE·stderr=PIPE·stdin=PIPE — 검체가 요구하는
@@ -7935,8 +8093,8 @@ def h_seat_4axis():
     # ③ launch 호출부: 보류에서 close 에 **도달할 수 없다**(치명위험 ④ 차단의 본체).
     li2 = src.find("fn run_launch_agent_opts(")
     need(li2 > 0, "run_launch_agent_opts 를 못 찾았다")
-    lbody2 = src[li2:src.find("\n/// 온보딩③", li2) if src.find("\n/// 온보딩③", li2) > 0
-                 else li2 + 12000]
+    # the function to its own end: a fixed 12000 characters ended before the failure arm once the function had grown (A4578 INT2 item F)
+    lbody2 = src[li2:src.find("\n}\n", li2)]
     gi2 = lbody2.find("Ok(BootVerdict::GatePending")
     # 실패 합류 지점 = `LaunchFailed | Err` or-패턴(롤백 close 를 한 벌로 유지하는 구조).
     ei2 = lbody2.find("Ok(BootVerdict::LaunchFailed { evidence: e }) | Err(e) => {",
@@ -8927,7 +9085,7 @@ def h_pred_8():
     notes.append("send 직전 커서 스냅샷")
     # ⓑ 3소비자 전부 델타 재료 사용
     need('"since_line": since_line' in body, "readiness 폴링이 델타를 읽지 않는다")
-    need("screen_shows_launch_failure(&delta_flat)" in body,
+    need(all(x in body for x in ("let mut banner_seen = false;", "if !banner_seen && launch_failure_before_agent(&delta_text) {", "banner_seen |= agent_banner_shown(&delta_text);")),   # A5816 gap 4 + K2: new output only, before the banner
          "기동 실패 판정이 화면 전체를 본다(잔존 에러로 새 기동 사망)")
     need("delta: &delta_text" in body,
          "판정 입력에 델타가 실리지 않는다 — 마커 판정이 델타 우선일 수 없다(배선 절단)")
@@ -8951,7 +9109,10 @@ def h_pred_8():
                 "let box_width = trailer.first().filter(|l| is_rule_line(l)).map(|l| l.trim_end().chars().count());",
                 # ★(0.15.3 U1 · rows 7/10) clipped_placeholder_render measures the DISPLAY WIDTH of one composer row to
                 #   prove a cut at the pane's right edge - geometry of one line, not a count of marker appearances.
-                "let width = line.chars().count();")
+                "let width = line.chars().count();",
+                # ★(0.15.6 · A6946) claude_composer_borders hands the width of the bottom border to the check of the top one -
+                #   the length of one line, not a count of marker appearances.
+                '|| is_labelled_top_border(top, "❯", bottom.chars().count()))')
     judged = judge
     for g in geometry:
         need(judge.count(g) == 1, "면제한 상자 문자 계수 식이 판정부에 정확히 1건이 아니다(%d): %s" % (judge.count(g), g))
@@ -9371,7 +9532,7 @@ def h_gate_sot_1():
          "위젯 단독 선언 금지의 1순위 대상이다")
     # 관문별로 직접 잰다 — ⓑ위젯 비어있지 않음 ⓒ보편 토큰 단독 아님.
     blocks = defs.split("    Def {")[1:]
-    need(len(blocks) == 8, "정본 Def 블록 수확 실패(%d건 — fail-closed)" % len(blocks))
+    need(len(blocks) == 9, "정본 Def 블록 수확 실패(%d건 — fail-closed)" % len(blocks))
     for blk in blocks:
         gm = re.search(r'id:\s*"([^"]+)"', blk)
         need(gm, "Def 블록에서 id 를 못 읽었다(수확기 파손)")
@@ -10755,41 +10916,54 @@ class _env_patch:
     def __init__(self, **kw):
         self.kw = kw
         self.saved = {}
+        self.scratch_applied = False
 
     def __enter__(self):
-        kw_upper = {k.upper() for k in self.kw}
-        strip_keys = [k for k in list(os.environ) if k.upper() in _REAL_FOLDER_ENV_VARS_UPPER and k.upper() not in kw_upper]
-        if self.kw.get("HOME"):
-            strip_keys.extend(
-                k for k in list(os.environ)
-                if k.upper() in _WIN_PROFILE_ENV_VARS_UPPER and k.upper() not in kw_upper
-            )
-        for k in strip_keys:
-            self.saved[k] = os.environ.get(k)
-            os.environ.pop(k, None)
-        for k, v in self.kw.items():
-            self.saved[k] = os.environ.get(k)
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
+        global _ACTIVE_WINDOWS_SCRATCH_HOME
+        windows = os.name == "nt"
+        extra = _fold_windows_env(self.kw) if windows else self.kw
+        home = extra.get("HOME")
+        allowed = {k for k, value in extra.items() if value is not None}
+        named = {k.upper() for k in extra}
+        before = dict(os.environ)
+        inherited = {k: value for k, value in before.items()
+                     if k.upper() not in _REAL_FOLDER_ENV_VARS_UPPER or k.upper() in named}
+        if windows and home:
+            env = _windows_scratch_env(inherited, extra)
+        else:
+            env = {k: value for k, value in inherited.items()
+                   if not home or k.upper() not in _WIN_PROFILE_ENV_VARS_UPPER or k.upper() in named}
+            env.update({k: value for k, value in extra.items() if value is not None})
+            for key in extra.keys() - allowed:
+                env.pop(key, None)
+        _assert_test_env_fenced(env, temp_home=home, allowed=allowed)
+        scoped = _WIN_SCRATCH_PROFILE_KEYS | {"HOME"} if windows and home else set()
+        self.saved = {key: before.get(key) for key in before.keys() | env.keys() | extra.keys() | scoped
+                      if before.get(key) != env.get(key) or key in extra or key in scoped}
         try:
-            _assert_test_env_fenced(
-                os.environ,
-                temp_home=self.kw.get("HOME"),
-                allowed={k for k, v in self.kw.items() if v is not None},
-            )
+            for key in self.saved:
+                os.environ.pop(key, None)
+            for key in self.saved.keys() & env.keys():
+                os.environ[key] = env[key]
         except Exception:
             self.__exit__(None, None, None)
             raise
+        if windows and home:
+            self.previous_scratch = _ACTIVE_WINDOWS_SCRATCH_HOME
+            _ACTIVE_WINDOWS_SCRATCH_HOME = home
+            self.scratch_applied = True
         return self
 
     def __exit__(self, *a):
-        for k, v in self.saved.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
+        global _ACTIVE_WINDOWS_SCRATCH_HOME
+        for key in self.saved:
+            os.environ.pop(key, None)
+        for key, value in self.saved.items():
+            if value is not None:
+                os.environ[key] = value
+        if self.scratch_applied:
+            _ACTIVE_WINDOWS_SCRATCH_HOME = self.previous_scratch
+            self.scratch_applied = False
         return False
 
 
@@ -10952,7 +11126,10 @@ def h_seed_1():
     notes.append("C28 등록 주체 확인")
     # ⓒ Rust 두 집행자가 **매니페스트를 소비**한다(사본 재발명 0)
     pk = _repo_file(os.path.join("src", "pack.rs"))
-    need("merge_desired_hooks(&settings, &pack_dir(), &AWAKENING_HOOKS)" in pk,
+    # 0156-PARTHOOKS: 세 집행자는 start_hooks(= AWAKENING_HOOKS + 규칙 훅 4개)를 쓴다. 규칙 훅의 2언어 대조는 repair::boot_critical_derive 가 한다.
+    si = pk.find("pub fn start_hooks(")
+    need(si > 0 and "AWAKENING_HOOKS.into_iter()" in pk[si:pk.find("\n}\n", si)], "start_hooks 가 매니페스트를 소비하지 않는다")
+    need("merge_desired_hooks(&settings, &pack_dir(), &start_hooks(&pack_dir()))" in pk,
          "격리 config 시드가 매니페스트를 소비하지 않는다")
     need("fn merge_desired_hooks(" in pk, "이벤트 단위 병합기가 없다")
     need("if !settings.exists() {" not in _code_lines(pk),
@@ -10963,12 +11140,13 @@ def h_seed_1():
     need(ii > 0, "install_claude_hook 을 못 찾았다")
     body = cy[ii:cy.find("\n}\n", ii)]
     need('"SessionStart"' not in body, "init-pack 이 여전히 SessionStart 만 직접 등록한다")
+    need("&cys::pack::start_hooks(pack_dir)" in body, "install_claude_hook 이 시작 훅 집합을 소비하지 않는다")
     notes.append("Rust 집행자 2 소비")
     # ⓓ 개인 프로필 병합(T-0147-1)도 같은 집합을 쓴다
     need("fn merge_awakening_hooks_into_personal_profiles(" in pk, "개인 프로필 병합기가 없다")
     mi = pk.find("pub fn merge_awakening_hooks_into_personal_profiles(")
     pbody = pk[mi:pk.find("\n}\n", mi)]
-    need("&AWAKENING_HOOKS" in pbody, "개인 프로필 병합이 매니페스트를 소비하지 않는다")
+    need("&start_hooks(&pack)" in pbody, "개인 프로필 병합이 매니페스트를 소비하지 않는다")
     notes.append("개인 프로필 병합 동일 집합")
     # ⓔ ★W3 게이트: 설치 직후 '등록 집합 ⊇ 소망 집합' **실측 검증**이 배선돼 있다(주장 금지)
     need("pub fn verify_desired_hooks_registered(" in pk, "설치 후 ⊇ 검증 함수가 없다")
@@ -11435,6 +11613,125 @@ def h_test_fence():
         return out
 
     notes = []
+    # Exercise the real builders and spawn guard with Windows lookup semantics on any host.
+    import ntpath
+    from unittest.mock import patch
+
+    home = "C:\\Scratch Space\\검체"
+    inherited = {"hoMedRivE": "D:", "HOMEPATH": "\\watched"}
+    expected = dict(inherited)
+    failures = []
+
+    def observed_home(env):
+        folded = {key.upper(): value for key, value in env.items() if value is not None}
+        with patch.object(os, "environ", folded):
+            return ntpath.expanduser("~")
+
+    def must_refuse(label, call):
+        try:
+            call()
+        except Fail:
+            return
+        failures.append(label)
+
+    with (patch.object(os, "name", "nt"), patch.object(os, "path", ntpath), patch.object(os, "environ", inherited),
+          patch.object(tempfile, "gettempdir", return_value="C:\\Scratch Space")):
+        env = _base_env({"HOME": home})
+        if observed_home(env) != home or {key.upper() for key in env} & {"HOMEDRIVE", "HOMEPATH"}:
+            failures.append("base env inherited Windows fallback escaped scratch")
+        appdata = ntpath.join(home, "AppData", "Roaming")
+        env = _base_env({"HOME": home, "appdata": appdata})
+        if env.get("APPDATA") != appdata:
+            failures.append("scratch AppData override was discarded")
+
+        try:
+            with _env_patch(home=home, userprofile=home):
+                if observed_home(os.environ) != home or {key.upper() for key in os.environ} & {"HOMEDRIVE", "HOMEPATH"}:
+                    failures.append("environment patch carried a real-profile fallback")
+                with patch.object(subprocess, "run") as spawn:
+                    _run([PY, "-V"])
+                    if spawn.call_count != 1:
+                        failures.append("valid scratch profile did not reach child boundary")
+                    os.environ["USERPROFILE"] = "D:\\watched"
+                    os.environ["APPDATA"] = "D:\\watched"
+                    must_refuse("implicit child spawn accepted a changed profile", lambda: _run([PY, "-V"]))
+                    if spawn.call_count != 1:
+                        failures.append("a changed patch profile started another child")
+                raise RuntimeError("restore test")
+        except RuntimeError:
+            pass
+        if inherited != expected:
+            failures.append("environment patch failed to restore original mapping")
+
+        fallback = {"HOME": home, "USERPROFILE": None, "HOMEDRIVE": "C:", "HOMEPATH": "\\Scratch Space\\검체"}
+        env = _base_env(fallback)
+        if observed_home(env) != home or "USERPROFILE" in env:
+            failures.append("explicit scratch fallback did not resolve by the drive/path pair")
+        for label, invalid in (
+            ("outside user profile", {"USERPROFILE": "D:\\watched"}),
+            ("outside app data", {"APPDATA": "D:\\watched"}),
+            ("outside local app data", {"LOCALAPPDATA": "D:\\watched"}),
+            ("absolute outside scratch HOME", {"HOME": "D:\\watched"}),
+            ("drive-relative home", {"HOME": "C:relative"}),
+            ("partial fallback", {"HOMEDRIVE": "C:"}),
+            ("wrong fallback drive", {"HOMEDRIVE": "D:", "HOMEPATH": "\\Scratch Space\\검체"}),
+            ("drive-relative fallback path", {"HOMEDRIVE": "C:", "HOMEPATH": "Scratch Space\\검체"}),
+            ("conflicting case aliases", {"USERPROFILE": home, "userprofile": "D:\\watched"}),
+        ):
+            settings = {"HOME": home, **invalid}
+            must_refuse(label + " (base env)", lambda: _base_env(settings))
+
+        outside = {"HOME": home, "USERPROFILE": "D:\\watched"}
+        must_refuse("last guard accepted outside profile", lambda: _assert_test_env_fenced(
+            outside, temp_home=home, allowed=outside))
+        with patch.object(subprocess, "run") as spawn:
+            must_refuse("explicit child spawn accepted outside profile", lambda: _run([PY, "-V"], env=outside))
+            if spawn.call_count:
+                failures.append("a rejected explicit profile started a child")
+            with patch.dict(os.environ, {"HOME": "D:\\watched", "USERPROFILE": "D:\\watched"}):
+                _run([PY, "-V"], env=_base_env())
+                if spawn.call_count != 1:
+                    failures.append("the normal child path refused an ambient HOME")
+                scratch_env = _base_env({"HOME": home})
+                scratch_env.update({"HOME": "D:\\watched", "USERPROFILE": "D:\\watched"})
+                must_refuse("scratch child replaced its selected HOME with the ambient profile",
+                            lambda: _run([PY, "-V"], env=scratch_env))
+                if spawn.call_count != 1:
+                    failures.append("a scratch child started after replacing its HOME")
+                copied = _base_env({"HOME": home}).copy()
+                if getattr(copied, "scratch_home", None) != home:
+                    failures.append("scratch environment copy lost its selected HOME")
+                copied.update({"HOME": "D:\\watched", "USERPROFILE": "D:\\watched"})
+                must_refuse("copied scratch environment allowed the ambient profile",
+                            lambda: _run([PY, "-V"], env=copied))
+                if spawn.call_count != 1:
+                    failures.append("a copied scratch environment started outside scratch")
+        def patch_outside():
+            with _env_patch(**outside):
+                pass
+
+        must_refuse("environment patch accepted outside profile", patch_outside)
+        if inherited != expected:
+            failures.append("a rejected patch modified inherited profile variables")
+        import posixpath
+
+        with patch.object(os, "path", posixpath):
+            try:
+                _validate_windows_profile({"HOME": home, "USERPROFILE": home}, home)
+            except Fail:
+                failures.append("Windows root comparison depends on the host path implementation")
+        xdg_roots = dict.fromkeys(("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"), "D:\\watched")
+        with patch.dict(os.environ, xdg_roots):
+            if xdg_roots.keys() & _base_env({"HOME": home}).keys():
+                failures.append("child environment leaked inherited XDG roots")
+            with _env_patch(HOME=home):
+                if xdg_roots.keys() & os.environ.keys():
+                    failures.append("environment patch leaked inherited XDG roots")
+            if any(os.environ.get(key) != value for key, value in xdg_roots.items()):
+                failures.append("environment patch failed to restore the XDG roots")
+    need(not failures, "Windows scratch-profile cases: " + "; ".join(failures))
+    notes.append("Windows scratch builders, guard, spawn and rollback (ntpath simulation)")
+    notes.append("XDG config/data/cache fenced; Windows commonpath and scratch copy verified")
     # (a) _base_env drops all S0 real-folder vars (including mixed-case)
     with tempfile.TemporaryDirectory(prefix="q8-fence-a-") as td:
         probe_keys = list(_REAL_FOLDER_ENV_VARS) + ["cys_account_dir"]
@@ -12412,8 +12709,8 @@ def h_obs_2():
          "계측 타당성 실패: an unguarded Err beside the S29 arm was not read")
     need("부트는 계속한다(치명 아님)" in ack_seg, "치명 아님 계약이 코드에 명문화되지 않음")
     # ⓔ **전문 디렉티브 재주입 0** — 그 경로는 boot_node(짧은 각성문)의 몫이다
-    need("inject_text(sid, &directive)" in body, "주입 지점을 못 찾았다")
-    need(body.count("inject_text(sid, &directive)") == 1,
+    need("inject_text_sent(sid, &directive)" in body, "주입 지점을 못 찾았다")
+    need(body.count("(sid, &directive)") == 1,
          "전문 디렉티브가 두 번 주입된다(토큰 2배·중복 지침 혼선·resume 컨텍스트 임계)")
     notes.append("치명 격상 0 · 전문 재주입 0(재주입은 boot_node 몫)")
     # ⓕ 실패 이벤트가 남는다(경고 삼킴 제거)

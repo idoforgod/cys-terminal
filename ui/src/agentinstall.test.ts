@@ -1,4 +1,5 @@
 import { describe, it, expect } from "bun:test";
+import { readFileSync } from "node:fs";
 import {
   BTN_INSTALL,
   BTN_NOT_NOW,
@@ -74,6 +75,25 @@ describe("consent screen state", () => {
     expect(text).toContain("아무것도 설치하지 않고");
     expect(BTN_INSTALL).toBe("선택한 항목 설치");
     expect(BTN_NOT_NOW).toBe("나중에");
+  });
+
+  // CEO A5918: the same notice before the yes on the Mac and on Windows; the Rust half (nothing typed without it) is
+  // autostart_run.rs without_the_notice_or_with_claude_unticked_nothing_is_typed_on_mac_and_windows.
+  it("before the yes, on the Mac and on Windows: Claude starts in the mode that skips every permission question, untick it here", () => {
+    expect(disclosureLines()).toContain(
+      "Claude Code 는 모든 권한 확인을 건너뛰는 모드(claude --dangerously-skip-permissions)로 시작되며, 그 모드의 시작 경고는 미리 수락된 상태로 실행됩니다. 이 모드가 싫으면 Claude 칸의 체크를 해제하세요.",
+    );
+    expect(disclosureLines.length).toBe(0); // one text: it cannot be told which system it is on
+    const src = readFileSync(new URL("./agentinstallmodal.ts", import.meta.url), "utf-8");
+    const win = src.slice(src.indexOf("function renderConsent("), src.indexOf("function renderProgress("));
+    const notice = win.indexOf('\n  for (const line of disclosureLines()) notes.appendChild(el("p", undefined, line));\n  box.appendChild(notes);\n');
+    const button = win.indexOf("btns.appendChild(btnInstall);");
+    expect(notice > 0 && button > notice).toBe(true); // always drawn, above the install button
+    expect(/view\.os|windows/i.test(win)).toBe(false);
+    expect(win.includes("ticks = toggleTick(ticks, c.key);") && win.includes("on.install(selectedKeys(view.clis, ticks)")).toBe(true);
+    expect(src.split('action: "install_selected"').length).toBe(2); // the one place that sends the yes
+    const clis = [cli("claude"), cli("codex")];
+    expect(selectedKeys(clis, toggleTick(defaultTicks(clis), "claude"))).toEqual(["codex"]);
   });
 });
 

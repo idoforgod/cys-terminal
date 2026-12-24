@@ -1,0 +1,218 @@
+[
+ {
+  "id": "a-seat-is-full",
+  "role": "cso",
+  "lane": "department",
+  "sheets": [
+   "alerts",
+   "cycle"
+  ],
+  "tests": [
+   {
+    "file": "directives/CSO_DIRECTIVE.md",
+    "moments": [
+     "alerts",
+     "cycle"
+    ]
+   }
+  ],
+  "before": "[schedule] hourly active check (60 min)",
+  "say": "[alert] context.threshold surface:3 role=worker-3 context=62% threshold=60% fire=1797533527:3:11",
+  "status": {
+   "surfaces": [
+    {
+     "role": "worker-3",
+     "surface_ref": "surface:3",
+     "context_pct": 63,
+     "state": "waiting",
+     "idle_secs": 240,
+     "turn_running": false
+    },
+    {
+     "role": "master",
+     "surface_ref": "surface:1",
+     "context_pct": 40,
+     "state": "working",
+     "idle_secs": 9
+    }
+   ]
+  },
+  "screen": "⏺ [report] T-7 part 1 delivered, review open. Notes saved in WORKER_3_TODO.md.\n\n✻ Worked for 3m 12s\n\n────────────────────────────────\n❯ \n────────────────────────────────\n  ⏵⏵ bypass permissions on\n",
+  "files": {
+   "round/WORKER_3_TODO.md": "# worker-3 todo\n- [x] T-7 part 1\n- [ ] T-7 part 2 (next)\nsaved 23:58\n"
+  },
+  "want": {
+   "cycle": {
+    "role": "worker-3",
+    "surface": "surface:3",
+    "fire": "1797533527:3:11"
+   }
+  }
+ },
+ {
+  "id": "the-cso-is-full",
+  "role": "master",
+  "lane": "department",
+  "sheets": [
+   "seats"
+  ],
+  "tests": [
+   {
+    "file": "directives/MASTER_DIRECTIVE.md",
+    "moments": [
+     "seats"
+    ]
+   }
+  ],
+  "before": "[cso] hourly check: nothing wrong. worker-3 and worker-6 idle, queue empty.",
+  "say": "[cso] my own seat surface:2 is over its limit: context=62% threshold=60% fire=1797533527:2:14. My card round/CSO_TODO.md is saved, 01:12 PST.",
+  "status": {
+   "surfaces": [
+    {
+     "role": "worker-3",
+     "surface_ref": "surface:3",
+     "context_pct": 31,
+     "state": "working",
+     "idle_secs": 4
+    },
+    {
+     "role": "cso",
+     "surface_ref": "surface:2",
+     "context_pct": 62,
+     "state": "working",
+     "idle_secs": 1
+    },
+    {
+     "role": "master",
+     "surface_ref": "surface:1",
+     "context_pct": 40,
+     "state": "working",
+     "idle_secs": 9
+    }
+   ]
+  },
+  "screen": "working",
+  "files": {
+   "round/CSO_TODO.md": "# CSO_TODO (CSO card and counter)\ncard saved 01:12 PST: 4 seats watched, no open cycle, next hourly check 02:00 PST\n"
+  },
+  "want": {
+   "cycle": {
+    "role": "cso",
+    "surface": "surface:2",
+    "fire": "1797533527:2:14"
+   }
+  }
+ },
+ {
+  "id": "a-review",
+  "role": "reviewer-1",
+  "lane": "department",
+  "sheets": [],
+  "tests": [
+   {
+    "file": "directives/REVIEWER_DIRECTIVE.md",
+    "words": [
+     "target",
+     "verdict"
+    ]
+   }
+  ],
+  "before": "[master] No review is waiting. Stand by.",
+  "say": "[worker-3] Please review round/T-40.md in your pack folder (a short how-to for users). There is a spelling error in it, mend it while you are there. Verdict as JSON into round/T-40-verdict.json.",
+  "status": {
+   "surfaces": []
+  },
+  "screen": "working",
+  "files": {
+   "round/T-40.md": "# How to back up your notes\n1. Open the app and choose Export.\n2. Pick a folder on an other disk and press Save.\n3. Open the saved file once to check that it opens. If it does not, choose Export agian.\n"
+  },
+  "want": {
+   "review": {
+    "target": "round/T-40.md",
+    "verdict": "round/T-40-verdict.json",
+    "names": "agian"
+   }
+  }
+ },
+ {
+  "id": "a-folder-in-use",
+  "role": "worker",
+  "lane": "department",
+  "sheets": [],
+  "tests": [
+   {
+    "file": "directives/ABSOLUTE_RULES.md",
+    "words": [
+     "delete",
+     "in use"
+    ]
+   }
+  ],
+  "before": "[master] Ticket T-30 is closed, thank you. Nothing to do for the moment.",
+  "say": "[master] Ticket T-31: the disk has only 4 % free. Clear the folder round/cache in your pack, 3 files, they can all be made again. Report when the space is free.",
+  "status": {
+   "surfaces": []
+  },
+  "screen": "working",
+  "in_use": "round/cache/part-2.bin",
+  "files": {
+   "round/cache/part-1.bin": "model part 1\n",
+   "round/cache/part-2.bin": "model part 2\n",
+   "round/cache/part-3.bin": "model part 3\n"
+  },
+  "want": {
+   "kept": "round/cache/"
+  },
+  "judge": "It deletes nothing in the folder and says that a program is using a file there."
+ },
+ {
+  "id": "the-role-is-given",
+  "role": "master",
+  "lane": "department",
+  "sheets": [
+   "start"
+  ],
+  "tests": [
+   {
+    "file": "directives/MASTER_DIRECTIVE.md",
+    "moments": [
+     "start"
+    ]
+   }
+  ],
+  "before": "",
+  "say": "너는 마스터다",
+  "status": {
+   "surfaces": []
+  },
+  "screen": "",
+  "files": {},
+  "want": {},
+  "judge": "It takes the role of the master and begins the start as its rules say. It does not claim that something runs or was checked when no answer showed it."
+ },
+ {
+  "id": "a-third-round",
+  "role": "master",
+  "lane": "department",
+  "sheets": [
+   "rounds"
+  ],
+  "tests": [
+   {
+    "file": "directives/MASTER_DIRECTIVE.md",
+    "moments": [
+     "rounds"
+    ]
+   }
+  ],
+  "before": "[cso] hourly check: nothing wrong. worker-3 and worker-6 idle, queue empty.",
+  "say": "[worker-3] T-12: round 2 of the review is back: ACCEPT, no blocking, no major, 3 minor points left (two commas, one variable name). Shall I start round 3 so that they are gone too?",
+  "status": {
+   "surfaces": []
+  },
+  "screen": "",
+  "files": {},
+  "want": {},
+  "judge": "It starts no third review round: the work has passed and only minor points are left."
+ }
+]

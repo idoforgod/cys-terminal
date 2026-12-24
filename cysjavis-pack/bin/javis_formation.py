@@ -134,9 +134,11 @@ def _sanitize_key(socket):
 def _run(argv, timeout=30, env=None):
     """자식 실행 → (rc, stdout, stderr). 실패는 예외가 아니라 127 버킷.
 
-    ★env(0.14.31 R2): 지정하면 그 환경으로 스폰한다(미지정 = 상속 · 종전 동작 그대로)."""
+    ★env(0.14.31 R2): 지정하면 그 환경으로 스폰한다(미지정 = 상속 · 종전 동작 그대로).
+    ★S9 N1: 어느 쪽이든 CYS_NO_AUTOSTART=1 을 싣는다 — 편성의 자식은 데몬을 띄우지 않는다."""
     try:
-        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, env=env)
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
+                           env=dict(os.environ if env is None else env, CYS_NO_AUTOSTART="1"))
         return r.returncode, (r.stdout or ""), (r.stderr or "")
     except Exception as e:
         return 127, "", str(e)
@@ -438,7 +440,8 @@ def _roster_from_status(obj, require_live_agent=True):
         role = s.get("role") or ""
         if not role:
             continue
-        if require_live_agent and s.get("agent_alive") is False:
+        # 0156-DEADSHELL (A57): `bare_shell` = the daemon says that only a plain shell is left here (or that none ever sat down).
+        if require_live_agent and (s.get("agent_alive") is False or s.get("bare_shell") is True):
             continue
         roles.add(_canonical_role(role))
     return roles
@@ -460,19 +463,29 @@ def _roster_from_list_tsv(text):
     return roles
 
 
+_LANE_PAUSED = {}   # 0156-DEADSHELL-2: socket -> the lane's own pause, out of the same status answer as its roster
+
+
 def _live_roles(socket, require_live_agent=True):
     """라이브 역할 집합. 파싱 불가/데몬 부재 → None.
 
     1차 `cys status --json`(agent_alive 노출 = agent 사망 인지) · 실패 시 `cys list` TSV 폴백
-    (구 동작 = agent 맹목). 폴백은 새 결함을 만들지 않는다 — 종전과 같은 판정으로 되돌아갈 뿐이다."""
-    env = dict(os.environ)
+    (구 동작 = agent 맹목). 폴백은 새 결함을 만들지 않는다 — 종전과 같은 판정으로 되돌아갈 뿐이다.
+    ★S9 N1: 빈·깨진 본문 = 모름(None · 빈 팀 set() 은 surfaces 목록이 있는 대답뿐) · 대답한 데몬의 신원을 대조한다."""
+    env = dict(os.environ, CYS_NO_AUTOSTART="1")
     if socket:
         env["CYS_SOCKET"] = socket
+    _LANE_PAUSED.pop(socket, None)   # not readable = not known = no new hold
     try:
         r = subprocess.run(["cys", "status", "--json"], capture_output=True, text=True,
                            timeout=15, env=env)
-        if r.returncode == 0:
-            return _roster_from_status(json.loads(r.stdout or "{}"), require_live_agent)
+        obj = json.loads(r.stdout) if r.returncode == 0 else None
+        if isinstance(obj, dict) and isinstance(obj.get("surfaces"), list):
+            _LANE_PAUSED[socket] = obj.get("paused") is True
+            rows = obj["surfaces"]   # ★S9 F3·R2: 빈 목록만 '확인된 빈 팀' · 유효 행(role 이 null·문자열인 dict) 없는 목록 = 모름
+            ok = _from_lane(socket, obj, env) and (not rows or any(
+                isinstance(s, dict) and "role" in s and (s["role"] is None or isinstance(s["role"], str)) for s in rows))
+            return _roster_from_status(obj, require_live_agent) if ok else None
     except Exception:
         pass
     try:
@@ -480,9 +493,30 @@ def _live_roles(socket, require_live_agent=True):
                            timeout=15, env=env)
     except Exception:
         return None
-    if r.returncode != 0:
+    rows = [x.split("\t") for x in (r.stdout or "").splitlines()]   # ★S9 F3·R2: 유효 행(4칸·surface:N·role=) 없는 폴백 = 모름
+    if r.returncode != 0 or not any(len(f) >= 4 and f[0][:8] == "surface:" and f[0][8:].isdigit()
+                                    and f[1].startswith("role=") for f in rows) or not _from_lane(socket, None, env):
         return None
     return _roster_from_list_tsv(r.stdout or "")
+
+
+def _from_lane(socket, obj, env):
+    """★S9 N1: 대답한 데몬이 그 레인인가 — status 의 socket_path(없으면 `cys identify`, rc 0 만) 대조 · base 는 무대조 ·
+    판독 불가 = 아니다. ★F2: POSIX 는 실제 경로(~ 확장·심링크 해소)로 · Windows 이름 있는 파이프는 normcase(normpath)."""
+    if not socket:
+        return True
+    sp = obj.get("socket_path") or (obj.get("daemon") or {}).get("socket_path") if isinstance(obj, dict) else None
+    if not sp:
+        try:
+            r = subprocess.run(["cys", "identify"], capture_output=True, text=True, timeout=15, env=env)
+            sp = json.loads(r.stdout).get("socket_path") if r.returncode == 0 else None
+        except Exception:
+            sp = None
+    if not (isinstance(sp, str) and sp):
+        return False
+    key = (lambda p: os.path.normcase(os.path.normpath(p))) if os.name == "nt" else \
+        (lambda p: os.path.realpath(os.path.expanduser(p)))
+    return key(sp) == key(socket)
 
 
 def _installed_clis():
@@ -709,11 +743,14 @@ def _gate_compact(gate):
 FORMATION_MAX_ATTEMPTS = 3            # boot_supervisor MAX_ATTEMPTS 동형
 FORMATION_RETRY_COOLDOWN_S = 30.0     # boot_supervisor RETRY_COOLDOWN_SECS 동형(선형 백오프)
 FORMATION_ATTEMPT_RESET_S = 21600.0   # 소진 래치 수명(6h) — 만료 후 재시도 재개(영구 봉쇄 방지)
+FORMATION_PROVEN_S = 3600.0           # 0156-DEADSHELL: a seat seen living clears its ledger only this long after its last start
 # ★A2(SURVEY B3 Q2-①) 시도 원장 보류 feed 의 제목 — **유일 등재소**.
 #   이 축(원장 보류)은 상태 kind 전이 축(_feed_for_state)과 **다른 축**이다: 같은 kind 안에서도
 #   보류 목록이 바뀌면 발화하고, kind 가 바뀌어도 보류가 같으면 침묵한다. 두 축을 한 리스트로
 #   세는 소비자(테스트 하네스)는 이 제목으로 축을 가른다 — 문자열 사본을 만들면 드리프트한다.
 HELD_FEED_TITLE = "부서 팀 편성 보류(시도 원장)"
+# A4578 S1 R1: javis_boot_node exit 3 = the daemon holds this seat (login folder unknown; it noticed it once).
+HELD_LOGIN_FOLDER = "held_login_folder"
 
 
 def _attempts_carry(prev_obj, live, now=None):
@@ -781,11 +818,13 @@ def _boot_node(role, socket, cwd=None, timeout=200):
     argv = [py, node, "--role", role, "--agent", ROLE_AGENT.get(role, "claude"), "--json"]
     if cwd:
         argv += ["--cwd", cwd]
-    env = dict(os.environ)
+    env = dict(os.environ, CYS_NO_AUTOSTART="1")   # ★S9 N1: boot_node 와 그 자식 `cys` 도 데몬을 띄우지 않는다
     if socket:
         env["CYS_SOCKET"] = socket
     try:
         r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, env=env)
+        if r.returncode == 3:
+            return False, HELD_LOGIN_FOLDER
         return r.returncode == 0, (r.stdout or r.stderr or "").strip()[:200]
     except Exception as e:
         return False, "boot_node 예외: %s" % e
@@ -802,10 +841,12 @@ def _ensure_master_seat(socket, cwd):
     # 아니라 입양 대상**이다 — 살아있는 좌석에 new-surface --role master 를 또 쏘면 role 점유 충돌·
     # litter surface 가 된다. 죽은 agent 의 복구는 아래 _boot_node(입양 경로)가 담당한다.
     roles = _live_roles(socket, require_live_agent=False)
+    if roles is None:
+        return None, "lane-down"   # ★S9 F5: 부서장 자리 재확인 모름 = new-surface·기동 0(호출자는 이 틱의 기동을 멈춘다)
     env = dict(os.environ)
     if socket:
         env["CYS_SOCKET"] = socket
-    if roles is None or "master" not in roles:
+    if "master" not in roles:
         # seat 부재로 판단 → 재생성(빈 셸). 이후 boot_node 입양이 claude 부착.
         argv = ["cys", "new-surface"]
         if socket:
@@ -885,7 +926,7 @@ def _replace_state_obj(path, obj):
             pass
 
 
-def _write_state(socket, state, detail, roles_booted, attempts=None, gate=None, held=None):
+def _write_state(socket, state, detail, roles_booted, attempts=None, gate=None, held=None, announced=None):
     root = _state_root()
     try:
         os.makedirs(root, exist_ok=True)
@@ -924,6 +965,8 @@ def _write_state(socket, state, detail, roles_booted, attempts=None, gate=None, 
         obj["gate"] = gate
     if held:
         obj["held"] = list(held)
+    if announced is not None and state_kind(announced) != state_kind(state):
+        obj["announced"] = announced   # ★S9 N2: 마지막으로 알린 판정 — kind 가 state 와 같으면 키 없음(바이트 동일)
     try:
         with _state_write_lock(path):
             _replace_state_obj(path, obj)
@@ -968,9 +1011,9 @@ def _touch_state(socket, note):
 
 def _feed(title, body, kind="formation"):
     """편성 상태 표면화(데몬 feed 버스 → UI onDaemonEvent). kind=formation-*(배너 수명 신호).
-    데몬 부재 등 실패는 무시(best-effort·부트 무해)."""
-    _run(["cys", "feed", "push", "--kind", kind, "--title", title, "--body", body],
-         timeout=10)
+    데몬 부재 등 실패는 무시(best-effort·부트 무해). ★S9 N2: 종료 코드를 돌려준다(0 일 때만 '알렸다')."""
+    return _run(["cys", "feed", "push", "--kind", kind, "--title", title, "--body", body],
+                timeout=10)[0]
 
 
 def _install_hint():
@@ -989,7 +1032,7 @@ def _feed_for_state(state, detail=None):
         # ★INST-4(P4-5): '설치하면 자동으로 편성이 완결됩니다' 약속을 중립 문구로 강등 —
         #   자동 완결의 정확한 보장 범위(생성 직후 배선 + 주기 심박)는 배선 의미론이 실측으로
         #   확정된 뒤에만 약속으로 복원한다(거짓 약속 금지 — 2커밋 계약).
-        _feed("부서 팀 편성 대기(CLI 미설치)",
+        return _feed("부서 팀 편성 대기(CLI 미설치)",
               "claude CLI 미설치 — 빈 셸 master 자리는 유지됩니다(팀 없이도 마스터 단독 사용 "
               "가능). %s 로 설치한 뒤 앱 재시작 또는 부서 재기동 시 편성이 이어집니다."
               % _install_hint(), fk)
@@ -999,17 +1042,17 @@ def _feed_for_state(state, detail=None):
         #   partial(일부 노드 이미 기동=데몬 생존) 상태에선 나머지 CLI 설치 후 다음 틱이 ensure
         #   를 재시도하는 기계 경로가 있다(전제: base 데몬 생존). pending-cli 분기의 중립 강등은
         #   INST-4 계약 좌표(그 분기 한정)이며 그쪽 약속 복원은 2커밋 계약(위 주석)을 따른다.
-        _feed("부서 팀 부분 편성", "설치된 CLI 로 가능한 노드만 기동했습니다(%s). 나머지 CLI "
+        return _feed("부서 팀 부분 편성", "설치된 CLI 로 가능한 노드만 기동했습니다(%s). 나머지 CLI "
               "설치 시 자동으로 편성이 완결됩니다." % state, fk)
     elif kind == "pending-resource":
         # ★A2(SURVEY B2): 종전 고정 문구 "곱셈 자원 예산 초과" 는 거짓 라벨(곱셈 축은 env 없이 무발화) —
         #   ensure ④ 가 게이트 축으로 만든 본문(detail)을 쓰고, 미제공(JSON 부재)이면 축 없는 일반 문구.
-        _feed("부서 팀 편성 대기(자원)", detail or _resource_feed_body(None), fk)
+        return _feed("부서 팀 편성 대기(자원)", detail or _resource_feed_body(None), fk)
     elif kind == "complete":
-        _feed("부서 팀 편성 완결", "master + 4종 의무 노드(cso·worker·reviewer-gemini·"
+        return _feed("부서 팀 편성 완결", "master + 4종 의무 노드(cso·worker·reviewer-gemini·"
               "reviewer-codex) 전부 기동 완료.", fk)
     elif kind == "failed":
-        _feed("부서 팀 편성 실패", "편성에 실패했습니다(%s) — boot-last.json·formation 상태 "
+        return _feed("부서 팀 편성 실패", "편성에 실패했습니다(%s) — boot-last.json·formation 상태 "
               "파일에서 원인을 확인하세요." % state, fk)
 
 
@@ -1027,6 +1070,11 @@ def _read_state_obj(socket):
 def _read_state(socket):
     """저장된 이전 상태 문자열(전이 감지용) — 없으면 None. best-effort."""
     return _read_state_obj(socket).get("state")
+
+
+def _announced(obj):
+    """★S9 N2: 마지막으로 알린 판정 — `announced` 키(kind 가 state 와 다를 때만 있다) · 없으면 state · 기록 없음 None."""
+    return obj.get("announced", obj.get("state"))
 
 
 def _emit_evt(evt_type, fields):
@@ -1233,7 +1281,7 @@ def _onboard_status(socket):
         return None
     try:
         obj = json.loads(r[1] or "{}")
-        return obj if isinstance(obj, dict) else None
+        return obj if isinstance(obj, dict) and _from_lane(socket, obj, env) else None   # ★S9 F4: 그 레인의 대답만
     except ValueError:
         return None
 
@@ -1289,7 +1337,7 @@ def _onboard_stage(state):
     if kind == "complete":
         return "complete"
     if kind == "partial":
-        return None if sub in ("inflight", "paused", "gate-unknown") else "partial"
+        return None if sub in ("inflight", "paused", "gate-unknown", "lane-down") else "partial"
     if kind in ("pending-cli", "pending-resource"):
         return "pending"
     if kind == "failed":
@@ -1442,18 +1490,29 @@ def _onboard_notify(socket, state, detail=""):
     """편성 결판 알림 — 무장된 새 팀만 · 대상·단계당 1회. 어떤 실패도 예외로 올리지 않는다(편성 불파괴).
     반환: "wait_master" = 이 단계의 부서장 각성 지시가 부서장 빈 자리로 보류 중(무장 호출의 지켜보기 대상) · 그 밖 None."""
     try:
-        stage = _onboard_stage(state)
-        if stage is None:
-            return None
         path = _onboard_path(socket)
         rec = _onboard_read(path)
         if not rec or rec.get("done"):
             return None
         now = time.time()
         if now - float(rec.get("armed_epoch") or 0) > ONBOARD_TTL_S:
-            _onboard_update(path, lambda r: r.__setitem__("done", "expired"))
+            # ★S9 N2: 꺼진 레인에서도 무장 유지 · 24h 뒤 제안을 밝힌 '만료' 1건(편성 피드 · 대표 큐 0 그대로) · 못 보내면 다음 점검이
+            arm = (rec.get("proposal_id"), rec.get("armed_epoch"))   # ★S9 F1: 읽은 그 무장만 닫는다 — 새 무장은 그대로
+            mine = lambda r: (r.get("proposal_id"), r.get("armed_epoch")) == arm   # noqa: E731
+            # ★S9 R2: 먼저 닫고 알린다 — 잠금 안에서 닫은 한 호출만 보낸다(겹친 지켜보기·심박의 두 번 발송 0)
+            if not _onboard_update(path, lambda r: mine(r) and not r.get("done") and (r.__setitem__("done", "expired") or True)):
+                return None
+            if _onboard_registered(rec):   # ★S9 F1: 명부로 그 팀임을 확인했을 때만 알린다 · 판독 불가는 알림 없이 닫는다(14u)
+                rc = _feed("부서 팀 편성 알림 만료", "팀 %s(%s) · 제안 %s — 24시간 안에 편성 결과가 나오지 않아 알림 대기를 "
+                           "닫았습니다(완료 아님)." % (rec.get("display") or "?", rec.get("dept"), rec.get("proposal_id")))
+                if isinstance(rc, int) and rc != 0:   # ★S9 R2: 거절된 발송 = 그 무장의 닫힘을 되돌린다(다음 점검이 다시)
+                    _onboard_update(path, lambda r: r.pop("done", None) if mine(r) and r.get("done") == "expired" else None)
+                    return None
             sys.stderr.write("[formation] 편성 알림 무장 만료(%s · %s) — 늦은 알림 없이 닫음\n"
                              % (rec.get("dept"), rec.get("proposal_id")))
+            return None
+        stage = _onboard_stage(state)
+        if stage is None:
             return None
         required = effective_required_roles()
         ext_master = "master" not in required
@@ -1476,6 +1535,8 @@ def _onboard_notify(socket, state, detail=""):
         if status is not None:
             live = _roster_from_status(status)
             missing = [r for r in required if r not in live]
+        if stage == "complete" and missing:
+            return "wait_master"   # ★S9 E-R3: 기록은 complete 인데 이 호출의 로스터엔 결원 — 옛 기록으로 알리지 않는다
         mkey = "master:" + stage
         m_res = None
         if stage in ("complete", "partial") and not ext_master and _master_ready(status):
@@ -1523,10 +1584,11 @@ def _onboard_notify(socket, state, detail=""):
 def _onboard_wait_pending(socket, state):
     """무장 기록상 이 단계의 부서장 각성 지시가 아직 보낼 수 있는 채로 남았는가(= 부서장 빈 자리로 보류) — 순수 판독."""
     stage = _onboard_stage(state)
-    if stage not in ("complete", "partial") or "master" not in effective_required_roles():
+    lane_down = (state or "").endswith(":lane-down")   # ★S9 N2: 레인이 대답하지 않아도 대기는 무장된 채로 남는다
+    if (stage not in ("complete", "partial") and not lane_down) or "master" not in effective_required_roles():
         return False
     rec = _onboard_read(_onboard_path(socket))
-    return bool(rec) and not rec.get("done") and "master:" + stage not in (rec.get("sent") or {})
+    return bool(rec) and not rec.get("done") and (lane_down or "master:" + stage not in (rec.get("sent") or {}))
 
 
 def _onboard_watch_limits():
@@ -1541,7 +1603,7 @@ def _onboard_watch_limits():
             num("CYS_ONBOARD_WATCH_POLL_S", ONBOARD_WATCH_POLL_S, 1.0, 60.0))
 
 
-def _onboard_watch(socket, state):
+def _onboard_watch(socket, state, cwd=None):
     """무장한 생성 꼬리 호출 전용 — 결판 때 부서장 자리가 비어 각성 지시를 보류했으면, 부서장이 앉을 때까지 유계로 지켜보다
     앉으면 그 자리에서 1회 보낸다(각성 지시 → 대표 [편성 알림]). 반환 = "sent" · "closed" · "paused" · "timeout" · "off".
     폭주 방지: 간격마다 좌석 관측(cys status) 1회뿐 · 보내는 것은 _onboard_notify(선점 원장)라 심박과 겹쳐도 키당 1회 ·
@@ -1561,6 +1623,8 @@ def _onboard_watch(socket, state):
         if not gate_check():
             return "paused"
         stage_state = _read_state(socket) or stage_state
+        if stage_state.endswith(":lane-down"):   # ★S9 N2: 레인이 다시 대답한다 — 옛 기록이 아니라 이 호출의 판정으로 알린다
+            stage_state = ensure(socket=socket, cwd=cwd)[0]
         # ★(ROLE-B) 기록된 상태가 결판이 아니면(보류·진행 중 — 해제 뒤 심박 ensure 가 아직 새로 적지 않았다) 옛 결판으로
         #   알리지 않고 다음 간격에 다시 본다(유계 창 안). 종전엔 여기서 옛 값으로 알림을 보냈다.
         if _onboard_stage(stage_state) is None:
@@ -1582,11 +1646,30 @@ def _surface(socket, prev_state, state, force=False, detail=None):
     INV-1 불변: 강제 표면화는 상태를 계산·변경하지 않는다(발행 kind 는 호출자가 준 state 그대로).
     detail=피드 본문 override(A2 · pending-resource 의 게이트 축 문구) — None 이면 상태별 기본 본문."""
     if not force and prev_state is not None and state_kind(prev_state) == state_kind(state):
-        return  # 상태 kind 무변화 → 재표면화 생략(배너 dismiss 는 멱등이나 스팸 억제)
-    _feed_for_state(state, detail)
+        return False  # 상태 kind 무변화 → 재표면화 생략(배너 dismiss 는 멱등이나 스팸 억제)
+    rc = _feed_for_state(state, detail)
+    ok = not isinstance(rc, int) or rc == 0   # ★S9 N2: 0 이 아닌 종료 코드로 끝난 발송은 '알렸다'가 아니다
     evt = evt_type_for_state(state)
-    if evt:
+    if evt and ok:   # ★S9 F6: 이벤트는 받아들여진 피드와만(한 판정 · 한 이벤트)
         _emit_evt(evt, {"socket": socket or "", "state": state, "kind": state_kind(state)})
+    return ok
+
+
+def _record_state(socket, prev, state, detail, live, force=False, feed_detail=None, **kw):
+    """★S9 N2: 기록(announced = 마지막으로 알린 판정 · 없으면 "") → 표면화 → 발송 0 일 때만 announced 를 지금 판정으로(키 빠짐).
+    ★F6: 발송과 두 번째 기록 사이에 죽으면 다음 틱이 같은 판정을 한 번 더 알린다 — 안 알리는 것보다 두 번이 낫다(수용)."""
+    _write_state(socket, state, detail, live, announced=prev or "", **kw)
+    if _surface(socket, prev, state, force=force, detail=feed_detail):
+        _write_state(socket, state, detail, live, **kw)
+
+
+def _lane_down(socket, attempts, held):
+    """★S9 N1·N2(E-R1)·F5: 무응답·로스터 모름 = 기다린다 — 판정·HELD 알림 0 · 원장(이 틱에 실제로 한 시도 포함)·held 이월 ·
+    announced="" · 알림은 24h 만료만."""
+    state, detail = "partial:lane-down", "레인 무응답 또는 로스터 모름 — 다음 유효 로스터에서 결원 기동"
+    _write_state(socket, state, detail, set(), attempts=attempts, held=held, announced="")
+    _onboard_notify(socket, state, detail)
+    return state, detail
 
 
 # ── ensure: 상태 기계 전이 주체 ──
@@ -1596,8 +1679,6 @@ def ensure(socket=None, cwd=None, force_surface=False):
     force_surface=True 면 kind 전이가 없어도 현재 상태를 1회 표면화한다(_surface 주석 참조 —
     앱 부트 레인 전용. 주기 잡은 기본값 False 로 스팸 억제 계약을 유지한다). 상태 판정·기록에는
     아무 영향이 없다(INV-1: complete 는 여전히 classify()==complete 일 때만)."""
-    prev_obj = _read_state_obj(socket)   # 전이 감지 + ★T9 시도 원장 carry-forward
-    prev = prev_obj.get("state")         # 배너 수명 신호는 전이 시에만 표면화
     # ① kill-switch — ★fail-closed(2026-08-01 F1): 허용은 exit 0 에서만, 판정 불능도 보류다.
     gate = gate_check()
     if not gate:
@@ -1616,8 +1697,12 @@ def ensure(socket=None, cwd=None, force_surface=False):
         detail = (getattr(gate, "reason", "")
                   or "kill-switch(paused) — 편성 보류(gate-check 존중)") + _external_note()
         # 원장은 이월만(보류 경로 = 스폰 0 = 기록 0 — pause 가 래치를 지우면 안 된다)
-        _write_state(socket, state, detail, live,
-                     attempts=_attempts_carry(prev_obj, live))
+        # ★S9 E-R2: 기록은 락 안에서 읽고 쓴다 · 다른 ensure 가 쥐었으면 건너뛴다 · 보류는 알리지 않으니 announced 유지
+        with _singleflight(socket) as lock:
+            if lock.acquired:
+                prev_obj = _read_state_obj(socket)
+                _write_state(socket, state, detail, live, attempts=_attempts_carry(prev_obj, None),
+                             announced=_announced(prev_obj) or "")
         return state, detail
 
     # ② 싱글플라이트 락
@@ -1625,6 +1710,8 @@ def ensure(socket=None, cwd=None, force_surface=False):
         if not lock.acquired:
             _touch_state(socket, "inflight: 다른 편성 진행 중(싱글플라이트) — no-op")
             return "partial:inflight", "다른 편성 진행 중(싱글플라이트) — no-op"
+        prev_obj = _read_state_obj(socket)   # 전이 감지 + ★T9 시도 원장 carry-forward — ★S9 E-R2: 락 안에서 읽는다
+        prev = _announced(prev_obj)          # 배너 수명 신호는 '마지막으로 알린 판정'과 kind 가 다를 때만 표면화
 
         # ③ CLI 가용성(로그인셸 우산 프로브 — 이 ensure 에서 1회만 수행하고 이하 전 경로가 재사용)
         installed = _installed_clis()
@@ -1638,15 +1725,24 @@ def ensure(socket=None, cwd=None, force_surface=False):
         #    formation-complete 를 발행하지 않는다(pending-cli·partial 은 기존 kind 유지 = 기능1
         #    인앱 CLI 설치 온보딩 안내 보존).
         live_now = _live_roles(socket)
+        if live_now is None:   # ★S9 N1·N2(E-R1): 기동·시도·판정 알림 0
+            return _lane_down(socket, _attempts_carry(prev_obj, None), prev_obj.get("held"))
+        # 0156-DEADSHELL-2: the heartbeat runs in the base lane, gate_check asked the BASE daemon. A department that is paused itself
+        #   (`cys pause` there: somebody brings it back by hand) gets no start either; recorded like the pause above. A start that
+        #   somebody orders goes through: `cys-dept` marks its own calls, and boot_node, launch-agent and cys boot do not come here.
+        if _LANE_PAUSED.get(socket) and not os.environ.get("CYS_FORMATION_ORDERED"):
+            state, detail = "partial:paused", _gate_verdict(4).reason + _external_note()
+            _write_state(socket, state, detail, live_now, attempts=_attempts_carry(prev_obj, None), announced=_announced(prev_obj) or "")
+            return state, detail
         # ★T9 시도 원장 이월(생존 관측 리셋·수명 만료 회수) — 이하 전 경로가 이 원장을 기록한다.
-        attempts = _attempts_carry(prev_obj, live_now)
-        if live_now is not None and classify(installed=installed, live=live_now,
-                                             resource_ok=True) == "complete":
+        #   0156-DEADSHELL: one good tick is no proof - a seat that dies again and again would be started for ever.
+        attempts = {r: e for r, e in _attempts_carry(prev_obj, None).items()
+                    if r not in live_now or time.time() - e["last_at"] < FORMATION_PROVEN_S}
+        if classify(installed=installed, live=live_now, resource_ok=True) == "complete":
             state = "complete"
             detail = ("라이브 로스터 이미 완결(5역할 생존) — 신규 기동 0 · 자원 게이트 무관"
                       + _external_note())
-            _write_state(socket, state, detail, live_now, attempts=attempts)
-            _surface(socket, prev, state, force=force_surface)
+            _record_state(socket, prev, state, detail, live_now, force_surface, attempts=attempts)
             _onboard_notify(socket, state, detail)   # ⑧ 편성 결판 알림(무장된 새 팀만 · 대상·단계당 1회 · 락 안)
             return state, detail
 
@@ -1659,10 +1755,8 @@ def ensure(socket=None, cwd=None, force_surface=False):
             #   — 게이트가 실제로 hard 로 판정한 축(nodes 44/42 …)을 detail·피드에 적고, JSON 축약을
             #   상태파일 gate 키로 영속한다(종전엔 축이 어디에도 남지 않아 사후 진단 불능 · F-a 5).
             detail = _resource_detail(gate_obj) + _external_note()
-            _write_state(socket, state, detail, live, attempts=attempts,
-                         gate=_gate_compact(gate_obj))
-            _surface(socket, prev, state, force=force_surface,
-                     detail=_resource_feed_body(gate_obj))
+            _record_state(socket, prev, state, detail, live, force_surface, _resource_feed_body(gate_obj),
+                          attempts=attempts, gate=_gate_compact(gate_obj))
             _onboard_notify(socket, state, detail)   # ⑧ 편성 결판 알림(무장된 새 팀만 · 대상·단계당 1회 · 락 안)
             return state, detail
 
@@ -1671,8 +1765,7 @@ def ensure(socket=None, cwd=None, force_surface=False):
             live = live_now or set()   # ③′ 관측 재사용(cys list 중복 호출 0)
             state = classify(installed=installed, live=live, resource_ok=True)
             detail = "CLI 미설치 — 빈 셸 유지·편성 대기(설치 시 자동 완결)" + _external_note()
-            _write_state(socket, state, detail, live, attempts=attempts)
-            _surface(socket, prev, state, force=force_surface)
+            _record_state(socket, prev, state, detail, live, force_surface, attempts=attempts)
             _onboard_notify(socket, state, detail)   # ⑧ 편성 결판 알림(무장된 새 팀만 · 대상·단계당 1회 · 락 안)
             return state, detail
 
@@ -1689,6 +1782,7 @@ def ensure(socket=None, cwd=None, force_surface=False):
             # ★T9 시도 원장 게이트(P3-1) — **비생존 역할의 실스폰 시도**만 유계로 묶는다.
             #   생존 좌석(입양·already_up 멱등 경로)은 스폰이 아니므로 원장 무카운트·무게이트
             #   (원장이 입양·복구 경로를 갉아먹지 않게 — 리셋은 _attempts_carry 가 담당).
+            before = attempts.get(role)
             if live_now is None or role not in live_now:
                 verdict, why = _attempt_gate(attempts, role)
                 if verdict != "go":
@@ -1699,35 +1793,44 @@ def ensure(socket=None, cwd=None, force_surface=False):
                 _attempt_record(attempts, role)
             if role == "master":
                 ok, _d = _ensure_master_seat(socket, cwd)
+                if ok is None:   # ★S9 F5: 부서장 자리 재확인 모름 = 이 시도는 없었다 · 이 틱의 기동은 여기서 끝
+                    attempts.pop(role, None)
+                    attempts.update({role: before} if before else {})
+                    break
             else:
                 ok, _d = _boot_node(role, socket, cwd)
             if ok:
                 booted.add(role)
+            elif _d == HELD_LOGIN_FOLDER:
+                attempts.pop(role, None)   # A4578 S1 R1: a held seat is no spawn attempt (no cooldown, no held feed)
 
         # ⑦ 상태 판정·기록·표면화(라이브 재관측 우선)
         live = _live_roles(socket)
-        if live is None:
-            live = booted
+        if live is None:   # ★S9 F5(E-R3b 대체): 최종 로스터 모름 = lane-down · 기동 결과로 판정하지 않는다 · 실제 시도는 남긴다
+            return _lane_down(socket, attempts, prev_obj.get("held"))
         state = classify(installed=installed, live=live, resource_ok=True)
         detail = "편성 실행 — 기동=%s · 설치CLI=%s" % (
             ",".join(sorted(booted)) or "없음", ",".join(sorted(installed))) + _external_note()
         if held:
             detail += " · 시도원장 보류=%s" % ",".join(held)
-        _write_state(socket, state, detail, live, attempts=attempts, held=held)
         # ★주기 실행 스팸 차단(2026-07-26): 무조건 _feed_for_state 였던 자리를 _surface(전이 시에만
         # 표면화) 로 교체한다. 편성 ensure 가 스케줄 주기(10분)로 붙으면 매 틱마다 사용자에게 토스트가
         # 갔다. prev 는 ensure 진입부에서 읽은 직전 상태 — 동일 kind 면 _surface 계약대로 생략된다.
-        _surface(socket, prev, state, force=force_surface)
+        # 0156-S05: a changed held list is written only after its notice was taken; until then the file keeps the list last told.
+        tell = held and held != (prev_obj.get("held") or [])
+        _record_state(socket, prev, state, detail, live, force_surface, attempts=attempts,
+                      held=prev_obj.get("held") if tell else held)
         # ★A2(SURVEY B3 Q2-①): 소진/쿨다운 보류는 종전 stderr 1줄뿐이라 어디에도 남지 않았다 — 심박 명령
         #   꼬리는 dcfc728 이후 `|| rc=1 … exit $rc`(부서별 rc 누적)로 바뀌었지만 held 는 exit 0(failed 만
         #   1 · _cmd_ensure)이라 스케줄러가 stderr 를 버리는(schedule.error 는 비0 에서만) 사정은 지금도
         #   같다. 상태파일 held 키(위) + 보류 목록이 **직전 상태파일과 달라졌을 때만** feed 1건 — 같은
         #   보류가 유지되는 매 틱은 침묵(스팸 0) · 해소는 키 소멸로만 표기.
-        if held and held != (prev_obj.get("held") or []):
-            _feed(HELD_FEED_TITLE,
-                  "%s — 쿨다운/소진 원장에 따라 자동 재시도(소진 래치는 역할 생존 관측 또는 %.0fs 경과 시 "
-                  "리셋) · 상태파일 held 키 참조" % (", ".join(held), FORMATION_ATTEMPT_RESET_S),
-                  feed_kind_for_state(state))
+        if tell and _feed(HELD_FEED_TITLE,
+                          "%s — 쿨다운/소진 원장에 따라 자동 재시도(소진 래치는 역할 생존 관측 또는 %.0fs 경과 시 "
+                          "리셋) · 상태파일 held 키 참조" % (", ".join(held), FORMATION_ATTEMPT_RESET_S),
+                          feed_kind_for_state(state)) in (0, None):
+            _write_state(socket, state, detail, live, attempts=attempts, held=held,
+                         announced=_announced(_read_state_obj(socket)))
         _onboard_notify(socket, state, detail)   # ⑧ 편성 결판 알림(무장된 새 팀만 · 대상·단계당 1회 · 락 안)
         return state, detail
 
@@ -1772,6 +1875,10 @@ def _c03_pass():
         text = open(p, encoding="utf-8", errors="replace").read()
     except OSError:
         return False
+    import javis_preflight
+    decision = javis_preflight.rules_check()
+    if decision.get("state") in ("approved", "differs", "unreadable", "silent"):
+        return decision["state"] == "approved"
     # 표준 핀 대표 마커(preflight CONTENT_PINS 부분집합 — 존재로 C03 취지 확인).
     return ("javis_preflight" in text) and ("4종 의무 노드" in text) and ("master" in text)
 
@@ -2117,7 +2224,7 @@ def _cmd_ensure(argv):
             if _onboard_wait_pending(socket, state):
                 sys.stdout.flush()
                 sys.stderr.write("[formation] 부서장 자리 비어 각성 지시 보류 — 앉을 때까지 지켜본다(유계)\n")
-                sys.stderr.write("[formation] 지켜보기 종료: %s\n" % _onboard_watch(socket, state))
+                sys.stderr.write("[formation] 지켜보기 종료: %s\n" % _onboard_watch(socket, state, cwd))
         except Exception as e:  # noqa: BLE001 — 지켜보기 실패는 심박이 이어받는다
             sys.stderr.write("[formation] 지켜보기 예외(무시 · 심박이 이어받음): %s\n" % e)
     # complete=0 / partial·pending=0(부트 무해·비블록) / failed=1(graceful 비0)

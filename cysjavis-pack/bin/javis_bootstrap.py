@@ -1338,7 +1338,7 @@ class _Log:
                 STEP.DEPT_FB_MASTER: "부서는 생성됐지만 부서장 기동 실패 — 그 부서 pane에서 claude 실행 후 '너는 마스터다' 선언(훅 자동 부트) 또는 부서 pane 안에서 cys launch-agent --role master --agent claude 로 재시도하세요.",
                 STEP.BOOT: "팀(CSO·워커·리뷰어) 기동 실패 — claude CLI 설치를 확인하세요.",
                 STEP.CHECK: "팀 노드가 제 시간에 안 떴습니다 — cys list로 확인하고 필요시 재선언하세요.",
-                STEP.PING: "cysd 데몬에 응답이 없습니다 — cys list로 데몬 상태를 확인하세요(자동 기동 대기 중일 수 있음).",
+                STEP.PING: "cysd 데몬에 응답이 없습니다 — cys daemon start 로 데몬을 기동하세요(이미 응답하는 데몬은 그대로 둡니다).",
                 STEP.CLAIM_ROLE_CONTEXT: "역할 등록 왕복이 세션 컨텍스트 오류로 실패했습니다 — "
                                        "이 세션이 cys pane 안인지(CYS_SURFACE_ID)와 데몬 응답을 확인하세요"
                                        "(‘남이 master’라는 뜻이 아닙니다).",

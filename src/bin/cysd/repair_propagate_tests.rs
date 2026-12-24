@@ -76,7 +76,7 @@ impl Rig {
             claim: &cys::repair::grant::try_claim_autonomous_start,
             prompts: &self.prompts,
             // batch 7 (T4e · RULINGS HP2): the product's pause — not in force in this rig
-            product_pause: &|| false,
+            product_pause: &|| None,
         }
     }
     fn call(&self, now: f64, who: &Caller, sub: &str, p: Value) -> Result<Value, VerbError> {

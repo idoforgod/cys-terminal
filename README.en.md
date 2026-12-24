@@ -87,7 +87,7 @@ pack automatically.
 - Use `cys` from an external terminal (macOS): one click on **"셸에 cys 설치"** (Install cys
   into the shell) in the Control Center header — recommended, one admin prompt, and the same
   button uninstalls it — or the manual symlink fallback. See
-  [docs/INSTALL.md](docs/INSTALL.md) §B. The Windows installer does not register PATH.
+  [docs/INSTALL.md](docs/INSTALL.md) §B. The Windows installer adds the cys folder at the end of your account's PATH.
 
 Install/uninstall details: [docs/INSTALL.md](docs/INSTALL.md). Full usage:
 [User Manual](USER-MANUAL.md).
@@ -446,7 +446,7 @@ node's self-approval. Repeated-risk commands are passed by signing once with
 | `↻` | Pack (OS) | **Zero-downtime** — minisign verify → atomic transaction → live-node re-injection. No restart; sessions and daemon survive |
 
 Checked quietly at startup and every 6 hours. If a "disk has the new version, process is
-the old daemon" skew remains after reinstall, it resolves via a badge-click handover or
+the old daemon" skew remains after reinstall, it resolves via the top bar's [↻ 재시작] (restart) button (the badge itself opens the task list) or
 idle auto-handover (when there are 0 live sessions — lossless). Diagnose/repair with
 `cys doctor [--fix]`; self-diagnose the installed build's code-signing seal with
 `cys doctor app-seal`.

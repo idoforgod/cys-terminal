@@ -572,7 +572,7 @@ describe("main.ts 배선 — 기동 pull(bundle_integrity 바로 뒤 · fire-and
     expect(/^,\s*"설치",/.test(b.slice(e).trimStart())).toBe(true);
     // 설치를 막지 않는다 — 확인(사용자 선택)이 유일한 관문이다
     expect(b.includes("if (!ok) return;")).toBe(true);
-    expect(b.includes('await invoke("install_update", { force: true });')).toBe(true);
+    expect(b.includes('await askOverListedSeats((listedOk) => invoke("install_update", { force: true, listedOk }));')).toBe(true);
   });
 
   it("★R1F-UA: 확인 실행 노브 조회 — 스마트 앱 컨트롤이 켜짐일 때만 · 같은 상한(T_SAC) · 실패·시간 초과는 켜짐(true)으로 접힌다 · 결과는 sacPreflightText 의 둘째 인자로 간다 · 확인 창보다 앞이다", () => {
@@ -834,6 +834,11 @@ describe("main.ts 실행 — promptBinaryPatch 의 설치 전 고지를 대역 �
     modalDeferred?: boolean;
     installDeferred?: boolean;
     modalThrows?: boolean;
+    /** 0156-WIN5: what the save check gives (left out = everybody saved; an Error = no result), and the answer to its window. */
+    saved?: unknown;
+    anyway?: boolean;
+    /** 0156-WIN5: the errors of the first status questions, one each; after them the base answers. */
+    statusErrors?: string[];
   };
   /** ★R2F-UI(A3 m4): 이미 진행 중일 때 다시 눌렀을 때의 안내 — toast(등급, 제목, 본문) 호출 인자(티켓 문안 그대로). */
   const BUSY_TOAST = ["watchdog", "패치 설치 진행 중", "받는 중입니다 — 끝난 뒤 다시 시도하세요"];
@@ -842,6 +847,9 @@ describe("main.ts 실행 — promptBinaryPatch 의 설치 전 고지를 대역 �
     const modal: unknown[][] = [];
     const invokes: unknown[][] = [];
     const toasts: unknown[][] = [];
+    // 0156-WIN5: the save check before the install has a record of its own, `trace`: every call in its order. The records of the older tests stay as they were.
+    const trace: unknown[][] = [];
+    const saveCheck = (cmd: unknown): boolean => cmd === "daemon_status" || cmd === "drain_verify";
     const dismissed: string[] = [];
     const caps: number[] = [];
     const stickies: unknown[][] = [];
@@ -867,6 +875,12 @@ describe("main.ts 실행 — promptBinaryPatch 의 설치 전 고지를 대역 �
       IS_WINDOWS: !!o.isWindows,
       promptBinaryPatchBusy: false,
       invoke: (cmd: string, args?: unknown): Promise<unknown> => {
+        trace.push([cmd, args]);
+        if (cmd === "daemon_status") {
+          const e = o.statusErrors?.[trace.filter((t) => t[0] === cmd).length - 1];
+          return e === undefined ? Promise.resolve({ socket_path: "/x/base.sock" }) : Promise.reject(e);
+        }
+        if (cmd === "drain_verify") return o.saved instanceof Error ? Promise.reject(o.saved) : Promise.resolve(o.saved ?? { all_saved: true });
         invokes.push([cmd, args]);
         if (cmd === "smart_app_control") {
           if (o.sacHangs) return never(); // 영영 안 끝나는 조회
@@ -886,26 +900,31 @@ describe("main.ts 실행 — promptBinaryPatch 의 설치 전 고지를 대역 �
       },
       // rpcT 대역: 상한 값을 기록하고, 영영 안 끝나는 조회는 상한이 지난 것으로 보고 즉시 거부한다(진짜 rpcT 와 같은 계약).
       rpcT: (p: Promise<unknown>, ms: number): Promise<unknown> => {
-        caps.push(ms);
+        if (!saveCheck(trace[trace.length - 1]?.[0])) caps.push(ms);
         return hung.has(p) ? Promise.reject(new Error("rpc timeout")) : p;
       },
       T_SAC: 4242,
       sacPreflightText,
       confirmModal: (...a: unknown[]): Promise<boolean> => {
         modal.push(a);
+        if (a[0] === "일부 노드 저장 미확인" || a[0] === "저장 확인 안 됨") return Promise.resolve(o.anyway === true);
         if (o.modalThrows) return Promise.reject(new Error("modal boom"));
         if (o.modalDeferred) return new Promise<boolean>((res) => (gates.modal = res));
         return Promise.resolve(o.ok !== false);
       },
       dismissToast: (id: string): void => {
-        dismissed.push(id);
+        if (id === "upd-save") trace.push(["note gone"]);
+        else dismissed.push(id);
       },
+      T_STATUS: 10_000,
+      drainVerifyReportText: (r: unknown): string => `REPORT ${JSON.stringify(r)}`,
       toast: (...a: unknown[]): void => {
         toasts.push(a);
       },
       // ★WU: 설치 실패 catch 가 쓰는 자유 변수들(실제 모듈의 함수·상수 그대로 + 지속 토스트 기록 + 현재 버전)
       stickyToast: (...a: unknown[]): void => {
-        stickies.push(a);
+        if (a[0] === "upd-save") trace.push(["note"]);
+        else stickies.push(a);
       },
       updAppVersion: "0.14.42",
       installerLaunchFailure,
@@ -915,14 +934,20 @@ describe("main.ts 실행 — promptBinaryPatch 의 설치 전 고지를 대역 �
     const strip: [string, string] = ["let sacNote: string | null = null;", "let sacNote = null;"];
     expect({ 걷을_표기: strip[0], 존재: js.includes(strip[0]) }).toEqual({ 걷을_표기: strip[0], 존재: true });
     js = js.replace(strip[0], strip[1]);
+    js = js.replace(/ as (DrainVerifyReport|\{ socket_path: string \})/g, ""); // 0156-WIN5: the types of the save check
     // ★R2F-UI(A3 m4): 이미 진행 중일 때 부르는 안내 함수도 **실제 본문**을 같은 범위에 연다(대역이 아니다 — toast 는 아래 deps 의 기록기다)
     let busyFn = fnBodyOf("notifyBinaryPatchBusy") + "\n}";
     const busyType = "function notifyBinaryPatchBusy(): void {";
     expect({ 걷을_표기: busyType, 존재: busyFn.includes(busyType) }).toEqual({ 걷을_표기: busyType, 존재: true });
     busyFn = busyFn.replace(busyType, "function notifyBinaryPatchBusy() {");
-    js = `${busyFn}\n${js}`;
+    // A5834 u3: the install asks through askOverListedSeats - its REAL body opens in the same scope, its typed head stripped like the one above
+    let askFn = fnBodyOf("askOverListedSeats") + "\n}";
+    const askType = "async function askOverListedSeats(call: (listedOk: boolean) => Promise<unknown>): Promise<unknown> {";
+    expect({ 걷을_표기: askType, 존재: askFn.includes(askType) }).toEqual({ 걷을_표기: askType, 존재: true });
+    askFn = askFn.replace(askType, "async function askOverListedSeats(call) {");
+    js = `${askFn}\n${busyFn}\n${js}`;
     const fn = new Function("deps", `with (deps) {\n${js}\nreturn promptBinaryPatch;\n}`)(deps) as () => Promise<void>;
-    return { fn, deps, calls, modal, invokes, toasts, dismissed, caps, stickies, gates };
+    return { fn, deps, calls, modal, invokes, toasts, dismissed, caps, stickies, gates, trace };
   }
   async function runPrompt(o: Opts) {
     const h = makePrompt(o);
@@ -940,7 +965,7 @@ describe("main.ts 실행 — promptBinaryPatch 의 설치 전 고지를 대역 �
     expect(r.invokes[0]).toEqual(["smart_app_control", undefined]);
     expect(r.invokes[1]).toEqual(["update_checked_launch_enabled", undefined]);
     // 이어서 설치는 사용자가 확인했으므로 그대로 진행된다(문단이 설치를 막지 않는다)
-    expect(r.invokes[2]).toEqual(["install_update", { force: true }]);
+    expect(r.invokes[2]).toEqual(["install_update", { force: true, listedOk: false }]);
     expect(r.invokes.length).toBe(3);
   });
 
@@ -962,7 +987,7 @@ describe("main.ts 실행 — promptBinaryPatch 의 설치 전 고지를 대역 �
       expect(r.modal[0]?.[1]).toBe(BASE_BODY("0.14.43"));
       expect(r.caps).toEqual([4242]); // 상한(rpcT) 아래에서 불렀다 — 실패한 조회 뒤에는 노브를 묻지 않는다
       expect(cmds(r)).toEqual(["smart_app_control", "install_update"]);
-      expect(r.invokes[r.invokes.length - 1]).toEqual(["install_update", { force: true }]); // 사용자가 확인하면 설치는 진행
+      expect(r.invokes[r.invokes.length - 1]).toEqual(["install_update", { force: true, listedOk: false }]); // 사용자가 확인하면 설치는 진행
     }
   });
 
@@ -981,7 +1006,7 @@ describe("main.ts 실행 — promptBinaryPatch 의 설치 전 고지를 대역 �
       expect(r.modal.length).toBe(1);
       expect(r.modal[0]?.[1]).toBe(BASE_BODY("0.14.43") + "\n\n" + SAC_PREFLIGHT);
       expect(r.caps).toEqual([4242, 4242]); // 둘 다 같은 상한 아래에서 불렀다
-      expect(r.invokes[r.invokes.length - 1]).toEqual(["install_update", { force: true }]);
+      expect(r.invokes[r.invokes.length - 1]).toEqual(["install_update", { force: true, listedOk: false }]);
     }
     // 스마트 앱 컨트롤 조회가 먼저다 — 켜짐이어야 노브를 묻는다(순서)
     expect(cmds(off)).toEqual(["smart_app_control", "update_checked_launch_enabled", "install_update"]);
@@ -1028,6 +1053,71 @@ describe("main.ts 실행 — promptBinaryPatch 의 설치 전 고지를 대역 �
     expect(r.dismissed).toEqual(["upd-bin"]);
     expect(r.toasts).toEqual([["health", "패치 설치 실패", "install boom"]]);
     expect(r.stickies).toEqual([]); // 종전 오류에는 지속 알림이 없다(WU 는 그 꼴일 때만)
+  });
+
+  it("0156-WIN5 S1b: 맥 업데이트는 받기 전에 본부 좌석의 저장을 확인하고, 저장되지 않은 좌석이 있으면 재시작 버튼과 같은 창으로 묻는다", async () => {
+    const names = (r: { trace: unknown[][] }): unknown[] => r.trace.map((t) => t[0]);
+    const check = ["smart_app_control", "note", "daemon_status", "drain_verify", "note gone"];
+    const saved = await runPrompt({ sac: "off" });
+    expect(names(saved)).toEqual([...check, "install_update"]);
+    expect(saved.trace[3]).toEqual(["drain_verify", { timeout: 20, socket: "/x/base.sock" }]); // the base only: no other daemon ends here
+    expect(saved.modal.length).toBe(1);
+    const lost = { all_saved: false, nodes: [{ role: "master", outcome: "delivery_failed" }] };
+    for (const [why, given, window] of [
+      ["a seat did not save", lost, ["일부 노드 저장 미확인", `REPORT ${JSON.stringify(lost)}`, "그래도 재시작"]],
+      ["the check gave no result", new Error("verify_failed: exit=Some(3)"), ["저장 확인 안 됨", "저장 여부를 확인하지 못했습니다. 그래도 다시 시작할까요?", "그래도 다시 시작"]],
+    ] as [string, unknown, string[]][]) {
+      const no = await runPrompt({ sac: "off", saved: given, anyway: false });
+      expect({ why, calls: names(no), window: no.modal[1], toasts: no.toasts }).toEqual({ why, calls: check, window, toasts: [] }); // nothing installed, nothing ended
+      expect(no.deps.promptBinaryPatchBusy).toBe(false);
+      const yes = await runPrompt({ sac: "off", saved: given, anyway: true });
+      expect({ why, calls: names(yes) }).toEqual({ why, calls: [...check, "install_update"] });
+    }
+  });
+
+  it("0156-WIN5 1b: 방금 답한 본부에 저장 확인 때 연결이 안 되면 '저장됨'이 아니라 '모름'이다 — 묻는다", async () => {
+    const calls = ["smart_app_control", "note", "daemon_status", "drain_verify", "note gone"];
+    // what `cys drain --verify --here` gives for a base it could not connect to: nothing asked, yet all_saved
+    const gone = { all_saved: true, total: 0, nodes: [], unreachable: [{ dept: "main", department: "본부 · CEO", kind: "down" }] };
+    const question = ["저장 확인 안 됨", "저장 여부를 확인하지 못했습니다. 그래도 다시 시작할까요?", "그래도 다시 시작"];
+    const no = await runPrompt({ sac: "off", saved: gone, anyway: false });
+    expect({ calls: no.trace.map((t) => t[0]), window: no.modal[1] }).toEqual({ calls, window: question });
+    const yes = await runPrompt({ sac: "off", saved: gone, anyway: true });
+    expect({ calls: yes.trace.map((t) => t[0]), windows: yes.modal.length }).toEqual({ calls: [...calls, "install_update"], windows: 2 });
+  });
+
+  it("0156-WIN5 1b: 본부가 아예 꺼진 맥은 저장할 좌석이 없으니 묻지 않고 업데이트한다 · 한 번만 거절한 본부에는 묻는다", async () => {
+    const refused = "cannot connect to cysd at /x/base.sock: Connection refused (os error 61)";
+    expect(read("../../src-tauri/src/main.rs")).toContain('format!("cannot connect to cysd at {}: {e}", socket.display())'); // the app's own words
+    const off = await runPrompt({ sac: "off", statusErrors: [refused, refused], anyway: false });
+    expect({ calls: off.trace.map((t) => t[0]), windows: off.modal.length }).toEqual({ calls: ["smart_app_control", "note", "daemon_status", "daemon_status", "note gone", "install_update"], windows: 1 });
+    const lost = { all_saved: false, nodes: [{ role: "master", outcome: "delivery_failed" }] };
+    const back = await runPrompt({ sac: "off", statusErrors: [refused], saved: lost, anyway: false });
+    expect({ calls: back.trace.map((t) => t[0]), window: back.modal[1]?.[0] }).toEqual({ calls: ["smart_app_control", "note", "daemon_status", "daemon_status", "drain_verify", "note gone"], window: "일부 노드 저장 미확인" });
+  });
+
+  it("0156-WIN5 1b CONTROL: 늦거나 끊긴 본부는 꺼진 본부가 아니다 — 묻는다 · 답이 없던 본부는 이름을 적은 창이다", async () => {
+    for (const e of ["Error: rpc timeout", "connection closed"]) {
+      const r = await runPrompt({ sac: "off", statusErrors: [e], anyway: false });
+      expect({ e, calls: r.trace.map((t) => t[0]), window: r.modal[1]?.[0] }).toEqual({ e, calls: ["smart_app_control", "note", "daemon_status", "note gone"], window: "저장 확인 안 됨" });
+    }
+    const mute = { all_saved: false, total: 0, nodes: [], unreachable: [{ dept: "main", kind: "unresponsive" }] };
+    expect((await runPrompt({ sac: "off", saved: mute, anyway: false })).modal[1]?.[0]).toBe("일부 노드 저장 미확인");
+  });
+
+  it("0156-WIN5 S1b CONTROL: 윈도우와 첫 창의 취소에서는 저장을 묻지 않는다", async () => {
+    expect((await runPrompt({ sac: "off", isWindows: true })).trace.map((t) => t[0])).toEqual(["smart_app_control", "install_update"]);
+    expect((await runPrompt({ sac: "off", ok: false })).trace.map((t) => t[0])).toEqual(["smart_app_control"]);
+  });
+
+  it("0156-WIN5 S1b: 설치는 되었고 다시 시작만 멈췄으면 '실패'라고 하지 않는다 — 할 일을 적은 지속 알림 하나", async () => {
+    const r = await runPrompt({ sac: "off", installError: "installed_not_restarted:새 판은 설치되었습니다. 앱을 직접 끄고 다시 켜시면 새 판이 열립니다." });
+    expect(r.toasts).toEqual([]);
+    expect(r.dismissed).toEqual(["upd-bin"]);
+    expect(r.stickies.length).toBe(1);
+    const shown = r.stickies[0].join(" | ");
+    expect(shown).toContain("새 판은 설치되었습니다");
+    expect(shown.includes("실패") || shown.includes("installed_not_restarted")).toBe(false);
   });
 
   // ── ★R1F-UA(S3 note 8): 다시 누름 방지 — 조회를 기다리는 동안 다시 눌려도 확인 창이 두 번 뜨지 않는다 ──
@@ -1090,7 +1180,7 @@ describe("main.ts 실행 — promptBinaryPatch 의 설치 전 고지를 대역 �
     expect(grade("notifyBinaryPatchBusy")).toBe(grade("notifyTeamFlowBusy"));
     const b = fnBodyOf("notifyBinaryPatchBusy");
     for (const bad of ["stickyToast", "osBanner", "invoke(", "confirmModal", "promptBinaryPatchBusy"]) expect({ 낱말: bad, 있음: b.includes(bad) }).toEqual({ 낱말: bad, 있음: false });
-    expect(count(mainCode, "notifyBinaryPatchBusy()")).toBe(2); // 호출 1(promptBinaryPatch 머리) + 정의 1
+    expect(count(mainCode, "notifyBinaryPatchBusy()")).toBe(3); // 호출 2(promptBinaryPatch 머리 · A4578 S7 restartOneDept 머리: 업데이트 중에는 부서 하나도 다시 시작하지 않는다 — ORDER-S7-702-697.md 7) + 정의 1
   });
 
   it("★표식은 어떤 갈래로 끝나도 내려간다 — 거절 · 데몬 차단 · 본체 없음 · 설치 거부 · 4551 차단 · 설치 성공 · 확인 창 예외 — 이어서 다시 부르면 열린다", async () => {
@@ -1414,7 +1504,7 @@ describe("main.ts 배선(WU) — promptBinaryPatch 의 catch 한 곳", () => {
   });
 
   it("★catch: 진행 토스트를 내린 뒤 → 사람 말 문구가 있으면 지속 알림(같은 자리) · 없으면 종전 토스트 — 이 순서·이 인자", () => {
-    expect(catchAt).toBeGreaterThan(body.indexOf('await invoke("install_update", { force: true });'));
+    expect(catchAt).toBeGreaterThan(body.indexOf('await askOverListedSeats((listedOk) => invoke("install_update", { force: true, listedOk }));'));
     const c = body.slice(catchAt);
     const dismiss = c.indexOf('dismissToast("upd-bin");');
     const call = c.indexOf("installerLaunchFailure(String(e), updAppVersion, v)");

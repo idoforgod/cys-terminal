@@ -22,6 +22,11 @@ on:
 env:
   SRC_REPO: idoforgod/cys-terminal
 
+concurrency:
+  group: release-write-lock
+  queue: max
+  cancel-in-progress: false
+
 jobs:
   pack-only:
     runs-on: ubuntu-latest
@@ -117,7 +122,8 @@ jobs:
       #   계약이므로 release.yml PACK_MIN_BINARY 와 같은 커밋에서 함께 올린다.
       # ★0.15.3 상향(2026-12-04 · 헤드 판정 RG1-FIX2 · AE3 그대로): 이 판은 본체 병합과 팩 파이썬을 함께 바꿨다(hook-space) — 0.15.2 본체가 0.15.3 팩을 팩 경로로 받는 미시험 조합을 막는다. 이 레인의 다음 팩-only 발행은 v0.15.3 본체 태그 뒤에만 가능하다.
       # ★0.15.4 상향(2026-12-06 · 헤드 판정 RULING-ITEMS-3-5 · AE3 그대로): 0.15.4 는 새 CLI 표면 `cys owner-need open|list|close` 를 더한다(앱 제품 항목 3 — 대표가 오너의 결정을 기다리는 기록 · 데몬이 잠그는 새 feed 종류 owner-need). 이 판의 팩(지침·앱의 읽기)이 그 명령을 가리키는데 0.15.3 본체에는 없다 — 실측(2026-12-06 · 설치본 `cys 0.15.3`): `cys owner-need --help` 는 "unrecognized subcommand 'owner-need'". 그래서 0.15.4 미만 본체는 0.15.4 이상의 팩을 팩 경로로 받지 못하게 한다(docs/RELEASE.md §0-A 기능 의존 하한). ⚠ 아래 하한 검증기는 태그 `v$MIN_BINARY` 소스를 빌드하므로 이 레인의 다음 팩-only 발행은 v0.15.4 본체 태그 뒤에만 가능하다. 두 값 동일 계약이므로 release.yml PACK_MIN_BINARY 와 같은 커밋에서 함께 올린다.
-      PACK_MIN_BINARY_OVERRIDE: '0.15.4'
+      # ★0.15.6 상향(2026-12-22 · 헤드 판정 731 · AE3 그대로): 0.15.6 은 0.15.5 본체에 없는 명령 11개를 더한다(`connector` · `lane-intent` · `path-repair` · `refusals` · `restore-check` · `reviewed-result` · `rules` · `script-gate` · `seat-fence` · `seat-fence-hook` · `seat-fence-news`). 팩이 그것을 부른다. 특히 cysjavis-pack/hooks/role-capability-gate.sh 는 연결 도구마다 `cys connector gate` 에 묻고 답이 없으면 막는다 — 0.15.4·0.15.5 본체에 0.15.6 팩만 깔리면 연결 도구가 모두 막힌다. 실측(2026-12-22 · 설치본 `cys 0.15.5`): 12개 모두 "unrecognized subcommand"(rc 2). 그래서 0.15.6 미만 본체는 0.15.6 이상의 팩을 반영하지 못하게 한다. 이 레인의 다음 팩-only 발행은 v0.15.6 본체 태그 뒤에만 가능하다. release.yml PACK_MIN_BINARY 와 같은 커밋에서 함께 올린다(두 값 동일 계약).
+      PACK_MIN_BINARY_OVERRIDE: '0.15.6'
     steps:
       - uses: actions/checkout@v4
 
@@ -370,7 +376,7 @@ jobs:
                    test_dept_create_progress \
                    test_capgate_surrogate_deny test_hud_bridge_0144_bootjs \
                    test_evalbox test_step_odds test_brief_lint_materials test_inject_budget test_smart_work_skill \
-                   test_javis_taskgraph test_mgrloop test_javis_review_send test_restore_card test_overseer test_context_invariants test_open_orders test_u2_owner_orders test_javis_home test_safeio_s1_restore test_safeio_s1_taskgraph \
+                   test_javis_taskgraph test_mgrloop test_javis_review_send test_restore_card test_overseer test_overseer_r36 test_context_invariants test_open_orders test_u2_owner_orders test_javis_home test_safeio_s1_restore test_safeio_s1_taskgraph \
                    test_rules_13b_placed test_rules_13c_hooks test_rules_13c_pins test_rules_13c_release test_inject_context_size test_mission_harness_filter \
                    test_hud_bridge_0144_specimen test_hud_bridge_0144_unit test_intake_exit_contract test_mission_anomaly_emit test_resource_gate_bg_class test_computer_use_audit; do
             f="cysjavis-pack/bin/tests/$t.py"

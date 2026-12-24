@@ -288,6 +288,7 @@ codesign --force --options runtime --timestamp --entitlements "$ENT" --sign "$AP
 # ★동봉 Mach-O 포함 앱 전체 서명 무결성 검증 (공증 제출 전) — dedup 심볼릭링크 포함 sealed resource 검증.
 # --deep는 *검증 전용*으로만 사용(D-4 규칙 유지 — 서명은 inside-out 개별, 검증은 --deep 허용). 실측: 링크 트리 통과.
 echo "== 동봉 서명 검증: codesign --verify --deep --strict (제출 전) =="
+bash scripts/tests/nested-app-seal.sh
 if codesign --verify --deep --strict --verbose=4 "$APP" 2>&1; then
   echo "  ✓ codesign --verify --deep --strict 통과 (dedup 링크 포함 중첩 서명 무결)"
 else
@@ -319,7 +320,8 @@ rm -f "$APPZIP"
 #  크기는 클라이언트 tauri 동작에 좌우될 수 있음. 신규 설치 경로인 DMG는 확실히 축소된다.)
 if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
   echo "== 업데이터 tar.gz 재생성(dedup 반영) + 재서명 =="
-  ( cd "$(dirname "$APP")" && tar czf cys.app.tar.gz cys.app )
+  ( cd "$(dirname "$APP")" && COPYFILE_DISABLE=1 tar --format=ustar -czf cys.app.tar.gz cys.app )
+  bash scripts/check-mac-updater.sh "$APP.tar.gz"
   "$GATE_PY" scripts/check_macho_arch.py --target "$TARGET" --quiet "${GATE_REQ[@]}" "$APP.tar.gz"   # T11 · 올리는 바이트 그대로(한 번의 스트리밍 읽기 · CA1)
   bun x "@tauri-apps/cli@${TAURI_CLI_VERSION}" signer sign --private-key "$TAURI_SIGNING_PRIVATE_KEY" --password "" "$APP.tar.gz"
 fi

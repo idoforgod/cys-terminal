@@ -1588,6 +1588,78 @@ def t_atk_second_scrub_failclosed_no_advance():   # A5-R05
               R.surfaced_seqs("T1", "w2") == set())
 
 
+# ── 태스크 저장소의 루트는 하나다 — 어느 폴더에서 불러도 같은 자리(쓰는 쪽 = 읽는 쪽) ──
+def _seat(home, cwd, code_or_argv, **env):
+    """좌석 하나의 호출: 임시 홈, 주어진 폴더에서, JAVIS_ROOT·팩 변수는 준 것만."""
+    import subprocess
+    e = {k: v for k, v in os.environ.items()
+         if k not in ("JAVIS_ROOT", "CYS_PACK_DIR", "JAVIS_PACK_DIR", "AITERM_PACK_DIR", "AITERM_JARVIS_DIR")}
+    e.update(HOME=home, USERPROFILE=home, CYS_NO_AUTOSTART="1", CYS_RADIO_DISABLE_CYS="1", PYTHONIOENCODING="utf-8", **env)
+    if isinstance(code_or_argv, str):
+        argv = ["-c", "import sys; sys.path.append(%r); %s" % (_BIN, code_or_argv)]
+    else:
+        argv = [os.path.join(_BIN, "javis_task.py")] + code_or_argv
+    return subprocess.run([sys.executable, "-I", "-B"] + argv, cwd=cwd, env=e, stdin=subprocess.DEVNULL,
+                          capture_output=True, text=True, encoding="utf-8", timeout=60)
+
+
+class _Home(object):
+    def __enter__(self):
+        self.home = os.path.realpath(tempfile.mkdtemp(prefix="one-root-"))
+        self.a, self.b = (os.path.join(self.home, d) for d in ("folder-a", "folder-b"))
+        self.dept = os.path.join(self.home, ".cys", "pack-dept-dept-9")
+        for d in (self.a, self.b, self.dept):
+            os.makedirs(d)
+        return self
+
+    def __exit__(self, *exc):
+        shutil.rmtree(self.home, ignore_errors=True)
+
+
+def t_one_root_for_every_folder():
+    for tag, where, env_of in (("base", lambda h: h.home, lambda h: {}),
+                               ("department", lambda h: h.dept, lambda h: {"CYS_PACK_DIR": h.dept}),
+                               ("relative JAVIS_ROOT", lambda h: os.path.join(h.home, "ws"), lambda h: {"JAVIS_ROOT": "ws"})):
+        with _Home() as h:
+            want, env = where(h), env_of(h)
+            r = _seat(h.home, h.a, ["create", "one", "--id", "T-ONE"], **env)
+            check("one root, %s: create works" % tag, r.returncode == 0, r.stdout + r.stderr)
+            r = _seat(h.home, h.b, ["list"], **env)
+            check("one root, %s: the task is seen from another folder" % tag, "T-ONE" in r.stdout, r.stdout + r.stderr)
+            check("one root, %s: the record lies under %s" % (tag, os.path.basename(want)),
+                  os.path.isfile(os.path.join(want, "_round", "tasks", "T-ONE.json")))
+            check("one root, %s: no store is made in the folder of the call" % tag,
+                  not os.path.exists(os.path.join(h.a, "_round")) and not os.path.exists(os.path.join(h.b, "_round"))
+                  and not os.path.exists(os.path.join(h.a, "ws")))
+            r = _seat(h.home, h.b, "import javis_completion_guard as G, javis_radio as R, javis_approval_queue as Q; "
+                                   "print(G.TASKS_DIR); print(G.BUDGET_DIR); print(R.ROOT()); print(Q.TASKS_DIR)", **env)
+            tasks = os.path.join(want, "_round", "tasks")
+            check("one root, %s: guard, radio and approval queue read where the task is written" % tag,
+                  r.stdout.splitlines() == [tasks, os.path.join(want, "_round", "verify-budget"), want, tasks],
+                  r.stdout + r.stderr)
+            r = _seat(h.home, h.b, "import javis_hud_bridge as H; print(H.TASKS_DIR)", **env)
+            check("one root, %s: the task board shows what the seats write" % tag, r.stdout.strip() == tasks, r.stdout + r.stderr)
+            r = _seat(h.home, h.b, "import types, javis_preflight as P; rows = []; "
+                                   "P.Preflight.c75_verify_spec_rescan(types.SimpleNamespace(skipped=lambda c: False, "
+                                   "add=lambda *a: rows.append(a))); print(rows[0][1] == P.SKIP)", **env)
+            check("one root, %s: preflight looks at the same tasks" % tag, r.stdout.strip() == "False", r.stdout + r.stderr)
+
+
+def t_an_old_store_is_named_with_the_way_back():
+    with _Home() as h:
+        r = _seat(h.home, h.a, ["create", "old", "--id", "T-OLD"], JAVIS_ROOT=h.a)
+        check("old store made", r.returncode == 0 and os.path.isdir(os.path.join(h.a, "_round", "tasks")), r.stderr)
+        r = _seat(h.home, h.a, ["list"])
+        check("old store: not read silently, both places and the way back are named",
+              "T-OLD" not in r.stdout and os.path.join(h.home, "_round", "tasks") in r.stderr
+              and os.path.join(h.a, "_round", "tasks") in r.stderr and "JAVIS_ROOT=" + h.a in r.stderr, r.stdout + r.stderr)
+        r = _seat(h.home, h.b, ["list"], JAVIS_ROOT=h.a)
+        check("old store: the way back works and says nothing", "T-OLD" in r.stdout and "WARNING" not in r.stderr,
+              r.stdout + r.stderr)
+        r = _seat(h.home, h.b, ["list"])
+        check("a folder without a store: no line", "WARNING" not in r.stderr, r.stderr)
+
+
 def main():
     tests = [v for k, v in sorted(globals().items()) if k.startswith("t_") and callable(v)]
     for t in tests:

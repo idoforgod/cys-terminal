@@ -544,11 +544,11 @@
    ]
   },
   {
-   "call": "open(p, encoding=\"utf-8\", errors=\"replace\")",
+   "call": "open(os.path.join(root, \"directives\", name + \".md\"), encoding=\"utf-8\", errors=\"replace\")",
    "file": "cysjavis-pack/bin/javis_orchestra.py",
    "func": "extract_worker_rules",
    "n": 1,
-   "reason": "UNSAFE/minor: open(p, encoding=\"utf-8\", errors=\"replace\") in extract_worker_rules (L1638, L2497, L2564) - the size read is not bounded.",
+   "reason": "UNSAFE/minor: open(os.path.join(root, \"directives\", name + \".md\"), encoding=\"utf-8\", errors=\"replace\") in extract_worker_rules (L1699, L1329, L2632, L2702, L3769) - the size read is not bounded.",
    "seen": [
     "s1-taskgraph L1638"
    ]
@@ -694,6 +694,16 @@
    ]
   },
   {
+   "call": "open(apath, \"rb\")",
+   "file": "cysjavis-pack/bin/javis_restore_card.py",
+   "func": "_archive_dropped",
+   "n": 1,
+   "reason": "UNSAFE/minor: open(apath, \"rb\") in _archive_dropped - the read-back of the history archive file the legacy write (_legacy_card_write) just made under a new random name; reached only where javis_safe_io is unsupported on the platform. A FIFO or non-regular file at that name can block or feed the call. 0.15.6 repair carry (history archive).",
+   "seen": [
+    "0.15.6 repair carry L530"
+   ]
+  },
+  {
    "call": "os.open(os.path.dirname(os.path.abspath(__file__)), os.O_RDONLY | os.O_DIRECTORY)",
    "file": "cysjavis-pack/bin/javis_restore_card.py",
    "func": "_dirfd_capable",
@@ -796,11 +806,12 @@
   {
    "call": "open(path, \"rb\")",
    "file": "cysjavis-pack/bin/javis_restore_card.py",
-   "func": "save",
+   "func": "_save_locked",
    "n": 1,
-   "reason": "UNSAFE/minor: open(path, \"rb\") in save (L424, L426) - a FIFO or non-regular file can block or feed the call.",
+   "reason": "UNSAFE/minor: open(path, \"rb\") in save (L424, L426) - a FIFO or non-regular file can block or feed the call. 0.15.6 repair carry: the same read of the old card, moved with save's body into _save_locked (save now takes the per-card lock first).",
    "seen": [
-    "s1-restore L426"
+    "s1-restore L426",
+    "0.15.6 repair carry L584"
    ]
   },
   {
@@ -933,6 +944,26 @@
    "seen": [
     "fix1-v3 s1-csobrain L3093"
    ]
+  },
+  {
+   "call": "os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)",
+   "file": "cysjavis-pack/hooks/role-capability-gate.sh",
+   "func": "_ss_users",
+   "n": 1,
+   "needs": [
+    "os.O_DIRECTORY | os.O_NOFOLLOW"
+   ],
+   "reason": "allowed: os.open(root, ..) in _ss_users - opens a folder only, never through a link, and reads nothing: a FIFO or a file at the path is refused at once."
+  },
+  {
+   "call": "open(h + \"/dev/app/Cargo.toml\", \"w\")",
+   "file": "cysjavis-pack/hooks/role-capability-gate.sh",
+   "func": "self_test_shared_store",
+   "n": 1,
+   "needs": [
+    "tempfile.mkdtemp(prefix=\"cys-capgate-ss-\")"
+   ],
+   "reason": "allowed: open(h + \"/dev/app/Cargo.toml\", \"w\") in self_test_shared_store - only files of the test or self-test tree are touched."
   },
   {
    "call": "open(_f, \"w\")",
@@ -1444,6 +1475,13 @@
    "func": "Records._parse",
    "call": "open_regular",
    "reason": "Claude Code session transcripts in the agent's own config folder: no root of ours; only the leaf is checked (no link, regular, the same file) - a read with no owned root follows links the user placed"
+  },
+  {
+   "unit": "c16-schedule",
+   "file": "cysjavis-pack/bin/javis_dept_schedule.py",
+   "func": "<module>",
+   "call": "read_regular",
+   "reason": "schedule_ownership.json beside the script itself: only the leaf is checked (no link, regular, the same file, 4096 bytes); its folder is the one Python took this script from, so whoever can redirect the folder can replace the script"
   }
  ],
  "conditional_roots": [
@@ -1474,13 +1512,6 @@
    "func": "read_json_file",
    "call": "read_regular",
    "none_when": "owned_dir can be None - then a read with no owned root follows links the user placed: _safeio_owned_root(path): a path outside STATE_DIR / PROJECT / the pack dir"
-  },
-  {
-   "unit": "s1-restore",
-   "file": "cysjavis-pack/bin/javis_cycle_verifier.py",
-   "func": "read_feed_records",
-   "call": "read_regular",
-   "none_when": "owned_dir can be None - then a read with no owned root follows links the user placed: _safeio_owned_root(path, state_socket_dir()): a feed path named outside the lane state dir and the other roots"
   },
   {
    "unit": "s1-restore",
@@ -1516,6 +1547,15 @@
    "func": "Ctx.read_text",
    "call": "read_regular_supervised",
    "none_when": "owned_dir can be None - then a read with no owned root follows links the user placed: Ctx.owned_root(path): as read_regular above"
+  }
+ ],
+ "required_roots": [
+  {
+   "unit": "s1-restore",
+   "file": "cysjavis-pack/bin/javis_cycle_verifier.py",
+   "func": "read_feed_records",
+   "call": "read_feed_snapshot",
+   "reason": "the stable feed snapshot requires an owned root; hand-named feeds use their containing directory"
   }
  ],
  "sources": {

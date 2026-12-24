@@ -142,7 +142,7 @@
       "path": "skills/appbuild-tasks-slice/SKILL.md"
     },
     {
-      "description": "영상의 배경음악·효과음을 마련하고 나레이션 아래로 믹싱하는 대표 오디오 포스트 스킬 — 음악 베드 선택/생성과 덕킹·레벨 정규화를 하위 스킬로 오케스트레이션한다. 프로페셔널 영상 감의 핵심 레이어. \"배경음악 / 음악 믹스 / 덕킹 / 오디오 포스트 / bgm\" 트리거, 또는 youtube-video-pipeline 음악 단계로 발동.",
+      "description": "영상의 배경음악·효과음을 마련하고 나레이션 아래로 믹싱하는 대표 오디오 포스트 스킬 — 사용 권한을 확인한 음악 선택과 덕킹·레벨 정규화를 하위 스킬로 오케스트레이션한다. 프로페셔널 영상 감의 핵심 레이어. \"배경음악 / 음악 믹스 / 덕킹 / 오디오 포스트 / bgm\" 트리거, 또는 youtube-video-pipeline 음악 단계로 발동.",
       "id": "skill:audio-post",
       "kind": "skill",
       "name": "audio-post",
@@ -156,7 +156,7 @@
       "path": "skills/audio-post-mix/SKILL.md"
     },
     {
-      "description": "영상 톤에 맞는 배경음악 베드를 저작권 안전하게 마련하는 하위 스킬 — 생성 음악(fal 음악 모델)·로열티프리·보유 라이선스 중에서 확보하고 출처·라이선스를 기록한다. audio-post 음악 관문. \"배경음악 선택 / 음악 생성 / 로열티프리 / bgm 소스\" 맥락에서 발동.",
+      "description": "영상 톤에 맞는 배경음악을 라이선스가 확인된 라이브러리나 사용자 제공 트랙에서 선택하고 출처·라이선스를 기록한다. 카탈로그의 music-search는 Freesound와 Pixabay를 제공하며 music-gen에는 제공자가 없다. audio-post 음악 관문. \"배경음악 선택 / 음악 검색 / 로열티프리 / bgm 소스\" 맥락에서 발동.",
       "id": "skill:audio-post-music",
       "kind": "skill",
       "name": "audio-post-music",

@@ -86,6 +86,8 @@ pub struct HeldBody {
     pub text: String,
     /// The direct path's paste-fence decision made at admission (direct send bytes = fenced head).
     pub fenced: bool,
+    /// Who sent it and the order it states, for its receipt (receipts::note).
+    pub receipt: serde_json::Value,
     /// Private residency only; not caller, binding or writer authority.
     retention: Arc<()>,
 }
@@ -104,7 +106,7 @@ impl HeldSubmitRetention {
 impl HeldBody {
     pub fn new(request_id: String, caller: CallerKey, generation: u64, received_at: Instant, text: String, fenced: bool) -> HeldBody {
         let deadline = received_at + Duration::from_millis(LEGACY_ASSOCIATION_WINDOW_MS);
-        HeldBody { request_id, caller, generation, received_at, deadline, text, fenced, retention: Arc::new(()) }
+        HeldBody { request_id, caller, generation, received_at, deadline, text, fenced, receipt: serde_json::Value::Null, retention: Arc::new(()) }
     }
 }
 

@@ -77,6 +77,30 @@ fn c1_sweeps_only_daemon_issued_approval_and_gate_items_of_closed_seats() {
     assert_eq!(crate::governance::sweep_orphan_daemon_approvals_inner(&d), 0);
 }
 
+/// A4578 S7 C (HEAD-RULING-S7-DESIGN-697.md C): who may ask a daemon to stop. The app's tool may; a seat, whatever stands below one, a process below any
+/// cysd (a seat of another department) and a caller whose process cannot be read may not.
+#[test]
+fn a4578_s7_c_only_a_caller_outside_every_seat_may_ask_a_daemon_to_stop() {
+    use crate::governance::stop_request_ok;
+    let cysd = |p: u32| p == 900;
+    assert!(stop_request_ok(Some(&[50, 40, 30]), &[71, 72], &cysd), "S7-C the app's own tool was refused");
+    for (why, chain) in [("a seat's shell", Some(&[71, 900][..])), ("a command in a seat", Some(&[52, 51, 72, 900][..])),
+                         ("a seat of another department", Some(&[53, 80, 900][..])), ("nothing read", None), ("an empty chain", Some(&[][..]))] {
+        assert!(!stop_request_ok(chain, &[71, 72], &cysd), "S7-C allowed to stop the daemon: {why}");
+    }
+}
+
+/// S7 C: the request is answered on Windows only. Elsewhere the daemon gets a signal, and a door nobody uses is only a risk: the method is unknown.
+#[cfg(not(windows))]
+#[test]
+fn a4578_s7_c_the_stop_request_is_unknown_outside_windows() {
+    let d = crate::team_gate_tests::tmp_daemon("s7-c", false);
+    let req = Request { id: json!(1), method: "daemon.stop".into(), params: json!({}) };
+    let Reply::Single(r) = dispatch(&d, req, Some(std::process::id())) else { panic!("single") };
+    assert_eq!(r["error"]["code"], json!("method_not_found"), "S7-C {r}");
+    assert!(!d.stopping.load(Ordering::SeqCst), "S7-C the daemon began to stop");
+}
+
 #[test]
 fn c1_knob_pure_function_env_and_policy_zero_turn_it_off_and_only_zero() {
     use crate::knobs::feed_orphan_sweep_enabled_from as on;

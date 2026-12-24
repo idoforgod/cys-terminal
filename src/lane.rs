@@ -293,6 +293,17 @@ pub fn ledger_path_in(dir: &Path, socket_path: &Path) -> PathBuf {
     dir.join(format!("delivery-{}.jsonl", lane_key(socket_path)))
 }
 
+/// A5834 u2: the seats `cys restore-check --record` (and so `cys drain`) found listed - written by the CLI, read once by the
+/// daemon's boot step. Lane-suffixed like the delivery ledger, so writer and reader name one file per lane.
+pub fn update_listed_path_in(dir: &Path, socket_path: &Path) -> PathBuf {
+    dir.join(format!("update-listed-{}.json", lane_key(socket_path)))
+}
+
+/// A5816: the seat book's rows for the one start 0.15.5 -> 0.15.6, put there by hand; the daemon's boot step reads it once.
+pub fn own_words_path_in(dir: &Path, socket_path: &Path) -> PathBuf {
+    dir.join(format!("own-words-{}.json", lane_key(socket_path)))
+}
+
 /// 데몬 인스턴스 표식 경로 — 임무의 **세션 결박**(과거 임무 무기한 유효 차단).
 /// python `lane_state_path("delivery_epoch")` 미러 — 이쪽도 항상 레인 접미다.
 pub fn epoch_path_in(dir: &Path, socket_path: &Path) -> PathBuf {
@@ -342,6 +353,47 @@ pub fn mission_path(socket_path: &Path) -> PathBuf {
 /// 쓰는 쪽은 언제나 데몬이다(`cysd/delivery.rs::write_epoch`).
 pub fn epoch_path(socket_path: &Path) -> PathBuf {
     epoch_path_in(&state_dir(), socket_path)
+}
+
+/// A4578 A5 P2 (addendum-1 3.4, repair A70; RED R-LR-3): how long a lane start waits for the lane socket, in seconds.
+/// B(N) = min(180 x max(1, N), 900) with N registered departments; a valid override (CYS_DEPT_READY_SECS, decimal digits
+/// only, 12..86400) wins; an unreadable registry (`registered` None) gives the named 180 s fallback. cys-dept
+/// dept_ready_secs gives the same.
+#[doc(hidden)]
+pub fn ready_budget_secs(registered: Option<usize>, override_value: Option<&str>) -> u64 {
+    let given = override_value
+        .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|s| (12..=86400).contains(s));
+    given.unwrap_or_else(|| registered.map_or(180, |n| (180u64.saturating_mul(n.max(1) as u64)).min(900)))
+}
+
+/// A4578 A5 P5: the one writer of an owner's word about a lane: deleted | running, or rollback (= deleted, by the tool itself). A
+/// missing file or record is made; generation + 1; a file that cannot be read or locked (5 s) stays as it is.
+#[doc(hidden)]
+pub fn set_owner_intent(file: &Path, lane: &str, word: &str) -> Result<(), String> {
+    use serde_json::{json, Value};
+    let bad = |e: String| format!("{}: {e}; nothing was changed - repair that file or move it away, then try again", file.display());
+    let (intent, by) = match word {
+        "deleted" | "running" => (word, "owner"),
+        "rollback" => ("deleted", word),
+        _ => return Err(bad(format!("unknown word {word}"))),
+    };
+    let lock = file.with_file_name(format!("{}.lock", file.file_name().unwrap_or_default().to_string_lossy()));
+    let held = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(lock).map_err(|e| bad(e.to_string()))?;
+    let free = |_: &i32| held.try_lock().is_ok() || { std::thread::sleep(std::time::Duration::from_millis(50)); false };
+    (0..100).find(free).ok_or_else(|| bad("another program holds its lock".into()))?;
+    let mut v = match std::fs::read_to_string(file) {
+        Ok(t) => serde_json::from_str::<Value>(crate::strip_utf8_bom(&t)).map_err(|e| bad(e.to_string()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({"version": 1, "lanes": {}}),
+        Err(e) => return Err(bad(e.to_string())),
+    };
+    let lanes = v.get_mut("lanes").and_then(Value::as_object_mut).ok_or_else(|| bad("no list of lanes in it".into()))?;
+    let rec = lanes.entry(lane).or_insert_with(|| json!({})).as_object_mut().ok_or_else(|| bad(format!("a broken record of {lane}")))?;
+    let generation = rec.get("generation").and_then(Value::as_u64).unwrap_or(0) + 1;
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    rec.extend([("intent", json!(intent)), ("by", json!(by)), ("generation", json!(generation)), ("since", json!(since))].map(|(k, x)| (k.to_string(), x)));
+    crate::atomic_write_json(file, &v).map_err(|e| bad(e.to_string()))
 }
 
 #[cfg(test)]

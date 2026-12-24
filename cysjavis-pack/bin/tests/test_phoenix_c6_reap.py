@@ -127,6 +127,7 @@ def main():
         prior = signal.signal(signal.SIGALRM, timeout)
         signal.alarm(90)
         try:
+            (root/'any-app').touch()    # this test shows the app's token itself (cys::app_only)
             with open(root/'daemon.log','wb') as log:
                 daemon = subprocess.Popen([str(CYSD)], env=env, cwd=root, stdout=log, stderr=log, start_new_session=True)
             capture([daemon.pid])

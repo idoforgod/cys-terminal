@@ -237,11 +237,11 @@ pub fn shell_kind_for(shell: &str, windows: bool) -> ShellKind {
     }
 }
 
-fn sh_quote(s: &str) -> String {
+pub fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-fn ps_quote(s: &str) -> String {
+pub fn ps_quote(s: &str) -> String {
     // PowerShell also treats the typographic single quotes as quote characters: double every one of them.
     let mut out = String::with_capacity(s.len() + 2);
     out.push('\'');
@@ -253,6 +253,39 @@ fn ps_quote(s: &str) -> String {
     }
     out.push('\'');
     out
+}
+
+/// A5816 gap 5: the options that make a Claude seat's own profile. A seat moved by hand carries them; its lane's line does not.
+pub const OWN_PROFILE_FLAGS: [&str; 5] = ["--settings", "--setting-sources", "--add-dir", "--mcp-config", "--plugin-dir"];
+
+/// A5816 gap 5: the profile words of a running Claude's argv, in its order - all of them or none (half a profile can start a
+/// seat without its hooks). None = no such word, or a value that is not plain: inline JSON (it may hold a credential), a
+/// relative path, an unknown source, nothing.
+pub fn own_profile_words(argv: &[String]) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    let mut rest = argv.iter().skip(1).peekable();
+    while let Some(word) = rest.next() {
+        let (flag, joined) = word.split_once('=').map_or((word.as_str(), None), |(f, v)| (f, Some(v.to_string())));
+        if !OWN_PROFILE_FLAGS.contains(&flag) {
+            continue;
+        }
+        let mut values: Vec<String> = joined.into_iter().collect();
+        let many = matches!(flag, "--add-dir" | "--mcp-config");
+        while !word.contains('=') && (values.is_empty() || many) {
+            let Some(v) = rest.next_if(|v| !v.starts_with('-')) else { break };
+            values.push(v.clone());
+        }
+        let plain = |v: &String| match flag {
+            "--setting-sources" => v.split(',').all(|s| matches!(s, "user" | "project" | "local")),
+            _ => Path::new(v).is_absolute() && !v.contains(char::is_control),
+        };
+        if values.is_empty() || !values.iter().all(plain) {
+            return None;
+        }
+        out.push(flag.to_string());
+        out.extend(values);
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 /// The line to type: the product's own Claude launch form, with the FULL path, quoted for the pane's shell.

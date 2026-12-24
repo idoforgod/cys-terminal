@@ -8,7 +8,7 @@ use shared_library::shared_library;
 use std::ffi::OsString;
 use std::io::Error as IoError;
 use std::os::windows::ffi::OsStringExt;
-use std::os::windows::io::{AsRawHandle, FromRawHandle};
+use std::os::windows::io::{AsRawHandle, BorrowedHandle, FromRawHandle};
 use std::path::Path;
 use std::sync::Mutex;
 use std::{mem, ptr};
@@ -17,8 +17,7 @@ use winapi::shared::winerror::{HRESULT, S_OK};
 use winapi::um::handleapi::*;
 use winapi::um::processthreadsapi::*;
 use winapi::um::winbase::{
-    CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, STARTF_USESTDHANDLES,
-    STARTUPINFOEXW,
+    CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, STARTF_USESTDHANDLES, STARTUPINFOEXW,
 };
 use winapi::um::wincon::COORD;
 use winapi::um::winnt::HANDLE;
@@ -111,7 +110,33 @@ impl PsuedoCon {
         Ok(())
     }
 
-    pub fn spawn_command(&self, cmd: CommandBuilder) -> anyhow::Result<WinChild> {
+    /// Look up the optional export on the very library that created this HPCON.
+    /// The static library guard outlives every use of the function pointer.
+    pub fn release_fn() -> Option<unsafe extern "system" fn(HPCON) -> HRESULT> {
+        unsafe {
+            let address = CONPTY
+                ._library_guard
+                .symbol::<()>("ReleasePseudoConsole")
+                .ok()?;
+            if address.is_null() {
+                return None;
+            }
+            Some(mem::transmute::<
+                *mut (),
+                unsafe extern "system" fn(HPCON) -> HRESULT,
+            >(address))
+        }
+    }
+
+    pub fn release(&self) -> bool {
+        Self::release_fn().is_some_and(|release| unsafe { release(self.con) == S_OK })
+    }
+
+    pub fn spawn_command(
+        &self,
+        cmd: CommandBuilder,
+        jobs: &[BorrowedHandle<'_>],
+    ) -> anyhow::Result<WinChild> {
         let mut si: STARTUPINFOEXW = unsafe { mem::zeroed() };
         si.StartupInfo.cb = mem::size_of::<STARTUPINFOEXW>() as u32;
         // Explicitly set the stdio handles as invalid handles otherwise
@@ -125,8 +150,13 @@ impl PsuedoCon {
         si.StartupInfo.hStdOutput = INVALID_HANDLE_VALUE;
         si.StartupInfo.hStdError = INVALID_HANDLE_VALUE;
 
-        let mut attrs = ProcThreadAttributeList::with_capacity(1)?;
+        let mut handles: Vec<HANDLE> = jobs.iter().map(|h| h.as_raw_handle().cast()).collect();
+        let mut attrs =
+            ProcThreadAttributeList::with_capacity(if jobs.is_empty() { 1 } else { 2 })?;
         attrs.set_pty(self.con)?;
+        if !handles.is_empty() {
+            attrs.set_jobs(&mut handles)?;
+        }
         si.lpAttributeList = attrs.as_mut_ptr();
 
         let mut pi: PROCESS_INFORMATION = unsafe { mem::zeroed() };
@@ -164,7 +194,10 @@ impl PsuedoCon {
                 cwd.as_ref().map(|c| OsString::from_wide(c)),
                 err
             );
-            log::error!("{}", msg);
+            // A rejected optional job list is retried without jobs by the host.
+            if jobs.is_empty() {
+                log::error!("{}", msg);
+            }
             bail!("{}", msg);
         }
 

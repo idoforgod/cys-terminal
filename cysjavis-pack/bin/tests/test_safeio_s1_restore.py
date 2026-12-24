@@ -217,9 +217,10 @@ def cell_ver_feed(ctx, fifo):
         r = guarded(lambda: mod.read_feed_records(p))
         r["value"] = r.get("value", "UNSET")
         return r
-    rows = [{"request_id": "a", "status": "pending", "body": "x"},
-            {"request_id": "b", "status": "pending", "body": "line sep \u0085 \u001c end"},
-            {"request_id": "a", "status": "resolved", "decision": "allow"}]
+    native = {"kind": "cycle-verify", "title": "t", "created_at": 1.0}
+    rows = [dict(native, request_id="a", status="pending", body="x"),
+            dict(native, request_id="b", status="pending", body="line sep \u0085 \u001c end"),
+            dict(native, request_id="a", status="resolved", body="x", decision="allow", resolved_at=2.0)]
     text = (json.dumps(rows[0], ensure_ascii=False) + "\r\n" + "\n" + "not json\n"
             + json.dumps(rows[1], ensure_ascii=False) + "\n" + json.dumps(rows[2], ensure_ascii=False) + "\n")
     wr(p, text)
@@ -327,9 +328,21 @@ def cell_card_pack_link(ctx):
     card = os.path.join(link, "round", "WORKER_3_TODO.md")
     src = os.path.join(ctx["dir"], "card.txt")
     wr(src, CARD)
+    before = whole_tree(real)                    # the link target, every file and folder, before the save
     r = guarded(lambda: call_main(mod, ["save", "--file", card, "--card", src]))
+    after = whole_tree(real)
     r["real_round"] = listing(os.path.join(real, "round"))
+    r["behind_link"] = {"added": sorted(after - before), "removed": sorted(before - after)}
     return r
+
+
+def whole_tree(d):
+    """Every path below d (files and folders, links not followed), relative to d."""
+    out = set()
+    for base, dirs, files in os.walk(d):
+        for name in dirs + files:
+            out.add(os.path.relpath(os.path.join(base, name), d))
+    return out
 
 
 def _card_layout(ctx, layout, linked):
@@ -467,6 +480,8 @@ def cell_ver_adjudicate_nt(ctx):
     """The verifier keeps working on a forced-unsupported platform: the reply goes out and the verdict is recorded."""
     mod = load("cyc_under_test", ctx["verifier"])
     mod.CYS = NO_CYS
+    # A clean journal authorizes the missing-request path. An unavailable feed holds the reply.
+    wr(mod.feed_jsonl_path(), "")
     sent = []
     with _nt(mod), \
             mock.patch.object(mod, "send_reply", lambda *a, **k: sent.append(("reply",) + a) or (True, "")), \
@@ -698,7 +713,8 @@ def cell_fc_ver_feed_link(ctx):
     """Site 5 - verifier read_feed_records() (default path) when the lane state dir (the socket's folder) is a link;
     control: a real state dir reads its feed as before."""
     mod = load("cyc_under_test", ctx["verifier"])
-    row = {"request_id": "x", "status": "pending", "body": "outside"}
+    row = {"request_id": "x", "status": "pending", "kind": "cycle-verify", "title": "t",
+           "body": "outside", "created_at": 1.0}
     lane = os.path.join(ctx["dir"], "lane-state")
     os.symlink(_outside(ctx, "feed.jsonl", json.dumps(row) + "\n"), lane)
     os.environ["CYS_SOCKET"] = os.path.join(lane, "cys.sock")
@@ -922,6 +938,8 @@ def main():
         check("FX-L9 save when CYS_PACK_DIR itself is a link: NOT SAVED rc 1 (refused link), nothing written past it",
               fast(r) and v.get("rc") == 1 and v.get("exc") is None and "NOT SAVED" in v.get("err", "")
               and "link" in v.get("err", "") and r.get("real_round") == [], r)
+        check("FX-L9b save when CYS_PACK_DIR itself is a link: nothing appears behind the link (the link target's whole tree "
+              "is the same before and after)", r.get("behind_link") == {"added": [], "removed": []}, r.get("behind_link"))
         lay = R["fx_card_root_control"].get("layouts") or {}
         check("FX-L6 control: a card in a real <pack>/round and in a real <proj>/_round is saved rc 0 and reads back",
               len(lay) == 2 and all(v.get("rc") == 0 and v.get("exc") is None and v.get("written") is True
@@ -954,7 +972,8 @@ def main():
         check("FX-W7 card save, forced unsupported: rc 0 with the accepted tip's bytes, a second save rc 0, ONE notice in "
               "the process, no temp left", fast(r) and r.get("value") == 0 and r.get("bytes_equal") is True
               and r.get("second_rc") == 0 and r.get("second_exc") is None and r.get("notices") == 1
-              and r.get("files") == ["WORKER_3_TODO.md"], r)
+              # the per-card save lock '.<card name>.lock' stays beside the card: the one extra name allowed
+              and [f for f in (r.get("files") or []) if f != ".WORKER_3_TODO.md.lock"] == ["WORKER_3_TODO.md"], r)
         check("FX-W8 ... and with no dir_fd the printer shows the new card with LATER WORK NOT CHECKED once (RULING-S1-"
               "RESTORE-WINDOWS)", r.get("hook_new_card") is True and r.get("hook_ruled_line") == 1, r)
         posix = dict((k, R[k]) for k in ("ver_log_symlink", "ver_log_hardlink", "ver_log_fifo", "auto_log_symlink",

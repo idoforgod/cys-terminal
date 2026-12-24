@@ -1,0 +1,41 @@
+{
+  "about": "A4578 S2: saved records of a lane and the ONE answer that `cys restore` (Rust) and phoenix (Python) must both give, in either order of the records. @HOME@ = the scratch home, which is also the lane's registered folder (so it is for 9 of 10 lanes: 'inside the registered folder' would fit every folder). @PACK@ = the lane's pack folder. want: role -> [session, folder]. two_foreign: both twins decide the registered folder; phoenix's fresh start asks for that folder too (codex S2 r2 M3, test_a4578_s2.py Review2).",
+  "cases": [
+    {"name": "the measured record of 12-16: two overseers, no mark", "entries": [
+      {"role": "overseer", "agent": "claude", "cwd": "@HOME@/.cys/local/base/office", "session_id": "00a4578a"},
+      {"role": "overseer", "agent": "claude", "cwd": "@PACK@/round", "session_id": "00a4578b"},
+      {"role": "worker", "agent": "claude", "cwd": "@HOME@", "session_id": "w1"},
+      {"role": "worker-5", "agent": "claude", "cwd": "@HOME@", "session_id": "w5"}],
+      "want": {"overseer": ["00a4578b", "@PACK@/round"], "worker": ["w1", "@HOME@"], "worker-5": ["w5", "@HOME@"]}},
+    {"name": "the marked holder wins, also in a foreign folder, with its conversation", "entries": [
+      {"role": "overseer", "agent": "claude", "cwd": "@HOME@/project", "session_id": "held", "holder": true},
+      {"role": "overseer", "agent": "claude", "cwd": "@PACK@/round", "session_id": "old", "holder": false}],
+      "want": {"overseer": ["held", "@HOME@/project"]}},
+    {"name": "a holder without a conversation does not win over the seat that worked", "entries": [
+      {"role": "overseer", "agent": "claude", "cwd": "@HOME@/project", "session_id": null, "holder": true},
+      {"role": "overseer", "agent": "claude", "cwd": "@PACK@/round", "session_id": "worked", "holder": false}],
+      "want": {"overseer": ["worked", "@PACK@/round"]}},
+    {"name": "a held record only if no other is left", "entries": [
+      {"role": "overseer", "agent": "claude", "cwd": "@PACK@/round", "session_id": "unknown", "unknown_kept": true},
+      {"role": "overseer", "agent": "claude", "cwd": "@HOME@/project", "session_id": "known"}],
+      "want": {"overseer": ["known", "@HOME@/project"]}},
+    {"name": "UPDATE4: the silent seat lies in the pack, the other one answered last", "entries": [
+      {"role": "overseer", "agent": "claude", "cwd": "@HOME@/project", "session_id": "works", "answered_at": 2000.5},
+      {"role": "overseer", "agent": "claude", "cwd": "@PACK@/round", "session_id": "silent", "answered_at": 1000.5}],
+      "want": {"overseer": ["works", "@HOME@/project"]}},
+    {"name": "UPDATE4: the newest answer wins over the mark", "entries": [
+      {"role": "overseer", "agent": "claude", "cwd": "@HOME@/project", "session_id": "works", "holder": false, "answered_at": 2000.5},
+      {"role": "overseer", "agent": "claude", "cwd": "@PACK@/round", "session_id": "silent", "holder": true, "answered_at": 1000.5}],
+      "want": {"overseer": ["works", "@HOME@/project"]}},
+    {"name": "UPDATE4: a conversation nobody could read does not win over a read one", "entries": [
+      {"role": "overseer", "agent": "claude", "cwd": "@HOME@/project", "session_id": "read", "answered_at": 1000.5},
+      {"role": "overseer", "agent": "claude", "cwd": "@PACK@/round", "session_id": "unreadable"}],
+      "want": {"overseer": ["read", "@HOME@/project"]}},
+    {"name": "control: a single record keeps its folder", "entries": [
+      {"role": "worker", "agent": "claude", "cwd": "@HOME@/project", "session_id": "w1"}],
+      "want": {"worker": ["w1", "@HOME@/project"]}}
+  ],
+  "two_foreign": {"name": "two foreign folders, no mark: one seat, in the registered folder", "entries": [
+      {"role": "overseer", "agent": "claude", "cwd": "@HOME@/project", "session_id": "a"},
+      {"role": "overseer", "agent": "claude", "cwd": "@HOME@/other", "session_id": "b"}], "want_folder": "@HOME@"}
+}

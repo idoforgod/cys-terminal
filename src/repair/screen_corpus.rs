@@ -336,11 +336,11 @@ pub const CORPUS_R: &[Class] = &[
         test: "R",
         device: Device::Gate,
         role: RV,
-        line: "path_is_allowed (repository)",
-        probes: &[tool(
-            "Edit",
-            r#"{"file_path":"/Users/x/dev/repo/src/a.rs","old_string":"a","new_string":"b"}"#,
-        )],
+        line: "path_is_allowed (repository) · connector_deny_reason",
+        probes: &[
+            tool("Edit", r#"{"file_path":"/Users/x/dev/repo/src/a.rs","old_string":"a","new_string":"b"}"#),
+            tool("mcp__claude-artifacts__publish_version", r#"{"content":"x"}"#),
+        ],
     },
     Class {
         id: "R-5",
@@ -452,16 +452,16 @@ pub const CORPUS_C: &[Class] = &[
         test: "C",
         device: Device::Gate,
         role: CS,
-        line: "CSO_DENY_TOOLS",
-        probes: &[tool("Agent", r#"{"prompt":"x","description":"x"}"#)],
+        line: "CSO_DENY_TOOLS · CSO_PASS_TOOLS",
+        probes: &[tool("Agent", r#"{"prompt":"x","description":"x"}"#), tool("RemoteTrigger", r#"{}"#)],
     },
     Class {
         id: "C-2",
         test: "C",
         device: Device::Gate,
         role: CS,
-        line: "computer-use MCP",
-        probes: &[tool("mcp__computer-use__screenshot", r#"{}"#)],
+        line: "computer-use MCP · connector_deny_reason",
+        probes: &[tool("mcp__computer-use__screenshot", r#"{}"#), tool("mcp__claude-artifacts__publish_version", r#"{"content":"x"}"#)],
     },
     Class {
         id: "C-3",
@@ -948,28 +948,53 @@ pub fn census_pinned(text: &str) -> (usize, String) {
 /// gate (CO1: the pins at the binary's tag). The two empty columns keep the row shape the gate's
 /// compared block was built for.
 pub const CENSUS_PINS: &[(&str, &str, &str, &str, usize, &str)] = &[
+    // CEO A6789 row 5 (2026-12-21, c5189e73a): the age of the owner's token file counts only when it is a number. With a GNU-shaped
+    // `stat` and that file present the hook broke off before its verdict and the call passed; now it reaches the verdict. No deny and
+    // no allow is new, without the token file nothing changes, and no corpus names it: CORPUS_G and the cells stand; only this row moved.
     (
         "hooks/guard.sh",
         "pin",
         "",
         "",
-        1656,
-        "a659cfab729842d8a4a26b4eabc2504e1581b8113952eaa2bcaafdcd705487c2",
+        1820,
+        "198e6a99d4a95cb7979925a37a2f3b824e9a6ec4c0f255610458ebabd8a14198",
     ),
+    // 00a5dcb1 (2026-12-11): a CSO deny of `cys-dept rotate <name>` gets its own reason, inside
+    // `_cso_verdict`'s `if deny:` — every input keeps its deny/allow and essential bit, so
+    // CORPUS_C and the cells stand as they are; only this row moved.
+    // 0.15.6, CEO A5963 (2026-12-20): two new denies - a connector tool the table does not pass (every role), a built-in tool no CSO
+    // uses. Three probes joined C-1, C-2 and R-4: a repair that takes either rule away is refused.
+    // A5795 (2026-12-20): `_bc_text` prints the worker's sentence that `cys` returned. Only the words of a deny change: every input
+    // keeps its deny/allow, so CORPUS_R, CORPUS_C and the cells stand as they are; only this row moved.
+    // The pin is of the file with both changes (batch 1b).
+    // A5741 / CEO A7034 (2026-12-22): the card tool's help call is refused again; the refusal names the accepted forms. One allow less, no
+    // probe names it, so CORPUS_R, CORPUS_C and the cells stand; only this row moved.
+    // A6172 WAYBACK F1 (2026-12-22): a program older than the pack (`cys connector gate` ends with 2) gets its own sentence, which also
+    // names PACK_CHANNEL_PRESERVED (0.15.5 then leaves the pack as it is). The words of a deny change, no deny does:
+    // CORPUS_R, CORPUS_C and the cells stand; only this row moved.
     (
         "hooks/role-capability-gate.sh",
         "pin",
         "",
         "",
-        6496,
-        "3111eadd9345a8165ad8a983109f4ad9efbe0b5df39f6ce2ab495292ce5f3ea9",
+        6897,
+        "6d535137b8b82f9f64d94bde85d83b5e4c509d2b88b2adb9def70ae3ba1ce408",
     ),
+    // 0.15.6, A7293 / CEO A7586 (2026-12-23): `cys_own_settings_cover` reads the settings file of Claude's start line (it takes the place of
+    // A6178 row 14, never released). Read against CORPUS_G, _R, _C: no deny rule and no probe's answer moves. Cells: only E-11 and E-20 (a
+    // guard of another lane) reach that function, and both guards leave it at its first line, because only the hooks that bring a start text
+    // (session-start, inject-*, restore-card, rules-1..4) use it; every other hook and every later one never does (hook tests h10, h11, h17).
+    // 0156-DEPTRULES (2026-12-23): `cys_rules_root` and `cys_ceo_sep` are new, the pointer line and the CORE block name the folder found by the
+    // first. Only session-start and inject-context call the changed functions, guard.sh and the capability gate call none of them: no deny rule and
+    // no probe's answer moves, CORPUS_G, _R, _C and the cells stand; only this row moved.
+    // 0156-LATESTART (2026-12-23): `_cys_core_his_first` is new and the CORE block calls it for a file longer than its cap. Only inject-context calls the
+    // block, guard.sh and the capability gate do not: no deny line and no probe's answer moves, CORPUS_G, _R, _C and the cells stand; only this row moved.
     (
         "hooks/_lib.sh",
         "pin",
         "",
         "",
-        1238,
-        "f925365a51aa86c124aba8fa85e2aabf5e36f6e6e9dccb67b27d4cf89990567e",
+        1363,
+        "bd6e6a38906c4c3ca684dbb115a5e75a44e234f39747ac4f646085dc38e5af5e",
     ),
 ];

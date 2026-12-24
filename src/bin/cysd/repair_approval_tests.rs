@@ -1,8 +1,9 @@
 //! Tests of the final-approval channel (T5b · C5 · design D:767). The OS verification is NEVER the
-//! real helper here: every approval path uses a scripted child process (`/bin/sh` that exits as
+//! real helper here: every approval path uses a scripted child process (a mock that exits as
 //! told) through the same spawn seam the cargo feature `repair-test-auth` replaces.
 
 use super::*;
+use crate::repair::t5b_check_tests::{hooks, Effect};
 use crate::repair::{role_check, Caller, CheckReport, Ctx};
 use cys::repair::ledger::{Attestation, ChangeKind, FileChange, PreImage};
 use cys::repair::roles::CallerKind;
@@ -78,7 +79,7 @@ impl Rig {
             hook_step: &cys::repair::apply::hook_lines_step,
             claim: &cys::repair::grant::try_claim_autonomous_start,
             prompts: &self.prompts,
-            product_pause: &|| false,
+            product_pause: &|| None,
         }
     }
 
@@ -199,7 +200,7 @@ fn owner() -> Caller {
     }
 }
 
-/// A recorder of the side effects; the helper is a scripted `/bin/sh` child.
+/// A recorder of the side effects with a scripted child.
 #[derive(Default)]
 struct Rec {
     delivered: Mutex<Vec<(u64, String)>>,
@@ -239,6 +240,79 @@ type EngineApply = Box<
         + Sync,
 >;
 
+// This builder also runs in the macOS portability test. Only synthetic request data
+// crosses the environment. The Windows script is constant and emits LF, never CRLF.
+fn windows_mock(request: &str, code: i32) -> std::process::Command {
+    use cys::SpawnPolicy;
+    let mut cmd = std::process::Command::new("powershell.exe");
+    cmd.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+        "if ($env:CYS_TEST_EXIT -eq '0') { [Console]::Write('CYS-AUTH-OK v1 request=' + $env:CYS_TEST_REQUEST + ' nonce=' + $env:CYS_REPAIR_AUTH_NONCE + [char]10) }; exit ([int]$env:CYS_TEST_EXIT)"])
+        .env("CYS_TEST_REQUEST", request)
+        .env("CYS_TEST_EXIT", code.to_string())
+        .stdin(std::process::Stdio::null())
+        .spawn_policy(cys::ChildLifetime::Attached);
+    cmd
+}
+
+// Production intentionally has no Windows approval reader. For this fixture only,
+// drain the pipe off-thread, enforce the same cap, EOF, exit and exact record, and
+// use the production zero-budget cleanup path for any unfinished child.
+fn wait_mock_pipe(mut child: std::process::Child, rid: &str, nonce: &str, limit: Duration) -> bool {
+    let start = std::time::Instant::now();
+    let (tx, rx) = std::sync::mpsc::channel();
+    if let Some(mut out) = child.stdout.take() {
+        if spawn_thread("mock-approval-pipe", move || {
+            let mut bytes = Vec::new();
+            if drain_helper_output(&mut out, &mut bytes) == Some(true) {
+                let _ = tx.send(bytes);
+            }
+        }) {
+            while start.elapsed() < limit {
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        return status.success()
+                            && rx.recv_timeout(limit.saturating_sub(start.elapsed())).is_ok_and(
+                                |bytes| bytes == helper_success_record(rid, nonce).as_bytes(),
+                            )
+                            && start.elapsed() < limit;
+                    }
+                    Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+    let _ = wait_helper_for(child, Duration::ZERO, rid, nonce);
+    false
+}
+
+fn wait_mock(child: std::process::Child, rid: &str, nonce: &str) -> bool {
+    if cfg!(windows) {
+        wait_mock_pipe(child, rid, nonce, Duration::from_secs(HELPER_KILL_SECS))
+    } else {
+        wait_helper(child, rid, nonce)
+    }
+}
+
+#[test]
+fn portable_mock_requires_the_windows_program_and_exact_child_result() {
+    let (rid, nonce) = ("rq-00aa", "00112233445566778899aabbccddeeff");
+    let plan = windows_mock(rid, 0);
+    assert_eq!(plan.get_program(), "powershell.exe");
+    assert!(plan.get_args().any(|a| a == "-NoProfile"));
+    let eff = effects();
+    let child = || eff.spawn_helper(rid, nonce, "fixture").unwrap();
+    let limit = Duration::from_secs(HELPER_KILL_SECS);
+    assert!(wait_mock_pipe(child(), rid, nonce, limit));
+    assert!(!wait_mock_pipe(child(), "rq-00bb", nonce, limit));
+    assert!(!wait_mock_pipe(child(), rid, "wrong", limit));
+    assert!(!wait_mock_pipe(child(), rid, nonce, Duration::ZERO));
+    for code in [1, 137] {
+        *eff.helper_exit.lock().unwrap() = Some(code);
+        assert!(!wait_mock_pipe(child(), rid, nonce, limit));
+    }
+}
+
 impl Effects for Rec {
     fn deliver(&self, seat: u64, text: String) {
         self.delivered.lock().unwrap().push((seat, text));
@@ -264,6 +338,14 @@ impl Effects for Rec {
     ) -> std::io::Result<std::process::Child> {
         match *self.helper_exit.lock().unwrap() {
             None => Err(std::io::Error::other("spawn failed")),
+            // Windows models signal loss by unsuccessful exit 137. Unix still
+            // exercises actual signal death below.
+            Some(code) if cfg!(windows) => bind_helper(&mut windows_mock(request_id, code), nonce)
+                .spawn()
+                .inspect_err(|e| eprintln!(
+                    "[row31 G] test={:?} mock=powershell.exe exit={code} spawn kind={:?} raw_os_error={:?} error={e}",
+                    std::thread::current().name(), e.kind(), e.raw_os_error()
+                )),
             Some(code) => {
                 use cys::SpawnPolicy;
                 // 137 stands for a helper KILLED by a signal (an unsigned binary is killed at exec —
@@ -283,6 +365,12 @@ impl Effects for Rec {
                     nonce,
                 )
                 .spawn()
+                .inspect_err(|e| {
+                    eprintln!(
+                        "[row31 G] test={:?} mock=/bin/sh exit={code} spawn kind={:?} raw_os_error={:?} error={e}",
+                        std::thread::current().name(), e.kind(), e.raw_os_error()
+                    );
+                })
             }
         }
     }
@@ -384,7 +472,7 @@ fn approve(r: &Rig, t: &Mutex<ApprovalTable>, eff: Arc<Rec>, rid: &str, click: f
         .unwrap()
         .pop()
         .expect("the helper was spawned");
-    let verified = wait_helper(child, rid, &nonce);
+    let verified = wait_mock(child, rid, &nonce);
     // a result that does not carry this request's one-time nonce is no result
     finish_verification(&r.ctx(at), t, eff.as_ref(), rid, "not-the-nonce", verified).unwrap();
     assert_eq!(
@@ -514,7 +602,7 @@ fn submit_returns_at_once_and_table_is_memory_only() {
 }
 
 /// Design D:767 "리뷰어 서명 없는 제출" — refused; a candidate changed by ONE byte after both
-/// signatures → the signatures are void → refused (N1); so is an exec-bit change (U2 states).
+/// signatures → the signatures are void → refused (N1). The exec-bit case follows separately.
 #[test]
 fn submit_needs_both_signatures_over_the_staged_states() {
     let r = rig("sig");
@@ -533,6 +621,17 @@ fn submit_needs_both_signatures_over_the_staged_states() {
     let e = submit(&r.ctx(T0), &worker(), &json!({"repair": "R-1"}), &t, &Rec::default(), Ok(())).unwrap_err();
     assert_eq!(e.code, "target_changed");
     std::fs::write(r.staged(&id), b"#!/bin/sh\necho fixed\n").unwrap();
+    let (out, step3) = submit(&r.ctx(T0), &worker(), &json!({"repair": "R-1"}), &t, &Rec::default(), Ok(())).unwrap();
+    assert_eq!(out["state"], "checking");
+    assert!(step3.is_some());
+}
+
+#[test]
+#[cfg_attr(not(unix), ignore = "Windows staged files have no POSIX executable bit")]
+fn submit_rejects_an_exec_bit_change() {
+    let r = rig("sig-mode");
+    let id = r.signed_repair();
+    let t = Mutex::new(ApprovalTable::default());
     cys::repair::replay::set_mode(&r.staged(&id), 0o644);
     assert_eq!(
         submit(&r.ctx(T0), &worker(), &json!({"repair": "R-1"}), &t, &Rec::default(), Ok(()))
@@ -739,6 +838,7 @@ fn helper_failure_signal_or_spawn_failure_is_not_approval() {
 /// PRODUCTION helper boundary (`bind_helper` + `wait_helper_for`) driven by stand-in helper programs.
 /// (The old boundary returned the exit status alone: the first three stand-ins approved.)
 #[test]
+#[cfg_attr(not(unix), ignore = "Windows has no POSIX /bin/sh helper pipe or waitpid contract")]
 fn only_the_requests_success_record_approves() {
     use cys::SpawnPolicy;
     let (rid, nonce) = ("rq-00aa", "00112233445566778899aabbccddeeff");
@@ -1350,6 +1450,7 @@ fn comparison_refusal_files_one_intake_row_and_one_owner_line() {
 #[test]
 fn a_failing_target_does_not_end_the_repeat_early() {
     let r = rig("ga3");
+    let _hooks = hooks(&r.pack, Effect::FailRepeat);
     let id = RepairId::parse("R-1").unwrap();
     let live = r.pack.join("hooks/guard.sh");
     std::fs::write(&live, b"#!/bin/sh\nexit 0\n").unwrap();
@@ -1366,7 +1467,7 @@ fn a_failing_target_does_not_end_the_repeat_early() {
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(&p, body).unwrap();
         cys::repair::replay::set_mode(&p, 0o755);
-        states.push((rel.to_string(), TargetState::read(&p).unwrap()));
+        states.push((rel.to_string(), hook_fixture_state(&p)));
     }
     let s3 = Step3Input { root: r.root.clone(), repair: id, pack: r.pack.clone(), states, windows: false };
     let home = r.dir.join("realhome");
@@ -1392,6 +1493,7 @@ fn a_failing_target_does_not_end_the_repeat_early() {
 #[test]
 fn a_hook_failing_its_first_event_only_in_the_repeat_is_incomplete() {
     let r = rig("gr3");
+    let _hooks = hooks(&r.pack, Effect::FailFourthEvent);
     let id = RepairId::parse("R-1").unwrap();
     let live = r.pack.join("hooks/guard.sh");
     std::fs::write(&live, b"#!/bin/sh\nexit 0\n").unwrap();
@@ -1418,7 +1520,7 @@ fn a_hook_failing_its_first_event_only_in_the_repeat_is_incomplete() {
         root: r.root.clone(),
         repair: id,
         pack: r.pack.clone(),
-        states: vec![(rel.to_string(), TargetState::read(&staged).unwrap())],
+        states: vec![(rel.to_string(), hook_fixture_state(&staged))],
         windows: false,
     };
     let home = r.dir.join("realhome");
@@ -1441,6 +1543,7 @@ fn a_hook_failing_its_first_event_only_in_the_repeat_is_incomplete() {
 #[test]
 fn escape_line_once_per_candidate() {
     let r = rig("eo5b");
+    let _hooks = hooks(&r.pack, Effect::Write);
     let s3 = escaping_candidate(&r);
     let home = r.dir.join("realhome");
     std::fs::create_dir_all(&home).unwrap();
@@ -1477,7 +1580,7 @@ fn escaping_candidate(r: &Rig) -> Step3Input {
         root: r.root.clone(),
         repair: id,
         pack: r.pack.clone(),
-        states: vec![(rel.to_string(), TargetState::read(&staged).unwrap())],
+        states: vec![(rel.to_string(), hook_fixture_state(&staged))],
         windows: false,
     }
 }
@@ -1488,6 +1591,7 @@ fn escaping_candidate(r: &Rig) -> Step3Input {
 #[test]
 fn step3_writes_the_row_first_and_a_failed_write_marks_nothing() {
     let r = rig("ga8-s3");
+    let _hooks = hooks(&r.pack, Effect::Write);
     let s3 = escaping_candidate(&r);
     let home = r.dir.join("realhome");
     std::fs::create_dir_all(&home).unwrap();
@@ -1509,6 +1613,7 @@ fn step3_writes_the_row_first_and_a_failed_write_marks_nothing() {
 #[test]
 fn step3_refuses_a_finding_that_could_not_be_recorded() {
     let r = rig("gr6-s3");
+    let _hooks = hooks(&r.pack, Effect::WriteOnce);
     let id = RepairId::parse("R-1").unwrap();
     let live = r.pack.join("hooks/guard.sh");
     std::fs::write(&live, b"#!/bin/sh\nexit 0\n").unwrap();
@@ -1530,7 +1635,7 @@ fn step3_refuses_a_finding_that_could_not_be_recorded() {
         root: r.root.clone(),
         repair: id,
         pack: r.pack.clone(),
-        states: vec![(rel.to_string(), TargetState::read(&staged).unwrap())],
+        states: vec![(rel.to_string(), hook_fixture_state(&staged))],
         windows: false,
     };
     let home = r.dir.join("realhome");
@@ -1598,7 +1703,7 @@ fn check_comparison_writes_the_row_and_points_once() {
     );
 }
 
-/// RULINGS GR5 — a worker's staged candidate far over the size limit (a 64 GiB sparse file) is refused
+/// RULINGS GR5 — a worker's staged candidate over the size limit is refused
 /// by `submit` at once with a sentence that says so (the old reader hashed it to its end while
 /// holding the repair lock AND the approval table).
 #[test]
@@ -1607,12 +1712,24 @@ fn submit_refuses_a_candidate_over_the_size_limit() {
     let id = r.signed_repair();
     let t = Mutex::new(ApprovalTable::default());
     let eff = effects();
-    let f = std::fs::OpenOptions::new().write(true).open(r.staged(&id)).unwrap();
-    f.set_len(64 * 1024 * 1024 * 1024).unwrap();
-    drop(f);
-    let e = submit(&r.ctx(T0), &worker(), &json!({"repair": "R-1"}), &t, &eff, Ok(())).unwrap_err();
-    assert!(e.message.contains("over the size limit"), "{}", e.message);
-    assert!(t.lock().unwrap().requests.is_empty());
+    let resize = |len| {
+        let f = std::fs::OpenOptions::new().write(true).open(r.staged(&id)).unwrap();
+        f.set_len(len).unwrap();
+        assert_eq!(f.metadata().unwrap().len(), len);
+    };
+    let cap = ledger::MAX_CANDIDATE_BYTES;
+    resize(cap);
+    TargetState::read_capped(&r.staged(&id), cap).unwrap();
+    let check_refusal = |len| {
+        resize(len);
+        let e = submit(&r.ctx(T0), &worker(), &json!({"repair": "R-1"}), &t, &eff, Ok(())).unwrap_err();
+        assert!(e.message.contains("over the size limit"), "{}", e.message);
+        assert!(t.lock().unwrap().requests.is_empty());
+    };
+    check_refusal(cap + 1);
+    // Keep the original sparse-file stress case on Unix.
+    #[cfg(unix)]
+    check_refusal(64 * 1024 * 1024 * 1024);
 }
 
 /// RULINGS GR5 — while `submit` reads a candidate (a reader made slow by a test double: it waits for
@@ -1688,6 +1805,7 @@ fn unknown_finding_is_cached_only_after_the_ledger_answered() {
 #[test]
 fn step3_finds_a_rehearsal_writing_the_live_lane() {
     let r = rig("cz3");
+    let _hooks = hooks(&r.pack, Effect::Write);
     let id = RepairId::parse("R-1").unwrap();
     let live = r.pack.join("hooks/guard.sh");
     std::fs::write(&live, b"#!/bin/sh\nexit 0\n").unwrap();
@@ -1704,7 +1822,7 @@ fn step3_finds_a_rehearsal_writing_the_live_lane() {
         root: r.root.clone(),
         repair: id.clone(),
         pack: r.pack.clone(),
-        states: vec![(rel.to_string(), TargetState::read(&staged).unwrap())],
+        states: vec![(rel.to_string(), hook_fixture_state(&staged))],
         windows: false,
     };
     let home = r.dir.join("realhome");
@@ -1720,6 +1838,7 @@ fn step3_finds_a_rehearsal_writing_the_live_lane() {
 /// fallback reaps without blocking (WNOHANG + a fixed grace) and reports the pid it could not reap;
 /// with the kill delivered the helper is reaped.
 #[test]
+#[cfg_attr(not(unix), ignore = "Windows has no POSIX /bin/sh helper pipe or waitpid contract")]
 fn thread_failure_and_a_slow_helper_never_block() {
     use cys::SpawnPolicy;
     let spawn = || {
@@ -2183,7 +2302,7 @@ fn racing_enders_claim_once_over_a_verifying_request() {
         )
         .unwrap();
         let (nonce, child) = kids.lock().unwrap().pop().unwrap();
-        let verified = wait_helper(child, &rid, &nonce);
+        let verified = wait_mock(child, &rid, &nonce);
         assert!(verified);
         let n0 = eff.delivered.lock().unwrap().len();
         let op = |name: &str| match name {
@@ -2588,4 +2707,54 @@ fn u5_amended_twice_while_approval_is_pending() {
     }
     let e = submit(&r.ctx(T0 + 41.0), &worker(), &json!({"repair": "R-1"}), &t, &eff, Ok(())).unwrap_err();
     assert_eq!(e.code, "target_changed", "{}", e.message);
+}
+
+// The rehearsal tests simulate a Unix submission. On Windows the native
+// reader has no mode bits, while the replay reader assigns synthetic modes.
+fn hook_fixture_state(path: &Path) -> TargetState {
+    let state = TargetState::read(path).unwrap();
+    #[cfg(windows)]
+    {
+        let replay = cys::repair::replay::LaidSource::read(path).unwrap().state();
+        match (&state, &replay) {
+            (TargetState::File { sha256: a, mode: 0 }, TargetState::File { sha256: b, mode: 0o644 }) => assert_eq!(a, b),
+            _ => panic!("unexpected staged modes: {state:?}, {replay:?}"),
+        }
+        replay
+    }
+    #[cfg(not(windows))]
+    state
+}
+
+#[test]
+fn windows_step3_refuses_before_replay_or_filing() {
+    let r = rig("windows-step3");
+    let mut s3 = escaping_candidate(&r);
+    s3.windows = true;
+    let live = r.pack.join("hooks/guard.sh");
+    let before = std::fs::read(&live).unwrap();
+    let e = production_step3_with(&s3, &r.dir, &|_, _| panic!("unexpected filing")).unwrap_err();
+    assert!(e.why.contains("윈도우"), "{e:?}");
+    assert!(e.intake.is_empty() && e.owner_line.is_none());
+    assert_eq!(std::fs::read(live).unwrap(), before);
+
+    // Even the simulated Unix path must still detect a post-submit byte change.
+    s3.windows = false;
+    let staged = ledger::staging_dir_in(&s3.root, &s3.repair).join(&s3.states[0].0);
+    std::fs::write(staged, b"changed").unwrap();
+    let e = production_step3_with(&s3, &r.dir, &|_, _| panic!("unexpected filing")).unwrap_err();
+    assert!(e.why.contains("작업 사본이 제출 뒤에 바뀌었습니다"), "{e:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn windows_hook_fixture_exercises_the_same_step3_assertions() {
+    crate::repair::t5b_check_tests::exercise_windows_fixture(|| {
+        a_failing_target_does_not_end_the_repeat_early();
+        a_hook_failing_its_first_event_only_in_the_repeat_is_incomplete();
+        escape_line_once_per_candidate();
+        step3_writes_the_row_first_and_a_failed_write_marks_nothing();
+        step3_refuses_a_finding_that_could_not_be_recorded();
+        step3_finds_a_rehearsal_writing_the_live_lane();
+    });
 }

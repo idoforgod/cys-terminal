@@ -42,7 +42,7 @@ export const GUIDE_TTL_MS = 600_000;
 /** GUIDE_TTL_MS 를 받는 sticky id **접두**(폴더 접근 안내) — 접두가 우연히 겹치는 다른 id 는 연장하지 않는다(정확히 `perm-` 접두만). */
 const GUIDE_STICKY_PREFIXES = ["perm-"] as const;
 /** GUIDE_TTL_MS 를 받는 sticky id **정확 일치**(1회만 나오는 실패 안내) — 접두 일치가 아니다(`update-not-installed-x` 는 연장하지 않는다). */
-const GUIDE_STICKY_IDS = ["update-not-installed"] as const;
+const GUIDE_STICKY_IDS = ["update-not-installed", "onboard-update-failed"] as const; // the second: A6682, main.ts showOnboardNotice
 
 /** 알람 이력 링버퍼 보관 건수. */
 export const ALARM_HISTORY_CAP = 200;
@@ -67,7 +67,7 @@ const BANNER_ON_EXPIRY_PREFIXES = ["purge-fail-"] as const;
  * TTL 만료 시 OS 네이티브 배너로 1회 보강할 sticky id **정확 일치** — ★(0.14.43 · J2) 업데이트 미설치 알림은 시도 기록을 지우며 1회만
  * 나오므로 10분 안에 못 본 채 만료되면 사용자가 '업데이트가 안 깔렸다'는 사실 자체를 모른다(값은 updatenotice.ts 의 UPDATE_FAILED_TOAST_ID).
  */
-const BANNER_ON_EXPIRY_IDS = ["update-not-installed"] as const;
+const BANNER_ON_EXPIRY_IDS = ["update-not-installed", "onboard-update-failed"] as const;
 
 export type ToastKind = "volatile" | "sticky";
 

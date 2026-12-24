@@ -3375,7 +3375,9 @@ class V014Tables(unittest.TestCase):
     ★뒤 판의 틀을 cys-dept 표에 넣지 않는다 — 그 표는 '0.14.x 승격'의 양성 증거다."""
     # CEO_TEMPLATE texts released after 0.14.x: sha256 -> the tags that shipped it (re-derived from the tags below).
     LATER_TEMPLATES = {"7cb5542ff2a6be72219bca2219aa9e5ff0667b05ecca77fa63d04bc6c5ccd537": "v0.15.0, v0.15.1",
-                        "be0d666006f3e50ff0856343d59314e675fddf3167e8d3202ec4350b5c7f002a": "v0.15.2, v0.15.3"}
+                        "be0d666006f3e50ff0856343d59314e675fddf3167e8d3202ec4350b5c7f002a": "v0.15.2, v0.15.3",
+                        # INT3 R13 (0.15.6): S7 (c047e18ce, 761e10bf3) changed the template, so 0.15.4/0.15.5's is a released one now
+                        "06e7a4148c0eadc5cbba240519154db7e6242a5236f6977c24793fab7b2335d4": "v0.15.4, v0.15.5"}
 
     @staticmethod
     def dept_table(name):
@@ -3539,6 +3541,42 @@ class HqDirectiveChain(Rig):
         self.assertIsNotNone(m)
         self.assertEqual(tuple(ast.literal_eval(m.group(1))), tuple(pf.MARKER_PINS),
                          "cys-dept 표지 핀 ≠ preflight 정본")
+
+
+class SilentCys(Rig):
+    """0156-GUARDMARK, second cure: the approved new template does not hold the sentences of 0.15.5. When `cys rules check` gives no answer
+    (the stand-in `cys` of this rig prints nothing) the promotion waits and says why; it does not call the template broken."""
+    NEW = HEADER + SEP + "a new master sheet without one old sentence\n"
+
+    def held(self, *how):
+        rc, out, err = self.run_dept(*how)
+        self.assertEqual(self.read("MASTER_DIRECTIVE.md"), USER, "nothing is written while nothing is known")
+        for wrong in ("반쪽", "init-pack", "상위집합 검사 실패:"):
+            self.assertNotIn(wrong, err, "a false reason, and a renewal that heals nothing")
+        self.assertIn("규칙 파일 확인이 답을 주지 않았습니다", err)
+        self.assertEqual(self.pushes("CEO 승격 보류(템플릿 상위집합 검사 실패)"), 0)
+        return rc, err
+
+    def test_a_silent_cys_holds_the_promotion_with_the_true_reason(self):
+        self.seed(tmpl=self.NEW)
+        _write(os.path.join(self.home, ".cys", "pack", ".rules-approved.json"), "{}")
+        rc, err = self.held("promote-ceo")
+        self.assertEqual(rc, 5, "the exit code of a promotion by name stays")
+        self.assertFalse(os.path.exists(self.pending_path()), "a promotion by name leaves no standing order, as before")
+        self.assertNotIn("스스로 다시", err, "nobody asks again, so it must not say so")
+        self.set_pending()
+        rc, err = self.held("promote-if-pending")
+        self.assertEqual(rc, 0)
+        self.assertTrue(os.path.exists(self.pending_path()), "the ten-minute tick asks again")
+        self.assertIn("스스로 다시", err)
+
+    def test_without_an_approved_set_a_broken_template_is_named_as_before(self):
+        self.seed(tmpl=self.NEW)
+        self.set_pending()
+        rc, out, err = self.run_dept("promote-if-pending")
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("반쪽", err)
+        self.assertEqual(self.pushes("CEO 승격 보류(템플릿 상위집합 검사 실패)"), 1)
 
 
 if __name__ == "__main__":

@@ -597,6 +597,17 @@ impl MinuteWindow {
     }
 }
 
+/// One [`AlertKey`] of a CSO seat's own alerts on its way to the master seat (0.14.57 P6): [`CSO_OWN_REPEAT_SECS`] apart.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct CsoOwnRepeat {
+    /// Monotonic time of the last notice that entered the master queue.
+    pub sent: Option<f64>,
+    /// Monotonic time of the last overflow-ledger row for this key.
+    pub recorded: Option<f64>,
+    /// Arrivals since the last notice; the next notice carries them.
+    pub held: u64,
+}
+
 /// 라우터의 살아있는 상태. **전용 Mutex 하나**에 담긴다 — 큐 계열 락 순서 규약
 /// (restored_queue → surfaces → pending_queue) **밖**의 독립 락이고, 이 락을 쥔 채
 /// 다른 어떤 락도 잡지 않는다(그래서 락쌍이 만들어지지 않는다).
@@ -611,6 +622,9 @@ pub struct RouteState {
     /// (룰 10종이면 시간당 1,200줄). 발행에도 같은 쿨다운을 걸어 "억제도 보이되 소음이 되지는 않게"
     /// 한다. **판정에는 쓰이지 않는다**(제외는 시간이 지나도 제외다).
     pub last_ignored: HashMap<AlertKey, f64>,
+    /// A CSO seat's own alerts on their way to the master seat, per key. In memory only: after a restart a key may send
+    /// one notice early, which is the safe direction.
+    pub cso_own: HashMap<AlertKey, CsoOwnRepeat>,
     /// 최근 적재 단조 시각들(상한 창 · **전 키 합산** — 관측 `routed_1h`) — 두 몫의 상한(20 + 26/h)이 길이를 유계로 만든다.
     pub routed_window: VecDeque<f64>,
     /// ★(R1-F1 · 게이트 수정 1회차 R1R3-2) 배차된 **모든** clear 개시 신호([`is_clear_signal`])의 단조 시각들 — [`CLEAR_RESERVE`] 몫의
@@ -661,6 +675,8 @@ pub struct RouteState {
     pub last_compact_mono: f64,
     /// (0.14.56 X-8 CARRIER) the office.spool leg's in-memory part ([`OfficeSpoolMem`]).
     pub office_spool: OfficeSpoolMem,
+    /// 0156-WAKES: what the seat was told already ([`crate::wake_news`]).
+    pub news: crate::wake_news::News,
 }
 
 /// ★(0.14.31 · 독립 판정 triage X3) **버려도 되는가**는 접기 우선순위([`RouteState::fold_rank`])와
@@ -697,6 +713,9 @@ impl RouteState {
         // (죽은 좌석의 키가 데몬 수명 내내 남지 않게).
         self.last_routed.retain(|_, t| mono - *t <= 2.0 * COOLDOWN_SECS);
         self.last_ignored.retain(|_, t| mono - *t <= 2.0 * COOLDOWN_SECS);
+        self.cso_own.retain(|_, r| {
+            [r.sent, r.recorded].iter().flatten().any(|t| mono - *t <= 2.0 * CSO_OWN_REPEAT_SECS)
+        });
     }
 
     /// 제외 관측을 지금 발행해도 되는가(쿨다운 1개 창) — 발행하기로 하면 시각을 세운다.
@@ -813,6 +832,26 @@ impl RouteState {
             self.pending_gen += 1;
         }
         self.reading_at.remove(key);
+        dropped
+    }
+
+    /// A4578 S0 R-S0-5 (plan line 154: a held login alert reached the CSO for seats 679 and 681 after both had closed): a held
+    /// `health.alert` of a seat that is not in `live` (the seats that run now) is dropped. An entry the queue already owns
+    /// (`admitted_as`) is left to the queue, as in [`RouteState::drop_unadmitted`]; every other event's key stays, the seat's
+    /// own `surface.exited` among them. Returns how many were dropped.
+    pub fn drop_alerts_of_closed_seats(&mut self, live: &[u64]) -> usize {
+        let gone: Vec<AlertKey> = self
+            .pending
+            .keys()
+            .filter(|k| k.name == "health.alert" && k.surface.is_some_and(|s| !live.contains(&s)))
+            .cloned()
+            .collect();
+        let mut dropped = 0;
+        for k in &gone {
+            if self.drop_unadmitted(k) {
+                dropped += 1;
+            }
+        }
         dropped
     }
 
@@ -1154,10 +1193,14 @@ impl RouteState {
             .pending
             .iter()
             .map(|(k, p)| {
-                json!({"name": k.name, "surface": k.surface, "detail": k.detail,
+                let mut row = json!({"name": k.name, "surface": k.surface, "detail": k.detail,
                        "first_seen": p.first_seen, "last_seen": p.last_seen,
                        "count": p.count, "summary": p.summary, "reason": p.reason,
-                       "admitted_as": p.admitted_as, "admit_durable": p.admit_durable})
+                       "admitted_as": p.admitted_as, "admit_durable": p.admit_durable});
+                if let Some(fact) = self.news.waiting.get(k) {
+                    row["fact"] = fact.to_json();
+                }
+                row
             })
             .collect();
         let to_epoch = |m: f64| now.epoch - (now.mono - m);
@@ -1172,8 +1215,12 @@ impl RouteState {
                 json!({"name": k.name, "surface": k.surface, "detail": k.detail, "at": to_epoch(*m)})
             })
             .collect();
-        json!({"v": PENDING_SCHEMA, "saved_at": now.epoch, "pending": rows,
-               "routed_at": routed_at, "clear_signal_routed_at": clear_signal_routed_at, "cooldowns": cooldowns})
+        let mut doc = json!({"v": PENDING_SCHEMA, "saved_at": now.epoch, "pending": rows,
+               "routed_at": routed_at, "clear_signal_routed_at": clear_signal_routed_at, "cooldowns": cooldowns});
+        if !self.news.told.is_empty() {
+            doc["told"] = self.news.to_json();
+        }
+        doc
     }
 
     /// 영속 복원(순수) — 복원분의 `first_mono` 는 `0.0` 이다: 재기동 전부터 기다린 것이므로
@@ -1182,6 +1229,7 @@ impl RouteState {
         // 나이는 **음수가 되지 않게** 자른다 — 저장 후 벽시계가 뒤로 보정되면 age 가 음수가 되고
         // 그러면 예산이 "미래에 쓴 것" 으로 계상돼 상한이 헐거워진다(보수적으로 = 막는 방향).
         let age = |t: f64| (now.epoch - t).max(0.0);
+        self.news.restore(&doc["told"], now.epoch);
         let key_of = |r: &Value| -> Option<AlertKey> {
             let name = r.get("name").and_then(|v| v.as_str())?;
             if !routable(name) {
@@ -1259,6 +1307,9 @@ impl RouteState {
                 .and_then(|v| v.as_str())
                 .map(|s| sanitize_line(s, 128))
                 .filter(|s| !s.is_empty());
+            if let Some(fact) = crate::wake_news::Fact::from_json(&r["fact"]) {
+                self.news.waiting.insert(key.clone(), fact);
+            }
             self.pending.insert(
                 key,
                 PendingAlert {
@@ -1624,7 +1675,6 @@ fn generic_value(v: &Value) -> Option<String> {
     }
 }
 
-/// 이벤트 payload → 1줄 요약. 알려진 이벤트는 고정 서식, 그 밖(watchdog.*)은 정렬된 스칼라 4개.
 pub fn summarize_payload(name: &str, payload: &Value) -> String {
     let s = match name {
         // ★(triage X12) 룰 이름은 **불투명 식별자**로만 싣는다(원문은 이벤트 payload 로).
@@ -1651,7 +1701,8 @@ pub fn summarize_payload(name: &str, payload: &Value) -> String {
             //   중복 집행을 데몬이 건너뛰게 한다(rc 87). 문자열 값만 싣는다(없으면 종전 문면).
             let fire = payload.get("fire_id").and_then(Value::as_str).filter(|f| !f.is_empty()).map_or_else(String::new, |f| format!(" fire={f}"));
             // ★(RR2-ROLE-2) 재배달 — 같은 통보(같은 fire)를 집행 시도가 사이클을 끝내지 못한 뒤 한 번 더 알린다(새 발화 아님).
-            let redelivery = if payload.get("redelivery").and_then(Value::as_bool) == Some(true) { " redelivery" } else { "" };
+            // 0156-FLOORDIP: the sheets forbid a second try after 1, 84, 85 or no code (rc=-); for an emergency the daemon takes it, so the line says so.
+            let redelivery = if payload["redelivery"] != true { "" } else if payload["emergency"] == true { " redelivery 비상: 1·84·85·- 뒤에도 같은 --fire 로 다시 집행하라" } else { " redelivery" };
             Some(format!("role={role} context={pct}% threshold={th}%{fire}{redelivery}"))
         }
         "queue.depth_high" => {
@@ -2083,6 +2134,8 @@ pub enum EnqueueErr {
     Frozen,
     /// ★적재 직전에 그 좌석이 더는 지목한 역할의 보유자가 아니다(인계 경쟁).
     RoleChanged,
+    /// CEO A6043: the seat's prompt would run this text as a shell command (`cys::shell_sign`).
+    ShellSign,
 }
 
 impl EnqueueErr {
@@ -2093,6 +2146,7 @@ impl EnqueueErr {
             EnqueueErr::EmptySeat => "empty_seat",
             EnqueueErr::Frozen => "delivery_frozen",
             EnqueueErr::RoleChanged => "role_changed",
+            EnqueueErr::ShellSign => cys::shell_sign::CODE,
         }
     }
 }
@@ -2127,6 +2181,12 @@ pub fn enqueue_into_seat(
     freeze_guard: FreezeGuard,
     ttl_secs: Option<u64>,
 ) -> Result<(String, usize), EnqueueErr> {
+    if cys::shell_sign::runs(&text) {
+        use cys::refusing_checks as checks;
+        let counted = checks::count(&cys::pack::pack_dir(), checks::SHELL_SIGN, origin, "refused", from.as_deref().unwrap_or("daemon"), "a text of the daemon itself");
+        eprintln!("[cysd] shell_sign: a text of {origin} for surface:{sid} starts with ! and was not queued (counted: {})", counted.is_ok());
+        return Err(EnqueueErr::ShellSign);
+    }
     let (entry, depth) = {
         let surfaces = daemon.surfaces.lock().unwrap();
         let surface = surfaces.get(&sid).cloned().ok_or(EnqueueErr::SeatGone)?;
@@ -2168,8 +2228,8 @@ pub fn enqueue_into_seat(
         // TTL 은 호출자가 명시할 때만 싣는다. `None` 이면 데몬 기본(`CYS_QUEUE_TTL_SECS` · 기본 6h)을 그대로
         // 상속한다 — 여기서 6h 를 박으면 운영자가 조정한 TTL 을 이 경로만 무시하는 새 예외축이 생긴다.
         // ★(0.14.42 · 설계 H2) 명시하는 호출자는 스케줄 하드축 우회 하나다(주기 잡 TTL ≤ 주기 · 대기를 1회분으로).
-        let mut entry = daemon.next_queue_entry(text, from, origin);
-        entry.ttl_secs = ttl_secs;
+        let entry = daemon.try_next_surface_queue_entry(&surface, text, from, origin, ttl_secs)
+            .ok_or(EnqueueErr::QueueFull)?;
         q.push_back(entry.clone());
         (entry, q.len())
     };
@@ -2221,10 +2281,24 @@ fn state_dir(daemon: &Arc<Daemon>) -> std::path::PathBuf {
     crate::state::state_dir(&daemon.socket_path)
 }
 
+fn quarantine_generation(daemon: &Daemon) -> Option<&str> {
+    daemon.queue_quarantine.as_deref().map(|runtime| runtime.alert_generation())
+}
+
+fn tag_quarantine_generation(row: &mut Value, generation: Option<&str>) {
+    if let Some(generation) = generation {
+        row[crate::queue_quarantine::ALERT_GENERATION_FIELD] = json!(generation);
+    }
+}
+
+fn is_current_contribution(row: &Value, generation: &str) -> bool {
+    row[crate::queue_quarantine::ALERT_GENERATION_FIELD].as_str() == Some(generation)
+}
+
 /// 미해결 집합을 디스크에 반영한다(변경이 있을 때만). 상태 락은 **직렬화까지만** 잡고
 /// 파일 I/O 는 밖에서 한다(락 밖 I/O 관례 · `persist_queue_state` 와 같은 규율).
 pub fn persist_pending(daemon: &Arc<Daemon>, now: Now, force: bool) {
-    let (doc, gen) = {
+    let (mut doc, gen) = {
         let mut st = state_lock(daemon);
         // ★(리뷰 R2) 복원이 실패한 세대는 **원본을 덮지 않는다**. 못 읽은 파일 위에 빈 상태를
         //   쓰면 사람이 되찾을 마지막 사본까지 사라진다.
@@ -2242,6 +2316,7 @@ pub fn persist_pending(daemon: &Arc<Daemon>, now: Now, force: bool) {
         st.last_persist_mono = now.mono;
         (st.pending_snapshot_json(now), st.pending_gen)
     };
+    tag_quarantine_generation(&mut doc, quarantine_generation(daemon));
     let dir = state_dir(daemon);
     let _ = std::fs::create_dir_all(&dir);
     match crate::governance::write_json_atomic(&dir, PENDING_FILE, &doc.to_string()) {
@@ -2413,7 +2488,7 @@ pub fn load_pending(daemon: &Arc<Daemon>, now: Now) -> usize {
             return 0;
         }
     };
-    let doc = match serde_json::from_str::<Value>(&raw) {
+    let mut doc = match serde_json::from_str::<Value>(&raw) {
         Ok(d) => d,
         Err(e) => {
             quarantine_pending(daemon, &path, "corrupt", &e.to_string(), now);
@@ -2450,6 +2525,14 @@ pub fn load_pending(daemon: &Arc<Daemon>, now: Now) -> usize {
             "pending_over_absolute_max",
             &format!("보류 {doc_rows}종 > 절대 상한 {PENDING_ABSOLUTE_MAX} — 앞의 {PENDING_ABSOLUTE_MAX}종만 복원한다"),
         );
+    }
+    if let Some(generation) = quarantine_generation(daemon) {
+        if !is_current_contribution(&doc, generation) {
+            // Attribution already preserves the inherited snapshot. Keep its
+            // rate budget and cooldowns, and exclude its contributions before
+            // either restore or admission reconciliation sees them.
+            doc["pending"] = json!([]);
+        }
     }
     let n = {
         let mut st = state_lock(daemon);
@@ -2670,7 +2753,7 @@ fn read_folded_all(daemon: &Arc<Daemon>) -> std::io::Result<FoldedParse> {
         raw.push('\n');
     }
     raw.push_str(&current.unwrap_or_default());
-    Ok(parse_folded(&raw))
+    Ok(parse_folded_for_generation(&raw, quarantine_generation(daemon)))
 }
 
 /// 판독하지 못한 줄이 든 접힘 원장을 **옆으로 치운다**(rename · 바이트 보존 · 삭제 아님).
@@ -2782,10 +2865,12 @@ fn block_fold(daemon: &Arc<Daemon>, why: &str) {
     );
 }
 
-fn folded_row(key: &AlertKey, p: &PendingAlert, now: Now) -> Value {
-    json!({"folded_at": now.epoch, "name": key.name, "surface": key.surface,
+fn folded_row(key: &AlertKey, p: &PendingAlert, now: Now, generation: Option<&str>) -> Value {
+    let mut row = json!({"folded_at": now.epoch, "name": key.name, "surface": key.surface,
            "detail": key.detail, "first_seen": p.first_seen, "last_seen": p.last_seen,
-           "count": p.count, "summary": p.summary, "reason": p.reason})
+           "count": p.count, "summary": p.summary, "reason": p.reason});
+    tag_quarantine_generation(&mut row, generation);
+    row
 }
 
 /// 접힘 원장 파싱 결과 — 되살릴 행과 **판독하지 못한 줄 수**를 함께 돌려준다.
@@ -2797,7 +2882,12 @@ struct FoldedParse {
 
 /// 접힘 원장 파싱 — 키로 **병합**하고 우선순위(에지 1회 먼저 · 그 다음 오래된 것)로 정렬한다.
 /// 비대상 이름·깨진 줄은 버린다(파일이 조작돼도 되먹임 이름이 되살아나지 않는다).
+#[cfg(test)]
 fn parse_folded(raw: &str) -> FoldedParse {
+    parse_folded_for_generation(raw, None)
+}
+
+fn parse_folded_for_generation(raw: &str, generation: Option<&str>) -> FoldedParse {
     let mut merged: BTreeMap<AlertKey, PendingAlert> = BTreeMap::new();
     // ★(수렴 R2 · triage X2 잔여) **버린 이유를 가른다.** "비대상 이름이라 버렸다" 는 의도된
     //   정책이고, "판독하지 못해 버렸다" 는 손상이다. 종전에는 둘이 같은 모양(조용한 continue)
@@ -2819,6 +2909,11 @@ fn parse_folded(raw: &str) -> FoldedParse {
             damaged += 1; // 우리가 쓴 행은 언제나 문자열 name 을 진다 — 없으면 손상이다
             continue;
         };
+        if generation.is_some_and(|id| !is_current_contribution(&r, id)) {
+            // The preserved predecessor cannot supply the count or summary
+            // of a fresh event, even on the first surviving cold read.
+            continue;
+        }
         if !routable(name) || name == OVERFLOW_NAME {
             continue; // 정책상 폐기(되먹임 이름이 되살아나지 않는다) — 손상이 아니다
         }
@@ -2910,7 +3005,7 @@ fn write_folded_rows(daemon: &Arc<Daemon>, rows: &[(AlertKey, PendingAlert)], no
     }
     let mut body = String::new();
     for (k, p) in rows {
-        body.push_str(&folded_row(k, p, now).to_string());
+        body.push_str(&folded_row(k, p, now, quarantine_generation(daemon)).to_string());
         body.push('\n');
     }
     crate::governance::write_json_atomic(&dir, FOLDED_FILE, &body)?;
@@ -3062,7 +3157,7 @@ fn spill_folded(daemon: &Arc<Daemon>, victims: &[(AlertKey, PendingAlert)], now:
     // 위의 개행 보정과 파싱의 행 단위 복구가 남은 층이다.
     let mut buf = String::new();
     for (k, p) in victims {
-        buf.push_str(&folded_row(k, p, now).to_string());
+        buf.push_str(&folded_row(k, p, now, quarantine_generation(daemon)).to_string());
         buf.push('\n');
     }
     f.write_all(buf.as_bytes())?;
@@ -3369,7 +3464,13 @@ fn commit_routed(
     budget: BudgetDurability,
 ) {
     let durable = daemon.queue_wal_durable();
-    state_lock(daemon).mark_admitted(&item.key, entry_id, durable);
+    {
+        let mut st = state_lock(daemon);
+        if let Some(fact) = st.news.waiting.remove(&item.key) {
+            st.news.tell(fact, entry_id, now.epoch);
+        }
+        st.mark_admitted(&item.key, entry_id, durable);
+    }
     persist_pending(daemon, now, true);
     if durable {
         state_lock(daemon).ack_admitted(&item.key);
@@ -3395,6 +3496,8 @@ fn hold_reason_for(e: EnqueueErr) -> HoldReason {
         EnqueueErr::QueueFull => HoldReason::QueueHeadroom,
         EnqueueErr::EmptySeat => HoldReason::EmptySeat,
         EnqueueErr::Frozen => HoldReason::Paused,
+        // Cannot happen: every alert starts with its label.
+        EnqueueErr::ShellSign => HoldReason::EmptySeat,
     }
 }
 
@@ -3421,7 +3524,18 @@ fn announce_ignored(daemon: &Arc<Daemon>, key: &AlertKey, reason: IgnoreReason, 
 /// 영구히 굶는다(codex blocking). 신규도 같은 줄에 세우고 **나이순** 으로만 배차한다.
 ///
 /// 반환: 이번 호출에서 적재된 건수.
+fn floor_route_allowed(daemon:&Daemon, item:&AlertItem)->bool {
+    if item.key.name!="context.threshold" {return true;}
+    let Some(s)=item.key.surface.and_then(|sid|daemon.get_surface(sid)) else{return true};
+    let now=crate::usage::ctx_guard_now(daemon);
+    s.clear_floor.refresh(daemon,&s,now);
+    let seq=item.summary.split_whitespace().find_map(|field|field.strip_prefix("fire="))
+        .and_then(|f|crate::handlers::ctx_guard_fire_seq(daemon,s.id,f));
+    s.clear_floor.allows(seq,now)
+}
+
 pub fn route_once(daemon: &Arc<Daemon>, item: &AlertItem, now: Now) -> usize {
+    if !floor_route_allowed(daemon,item){return 0;}
     let ctx = route_ctx(daemon, now);
     // 자기 좌석 이벤트는 대기열에 **들이지 않는다**(되돌아올 상태가 아니다 — 무한 보관 금지).
     if !routable(&item.key.name) {
@@ -3518,6 +3632,14 @@ pub fn route_once(daemon: &Arc<Daemon>, item: &AlertItem, now: Now) -> usize {
 
 /// 이벤트 1건 처리(구독 루프·검체 공용 진입점).
 pub fn handle_event(daemon: &Arc<Daemon>, event: &Value, now: Now) {
+    if event["name"]=="context.threshold" {
+        if let Some(s)=event["surface_id"].as_u64().and_then(|sid|daemon.get_surface(sid)) {
+            s.clear_floor.refresh(daemon,&s,crate::usage::ctx_guard_now(daemon));
+            let seq=event["payload"]["fire_id"].as_str().and_then(|f|crate::handlers::ctx_guard_fire_seq(daemon,s.id,f));
+            if !s.clear_floor.allows(seq,crate::usage::ctx_guard_now(daemon)) {return;}
+        }
+    }
+
     // ★(0.14.56 X-8 CARRIER) the spool watch's observation goes to this daemon's own master (and, on the base, the
     //   Secretariat digest). Intercepted BEFORE `routable`/`summarize`, so it never enters the CSO pending set.
     if event.get("name").and_then(Value::as_str) == Some(OFFICE_SPOOL_EVENT) {
@@ -3531,6 +3653,19 @@ pub fn handle_event(daemon: &Arc<Daemon>, event: &Value, now: Now) {
     let Some(item) = summarize(event) else {
         return;
     };
+    // A4578 S0 R-S0-5: a seat closed - held health alerts of the seats this daemon KNOWS closed are dropped: the one in this
+    // event and every seat its map still holds as exited (the reap removes a seat about 60 s after its exit event, which has
+    // dropped its alerts by then). An id the daemon does not hold is never taken as closed. The closed ids are read before
+    // the route lock (it is never held while another lock is taken); the close notice itself routes on as before.
+    if item.key.name == "surface.exited" {
+        let closed: Vec<u64> = {
+            let map = daemon.surfaces.lock().unwrap_or_else(|e| e.into_inner());
+            map.values().filter(|s| s.exited.load(Ordering::Relaxed)).map(|s| s.id).chain(item.key.surface).collect()
+        };
+        let mut st = state_lock(daemon);
+        let live: Vec<u64> = st.pending.keys().filter_map(|k| k.surface).filter(|s| !closed.contains(s)).collect();
+        st.drop_alerts_of_closed_seats(&live);
+    }
     // ★0.15.3 U4: a rate alert built on a reading past the age limit is not delivered (and drops an older held copy of the key).
     if let Some(ra) = payload_reading_at(event) {
         let mut st = state_lock(daemon);
@@ -3548,17 +3683,58 @@ pub fn handle_event(daemon: &Arc<Daemon>, event: &Value, now: Now) {
         route_cso_self_threshold(daemon, event, &item, now);
         return;
     }
+    // ★(0.14.57 · P6) A CSO seat's own queue and health alarms go to the master seat too. The seat whose job is to unblock
+    //   the others cannot report its own blockage, and an alarm delivered into that seat's queue cannot arrive. Same
+    //   shape as B-439: it returns here, so decide() and the CsoOwnSurface drop stay as they are for everything else.
+    if is_cso_own_seat_alert(daemon, event, &item) {
+        route_cso_own_alert(daemon, event, &item, now);
+        return;
+    }
+    // ═══ DEATH PATH (0.14.57 · P6 · CEO ruling 07b4737d1aeb8034, clause 2) ═══════════════════════════════════════════
+    // `surface.exited` of a CSO seat goes to the master seat, on purpose and by name. It is published after exited=true,
+    // so nothing built on the seat set reaches it, and it used to land in the payload-role drop just below and return.
+    // It fires once for a surface. Every other CSO-own event in that branch stays dropped.
+    if is_cso_own_exit(daemon, event, &item) {
+        route_cso_own_alert(daemon, event, &item, now);
+        return;
+    }
     // ★출처가 CSO 자신인 생애 이벤트(`surface.exited{role:"cso*"}`)는 좌석 생존 여부와 무관하게
     //   제외한다 — 발행 시점에 이미 exited=true 라 좌석 집합만으로는 잡히지 않는다.
     if payload_role_is_cso(event) {
         announce_ignored(daemon, &item.key, IgnoreReason::CsoOwnSurface, now, true);
         return;
     }
+    // 0156-WAKES (row 55): is this news for the seat? Not news = nothing is delivered; the event is on the bus already.
+    let Some(item) = crate::wake_news::only_news(daemon, event, item, now) else {
+        return;
+    };
     route_once(daemon, &item, now);
 }
 
 /// The seat role that receives a CSO's own context.threshold (B-439). Exact match: `master-2` is not the master seat.
 pub const CSO_SELF_THRESHOLD_TARGET_ROLE: &str = "master";
+
+/// A CSO seat's own alarms that go to the master seat, by name (0.14.57 P6). `context.threshold` has its own route (B-439).
+const CSO_OWN_SEAT_ALERTS: [&str; 3] = ["queue.depth_high", "queue.starved", "health.alert"];
+
+/// One notice per [`AlertKey`] in this window enters the master queue, and one overflow-ledger row. These events carry no
+/// fire id, and the two queue events come back every [`COOLDOWN_SECS`] from a seat that stays blocked, so a repeat is
+/// bounded by time and by the notice still waiting in the master queue. Arrivals in between are carried by the next notice.
+pub const CSO_OWN_REPEAT_SECS: f64 = 1800.0;
+
+/// Is this one of [`CSO_OWN_SEAT_ALERTS`] of a CSO seat? The same two tests as [`is_cso_self_threshold`]: these events
+/// usually carry the seat's role, and `health.alert` has none.
+fn is_cso_own_seat_alert(daemon: &Arc<Daemon>, event: &Value, item: &AlertItem) -> bool {
+    CSO_OWN_SEAT_ALERTS.contains(&item.key.name.as_str())
+        && (payload_role_is_cso(event) || item.key.surface.is_some_and(|s| cso_seats_detail(daemon).0.contains(&s)))
+}
+
+/// Is this the exit of a CSO seat (the death path in [`handle_event`])? Same two tests: the payload role is what a real exit
+/// carries, and a cso-bound seat can publish with another payload role.
+fn is_cso_own_exit(daemon: &Arc<Daemon>, event: &Value, item: &AlertItem) -> bool {
+    item.key.name == "surface.exited"
+        && (payload_role_is_cso(event) || item.key.surface.is_some_and(|s| cso_seats_detail(daemon).0.contains(&s)))
+}
 
 /// Is this a CSO seat's own `context.threshold`? Both CSO-own tests of the routing path count: the payload role (the
 /// drop in [`handle_event`]) and the seat being bound to a cso* role (the drop in [`route_once`]).
@@ -3572,6 +3748,11 @@ fn is_cso_self_threshold(daemon: &Arc<Daemon>, event: &Value, item: &AlertItem) 
 const CSO_SELF_MARK: &str = " | this is the CSO's OWN context threshold (";
 /// Tag before the bus seq inside that sentence (read back by [`cso_self_notice_bus_seq`]).
 const CSO_SELF_SEQ_TAG: &str = ", bus seq ";
+
+/// The key detail as the master reads it: a health rule name is free text a node chooses, so only its hash goes out.
+fn cso_own_key_tag(key: &AlertKey) -> String {
+    key.detail.as_deref().map_or_else(|| "-".to_string(), opaque_label)
+}
 
 /// Text for the master seat: the same `[alert] …` line the CSO gets for other seats, plus one sentence on the same line
 /// (no newline inside a queued text) saying whose threshold it is, which bus publication carried it and the command
@@ -3635,17 +3816,10 @@ fn cso_self_row(kind: &str, item: &AlertItem, bus_seq: Option<u64>, now: Now) ->
     row
 }
 
-/// Deliver a CSO's own `context.threshold` to the master seat queue (B-439). When it cannot be delivered (no master
-/// seat, an empty master seat, a frozen or full queue) the fact goes to the existing overflow ledger
-/// ([`REFUSED_FILE`] via [`append_refused`], the same record the became-CSO path writes) and an event says so — it is
-/// never dropped silently. A repeat of a fire whose notice still waits in the master queue adds no second entry and is
-/// recorded the same way (BAR-R2-AMEND-1 C1a); once that notice is delivered, a repeat (a redelivery) enqueues again
-/// (C1b). Thresholds, fire/resolved bookkeeping and the pending set are not touched.
-fn route_cso_self_threshold(daemon: &Arc<Daemon>, event: &Value, item: &AlertItem, now: Now) {
-    let payload = event.get("payload").unwrap_or(&Value::Null);
-    // The hint must name the seat's CSO role: a cso-bound seat can publish with another payload role, and
-    // `--role <that role>` would cycle a different seat (R1-1).
-    let role: String = match payload.get("role").and_then(Value::as_str).filter(|r| !r.is_empty()) {
+/// The seat's CSO role for a hint. It must name the seat's CSO role: a cso-bound seat can publish with another payload
+/// role, and `--role <that role>` would cycle a different seat (R1-1).
+fn cso_role_of(daemon: &Arc<Daemon>, payload: &Value, item: &AlertItem) -> String {
+    match payload.get("role").and_then(Value::as_str).filter(|r| !r.is_empty()) {
         Some(r) if r.starts_with(CSO_ROLE_PREFIX) => r.to_string(),
         _ => item
             .key
@@ -3655,7 +3829,149 @@ fn route_cso_self_threshold(daemon: &Arc<Daemon>, event: &Value, item: &AlertIte
                 roles.iter().find(|(r, s)| **s == sid && is_cso_role(r)).map(|(r, _)| r.clone())
             })
             .unwrap_or_else(|| CSO_ROLE_PREFIX.to_string()),
+    }
+}
+
+/// Queue `text` for the master seat, or say why it cannot be: the cause goes into the overflow-ledger row's kind.
+fn enqueue_for_master(daemon: &Arc<Daemon>, master: Option<u64>, text: String) -> Result<(u64, String, usize), &'static str> {
+    match master {
+        None => Err("no_master"),
+        Some(sid) => enqueue_into_seat(
+            daemon,
+            sid,
+            text,
+            Some(ALERT_FROM.to_string()),
+            ALERT_ORIGIN,
+            CSO_QUEUE_HEADROOM,
+            Some(RoleGuard::Exact(CSO_SELF_THRESHOLD_TARGET_ROLE)),
+            FreezeGuard::DaemonAndSeat,
+            None,
+        )
+        .map(|(entry_id, depth)| (sid, entry_id, depth))
+        .map_err(|e| match e {
+            EnqueueErr::SeatGone | EnqueueErr::RoleChanged => "no_master",
+            EnqueueErr::EmptySeat => "empty_master_seat",
+            EnqueueErr::QueueFull => "master_queue_full",
+            EnqueueErr::Frozen => "paused",
+            EnqueueErr::ShellSign => cys::shell_sign::CODE,
+        }),
+    }
+}
+
+/// Head of the sentence [`cso_own_alert_text`] adds, also an anchor of the identity [`cso_own_notice_waits`] reads.
+const CSO_OWN_MARK: &str = " | this alert is about the CSO's OWN seat (";
+/// Tag before the key detail inside that sentence.
+const CSO_OWN_KEY_TAG: &str = ", key ";
+
+/// Text for the master seat: the same `[alert] …` line the CSO gets for other seats, plus one sentence on the same line
+/// saying whose seat it is and what master can do. It carries the key detail: `health.alert` shares its head between rules.
+pub fn cso_own_alert_text(item: &AlertItem, role: &str, bus_seq: Option<u64>, repeat: u64) -> String {
+    let seq = bus_seq.map_or_else(|| "-".to_string(), |s| s.to_string());
+    let key = cso_own_key_tag(&item.key);
+    let hint = if is_one_shot(&item.key.name) {
+        format!("no CSO reads alerts until the seat is back - master decides: cys status --json, then cys launch-agent --role {role}")
+    } else {
+        format!("the CSO cannot report this itself - master decides: cys status --json, then cys cycle-agent --role {role}")
     };
+    format!("{}{CSO_OWN_MARK}{role}{CSO_SELF_SEQ_TAG}{seq}{CSO_OWN_KEY_TAG}{key}); {hint}", render_text(item, repeat))
+}
+
+/// Does a notice for this key still wait in the master queue? See [`cso_self_pending_entry`] for what presence means.
+fn cso_own_notice_waits(daemon: &Arc<Daemon>, master: u64, key: &AlertKey) -> bool {
+    let Some(surface) = daemon.get_surface(master) else { return false };
+    let head = format!("{} ", alert_text_prefix(key));
+    let tail = format!("{CSO_OWN_KEY_TAG}{}); ", cso_own_key_tag(key));
+    let q = surface.pending_queue.lock().unwrap();
+    q.iter().any(|e| {
+        e.origin == ALERT_ORIGIN
+            && e.from.as_deref() == Some(ALERT_FROM)
+            && e.text.starts_with(&head)
+            && e.text.contains(CSO_OWN_MARK)
+            && e.text.contains(&tail)
+    })
+}
+
+/// Deliver one of a CSO seat's own alarms to the master seat queue (0.14.57 P6), the B-439 route with no fire id. A repeat
+/// adds nothing while a notice for its key waits in the master queue or inside [`CSO_OWN_REPEAT_SECS`]; the next notice
+/// carries the count. When it cannot be delivered the cause and the key go to the overflow ledger, one row per key per
+/// [`CSO_OWN_REPEAT_SECS`]: never dropped silently, never put in the CSO inbox. A master that comes back is told at the
+/// next arrival, the ledger window does not hold that back.
+fn route_cso_own_alert(daemon: &Arc<Daemon>, event: &Value, item: &AlertItem, now: Now) {
+    let payload = event.get("payload").unwrap_or(&Value::Null);
+    let role = cso_role_of(daemon, payload, item);
+    let bus_seq = event.get("seq").and_then(Value::as_u64);
+    let master = daemon.roles.lock().unwrap().get(CSO_SELF_THRESHOLD_TARGET_ROLE).copied();
+    let waiting = master.is_some_and(|sid| cso_own_notice_waits(daemon, sid, &item.key));
+    let repeat = {
+        let mut st = state_lock(daemon);
+        st.prune(now.mono);
+        let r = st.cso_own.entry(item.key.clone()).or_default();
+        r.held += 1;
+        if waiting || r.sent.is_some_and(|t| now.mono - t < CSO_OWN_REPEAT_SECS) {
+            return;
+        }
+        r.held
+    };
+    let text = cso_own_alert_text(item, &role, bus_seq, repeat);
+    match enqueue_for_master(daemon, master, text) {
+        Ok((sid, entry_id, depth)) => {
+            {
+                let mut st = state_lock(daemon);
+                let r = st.cso_own.entry(item.key.clone()).or_default();
+                r.sent = Some(now.mono);
+                r.held = 0;
+            }
+            publish_route(
+                daemon,
+                "alert_route.cso_own_to_master",
+                json!({"name": item.key.name, "surface_id": item.key.surface, "detail": item.key.detail,
+                       "role": role, "bus_seq": bus_seq, "repeat": repeat, "master_surface": sid,
+                       "queue_entry_id": entry_id, "depth": depth}),
+            );
+        }
+        Err(cause) => {
+            let write = {
+                let mut st = state_lock(daemon);
+                let r = st.cso_own.entry(item.key.clone()).or_default();
+                let write = !r.recorded.is_some_and(|t| now.mono - t < CSO_OWN_REPEAT_SECS);
+                if write {
+                    r.recorded = Some(now.mono);
+                }
+                write
+            };
+            if !write {
+                return;
+            }
+            let mut row = cso_self_row(&format!("cso_own_alert_{cause}"), item, bus_seq, now);
+            row["role"] = json!(role);
+            row["repeat"] = json!(repeat);
+            let archived = append_refused(daemon, &[row]);
+            publish_route(
+                daemon,
+                "alert_route.cso_own_undelivered",
+                json!({"name": item.key.name, "surface_id": item.key.surface, "detail": item.key.detail,
+                       "role": role, "cause": cause, "repeat": repeat, "summary": item.summary,
+                       "archived_to": if archived.is_ok() { json!(REFUSED_FILE) } else { Value::Null },
+                       "archive_error": match &archived { Err(e) => json!(e.to_string()), Ok(()) => Value::Null },
+                       "note": if archived.is_ok() {
+                           "the CSO's own alarm could not reach the master seat - kept in the overflow ledger"
+                       } else {
+                           "LOST: could not reach the master seat and could not be written to the overflow ledger - this event is the last copy"
+                       }}),
+            );
+        }
+    }
+}
+
+/// Deliver a CSO's own `context.threshold` to the master seat queue (B-439). When it cannot be delivered (no master
+/// seat, an empty master seat, a frozen or full queue) the fact goes to the existing overflow ledger
+/// ([`REFUSED_FILE`] via [`append_refused`], the same record the became-CSO path writes) and an event says so — it is
+/// never dropped silently. A repeat of a fire whose notice still waits in the master queue adds no second entry and is
+/// recorded the same way (BAR-R2-AMEND-1 C1a); once that notice is delivered, a repeat (a redelivery) enqueues again
+/// (C1b). Thresholds, fire/resolved bookkeeping and the pending set are not touched.
+fn route_cso_self_threshold(daemon: &Arc<Daemon>, event: &Value, item: &AlertItem, now: Now) {
+    let payload = event.get("payload").unwrap_or(&Value::Null);
+    let role = cso_role_of(daemon, payload, item);
     let fire = payload.get("fire_id").and_then(Value::as_str).filter(|f| !f.is_empty());
     let bus_seq = event.get("seq").and_then(Value::as_u64);
     let text = cso_self_threshold_text(item, &role, fire, bus_seq);
@@ -3682,28 +3998,7 @@ fn route_cso_self_threshold(daemon: &Arc<Daemon>, event: &Value, item: &AlertIte
             return;
         }
     }
-    let result = match master {
-        None => Err("no_master"),
-        Some(sid) => enqueue_into_seat(
-            daemon,
-            sid,
-            text,
-            Some(ALERT_FROM.to_string()),
-            ALERT_ORIGIN,
-            CSO_QUEUE_HEADROOM,
-            Some(RoleGuard::Exact(CSO_SELF_THRESHOLD_TARGET_ROLE)),
-            FreezeGuard::DaemonAndSeat,
-            None,
-        )
-        .map(|(entry_id, depth)| (sid, entry_id, depth))
-        .map_err(|e| match e {
-            EnqueueErr::SeatGone | EnqueueErr::RoleChanged => "no_master",
-            EnqueueErr::EmptySeat => "empty_master_seat",
-            EnqueueErr::QueueFull => "master_queue_full",
-            EnqueueErr::Frozen => "paused",
-        }),
-    };
-    match result {
+    match enqueue_for_master(daemon, master, text) {
         Ok((sid, entry_id, depth)) => publish_route(
             daemon,
             "alert_route.cso_self_to_master",
@@ -3795,8 +4090,9 @@ pub fn dispatch(daemon: &Arc<Daemon>, now: Now) -> usize {
     let batch = {
         let mut st = state_lock(daemon);
         // ★0.15.3 U4: keep reading times only for keys still held (bounded by `pending`).
-        let RouteState { reading_at, pending, .. } = &mut *st;
+        let RouteState { reading_at, pending, news, .. } = &mut *st;
         reading_at.retain(|k, _| pending.contains_key(k));
+        news.waiting.retain(|k, _| pending.contains_key(k));
         scan_batch(&st)
     };
     let mut routed = 0usize;
@@ -3817,6 +4113,7 @@ pub fn dispatch(daemon: &Arc<Daemon>, now: Now) -> usize {
         // 대기열 적재는 **키당 정확히 1건**이다(폭풍 N건이 N줄이 되지 않는다 — 병합 count 는
         // 문안의 `(반복 N건)` 으로만 실린다).
         let item = AlertItem { key, summary: p.summary.clone() };
+        if !floor_route_allowed(daemon,&item){state_lock(daemon).drop_unadmitted(&item.key);continue;}
         let clear_signal = is_clear_signal(&item.key, &ctx);
         if (clear_signal && clear_capped) || (!clear_signal && general_capped) {
             continue;
@@ -4424,6 +4721,7 @@ fn office_spool_enqueue(daemon: &Arc<Daemon>, role: &str, text: String) -> Resul
         EnqueueErr::EmptySeat => "empty_seat",
         EnqueueErr::QueueFull => "queue_full",
         EnqueueErr::Frozen => "paused",
+        EnqueueErr::ShellSign => cys::shell_sign::CODE,
     })
 }
 
@@ -4845,9 +5143,135 @@ mod drills {
         Now::at(BOOT_GRACE_SECS + 100.0)
     }
 
+    /// A4578 S0 R-S0-5 wiring (W 693, 12-16; NOT RUN when written): a seat's `surface.exited` drops the held health alerts of
+    /// the seats this daemon knows closed - the one in the event and every seat it holds as exited. A running seat's alert
+    /// stays, and an id the daemon does not hold (as drill_edge_facts_route_even_when_the_hourly_cap_is_full uses) is never
+    /// taken as closed. Alerts are held by the boot grace.
+    #[test]
+    fn a4578_s0_r5_exit_drops_held_alerts_of_known_closed_seats_only() {
+        let daemon = drill_daemon("r5-exit");
+        let _cso = seat(&daemon, "cso");
+        let (w1, w2, w3) = (seat(&daemon, "worker-1"), seat(&daemon, "worker-2"), seat(&daemon, "worker-3"));
+        let early = Now::at(10.0);
+        for sid in [w1, w2, w3, 700] {
+            handle_event(&daemon, &ev("health.alert", Some(sid), json!({"rule": "not_logged_in"})), early);
+        }
+        assert_eq!(pending_len(&daemon), 4, "fixture: four alerts held in the boot grace");
+        daemon.get_surface(w2).expect("seat").exited.store(true, Ordering::Relaxed);
+        handle_event(&daemon, &ev("surface.exited", Some(w1), json!({"role": "worker-1", "agent": "claude"})), early);
+        let held: Vec<Option<u64>> =
+            daemon.alert_route.lock().unwrap().pending.keys().filter(|k| k.name == "health.alert").map(|k| k.surface).collect();
+        assert!(!held.contains(&Some(w1)), "the alert of the seat that exited is still held: {held:?}");
+        assert!(!held.contains(&Some(w2)), "the alert of a seat held as exited is still held: {held:?}");
+        assert!(held.contains(&Some(w3)), "a running seat's alert was dropped: {held:?}");
+        assert!(held.contains(&Some(700)), "an id this daemon does not hold was taken as closed: {held:?}");
+    }
+
     /// ★폭풍 봉인 ①(§7): 같은 사실 100건이 CSO 큐에 100줄이 되지 않는다 — 쿨다운이 1건만
     /// 통과시키고 나머지 99건은 **버려지지 않고** 키 하나로 접혀 보관되며, 쿨다운이 풀린 뒤
     /// 재평가가 그것을 **정확히 1건**으로 적재한다(폐기 0 · 폭주 0 을 한 검체가 함께 증명한다).
+    #[test]
+    fn row37_pressure_route_and_cso_hold() {
+        let s = crate::handlers::Row37TestSeat::new("cso");
+        let old = s.transcript.with_file_name("old.jsonl");
+        std::fs::write(&old, b"").unwrap();
+        *s.target.registered_transcript.lock().unwrap() = Some(old.display().to_string());
+        s.report(180_000, &old);
+        // A synthetic historical manual clear establishes the floor without a threshold command.
+        let t = s.complete(
+            old,
+            Value::Null,
+            248_874,
+            "confirmed",
+            |_, _| {},
+            |s| s.report(248_874, &s.transcript),
+        );
+        let master = s.daemon.roles.lock().unwrap()["master"];
+        let master_seat = s.daemon.get_surface(master).unwrap();
+        *master_seat.agent_meta.lock().unwrap() = Some(("claude".into(), "claude".into()));
+        let unrelated = seat(&s.daemon, "worker-2");
+        let n = depth(&s.daemon, unrelated);
+        let stale = ev(
+            "context.threshold",
+            Some(s.target.id),
+            json!({"role":"cso","context_pct":75,
+            "threshold":60,"fire_id":format!("{}:{}:411",s.daemon.started_at as u64,s.target.id)}),
+        );
+        {
+            let mut q = master_seat.pending_queue.lock().unwrap();
+            while q.len() < 100 {
+                q.push_back(
+                    s.daemon
+                        .next_queue_entry("fixture queued work".into(), None, "fixture"),
+                );
+            }
+        }
+        s.grow(89, t + 1.0);
+        let before_90 = s.guard()["floor"]["emergency_notice"].clone();
+        let mut urgent_ids = std::collections::BTreeSet::new();
+        for (i, pct) in [90, 93, 95].iter().enumerate() {
+            s.grow(*pct, t + 2.0 + i as f64);
+            urgent_ids.insert(s.guard()["floor"]["episode_id"].as_str().map(str::to_owned));
+            handle_event(&s.daemon, &stale, after_grace(&s.daemon));
+        }
+        let high = s.guard();
+        let depth_full = depth(&s.daemon, master);
+        master_seat.pending_queue.lock().unwrap().clear();
+        handle_event(&s.daemon, &stale, after_grace(&s.daemon));
+        let escaped = master_seat
+            .pending_queue
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.text.contains("cycle-agent") || e.text.contains("--fire"));
+        let other = enqueue_into_seat(
+            &s.daemon,
+            unrelated,
+            "fixture ordinary".into(),
+            None,
+            "fixture",
+            100,
+            None,
+            FreezeGuard::Daemon,
+            None,
+        );
+        assert!(other.is_ok() && depth(&s.daemon, unrelated) == n + 1);
+        assert_eq!(depth_full, 100);
+        assert!(before_90.is_null());
+        assert_eq!(
+            high["floor"]["emergency_notice"],
+            "context.clear_floor_emergency"
+        );
+        assert_eq!(high["floor"]["recipient"], "master", "the existing reciprocal seat owns the notice");
+        assert!(
+            urgent_ids.len() == 1 && !urgent_ids.contains(&None),
+            "duplicate/missing episode: {urgent_ids:?}"
+        );
+        assert!(
+            !escaped,
+            "a delayed CSO threshold became an executable instruction"
+        );
+        assert_eq!(high["phase"],"awaiting","the floor must not bar a CSO emergency permitted for any other role");
+        assert!(crate::cycle_jobs::seat_job(&s.daemon,s.target.id).is_null(),"Row 37 must not execute the clear");
+        let id = high["floor"]["episode_id"]
+            .as_str()
+            .expect("durable escalation id");
+        drop(master_seat);
+        let mut restarted = s;
+        restarted.reopen("cso", true);
+        restarted.report_extra(
+            380_000,
+            &restarted.transcript,
+            json!({"request_id":"req-later","turn_index":2}),
+        );
+        let restored = restarted.guard();
+        assert_eq!(restored["floor"]["episode_id"], id);
+        assert_eq!(
+            restored["floor"]["emergency_notice"],
+            "context.clear_floor_emergency"
+        );
+    }
+
     #[test]
     fn drill_storm_of_one_key_routes_one_then_reevaluates_to_exactly_one() {
         let daemon = drill_daemon("storm-one");
@@ -5158,21 +5582,285 @@ mod drills {
         assert_eq!(rows[0]["kind"], "cso_self_threshold_paused");
     }
 
-    /// Control (B-439): every other CSO-own event stays excluded exactly as before, with a live master present.
-    #[test]
-    fn drill_cso_own_non_threshold_events_stay_excluded_with_a_master_seat() {
-        let daemon = drill_daemon("csoselfx");
+    /// The event each of the CSO-own routes sees, in its real shape: the queue events carry the seat's role, `health.alert`
+    /// carries none, and `surface.exited` is published after the seat went exited=true.
+    fn cso_own_ev(daemon: &Arc<Daemon>, name: &str, cso: u64, seq: u64) -> Value {
+        let payload = match name {
+            "queue.depth_high" => json!({"role": "cso", "depth": 60, "threshold": 50, "blocked_by": "busy(출력 중)"}),
+            "queue.starved" => json!({"role": "cso", "depth": 3, "waited_secs": 700, "blocked_by": "busy(출력 중)"}),
+            "health.alert" => json!({"rule": "auth_401", "line": "x"}),
+            "surface.exited" => {
+                daemon.get_surface(cso).unwrap().exited.store(true, Ordering::Relaxed);
+                json!({"role": "cso", "agent": "claude"})
+            }
+            other => panic!("not a CSO-own route: {other}"),
+        };
+        let mut e = ev(name, Some(cso), payload);
+        e["seq"] = json!(seq);
+        e
+    }
+
+    fn cso_own_rows(daemon: &Arc<Daemon>, name: &str, cso: u64) -> Vec<Value> {
+        read_refused_rows(daemon).expect("overflow ledger readable").into_iter()
+            .filter(|r| r["name"] == name && r["surface_id"] == json!(cso)).collect()
+    }
+
+    /// (P6) Master +1, the CSO 0, nothing parked, no ledger row. The line names the seat and does not call it a context threshold.
+    fn check_cso_own_goes_to_master(name: &str) {
+        let daemon = drill_daemon("csoownm");
         let cso = seat(&daemon, "cso");
         let master = seat(&daemon, "master");
         let now = after_grace(&daemon);
-        for name in ["queue.depth_high", "queue.starved", "health.alert"] {
-            handle_event(&daemon, &ev(name, Some(cso), json!({"role": "cso", "depth": 60})), now);
-            handle_event(&daemon, &ev(name, Some(cso), json!({"depth": 60})), now);
+        handle_event(&daemon, &cso_own_ev(&daemon, name, cso, 41), now);
+        assert_eq!(depth(&daemon, master), 1, "{name}: master gets exactly one notice");
+        assert_eq!(depth(&daemon, cso), 0, "{name}: never into the CSO's own inbox");
+        assert_eq!(pending_len(&daemon), 0, "{name}: not parked in the pending set");
+        assert!(cso_own_rows(&daemon, name, cso).is_empty(), "{name}: delivered, so no ledger row");
+        let e = daemon.get_surface(master).unwrap().pending_queue.lock().unwrap()[0].clone();
+        assert_eq!((e.origin.as_str(), e.from.as_deref()), (ALERT_ORIGIN, Some(ALERT_FROM)));
+        assert!(e.text.starts_with(&format!("[alert] {name} surface:{cso} ")), "{}", e.text);
+        assert!(e.text.contains("the CSO's OWN seat (cso, bus seq 41"), "{}", e.text);
+        assert!(!e.text.contains("threshold"), "not a context threshold: {}", e.text);
+        assert!(!e.text.contains('\n'), "one line: {}", e.text);
+    }
+
+    /// (P6) Undeliverable: no master seat, then an empty master seat. A ledger row with the cause and the key each time,
+    /// never the CSO inbox, never a silent return.
+    fn check_cso_own_without_a_master_is_recorded(name: &str) {
+        let daemon = drill_daemon("csoownn");
+        let cso = seat(&daemon, "cso");
+        let now = after_grace(&daemon);
+        handle_event(&daemon, &cso_own_ev(&daemon, name, cso, 42), now);
+        assert_eq!((depth(&daemon, cso), pending_len(&daemon)), (0, 0), "{name}");
+        let rows = cso_own_rows(&daemon, name, cso);
+        assert_eq!(rows.len(), 1, "{name}: recorded once: {rows:?}");
+        assert_eq!(rows[0]["kind"], "cso_own_alert_no_master", "{rows:?}");
+        assert_eq!((rows[0]["bus_seq"].clone(), rows[0]["role"].clone()), (json!(42), json!("cso")), "{rows:?}");
+        assert!(!rows[0]["summary"].as_str().unwrap_or("").is_empty(), "the row identifies the fact: {rows:?}");
+        let daemon = drill_daemon("csoowne");
+        let cso = seat(&daemon, "cso");
+        let empty_master = bare_seat(&daemon, "master");
+        handle_event(&daemon, &cso_own_ev(&daemon, name, cso, 43), now);
+        assert_eq!(depth(&daemon, empty_master), 0, "{name}: an empty seat is not a reader");
+        assert_eq!((depth(&daemon, cso), pending_len(&daemon)), (0, 0), "{name}");
+        let rows = cso_own_rows(&daemon, name, cso);
+        assert_eq!(rows.len(), 1, "{name}: {rows:?}");
+        assert_eq!(rows[0]["kind"], "cso_own_alert_empty_master_seat", "{rows:?}");
+    }
+
+    /// (P6) A frozen master queue (kill-switch pause) is a recorded non-delivery, not a queue entry or a drop.
+    fn check_cso_own_while_paused_is_recorded(name: &str) {
+        let daemon = drill_daemon("csoownp");
+        let cso = seat(&daemon, "cso");
+        let master = seat(&daemon, "master");
+        let now = after_grace(&daemon);
+        daemon.paused.store(true, Ordering::Relaxed);
+        handle_event(&daemon, &cso_own_ev(&daemon, name, cso, 44), now);
+        daemon.paused.store(false, Ordering::Relaxed);
+        assert_eq!((depth(&daemon, master), depth(&daemon, cso), pending_len(&daemon)), (0, 0, 0), "{name}");
+        let rows = cso_own_rows(&daemon, name, cso);
+        assert_eq!(rows.len(), 1, "{name}: {rows:?}");
+        assert_eq!(rows[0]["kind"], "cso_own_alert_paused", "{rows:?}");
+    }
+
+    #[test]
+    fn drill_cso_own_exit_goes_to_master() { check_cso_own_goes_to_master("surface.exited"); }
+    #[test]
+    fn drill_cso_own_exit_without_a_master_is_recorded() { check_cso_own_without_a_master_is_recorded("surface.exited"); }
+    #[test]
+    fn drill_cso_own_exit_while_paused_is_recorded() { check_cso_own_while_paused_is_recorded("surface.exited"); }
+
+    /// (P6, death path) A second exit event for the same surface adds nothing, and the notice says the seat is gone: the
+    /// cycle hint of the alive seat would point at a dead one. An exit of a cso-bound seat with another payload role counts.
+    #[test]
+    fn drill_cso_own_exit_is_told_once_and_names_a_dead_seat() {
+        let daemon = drill_daemon("csoownd");
+        let cso = seat(&daemon, "cso");
+        let master = seat(&daemon, "master");
+        let now = after_grace(&daemon);
+        handle_event(&daemon, &cso_own_ev(&daemon, "surface.exited", cso, 51), now);
+        handle_event(&daemon, &cso_own_ev(&daemon, "surface.exited", cso, 52), now);
+        assert_eq!(depth(&daemon, master), 1);
+        let t = queue_texts(&daemon, master).remove(0);
+        assert!(t.contains("no CSO reads alerts until the seat is back") && t.contains("cys launch-agent --role cso"), "{t}");
+        assert!(!t.contains("cycle-agent"), "{t}");
+        let cso2 = seat(&daemon, "cso-2");
+        handle_event(&daemon, &ev("surface.exited", Some(cso2), json!({"role": "worker", "agent": "claude"})), now);
+        assert_eq!((depth(&daemon, master), depth(&daemon, cso2), pending_len(&daemon)), (2, 0, 0));
+        assert!(queue_texts(&daemon, master).remove(1).contains("--role cso-2"));
+    }
+
+    #[test]
+    fn drill_cso_own_queue_depth_high_goes_to_master() { check_cso_own_goes_to_master("queue.depth_high"); }
+    #[test]
+    fn drill_cso_own_queue_starved_goes_to_master() { check_cso_own_goes_to_master("queue.starved"); }
+    #[test]
+    fn drill_cso_own_health_alert_goes_to_master() { check_cso_own_goes_to_master("health.alert"); }
+    #[test]
+    fn drill_cso_own_queue_depth_high_without_a_master_is_recorded() { check_cso_own_without_a_master_is_recorded("queue.depth_high"); }
+    #[test]
+    fn drill_cso_own_queue_starved_without_a_master_is_recorded() { check_cso_own_without_a_master_is_recorded("queue.starved"); }
+    #[test]
+    fn drill_cso_own_health_alert_without_a_master_is_recorded() { check_cso_own_without_a_master_is_recorded("health.alert"); }
+    #[test]
+    fn drill_cso_own_queue_depth_high_while_paused_is_recorded() { check_cso_own_while_paused_is_recorded("queue.depth_high"); }
+    #[test]
+    fn drill_cso_own_queue_starved_while_paused_is_recorded() { check_cso_own_while_paused_is_recorded("queue.starved"); }
+    #[test]
+    fn drill_cso_own_health_alert_while_paused_is_recorded() { check_cso_own_while_paused_is_recorded("health.alert"); }
+
+    /// (P6) A seat bound to a cso* role whose payload role is not cso reaches master too (the route_once drop), and the hint
+    /// names the seat's CSO role.
+    #[test]
+    fn drill_cso_own_alert_of_a_cso_bound_seat_goes_to_master() {
+        let daemon = drill_daemon("csoownb");
+        let cso2 = seat(&daemon, "cso-2");
+        let master = seat(&daemon, "master");
+        let now = after_grace(&daemon);
+        handle_event(&daemon, &ev("queue.depth_high", Some(cso2), json!({"role": "worker", "depth": 60})), now);
+        assert_eq!((depth(&daemon, master), depth(&daemon, cso2), pending_len(&daemon)), (1, 0, 0));
+        let t = queue_texts(&daemon, master).remove(0);
+        assert!(t.contains("cys cycle-agent --role cso-2") && !t.contains("--role worker"), "{t}");
+    }
+
+    /// (P6) A full master queue is a recorded non-delivery with its own cause.
+    #[test]
+    fn drill_cso_own_alert_with_a_full_master_queue_is_recorded() {
+        let daemon = drill_daemon("csoownf");
+        let cso = seat(&daemon, "cso");
+        let master = seat(&daemon, "master");
+        let now = after_grace(&daemon);
+        for i in 0..CSO_QUEUE_HEADROOM {
+            enqueue_for_master(&daemon, Some(master), format!("filler {i}")).expect("below the headroom");
         }
-        handle_event(&daemon, &ev("surface.exited", Some(cso), json!({"role": "cso"})), now);
-        assert_eq!(depth(&daemon, master), 0, "master gets nothing for non-threshold CSO-own events");
-        assert_eq!(depth(&daemon, cso), 0, "the CSO inbox gets nothing");
-        assert_eq!(pending_len(&daemon), 0, "nothing parked");
+        handle_event(&daemon, &cso_own_ev(&daemon, "queue.starved", cso, 45), now);
+        assert_eq!((depth(&daemon, master), depth(&daemon, cso)), (CSO_QUEUE_HEADROOM, 0));
+        let rows = cso_own_rows(&daemon, "queue.starved", cso);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["kind"], "cso_own_alert_master_queue_full");
+    }
+
+    /// (P6, the repeat bound, MEASURED) A CSO stuck for 6 hours: both queue events arrive every 300 s, the publisher's own
+    /// cooldown (governance `QUEUE_ALERT_COOLDOWN_SECS`), and master reads each notice as it comes. Each key sends one
+    /// notice per [`CSO_OWN_REPEAT_SECS`], and each later notice carries the arrivals in between.
+    #[test]
+    fn drill_cso_own_repeat_bound_for_a_seat_stuck_for_hours() {
+        let daemon = drill_daemon("csoownr");
+        let cso = seat(&daemon, "cso");
+        let master = seat(&daemon, "master");
+        let t0 = after_grace(&daemon);
+        let (mut read, mut arrivals) = (Vec::new(), 0u64);
+        for tick in 0..=72u64 {
+            let at = Now::at(t0.mono + 300.0 * tick as f64);
+            for (i, name) in ["queue.starved", "queue.depth_high"].into_iter().enumerate() {
+                handle_event(&daemon, &cso_own_ev(&daemon, name, cso, 1000 + tick * 2 + i as u64), at);
+                arrivals += 1;
+            }
+            read.append(&mut queue_texts(&daemon, master));
+            daemon.get_surface(master).unwrap().pending_queue.lock().unwrap().clear();
+        }
+        println!("P6-MEASURED arrivals {arrivals} over 6 h, notices into master {}", read.len());
+        assert_eq!(arrivals, 146);
+        assert_eq!(read.len(), 26, "13 notices per key in 6 h inclusive: 2 per hour per key, 4 per hour for the seat");
+        assert_eq!(read.iter().filter(|t| t.contains("(반복 6건)")).count(), 24, "each later notice carries the 6 arrivals of its window");
+        assert_eq!((depth(&daemon, cso), pending_len(&daemon)), (0, 0));
+        assert!(read_refused_rows(&daemon).expect("ledger").is_empty(), "delivered, so no row");
+    }
+
+    /// (P6, the repeat bound, MEASURED) The same 6 hours with a master that reads nothing: one waiting notice per key.
+    #[test]
+    fn drill_cso_own_repeat_waits_behind_an_undelivered_notice() {
+        let daemon = drill_daemon("csoownw");
+        let cso = seat(&daemon, "cso");
+        let master = seat(&daemon, "master");
+        let t0 = after_grace(&daemon);
+        for tick in 0..=72u64 {
+            let at = Now::at(t0.mono + 300.0 * tick as f64);
+            for name in ["queue.starved", "queue.depth_high"] {
+                handle_event(&daemon, &cso_own_ev(&daemon, name, cso, 2000 + tick), at);
+            }
+        }
+        println!("P6-MEASURED master reads nothing for 6 h: master depth {}", depth(&daemon, master));
+        assert_eq!(depth(&daemon, master), 2, "one waiting notice per key");
+        assert_eq!((depth(&daemon, cso), pending_len(&daemon)), (0, 0));
+    }
+
+    /// (P6, the repeat bound, MEASURED) 6 hours with no master: the ledger gets one row per key per window, and a master that
+    /// sits down is told at the next arrival even though the ledger window is still closed.
+    #[test]
+    fn drill_cso_own_rows_are_bounded_and_a_returning_master_is_told_at_once() {
+        let daemon = drill_daemon("csoownl");
+        let cso = seat(&daemon, "cso");
+        let t0 = after_grace(&daemon);
+        for tick in 0..=72u64 {
+            let at = Now::at(t0.mono + 300.0 * tick as f64);
+            for name in ["queue.starved", "queue.depth_high"] {
+                handle_event(&daemon, &cso_own_ev(&daemon, name, cso, 3000 + tick), at);
+            }
+        }
+        let rows = read_refused_rows(&daemon).expect("ledger");
+        println!("P6-MEASURED no master for 6 h: ledger rows {}", rows.len());
+        assert_eq!(rows.len(), 26, "13 rows per key");
+        assert_eq!(rows[1]["repeat"], json!(1));
+        assert_eq!(rows.last().unwrap()["repeat"], json!(73), "the last row says how many arrivals went unread");
+        let master = seat(&daemon, "master");
+        let at = Now::at(t0.mono + 300.0 * 73.0);
+        handle_event(&daemon, &cso_own_ev(&daemon, "queue.starved", cso, 3999), at);
+        assert_eq!(depth(&daemon, master), 1, "told at the next arrival");
+        assert!(queue_texts(&daemon, master)[0].contains("(반복 74건)"), "{:?}", queue_texts(&daemon, master));
+    }
+
+    /// (P6) Two health rules are two facts: a notice waiting for one does not hold the other back.
+    #[test]
+    fn drill_cso_own_health_rules_do_not_share_a_notice() {
+        let daemon = drill_daemon("csoownh");
+        let cso = seat(&daemon, "cso");
+        let master = seat(&daemon, "master");
+        let now = after_grace(&daemon);
+        handle_event(&daemon, &ev("health.alert", Some(cso), json!({"rule": "auth_401"})), now);
+        handle_event(&daemon, &ev("health.alert", Some(cso), json!({"rule": "not_logged_in"})), now);
+        handle_event(&daemon, &ev("health.alert", Some(cso), json!({"rule": "auth_401"})), now);
+        assert_eq!(depth(&daemon, master), 2, "{:?}", queue_texts(&daemon, master));
+    }
+
+    /// (codex rv-012032) A custom health rule's readable name never enters the master's privileged message.
+    #[test]
+    fn drill_cso_own_health_rule_name_stays_opaque() {
+        let daemon = drill_daemon("csoopaq");
+        let cso = seat(&daemon, "cso");
+        let master = seat(&daemon, "master");
+        let now = after_grace(&daemon);
+        for _ in 0..2 {
+            handle_event(&daemon, &ev("health.alert", Some(cso), json!({"rule": "benign_label_qqq"})), now);
+        }
+        let texts = queue_texts(&daemon, master);
+        assert_eq!(texts.len(), 1, "the same rule still waits as one notice: {texts:?}");
+        assert!(!texts[0].contains("benign_label_qqq"), "{texts:?}");
+    }
+
+    /// Control, re-aimed (0.14.57 P6, CEO rulings 07b4737d1aeb8034 and 09fd5e36dce4e8dc). It watched that B-439 leaked no
+    /// further than context.threshold. Its four events now go to master by decision, so it watches the next boundary: a
+    /// seat that is not a CSO behaves as before, whichever seat it is, and a CSO-own event outside the four stays dropped.
+    #[test]
+    fn drill_cso_own_route_does_not_leak_past_cso_seats_or_the_four_events() {
+        let daemon = drill_daemon("csoselfx");
+        let cso = seat(&daemon, "cso");
+        let master = seat(&daemon, "master");
+        let worker = seat(&daemon, "worker");
+        let now = after_grace(&daemon);
+        // A worker's own events: all four reach the CSO, none reaches master.
+        for (i, name) in ["queue.depth_high", "queue.starved", "health.alert", "surface.exited"].into_iter().enumerate() {
+            handle_event(&daemon, &ev(name, Some(worker), json!({"role": "worker", "depth": 60, "rule": "auth_401"})), now);
+            assert_eq!(depth(&daemon, cso), i + 1, "{name} of a worker still goes to the CSO");
+            assert_eq!(depth(&daemon, master), 0, "{name} of a worker does not go to master");
+        }
+        // The master seat's own event is a seat like any other: it goes to the CSO, not back to master.
+        handle_event(&daemon, &ev("queue.starved", Some(master), json!({"role": "master", "depth": 3})), now);
+        assert_eq!((depth(&daemon, cso), depth(&daemon, master)), (5, 0), "master's own event still goes to the CSO");
+        // A CSO-own event outside the four stays dropped, with and without the role in the payload.
+        handle_event(&daemon, &ev("watchdog.load_high", Some(cso), json!({"role": "cso"})), now);
+        handle_event(&daemon, &ev("watchdog.load_high", Some(cso), json!({})), now);
+        assert_eq!((depth(&daemon, cso), depth(&daemon, master), pending_len(&daemon)), (5, 0, 0), "outside the four: dropped as before");
     }
 
     /// Control (B-439): context.threshold for a non-CSO seat still goes to the CSO inbox only.
@@ -9632,6 +10320,27 @@ mod triage_drills {
                "detail": Value::Null, "first_seen": first_seen, "last_seen": first_seen,
                "count": 1, "summary": summary, "reason": "folded"})
         .to_string()
+    }
+
+    #[test]
+    fn queue_quarantine_folded_row_cannot_merge_into_a_fresh_same_key() {
+        let first = Now::at(0.0).epoch;
+        let mut inherited: Value = serde_json::from_str(&folded_row_json(
+            "context.threshold", 42, first, "role=worker-old context=91% threshold=60%",
+        )).unwrap();
+        inherited["count"] = json!(7);
+        let mut fresh: Value = serde_json::from_str(&folded_row_json(
+            "context.threshold", 42, first + 1.0, "role=worker-fresh context=62% threshold=60%",
+        )).unwrap();
+        tag_quarantine_generation(&mut fresh, Some("current"));
+        let raw = format!("{inherited}\n{fresh}\n");
+        let parsed = parse_folded_for_generation(&raw, Some("current"));
+        assert_eq!(parsed.damaged, 0);
+        assert_eq!(parsed.rows.len(), 1);
+        assert_eq!(parsed.rows[0].1.count, 1);
+        assert_eq!(parsed.rows[0].1.summary, "role=worker-fresh context=62% threshold=60%");
+        let ordinary = parse_folded(&raw);
+        assert_eq!(ordinary.rows[0].1.count, 8);
     }
 
     /// [codex #6 blocking · claude major] 마지막 구 회전본(`.jsonl.1`) 행을 배수하면 영구 재배수.

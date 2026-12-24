@@ -31,6 +31,7 @@ if [ "${_CYS_LIB_DEFINE_ONLY:-}" = 1 ]; then
   command -v cys_lane_guard >/dev/null 2>&1 && cys_lane_guard
 fi
 command -v cys_lane_redirect >/dev/null 2>&1 && cys_lane_redirect "$@"
+command -v cys_rules_root >/dev/null 2>&1 || cys_rules_root() { CYS_RULES_ROOT="$1"; }   # an older _lib.sh: the pack's own folder, as before
 unset _CYS_LIB_DEFINE_ONLY
 # Interpreter selection uses shell builtins and filesystem predicates only.
 [ "${1:-}" = "--phase" ] || cys_resolve_py >/dev/null 2>&1 || :
@@ -38,7 +39,7 @@ unset _CYS_LIB_DEFINE_ONLY
 
 # C-03 fixed phase protocol. NUL-delimited values are never eval/source input.
 _c03_emit() {
-  for _c03_key in SOURCE CWD SOUL ROOT OUT STATE STATE_DIR USED_FALLBACK DEPT_CTX DEPT_NO_STATE DEPT_ROUND DEPT_STATE_WITHHELD _IC_ROLE _IC_ROLE_DONE _IC_GATE _IC_L0_LIST _IC_L2_EXC _IC_L2_RO _IC_L2_OFFS _IC_L2_START _IC_L2_FILE _IC_SNAP_BLK _IC_SNAP_FILE; do
+  for _c03_key in SOURCE CWD SOUL ROOT OUT STATE STATE_DIR USED_FALLBACK DEPT_CTX DEPT_NO_STATE DEPT_ROUND DEPT_STATE_WITHHELD _IC_ROLE _IC_ROLE_DONE _IC_GATE _IC_L0_LIST _IC_L2_EXC _IC_L2_RO _IC_L2_OFFS _IC_L2_START _IC_L2_FILE _IC_SNAP_BLK _IC_SNAP_FILE _IC_TP; do
     printf '%s\0%s\0' "$_c03_key" "${!_c03_key}"
   done
 }
@@ -101,7 +102,7 @@ _c03_degraded() {
   cys_is_abs "$CWD" || CWD=""
   SOUL=""
   [ -n "${CYS_SOUL:-}" ] && [ -f "$CYS_SOUL" ] && SOUL="$CYS_SOUL"
-  [ -z "$SOUL" ] && [ -n "${CYS_PACK_DIR:-}" ] && [ -f "$CYS_PACK_DIR/soul.md" ] && SOUL="$CYS_PACK_DIR/soul.md"
+  [ -z "$SOUL" ] && [ -n "${CYS_PACK_DIR:-}" ] && cys_rules_root "$CYS_PACK_DIR" && [ -f "$CYS_RULES_ROOT/soul.md" ] && SOUL="$CYS_RULES_ROOT/soul.md"
   [ -z "$SOUL" ] && [ -f "$HOME/.claude/soul.md" ] && SOUL="$HOME/.claude/soul.md"
   [ -z "$SOUL" ] && SOUL="$HOME/.cys/pack/soul.md"
   STATE=""
@@ -184,6 +185,11 @@ _c03_degraded() {
   OUT="${_core}${_w}${_l0p}${_l0h}${_l0w}${_sh}${_sx}${_sro}${_stail}"
   _tot=$(( ${#OUT} + ${#_rn} ))
   [ "$_tot" -gt 9500 ] && OUT="${OUT}⚠ hook output ${_tot} characters > 9,500 after every allowed cut (working-memory excerpt, BOOT_SNAPSHOT, soul title list) - read the files named above\n"
+  if [ "$_tot" -gt 10000 ]; then
+    cys_rules_root "${CYS_PACK_DIR:-$HOME/.cys/pack}"; local _pk="$CYS_RULES_ROOT" _files
+    _files="${_pk}/directives/ABSOLUTE_RULES.md · ${SOUL}${STATE:+ · ${STATE}}"
+    OUT="⚠ 이 시작 글은 ${_tot}자로 훅 상한 10,000자를 넘는다 — 앞부분만 보일 수 있다. 일하기 전에 전문을 읽어라: ${_files//\\/\\\\}\n${OUT}"
+  fi
   OUT="${OUT}${_rn}"
   printf '%b' "$OUT"
   exit 0
@@ -194,7 +200,7 @@ if [ "${1:-}" != "--phase" ]; then
   _C03_LEAF="$_C03_HOOK_DIR/../bin/_owned_process.py"
   [ -f "$_C03_LEAF" ] || _C03_LEAF="${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/_owned_process.py"
   _C03_START=""; _C03_CHECK_SPENT=0; _C03_ANC_SPENT=0
-  OUT=""; SOURCE=""; CWD=""; _IC_GATE="unknown"
+  OUT=""; SOURCE=""; CWD=""; _IC_TP=""; _IC_GATE="unknown"
   _IC_L0_LIST=""; _IC_L2_EXC=""; _IC_L2_RO=""; _IC_L2_OFFS=""; _IC_L2_START=""; _IC_L2_FILE=""; _IC_SNAP_BLK=""; _IC_SNAP_FILE=""
   # PKG-3A #3: if the role phase cannot finish, an env lead seat keeps its lead restore signal and a prelude
   # without the gate helpers keeps the old one (both were the default before the owned phases). Builtins only.
@@ -218,7 +224,7 @@ if [ "${1:-}" != "--phase" ]; then
     esac
     # Emit before optional logging: an unresponsive log cannot hide restoration.
     [ "$_C03_PHASE" = bookkeeping ] && printf '%b' "$OUT"
-    export _C03_LEAF CYS_PY SOURCE CWD SOUL ROOT OUT STATE STATE_DIR USED_FALLBACK DEPT_CTX DEPT_NO_STATE DEPT_ROUND DEPT_STATE_WITHHELD _IC_ROLE _IC_ROLE_DONE _IC_GATE _IC_L0_LIST _IC_L2_EXC _IC_L2_RO _IC_L2_OFFS _IC_L2_START _IC_L2_FILE _IC_SNAP_BLK _IC_SNAP_FILE
+    export _C03_LEAF CYS_PY SOURCE CWD SOUL ROOT OUT STATE STATE_DIR USED_FALLBACK DEPT_CTX DEPT_NO_STATE DEPT_ROUND DEPT_STATE_WITHHELD _IC_ROLE _IC_ROLE_DONE _IC_GATE _IC_L0_LIST _IC_L2_EXC _IC_L2_RO _IC_L2_OFFS _IC_L2_START _IC_L2_FILE _IC_SNAP_BLK _IC_SNAP_FILE _IC_TP
     _C03_ARGS=(--records --native-shell --budget 150 --total-budget 420 --exclude "$_C03_CHECK_SPENT")
     [ -n "$_C03_START" ] && _C03_ARGS+=(--start "$_C03_START")
     [ "$_C03_PHASE" = ingress ] && _C03_ARGS+=(--input-env INPUT)
@@ -259,7 +265,7 @@ if [ "${1:-}" != "--phase" ]; then
       cys_timeout_run --owned "$_C03_CAP" "$_C03_LEAF" "${_C03_ARGS[@]}" -- "${BASH:-/bin/bash}" "$0" --phase "$_C03_PHASE" > "$_C03_RD/rec"
       while IFS= read -r -d '' _C03_KEY && IFS= read -r -d '' _C03_VALUE; do
         case "$_C03_KEY" in
-          SOURCE|CWD|SOUL|ROOT|OUT|STATE|STATE_DIR|USED_FALLBACK|DEPT_CTX|DEPT_NO_STATE|DEPT_ROUND|DEPT_STATE_WITHHELD|_IC_ROLE|_IC_ROLE_DONE|_IC_GATE|_IC_L0_LIST|_IC_L2_EXC|_IC_L2_RO|_IC_L2_OFFS|_IC_L2_START|_IC_L2_FILE|_IC_SNAP_BLK|_IC_SNAP_FILE|_OWNED_FAILURE|_OWNED_STARTED|_OWNED_ELAPSED|_OWNED_SPENT|_OWNED_RETURNED)
+          SOURCE|CWD|SOUL|ROOT|OUT|STATE|STATE_DIR|USED_FALLBACK|DEPT_CTX|DEPT_NO_STATE|DEPT_ROUND|DEPT_STATE_WITHHELD|_IC_ROLE|_IC_ROLE_DONE|_IC_GATE|_IC_L0_LIST|_IC_L2_EXC|_IC_L2_RO|_IC_L2_OFFS|_IC_L2_START|_IC_L2_FILE|_IC_SNAP_BLK|_IC_SNAP_FILE|_IC_TP|_OWNED_FAILURE|_OWNED_STARTED|_OWNED_ELAPSED|_OWNED_SPENT|_OWNED_RETURNED)
             printf -v "$_C03_KEY" '%s' "$_C03_VALUE" ;;
         esac
       done < "$_C03_RD/rec"
@@ -346,6 +352,7 @@ SNAP = "■ 도구 산출 스냅샷(BOOT_SNAPSHOT) — 출력 상한 9,500자로
 L0 = "(soul 절 제목 목록 생략 — 출력 상한 9,500자 · 위 cat 명령으로 soul 전문을 읽어라)"
 RSI = "(RSI 자산 헤드 생략 — 출력 상한 · 읽어라 _round/RSI_LEDGER.md)"
 LOUD = "⚠ hook output {n} characters > 9,500 after every allowed cut (working-memory excerpt, BOOT_SNAPSHOT, soul title list{r}) - read the files named above"
+OVER = "⚠ 이 시작 글은 {n}자로 훅 상한 10,000자를 넘는다 — 앞부분만 보일 수 있다. 일하기 전에 전문을 읽어라: {f}"
 def render(s):
     return re.sub(r"\\(\\|n)", lambda m: "\\" if m.group(1) == "\\" else "\n", s)
 def esc(s):
@@ -445,6 +452,11 @@ elif mode == "fit":
     if rsi: out = out.replace(rb, rsi_p, 1)
     if loud:
         out += esc(LOUD.format(n=size(*plan), r=", RSI heads" if rsi_ok else "")) + "\\n"
+        n = size(*plan)
+        if n > 10000:    # past Claude Code's cap only the beginning is shown: the first line names what to read whole
+            pack = E.get("CYS_PACK_DIR") or os.path.join(E.get("HOME", ""), ".cys", "pack")
+            files = [os.path.join(pack, "directives", "ABSOLUTE_RULES.md"), os.path.join(pack, "soul.md")] + ([sfile] if sfile else [])
+            out = esc(OVER.format(n=n, f=" · ".join(files))) + "\\n" + out
     put(out + "\x1e")
 CYS_FITPY
 
@@ -474,11 +486,11 @@ sys.path[:]=[x for x in sys.path if x]
 import json
 try:
     d=json.load(sys.stdin)
-    print(d.get('source','startup')); print(d.get('cwd',''))
+    print(d.get('source','startup')); print(d.get('cwd','')); print(str(d.get('transcript_path') or '').encode('ascii','ignore').decode())
 except Exception:
-    print('__INPUT_MALFORMED__'); print('')
+    print('__INPUT_MALFORMED__'); print(''); print('')
 print('__CYS_END__')" 2>/dev/null | tr -d '\r')
-{ IFS= read -r SOURCE; IFS= read -r CWD; } <<< "$_PARSED"
+{ IFS= read -r SOURCE; IFS= read -r CWD; IFS= read -r _IC_TP; } <<< "$_PARSED"
 if [ "$SOURCE" = "__INPUT_MALFORMED__" ]; then
   SOURCE="startup"; CWD=""
   OUT="${OUT}⚠ hook input was not valid JSON - restoring as source=startup without a cwd.\n"
@@ -538,7 +550,7 @@ core)
 # 순서: CYS_SOUL(명시) → $CYS_PACK_DIR/soul.md(레인) → ~/.claude/soul.md(레거시) → 배포 기본.
 SOUL=""
 [ -n "${CYS_SOUL:-}" ] && [ -f "$CYS_SOUL" ] && SOUL="$CYS_SOUL"
-[ -z "$SOUL" ] && [ -n "${CYS_PACK_DIR:-}" ] && [ -f "$CYS_PACK_DIR/soul.md" ] && SOUL="$CYS_PACK_DIR/soul.md"
+[ -z "$SOUL" ] && [ -n "${CYS_PACK_DIR:-}" ] && cys_rules_root "$CYS_PACK_DIR" && [ -f "$CYS_RULES_ROOT/soul.md" ] && SOUL="$CYS_RULES_ROOT/soul.md"
 [ -z "$SOUL" ] && [ -f "$HOME/.claude/soul.md" ] && SOUL="$HOME/.claude/soul.md"   # 레거시 경로
 [ -z "$SOUL" ] && SOUL="$HOME/.cys/pack/soul.md"   # 배포 기본 soul (일반 사용자 · 종전 최종 폴백 불변)
 ROOT="${CYS_ROOT:-$HOME}"
@@ -583,7 +595,8 @@ if { [ "$SOURCE" = "startup" ] || [ "$SOURCE" = "resume" ]; } && [ -f "$SOUL" ];
     fi
   fi
   # 13c (HANDOVER-13c item 2): the rules are not in soul.md, so the title list cannot show them - one line names both files.
-  OUT="${OUT}★모든 좌석의 절대규칙: directives/ABSOLUTE_RULES.md(영문 핵심 — 세션 시작에 붙는다)와 directives/ABSOLUTE_RULES_FULL.md(오너 원문 — 경로로 읽는다)\n"
+  cys_rules_root "${CYS_PACK_DIR:-$HOME/.cys/pack}"; _ic_rd=""; [ "$CYS_RULES_ROOT" = "${CYS_PACK_DIR:-$HOME/.cys/pack}" ] || _ic_rd="$(_esc "$CYS_RULES_ROOT")/"
+  OUT="${OUT}★모든 좌석의 절대규칙: ${_ic_rd}directives/ABSOLUTE_RULES.md(영문 핵심 — 세션 시작에 붙는다)와 ${_ic_rd}directives/ABSOLUTE_RULES_FULL.md(오너 원문 — 경로로 읽는다)\n"
   OUT="${OUT}\n"
 fi
 # ---------- 13c TARGETED (T1/T2, codex r2 R2-M1 - a pointer is not a delivery): the owner's CORE TEXT, every seat ----------
@@ -602,7 +615,16 @@ fi
 [ -n "$_IC_CORE_ROLE" ] || _IC_CORE_ROLE="$_IC_ROLE"
 _IC_CORE_PACK="${CYS_PACK_DIR:-$HOME/.cys/pack}"
 _IC_CORE_TXT=""
-if command -v cys_core_rules_block >/dev/null 2>&1 && [ -n "$_IC_CORE_ROLE" ]; then
+# R3 (living rules): when the rules come in parts from their own hooks, the owner's absolute rules are among them. The program
+# answers as soon as session-start.sh has settled the role; no answer, rules off or an older program = the text comes from here.
+# _IC_TP names this conversation: the word of a start ten seconds earlier is not for this one.
+_IC_RULES=""
+if command -v cys >/dev/null 2>&1 && [ -n "$_IC_CORE_ROLE" ]; then
+  _IC_RULES="$( CYS_NO_AUTOSTART=1; export CYS_NO_AUTOSTART; cys_timeout_run 17 cys rules part 0 --source "$SOURCE" ${_IC_TP:+--transcript "$_IC_TP"} </dev/null | tr -d '\r' )"
+fi
+if [ "$_IC_RULES" = given ]; then
+  cys_core_paste_take "$_IC_CORE_PACK" "$SOURCE" || :
+elif command -v cys_core_rules_block >/dev/null 2>&1 && [ -n "$_IC_CORE_ROLE" ]; then
   if command -v cys_core_paste_take >/dev/null 2>&1 && cys_core_paste_take "$_IC_CORE_PACK" "$SOURCE"; then
     _IC_CORE_TXT="$(_esc "$(cys_core_pointer_line "$_IC_CORE_PACK")")\n"
   else
@@ -613,7 +635,7 @@ fi
 # In a CEO pack (promoted, or not measured - rc 2) an env role of master is checked against the daemon first: a stale
 # `CYS_ROLE=master` whose surface the daemon now names as another role gets no detail line. ONE lookup, and only in a CEO pack:
 # department heads and every other lead seat keep zero lookups (test_inject_context_role_seat 13a).
-if command -v cys_master_detail_line >/dev/null 2>&1 && { [ "$_IC_CORE_ROLE" = master ] || [ "$_IC_ROLE" = master ]; }; then
+if [ "$_IC_RULES" != given ] && command -v cys_master_detail_line >/dev/null 2>&1 && { [ "$_IC_CORE_ROLE" = master ] || [ "$_IC_ROLE" = master ]; }; then
   cys_ceo_promoted "$_IC_CORE_PACK"
   _IC_CEO=$?
   if [ "$_IC_CEO" != 1 ] && [ "$_IC_CORE_ROLE" = master ] && [ -z "$_IC_ROLE_DONE" ]; then _ic_resolve_role; fi
@@ -748,14 +770,19 @@ if [ -n "$STATE" ]; then
   if [ -f "$SNAP" ] && [ -f "$SNAP_PY" ] \
      && "$CYS_PY" -c "import os,sys,time
 try: sys.exit(0 if (time.time()-os.path.getmtime(sys.argv[1]))<172800 else 1)
-except Exception: sys.exit(1)" "$SNAP" 2>/dev/null \
-     && cys_timeout_run 5 "$CYS_PY" "$SNAP_PY" is-master >/dev/null 2>&1; then
+except Exception: sys.exit(1)" "$SNAP" 2>/dev/null; then
+    cys_timeout_run 5 "$CYS_PY" "$SNAP_PY" is-master >/dev/null 2>&1; _IC_SNAP_RC=$?
+    if [ "$_IC_SNAP_RC" = 0 ]; then
     # 도구 계약상 이미 ≤4KB — head -c 8192는 계약 위반 시 컨텍스트 예산 보호용 방어 캡(SESSION_STATE 발췌 동일 파이프라인).
     # 말미 tr -d '\r' — 네이티브 Windows python(_gate) 파이프 CRLF 방어(상단 :33 기존 규약과 동일).
     # INTEG-INJECT-SIZE: the block is recorded whole - cut (2) of the post-phase fit replaces it with one pointer line.
     _IC_SNAP_BLK="■ 도구 산출 스냅샷(BOOT_SNAPSHOT · 관측·비임무 — 임무 판정은 javis_mission status)\n$(cat "$SNAP" | _gate | head -c 8192 | sed 's/\\/\\\\/g' | tr -d '\r')\n\n"
     _IC_SNAP_FILE="$SNAP"
     OUT="${OUT}${_IC_SNAP_BLK}"
+    elif [ "$_IC_SNAP_RC" = 124 ] || [ "$_IC_SNAP_RC" = 137 ]; then
+    # A6935-3: the cap was hit - say in one line what is missing and where to read it (no longer wait, no second call).
+    OUT="${OUT}■ 도구 산출 스냅샷 빠짐: master 좌석 판정이 5s 상한을 넘겨 생략했다 — master 좌석이면 직접 읽어라: $(_esc "$SNAP")\n\n"
+    fi
   fi
 fi
 
@@ -891,7 +918,8 @@ case "$_IC_TOTAL" in
   ''|*[!0-9]*) OUT="${OUT}⚠ hook output size not measured - the 9,500-character fit did not run\n" ;;
   *)
     if [ "$_IC_TOTAL" -gt 9500 ]; then
-      _IC_FIT=$(_IC_TOTAL="$_IC_TOTAL" _IC_RSI_BLK="$_IC_RSI_BLK" "$CYS_PY" -B -c "$_IC_FITPY" fit 2>/dev/null)
+      cys_rules_root "${CYS_PACK_DIR:-$HOME/.cys/pack}"
+      _IC_FIT=$(CYS_PACK_DIR="$CYS_RULES_ROOT" _IC_TOTAL="$_IC_TOTAL" _IC_RSI_BLK="$_IC_RSI_BLK" "$CYS_PY" -B -c "$_IC_FITPY" fit 2>/dev/null)
       case "$_IC_FIT" in
         *$'\036') OUT="${_IC_FIT%$'\036'}" ;;
         *) OUT="${OUT}⚠ hook output ${_IC_TOTAL} characters - the 9,500-character fit did not run (nothing was cut)\n" ;;

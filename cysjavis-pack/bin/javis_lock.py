@@ -31,6 +31,7 @@ stdlib만 사용. 네트워크 0. import 부작용 0.
 import errno
 import json
 import os
+import stat
 import sys
 import tempfile
 import time
@@ -126,10 +127,17 @@ def pid_alive(pid):
 
 
 # ── 원자 쓰기 (mkstemp 공용화 — 고정 .tmp 교차 파손 차단) ──────────────────────
-def atomic_write_bytes(path, data, mode=0o644):
+def atomic_write_bytes(path, data, mode=None):
     """같은 디렉터리 mkstemp → fsync 없이 os.replace 원자 교체.
     ★고정 `.tmp` 이름을 쓰면 동시 writer가 **서로의 임시 파일을 파손**해(A8 재검증의 지배 실패
-      모드) 등록부 수리가 영구 거부된다. mkstemp는 프로세스마다 유일 이름을 보장한다."""
+      모드) 등록부 수리가 영구 거부된다. mkstemp는 프로세스마다 유일 이름을 보장한다.
+    A4578 S0: mode None = keep the mode of the file being replaced (a 0600 settings.json stays 0600); 0644 for a new
+    file. An explicit mode wins."""
+    if mode is None:
+        try:
+            mode = stat.S_IMODE(os.stat(path).st_mode)
+        except OSError:
+            mode = 0o644
     d = os.path.dirname(os.path.abspath(path)) or "."
     os.makedirs(d, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=d, prefix=".tmp-" + os.path.basename(path) + "-")
@@ -150,7 +158,7 @@ def atomic_write_bytes(path, data, mode=0o644):
                 pass
 
 
-def atomic_write_text(path, text, mode=0o644):
+def atomic_write_text(path, text, mode=None):
     """CRLF 함정 회피(newline 변환 없음 — 바이트 그대로)."""
     return atomic_write_bytes(path, text.encode("utf-8"), mode=mode)
 

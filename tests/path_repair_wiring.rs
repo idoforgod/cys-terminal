@@ -129,3 +129,13 @@ fn undo_keeps_a_replacement_left_by_the_user() {
     assert_eq!(fs::read(fixture.link()).unwrap(), b"a later user replacement");
     fixture.assert_profiles();
 }
+
+/// 0156-PATHSTEP: on a Mac the installer's step for the command could never work and ended every first installation with a failure sentence.
+/// The first release goes without it; the command `cys path-repair` stays.
+#[test]
+fn the_mac_installer_neither_offers_nor_mentions_the_command() {
+    let script = include_str!("../scripts/installer-app/installer.applescript");
+    for word in ["path-repair", "splitPathNotice", "터미널 명령", "시스템 경로"] {
+        assert!(!script.contains(word), "the installer still says {word}");
+    }
+}

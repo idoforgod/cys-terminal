@@ -577,6 +577,8 @@ def run_owned(cmd, timeout, grace=0.0, force=5.0, cancel=None, env=None, encodin
                                     and not cancel.is_set() and expected_eof <= eof):
                                 cleanup = 'verified_empty'
                             break
+                        except PermissionError:
+                            pass  # macOS: only ended, uncollected members left; ask again until ESRCH or the deadline
                         except OSError as exc:
                             fault = fault or ('group observation: ' + str(exc))
                             break

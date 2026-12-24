@@ -25,6 +25,8 @@ import {
 } from "./alertquiet";
 import { FEED_TOAST_APPROVAL_TITLE, feedCreatedToastTitle } from "./feedclass";
 import { bodyPrint, fingerprint, findAnchor, normLine } from "./siteprint";
+import { createApprovalRefresh, repairDeptLine, repairUnreadableLine } from "./repaircard";
+import { sameSocket } from "./wsreconcile";
 
 const SRC = readFileSync(new URL("./main.ts", import.meta.url), "utf8");
 const LINES = SRC.split("\n");
@@ -67,6 +69,11 @@ const FN_NAMES = [
   "onDaemonEvent",
   "renderAlerts",
   "refreshFeed",
+  "renderApprovalFeed",
+  "runApprovalRefresh",
+  "requestApprovalRefresh",
+  "approvalRead",
+  "finishApprovalReads",
   "renderBulkConfirm",
   "renderOtherWorkspacePending",
   "updatePendingBadges",
@@ -123,7 +130,7 @@ interface Sandbox {
 
 const transpiler = new (globalThis as unknown as { Bun: { Transpiler: new (o: { loader: string }) => { transformSync(s: string): string } } }).Bun.Transpiler({ loader: "ts" });
 
-const RENDERERS = ["renderAlerts", "refreshFeed", "renderBulkConfirm", "renderOtherWorkspacePending", "updatePendingBadges", "updateCcStale", "renderTasks", "refreshControlCenter"];
+const RENDERERS = ["renderAlerts", "refreshFeed", "renderApprovalFeed", "runApprovalRefresh", "requestApprovalRefresh", "approvalRead", "finishApprovalReads", "renderBulkConfirm", "renderOtherWorkspacePending", "updatePendingBadges", "updateCcStale", "renderTasks", "refreshControlCenter"];
 /** renderers=false 면 그리기 함수 4개는 스파이로 남는다(이벤트 시험이 "refreshFeed 가 불렸는가"를 세려면 실물이 아니라 스파이여야 한다). */
 function build(opts: { quiet: boolean; ccOpen?: boolean; slugs?: Record<string, string>; panes?: Map<string, unknown>; renderers?: boolean }): Sandbox {
   const names: string[] = FN_NAMES.filter((n) => opts.renderers || !RENDERERS.includes(n));
@@ -147,7 +154,11 @@ function build(opts: { quiet: boolean; ccOpen?: boolean; slugs?: Record<string, 
     ccFailStreak: 5,
     alertsView: null as unknown,
     HOLLOW_GRACE_UI: 0,
-    feedRefreshGen: 0,
+    deptLooks: new Map(), // A4578 S7: renderTasks reads each department's last look; none here
+    createApprovalRefresh, repairDeptLine, repairUnreadableLine, sameSocket,
+    approvalScope: undefined, approvalRoster: [], approvalFlights: new Map(), confirmedApprovals: new Map(),
+    pendingBySocket: new Map(), pendingApprovals: 0, DEFAULT_SOCKET_KEY: "", feedDeptExpanded: new Set(),
+    T_LIST: 2_000, T_REG: 2_000, T_REPAIR_LIST: 2_000, rpcT: (p: Promise<unknown>) => p,
     TEAM_CREATE_KIND: "team-create-request",
     MOUSE_ALL_OFF: "\x1b[?1000l",
     BULK_CONFIRM_MAX: 20,
@@ -190,7 +201,10 @@ function build(opts: { quiet: boolean; ccOpen?: boolean; slugs?: Record<string, 
     taskSeatIsWorking: () => false,
     taskSeatView: () => ({}),
     taskRow: () => "<row/>",
-    invoke: getSpy("invoke", () => Promise.resolve({ items: [], groups: [], total: 0 })),
+    invoke: getSpy("invoke", (command) => Promise.resolve(
+      command === "approval_scope" ? { known: true, base_socket: "/fixture/cys.sock", lanes: [] } :
+      command === "feed_list_all" ? { sockets: [{ socket: "/fixture/cys.sock", dept: null, ok: true, items: [] }] } :
+      command === "repair_approval_list" ? { lane: "base", requests: [] } : { items: [], groups: [], total: 0 })),
   };
   const out: Record<string, (...a: any[]) => any> = {};
   const proxy = new Proxy(store, {
@@ -210,6 +224,7 @@ function build(opts: { quiet: boolean; ccOpen?: boolean; slugs?: Record<string, 
   //   「sticky 맵 0」 단언이 sticky 토스트가 떠 있어도 초록이었다. 이제 선언하지 않는다 — 추출된 함수의 `stickyToasts` 는 프록시를 거쳐 store 의 **그 맵**에 닿는다.
   const src =
     names.map((n) => transpiler.transformSync(extractFn(n))).join("\n") +
+    (opts.renderers ? "\nconst approvalRefresh = createApprovalRefresh(runApprovalRefresh);" : "") +
     `\n__out(${JSON.stringify(names)}.reduce((o,n)=>{o[n]=eval(n);return o;},{}));`;
   const run = new Function("__sb", `with(__sb){ ${src} }`);
   // 샌드박스 안에서 선언된 함수를 밖으로 꺼낸다 — eval(n) 은 with 범위 안의 선언을 본다.
@@ -245,8 +260,8 @@ const EVENTS: { id: string; ev: Record<string, unknown>; expect: string[] }[] = 
   { id: "feed.created.wait", ev: { name: "feed.item.created", category: "feed", payload: { kind: "formation", title: "편성", request_id: "r2", wait: true } }, expect: ["refreshFeed", "refreshSidebarStatus"] },
   { id: "feed.other", ev: { name: "feed.item.resolved", category: "feed", payload: {} }, expect: ["refreshFeed", "refreshSidebarStatus"] },
   // T5b (「스스로 해결」 수리 최종 승인 카드 · C5 5.8): repair 사건은 목록만 다시 그린다 — 알림은 daemonToast(가드 래퍼) 한 번, 창·전환은 없다.
-  { id: "repair.approval.created", ev: { name: "repair.approval.created", category: "repair", payload: { request_id: "rq-01", repair: "R-1" } }, expect: ["refreshFeed"] },
-  { id: "repair.approval.resolved", ev: { name: "repair.approval.resolved", category: "repair", payload: { request_id: "rq-01", state: "approved" } }, expect: ["refreshFeed"] },
+  { id: "repair.approval.created", ev: { name: "repair.approval.created", category: "repair", payload: { request_id: "rq-01", repair: "R-1" } }, expect: ["refreshFeed", "refreshSidebarStatus"] },
+  { id: "repair.approval.resolved", ev: { name: "repair.approval.resolved", category: "repair", payload: { request_id: "rq-01", state: "approved" } }, expect: ["refreshFeed", "refreshSidebarStatus"] },
   { id: "surface.exited", ev: { name: "surface.exited", category: "surface", surface_id: 9, payload: {} }, expect: ["removeDeadPane"] },
   { id: "surface.closed", ev: { name: "surface.closed", category: "surface", surface_id: 9, payload: {} }, expect: ["removeDeadPane"] },
   { id: "surface.reaped", ev: { name: "surface.reaped", category: "surface", surface_id: 9, payload: {} }, expect: ["removeDeadPane"] },
@@ -695,14 +710,16 @@ const KEPT_SITES: KeptSite[] = [
   { id: "safe-mode-evt", kind: "K6", anchor: "stickyToast(\"safe-mode\", \"health\", \"안전모드 — 설치 위치를 옮겨 주세요\", msg);", nth: 0, pin: "5ab03be213acbc0a" },
   { id: "bundle-damaged-evt", kind: "K6", anchor: "stickyToast(\"bundle-damaged\", \"health\", \"설치본이 온전하지 않습니다 — 재설치 필요\", msg);", nth: 0, pin: "a2652bf6c11d9a8c" },
   { id: "bundle-damaged-pull", kind: "K6", anchor: "stickyToast(\"bundle-damaged\", \"health\", \"설치본이 온전하지 않습니다 — 재설치 필요\", damage);", nth: 1, pin: "5a4ac8e7839c0e6f" },
-  { id: "onboard-capped", kind: "K6", anchor: "if (kind === \"capped\") stickyToast(\"onboard-capped\", \"health\", \"Claude 설정 파일을 고쳐 주세요\", message);", nth: 0, pin: "ccaa6290cb9cd4c4" },
-  { id: "onboard-restored", kind: "K6", anchor: "else if (kind === \"restored\") stickyToast(\"onboard-restored\", \"health\", \"Claude 연결 설정을 다시 넣었습니다\", message);", nth: 0, pin: "2c57cd9493198257" },
-  { id: "onboard-devtools", kind: "K6", anchor: "else if (kind === \"devtools-missing\") stickyToast(\"onboard-devtools\", \"health\", \"개발자 도구 없이 동작 중입니다\", message);", nth: 0, pin: "d7780395e2c8965d" },
+  { id: "onboard-capped", kind: "K6", anchor: "if (kind === \"capped\") stickyToast(\"onboard-capped\", \"health\", \"Claude 설정 파일을 고쳐 주세요\", message);", nth: 0, pin: "455ca5c7d7acf147" },
+  { id: "onboard-restored", kind: "K6", anchor: "else if (kind === \"restored\") stickyToast(\"onboard-restored\", \"health\", \"Claude 연결 설정을 다시 넣었습니다\", message);", nth: 0, pin: "e72a5cd1ae88b994" },
+  { id: "onboard-devtools", kind: "K6", anchor: "else if (kind === \"devtools-missing\") stickyToast(\"onboard-devtools\", \"health\", \"개발자 도구 없이 동작 중입니다\", message);", nth: 0, pin: "aa12bf565c36ede0" },
+  { id: "onboard-rules", kind: "K6", anchor: "else if (kind === \"rules-filled\") stickyToast(\"onboard-rules\", \"health\", \"자비스 규칙 파일을 채웠습니다\", message);", nth: 0, pin: "374c2d2f221c5d2f" },
+  { id: "onboard-update-failed", kind: "K6", anchor: "else if (kind === \"update-failed\") stickyToast(\"onboard-update-failed\", \"health\", \"업데이트 경고\", message);", nth: 0, pin: "9d55cfac0428cee4" },
   { id: "upd-bin-patch", kind: "update", anchor: "stickyToast(\"upd-bin\", \"feed\", \"⬇ 패치 설치(자동 테스트)\", \"패치 업데이트 확인·설치 중…\");", nth: 0, pin: "f7cbba739b0fb1fa" },
   { id: "update-failed", kind: "update", anchor: "if (plan.kind === \"notice\") stickyToast(UPDATE_FAILED_TOAST_ID, \"health\", plan.title, plan.body);", nth: 0, pin: "995ec2c77d9286ab" },
 ];
 const SINK_BODY_PINS: Record<string, string> = {
-  toast: "0112c5af32addf86",
+  toast: "1c70bee4d2eedf18",
   stickyToast: "08c33dfc6cb3ae9f",
   osBanner: "0c60fbe8ba648c4a",
   recordAlarm: "fbca511a1e48fe1a",
@@ -722,7 +739,7 @@ describe("TOAST 축 — 남긴 자리 지문 (K5·K6·daemon-info 전수 · 업�
   }
 
   test("열거 완전성 — 남긴 id(업데이트·안전모드·설치본·부트·온보딩·CLI 없음)를 직접 부르는 줄은 전부 표에 있다(표에 없는 새 자리는 적색)", () => {
-    const ids = /["'](upd-pack|upd-bin|safe-mode|bundle-damaged|claude-missing|boot-warn|boot-info|boot-degrade|onboard-capped|onboard-restored|onboard-devtools)["']|UPDATE_FAILED_TOAST_ID,/;
+    const ids = /["'](upd-pack|upd-bin|safe-mode|bundle-damaged|claude-missing|boot-warn|boot-info|boot-degrade|onboard-capped|onboard-restored|onboard-devtools|onboard-rules|onboard-update-failed)["']|UPDATE_FAILED_TOAST_ID,/;
     const have = new Set(KEPT_SITES.map((k) => k.anchor));
     const calls = MAIN_LINES.map(normLine).filter((l) => ids.test(l) && /(^|[^A-Za-z])stickyToast\(/.test(l));
     expect(calls.length).toBeGreaterThanOrEqual(20);

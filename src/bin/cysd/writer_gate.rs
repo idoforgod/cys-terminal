@@ -5,11 +5,14 @@
 //! A transition owns the same short admission lock; the lock is never held across OS I/O.
 //! Zero pending operations proves operation-idle, not writer-thread exit or native-handle teardown.
 
+use crate::claude_slot::delivery::SurfaceSlot;
 use crate::state::WriteReq;
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 
 #[derive(Default)]
 struct State {
+    #[cfg(any(windows, test))]
+    agent_fenced: bool,
     pending: usize,
     transition: bool,
     #[cfg(test)]
@@ -26,6 +29,26 @@ struct Shared {
 pub(crate) struct WriterGate(Arc<Shared>);
 
 impl WriterGate {
+    #[cfg(all(test, windows))]
+    pub(crate) fn trace_key(&self) -> usize {
+        Arc::as_ptr(&self.0) as usize
+    }
+
+    #[cfg(all(test, windows))]
+    pub(crate) fn trace_snapshot(&self) -> Option<(usize, bool)> {
+        self.0.state.try_lock().ok().map(|s| (s.pending, s.agent_fenced))
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn fence_agent(&self) {
+        self.0.state.lock().unwrap_or_else(|e| e.into_inner()).agent_fenced = true;
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn agent_fenced(&self) -> bool {
+        self.0.state.lock().unwrap_or_else(|e| e.into_inner()).agent_fenced
+    }
+
     /// Conclusive operation count, never made smaller by elapsed time or a screen observation.
     pub fn pending(&self) -> usize {
         self.0
@@ -104,14 +127,112 @@ impl Drop for Operation {
 }
 
 /// The private sender is the only production constructor of an accounted queue envelope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StartupWriteState { Queued, Writing, Refused, Written, Uncertain }
+
+#[derive(Clone)]
+pub(crate) struct StartupWriteReceipt(Arc<Mutex<StartupWriteState>>);
+impl StartupWriteReceipt {
+    pub(crate) fn state(&self) -> StartupWriteState {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn set(&self, state: StartupWriteState) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = state;
+    }
+}
+
+pub(crate) struct ReleaseGuard {
+    check: Box<dyn Fn() -> bool + Send>,
+    receipt: Option<StartupWriteReceipt>,
+}
+impl ReleaseGuard {
+    pub(crate) fn write(&self, permitted: bool, writer: &mut impl std::io::Write, bytes: &[u8]) -> std::io::Result<()> {
+        let record = |state| { if let Some(receipt) = &self.receipt { receipt.set(state); } };
+        if !permitted || !(self.check)() {
+            record(StartupWriteState::Refused);
+            return Ok(());
+        }
+        record(StartupWriteState::Writing);
+        let result = writer.write_all(bytes).and_then(|_| writer.flush());
+        record(if result.is_ok() { StartupWriteState::Written } else { StartupWriteState::Uncertain });
+        result
+    }
+}
+impl Drop for ReleaseGuard {
+    fn drop(&mut self) {
+        if let Some(receipt) = &self.receipt {
+            match receipt.state() {
+                StartupWriteState::Queued => receipt.set(StartupWriteState::Refused),
+                StartupWriteState::Writing => receipt.set(StartupWriteState::Uncertain),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Daemon-owned startup input. No client route constructs these requests.
+pub(crate) enum SlotStartupWrite {
+    Status,
+    CloseStatus,
+    Directive(String),
+    SubmitDirective,
+}
+
+impl SlotStartupWrite {
+    fn bytes(self) -> Result<Vec<u8>, ()> {
+        match self {
+            Self::Status => Ok(b"/status\r".to_vec()),
+            Self::CloseStatus => Ok(vec![27]),
+            Self::SubmitDirective => Ok(vec![b'\r']),
+            Self::Directive(text) => {
+                if text.chars().any(|ch| ch.is_control() && ch != '\n' && ch != '\t') {
+                    return Err(());
+                }
+                Ok(format!("\x1b[200~{text}\x1b[201~").into_bytes())
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InputSource { Machine, Owner, TerminalReply, Stop }
+
 pub(crate) struct QueuedWrite {
+    pub(crate) source: InputSource,
     request: WriteReq,
     operation: Option<Operation>,
+    slot: Option<SurfaceSlot>,
+    release_guard: Option<ReleaseGuard>,
+    /// Ghost g3: the settlement of a counted plain write (see [`CountedWrite`]); `None` for every other request.
+    counted: Option<CountedWrite>,
+}
+
+/// Ghost g3 (frozen design: count committed effects, not RPC scheduling): the accounting half of a plain `send_text` write. The
+/// writer runs `settle` with what it actually wrote, on the writer thread, inside the operation lease (before the next request
+/// starts), and hands it the in-flight token to drop once the charge is made. A request discarded unwritten drops both: the
+/// token takes its in-flight share back (atomics only) and nothing is charged.
+pub(crate) struct CountedWrite {
+    pub(crate) token: crate::state::InFlightToken,
+    pub(crate) settle: Box<dyn FnOnce(crate::state::CountedReceipt, crate::state::InFlightToken) + Send>,
+    /// Ghost FIX2 B (head ruling ca46d032daab97a9): a handed key's count effect. The writer runs `settle` when it takes the
+    /// request - after every earlier request has settled, before this one's bytes, whatever its arm then does with them - with
+    /// `CountedReceipt::Refused` (nothing written yet). Row 78: a key refused before its arm (a limit form, a closed slot) is
+    /// dropped without `settle`: it never reached the seat. `false` for a counted plain write.
+    pub(crate) at_turn: bool,
 }
 
 impl QueuedWrite {
+    /// Ghost g3: the counted-write settlement, if this envelope carries one (taken before the request is split).
+    pub fn take_counted(&mut self) -> Option<CountedWrite> {
+        self.counted.take()
+    }
+
     pub fn into_parts(self) -> (WriteReq, Option<Operation>) {
         (self.request, self.operation)
+    }
+
+    pub fn into_scoped_parts(self) -> (WriteReq, Option<Operation>, Option<SurfaceSlot>, Option<ReleaseGuard>) {
+        (self.request, self.operation, self.slot, self.release_guard)
     }
 }
 
@@ -119,8 +240,12 @@ impl QueuedWrite {
 impl From<WriteReq> for QueuedWrite {
     fn from(request: WriteReq) -> Self {
         Self {
+            source: InputSource::Machine,
             request,
             operation: None,
+            slot: None,
+            release_guard: None,
+            counted: None,
         }
     }
 }
@@ -129,15 +254,21 @@ impl From<WriteReq> for QueuedWrite {
 pub(crate) struct WriterSender {
     tx: mpsc::SyncSender<QueuedWrite>,
     gate: WriterGate,
+    slot: Option<SurfaceSlot>,
 }
 
 impl WriterSender {
     pub fn channel(capacity: usize) -> (Self, mpsc::Receiver<QueuedWrite>) {
+        Self::channel_for_slot(capacity, None)
+    }
+
+    pub fn channel_for_slot(capacity: usize, slot: Option<SurfaceSlot>) -> (Self, mpsc::Receiver<QueuedWrite>) {
         let (tx, rx) = mpsc::sync_channel(capacity);
         (
             Self {
                 tx,
                 gate: WriterGate::default(),
+                slot,
             },
             rx,
         )
@@ -148,16 +279,105 @@ impl WriterSender {
     }
 
     pub fn try_send(&self, request: WriteReq) -> Result<(), mpsc::TrySendError<WriteReq>> {
+        if !self.can_admit(&request) {
+            return Err(mpsc::TrySendError::Full(request));
+        }
+        self.try_send_inner(request, None, None, InputSource::Machine)
+    }
+
+    /// Ghost g3: [`Self::try_send`] for a plain byte write (`Data`/`Program`) whose accounting is settled by the writer after
+    /// the native write. On refusal the envelope - and with it the in-flight token - is dropped here, uncharged.
+    pub(crate) fn try_send_counted(&self, request: WriteReq, counted: CountedWrite) -> Result<(), mpsc::TrySendError<WriteReq>> {
+        if !self.can_admit(&request) {
+            return Err(mpsc::TrySendError::Full(request));
+        }
+        self.try_send_inner(request, None, Some(counted), InputSource::Machine)
+    }
+
+    pub(crate) fn try_send_input(&self, request: WriteReq, counted: Option<CountedWrite>,
+        source: InputSource) -> Result<(), mpsc::TrySendError<WriteReq>> {
+        if !self.can_admit(&request) { return Err(mpsc::TrySendError::Full(request)); }
+        self.try_send_inner(request, None, counted, source)
+    }
+
+    pub(crate) fn try_send_slot_release(
+        &self,
+        slot: &SurfaceSlot,
+        release: [u8; 65],
+        guard: impl Fn() -> bool + Send + 'static,
+    ) -> Result<(), ()> {
+        self.try_send_slot_control(slot, release.to_vec(), ReleaseGuard { check: Box::new(guard), receipt: None })
+    }
+
+    pub(crate) fn try_send_slot_startup(
+        &self,
+        slot: &SurfaceSlot,
+        write: SlotStartupWrite,
+        guard: impl Fn() -> bool + Send + 'static,
+    ) -> Result<StartupWriteReceipt, ()> {
+        let receipt = StartupWriteReceipt(Arc::new(Mutex::new(StartupWriteState::Queued)));
+        self.try_send_slot_control(slot, write.bytes()?, ReleaseGuard { check: Box::new(guard), receipt: Some(receipt.clone()) })?;
+        Ok(receipt)
+    }
+
+    fn try_send_slot_control(
+        &self,
+        slot: &SurfaceSlot,
+        bytes: Vec<u8>,
+        guard: ReleaseGuard,
+    ) -> Result<(), ()> {
+        if !self.slot.as_ref().is_some_and(|bound| bound.same_launch(slot) && bound.allows_release()) {
+            return Err(());
+        }
+        self.try_send_inner(WriteReq::Data(bytes), Some(guard), None, InputSource::Machine).map_err(|_| ())
+    }
+
+    fn can_admit(&self, request: &WriteReq) -> bool {
+        self.slot.as_ref().is_none_or(|slot| {
+            matches!(request, WriteReq::TerminalReply(_))
+                || (!matches!(request, WriteReq::IdleShell(_)) && slot.allows_delivery())
+        })
+    }
+
+    fn try_send_inner(
+        &self,
+        request: WriteReq,
+        release_guard: Option<ReleaseGuard>,
+        counted: Option<CountedWrite>,
+        source: InputSource,
+    ) -> Result<(), mpsc::TrySendError<WriteReq>> {
         let Some(operation) = self.gate.reserve(false) else {
+            #[cfg(all(test, windows))]
+            crate::conpty_exit::measure::writer(&self.gate, "reserve-full");
             return Err(mpsc::TrySendError::Full(request));
         };
+        // Linearize admission after reserving the lease. An existing admitted
+        // operation owns its settlement. Terminal replies remain available.
+        #[cfg(any(windows, test))]
+        if matches!(&request, WriteReq::Agent(_)) && self.gate.agent_fenced() {
+            #[cfg(all(test, windows))]
+            crate::conpty_exit::measure::writer(&self.gate, "fence");
+            return Err(mpsc::TrySendError::Disconnected(request));
+        }
         let queued = QueuedWrite {
+            source,
             request,
             operation: Some(operation),
+            slot: self.slot.clone(),
+            release_guard,
+            counted,
         };
+        #[cfg(all(test, windows))]
+        crate::conpty_exit::measure::writer(&self.gate, "submit");
         self.tx.try_send(queued).map_err(|error| match error {
-            mpsc::TrySendError::Full(queued) => mpsc::TrySendError::Full(queued.request),
+            mpsc::TrySendError::Full(queued) => {
+                #[cfg(all(test, windows))]
+                crate::conpty_exit::measure::writer(&self.gate, "channel-full");
+                mpsc::TrySendError::Full(queued.request)
+            }
             mpsc::TrySendError::Disconnected(queued) => {
+                #[cfg(all(test, windows))]
+                crate::conpty_exit::measure::writer(&self.gate, "channel-disconnected");
                 mpsc::TrySendError::Disconnected(queued.request)
             }
         })
@@ -179,12 +399,23 @@ impl WriterSender {
         transition: Transition,
         handoff: impl FnOnce(QueuedWrite) -> Result<(), mpsc::TrySendError<QueuedWrite>>,
     ) -> Result<(), mpsc::TrySendError<WriteReq>> {
+        if !self.can_admit(&request) {
+            return Err(mpsc::TrySendError::Full(request));
+        }
         let Some(operation) = self.gate.reserve_transition(&transition) else {
             return Err(mpsc::TrySendError::Full(request));
         };
+        #[cfg(any(windows, test))]
+        if matches!(&request, WriteReq::Agent(_)) && self.gate.agent_fenced() {
+            return Err(mpsc::TrySendError::Disconnected(request));
+        }
         let result = handoff(QueuedWrite {
+            source: InputSource::Machine,
             request,
             operation: Some(operation),
+            slot: self.slot.clone(),
+            release_guard: None,
+            counted: None,
         });
         drop(transition);
         result.map_err(|error| match error {
@@ -197,14 +428,25 @@ impl WriterSender {
 
     // Blocking send is used by fixtures. Production producers use try_send/bounded admission.
     pub fn send(&self, request: WriteReq) -> Result<(), mpsc::SendError<WriteReq>> {
+        if !self.can_admit(&request) {
+            return Err(mpsc::SendError(request));
+        }
         let operation = self
             .gate
             .reserve(true)
             .expect("waiting admission reserves a lease");
+        #[cfg(any(windows, test))]
+        if matches!(&request, WriteReq::Agent(_)) && self.gate.agent_fenced() {
+            return Err(mpsc::SendError(request));
+        }
         self.tx
             .send(QueuedWrite {
+                source: InputSource::Machine,
                 request,
                 operation: Some(operation),
+                slot: self.slot.clone(),
+                release_guard: None,
+                counted: None,
             })
             .map_err(|error| mpsc::SendError(error.0.request))
     }
@@ -235,6 +477,46 @@ mod tests {
     use std::io::{self, Write};
     use std::sync::atomic::AtomicBool;
     use std::time::Duration;
+
+    #[test]
+    fn a4094_pending_writer_rejects_raw_work_and_only_accepts_its_private_release() {
+        use crate::claude_slot::delivery::SurfaceSlot;
+        let (bound, _) = SurfaceSlot::pending_fixture(42);
+        let (foreign, _) = SurfaceSlot::pending_fixture(43);
+        let (sender, receiver) = WriterSender::channel_for_slot(4, Some(bound.clone()));
+        assert!(sender.try_send(WriteReq::Data(b"machine body".to_vec())).is_err());
+        assert!(sender.try_send(WriteReq::Program(b"program body".to_vec())).is_err());
+        assert!(sender.try_send_slot_release(&foreign, [b'a'; 65], || true).is_err());
+        assert_eq!(sender.gate().pending(), 0);
+        assert!(receiver.try_recv().is_err());
+
+        assert!(sender.try_send_slot_release(&bound, [b'a'; 65], || true).is_ok());
+        let queued = receiver.try_recv().expect("daemon-owned release");
+        assert!(queued.release_guard.is_some());
+        assert_eq!(sender.gate().pending(), 1);
+        drop(queued);
+        assert_eq!(sender.gate().pending(), 0);
+    }
+
+    #[test]
+    fn a4094_fix1_guarded_startup_reports_repaint_written_and_transport_failure() {
+        let (slot, _) = SurfaceSlot::pending_fixture(42);
+        let (tx, rx) = WriterSender::channel_for_slot(2, Some(slot.clone()));
+        let first = tx.try_send_slot_startup(&slot, SlotStartupWrite::Status, || false).unwrap();
+        let second = tx.try_send_slot_startup(&slot, SlotStartupWrite::Status, || true).unwrap();
+        drop(tx);
+        let mut bytes = Vec::new();
+        run_writer_loop_tracked(&mut bytes, rx, Arc::new(AtomicBool::new(false)), None);
+        assert_eq!(first.state(), StartupWriteState::Refused);
+        assert_eq!(second.state(), StartupWriteState::Written);
+        assert_eq!(bytes, b"/status\r");
+
+        let (tx, rx) = WriterSender::channel_for_slot(1, Some(slot.clone()));
+        let partial = tx.try_send_slot_startup(&slot, SlotStartupWrite::SubmitDirective, || true).unwrap();
+        drop(tx);
+        run_writer_loop_tracked(FaultWriter { panic_once:false, bytes:vec![] }, rx, Arc::new(AtomicBool::new(false)), None);
+        assert_eq!(partial.state(), StartupWriteState::Uncertain);
+    }
 
     fn queued(sender: &WriterSender, request: WriteReq) {
         assert!(sender.try_send(request).is_ok(), "fixture admission");
@@ -463,6 +745,31 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    #[test]
+    fn u229_fix3_fence_keeps_prior_lease_and_other_seat_live() {
+        let (sender, rx) = WriterSender::channel(3);
+        let (other, _other_rx) = WriterSender::channel(1);
+        queued(&sender, agent(None));
+        let old = rx.recv().unwrap();
+        sender.gate().fence_agent();
+        assert!(matches!(sender.try_send(agent(None)), Err(mpsc::TrySendError::Disconnected(_))));
+        assert_eq!(sender.gate().pending(), 1);
+        queued(&sender, WriteReq::Data(vec![7]));
+        queued(&sender, crate::state::dsr_resume_generated_request());
+        queued(&other, agent(None));
+        drop(old);
+        drop(rx);
+        assert_eq!(sender.gate().pending(), 0);
+        let (next, _rx) = WriterSender::channel(1);
+        let gate = next.gate();
+        let transition = gate.try_transition().unwrap();
+        gate.fence_agent();
+        assert!(matches!(next.try_send_transition(agent(None), transition), Err(mpsc::TrySendError::Disconnected(_))));
+        assert!(next.send(agent(None)).is_err());
+        assert_eq!(gate.pending(), 0);
+        assert!(gate.try_transition().is_some());
     }
 
     fn agent(settle: Option<crate::agent_write::Settle>) -> WriteReq {

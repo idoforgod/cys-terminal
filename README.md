@@ -72,7 +72,7 @@
 - 24/365 상시 가동(선택): `cys daemon install` (launchd KeepAlive / 작업 스케줄러).
 - 외부 터미널에서 `cys` 쓰기(macOS): Control Center 헤더의 **"셸에 cys 설치"** 1클릭(권장 ·
   관리자 승인 1회 · 같은 버튼으로 해제)이거나, GUI를 못 쓸 때의 수동 심링크 폴백 —
-  [docs/INSTALL.md](docs/INSTALL.md) §B. Windows 설치기는 PATH를 등록하지 않습니다(§Windows).
+  [docs/INSTALL.md](docs/INSTALL.md) §B. Windows 설치기는 cys 폴더를 내 계정의 PATH 맨 끝에 더합니다(§Windows).
 
 설치·제거 상세는 [docs/INSTALL.md](docs/INSTALL.md), 사용법 전체는
 [User Manual](USER-MANUAL.md).
@@ -462,7 +462,7 @@ cys feed reply <request_id> allow                            # CLI 또는 UI All
 | `↻` | 팩(운영체계) | **무중단** — minisign 검증 → 원자 트랜잭션 → 라이브 노드 재주입. 재시작 0, 세션·데몬 생존 |
 
 시작 시 + 6시간마다 조용히 확인. 재설치 후 "디스크는 새 버전·프로세스는 구 데몬" 스큐가
-남으면 배지 클릭 교대 또는 유휴 자동 교대(라이브 세션 0일 때 — 무손실)로 해소됩니다.
+남으면 상단바 [↻ 재시작] 버튼 또는 유휴 자동 교대(라이브 세션 0일 때 — 무손실)로 해소됩니다(배지를 누르면 작업 목록이 열립니다).
 진단·수리는 `cys doctor [--fix]`, 설치본 코드서명 봉인 자가진단은 `cys doctor app-seal`.
 
 **커스터마이즈와 공존**: 사용자 수정본은 업데이트가 파괴하지 않습니다 — user-owned 파일은

@@ -49,7 +49,7 @@ const CYS_BASE_EXACT: [&str; 28] = [
 
 /// ~/.cys 직하에서 격리하는 정확 이름(2차) — 배열 상수 길이 고정을 피하려 분리하지 않고
 /// 접두로 못 잡는 단건들을 이어 담는다.
-const CYS_BASE_EXACT2: [&str; 17] = [
+const CYS_BASE_EXACT2: [&str; 19] = [
     // ★(0.15.3 AUTOINSTALL-A) CLI 자동 설치의 동의 기록과 결과 파일(`src/agent_install.rs consent_path·result_path`).
     //   남기면 완전 초기화 뒤에도 "이미 답했다"로 읽혀 동의 화면이 다시 뜨지 않는다. `.gui-onboarded` 와 같은 등급(앱 마커).
     "agent-cli-consent.json",
@@ -60,6 +60,9 @@ const CYS_BASE_EXACT2: [&str; 17] = [
     //   배치에서는 **그대로 유효한 승인**이다 — 초기화라는 사람의 명시 행위가 조용히 면제된다).
     //   구 판이 남긴 pid 없는 tmp 이름도 함께 담는다(현행 tmp 는 `is_approval_tmp` 가 잡는다).
     "approvals-ttl.json",
+    // which approvals a daemon signed itself, and the switch of their key (0.15.6, `approval.rs`, `approval_key.rs`)
+    "approvals-signed",
+    "approval-key-in-file",
     "approvals.json.tmp",
     "approvals-ttl.json.tmp",
     ".pending-restore",
@@ -388,6 +391,8 @@ pub struct ResetPlan {
     pub temp_sweep: Vec<PathBuf>,
     /// launchd plist(존재 시에만 등록 해제 수행 — 테스트 temp 홈에선 자연히 스킵).
     pub launchd_plist: Option<PathBuf>,
+    /// A4578 A5 P5: the plists of the lane services of ours; they go with the base's, at the end.
+    pub lane_plists: Vec<(String, PathBuf)>,
     pub purge_license: bool,
     /// strip 범위 결정에도 쓰인다 — local 을 격리했으면 local 을 가리키는 훅도 함께 해제해야
     /// dangling 이 안 남고, 보존했으면 그 훅은 **유효하므로 건드리지 않는다**(대칭 계약).
@@ -938,8 +943,13 @@ pub fn build_plan(roots: &ResetRoots, opts: &ResetOptions) -> ResetPlan {
         .as_ref()
         .map(|l| l.join("LaunchAgents/com.cysjavis.cysd.plist"))
         .filter(|p| p.exists());
+    #[cfg(not(target_os = "macos"))]
+    let lane_plists = Vec::new();
+    #[cfg(target_os = "macos")]
+    let lane_plists = roots.library.as_ref().map(|l| crate::launchd::our_lane_services(&l.join("LaunchAgents"))).unwrap_or_default();
 
     ResetPlan {
+        lane_plists,
         stamp,
         trash_dir,
         quarantine,
@@ -1212,7 +1222,7 @@ pub fn stop_side_effects_note() -> &'static str {
 /// bootout 은 이미 stop 단계에서 끝났으므로 여기서는 파일 정리뿐이다.
 fn finalize_launchd_removal(plan: &ResetPlan) {
     #[cfg(target_os = "macos")]
-    if let Some(plist) = &plan.launchd_plist {
+    for plist in plan.launchd_plist.iter().chain(plan.lane_plists.iter().map(|l| &l.1)) {
         let _ = std::fs::remove_file(plist);
     }
     #[cfg(not(target_os = "macos"))]
@@ -1265,6 +1275,7 @@ pub fn stop_daemons_and_unregister(
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
+        crate::launchd::boot_out_lane_services(crate::launchd::plist_path().parent().unwrap_or(Path::new("/")))?; // P5: after the base
         if !unloaded {
             return Err(format!(
                 "launchd 잡({})이 여전히 적재 중 — KeepAlive 가 데몬을 되살리므로 격리를 진행하지 \
@@ -4009,7 +4020,8 @@ mod r2f_dm_factory_reset {
     /// 이름을 더하고도 형을 안 고치면 컴파일이 깨지지만, 형을 고쳐 맞추면서 **내용 단언**을 잊는 일을 이 검체가 막는다(길이 11·24·9).
     #[test]
     fn r2f_dm_factory_reset_inventory_lists_carry_the_new_persistent_files() {
-        assert_eq!(CYS_BASE_EXACT2.len(), 17, "~/.cys 직하 정확 이름 목록(2차)의 길이 (0.15.3 AUTOINSTALL-A: +2 CLI 설치 동의·결과 기록; 0153-B: +3 auto-start markers)");
+        assert!(CYS_BASE_EXACT2.contains(&"approvals-signed") && CYS_BASE_EXACT2.contains(&crate::approval_key::SWITCH), "the record of the signed approvals or its switch is not in the reset list");
+        assert_eq!(CYS_BASE_EXACT2.len(), 19, "~/.cys 직하 정확 이름 목록(2차)의 길이 (A5990: +2 approval record and switch; 0.15.3 AUTOINSTALL-A: +2 CLI 설치 동의·결과 기록; 0153-B: +3 auto-start markers)");
         for p in [crate::agent_install::consent_path(std::path::Path::new("/h")), crate::agent_install::result_path(std::path::Path::new("/h"))] {
             let name = p.file_name().unwrap().to_string_lossy().into_owned();
             assert!(p.parent() == Some(std::path::Path::new("/h/.cys")) && CYS_BASE_EXACT2.contains(&name.as_str()), "CLI 자동 설치 기록 {name} 이 기본 격리 목록에 없다 — 완전 초기화 뒤에도 동의 화면이 다시 뜨지 않는다");

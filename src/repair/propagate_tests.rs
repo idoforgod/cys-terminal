@@ -1672,7 +1672,8 @@ fn an_approval_class_repair_is_never_applied_in_a_receiving_lane() {
         assert_eq!(r.mtime(DEPT, "hooks/x.sh"), m0);
         let row = r.row(&id, DEPT).unwrap();
         assert_eq!(row.state, LaneState::Conflict, "{form:?} {class:?} {at_result}");
-        assert!(t.rows.iter().any(|(_, _, why)| why.contains("--resolves R-1") && why.contains(AWAITING_FINAL_APPROVAL_EN)), "{t:?}");
+        let windows = crate::repair::platform::on_windows(); // A5795: the Windows row says the facts instead
+        assert!(t.rows.iter().any(|(_, _, why)| why.contains("--resolves R-1") && (windows || why.contains(AWAITING_FINAL_APPROVAL_EN))), "{t:?}");
         assert_eq!(d.bytes_calls.get(), 0, "no copy read");
         assert_eq!(d.checks.get(), 0, "no check without an approved copy here");
         assert!(r.ops(&id).iter().all(|o| o.lane_key != lane(DEPT)), "no operation in the lane");
@@ -3459,7 +3460,7 @@ fn p3_r6_hold_texts_promise_nothing_that_cannot_come() {
         assert!(!t.contains("약 2분"), "{c:?}: {t}");
         assert!(!t.contains("다시 맞춘 뒤 열립니다"), "{c:?}: {t}");
     }
-    let t = hold_text(&HoldCause::AwaitingFinalApproval { rows: 1 });
+    let t = hold_text_on(&HoldCause::AwaitingFinalApproval { rows: 1 }, false);
     assert!(t.contains("Windows") && t.contains("P12"), "the way out on Windows: {t}");
     let t = hold_text(&HoldCause::Pending { pending: 2, conflict: 1 });
     assert!(t.contains("충돌 1건") && t.contains("승인"), "a held conflict is an approval-class one and says so: {t}");
@@ -3583,4 +3584,77 @@ fn p3_f1d_a_caught_up_lane_still_lists_its_general_conflicts() {
     write_job_state(&r.root, &st).unwrap();
     assert_eq!(gate_verdict_in(&r.root, &lane(DEPT)), GateVerdict::Open);
     assert_eq!(lane_conflict_ids_in(&r.root, &lane(DEPT)), Ok(ids.iter().map(|i| i.as_str().to_string()).collect::<Vec<_>>()));
+}
+
+// ───────────────────────────── A5795 — the gate, the row and the summary, per OS ─────────────────────────────
+
+#[test]
+fn a5795_a2_hold_text_mac_bytes() {
+    assert_eq!(
+        hold_text_on(&HoldCause::Pending { pending: 2, conflict: 1 }, false),
+        "이 부서가 아직 따라잡지 못한 수리가 있습니다(대기 2건 · 승인이 필요한 충돌 1건) — 대기 건은 이 부서 데몬의 다음 차례에 결정됩니다(데몬이 꺼져 있으면 결정되지 않습니다) — 승인이 필요한 충돌 건은 데몬이 적용하지 않고, 이 부서의 후보 · 리뷰어 두 서명 · 주인의 최종 승인이 있어야 풀립니다(Windows 에서는 이 최종 승인 경로가 이 릴리스에 아직 없습니다 · P12) · 수리 티켓과 팀 편성은 되고, 일반 작업 배정은 풀린 뒤에 됩니다(cys repair status)"
+    );
+    assert_eq!(
+        hold_text_on(&HoldCause::AwaitingFinalApproval { rows: 3 }, false),
+        "이 부서의 기동 필수·보호장치 수리 충돌 3건: 이 부서에서 후보, 리뷰어 두 서명, 주인의 최종 승인이 필요합니다 (needs a candidate, both reviewer signatures and the owner's final approval in this department — see `cys repair status`) — 데몬은 이 행을 적용하지 않습니다. Windows 에서는 기동 필수 파일의 최종 승인 경로가 이 릴리스에 아직 없습니다(P12 의 승인 경로가 필요합니다) — 그때까지 이 부서의 일반 작업 배정은 보류됩니다"
+    );
+    let c = HoldCause::AwaitingFinalApproval { rows: 3 };
+    assert_eq!(hold_text(&c), hold_text_on(&c, cfg!(windows)));
+}
+
+#[test]
+fn a5795_a2_hold_text_windows() {
+    let pending = hold_text_on(&HoldCause::Pending { pending: 2, conflict: 1 }, true);
+    crate::repair::platform::a5795_assert_says_the_facts("A2 pending", &pending);
+    assert!(pending.contains("승인이 필요한 충돌 1건") && pending.contains("일반 작업 배정은 풀린 뒤에 됩니다"), "what is held is said: {pending}");
+    let awaiting = hold_text_on(&HoldCause::AwaitingFinalApproval { rows: 3 }, true);
+    crate::repair::platform::a5795_assert_says_the_facts("A2 awaiting", &awaiting);
+    assert!(awaiting.contains("수리 충돌 3건") && awaiting.contains("일반 작업 배정은 보류됩니다"), "what is held is said: {awaiting}");
+    assert!(awaiting.contains(AWAITING_FINAL_APPROVAL_EN), "the contract text stays: {awaiting}");
+    // a cause that names no approval is the same text on every OS
+    for c in [
+        HoldCause::Pending { pending: 2, conflict: 0 },
+        HoldCause::FirstPassNotDone,
+        HoldCause::StateUnreadable("x".into()),
+        HoldCause::PackInstanceChanged,
+    ] {
+        assert_eq!(hold_text_on(&c, true), hold_text_on(&c, false), "{c:?}");
+    }
+}
+
+#[test]
+fn a5795_b6_conflict_texts_mac_bytes() {
+    assert_eq!(
+        approval_conflict_text_on("hooks/a.sh hooks/b.sh", "owner-order", "R-7", false),
+        "기동 필수·보호장치 수리는 부서마다 그 부서의 승인으로 적용됩니다 — 이 부서의 워커가 `cys repair begin --files hooks/a.sh hooks/b.sh --trigger owner-order --resolves R-7` 로 이 부서의 수리를 시작해 후보를 만들고, 리뷰어 두 서명과 주인의 최종 승인을 받습니다(cys repair status · needs a candidate, both reviewer signatures and the owner's final approval in this department — see `cys repair status`)"
+    );
+    assert_eq!(
+        conflict_summary_text(2, "base(R-1), dept-a(R-3[최종 승인 필요])", false),
+        "수리 충돌로 남은 부서 2곳: base(R-1), dept-a(R-3[최종 승인 필요]) — 일반 수리 충돌은 작업 배정을 막지 않고 그 부서의 티켓마다 경고로 따라갑니다(합치는 길: 그 부서 워커가 `cys repair begin --joins <R>` 로 합친 뒤 `cys repair recheck <R>`). [최종 승인 필요] 표시는 작업 배정을 막습니다(그 부서의 후보 · 리뷰어 두 서명 · 주인의 최종 승인)"
+    );
+    assert_eq!(
+        approved_bytes_gone_text(false),
+        "이 부서에서 승인되어 적용된 수리의 내용이 지금 살아 있지 않습니다 — 다시 적용하려면 이 부서의 수리로 후보·리뷰어 두 서명·주인의 최종 승인을 거칩니다(cys repair status)"
+    );
+}
+
+/// The row's text is cut at 400 characters when it is stored (`finish_as`): the facts must survive the cut
+/// however many files the repair names, and the gate must still read its prefix.
+#[test]
+fn a5795_b6_conflict_texts_windows() {
+    let row = approval_conflict_text_on("hooks/a.sh", "owner-order", "R-7", true);
+    crate::repair::platform::a5795_assert_says_the_facts("B6 row", &row);
+    assert!(row.starts_with(APPROVAL_CONFLICT_PREFIX), "the gate reads this prefix: {row}");
+    assert!(row.contains("cys repair begin --files hooks/a.sh --trigger owner-order --resolves R-7"), "{row}");
+    assert!(row.chars().count() <= 400, "a one-file row is stored whole: {}", row.chars().count());
+    let many = (0..30).map(|i| format!("hooks/long-file-name-{i:02}.sh")).collect::<Vec<_>>().join(" ");
+    let cut: String = approval_conflict_text_on(&many, "owner-order", "R-7", true).chars().take(400).collect();
+    crate::repair::platform::a5795_assert_says_the_facts("B6 row cut at 400", &cut);
+    let summary = conflict_summary_text(1, "dept-a(R-3[최종 승인 필요])", true);
+    crate::repair::platform::a5795_assert_says_the_facts("B6 summary", &summary);
+    assert!(summary.contains("dept-a(R-3[최종 승인 필요])") && summary.contains("cys repair recheck") && !summary.contains('\n'), "{summary}");
+    assert!(summary.contains("표시는 작업 배정을 막습니다"), "what is held is said: {summary}");
+    let gone = approved_bytes_gone_text(true);
+    crate::repair::platform::a5795_assert_says_the_facts("B6 gone", &gone);
+    assert!(gone.chars().count() <= 400, "stored whole: {}", gone.chars().count());
 }

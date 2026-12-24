@@ -12,6 +12,8 @@
 # 격리 불변식: 부서마다 socket의 *부모 디렉토리*와 pack_dir이 서로 달라야 한다(state_dir·ACL 격리).
 # 단일 진입점: Tauri/UI·CLI 모두 이 도구를 거쳐 부서를 운용한다(직접 cysd spawn 금지 — 레지스트리/ACL 미시드 방지).
 set -euo pipefail
+_lane_auto="${CYS_LANE_AUTO:-}"; unset CYS_LANE_AUTO   # A4578 A5 F8: the base watcher's launch; before any child of this tool starts
+_down_word="${CYS_DOWN_WORD:-deleted}"; unset CYS_DOWN_WORD   # A5 P5: whose `down` this is: the owner's, or a failed create's (rollback)
 
 # ★PATH 보강(GUI Finder/Dock 런칭 대응): cys.app은 launchd 기본 PATH(/usr/bin:/bin:/usr/sbin:/sbin)만
 # 상속해 cys(/opt/homebrew/bin)·claude(~/.local/bin)를 못 찾는다 → 빈 셸의 `cys status`·사용자의 claude
@@ -35,6 +37,7 @@ case "${OSTYPE:-}" in
 esac
 
 REG="${CYS_DEPTS_JSON:-$HOME/.cys/depts.json}"
+export CYS_DEPTS_JSON="$REG"   # A4578 A5 P2: cysd (lane gate), cys and helpers read the file this tool writes (Windows: Git Bash HOME may differ from the Windows home)
 PACK_DEFAULT="$HOME/.cys/pack"
 # RC-6: 폴백 경로 가드 — command -v 우선(Windows는 RC-5 runtime PATH로 cysd.exe/cys.exe 해소).
 # /opt/homebrew는 macOS 전용이라 존재할 때만 폴백(Windows서 유령 경로 방지), 최종 폴백=bare 이름.
@@ -198,6 +201,8 @@ _cys_fm_python(){   # 편성 자식 python — 토큰 경로면 새 세션
 #   Bash 도구가 돌아오지 못했다(대표 턴 붙들림 = 회신 적체 · 도구 제한시간 초과 = 거짓 실패). stdin 도 끊는다(/dev/null).
 formation_ensure_async(){
   local name="$1" sock="$2" cwd="${3:-}" ob="${4:-}" fm log logdir lp lpnote
+  # 0156-DEADSHELL-2: somebody ordered this start; a paused lane holds only the heartbeat's own and the one of the base's watcher.
+  [ -n "${_lane_auto:-}" ] || local -x CYS_FORMATION_ORDERED=1
   fm="${CYS_PACK_DIR:-$PACK_DEFAULT}/bin/javis_formation.py"
   if [ ! -f "$fm" ]; then
     echo "[cys-dept] WARN: $name 편성 ensure 생략(javis_formation.py 부재) — base 스케줄 심박이 후속 수렴" >&2
@@ -503,13 +508,29 @@ BINPROBE_PY
   exit 12
 }
 
+# A4578 S7 C: a Windows daemon gets no signal, so it is ASKED for the stop a SIGTERM gives elsewhere, and waited for as long (45 s); graceful_kill comes
+#   after it in any case. A refusal or a daemon that does not know the request = no wait.
+ask_stop_first(){   # $1=socket $2=pid
+  local i=0
+  case "$(uname -s 2>/dev/null)" in MINGW*|MSYS*|CYGWIN*) ;; *) return 0 ;; esac
+  CYS_NO_AUTOSTART=1 CYS_SOCKET="$1" "$CYS" daemon ask-stop >/dev/null 2>&1 || return 0
+  while [ "$i" -lt 90 ] && tasklist //FI "PID eq $2" //NH 2>/dev/null | grep -qw -- "$2"; do sleep 0.5; i=$((i + 1)); done
+}
 graceful_kill(){
-  local pid="$1"
+  local pid="$1" _n=90 _s=0.5
+  if [ -n "${CYS_S0_LEGACY:-}" ]; then _n=6; _s=0.3; fi   # A4578 S0 rollback: the v0.15.5 wait (6 x 0.3 s)
   case "$(uname -s 2>/dev/null)" in
     MINGW*|MSYS*|CYGWIN*) taskkill //PID "$pid" //T //F >/dev/null 2>&1 || true ;;
     *)
       kill "$pid" 2>/dev/null || true
-      for _i in 1 2 3 4 5 6; do kill -0 "$pid" 2>/dev/null || break; sleep 0.3; done
+      # A4578 S0 M4 (owner card 4 (다)), A5 P4: wait up to 45 s (90 x 0.5 s; the daemon stops its seats in 30 s) before SIGKILL - a
+      #   cold kill while a seat refreshes its login can break that login. A zombie (exited, not yet reaped by its
+      #   parent) still answers kill -0 but is gone: the wait ends on it (ps state Z).
+      _i=0
+      while [ "$_i" -lt "$_n" ] && kill -0 "$pid" 2>/dev/null; do
+        case "$(ps -o stat= -p "$pid" 2>/dev/null)" in *Z*) break ;; esac
+        sleep "$_s"; _i=$((_i + 1))
+      done
       kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null || true ;;
   esac
 }
@@ -561,13 +582,13 @@ dept_teardown_owned(){   # $1=name
     local _dto_e=0 _dto_rc=0
     case $- in *e*) _dto_e=1 ;; esac
     set +e
-    ( set -e; down_dept down "$1" ) >/dev/null
+    ( set -e; _down_word=rollback; down_dept down "$1" ) >/dev/null
     _dto_rc=$?
     cleanup_owned_dept_spawn
     [ "$_dto_e" = 1 ] && set -e
     return "$_dto_rc"
   fi
-  "$0" down "$1" >/dev/null
+  CYS_DOWN_WORD=rollback "$0" down "$1" >/dev/null
 }
 
 # reserve=신규 예약만 회수, keep=기존 REUSE_DEAD 예약 보존, down=기동 후 종전 teardown.
@@ -576,7 +597,7 @@ dept_creation_failed(){
   local rc="$1" name="$2" mode="$3" cleanup_rc=0
   if [ "$rc" = 10 ]; then cleanup_owned_dept_spawn; exit 10; fi
   case "$mode" in
-    reserve) reg_remove "$name" || cleanup_rc=$? ;;
+    reserve) lane_word "$name" rollback || true; reg_remove "$name" || cleanup_rc=$? ;;
     down) dept_teardown_owned "$name" || cleanup_rc=$? ;;
   esac
   if [ "$cleanup_rc" = 10 ]; then cleanup_owned_dept_spawn; exit 10; fi
@@ -1241,13 +1262,23 @@ dept_stage(){ echo "[cys-dept] @stage $1" >&2; }
 #   ★한계: 유예는 **뒤따르는 호출**이 자기 프로세스의 env 로 계산한다. 뒤따르는 호출이 같은 `CYS_DEPT_READY_SECS`(와 같은 유예 설정)를 보지 못하면
 #      (첫 호출에만 환경변수를 준 경우) 결합은 성립하지 않는다 — 노브는 모든 호출이 같은 값을 보는 자리(로그인 환경 등)에 둔다.
 #
-# 순수 해석 함수(인자 없음 · 부작용 없음 · 경고도 내지 않는다 — 경고는 아래 dept_ready_knob_warn): stdout = 유효 초. 정수 12~180 만 유효 — 빈 값·문자·음수('-')·소수('.')·12 미만·180 초과는 전부 12.
-#   선행 0 은 10진으로 읽는다(`$(( ))` 에 날것으로 넣으면 08·09 가 8진 오류) — 선행 0 을 벗긴 뒤 3자리 이하만 비교에 넣는다(긴 숫자 넘침 방지).
+# 순수 해석 함수(인자 없음 · 부작용 없음 · 경고도 내지 않는다 — 경고는 아래 dept_ready_knob_warn): stdout = 유효 초.
+#   A4578 A5 P2 (addendum 1 section 3.4, repair A70): B(N) = min(180 x max(1, N), 900) s for N departments in $REG; a valid
+#   CYS_DEPT_READY_SECS (decimal digits 12..86400) wins; an unreadable registry gives the named 180 s fallback (the 12 s
+#   default and the 12..180 range are gone). cysd lane_start waits the same (cys::lane::ready_budget_secs).
+#   선행 0 은 10진으로 읽는다(`$(( ))` 에 날것으로 넣으면 08·09 가 8진 오류) — 선행 0 을 벗긴 뒤 5자리 이하만 비교에 넣는다(긴 숫자 넘침 방지).
 dept_ready_secs(){
-  local v="${CYS_DEPT_READY_SECS:-}"
-  case "$v" in ''|*[!0-9]*) echo 12; return 0 ;; esac
-  while [ "${#v}" -gt 1 ] && [ "${v#0}" != "$v" ]; do v="${v#0}"; done
-  if [ "${#v}" -le 3 ] && [ "$v" -ge 12 ] && [ "$v" -le 180 ]; then echo "$v"; else echo 12; fi
+  local v="${CYS_DEPT_READY_SECS:-}" n
+  case "$v" in ''|*[!0-9]*) ;; *)
+    while [ "${#v}" -gt 1 ] && [ "${v#0}" != "$v" ]; do v="${v#0}"; done
+    if [ "${#v}" -le 5 ] && [ "$v" -ge 12 ] && [ "$v" -le 86400 ]; then echo "$v"; return 0; fi ;;
+  esac
+  n="$(python3 -c 'import json, sys
+try: print(len(json.load(open(sys.argv[1], encoding="utf-8-sig"))["depts"]))
+except Exception: print("")' "${REG:-}")"
+  case "$n" in ''|*[!0-9]*) echo 180; return 0 ;; esac
+  [ "$n" -ge 1 ] || n=1
+  n=$(( n * 180 )); [ "$n" -le 900 ] || n=900; echo "$n"
 }
 # ★0.14.43 R2F-PK(S4 m4) 노브 경고 — `CYS_DEPT_READY_SECS` 가 **비어 있지 않은데** 위 해석이 받아들이지 않은 값(범위 밖·비정수 → 12)이면 stderr 에 1줄. 미설정·빈 값·유효 값(선행 0 포함 — `060` = 60)에서는 아무것도 내지 않는다
 #   (기본 경로 무변경). 순수 함수 `dept_ready_secs` 는 한 실행에서 여러 번 불리므로(스폰 뒤 대기 · 유예 · 실패 문구) 경고를 거기 넣지 않고, `ready_wait` 도 소음 없는 자기완결로 두고 — 스폰 뒤 대기의 세 호출 지점
@@ -1263,7 +1294,7 @@ dept_ready_knob_warn(){
   [ "$v" != "$eff" ] || return 0
   _CYS_READY_KNOB_WARNED=1
   v="$(printf '%s' "$raw" | tr '\r\n\t' '   ' | cut -c1-40)"
-  echo "[cys-dept] WARN: CYS_DEPT_READY_SECS='$v' 는 정수 12~180 이 아니라 12 로 읽는다(스폰 뒤 소켓 대기 예산 — 올리려면 12~180 사이 정수로 지정)" >&2
+  echo "[cys-dept] WARN: CYS_DEPT_READY_SECS='$v' 는 정수 12~86400 이 아니라 기본 대기 예산 ${eff}초로 읽는다(스폰 뒤 소켓 대기 예산 — 바꾸려면 12~86400 사이 정수로 지정)" >&2
   return 0
 }
 # `ready` 와 같은 모양(핑 + sleep 0.1)이되 반복 횟수 상한 = dept_ready_secs × 10(기본 120 = `ready` 와 같다) **그리고** 121번째 반복부터는 `$SECONDS` 경과가 노브 초에 닿으면 끝낸다(위 ② ★'초'의 정의). 스폰 **뒤** 대기 전용.
@@ -1273,10 +1304,18 @@ dept_ready_knob_warn(){
 #   (기존 횟수 핀 검체는 ready·ready_wait·dept_ready_secs 세 함수만 떼어 돌리고 무효 노브에서도 stderr 가 비어 있음을 못박는다 — 그 핀이 무수정으로 통과해야 한다).
 #   ★`SECONDS` 에 **대입하지 않는다**(셸 전체의 경과 기준이 흔들린다 — 검체의 가짜 시계만 민다). 대기 동작(횟수·간격·상한)은 위 정의 말고 바뀐 것이 없다.
 ready_wait(){
-  local s="$1" i n secs t0
-  secs="$(dept_ready_secs)"; n=$(( secs * 10 )); t0=$SECONDS
+  local s="$1" p="${2:-}" i n secs t0
+  secs="$(dept_ready_secs)"; n=$(( secs * 10 )); t0=$SECONDS; _READY_DIED=""
   for i in $(seq 1 "$n"); do
     if CYS_SOCKET="$s" "$CYS" ping >/dev/null 2>&1; then _READY_WAIT_SECS=$(( SECONDS - t0 )); return 0; fi
+    # A4578 A5 P2 C5: the cysd this verb started ($2) has ended: exit 0 = it handed over, wait on; any other code and one
+    #   more failed ping = the start failed now, not after all of B(N) (ready_fail_note names the code and the log line)
+    if [ -n "$p" ] && ! kill -0 "$p" 2>/dev/null; then
+      _READY_DIED=0; wait "$p" || _READY_DIED=$?   # reaped here: cleanup_owned_dept_spawn must not signal its (reusable) pid
+      [ "$p" != "${_dept_spawn_pid:-}" ] || _dept_spawn_pid=""; p=""
+      [ "$_READY_DIED" = 0 ] || CYS_SOCKET="$s" "$CYS" ping >/dev/null 2>&1 || break
+      _READY_DIED=""
+    fi
     if [ "$i" -gt 120 ] && [ $(( SECONDS - t0 )) -ge "$secs" ]; then break; fi
     sleep 0.1
   done
@@ -1297,7 +1336,7 @@ dept_reserve_grace(){
   secs="$(dept_ready_secs)"
   [ "$secs" -gt 12 ] || { printf '%s\n' "$g"; return 0; }
   case "$g" in *[!0-9]*)
-    echo "[cys-dept] WARN: CYS_DEPT_READY_SECS=$secs 로 올렸지만 CYS_DEPT_RESERVE_GRACE='$g' 가 정수(초)가 아니라 유예를 노브에 맞춰 올리지 못한다 — 중복 기동 경합의 틈이 남을 수 있다. 정수로 지정하거나 비워라" >&2
+    echo "[cys-dept] WARN: 대기 예산이 ${secs}초(12초 초과)라 유예를 그에 맞춰 올려야 하는데 CYS_DEPT_RESERVE_GRACE='$g' 가 정수(초)가 아니라 올리지 못한다 — 중복 기동 경합의 틈이 남을 수 있다. 정수로 지정하거나 비워라" >&2
     printf '%s\n' "$g"; return 0 ;; esac
   need=$(( secs + 17 ))
   d="$g"; while [ "${#d}" -gt 1 ] && [ "${d#0}" != "$d" ]; do d="${d#0}"; done
@@ -1314,9 +1353,10 @@ dept_reserve_grace(){
 ready_fail_note(){
   local secs adv
   secs="$(dept_ready_secs)"
-  if [ "$secs" -ge 180 ]; then adv="대기 예산이 이미 상한(180초)이다 — 더 늘릴 수 없으니 로그를 확인하라"
-  elif [ "$secs" -ge 60 ]; then adv="CYS_DEPT_READY_SECS=$(( secs * 2 > 180 ? 180 : secs * 2 )) 처럼 더 늘릴 수 있다 · 상한 180초"
+  if [ "$secs" -ge 86400 ]; then adv="대기 예산이 이미 상한(86400초)이다 — 더 늘릴 수 없으니 로그를 확인하라"
+  elif [ "$secs" -ge 60 ]; then adv="CYS_DEPT_READY_SECS=$(( secs * 2 > 86400 ? 86400 : secs * 2 )) 처럼 더 늘릴 수 있다 · 상한 86400초"
   else adv="느린 디스크라면 CYS_DEPT_READY_SECS=60 처럼 대기 예산을 늘릴 수 있다"; fi
+  [ -z "${_READY_DIED:-}" ] || adv="cysd 가 곧바로 끝났다(종료 코드 $_READY_DIED) — 로그 마지막 줄: $(tail -n 1 "$(dept_logdir "$1")/cysd.log" 2>/dev/null | tr -d '\r' | cut -c1-300)"
   printf ' (대기 예산 %s초 · 실제 약 %s초 · 로그: %s/cysd.log · %s)' "$secs" "${_READY_WAIT_SECS:-?}" "$(dept_logdir "$1")" "$adv"
 }
 
@@ -1344,64 +1384,9 @@ PY
   echo "$HOME/.cys/claude-$acct"
 }
 
-# ── ★T11(P3-5 · R3-P03-5 4조건): Windows 한정 credentials 시드 ────────────────
-# 부서 fork config dir 에 base 계정의 .credentials.json 사본을 1회 심어 부서마다 수동 /login 을
-# 면제한다. 왜 Windows 한정인가(아래 create 의 2026-08-23 실측 정정 주석 참조): macOS 는 토큰이
-# Keychain 에 계정 단위가 **아니라** config dir 경로 단위(서비스명 Claude Code-credentials-
-# <sha256(dir)[:8]>)로 봉인돼 파일 복사로 브리지가 불가하다 — macOS 분기 자체를 만들지 않는다.
-# Windows 는 토큰이 config dir 안의 .credentials.json 파일이라 복사가 성립한다.
-# 4조건(계약 · R3-P03-5):
-#   ① Windows 판별 = 기존 uname case 관례(dept_sock 동형) 재사용.
-#   ② opt-in: CYS_DEPT_SEED_CREDS=1 일 때만(기본 off = 완전 무동작). 근거: OAuth refresh 토큰이
-#      회전형(1회용)이면 N개 사본이 독립 갱신하다 상호 무효화(전 부서 동시 로그아웃)될 수 있다는
-#      **실기 미검증 추정 리스크** — 실기 검증 게이트(Windows 2부서 24h 동시 가동·양쪽 토큰 생존
-#      확인) 통과 전 기본 활성 금지(U-20 동류 계약).
-#   ③ copy-if-absent 만: 대상 기존재=무동작 로그 1줄. 덮어쓰기 절대 금지 — rotate(=launch 재귀)가
-#      fork 의 살아있는(이미 갱신된) 토큰을 base 의 낡은 사본으로 덮으면 그 레인 로그인이 파괴된다.
-#   ④ 3 호출부(launch/allocate/create)의 fork dir mkdir 직후에만 · 원천=resolve_default_base/
-#      카탈로그가 해석한 **그 계정의** base config dir 의 .credentials.json(~/.claude 하드코딩
-#      금지 — 다계정 부서에 타 계정 토큰 주입 차단) · 사본은 소유자 전용 권한(umask 077+chmod 600 —
-#      MSYS 가 Windows ACL 로 근사 매핑·best-effort). create 비primary 분기(공유 계정 dir·포크
-#      없음)는 호출하지 않는다 — 살아있는 계정 자격증명 클로버 금지(원천=대상 동일 belt 겸비).
-# 실패=전부 loud skip(fail-open — 부서 생성 불파괴·수동 /login 폴백 안내). stdout 오염 금지(전 진단 >&2).
-# 잔존 고지: teardown(down/purge-state)은 계정 fork dir 를 지우지 않으므로 사본은 부서 폐기 후에도
-# 디스크에 남는다(자동 삭제는 비가역이라 하지 않는다 — 오너 고지 사항).
-seed_credentials_win(){
-  local srcbase="$1" fork="$2"
-  [ "${CYS_DEPT_SEED_CREDS:-0}" = "1" ] || return 0            # ② opt-in 기본 off — 완전 무동작
-  case "$(uname -s 2>/dev/null)" in                            # ① Windows 한정(관례 재사용)
-    MINGW*|MSYS*|CYGWIN*) ;;
-    *) return 0 ;;
-  esac
-  [ -n "$fork" ] || return 0
-  if [ -z "$srcbase" ]; then
-    echo "[cys-dept] WARN: creds 시드 skip — base config dir 유도 실패. 부서 pane에서 수동 /login 필요" >&2
-    return 0
-  fi
-  if [ "${srcbase%/}" = "${fork%/}" ]; then                    # ④ belt: 원천=대상(포크 아님) = 시드 금지
-    echo "[cys-dept] creds 시드 skip: 원천=대상 동일($fork) — 포크 dir 아님(공유 계정 dir 클로버 금지)" >&2
-    return 0
-  fi
-  local src="${srcbase%/}/.credentials.json" dst="${fork%/}/.credentials.json"
-  if [ -e "$dst" ]; then                                       # ③ copy-if-absent — 기존재=무동작(멱등)
-    echo "[cys-dept] creds 시드 무동작: $dst 기존재(덮어쓰기 금지 — rotate 갱신 토큰 보호)" >&2
-    return 0
-  fi
-  if [ ! -f "$src" ]; then
-    echo "[cys-dept] WARN: creds 시드 skip — 원천 부재($src). 부서 pane에서 수동 /login 필요" >&2
-    return 0
-  fi
-  local tmp="$dst.tmp.$$"
-  if ( umask 077 && cp "$src" "$tmp" ) 2>/dev/null \
-     && { chmod 600 "$tmp" 2>/dev/null || true; } \
-     && mv "$tmp" "$dst" 2>/dev/null; then
-    echo "[cys-dept] creds 시드 완료: $src → $dst (사본·소유자 전용 권한 · opt-in CYS_DEPT_SEED_CREDS=1)" >&2
-  else
-    rm -f "$tmp" 2>/dev/null || true
-    echo "[cys-dept] WARN: creds 시드 실패($src → $dst) — 부서 pane에서 수동 /login 필요(fail-open)" >&2
-  fi
-  return 0
-}
+# A4578 S0 (owner card 4 (가), plan R-S0-1): the Windows copy of one account's login file into department folders
+#   (seed_credentials_win, opt-in CYS_DEPT_SEED_CREDS=1) is gone - N copies of one refresh token can log every
+#   department out at once. A department folder signs in once by itself (/login in its pane).
 
 # ★WP-2(0.14.31 감사 에러4 원천봉쇄): 계정 dir 확정 직후·claude 기동 **前** 폴더 신뢰 사전 주입.
 #   `javis_preflight.py --seed-trust --config <acctdir> --cwd <cwd>` — 그 (config_dir, cwd) **한 쌍만**
@@ -1512,6 +1497,51 @@ dept_has_master(){
 
 # 소켓 생존 probe → cys ping(RC-6: unix 소켓·Windows named pipe 양쪽 OS중립·AF_UNIX 제거). exit 0=alive.
 sock_alive(){ CYS_SOCKET="$1" "$CYS" ping >/dev/null 2>&1; }
+# A4578 A5 P3: the owner intent of a lane in ~/.cys/lane-intent.json (running | stopped | deleted; empty = none).
+lane_intent(){ python3 - "$HOME/.cys/lane-intent.json" "$1" <<'PY'
+import json,sys
+try: print(json.load(open(sys.argv[1], encoding="utf-8-sig"))["lanes"][sys.argv[2]].get("intent", ""))
+except Exception: pass
+PY
+}
+
+# A4578 A5 P5: the owner's word about a lane and the lane's service, through the one writer (`cys lane-intent`; it prints its own error).
+#   A cys older than this tool does not know the verb (exit 2 AND clap's text, both): the delete goes on without a record, as in v0.15.5.
+lane_word(){
+  local e rc=0; e="$(env -u CYS_SOCKET "$CYS" lane-intent "$1" "$2" 2>&1 >/dev/null)" || rc=$?
+  case "$rc $e" in "2 "*"unrecognized subcommand 'lane-intent'"*) e=""; rc=0; [ "$2" = service-off ] || e="[cys-dept] WARN: cys is older than this tool: '$2' is not recorded for $1" ;; esac
+  [ -z "$e" ] || printf '%s\n' "$e" >&2; return "$rc"
+}
+SVC_LEFT="- NOT whole: its macOS service could not be taken out (reason above); Javis tries again at its next start"
+# Before anything stops: no record = no delete. A failed create says "rollback", and only for a row it made itself.
+delete_word(){
+  lane_word "$1" "$_down_word" || { echo "[cys-dept] $1: the delete could not be recorded: nothing was stopped" >&2; exit 1; }
+}
+# A start of a name whose word is "deleted": with its row still there the delete is under way = refused; without (or $2=1: this call made the
+#   row) the name is made anew - but never by the watcher's launch or a rotate. lane_gate (cysd) starts no deleted lane.
+lane_made_anew(){
+  [ "$(lane_intent "$1")" = deleted ] || return 0
+  if [ "${2:-}" != 1 ] && { [ -n "$_lane_auto" ] || [ "$_CYS_ROTATE_SELF" = 1 ] || grep -Fxq -- "$1" <<<"$(reg_names)"; }; then
+    echo "[cys-dept] $1 is being deleted: not started; try again when it has left the list. If it stays there, delete it once more" >&2; return 1
+  fi
+  lane_word "$1" running
+}
+
+# A4578 A5 F8: an automatic launch (CYS_LANE_AUTO="<generation> <tombstone file>") goes on only while the row is there, the owner
+#   wants it running, in the same generation, and without a tombstone; else one line. An owner's launch is never asked.
+lane_auto_ok(){
+  [ -n "$_lane_auto" ] || return 0
+  python3 - "$REG" "$HOME/.cys/lane-intent.json" "${_lane_auto#* }" "$1" "${_lane_auto%% *}" <<'PY' && return 0
+import json,os,sys
+rd=lambda p: json.load(open(p, encoding="utf-8-sig"))
+reg,intents,tombs,n,g=sys.argv[1:]
+r=rd(intents)["lanes"].get(n, {})
+sys.exit(not (n in rd(reg)["depts"] and r.get("intent", "running")=="running" and r.get("generation", 0)==int(g)
+              and not (os.path.exists(tombs) and n in rd(tombs).get("dept_tombstones", []))))
+PY
+  echo "[cys-dept] $1: the automatic start is dropped (its owner stopped, deleted or replaced it, or its files cannot be read)" >&2
+  return 1
+}
 
 # ★reaper 유휴 판정(read-only): stdout="IDLE" | "ACTIVE:<이유>".
 #   유휴 = live(미exited) master surface 부재 AND (agent-backed·비-cso/리뷰어) live surface 부재.
@@ -2876,6 +2906,11 @@ def template_problem(pf, tb):
     miss = [p for p in pf.MARKER_PINS if p not in ht]
     if miss:
         return "CEO_TEMPLATE.md 머리말에 CEO 표지 핀이 없다: %s" % ", ".join(miss)
+    checked = pf.rules_check()
+    if checked.get("state") == "approved":
+        return None if checked.get("template_sha256") == sha(tb) else "승인된 CEO 파일과 다릅니다"
+    if checked.get("state") in ("differs", "unreadable", "silent"):
+        return checked.get("line") or "규칙 파일을 확인할 수 없습니다"
     bt = body.decode("utf-8", "replace")
     lost = [label for pin, label in pf.CONTENT_PINS["MASTER_DIRECTIVE.md"] if pin not in bt]
     if lost:
@@ -2893,8 +2928,8 @@ def do_superset(a):
         return 2
     prob = template_problem(pf, tb)
     if prob:
-        err("상위집합 검사 실패: %s" % prob)
-        return 1
+        err(prob if prob == pf.RULES_SILENT_LINE else "상위집합 검사 실패: %s" % prob)
+        return 7 if prob == pf.RULES_SILENT_LINE else 1   # 7 = 재지 못함 — 틀이 틀렸다는 뜻이 아니다(0156-GUARDMARK)
     if len(a) >= 5 and a[3]:
         cand, master = read(a[3]), read(a[4])
         if cand is None or master is None:
@@ -3637,8 +3672,8 @@ PY
 #   ★승격 영수증(G0 D3·스펙 D3(ii)): 종전 _swap 은 cp 후 적용 템플릿의 sha256 을 directives/.ceo-template-applied 에
 #   기록했다(위치를 ~/.cys/state가 아닌 pack 트리에 두는 근거=Tier1 백업 원자성 — .pre-ceo와 같은 축·복원 시 세대
 #   불일치 방지). 조립 영수증 .ceo-receipt.json 도 같은 근거로 같은 폴더에 둔다.
-ceo_template_superset_ok(){  # $1=CEO 템플릿 [$2=조립 후보 $3=사용자 본부 지침] — 0=상위집합(stdout=틀 sha256)·1=아님·2=판독 불능
-  ceo_py superset "$PACK_DEFAULT/bin" "$0" "$@"
+ceo_template_superset_ok(){  # $1=CEO 템플릿 [$2=조립 후보 $3=사용자 본부 지침] — 0=상위집합(stdout=틀 sha256)·1=아님·2=판독 불능·7=재지 못함
+  CYS_PACK_DIR="$PACK_DEFAULT" ceo_py superset "$PACK_DEFAULT/bin" "$0" "$@"
 }
 # ★U10(0.14.41): 승격 성공 = '보류/대기' 알림의 사유 소멸 → 그 제목의 pending 항목을 **비허가 결정**으로 닫는다.
 #   종전엔 승격이 끝나도 닫는 코드가 없어(cys-dept·GUI feed reply 0건) '📥 승인 요청' 으로 영구 잔존했다(U10 반박 M2).
@@ -3823,7 +3858,7 @@ ceo_promote(){  # $1: "consented"면 오너 지명(promote-ceo) 경로 — 자�
   #   틀의 해시가 검사 때와 같은지만 다시 본다(검사·조립 원자성 유지).
   local _tsha="" _pre_rc=0 _nf="" _CEO_KEPT=""
   _nf="$(mktemp "${TMPDIR:-/tmp}/cys-ceo-notice.XXXXXX" 2>/dev/null)" || _nf=""
-  _tsha="$(ceo_template_superset_ok "$ceo")" || _pre_rc=3
+  _tsha="$(ceo_template_superset_ok "$ceo")" || { [ "$?" -eq 7 ] && _pre_rc=7 || _pre_rc=3; }
   _swap(){
     # ★T8 rc: 0 새 승격 · 12 머리말 재조립(본문 유지) · 10 이미 현행 · 11 영수증/백업만 기록 — 여기까지 성공.
     #   2 판독 불능 · 3 상위집합(틀) 실패 · 6 보류(승격 기록 없는 구분선·링크·쓸 수 없는 백업 등) — md·.pre-ceo·영수증 무변경.
@@ -3851,7 +3886,10 @@ ceo_promote(){  # $1: "consented"면 오너 지명(promote-ceo) 경로 — 자�
     if [ ! -f "$CEO_PENDING" ] && [ "${1:-}" != "consented" ]; then
       ceo_pending_write "pending since $(date +%Y-%m-%dT%H:%M:%S 2>/dev/null || echo unknown) (superset-hold)"   # ★DC3
     fi
-    if [ "$_swap_rc" -eq 3 ]; then
+    if [ "$_swap_rc" -eq 7 ]; then   # 위 stderr 에 이유 한 줄 — 알림은 올리지 않는다(주인이 할 일이 없다)
+      if [ -f "$CEO_PENDING" ]; then echo "[cys-dept] CEO 승격은 기다립니다. 자비스가 스스로 다시 묻습니다. 하실 일은 없습니다." >&2
+      else echo "[cys-dept] CEO 승격을 하지 않았습니다. 잠시 뒤 다시 눌러 주세요." >&2; fi
+    elif [ "$_swap_rc" -eq 3 ]; then
       echo "[cys-dept] ★CEO 승격 보류(DCE-3 상위집합 검사 실패) — CEO_TEMPLATE 이 '생성된 머리말(CEO 표지 3핀) + 조립 구분선 + 표준 MASTER 전문'이 아니다(스텁/반쪽 틀 의심 — 반쪽마스터 재발 차단 · 위 stderr 에 이유). 조립은 사용자 본부 지침을 그대로 쓰므로 본부 지침을 고친 것은 보류 사유가 아니다. 해소: 팩 갱신(cys init-pack) 또는 scripts/gen_ceo_template.py 재합성으로 틀을 되살린 뒤 재시도. 지침·.pre-ceo·영수증은 그대로다. PENDING 유지." >&2
       # 비대기 feed — 제목 완전일치 dedupe(A11 동형): 주기 집행 틱이 10분마다 재밀어도 적체 0.
       if ! env -u CYS_SOCKET "$CYS" feed list --status pending 2>/dev/null \
@@ -4322,7 +4360,7 @@ case "$cmd" in
     # ★0.15.4 U5: 회전은 CSO 좌석에서도 실행되지 않는다(CSO 능력 게이트가 cys-dept 를 막는다) — 종전 'CSO에 요청하라' 와 CSO 의
     #   'master 에 상신하라' 가 서로를 가리키는 원이었다. 실제로 도는 길은 오너의 앱이다(앱이 만드는 env 로 pane 밖에서 rotate rc 0 — 실측).
     cysd_role_gate "부서 lifecycle mutation은 CSO/GUI 전용" \
-      "회전(rotate)은 좌석이 실행하는 명령이 아니다 — 오너가 앱 위쪽 [↻ 재시작] 버튼(업데이트 뒤에는 상태바의 데몬 배지)을 누르면 메인 데몬과 부서 데몬들이 함께(부서 하나만 고르는 길은 없다) 저장 후 새로 켜지고 좌석이 복원된다." ;;
+      "작업을 저장하고 대기 중인 메시지가 모두 전달된 뒤, 앱 상단의 [↻ 재시작]을 눌러 메인 데몬과 연결 가능한 등록 부서 데몬을 순서대로 다시 시작하세요. 부서 하나만 다시 시작하려면 작업 목록에서 그 부서 줄의 「다시 시작」을 누르세요." ;;
   promote-if-pending)
     # --request-only는 무변조(조건 확인+알림 재발행뿐)라 가드 면제 — 부트 스크립트 ⑦(master 세션)이
     # 호출한다. 대기형(실제 승격)은 여타 mutation과 동일하게 CSO/GUI 전용.
@@ -4339,13 +4377,15 @@ launch_dept(){   # $1=name
     #   slug 충돌도 부작용 이전 조기 거부(reg_upsert 진입부 검사와 공통 헬퍼 — 기존명 재-launch는 자기
     #   제외로 통과).
     validate_dept_name "$name" "launch <name>"
+    lane_auto_ok "$name" || exit 0
     reject_slug_collision "$name"
+    lane_made_anew "$name" || exit 1
     sock="$(dept_sock "$name")"; pack="$(dept_pack "$name")"
     mkdir -p "$(dept_logdir "$name")" "$pack/directives"
     seed_acl "$pack"
     # ★J4: rotate 재귀에서는 등재 갱신 실패가 재기동을 막지 못한다(등재는 kill 이전에 이미 확인됐고
     #   이 호출은 socket/pack_dir 의 **갱신**이다 — 손상 원본에는 아무것도 쓰이지 않는다).
-    rot_reg_quiet reg_upsert "$name" "$sock" "$pack" || { _rc=$?; rot_reg_degraded "$_rc" "등재 갱신(reg_upsert)" || exit "$_rc"; }
+    [ -n "$_lane_auto" ] || rot_reg_quiet reg_upsert "$name" "$sock" "$pack" || { _rc=$?; rot_reg_degraded "$_rc" "등재 갱신(reg_upsert)" || exit "$_rc"; }
     # ★G3(W3): 계정격리 복원 — rotate 가 이 경로를 재귀 호출하므로, 여기서 계정 dir 을 유도하지
     #   않으면 **재기동 한 번으로 격리가 조용히 풀린다**(데몬 env 소실 → 자식 claude 가 오너 base
     #   config 를 공유). 유도값 없음 = 계정격리 미사용 부서(구 launch 산출) → 무동작(회귀 0).
@@ -4354,6 +4394,7 @@ launch_dept(){   # $1=name
     acctdir="$(resolve_lane_acctdir "$name" "$pack" | tail -1)" \
       || { _rc=$?; rot_reg_degraded "$_rc" "등재 account_dir 판독(팩 시드로 복원 시도)" || exit "$_rc"; \
            acctdir="$(rot_reg_quiet resolve_lane_acctdir "$name" "$pack" --repair-read | tail -1)" || acctdir=""; }
+    _row_acct="$(rot_reg_quiet reg_get_field "$name" account_dir | tail -1)" || _row_acct=""; acctdir="${_row_acct:-$acctdir}"   # F5: the row wins
     dept_cwd="$(resolve_dept_cwd "${CYS_DEPT_CWD:-}" "$name")" \
       || { _rc=$?; rot_reg_degraded "$_rc" "등재 cwd 판독(명시값 → \$HOME 으로 강등)" || exit "$_rc"; \
            dept_cwd="$(rot_reg_quiet resolve_dept_cwd "${CYS_DEPT_CWD:-}" "")" || dept_cwd="$HOME"; }   # ★WP-2 R1: 시드·편성 공통 cwd(명시 → 등재 → $HOME)
@@ -4369,7 +4410,7 @@ launch_dept(){   # $1=name
     _lc_regdead=0
     _lc_registered="$(rot_reg_quiet reg_get_field "$name" cwd | tail -1)" \
       || { _rc=$?; rot_reg_degraded "$_rc" "등재 cwd 확인·기록" || exit "$_rc"; _lc_registered=""; _lc_regdead=1; }
-    if [ "$_lc_regdead" = "0" ]; then
+    if [ "$_lc_regdead" = "0" ] && [ -z "$_lane_auto" ]; then
       if { [ -n "$_lc_expl" ] && [ "$dept_cwd" = "$(_dept_cwd_canon "$_lc_expl")" ]; } \
          || [ -z "$_lc_registered" ]; then
         # ★J5 M1(codex 9차 major · cys-dept:1576): `_lc_regdead` 는 **조회** 실패만 덮는다. 조회가
@@ -4383,38 +4424,16 @@ launch_dept(){   # $1=name
                || { [ "$_rc" = 10 ] && exit 10; echo "[cys-dept] WARN: $name cwd 등재 실패($dept_cwd) — 이후 launch/rotate 가 홈으로 복원될 수 있다" >&2; }; }
       fi
     fi
+    # A4578 A5 P2 C1 + R5: a row without account_dir (older installs) gets the folder resolved FROM THE PACK, as cwd does, so
+    #   the lane's own macOS service is rendered with it (cysd lane_start takes the row's value first); a folder that came
+    #   only from this caller's CYS_ACCOUNT_DIR is used for this start and not written.
+    if [ -z "$_lane_auto" ] && [ -n "$acctdir" ] && [ "$acctdir" = "$(pack_seeded_acct "$pack" | tail -1)" ] && [ "$_lc_regdead" = "0" ] \
+       && [ -z "$(rot_reg_quiet reg_get_field "$name" account_dir | tail -1)" ]; then
+      ( reg_set_field "$name" account_dir "$acctdir" ) || echo "[cys-dept] WARN: $name account_dir 등재 실패($acctdir)" >&2
+    fi
     if [ -n "$acctdir" ]; then
       mkdir -p "$acctdir" 2>/dev/null || true
       [ -d "$acctdir" ] || { echo "[cys-dept] ERROR: $name account dir 사용 불가($acctdir) — fail-closed(비격리 기동 금지)" >&2; exit 5; }
-      # ★T11(P3-5): fork dir 확정 직후 creds 시드(Windows·opt-in·copy-if-absent — 함수 계약 참조).
-      #   기본 off 시 유도 자체를 생략(launch=rotate 핫패스에 python spawn 0). 원천은 등재 account
-      #   (create 산출·카탈로그 키)를 우선, 없으면 기본계정 키를 resolve_default_base 로 해석한 그
-      #   계정의 base — 다계정 경계 보존(~/.claude 하드코딩 금지). rotate 재귀에서도 대상 기존재
-      #   무동작(③)이 갱신 토큰을 지킨다.
-      if [ "${CYS_DEPT_SEED_CREDS:-0}" = "1" ]; then
-        # ★J5 M2(codex 9차 major · cys-dept:1588): 판독 실패를 **기본계정으로 접으면 안 된다**.
-        #   조건(Windows · CYS_DEPT_SEED_CREDS=1 · 대상 계정 B 의 .credentials.json 부재 · 기본계정 A 의
-        #   토큰 존재)에서 `CYS_ACCOUNT_DIR` 로 B dir 을 지켜도 account 조회 실패가 원천을 A 로 바꿔
-        #   **A 의 토큰이 B 의 dir 에 copy-if-absent 로 심긴다**. ③ 멱등(기존재=무동작) 때문에 레지스트리를
-        #   복구해도 잘못 심긴 토큰은 남는다 — 되돌릴 수 없는 교차계정 자격증명 주입이다.
-        #   처방 2단: ⓐ kill **이전에** 선포착한 등재 account(`_CYS_ROTATE_ACCT`)가 있으면 그것으로
-        #   격리를 유지하고, ⓑ 그것마저 없으면 **시드를 생략**한다(경고 1줄). 시드는 복구 뒤 재기동의
-        #   몫이다 — 못 심는 것은 되돌릴 수 있고, 잘못 심는 것은 되돌릴 수 없다.
-        _cred_dead=0
-        _credacct="$(rot_reg_quiet reg_get_field "$name" account | tail -1)" \
-          || { _rc=$?; rot_reg_degraded "$_rc" "등재 account 판독" || exit "$_rc"; _credacct=""; _cred_dead=1; }
-        if [ "$_cred_dead" = "1" ] && [ -n "${_CYS_ROTATE_ACCT:-}" ]; then
-          _credacct="$_CYS_ROTATE_ACCT"; _cred_dead=0
-          echo "[cys-dept] $name 자격증명 시드: kill 이전에 확인한 등재 account('$_credacct')로 진행한다(기본계정 강등 없음·교차계정 주입 차단)" >&2
-        fi
-        if [ "$_cred_dead" = "1" ]; then
-          echo "[cys-dept] WARN: $name 자격증명 시드 생략 — 등재 account 를 확정하지 못했다(depts.json 판독 실패). 기본계정으로 접으면 **다른 계정의 .credentials.json** 이 이 부서 dir 에 심기고 copy-if-absent 라 복구 뒤에도 남는다. 레지스트리 복구 후 재기동에서 시드하라(부서 pane 수동 /login 도 가능)" >&2
-        else
-          [ -n "$_credacct" ] || _credacct="${CYS_DEPT_DEFAULT_ACCOUNT:-default}"
-          _credbase="$(resolve_default_base "$_credacct" 2>/dev/null)" || _credbase=""
-          seed_credentials_win "$_credbase" "$acctdir"
-        fi
-      fi
       # ★WP-2: 계정 dir 확정 직후·데몬(→claude) 기동 前 — 그 acctdir 과 부서 cwd(resolve_dept_cwd · 편성과 같은 값) 한 쌍만
       #   (opt-in 무관).
       seed_trust_acct "$acctdir" "$dept_cwd"
@@ -4424,6 +4443,7 @@ launch_dept(){   # $1=name
       echo "[cys-dept] $name 이미 가동 중 — 재사용"
       _spawned=0
     else
+      lane_auto_ok "$name" || exit 0
       if [ -n "$acctdir" ]; then
         # ★WP-4 부수수정(0.14.31 실측: dept 데몬이 호출 좌석의 CYS_ROLE=cso 를 상속): 좌석 env 5종을 벗기고 스폰.
         #   ★P6 R1: `CYS_DEPT_ROTATE` 를 더한다 — 2026-09-08 실측에서 dept-2 cysd(pid 2634)와 그 좌석
@@ -4435,16 +4455,19 @@ launch_dept(){   # $1=name
       else
         CYS_SOCKET="$sock" CYS_PACK_DIR="$pack" env -u CYS_ROLE -u CYS_SURFACE_ID -u CYS_SURFACE_REF -u CYS_SEAT_TOKEN -u CYS_DEPT_ROTATE nohup "$CYSD" >"$(dept_logdir "$name")/cysd.log" 2>&1 &
       fi
-      disown
       dept_ready_knob_warn   # ★0.14.43 R2F-PK(S4 m4): 비어 있지 않은 무효 노브 경고 1줄(미설정·유효 값은 무음) — 스폰 뒤 대기 직전
-      # 기동 실패 시 reg_upsert 롤백 — 유령 부서(데몬 없는 레지스트리 항목) 잔류 방지
-      ready_wait "$sock" || { _lf="$(ready_fail_note "$name")"; echo "[cys-dept] ERROR: $name 데몬 기동 실패${_lf}" >&2; reg_remove "$name" || exit $?; echo "[cys-dept] ERROR: $name 데몬 기동 실패$(ready_fail_note "$name")"; sock_len_diag "$sock"; exit 1; }   # ★K2-07: 소켓 길이 사유(진단만) · ★0.14.43 GP: 스폰 뒤 대기 예산 노브 + 실패 문구 꼬리 · ★R2F-PK(S4 m7): launch·rotate 실패는 stdout 줄만 있어 앱(stderr 만 올린다)에 꼬리가 닿지 않았다 → 같은 꼬리를 stderr 에도 한 줄(가산 — stdout 줄·순서·핀은 그대로)
+      # A4578 A5 P2 (addendum 2 B1): a failed or slow launch keeps the row (no reg_remove) and says so; exit 1. C5: "$!" =
+      #   the cysd just started (the warning above starts no job); disown only after the wait, which reads its exit code.
+      ready_wait "$sock" "$!" || { _lf="$(ready_fail_note "$name")"; echo "[cys-dept] ERROR: $name 데몬 기동 실패${_lf}" >&2; [ -n "${_READY_DIED:-}" ] || echo "[cys-dept] lane $name did not answer in $(dept_ready_secs) s" >&2; echo "[cys-dept] ERROR: $name 데몬 기동 실패$(ready_fail_note "$name")"; sock_len_diag "$sock"; exit 1; }   # ★K2-07: 소켓 길이 사유(진단만) · ★0.14.43 GP: 스폰 뒤 대기 예산 노브 + 실패 문구 꼬리 · ★R2F-PK(S4 m7): launch·rotate 실패는 stdout 줄만 있어 앱(stderr 만 올린다)에 꼬리가 닿지 않았다 → 같은 꼬리를 stderr 에도 한 줄(가산 — stdout 줄·순서·핀은 그대로)
+      disown 2>/dev/null || true
     fi
     seed_schedule "$pack"   # owner-progress-report 제거(부서는 최상위 보고 안 함) — 데몬 30초 핫리로드로 반영
     # ★G3: 시드 검증(+자기치유) — 데몬 env 전파에 의존하지 않는 belt(구 cysd·재기동 경로 대비).
     #   실패는 '비격리 확정'이므로 fail-closed 로 멈춘다(create/allocate 의 exit 6 규약과 동형).
-    if ! verify_lane_account_seed "$pack" "$acctdir"; then
-      echo "[cys-dept] ERROR: $name 계정격리 시드 실패(agents.json CLAUDE_CONFIG_DIR≠$acctdir) — fail-closed" >&2
+    # A4578 A5 P3 R9: the pack gets the row's folder, else keeps its own; a caller-only CYS_ACCOUNT_DIR is written nowhere.
+    _seed="$(rot_reg_quiet reg_get_field "$name" account_dir | tail -1)"; [ -n "$_seed" ] || _seed="$(pack_seeded_acct "$pack" | tail -1)"
+    if ! verify_lane_account_seed "$pack" "$_seed"; then
+      echo "[cys-dept] ERROR: $name 계정격리 시드 실패(agents.json CLAUDE_CONFIG_DIR≠$_seed) — fail-closed" >&2
       exit 6
     fi
     # ★RULINGS DC3: 승격 단계가 어떤 이유로 비정상 종료해도 티켓 발급·편성으로 간다(`||` 안에서는 함수 안의 errexit 도
@@ -4456,7 +4479,7 @@ launch_dept(){   # $1=name
     #   유효 티켓이 남아 있으면 멱등 판정이 재발급을 막으므로 TTL 리셋도 없다(묘비 불변 계약 무관).
     #   ★⑦: 재사용 분기(_spawned=0)에서도 발급한다 — 근거는 dept_issue_ceo_ticket 함수 주석.
     dept_issue_ceo_ticket "$name" "$_spawned"
-    dept_tombstone_remove "$name"   # WP-3·R6ⓒ: 재기동 성공 = 재생성 의도 확정 → 묘비 해소(rotate는 내부 가드로 no-op)
+    [ -n "$_lane_auto" ] || dept_tombstone_remove "$name"   # WP-3·R6ⓒ: 재기동 성공 = 재생성 의도 확정 → 묘비 해소(rotate는 내부 가드로 no-op)
     formation_ensure_async "$name" "$sock" "$dept_cwd"   # ★T9(P3-1 ⓐ): 상비편성 — 생성 직후 배선(fail-open) · R1: 시드와 같은 cwd
     _dept_count="$(reg_count)" || exit $?
     echo "[cys-dept] $name 가동 완료 (sock=$sock pack=$pack acct=${acctdir:-none} cwd=$dept_cwd). 부서 수=$_dept_count"
@@ -4645,6 +4668,7 @@ PY
     esac
     _dept_spawn_pid=""
     trap 'dept_creation_failed "$?" "$name" reserve' EXIT   # 예약 후 비정상종료=예약 회수(SIGKILL 제외)
+    lane_made_anew "$name" 1
     dept_stage reserve   # ★0.14.43 GP: 단계 표지(stderr · 기계 판독) — 이름·번호 등재 직후
     # ★D3(i) 사후 assert: allocate name은 기계 생성(dept-N)이라 항상 정형이 정상 — 불변식 위반·
     #   slug 충돌(레거시 'DEPT-N' 등재 등)은 여기서 거부(exit 2·위 trap이 예약 회수). A2 공통 헬퍼.
@@ -4662,9 +4686,6 @@ PY
     [ -n "$base" ] || { echo "[cys-dept] allocate: 기본계정 base 빈값($acct) — fail-closed" >&2; exit 5; }
     acctdir="${base%/}-$name"; mkdir -p "$acctdir"
     [ -d "$acctdir" ] || { echo "[cys-dept] allocate: account fork dir 생성 실패: $acctdir — fail-closed" >&2; exit 5; }
-    # ★T11(P3-5): fork dir mkdir 직후 creds 시드(Windows·opt-in·copy-if-absent — 함수 계약 참조).
-    #   원천은 위에서 해석된 바로 그 계정의 base(resolve_default_base 산출 — 다계정 경계 보존).
-    seed_credentials_win "$base" "$acctdir"
     dept_cwd="$(resolve_dept_cwd "${CYS_DEPT_CWD:-}" "")"   # ★WP-2 R1: 시드·빈 셸·편성 공통 cwd(명시 → $HOME · 미등재 부서)
     seed_trust_acct "$acctdir" "$dept_cwd"   # ★WP-2: fork dir 확정 직후 · 빈 셸 cwd(:new-surface --cwd)·편성과 동일 쌍
     # ★G3(W3): account_dir 을 레지스트리에 **기록**한다 — rotate/launch 가 계정격리를 복원할 때
@@ -4708,7 +4729,7 @@ PY
       _dept_spawn_pid=$!
       dept_stage wait   # ★0.14.43 GP: 스폰 뒤 소켓 대기 시작 직전(재사용 분기엔 없다)
       dept_ready_knob_warn   # ★0.14.43 R2F-PK(S4 m4): 비어 있지 않은 무효 노브 경고 1줄(미설정·유효 값은 무음)
-      ready_wait "$sock" || { reg_remove "$name" || exit $?; echo "[cys-dept] ERROR: $name 데몬 기동 실패$(ready_fail_note "$name")" >&2; sock_len_diag "$sock"; exit 1; }   # ★K2-07: 소켓 길이 사유(진단만) · ★0.14.43 GP: 스폰 뒤 대기 예산 노브 + 실패 문구 꼬리
+      ready_wait "$sock" "$_dept_spawn_pid" || { echo "[cys-dept] ERROR: $name 데몬 기동 실패$(ready_fail_note "$name")" >&2; sock_len_diag "$sock"; exit 1; }   # ★K2-07: 소켓 길이 사유(진단만) · ★0.14.43 GP: 스폰 뒤 대기 예산 노브 + 실패 문구 꼬리
     fi
     dept_stage up   # ★0.14.43 GP: 데몬 소켓 응답 확인 직후(재사용이든 신규든)
     # 데몬 up 이후 일반 실패는 teardown, 판독 실패 10은 이번 호출의 자식만 회수한다.
@@ -4818,6 +4839,7 @@ down_dept(){
   [ -n "$name" ] || { echo "usage: cys-dept down <name> [--purge-state]" >&2; exit 2; }
   # ★P1: 판독 실패를 kill/묘비/CEO 강등 뒤에 발견하지 않는다(읽기만·실패 exit 10).
   reg_count >/dev/null || exit $?
+  delete_word "$name"
   sock="$(dept_sock "$name")"
   # ★NO_AUTOSTART(감사 2026-07-10): 죽은 부서 down 시 identify가 cysd를 되살려 그걸 kill하던 낭비 spawn 제거
   # — 실패 시 pid 빈값이면 아래가 kill을 건너뛰고 rm+reg_remove로 진행(종국 상태 동일).
@@ -4836,6 +4858,7 @@ down_dept(){
   # 깨지 않는다 · 구 바이너리엔 없는 서브커맨드라 실패 허용). 제거 엔진은 hooks-prune 단일.
   env -u CYS_SOCKET "$CYS" hooks-prune --pack-dir "$(dept_pack "$name")" >/dev/null 2>&1 \
     || echo "[cys-dept] WARN: $name 훅 잔존 정리 미확정(hooks-prune 실패/구 바이너리) — cys doctor 로 확인" >&2
+  _svc="완료"; lane_word "$name" service-off || _svc="$SVC_LEFT"
   reg_remove "$name"
   _dept_count="$(reg_count)" || exit $?
   [ "$_dept_count" = "0" ] && ceo_demote || true
@@ -4845,7 +4868,7 @@ down_dept(){
     dept_purge_state "$name" || { echo "[cys-dept] $name state 격리 실패(위 사유·teardown은 완료)" >&2; exit 3; }
   fi
   _dept_count="$(reg_count)" || exit $?
-  echo "[cys-dept] $name 종료·정리 완료. 부서 수=$_dept_count"
+  echo "[cys-dept] $name 종료·정리 $_svc. 부서 수=$_dept_count"
 }
 
 case "$cmd" in
@@ -4899,11 +4922,7 @@ PY
     #   macOS 에서 자체 `/login` 1회가 필요하다(복사·이동으로 브리지 불가). Windows 는 토큰이 config dir 안의
     #   `.credentials.json` 파일이라 복사가 성립한다. 단독 계정(부서 1개)은 이미 단독이라 불변.
     if [ "$acctkey" = "${CYS_PRIMARY_ACCOUNT:-owner}" ]; then
-      _credbase="$acctdir"   # ★T11: 포크 前 값 = 카탈로그 accounts[acct] 해석 base(그 계정 경계 유지)
       acctdir="${acctdir%/}-$key"; mkdir -p "$acctdir"
-      # ★T11(P3-5): 포크 분기에서만 시드(Windows·opt-in·copy-if-absent — 함수 계약 참조).
-      #   비primary 분기(공유 계정 dir·포크 없음)는 시드 금지 — 살아있는 계정 자격증명 클로버 방지.
-      seed_credentials_win "$_credbase" "$acctdir"
     fi
     [ -d "$acctdir" ] || { echo "[cys-dept] account dir 미존재(계정누수 차단): $acctdir" >&2; exit 5; }  # fail-closed
     # ★WP-2: 계정 dir 확정 직후(포크·공유 양 분기 — 이 부서 좌석이 그 config 로 $dept_cwd 에서 뜬다) · 빈 셸·편성과 동일 쌍
@@ -4994,6 +5013,7 @@ PY
     sock="$(dept_sock "$name")"; pack="$(dept_pack "$name")"
     dept_stage reserve   # ★0.14.43 GP: 단계 표지(stderr · 기계 판독) — 이름·번호 등재(예약) 직후(3분기 공통 · 조기 반환도 reserve 뒤 done)
     # 멱등 3분기 봉인(CSO): UP/BOOTING=즉시반환(boot tail 안 함=더블각성·더블미션 봉인)·DEAD=ensure-up revive·NEW=신규.
+    [ "$verb" = NEW ] || lane_made_anew "$name" || exit 1   # A5 P5 F-2: before anything answers "reused"
     case "$verb" in
       REUSE_UP)      echo "[cys-dept] $key 이미 생존($name) — 재사용" >&2; dept_stage done; echo "$name"; exit 0 ;;
       REUSE_BOOTING) echo "[cys-dept] $key 생성자 부팅중($name) — 신뢰·재사용(중복부트 차단)" >&2; dept_stage done; echo "$name"; exit 0 ;;
@@ -5006,6 +5026,7 @@ PY
     _creation_cleanup=keep
     if [ "$verb" = "NEW" ]; then _creation_cleanup=reserve; fi
     trap 'dept_creation_failed "$?" "$name" "$_creation_cleanup"' EXIT   # NEW만 예약회수, REUSE 등재 보존
+    [ "$verb" != NEW ] || lane_made_anew "$name" 1
     mkdir -p "$(dept_logdir "$name")" "$pack/directives"
     seed_acl "$pack"
     _spawned=1   # ★⑦: 신규 스폰 여부(0=재사용·REUSE_DEAD 재기동 포함) — 티켓 발급 로그 문면 구분용
@@ -5019,18 +5040,19 @@ PY
       _dept_spawn_pid=$!
       dept_stage wait   # ★0.14.43 GP: 스폰 뒤 소켓 대기 시작 직전(재사용 분기엔 없다)
       dept_ready_knob_warn   # ★0.14.43 R2F-PK(S4 m4): 비어 있지 않은 무효 노브 경고 1줄(미설정·유효 값은 무음)
-      ready_wait "$sock" || { if [ "$verb" = "NEW" ]; then reg_remove "$name" || exit $?; fi; echo "[cys-dept] ERROR: $name 데몬 기동 실패$(ready_fail_note "$name")" >&2; sock_len_diag "$sock"; exit 1; }   # ★K2-07: 소켓 길이 사유(진단만) · ★0.14.43 GP: 스폰 뒤 대기 예산 노브 + 실패 문구 꼬리
+      ready_wait "$sock" "$_dept_spawn_pid" || { echo "[cys-dept] ERROR: $name 데몬 기동 실패$(ready_fail_note "$name")" >&2; sock_len_diag "$sock"; exit 1; }   # ★K2-07: 소켓 길이 사유(진단만) · ★0.14.43 GP: 스폰 뒤 대기 예산 노브 + 실패 문구 꼬리
     fi
     dept_stage up   # ★0.14.43 GP: 데몬 소켓 응답 확인 직후(재사용이든 신규든)
     # NEW·REUSE_DEAD 공통: rc 10에서는 재사용 데몬 보호·새 자식만 회수(원본/묘비/CEO 무변경).
-    trap 'dept_creation_failed "$?" "$name" down' EXIT
+    # A5 P5 F-2: a row that was there before (keep) is never taken down by a failed start; only this call's own daemon ends
+    _creation_cleanup="${_creation_cleanup/reserve/down}"
+    trap 'dept_creation_failed "$?" "$name" "$_creation_cleanup"' EXIT
     seed_schedule "$pack"
     reg_set_meta "$name" "$disp" "$acctkey"   # display_name/account merge(mission_key는 예약시 원자기록·socket/role 보존)
     # F1(codex#1) ★fail-closed: agents.json 계정시드 실패 시 부트 안 함·teardown(비격리 부서장 금지·fail-open 차단).
     if ! seed_agents_account "$pack" "$acctdir"; then
       echo "[cys-dept] ERROR: $name agents.json 계정시드 실패 — fail-closed: 부트 중단·teardown" >&2
-      "$0" down "$name" >/dev/null || { _rc=$?; [ "$_rc" != 10 ] || exit 10; }
-      exit 6
+      exit 6   # A5 P5 X1: the EXIT trap alone takes a new row down
     fi
     ceo_promote 1>&2 || echo "[cys-dept] WARN: CEO 승격 단계가 비정상 종료(rc=$?) — 부서 흐름은 계속한다" >&2   # 메타 등재·계정시드 성공 뒤에만 승격(판독 실패에서 CEO 보존) · ★DC3
     trap - EXIT   # 격리 확정 — 이후 빈 셸 생성
@@ -5085,6 +5107,7 @@ PY
       name=$(printf '%s' "$sock" | tr '\\' '/' | grep -o 'cys-dept-[^/]*' | head -1 | sed 's/^cys-dept-//') || true
       [ -n "$name" ] && echo "[cys-dept] down-sock: 역인덱스 실패 — 소켓 슬러그에서 name 파생($name)" >&2
     fi
+    [ -z "$name" ] || delete_word "$name"
     pid=$(CYS_NO_AUTOSTART=1 CYS_SOCKET="$sock" "$CYS" identify 2>/dev/null | python3 -c "import json,sys;print(json.load(sys.stdin).get('daemon_pid',''))" 2>/dev/null || true)
     if [ -n "${pid:-}" ]; then
       graceful_kill "$pid"
@@ -5097,11 +5120,12 @@ PY
       env -u CYS_SOCKET "$CYS" hooks-prune --pack-dir "$(dept_pack "$name")" >/dev/null 2>&1 \
         || echo "[cys-dept] WARN: $name 훅 잔존 정리 미확정(hooks-prune 실패/구 바이너리) — cys doctor 로 확인" >&2
     fi
-    if [ -n "$name" ]; then reg_remove "$name" || exit $?; fi
+    _svc="완료"
+    if [ -n "$name" ]; then lane_word "$name" service-off || _svc="$SVC_LEFT"; reg_remove "$name" || exit $?; fi
     _dept_count="$(reg_count)" || exit $?
     [ "$_dept_count" = "0" ] && ceo_demote || true
     _dept_count="$(reg_count)" || exit $?
-    echo "[cys-dept] socket teardown 완료(name=${name:-미등록}). 부서 수=$_dept_count"
+    echo "[cys-dept] socket teardown $_svc(name=${name:-미등록}). 부서 수=$_dept_count"
     ;;
   rotate)
     # ★버전 스큐 세대교체(재기동, ★폐기 아님): 데몬 프로세스만 정지→새 on-disk cysd로 재기동한다.
@@ -5147,20 +5171,14 @@ PY
       echo "[cys-dept] $name pid 미확인 — rotate 중단(소유자 사망 미확인·유령 중복 방지)" >&2
       exit 9
     fi
-    # ★J5 M2 ⓐ: kill **이전**(레지스트리가 아직 읽히는 시점)에 등재 account 를 선포착한다 — kill 뒤
-    #   판독이 깨져도 자격증명 시드가 기본계정으로 강등돼 **다른 계정의 토큰을 심는** 일이 없게.
-    #   opt-in 이 꺼져 있으면 유도 자체를 하지 않는다(핫패스 python spawn 0 — 위 시드 블록과 같은 규율).
-    #   비상속 셸 변수다(자식 cysd·좌석에 새지 않는다 · `_CYS_ROTATE_SELF` 와 동형).
-    if [ "${CYS_DEPT_SEED_CREDS:-0}" = "1" ]; then
-      # ★J6: 진입부에서 `unset` 했으므로 이 대입은 export 속성 없는 **비상속 셸 변수**다
-      #   (자식 cysd·좌석 env 에 나타나지 않는다 — 회귀 핀 J6PreCaptureHygiene ⓑ).
-      _CYS_ROTATE_ACCT="$(reg_get_field "$name" account | tail -1)" || _CYS_ROTATE_ACCT=""
-    fi
     # 프로세스만 종료(down의 graceful_kill 재사용 — OS중립·Windows taskkill 분기 포함, 신설 분기 없음).
     # graceful_kill이 사망을 동기 확인하므로 아래 launch의 ready 프로브가 죽은 소켓을 새것으로 오인하지 않는다.
+    ask_stop_first "$sock" "$pid"
     graceful_kill "$pid"
-    rm -f "$sock" "$sock.lock" 2>/dev/null || true
-    # ★필수2(A·리뷰) TOCTOU 재확인: kill·rm 도중 CSO down(reg_remove+dept_tombstone)이 레이스로 끼어들어
+    # A4578 S7 F1: the socket file is NOT removed here. The daemon takes its own away before it stops its seats (up to 44 s); in that time the
+    #   base's watcher may have started the department again, and an rm would leave that daemon running without a socket. A dead file
+    #   left by a killed daemon is cleared by the next cysd under its start lock.
+    # ★필수2(A·리뷰) TOCTOU 재확인: kill 도중 CSO down(reg_remove+dept_tombstone)이 레이스로 끼어들어
     # 폐기됐으면 launch(부활) 금지 — 사전 게이트 이후 창을 최소화하려 launch 직전에 한 번 더 확인(미등재→exit 8).
     # ★J4(2026-09-18 · 마스터 결재 (b)): **이 확인은 kill·rm 이 끝난 뒤**다(바로 위 두 줄). 그래서
     #   '미등재'(= CSO 가 정말 폐기했다)는 여전히 exit 8 이지만, **판독 실패는 미등재가 아니다** —
@@ -5231,6 +5249,8 @@ PY
     _reap_resg="$(dept_reserve_grace 2>/dev/null)" || _reap_resg=25
     while IFS=$'\t' read -r nm sk rat; do
       [ -n "$nm" ] || continue
+      # A4578 A5 P3 B1-2 (ruling 5 B1): only a row whose owner intent is `deleted` is removed or torn down here
+      if [ "$(lane_intent "$nm")" != deleted ]; then ns=$((ns+1)); echo "[cys-dept] reap: SKIP $nm (no owner delete)" >&2; continue; fi
       if ! sock_alive "$sk"; then
         if _bg="$(dept_reap_boot_grace "$rat" "$_reap_resg")"; then
           ns=$((ns+1))

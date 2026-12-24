@@ -151,6 +151,10 @@ def main():
     # 14. ★편성 결판 알림(0.14.42 RE-R3-01 · RV-ROLE-1 · RV-ROLE-2) — 이벤트 구동·단계별 1회·재기동 재발화 0.
     onboard_gate(m)
 
+    # A4578 S1 R1 (RED-S1-R1-3, R1-4): a held seat is neither a formation attempt nor a boot_node failure.
+    a4578_held_gate(m)
+    a4578_boot_node_held_gate()
+
     print("\n=== %d/%d PASS (fails: %s) ===" % (_total[0] - len(fails), _total[0], fails))
     return 0 if not fails else 1
 
@@ -243,6 +247,21 @@ def ensure_order_gate(m):
         check("10 동일 kind 10회 ensure → 표면화 1회(주기 실행 토스트 스팸 0)",
               len(feeds) == 1 and feeds[0][0] == "formation-complete",
               "feeds=%r" % (feeds,))
+
+        # (c3) 0156-S05: a notice counts as given only when it was taken. The held notice is refused twice, the state notice
+        #      four times; each is sent until it is taken, then never again while nothing changes.
+        feeds = _ensure_harness(m, live={"master", "cso"}, installed=all_clis, resource_ok=True)
+        m._feed = lambda title, body, kind="formation": (feeds.append((kind, title, body)), int(
+            sum(f[1] == title for f in feeds) <= (2 if title == m.HELD_FEED_TITLE else 4)))[1]
+        for _ in range(10):
+            m.ensure(socket="/tmp/c3.sock")
+        n_held = sum(f[1] == m.HELD_FEED_TITLE for f in feeds)
+        check("S05-1 a refused held notice is sent again, a taken one is not (refused, refused, taken, silence)",
+              n_held == 3, "held notices in ten rounds=%d" % n_held)
+        check("S05-2 CONTROL a refused state notice is sent again beside it, a taken one is not",
+              len(feeds) - n_held == 5, "state notices in ten rounds=%d" % (len(feeds) - n_held))
+        check("S05-3 the held list stands in the state file once its notice was taken",
+              "cooldown" in str(m._read_state_obj("/tmp/c3.sock").get("held")), "%r" % (m._read_state_obj("/tmp/c3.sock"),))
 
         # (c2) ★편성 실행(final) 경로도 동일 — 여기가 구 코드에서 _feed_for_state 를 **무조건** 부르던
         #      자리다(주기 10분 잡이 붙으면 매 틱 토스트). partial 로스터로 10회 반복 → 표면화 1회.
@@ -1106,6 +1125,210 @@ def onboard_gate(m):
         else:
             os.environ["CYS_ONBOARD_WATCH_S"] = saved_watch
         shutil.rmtree(td, ignore_errors=True)
+
+
+def a4578_held_gate(m):
+    # RED-S1-R1-3 (D; ruling R1): boot_node's "held" is not a formation attempt: ten ticks give no cooldown/exhausted
+    # entry and no held-ledger feed naming the role (the daemon alerted once). 88e6e022 records an attempt before each boot
+    # (javis_formation.py:1699) and feeds HELD_FEED_TITLE when the held list changes (1726-1730).
+    import json, shutil, tempfile
+    keys = ("gate_check", "_installed_clis", "_live_roles", "_resource_ok", "_boot_node", "_ensure_master_seat", "_feed", "_emit_evt", "time")
+    saved = {k: getattr(m, k) for k in keys}
+    saved_state = os.environ.get("CYS_STATE_DIR")
+    td = tempfile.mkdtemp(prefix="fmheld-")
+    os.environ["CYS_STATE_DIR"] = td
+    try:
+        feeds = _ensure_harness(m, live=REQUIRED - {"worker"}, installed={"claude", "agy", "codex"}, resource_ok=True)  # REQUIRED: test_formation.py:53
+        m._boot_node = lambda role, socket, cwd=None, timeout=200: (
+            (False, "held_login_folder") if role == "worker" else (False, "stub-fail"))
+        for _ in range(10):
+            m.ensure(socket="/tmp/fmheld.sock")
+        held_feeds = [f for f in feeds if f[1] == m.HELD_FEED_TITLE and "worker" in f[2]]
+        check("R1-3 a held role is no formation attempt (no cooldown/exhausted feed)", not held_feeds, "feeds=%r" % (feeds,))
+        st = json.load(open(os.path.join(m._state_root(), m._sanitize_key("/tmp/fmheld.sock") + ".json"), encoding="utf-8"))
+        check("R1-3b no attempt is recorded for the held role", "worker" not in (st.get("attempts") or {}), "st=%r" % (st,))
+
+        # 0156-DEADSHELL (A57): the daemon calls a seat left without its agent `bare_shell` (org.status). On 057ba6448 such a seat with
+        # `agent_alive` null counted as living: a department without a head was "complete" for ten hours.
+        bare = {"role": "master", "seat": "empty", "agent": None, "agent_alive": None}
+        left, alive = dict(bare, bare_shell=True), {"role": "master", "seat": "occupied", "agent_alive": True}
+        got = m._roster_from_status({"surfaces": [left]})
+        check("DS-1 a seat left as a bare shell is no living member", got == set(), "got=%r" % (got,))
+        check("DS-1b no key (older daemon, young seat, a person's shell) = as before · the question for the seat alone = as before · "
+              "a living pane of the same role counts",
+              m._roster_from_status({"surfaces": [bare]}) == {"master"}
+              and m._roster_from_status({"surfaces": [left]}, require_live_agent=False) == {"master"}
+              and m._roster_from_status({"surfaces": [left, alive]}) == {"master"}
+              and m._roster_from_status({"surfaces": [alive, left]}) == {"master"})
+
+        # DS-2 the brake: a worker that is started, lives one tick and is gone again. Ticks of ten minutes on a clock of the test's own.
+        import time as _time, types
+        clock, boots = {"now": _time.time(), "worker": False}, []
+        m.time = types.SimpleNamespace(**dict(vars(_time), time=lambda: clock["now"]))
+        m._live_roles = lambda socket=None, require_live_agent=True: set(REQUIRED) - (set() if clock["worker"] else {"worker"})
+        m._boot_node = lambda role, socket, cwd=None, timeout=200: (boots.append(role) or True, "stub")
+        for tick in range(12):
+            clock["worker"] = tick % 2 == 1
+            m.ensure(socket="/tmp/fmloop.sock")
+            clock["now"] += 600
+        starts = boots.count("worker")   # the living roles are asked too (already up)
+        check("DS-2 a seat that dies again after one good tick is started 3 times, not for ever",
+              starts == m.FORMATION_MAX_ATTEMPTS, "starts in two hours=%d" % starts)
+        # ... and a seat that has lived for an hour since its last start has a clean ledger: its next loss is made good at once.
+        clock["worker"] = True
+        for tick in range(7):
+            m.ensure(socket="/tmp/fmloop.sock")
+            clock["now"] += 600
+        clock["worker"] = False
+        m.ensure(socket="/tmp/fmloop.sock")
+        check("DS-2b an hour of life after the last start clears the ledger", boots.count("worker") == starts + 1,
+              "starts=%d" % (boots.count("worker") - starts))
+
+        # DS-2c the same dying worker, and every tick that sees it living is a held one (pause, or a gate that cannot be read).
+        before = boots.count("worker")
+        for tick in range(12):
+            clock["worker"] = tick % 2 == 1
+            m.gate_check = lambda held=clock["worker"]: not held
+            m.ensure(socket="/tmp/fmpause.sock")
+            clock["now"] += 600
+        starts = boots.count("worker") - before
+        check("DS-2c a pause does not wipe the ledger of a seat that dies again and again",
+              starts == m.FORMATION_MAX_ATTEMPTS, "starts in two hours=%d" % starts)
+
+        # DS-4 recovery by hand (CEO A7667): the LANE is paused, the base, which runs the heartbeat, is not.
+        #      The real _live_roles reads a stand-in for `cys status --json` of that lane.
+        lane, heads, real = {"paused": True, "socket_path": "/tmp/fmlane.sock", "surfaces": [left] + [
+            {"role": r, "agent_alive": True} for r in sorted(set(REQUIRED) - {"master"})]}, [], m.subprocess
+        plain = "".join("surface:%d\trole=%s\t-\tfalse\n" % (n, s["role"]) for n, s in enumerate(lane["surfaces"][1:], 1))
+        m.subprocess = types.SimpleNamespace(run=lambda a, **k: types.SimpleNamespace(
+            returncode=int(a[1] == "status" and "down" in lane), stdout=plain if a[1] == "list" else json.dumps(lane), stderr=""))
+        m.gate_check, m._live_roles = (lambda: True), saved["_live_roles"]
+        m._ensure_master_seat = lambda socket, cwd: (heads.append(1) or True, "stub")
+        try:
+            for tick in range(3):
+                m.ensure(socket="/tmp/fmlane.sock")
+                clock["now"] += 600
+            st = m._read_state_obj("/tmp/fmlane.sock")
+            check("DS-4 the lane is paused: a bare head seat gives no start", not heads and st.get("state") == "partial:paused",
+                  "starts=%d state=%r" % (len(heads), st.get("state")))
+            del heads[:]
+            lane["paused"] = False
+            m.ensure(socket="/tmp/fmlane.sock")
+            check("DS-4b the pause is lifted: one start", len(heads) == 1, "starts=%d" % len(heads))
+            # the head's two cares: a start somebody orders goes through a paused lane; a pause that cannot be read holds nothing.
+            for name, sock, change, ordered in [
+                    ("DS-4c paused, the start is ordered (cys-dept launch): one start", "/tmp/fmlane-o.sock", {"paused": True}, "1"),
+                    ("DS-4d no `paused` in the answer (older daemon): one start", "/tmp/fmlane-d.sock", {"paused": None}, None),
+                    ("DS-4e the lane was paused, now its status gives no answer: one start", "/tmp/fmlane-e.sock", {"down": 1}, None)]:
+                del heads[:]
+                lane.update({"paused": True, "socket_path": sock})
+                if "down" in change:
+                    m.ensure(socket=sock)   # this look still sees the pause
+                lane.update(change)
+                if ordered:
+                    os.environ["CYS_FORMATION_ORDERED"] = ordered
+                try:
+                    m.ensure(socket=sock)
+                finally:
+                    os.environ.pop("CYS_FORMATION_ORDERED", None)
+                check(name, len(heads) == 1, "starts=%d" % len(heads))
+        finally:
+            m.subprocess = real
+    finally:
+        for k, v in saved.items():
+            setattr(m, k, v)
+        if saved_state is None:
+            os.environ.pop("CYS_STATE_DIR", None)
+        else:
+            os.environ["CYS_STATE_DIR"] = saved_state
+        shutil.rmtree(td, ignore_errors=True)
+
+
+def a4578_boot_node_held_gate():
+    # RED-S1-R1-4 (D): javis_boot_node maps launch-agent's held exit (92), or the code in stderr from an older CLI, to
+    # result "held" / exit 3 without polling. 88e6e022 ignores the launch output (javis_boot_node.py:1250) and ends
+    # "no_surface" / exit 1 after 3 polls (1251-1259).
+    import contextlib, importlib.util, io, json, sys, time, types
+    p = os.path.normpath(os.path.join(SELF, "..", "javis_boot_node.py"))   # SELF: test_formation.py:3
+    spec = importlib.util.spec_from_file_location("javis_boot_node_a4578", p)
+    bn = importlib.util.module_from_spec(spec); spec.loader.exec_module(bn)
+    bn.cys_status = lambda: {"surfaces": []}
+    bn.awake_ready = lambda st, role: (False, "stub")
+    bn.role_surface_row = lambda role: None
+    bn.time = types.SimpleNamespace(time=time.time, sleep=lambda s: None)
+    for rc, err in [(92, "error: held_login_folder: worker: hold - ..."), (1, "error: held_login_folder: worker: hold - ...")]:
+        bn.run = lambda cmd, timeout=15, rc=rc, err=err: (rc, "", err)
+        argv, sys.argv = sys.argv, ["javis_boot_node.py", "--role", "worker", "--agent", "claude", "--json"]
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                code = bn.main()
+        finally:
+            sys.argv = argv
+        res = json.loads(out.getvalue().strip().splitlines()[-1])
+        check("R1-4 launch rc=%d -> held/exit 3" % rc, code == 3 and res.get("result") == "held", "code=%r res=%r" % (code, res))
+
+    # 0156-DEADSHELL (A57): a role whose only pane is a bare shell gets a new agent; nothing is typed into that shell. On 057ba6448 the
+    # pane was "adopted": a text was queued that the daemon never delivers to an empty seat (or "already_up" by the old latch).
+    left = {"surface_ref": "surface:9", "seat": "empty", "agent_alive": None, "awakened_at": 5.0, "bare_shell": True}
+    alive = {"surface_ref": "surface:10", "seat": "occupied", "agent_alive": True, "awakened_at": 6.0}
+    for name, role, rows, ready, rc, launches, want in [
+            ("a head seat left as a bare shell is started anew", "master", [dict(left, role="master")], True, 0, 1, 0),
+            ("the start is refused: a failure, said as such", "master", [dict(left, role="master")], False, 1, 1, 1),
+            ("the login folder is held: held, no failure", "cso", [dict(left, role="cso")], False, 92, 1, 3),
+            ("a worker: the new pane gets a name of its own, the start counts", "worker", [dict(left, role="worker")], False, 0, 1, 0),
+            ("a living pane of the same role: no second agent", "reviewer-codex",
+             [dict(left, role="reviewer-codex"), dict(alive, role="reviewer-codex")], True, 0, 0, 0),
+            ("a living worker under another name: no second agent", "worker",
+             [dict(left, role="worker"), dict(alive, role="worker-2")], True, 0, 0, 0),
+            ("no key (older daemon, young seat, a person's shell): as before", "master",
+             [dict(left, role="master", bare_shell=None)], True, 0, 0, 0)]:
+        ran, typed = [], []
+        bn.cys_status = lambda rows=rows: {"surfaces": rows}
+        bn.awake_ready = lambda st, role, ready=ready: (ready, "stub")
+        bn.role_surface_row = lambda role: {"surface_ref": "surface:9", "role": role, "exited": False}
+        bn.run = lambda cmd, timeout=15, ran=ran, rc=rc: (ran.append(cmd[1]) or rc, "", "")
+        bn.inject = lambda role, msg, attempts=2, typed=typed: (typed.append(role) and False, "stub")
+        argv, sys.argv = sys.argv, ["javis_boot_node.py", "--role", role, "--agent", "claude", "--json", "--timeout", "1"]
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                code = bn.main()
+        finally:
+            sys.argv = argv
+        check("DS-3 " + name, ran.count("launch-agent") == launches and code == want and not typed,
+              "ran=%r code=%r typed=%r out=%s" % (ran, code, typed, out.getvalue().strip()[-160:]))
+
+    # DS-5 (CEO A7667): a head started this way is a new conversation. One queued line tells it so; nobody else gets one.
+    dept, card = "/x/cys-dept-dept-9/cys.sock", os.path.expanduser("~/.cys/pack-dept-dept-9/round/SESSION_STATE.md")
+    old, sock = dict(left, role="master", surface_ref="surface:3", registered_session_id="0ld-c0nv"), os.environ.get("CYS_SOCKET")
+    for name, role, where, rows, paused, holder, rc, launches, lines in [
+            ("a new head: the old conversation, the card, the CEO", "master", dept, [old], False, "surface:9", 0, 1, ["0ld-c0nv"]),
+            ("no old conversation: said as not known", "master", dept, [dict(old, registered_session_id=None)], False,
+             "surface:9", 0, 1, ["not known"]),
+            ("CONTROL another role: no line", "cso", dept, [dict(old, role="cso")], False, "surface:9", 0, 1, []),
+            ("CONTROL no department (one lane only): no line", "master", "/x/cys/cys.sock", [old], False, "surface:9", 0, 1, []),
+            ("CONTROL the old shell still holds the name: no line into it", "master", dept, [old], False, "surface:3", 0, 1, []),
+            ("CONTROL the start was refused: no line", "master", dept, [old], False, "surface:9", 1, 1, []),
+            ("a start by hand while the lane is paused: it starts, and the line waits in the queue", "master", dept, [old], True,
+             "surface:9", 0, 1, ["0ld-c0nv"])]:
+        ran, typed = [], []
+        bn.cys_status = lambda rows=rows, paused=paused: {"surfaces": rows, "paused": paused}
+        bn.awake_ready = lambda st, role: (False, "stub")
+        bn.role_surface_row = lambda role, holder=holder: {"surface_ref": holder, "role": role, "exited": False}
+        bn.run = lambda cmd, timeout=15, ran=ran, rc=rc: (ran.append(cmd[1]) or rc, "", "")
+        bn.inject = lambda role, msg, attempts=2, typed=typed: (typed.append((role, msg)) or True, "stub")
+        argv, sys.argv = sys.argv, ["javis_boot_node.py", "--role", role, "--agent", "claude", "--json", "--timeout", "1"]
+        os.environ["CYS_SOCKET"] = where
+        try:
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                bn.main()
+        finally:
+            sys.argv = argv
+            os.environ.pop("CYS_SOCKET") if sock is None else os.environ.update(CYS_SOCKET=sock)
+        check("DS-5 " + name, ran.count("launch-agent") == launches and len(typed) == len(lines) and all(
+            r == "master" and t.count(want) == 2 and card in t and "before any ruling" in t and "CEO" in t and "heartbeat" not in t and len(t.encode()) <= 700
+            for (r, t), want in zip(typed, lines)), "ran=%r typed=%r" % (ran, typed))
 
 
 if __name__ == "__main__":

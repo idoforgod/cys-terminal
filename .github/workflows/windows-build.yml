@@ -218,8 +218,9 @@ jobs:
           path: ${{ runner.temp }}/row6-windows-path.json
           if-no-files-found: error
 
+      # On the test branch below the installer is built and installed on this machine only: it is not kept and nobody can fetch it.
       - name: Upload NSIS installer artifact
-        if: always()
+        if: always() && github.ref != 'refs/heads/fix/0156-row6-windows-path'
         uses: actions/upload-artifact@v4
         with:
           name: cys-windows-x64-nsis
@@ -403,9 +404,10 @@ jobs:
           if ((Get-Content (Join-Path $dir 'cys-installed-version.txt') -Raw).Trim() -ne $env:CYS_INSTALL_VER) { throw "설치 트리 확인: 설치본이 그 사이 바뀌었다 — 마커 != 설치 시 확정값($env:CYS_INSTALL_VER)" }
           $inst = Get-Item (Join-Path $dir 'cysd.exe')
           $cys = Join-Path $dir 'cys.exe'
-          # list가 형제 cysd를 자동 기동(4초 대기 내장) — ping은 순수 프로브라 autostart가
-          # 의도적으로 꺼져 있어(cys.rs) 부트스트랩에 못 쓴다. 첫 시도 실패 시 1회 재시도.
-          & $cys list; if ($LASTEXITCODE -ne 0) { Start-Sleep -Seconds 3; & $cys list }
+          # A4578 A5: no client starts a daemon (a dead pipe = exit 69). cysd is started directly, as in T4; not with
+          # `cys daemon start`, which would register the scheduled task that step T3-1b registers itself on this runner.
+          Start-Process -FilePath $inst.FullName -WindowStyle Hidden
+          foreach ($i in 1..20) { Start-Sleep 1; & $cys list; if ($LASTEXITCODE -eq 0) { break } }
           if ($LASTEXITCODE -ne 0) { throw "cysd 기동 실패 (named pipe 미응답)" }
           $ref = (& $cys new-surface --title pty-smoke | Select-Object -Last 1).Trim()
           if (-not $ref) { throw "new-surface 실패" }
@@ -596,7 +598,11 @@ jobs:
           } catch { Rec '1b' $false "$_" }
 
           # ── 데몬 기동(named pipe 바인드·RC-4 기본) — 바운드 ──
-          $r = Bx $cys @('list') 30000; if ($r.Code -ne 0) { Start-Sleep 3; $r = Bx $cys @('list') 30000 }
+          # A4578 A5: a client verb starts nothing (exit 69): cysd is started directly, as `cys list` did before. Not with
+          # `cys daemon start`: that runs the task of T3-1b, and the Stop-Process -Force at the end of T3 would then make
+          # the task's RestartOnFailure start a new cysd in the middle of T4's PID checks.
+          Start-Process -FilePath $inst.FullName -WindowStyle Hidden
+          $r = @{Code=-1}; foreach ($i in 1..20) { Start-Sleep 1; $r = Bx $cys @('list') 30000; if ($r.Code -eq 0) { break } }
           Rec 'pipe' ($r.Code -eq 0) "named pipe bind (code=$($r.Code))"
 
           # ── T3-13: python3 해소(RC-12) — 동봉 runtime python3.exe 실재+실행 ──
@@ -1519,4 +1525,98 @@ jobs:
           $code = $LASTEXITCODE
           if ($code -ne 0) { throw "T6: 형제 import 가드 회귀 실패 (exit=$code) — 배송 런타임에서 팩 스크립트의 형제 import 가 깨진다" }
           Write-Host "OK: T6 형제 import 가드 회귀 통과 (동봉 embeddable python312._pth 실런타임 · 음성 대조 확인)"
+          exit 0
+
+      # INT3 R2 - CEO A5248 condition 2 (one Windows run): the task `cysd` across update and uninstall (the 7 PREUNINSTALL lines
+      #   of a7894dd29, HEAD-RULING-A5-P5-697 M1). The LAST step on purpose: it uninstalls the app. Each check starts from this job's
+      #   setup.exe /S and, where it needs the task, the task registered by `cys daemon install` (T3-1b's call); a start state that
+      #   does not hold = NOT RUN = FAIL. An uninstall has ended when uninstall.exe and HKCU ...\Uninstall\cys are gone (the
+      #   template deletes both in every mode: installer.nsi :815, :853-858). uninstall.exe runs WITHOUT _?= so NSIS runs its temp
+      #   copy (EXEDIR = temp, no cysd.exe beside it) = a real uninstall.
+      #   a1 setup.exe /S /UPDATE over the app -> task present (update mode skips the old uninstaller, installer.nsi:318-320)
+      #   a2 uninstall.exe /S /UPDATE -> task present (un.onInit sets $UpdateMode from /UPDATE, installer.nsi:770-773)
+      #   b  uninstall.exe /S -> task gone
+      #   c  the task absent, then uninstall.exe /S -> the uninstall completes
+      - name: R2 A5248 cysd task across update and uninstall
+        shell: pwsh
+        timeout-minutes: 15
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false   # schtasks answers 1 for an absent task: read below, never a stop
+          $setup = Get-ChildItem target/release/bundle/nsis/*-setup.exe | Select-Object -First 1
+          if (-not $setup) { throw "R2: setup.exe missing" }
+          $dir = Join-Path $env:LOCALAPPDATA 'cys'
+          $un = Join-Path $dir 'uninstall.exe'
+          $cys = Join-Path $dir 'cys.exe'
+          $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\cys'
+          $script:fails = @()
+          function Rec($id, $ok, $note) {
+            Write-Host ("R2-{0} RESULT: {1}  {2}" -f $id, $(if ($ok) { 'PASS' } else { 'FAIL' }), $note)
+            if (-not $ok) { Write-Host ("::error title=R2-{0} FAIL::{1}" -f $id, $note); $script:fails += $id }
+          }
+          function TaskRc {
+            $out = (schtasks /Query /TN cysd 2>&1) -join ' '
+            $rc = $LASTEXITCODE
+            Write-Host ("  schtasks /Query /TN cysd rc={0}: {1}" -f $rc, $out)
+            return $rc
+          }
+          function Install {
+            $p = Start-Process -FilePath $setup.FullName -ArgumentList '/S' -PassThru -Wait
+            Start-Sleep -Seconds 6
+            $ok = (Test-Path $un) -and (Test-Path (Join-Path $dir 'cysd.exe'))
+            Write-Host ("  setup.exe /S exit={0} installed={1}" -f $p.ExitCode, $ok)
+            return ($p.ExitCode -eq 0 -and $ok)
+          }
+          function Register {
+            $p = Start-Process -FilePath $cys -ArgumentList 'daemon', 'install' -PassThru -NoNewWindow
+            $h = $p.Handle
+            if (-not $p.WaitForExit(30000)) { Stop-Process -Id $p.Id -Force; Write-Host '  cys daemon install: no exit in 30 s'; return $false }
+            Write-Host ("  cys daemon install exit={0} (handle {1})" -f $p.ExitCode, [bool]$h)
+            return ((TaskRc) -eq 0)
+          }
+          function Uninstall($argv) {
+            $p = Start-Process -FilePath $un -ArgumentList $argv -PassThru -Wait
+            Write-Host ("  uninstall.exe {0} exit={1}" -f ($argv -join ' '), $p.ExitCode)
+            for ($i = 0; $i -lt 90; $i++) {
+              if (-not (Test-Path $un) -and -not (Test-Path $key)) {
+                Write-Host ("  uninstall ended within ~{0} s; cysd.exe left={1}" -f (2 * $i), (Test-Path (Join-Path $dir 'cysd.exe')))
+                return $true
+              }
+              Start-Sleep -Seconds 2
+            }
+            Write-Host ("  uninstall did not end in 180 s: uninstall.exe={0} key={1}" -f (Test-Path $un), (Test-Path $key))
+            return $false
+          }
+          # a1 - the update installer
+          if ((Install) -and (Register)) {
+            $p = Start-Process -FilePath $setup.FullName -ArgumentList '/S', '/UPDATE' -PassThru -Wait
+            Start-Sleep -Seconds 6
+            Write-Host ("  setup.exe /S /UPDATE exit={0}" -f $p.ExitCode)
+            $rc = TaskRc
+            Rec 'a1' ($p.ExitCode -eq 0 -and $rc -eq 0) "update install: exit=$($p.ExitCode) task query rc=$rc (want 0)"
+          } else { Rec 'a1' $false 'NOT RUN: setup.exe /S or the task registration did not hold' }
+          # a2 - the uninstaller in update mode
+          if ((Test-Path $un) -and ((TaskRc) -eq 0)) {
+            $ended = Uninstall @('/S', '/UPDATE')
+            $rc = TaskRc
+            Rec 'a2' ($ended -and $rc -eq 0) "uninstall /UPDATE: ended=$ended task query rc=$rc (want 0)"
+          } else { Rec 'a2' $false 'NOT RUN: the app or the task is not there after a1' }
+          # b - a real uninstall
+          if ((Install) -and (Register)) {
+            $ended = Uninstall @('/S')
+            $rc = TaskRc
+            Rec 'b' ($ended -and $rc -ne 0) "real uninstall: ended=$ended task query rc=$rc (want non-0)"
+          } else { Rec 'b' $false 'NOT RUN: setup.exe /S or the task registration did not hold' }
+          # c - a real uninstall with the task already absent
+          if (Install) {
+            if ((TaskRc) -eq 0) {
+              $out = (schtasks /Delete /TN cysd /F 2>&1) -join ' '
+              Write-Host ("  schtasks /Delete /TN cysd rc={0}: {1}" -f $LASTEXITCODE, $out)
+            }
+            if ((TaskRc) -ne 0) {
+              $ended = Uninstall @('/S')
+              Rec 'c' $ended "uninstall with the task absent: ended=$ended (want True)"
+            } else { Rec 'c' $false 'NOT RUN: the task could not be made absent' }
+          } else { Rec 'c' $false 'NOT RUN: setup.exe /S did not hold' }
+          if ($script:fails.Count -gt 0) { throw ("R2 A5248 FAIL: " + ($script:fails -join ', ')) }
+          Write-Host 'OK: R2 A5248 a1 a2 b c PASS'
           exit 0

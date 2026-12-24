@@ -517,6 +517,7 @@ fn a2_human_key_invalidates_owner_no_compensation() {
     let _y = pane(&fx, "worker-3", P + 182);
     assert_eq!(direct(&fx, Some(P + 182), &t, "yyy")["ok"], json!(true));
     // GUI 포커스 보고(사람 경로 · 자동응답) — 계수는 그대로지만 세대가 오른다.
+    crate::state::test_pane_printed(&t, b"\x1b[?1004h"); // Ghost g2: the receiver negotiated focus reports
     let g0 = counts(&t).2;
     let r = rpc(&fx, Some(P + 180), "surface.send_text", json!({
         "surface_id": t.id, "text": "\u{1b}[I", "human": true, "quiet": true,
@@ -612,6 +613,45 @@ fn a2_ticket_lifecycle_observed() {
     assert_sent(&pair_return(&fx, Some(P + 201), &t));
     assert_eq!(ticket_of(&t, x.id), None);
     assert_eq!(ticket_of(&t, y.id), Some(crate::state::ReturnTicketKind::Compensation));
+}
+
+/// Ghost step 14 (head ruling 76a309afc91b8189; INT step 14 red of `a2_ticket_lifecycle_observed`): a direct machine body's
+/// owner mark (A2 D0) is committed when its answer comes, however late the writer settles it. The settlement is held on the
+/// writer until the answer has found it unobserved past `COUNTED_SETTLE_WAIT_MS` (the answer's own checkpoint releases it -
+/// no sleep), the load case in which the old bounded wait answered before the mark.
+#[test]
+fn ghost_step14_a2_owner_mark_is_committed_when_the_settlement_comes_past_the_bound() {
+    let fx = fx("settle-late");
+    let t = pane(&fx, "worker-1", P + 230);
+    let _x = pane(&fx, "worker-2", P + 231);
+    let y = pane(&fx, "worker-3", P + 232);
+    let stall = crate::handlers::stall_counted_settlement(t.pid);
+    assert_eq!(direct(&fx, Some(P + 232), &t, "yy")["ok"], json!(true));
+    assert_eq!(t.pending_owner(), Some(y.id), "the answer came before the owner mark (A2 D0) was committed");
+    assert!(stall.late(), "premise: the settlement came past the bound");
+    // The Return of another sender submits Y's body: its owner is known, so Y is compensated (the lifecycle's last step).
+    assert_sent(&pair_return(&fx, Some(P + 231), &t));
+    assert_eq!(ticket_of(&t, y.id), Some(crate::state::ReturnTicketKind::Compensation));
+}
+
+/// Ghost step 14: the hang guard is not a correctness premise. When the answer stops waiting with the settlement still
+/// unobserved (the guard's expiry, taken at the answer's checkpoint without its wall-clock wait), the line stays unsettled for
+/// every reader - counted in flight, owner unknown - never machine-free; the Return of another sender then makes no ticket
+/// for an owner it could not know.
+#[test]
+fn ghost_step14_a2_an_unobserved_settlement_leaves_the_line_unsettled() {
+    let fx = fx("settle-unobserved");
+    let t = pane(&fx, "worker-1", P + 240);
+    let _x = pane(&fx, "worker-2", P + 241);
+    let y = pane(&fx, "worker-3", P + 242);
+    let stall = crate::handlers::stall_counted_settlement(t.pid).unobserved();
+    assert_eq!(direct(&fx, Some(P + 242), &t, "yy")["ok"], json!(true));
+    assert!(stall.late(), "premise: the answer met the settlement unobserved past the bound");
+    assert_eq!(t.pending_input_owner(), None, "premise: the settlement is still held");
+    let v = t.pending_view();
+    assert_eq!((v.count, v.human_raw, v.in_flight), (2, 0, 2), "the unsettled body still holds the line");
+    assert_sent(&pair_return(&fx, Some(P + 241), &t));
+    assert_eq!(ticket_of(&t, y.id), None, "no ticket for an owner the Return could not know");
 }
 
 /// 보상 표는 ttl=0 이면 발급되지 않는다(노브 전면 차단) · 미검증 발신자의 제출은 아무 표도 만들지 않는다.

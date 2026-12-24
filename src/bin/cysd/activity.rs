@@ -978,6 +978,82 @@ pub(crate) static CLAUDE_R2: ClaudeR2 = ClaudeR2;
 const CLAUDE_SPINNER: [char; 6] = ['·', '✢', '✳', '✶', '✻', '✽'];
 
 impl ClaudeR2 {
+    // A clipped panel can lose its question or footer. A selected Yes/No
+    // menu is sufficient even then. Include intermediate "don't ask" rows.
+    pub(crate) fn permission_menu<'a>(lines: impl Iterator<Item = &'a str>, tool_only: bool) -> bool {
+        let mut yes = false;
+        let mut selected = false;
+        let mut tool = false;
+        let mut found = false;
+        for line in lines {
+            let line = line.trim();
+            let choice = line.strip_prefix('❯').map(str::trim_start);
+            let item = choice.unwrap_or(line);
+            if choice.is_some() {
+                found = false;
+            }
+            if item == "1. Yes" {
+                yes = true;
+                selected = false;
+                tool = false;
+            } else if item.starts_with("2. Yes, and don’t") || item.starts_with("2. Yes, and don't") {
+                // The bounded activity frame can start one row after 1. Yes.
+                yes |= !tool_only;
+                tool = true;
+            }
+            if yes && cys::readiness::numbered_item_row(item) {
+                selected |= choice.is_some();
+                let label = item.split_once('.').map_or("", |(_, label)| label.trim());
+                if label == "No" || label.starts_with("No, and tell Claude") {
+                    found = selected && (!tool_only || tool || label.starts_with("No, and tell Claude"));
+                    yes = false;
+                }
+            }
+        }
+        found
+    }
+
+    // Only dismiss a textual match behind a focused, empty input box.
+    // Reject even partial selectors and any question/footer below the box.
+    pub(crate) fn quote_behind_composer<'a>(
+        cursor: u16,
+        rows: impl Iterator<Item = (u16, &'a str)>,
+    ) -> bool {
+        let (mut above, mut focus, mut below) = ("", false, "");
+        let mut question_seen = false;
+        let asks = |l: &str| ["Do you want to", "Do you trust the files", "Esc to cancel"].iter().any(|q| l.contains(q));
+        for (i, row) in rows {
+            let line = row.trim();
+            let choice = line.strip_prefix('❯').map(str::trim_start);
+            let item = choice.unwrap_or(line);
+            question_seen |= asks(line);
+            if i == cursor {
+                focus = line == "❯";
+            } else if choice.is_some() && (i > cursor || item.is_empty()) {
+                return false;
+            } else if cys::readiness::numbered_item_row(item) {
+                // Ordinary lists in earlier turns are history. A menu can
+                // lose its selector row, so retain unselected choices too.
+                let label = item.split_once('.').map_or("", |(_, text)| text.trim());
+                if i > cursor || (choice.is_some() && question_seen)
+                    || "Yes".starts_with(label) || "No".starts_with(label)
+                    || label.starts_with("Yes,") || label.starts_with("No,")
+                {
+                    return false;
+                }
+            } else if i > cursor && asks(line) {
+                return false;
+            }
+            if i.checked_add(1) == Some(cursor) {
+                above = row;
+            }
+            if cursor.checked_add(1) == Some(i) {
+                below = row;
+            }
+        }
+        focus && cys::readiness::claude_composer_borders(above, below)
+    }
+
     /// The (trimmed) title's first character when a space follows it — the claude shape `<glyph> <name>`. Only ◐ ◑ (active) and
     /// ✳ (resting) lead to a verdict in `classify`; any other glyph ends NoMatch there. The caller trims, so a glyph and a space
     /// with no name never reaches here (the trailing space is gone).
@@ -1026,7 +1102,11 @@ impl Grammar for ClaudeR2 {
         let active = matches!(glyph, '◐' | '◑');
         let resting = glyph == '✳';
         let trimmed = || v.rows.iter().map(|(_, l)| l.trim());
-        let permission = trimmed().any(|l| l.starts_with("Esc to cancel · Tab to amend") || l == "Do you want to proceed?");
+        let hint = trimmed().any(|l| l.starts_with("Esc to cancel · Tab to amend") || l == "Do you want to proceed?");
+        let quoted = hint && resting && Self::quote_behind_composer(
+            v.cursor.0, v.rows.iter().map(|(i, l)| (*i, l.as_str())),
+        );
+        let permission = Self::permission_menu(trimmed(), false) || (hint && !quoted);
         let question = trimmed().any(|l| l.starts_with("Enter to select · ↑/↓ to navigate · Esc to cancel"));
         if active && (permission || question) {
             return Verdict::Conflict;
@@ -1037,7 +1117,7 @@ impl Grammar for ClaudeR2 {
         if resting && permission {
             return Verdict::Decision(DecisionKind::Permission);
         }
-        if !Self::composer_intact(v) {
+        if !quoted && !Self::composer_intact(v) {
             return Verdict::NoMatch;
         }
         if active {
@@ -1056,6 +1136,13 @@ impl Grammar for ClaudeR2 {
 pub(crate) struct CodexR1;
 pub(crate) static CODEX_R1: CodexR1 = CodexR1;
 
+impl CodexR1 {
+    /// Codex waits for a person: its window title begins with one of these two, which take turns.
+    pub(crate) fn asks(title: &str) -> bool {
+        ["[ ! ] Action Required", "[ . ] Action Required"].iter().any(|t| title.trim().starts_with(t))
+    }
+}
+
 impl Grammar for CodexR1 {
     fn family(&self) -> Family {
         Family::Codex
@@ -1068,7 +1155,7 @@ impl Grammar for CodexR1 {
         if title.is_empty() {
             return Verdict::NoMatch;
         }
-        if title.starts_with("[ ! ] Action Required") || title.starts_with("[ . ] Action Required") {
+        if Self::asks(title) {
             let question = v
                 .rows
                 .iter()

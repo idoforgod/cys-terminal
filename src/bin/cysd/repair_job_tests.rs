@@ -413,14 +413,16 @@ fn listener_ready_set_in_post_listen_boot() {
 fn boot_install_and_journal_recovery_untouched() {
     let src = include_str!("main.rs");
     let a = src.find("    match tokio::task::spawn_blocking(cys::pack::recover_pack_journal).await {").expect("journal recovery");
-    let b = src.find("    let daemon = Daemon::new(socket_path.clone());").expect("after the boot install");
+    let b = src.find("    let daemon = {\n        #[cfg(unix)]").expect("after the boot install");
     use sha2::{Digest, Sha256};
     let h: String = Sha256::digest(src[a..b].as_bytes()).iter().map(|x| format!("{x:02x}")).collect();
     assert_eq!(h, BOOT_BLOCK_SHA256, "the boot install / journal recovery block changed");
 }
 
-/// sha256 of the boot block at the base 0422affa (= the tag's block, design main.rs 1344 / 1357–1377).
-const BOOT_BLOCK_SHA256: &str = "1e03bd1b901d13a46673dc3be52c93a40ce9c4a662598fd9c46bcdd35eb21fe3";
+/// sha256 of the boot block at the base 0422affa (= the tag's block, design main.rs 1344 / 1357–1377), re-pinned once for
+/// A5660 (head 712 scope ruling, PICK A): the boot gate's condition gained `&& cys::pack::boot_install_permitted(..)` on its
+/// own line and the brace moved to the next line; nothing else in the block changed. Before: 1e03bd1b901d13a4...eb21fe3.
+const BOOT_BLOCK_SHA256: &str = "1d03df04e63d56e8cc97e907a34e41f18ccdffb270a08f79170ca32cf56a4a67";
 
 /// The body of `async_main` (main.rs) — the daemon's start up to the accept loop that binds the socket.
 fn async_main_body() -> &'static str {
@@ -466,7 +468,7 @@ fn async_main_reaches_no_repair_ledger_and_takes_no_pack_apply_lock() {
 #[test]
 fn async_main_writes_the_delivery_boot_line_before_the_accept_loop() {
     let body = async_main_body();
-    let new = body.find("let daemon = Daemon::new(socket_path.clone());").expect("Daemon::new");
+    let new = body.find("let daemon = {\n        #[cfg(unix)]").expect("daemon construction");
     let line = body
         .find("delivery::write_boot_sentinel(&socket_path, daemon.started_at, &daemon.incarnation)")
         .expect("the daemon's start no longer writes the delivery ledger's boot line");

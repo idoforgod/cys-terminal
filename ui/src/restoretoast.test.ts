@@ -45,63 +45,51 @@ describe("U7-B the restore-progress toasts", () => {
   });
 });
 
-// the real rotation function, run with the same rig style as rotationprobe.test.ts
-const begin = main.indexOf("let verSkewBadge:");
-const end = main.indexOf("async function promptPackInstall", begin);
-if (begin < 0 || end < begin) throw new Error("rotation function region missing");
-const js = new Bun.Transpiler({ loader: "ts" }).transformSync(main.slice(begin, end));
-
-type Call = { cmd: string; args?: Record<string, unknown> };
-function rig(restoreOk: boolean) {
-  const calls: Call[] = [];
-  const notices: unknown[][] = [];
-  const scope = {
-    rotatingDaemon: false, purgingDept: false, factoryResetting: false, resetCompleted: false,
-    document: {
-      getElementById: () => ({ appendChild: () => {} }),
-      createElement: () => ({ textContent: "", title: "", isConnected: true, remove() { this.isConnected = false; } }),
-    },
-    invoke: async (cmd: string, args?: Record<string, unknown>) => {
-      calls.push({ cmd, args });
-      if (cmd === "app_version") return "0.15.4";
-      if (cmd === "drain_verify") return { all_saved: true, nodes: [], pending_loss_warning: [] };
-      return { restore_ok: restoreOk };
-    },
-    toast: (...args: unknown[]) => notices.push(args),
-    stickyToast: () => {}, dismissToast: () => {},
-    confirmModal: async () => true,
-    daemonActionBlocked: () => false,
-    daemonActionBlockedMsg: () => "busy",
-    classifyDrainVerifyFallback: () => null,
-    drainVerifyFallbackToast: () => ({ title: "fallback", body: "fallback" }),
-    drainVerifyUnresponsiveLines: () => [],
-  };
-  const api = new Function("scope", `with (scope) { ${js}\nreturn { manualRotateSkewed }; }`)(scope) as {
-    manualRotateSkewed(v: string, main: boolean, depts: { name: string; socket: string }[]): Promise<void>;
-  };
-  return { api, calls, notices };
+// Drive the real registered callback with the producer's result event. No application window or daemon.
+const restoreListenerJs = new Bun.Transpiler({ loader: "ts" }).transformSync(restoreListener);
+async function restoreResultToast(payload: Record<string, unknown>): Promise<[string, string, string]> {
+  const notices: [string, string, string][] = [];
+  const run = new Function("listen", "toast", "dismissToast", "stickyToast", "factoryResetting", "resetCompleted",
+    `return (async () => { ${restoreListenerJs} })();`);
+  await run(
+    (_name: string, callback: (e: { payload: unknown }) => void) => { callback({ payload }); },
+    (...args: [string, string, string]) => { notices.push(args); },
+    () => {}, () => {}, false, false,
+  );
+  expect(notices).toHaveLength(1);
+  return notices[0]!;
 }
 
-describe("U7-B the rotation toast", () => {
-  it("a rotation whose restore command ended well says the daemon rotated and that seats were not checked", async () => {
-    const r = rig(true);
-    await r.api.manualRotateSkewed("0.15.4", true, [{ name: "first", socket: "s1" }]);
-    expect(r.calls.some((c) => c.cmd === "rotate_dept_daemon")).toBe(true);
-    const last = r.notices.at(-1) as [string, string, string];
-    expect(last === undefined).toBe(false);
-    const [, title, body] = last;
-    expect(title).not.toContain("✅");
-    expect(title).not.toContain("완료");
-    expect(body).toContain("v0.15.4로 교대됐습니다");
-    expect(body).toContain("확인하지 못했습니다");
-    expect(body).not.toContain("복원이 진행됩니다");
+describe("row 21 organization restore results", () => {
+  it("keeps a failed attempt separate from an unverified department", async () => {
+    const [kind, title, body] = await restoreResultToast({
+      phase: "done", hq_ok: true, ok: 1, fail: 1, hq_result: "command-completed", unverified: 1,
+    });
+    expect(kind).toBe("health");
+    expect(title).toContain("실패");
+    expect(body).toContain("실패 1");
+    expect(body).toContain("미확인 1");
+    expect(body).not.toContain("성공");
   });
 
-  it("a rotation whose department restore failed keeps its warning toast", async () => {
-    const r = rig(false);
-    await r.api.manualRotateSkewed("0.15.4", true, [{ name: "first", socket: "s1" }]);
-    const last = r.notices.at(-1) as [string, string, string];
-    expect(last[0]).toBe("health");
-    expect(last[1]).toContain("교대 후 부서 복원 실패");
+  it("reports an explicitly unverified HQ result without calling it a failure", async () => {
+    const [kind, title, body] = await restoreResultToast({
+      phase: "done", hq_ok: false, hq_result: "unverified", fail: 0, unverified: 0,
+    });
+    expect(kind).toBe("watchdog");
+    expect(title).toContain("미확인");
+    expect(body).toContain("본부");
+    expect(body).not.toContain("실패");
+  });
+
+  it("keeps a known HQ attempt failure visible alongside an unverified department", async () => {
+    const [kind, title, body] = await restoreResultToast({
+      phase: "done", hq_ok: false, ok: 1, hq_result: "failed", fail: 0, unverified: 1,
+    });
+    expect(kind).toBe("health");
+    expect(title).toContain("본부");
+    expect(body).toContain("실패");
+    expect(body).toContain("미확인 1");
+    expect(body).not.toContain("성공");
   });
 });

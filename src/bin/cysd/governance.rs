@@ -186,6 +186,7 @@ pub fn spawn_watchdog(daemon: Arc<Daemon>) {
         let mut approval_stall_fired: std::collections::HashSet<String> =
             std::collections::HashSet::new();
         let mut tick_no: u64 = 0;
+        let mut recovered_launches = crate::claude_slot::RecoveredLaunches::load(&daemon);
         loop {
             // ★(0.14.31 · 성찰 Q8) 전용 스레드이므로 **동기 sleep** 이다(런타임 타이머 불필요).
             //   async 폴백 경로에서도 같은 본체가 돌아 그 경우에만 종전처럼 워커를 점유한다.
@@ -213,6 +214,9 @@ pub fn spawn_watchdog(daemon: Arc<Daemon>) {
                 // ★(0.14.42 · 수정 2회차 F1 · 재개) 보류한 제출 CR 의 재제출 — 큐 배달 **앞**(입력줄 잔여가 그 좌석 큐를
                 //   세우지 않게). pause 중에는 아무것도 하지 않는다(기록 유지).
                 resubmit_withheld_submits(&daemon);
+                crate::claude_slot::observe_launches(&daemon, &sys);
+                recovered_launches.tick(&daemon);
+                crate::claude_slot::flush_recovery_notices(&daemon);
                 deliver_queued(
                     &daemon,
                     &mut queue_depth_alerted,
@@ -685,8 +689,36 @@ pub(crate) fn shell_foreground_proof(fg_pgid: Option<i32>, shell_pgid: Option<i3
     }
 }
 
-/// The proof for one live surface, read now. Unix: `tcgetpgrp(master)` against `getpgid(shell pid)`. Other OSes have
-/// no such proof here, so the answer is a refusal (FIX1 bar 2: the line is not typed on Windows in 0.15.3).
+/// 0.15.6 CEO A5899 (pure): where no foreground group can be asked (Windows), the pane's shell itself reads the keys when
+/// it has no living child. `table` = (pid, parent pid, start time), as [`descendants_report`] takes it: a much older
+/// process on a reused number is not a child. A child whose start time cannot be read may be a real one (an elevated
+/// program): refused. A shell that is not in the table proves nothing: refused.
+#[cfg_attr(unix, allow(dead_code))]
+pub(crate) fn shell_childless_proof(table: &[(u32, Option<u32>, u64)], shell: u32) -> Result<(), String> {
+    if !table.iter().any(|(pid, _, _)| *pid == shell) {
+        return Err(format!("the terminal's shell (process {shell}) was not found"));
+    }
+    let (children, drops) = descendants_report(table, shell, true);
+    let unreadable = drops.iter().find(|d| d.reason == "child_start_unknown").map(|d| d.child);
+    match children.first().copied().or(unreadable) {
+        None => Ok(()),
+        Some(pid) => Err(format!("another program runs in this terminal (process {pid})")),
+    }
+}
+
+/// [`shell_childless_proof`] on the process list read now. It runs on the pane writer thread: only the list itself is read
+/// (parent and start time come with it), no memory, processor or disk numbers.
+#[cfg_attr(unix, allow(dead_code))]
+pub(crate) fn shell_childless_now(shell: u32) -> Result<(), String> {
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, sysinfo::ProcessRefreshKind::nothing());
+    let table: Vec<(u32, Option<u32>, u64)> =
+        sys.processes().iter().map(|(pid, p)| (pid.as_u32(), p.parent().map(|x| x.as_u32()), p.start_time())).collect();
+    shell_childless_proof(&table, shell)
+}
+
+/// The proof for one live surface, read now. Unix: `tcgetpgrp(master)` against `getpgid(shell pid)`. Windows has no
+/// foreground group: the shell must have no living child ([`shell_childless_proof`]).
 pub(crate) fn surface_shell_foreground(s: &crate::state::Surface) -> Result<(), String> {
     #[cfg(unix)]
     {
@@ -695,8 +727,21 @@ pub(crate) fn surface_shell_foreground(s: &crate::state::Surface) -> Result<(), 
     }
     #[cfg(not(unix))]
     {
-        let _ = s;
-        Err("no proof that the shell itself reads this terminal exists on this OS".into())
+        shell_childless_now(s.pid)
+    }
+}
+
+/// A6644: is a program other than the pane's own shell known to read this terminal? Unix asks the kernel now, so a child that a
+/// dead agent left behind or a job in the background does not count. Elsewhere every child of the shell counts, as last seen.
+pub(crate) fn another_program_in_front(s: &crate::state::Surface) -> bool {
+    #[cfg(unix)]
+    {
+        let sh = unsafe { libc::getpgid(s.pid as libc::pid_t) };
+        sh > 0 && s.foreground_pgid_now().is_some_and(|fg| fg != sh)
+    }
+    #[cfg(not(unix))]
+    {
+        SeatState::from_u8(s.seat_cache.load(Ordering::Relaxed)) == SeatState::Occupied
     }
 }
 
@@ -706,8 +751,9 @@ pub(crate) fn surface_shell_foreground(s: &crate::state::Surface) -> Result<(), 
 /// Takes the `role` and `agent_meta` leaf locks only (no PTY or input lock), so it is safe on the writer thread.
 ///
 /// LIMIT (stated, not fixed in 0.15.3): group equality cannot tell a shell at its prompt from the same shell waiting in
-/// a builtin `read` or `select`, nor from a child that runs in the shell's own group because job control is off. In
-/// those cases the line is typed into that reader. The app's pane choice (idle, empty, quiet) narrows it; nothing here
+/// a builtin `read` or `select` (Windows: `Read-Host`), nor from a child that runs in the shell's own group because job control is off.
+/// Windows also cannot see a program whose starter has ended: its parent number points at a dead process, so the walk from
+/// the shell does not reach it. In those cases the line is typed into that reader. The app's pane choice (idle, empty, quiet) narrows it; nothing here
 /// closes it.
 pub(crate) fn idle_shell_write_proof(s: &crate::state::Surface) -> Result<(), String> {
     if let Some(role) = s.role.lock().unwrap_or_else(|e| e.into_inner()).as_deref() {
@@ -850,6 +896,9 @@ fn check_agent_death_with_model(
     strict_proof: &mut HashMap<u64, Option<(String, u32)>>,
     model: PendingInputModel,
 ) {
+    if daemon.stopping.load(Ordering::SeqCst) {
+        return; // A4578 A5 P4: these agents were asked to exit
+    }
     // ★(0.14.43 · RQFIX B-1) 어댑터 정의 — 표식 판정이 필요할 때(V3 ∧ 살아 있는 meta 좌석) 한 번만 읽는다([`sync_lone_key_exempt`]).
     let mut adapters: Option<(serde_json::Value, serde_json::Value)> = None;
     // ★P3-6 좁힘 무장 임계(연속 틱). 0 = 좁힘 비활성(종전 거동). 기본 2 — watchdog 5초 주기라
@@ -957,7 +1006,8 @@ fn check_agent_death_with_model(
         // ★(R1F-IN ⓑ) pid 를 버리지 않는다 — 엄격 일치한 에이전트 프로세스의 그룹(`getpgid`)을 아래에서 전경과 비교한다.
         let descendants = collect_descendants_with_cmd(sys, s.pid);
         let cmdlines: Vec<String> = descendants.iter().map(|(_, cmdline)| cmdline.clone()).collect();
-        let liveness = decide_agent_liveness(&cmdlines, &bin_base);
+        let governed_root = cfg!(unix) && s.claude_slot.get().is_some_and(|slot| slot.root_is_provider());
+        let liveness = if governed_root { AgentLiveness::AliveStrict } else { decide_agent_liveness(&cmdlines, &bin_base) };
         let strict_proven = update_strict_proof(
             strict_proof.entry(s.id).or_default(),
             &bin_base,
@@ -1018,6 +1068,15 @@ fn check_agent_death_with_model(
                    "restart_count": restart_counts.get(&s.id).copied().unwrap_or(0)}),
         );
         if !auto_restart {
+            continue;
+        }
+        if let Some(slot) = s.claude_slot.get() {
+            let scope = slot.scope();
+            let owns_role = daemon.roles.lock().unwrap().get(&scope.role) == Some(&s.id);
+            if owns_role {
+                crate::claude_slot::fence_automatic_recovery(daemon, Some(scope));
+                persist_topology(daemon);
+            }
             continue;
         }
         // 401·로그인 만료로 죽은 에이전트의 무한 재기동 루프 차단.
@@ -1322,6 +1381,9 @@ impl DeadmanTracker {
 /// ("… surface gone"/"… surface exited")은 보존, payload 는 additive 확장.
 /// ★침묵(idle) 단독으로 death 를 발화하는 경로는 존재하지 않는다 — 절대 불변(결함 8).
 fn check_role_deadman(daemon: &Arc<Daemon>, tracker: &mut DeadmanTracker) {
+    if daemon.stopping.load(Ordering::SeqCst) {
+        return; // A4578 A5 P4: these seats were asked to exit
+    }
     check_role_deadman_at(daemon, tracker, now_epoch(), Instant::now(), |_, _, _, _, _, _, _, _| {});
 }
 
@@ -1748,7 +1810,8 @@ fn check_todo_with(
             if prev.map(|(m, _)| m) == Some(mtime) {
                 continue;
             }
-            // 변경됨 — 체크박스 집계 (64KB 상한: 거대 파일이 watchdog 틱을 잡아먹지 않게)
+            // 변경됨 — 체크박스 집계. 파일 전체를 센다(`javis_report.count_checkboxes` 도 같다): 앞 65,536자만 세던 때는 긴 todo 의
+            // 수가 말없이 틀렸다. 바뀐 파일만, 바뀔 때 한 번 — 4.6 MB 에 약 14 ms(실측).
             //
             // ★비UTF-8 정합(2026-07-26): 종전 `read_to_string`은 비UTF-8 바이트 하나에
             // `continue`로 빠져 **등재도 캐시 갱신도 0**이었다 — 그 파일은 매 틱 재파싱되면서
@@ -1761,10 +1824,7 @@ fn check_todo_with(
             let Ok(bytes) = std::fs::read(&path) else {
                 continue;
             };
-            let content: String = String::from_utf8_lossy(&bytes)
-                .chars()
-                .take(65536)
-                .collect();
+            let content = String::from_utf8_lossy(&bytes);
             // G3: 선언 파싱 예산은 **원시 바이트** 선두 1 KiB뿐이고, 그 절단은
             // `head_from_bytes`가 유일하게 수행한다(계약 정본).
             //
@@ -1905,7 +1965,7 @@ fn merged_approval_patterns(
 //
 // ## 자기발화 차단 — 격상 문안에 **화면 인용을 싣지 않는다**
 //
-// approval 격상은 매칭 줄 `excerpt` 를 문안에 싣는다. 관문에서 같은 짓을 하면 그 문안이
+// 승인·관문 격상 문안에 화면을 인용하면 그 문안이
 // master pane 에 렌더되는 순간 **needle 이 화면에 다시 나타나** 스캔·주입 가드가 자기 자신을
 // 잡는다(U-18 이 같은 형태를 인증 처방 문안에서 겪었다). 그래서 관문 격상 문안은 좌석 참조와
 // **관문 id·제목(한국어)** 만 싣는다. 이 불변식은 `gate_escalation_text_is_not_itself_a_gate`
@@ -2126,6 +2186,8 @@ struct GateSeatState {
 /// 비교가 싸고, 싸면 추정할 이유가 없다. 사람이 `agents.json` 을 고치면 **다음 pass 에 반영**된다.
 #[derive(Default)]
 struct ScanCaches {
+    // One advisory per continuous clipped menu. Never an approval grant or hold.
+    clipped_notices: HashMap<u64, String>,
     approval_re: HashMap<String, Option<regex::Regex>>,
     gate_corpus: HashMap<String, GateCorpusEntry>,
     gate_debounce: HashMap<(u64, String), f64>,
@@ -2224,6 +2286,7 @@ impl ScanCaches {
     fn prune_surfaces(&mut self, live: &std::collections::HashSet<u64>) {
         self.gate_debounce.retain(|(sid, _), _| live.contains(sid));
         self.gate_escalations.retain(|sid, _| live.contains(sid));
+        self.clipped_notices.retain(|sid, _| live.contains(sid));
     }
 }
 
@@ -2261,7 +2324,7 @@ pub(crate) fn sweep_orphan_daemon_approvals_inner(daemon: &Arc<Daemon>) -> usize
         .filter(|i| {
             i.status == "pending"
                 && crate::state::is_daemon_issued(&i.request_id)
-                && (i.kind == "approval" || i.kind == GATE_FEED_KIND)
+                && (i.kind == "approval" || i.kind == GATE_FEED_KIND || i.kind == "permission-notice")
         })
         .filter_map(|i| i.surface_id.map(|sid| (i.request_id.clone(), sid)))
         .collect();
@@ -2384,22 +2447,57 @@ fn check_approvals(
         }
         let patterns = &patterns;
         // 화면 스냅샷은 pass 당 좌석 1회 — 두 스캐너가 같은 스냅샷을 본다(파서 락 중복 0).
-        let screen = s
-            .parser
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .screen()
-            .contents();
+        let (screen, resting_cursor, codex_asks) = {
+            let parser = s.parser.lock().unwrap_or_else(|e| e.into_inner());
+            let view = parser.screen();
+            let cursor = (agent == "claude" && view.title().trim().starts_with("✳ ")
+                && view.scrollback() == 0 && !view.synchronized_output())
+                .then(|| {
+                    // contents() joins soft wraps. Count logical lines before
+                    // the cursor, including wraps inside an old alert.
+                    u16::try_from((0..view.cursor_position().0).filter(|&r| !view.row_wrapped(r)).count())
+                        .unwrap_or(u16::MAX)
+                });
+            // P4, FINDS 2.8: a waiting Codex is known by its title, no word of the screen is read for it. Title read from the
+            // program 0.179.0 and 0.172.0, no real window saved. Another title in another version: as before.
+            let codex_asks = agent == "codex" && crate::activity::CodexR1::asks(view.title());
+            (view.contents(), cursor, codex_asks)
+        };
         let mut any_match = false;
+        let mut shipped_tool = false;
         for p in patterns {
             let (Some(name), Some(pattern)) = (p["name"].as_str(), p["pattern"].as_str()) else {
                 continue;
             };
             // ★선컴파일 캐시(무효화 규칙 = ScanCaches doc). 판정 자체는 종전과 동일하다 —
             //   같은 패턴 문자열의 Regex 는 결정론이므로 캐시 히트는 재컴파일과 등가다.
-            let Some(m) = caches.approval_regex(pattern).and_then(|re| re.find(&screen)) else {
+            let Some(re) = caches.approval_regex(pattern) else {
                 continue;
             };
+            let shipped = matches!(name, "tool-permission" | "trust-prompt") && resting_cursor.is_some()
+                && embed_agents["claude"]["approval_patterns"].as_array()
+                    .is_some_and(|defs| defs.contains(p));
+            shipped_tool |= shipped && name == "tool-permission";
+            if !re.is_match(&screen) && !(codex_asks && name == "approve-command") {
+                continue;
+            }
+            // A6946: only the shipped Claude questions can be dismissed: the tool
+            // question in each of its four kinds (A7421: the box and the menu
+            // decide) and, by the same proof, the trust question (P4).
+            // Keep custom patterns and partial redraws blocking.
+            if shipped
+                && resting_cursor.is_some_and(|cursor| {
+                    crate::activity::ClaudeR2::quote_behind_composer(
+                        cursor, screen.lines().enumerate().map(|(i, l)| (u16::try_from(i).unwrap_or(u16::MAX), l)),
+                    )
+                })
+                && cys::readiness::modal_foreground(&screen, Some("❯")).is_none()
+            {
+                // A genuine panel may replace this quote on the next tick.
+                // Re-arm its feed, leaving master wakeup dedupe untouched.
+                debounce.remove(&(s.id, name.to_string()));
+                continue;
+            }
             any_match = true;
             // L3 코얼레싱(2026-07-07 feed 189 폭주 재발방지): 이 surface의 감지 항목이
             // 아직 pending이면 같은 프롬프트 에피소드 — 이벤트·항목을 재발행하지 않는다.
@@ -2413,13 +2511,13 @@ fn check_approvals(
                 continue;
             }
             debounce.insert(key, now);
-            let excerpt: String = screen[m.start()..]
-                .lines()
-                .next()
-                .unwrap_or("")
-                .chars()
-                .take(160)
-                .collect();
+            // Never echo matched screen text into the next seat's detector.
+            let excerpt = match name {
+                "trust-prompt" => "폴더 신뢰 확인",
+                "tool-permission" => "도구 사용 승인",
+                "approve-command" | "allow-execution" => "명령 실행 승인",
+                _ => "작업 승인",
+            };
             let role = s.role.lock().unwrap().clone();
             daemon.bus.publish(
                 "approval.request",
@@ -2431,7 +2529,7 @@ fn check_approvals(
             daemon.push_feed_notification(
                 "approval",
                 &format!("{agent} 승인 대기 감지 ({})", cys::surface_ref(s.id)),
-                &excerpt,
+                excerpt,
                 Some(s.id),
             );
             // L2 방치 차단(2026-07-07 재발방지): 새 에피소드 1건당 master를 큐로 1회 각성 —
@@ -2445,6 +2543,27 @@ fn check_approvals(
                     cys::surface_ref(s.id)
                 ),
             );
+        }
+        // A6946: a clipped menu can lose the entire regex match. This
+        // notice never contributes to any_match or approval_or_gate_pending.
+        if !any_match && shipped_tool
+            && crate::activity::ClaudeR2::permission_menu(screen.lines(), true)
+            && cys::readiness::modal_foreground(&screen, Some("❯")).is_some()
+        {
+            caches.clipped_notices.entry(s.id).or_insert_with(|| {
+                let text = format!("[승인감지] claude {} 도구 사용 승인 대기 — read-screen으로 확인하라.", cys::surface_ref(s.id));
+                let id = daemon.push_feed_notice_id("permission-notice", "도구 사용 승인 대기", &text, Some(s.id));
+                enqueue_master_wakeup(daemon, s.id, &text);
+                id
+            });
+        } else if resting_cursor.is_some() && caches.clipped_notices.contains_key(&s.id)
+            && cys::readiness::modal_foreground(&screen, Some("❯")).is_none()
+            && cys::readiness::composer_layout_static_ok(&screen, "❯", None, None)
+        {
+            // A redraw, scrollback or changed title is not a confirmed exit.
+            if let Some(id) = caches.clipped_notices.remove(&s.id) {
+                daemon.resolve_feed_item(&id, "stale-cleared");
+            }
         }
         // L3 stale-clear: 화면에서 승인 패턴이 전부 사라졌으면 이 surface의 pending 감지
         // 항목은 알림 수명 종료 — 자동 종결한다. 프롬프트가 (사람·master의 pane 응답으로)
@@ -2644,9 +2763,11 @@ fn enqueue_master_wakeup(daemon: &Arc<Daemon>, detected_sid: u64, text: &str) {
     let window = env_u64("CYS_APPROVAL_WAKEUP_DEDUPE_SECS", 300) as f64;
     let now = now_epoch();
     let mut suppressed = false;
+    let item = daemon.feed_items.lock().unwrap_or_else(|e| e.into_inner()).iter().rev()
+        .find(|i| i.surface_id == Some(detected_sid) && open_question(i)).map(|i| i.request_id.clone());
     let enqueued = {
         let mut q = s.pending_queue.lock().unwrap();
-        // 락 순서: pending_queue → APPROVAL_WAKEUP_RECENT. 이 static 은 여기서만 잡히므로
+        // 락 순서: pending_queue → APPROVAL_WAKEUP_RECENT. 이 static 은 여기와 withdraw_closed_wakeups(다른 락 없이)에서만 잡히므로
         // 역순 획득자가 존재할 수 없다(데드락 무관).
         let mut recent = approval_wakeup_recent()
             .lock()
@@ -2660,14 +2781,16 @@ fn enqueue_master_wakeup(daemon: &Arc<Daemon>, detected_sid: u64, text: &str) {
             None
         } else if q.len() >= 100 {
             None // 큐 포화 — 종전대로 조용히 무시
-        } else {
+        } else if let Some(entry) = daemon.try_next_surface_queue_entry(&s, text.to_string(), None, "governance-approval", None) {
             // ★G1(W2-A): enqueue 3경로 중 governance 경로 — origin 태그로 관통 추적.
             // ★G1(W2-B): 이벤트에 항목 조준점(queue_entry_id/seq/enqueued_at)을 동봉하려
             // entry를 밖으로 넘긴다(발급-적재-발행의 항목 동일성 보장).
-            let entry = daemon.next_queue_entry(text.to_string(), None, "governance-approval");
+            let entry = crate::state::QueueEntry { receipt: json!({"feed_item": item}), ..entry };
             q.push_back(entry.clone());
             recent.insert(approval_wakeup_hash(text), now);
             Some((entry, q.len()))
+        } else {
+            None
         }
     };
     if suppressed {
@@ -2694,6 +2817,27 @@ fn enqueue_master_wakeup(daemon: &Arc<Daemon>, detected_sid: u64, text: &str) {
         crate::state::queue_enqueued_payload(&entry, depth, json!("governance-approval"), None),
     );
     daemon.persist_queue_state();
+}
+
+fn open_question(i: &crate::state::FeedItem) -> bool {
+    i.status == "pending" && crate::state::is_daemon_issued(&i.request_id) && ["approval", GATE_FEED_KIND, "permission-notice"].contains(&i.kind.as_str())
+}
+
+/// 0156-WAKES2: a wake line whose feed item is closed leaves the queue unsent. It stays while its seat has another open question, which may have got
+/// no line of its own (same words still queued, a gate behind an approval). Its words are forgotten: nobody was told them.
+fn withdraw_closed_wakeups(daemon: &Arc<Daemon>) -> bool {
+    let seats: Vec<_> = daemon.surfaces.lock().unwrap().values().cloned().collect();
+    let mut lines: Vec<_> = seats.iter().flat_map(|s| s.pending_queue.lock().unwrap().iter().filter(|e| e.receipt["feed_item"].is_string()).cloned().collect::<Vec<_>>()).collect();
+    lines.retain(|e| {
+        let items = daemon.feed_items.lock().unwrap_or_else(|p| p.into_inner());
+        items.iter().any(|i| e.receipt["feed_item"] == i.request_id && !items.iter().any(|o| o.surface_id == i.surface_id && open_question(o)))
+    });
+    for line in &lines {
+        let Ok((e, _, sid)) = drop_queue_entry(daemon, &line.id, None, now_epoch(), false) else { continue };
+        approval_wakeup_recent().lock().unwrap_or_else(|p| p.into_inner()).remove(&approval_wakeup_hash(&e.text));
+        daemon.bus.publish("queue.dropped", "queue", sid, crate::state::queue_dropped_payload("dropped", &[e], None));
+    }
+    !lines.is_empty()
 }
 
 /// L2 escalation(2026-07-07 재발방지): 데몬 감지(approval) 항목이 stall 임계
@@ -3064,6 +3208,10 @@ fn check_launch_flags(
 /// json! 조립하므로 '조립에 추가하지 않는 한' 배제가 기본값이다 — 아래 조립에 seat_token 을
 /// 추가하는 변경은 계약 위반(회귀 핀 `seat_token_never_persisted_or_listed` 가 적색으로 잡는다).
 pub fn persist_topology(daemon: &Arc<Daemon>) {
+    let _ = try_persist_topology(daemon);
+}
+
+pub(crate) fn try_persist_topology(daemon: &Arc<Daemon>) -> std::io::Result<()> {
     // ★R3-1c(0.14.42 · 현행 라이브 결함): 스냅샷→rev→원자 쓰기 전체를 직렬화한다. 동시 호출은 같은 임시 파일
     //   (`.topology.json.tmp`)의 같은 inode 를 나눠 써, 이미 교체된 topology.json 을 제자리에서 덮거나 찢는다
     //   (검체 r3_1c — 락 없는 8 스레드에서 읽기 7-20% 파싱 실패). 오늘도 일어난다: master·cso 좌석은 SessionStart
@@ -3073,18 +3221,41 @@ pub fn persist_topology(daemon: &Arc<Daemon>) {
     //   호출자는 이 함수 안에서 잡는 락(surfaces·좌석 필드·묘비)을 쥔 채 부르지 않는다(쥐면 이미 자기 교착) —
     //   맨 바깥 락 하나를 더해도 새 교착 순환이 생기지 않는다. poison 은 무시한다(쓰기 누락 대신 계속 쓴다).
     let _topology_write = daemon.topology_write.lock().unwrap_or_else(|e| e.into_inner());
-    let entries: Vec<serde_json::Value> = daemon
-        .surfaces
-        .lock()
-        .unwrap()
-        .values()
-        .filter(|s| !s.exited.load(Ordering::Relaxed))
+    if daemon.stopping.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    let surfaces = daemon.surfaces.lock().unwrap();
+    let holders = daemon.roles.lock().unwrap().clone();
+    save_topology_snapshot(daemon, surfaces.values(), &holders)
+}
+
+/// Caller holds topology_write and the roster lock until publication is complete.
+pub(crate) fn save_topology_snapshot<'a>(daemon: &Daemon, surfaces: impl Iterator<Item=&'a Arc<crate::state::Surface>>, holders: &HashMap<String, u64>) -> std::io::Result<()> {
+    let dir = crate::state::state_dir(&daemon.socket_path);
+    let saved = cys::pack::read_start_live(&dir.join("topology.json")).bytes()
+        .and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
+    let dispositions = crate::claude_slot::Dispositions::load(&dir, &saved);
+    let mut markers = dispositions.current.clone();
+    let surfaces: Vec<_> = surfaces.collect();
+    let mut departed = std::collections::HashSet::new();
+    for s in surfaces.iter().filter(|s| s.exited.load(Ordering::Acquire)) {
+        if let Some(slot) = s.claude_slot.get() {
+            let scope = slot.scope();
+            if markers.get(&scope.role) == Some(&json!(scope)) {
+                departed.insert(scope.role.clone());
+            }
+        }
+    }
+    let entries: Vec<serde_json::Value> = surfaces.into_iter()
+        .filter(|s| !s.exited.load(Ordering::Acquire))
         .filter_map(|s| {
             s.role.lock().unwrap().clone().map(|role| {
                 let meta = s.agent_meta.lock().unwrap().clone();
-                json!({"role": role, "agent": meta.as_ref().map(|(n, _)| n.clone()),
+                let mut entry = json!({"holder": holders.get(&role) == Some(&s.id), // S2: two windows can carry one role; this one had it
+                       "role": role, "agent": meta.as_ref().map(|(n, _)| n.clone()),
                        "agent_bin": meta.map(|(_, b)| b),
                        "cwd": s.cwd, "title": s.title.lock().unwrap().clone(),
+                       "window_at": s.created_at, // A5816: which window wrote this row
                        "session_id": s.agent_session_id.lock().unwrap().clone(),
                        // (W1) 원 계정 config_dir 영속 — restore가 이 값을 launch 문자열에 인라인해
                        // 데몬 env 변동에도 원 대화(.jsonl)로 정확히 재개한다. 구 topology(필드 없음)는
@@ -3097,18 +3268,120 @@ pub fn persist_topology(daemon: &Arc<Daemon>) {
                        // restore 가 이 값을 surface.create 의 awakened_at 파라미터로 되돌린다.
                        // 구 topology(키 부재)는 로드 시 null → None(하위호환·단방향 계약 유지).
                        "awakened_at": *s.awakened_at.lock().unwrap(),
+                       // A5816: where the seat's own top Claude really runs (folder, session id, working folder; no text).
+                       // Additive: a 0.15.5 reader ignores the key (it reads topology.json as a loose JSON value).
+                       "launch_witness": s.launch_witness.lock().unwrap().clone(),
                        // ★(U-10) 관문 보류 **관측 슬롯** — 좌석 제4 등급을 재기동을 넘겨 사람이
                        // 읽을 수 있게 남긴다(치명위험 ③: '미완성 좌석을 정상으로 센다' 의 가시화).
                        // ★일부러 **하이드레이션하지 않는다**: restore 가 이 값을 되돌리면 stale
                        // 보류가 영속해 좌석이 영원히 미충족 → 부트 재시도 라이브락(A1 클래스)이다.
                        // 만료 규약과 함께 U-11 이 정할 사안이고, 이 단위는 슬롯만 만든다.
                        // 구 topology(키 부재)·킬스위치 off 는 null — 소비자는 항을 생략한다.
-                       (cys::GATE_PENDING_KEY): s.gate_pending_wire()})
+                       (cys::GATE_PENDING_KEY): s.gate_pending_wire()});
+                if let Some(slot) = s.claude_slot.get() {
+                    entry["claude_slot"] = json!(slot.scope());
+                    markers.insert(role.clone(), entry["claude_slot"].clone());
+                } else if markers.contains_key(&role) {
+                    markers.insert(role.clone(), Value::Null);
+                }
+                departed.remove(&role);
+                entry
             })
         })
         .collect();
     // ★W2a 묘비 영속: 의도적으로 닫힌 역할을 topology.json에 함께 써 콜드부트를 넘겨 생존시킨다.
     // auto-restore·phoenix가 이 집합을 desired_roster로 병합해 좀비 부활을 원천 차단한다.
+    daemon.tombstones.lock().unwrap().extend(departed);
+    let (tombstones, rev) = topology_tombstones(daemon);
+    // A4578 S1 1d + S1-R1 R2: held records (a held seat runs no surface) are carried from the daemon's MEMORY (the boot step's
+    //   list), never re-read from disk, so a hold survives the daemon's own writes and a torn file.
+    let mut entries = entries;
+    k1_keep_saved(&mut entries, &saved, &tombstones);
+    let held = b2_carried(&daemon.b2_held.lock().unwrap_or_else(|e| e.into_inner()).entries, &entries, dir.join(B2_BACKUP).exists());
+    entries.extend(held);
+    let mut snapshot = json!({
+        "schema_version": 1,
+        "tombstones_rev": rev,
+        "updated_at": now_epoch(),
+        "entries": entries,
+        "tombstones": tombstones,
+    });
+    if !markers.is_empty() { snapshot["governed_recovery"] = json!(markers); }
+    let content = serde_json::to_string_pretty(&snapshot).map_err(std::io::Error::other)?;
+    dispositions.write(&dir, &markers, &content)
+}
+
+/// K1 (CEO A5955): a saved record stays until its seat is back (its own conversation registered) or closed on purpose. `live` = what this
+/// save is about to write. A role of the last file without a window is written again; a window without a conversation, running the same
+/// program or none yet, keeps the saved one. A role without a window is noted (`waiting_since`); another conversation in a NEW window keeps
+/// the saved one beside it (`older`) while that window stands. Not kept: a conversation that lives under another role (an agy record is: A7135 C);
+/// held and governed records go their own way.
+fn k1_keep_saved(live: &mut Vec<Value>, saved: &Value, tombstones: &[String]) {
+    // the conversation a restore would take: the pin, else the recorded start's (a Claude typed by hand has no pin)
+    let talk = |e: &Value| cys::restore_resume_target(e).0.filter(|s| !s.trim().is_empty());
+    let mut old: Vec<&Value> = saved["entries"].as_array().into_iter().flatten()
+        .filter(|o| o["agent"].is_string() && o["unknown_kept"] != json!(true) && o["claude_slot"].is_null())
+        .filter(|o| o["role"].as_str().is_some_and(|r| !tombstones.iter().any(|t| t == r)))
+        .filter(|o| o["agent"] == "gemini" || talk(o).is_none() || !live.iter().any(|l| l["role"] != o["role"] && talk(l) == talk(o)))
+        .collect();
+    // two old windows of one role: the one that answered last comes first (UPDATE4-2, as the restore takes it), else the one that held the role
+    let answered = |o: &Value| o["answered_at"].as_f64().unwrap_or(f64::MIN);
+    old.sort_by(|a, b| answered(b).total_cmp(&answered(a)).then((a["holder"] != json!(true)).cmp(&(b["holder"] != json!(true)))));
+    let mut gone = Vec::new();
+    for o in old {
+        let mut rows: Vec<&mut Value> = live.iter_mut().filter(|l| l["role"] == o["role"]).collect();
+        if rows.is_empty() {
+            let mut o = o.clone();
+            if o["waiting_since"].is_null() {
+                o["waiting_since"] = json!(now_epoch());
+            }
+            gone.push(o);
+        } else if rows.iter().all(|l| talk(l).is_none() && l["claude_slot"].is_null() && (l["agent"].is_null() || l["agent"] == o["agent"])) {
+            let at = rows.iter().position(|l| l["holder"] == json!(true)).unwrap_or(0);
+            for k in ["agent", "agent_bin", "cwd", "session_id", "claude_config_dir", "launch_witness", "window_at", "older"] {
+                rows[at][k] = o[k].clone();
+            }
+        } else if let Some(row) = rows.into_iter().find(|l| l["holder"] == json!(true) && l["agent"] == o["agent"] && l["claude_slot"].is_null()) {
+            let (mut older, beside) = (o.clone(), &o["older"]);
+            let same_window = !o["window_at"].is_null() && row["window_at"] == o["window_at"];
+            // UPDATE4-2: a second record stays beside its seat, also when the seat comes back in a new window
+            if same_window || (talk(row) == talk(o) && beside["second_record"] == true) {
+                older = beside.clone();
+            }
+            let back = talk(row) == talk(&older) || talk(row) == talk(beside);
+            if row["older"].is_null() && talk(row).is_some() && talk(&older).is_some() && !back {
+                older["older"] = Value::Null;
+                // the seat stands on another saved conversation of its role: it did not start empty, this one was a second record
+                let twin = |e: &Value| e["role"] == o["role"] && talk(e) == talk(row) && talk(e) != talk(o);
+                if saved["entries"].as_array().into_iter().flatten().any(twin) {
+                    older["second_record"] = json!(true);
+                }
+                row["older"] = older;
+            }
+        }
+    }
+    live.extend(gone);
+}
+
+/// A5816 24-hour split: the time Javis was off (now minus its last beat) does not count against a waiting seat. The daemon that has just taken
+/// the start lock calls it before its own first beat. No beat to read (Windows writes none) = not known: the seats count as just gone.
+pub(crate) fn waiting_while_off(dir: &std::path::Path, beat: Option<std::time::SystemTime>) {
+    let topo = dir.join("topology.json");
+    let Some(mut doc) = std::fs::read(&topo).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { return };
+    let now = now_epoch();
+    let off = beat.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(now, |d| (now - d.as_secs_f64()).max(0.0));
+    let mut moved = false;
+    for e in doc["entries"].as_array_mut().into_iter().flatten() {
+        if let Some(t) = e["waiting_since"].as_f64() {
+            (e["waiting_since"], moved) = (json!((t + off).min(now)), true);
+        }
+    }
+    if let Some(Err(e)) = moved.then(|| cys::atomic_write_bytes(&topo, format!("{doc:#}").as_bytes())) {
+        eprintln!("[cysd] the waiting seats' notes were not moved: {e}");
+    }
+}
+
+fn topology_tombstones(daemon: &Daemon) -> (Vec<String>, u64) {
     let tombstones: Vec<String> = {
         let mut v: Vec<String> = daemon.tombstones.lock().unwrap().iter().cloned().collect();
         v.sort();
@@ -3126,20 +3399,37 @@ pub fn persist_topology(daemon: &Arc<Daemon>) {
             *last = tombstones.clone();
         }
     }
-    let rev = daemon.tombstones_rev.load(std::sync::atomic::Ordering::SeqCst);
+    (tombstones, daemon.tombstones_rev.load(std::sync::atomic::Ordering::SeqCst))
+}
+
+/// At startup no live roster exists yet. Persist the recovery fence while
+/// keeping the saved entries that Phoenix will use for the other roles.
+pub(crate) fn persist_topology_tombstones(daemon: &Daemon, markers: &serde_json::Map<String, Value>, from_unknown: bool) -> std::io::Result<()> {
+    let _write = daemon.topology_write.lock().unwrap_or_else(|error| error.into_inner());
     let dir = crate::state::state_dir(&daemon.socket_path);
-    let content = serde_json::to_string_pretty(&json!({
-        "schema_version": 1,          // ★A-S1 스키마 마커 — 이 키 부재=legacy topology(phoenix 는 경고+진행)
-        "tombstones_rev": rev,        // ★A-S1 단조 카운터
-        "updated_at": now_epoch(),
-        "entries": entries,
-        "tombstones": tombstones,
-    }))
-    .unwrap_or_default();
-    // ★원자 쓰기 — SIGTERM/크래시가 쓰기 도중 끼어도 topology.json은 옛 완본 또는 새 완본만
-    // 남는다. 비원자 write면 torn write가 깨진 JSON을 남기고 load_topology가 빈 배열로 폴백해
-    // 전 노드 resume 핀(=전 세션 컨텍스트)이 증발한다. 패턴: reference_atomic-sidecar-json-write.
-    let _ = write_json_atomic(&dir, "topology.json", &content);
+    let path = dir.join("topology.json");
+    let mut content: Value = match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({"schema_version":1, "entries":[]}),
+        Err(e) => return Err(e),
+        Ok(_) => {
+            let bytes = cys::pack::read_start_live(&path).bytes().ok_or_else(|| std::io::Error::other("could not read topology"))?;
+            serde_json::from_slice(&bytes).map_err(std::io::Error::other)?
+        }
+    };
+    if !content.is_object() {
+        return Err(std::io::Error::other("saved topology is not an object"));
+    }
+    let dispositions = crate::claude_slot::Dispositions::load(&dir, &content);
+    let holds_only = from_unknown || dispositions.unknown();
+    if !holds_only { content["governed_recovery"] = json!(markers); }
+    daemon.tombstones_rev.fetch_max(content["tombstones_rev"].as_u64().unwrap_or_default(), Ordering::SeqCst);
+    let (tombstones, rev) = topology_tombstones(daemon);
+    content["tombstones"] = json!(tombstones);
+    content["tombstones_rev"] = json!(rev);
+    let body = serde_json::to_string_pretty(&content).map_err(std::io::Error::other)?;
+    // Publish the restore exclusions without treating them as recovered authority.
+    if holds_only { return write_json_atomic(&dir, "topology.json", &body); }
+    dispositions.write(&dir, markers, &body)
 }
 
 /// 손상-안전 원자 JSON 쓰기: 같은 디렉터리 temp에 write + fsync(file) → rename(원자 교체)
@@ -3181,13 +3471,15 @@ pub(crate) fn write_json_atomic(dir: &std::path::Path, name: &str, content: &str
     }
 }
 
+/// The saved entries; no file = none. A7135 B: null = there is a file and nobody can read it.
 pub fn load_topology(daemon: &Arc<Daemon>) -> serde_json::Value {
     let dir = crate::state::state_dir(&daemon.socket_path);
-    std::fs::read_to_string(dir.join("topology.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .map(|v| v["entries"].clone())
-        .unwrap_or_else(|| json!([]))
+    let text = std::fs::read_to_string(dir.join("topology.json"));
+    if text.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        return json!([]);
+    }
+    let doc = text.ok().and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+    doc.map(|v| v["entries"].clone()).filter(Value::is_array).unwrap_or_default()
 }
 
 fn _tombs_from_value(v: &serde_json::Value) -> std::collections::HashSet<String> {
@@ -3197,28 +3489,148 @@ fn _tombs_from_value(v: &serde_json::Value) -> std::collections::HashSet<String>
         .unwrap_or_default()
 }
 
-/// ★W2/P0-3: 세대 스냅샷(~/.cys/state-generations/<gen>/topology.json)의 최신 tombstones 폴백.
-/// 손상 topology 복구용 — best-effort(스냅샷 부재/없음=빈 집합).
-fn tombstones_from_latest_generation() -> std::collections::HashSet<String> {
-    let root = cys::home_dir().join(".cys").join("state-generations");
-    let mut gens: Vec<String> = match std::fs::read_dir(&root) {
+/// Python `ntpath.normcase` on the paths this reader compares, plus the `\\?\` form `canonicalize` gives on Windows. No-op elsewhere.
+/// Pure, so the Windows rule is testable on every host.
+fn normcase_path(s: &str, windows: bool) -> String {
+    if !windows {
+        return s.to_string();
+    }
+    let t = s.replace('/', "\\");
+    let t = match (t.strip_prefix(r"\\?\UNC\"), t.strip_prefix(r"\\?\")) {
+        (Some(rest), _) => format!(r"\\{rest}"),
+        (None, Some(rest)) => rest.to_string(),
+        (None, None) => t,
+    };
+    t.to_lowercase()
+}
+
+/// Which file a manifest `source` names: real path, then normcase. Only the directory is resolved: this lane's topology.json has just been renamed away, so the file itself is absent.
+fn lane_file_key(path: &std::path::Path) -> String {
+    let resolved = match (path.parent(), path.file_name()) {
+        (Some(dir), Some(name)) => std::fs::canonicalize(dir).map(|d| d.join(name)).unwrap_or_else(|_| path.to_path_buf()),
+        _ => path.to_path_buf(),
+    };
+    normcase_path(&resolved.to_string_lossy(), cfg!(windows))
+}
+
+// What one lane read of the generations came to. An empty result alone does not say which check fired; the code does.
+const LANE_FOUND: &str = "found"; // this lane's copy, with tombstones
+const LANE_EMPTY: &str = "lane_empty"; // this lane's copy, and its set is legitimately empty
+const LANE_ABSENT: &str = "lane_absent"; // the manifest does not list this lane: a lane with no snapshot
+const LANE_MISMATCH: &str = "lane_mismatch"; // a row found, and its stored key is not the live key: the signature of mis-addressing
+const GENERATION_ABSENT: &str = "generation_absent"; // no generation at all
+const MANIFEST_UNREADABLE: &str = "manifest_unreadable"; // no manifest, or one that cannot be read: nothing says whose file is whose
+const MANIFEST_UNDATED: &str = "manifest_undated"; // its created_at does not name this generation
+const STORED_MISSING: &str = "stored_missing"; // the row's stored file is not there
+const MANIFEST_INTEGRITY: &str = "manifest_integrity"; // the stored file does not match its row
+const COPY_UNREADABLE: &str = "copy_unreadable"; // bytes that match the row are not a topology with a tombstones list
+
+/// One lane read: the tombstones, the code for the conclusion (the newest generation's code when nothing was usable), the generation
+/// that answered, and how many generations it passed over, per code.
+struct LaneRead {
+    tombstones: std::collections::HashSet<String>,
+    reason: &'static str,
+    generation: Option<String>,
+    passed_over: std::collections::BTreeMap<&'static str, u64>,
+}
+
+/// This lane's topology in one generation. A generation holds one copy per lane under a content-addressed name, so the identity is
+/// the manifest's `source`, never the file name. The old guard depended on nothing; this lookup depends on the manifest being right.
+/// So a manifest that is absent, unreadable or undated, or a stored file that does not match its row, is refused with its own code,
+/// and there is no way down to a lane-less name. Staleness is measured per row: `stored_as` exists and its sha256 and size match,
+/// never against a clock, since a recent manifest can have lost its files. `created_at` must name this generation, which is two
+/// records compared, not a clock.
+/// The lane key has two halves: `live` is the running socket's state dir, the stored key is the row's `source`. A prefixed file name
+/// carries the first 8 of sha256(source), so a row and a file name can disagree about whose bytes these are. That is a mismatch, and
+/// it is refused: reading the stored half alone returns a well-attributed set to the wrong caller.
+fn lane_topology_in_generation(gen_dir: &std::path::Path, live: &std::path::Path, want: &str) -> Result<serde_json::Value, &'static str> {
+    use sha2::{Digest, Sha256};
+    let name_tag = |path: &str| format!("{:x}", Sha256::digest(path.as_bytes()))[..8].to_string();
+    let stored_name = |row: &serde_json::Value| {
+        row["stored_as"].as_str().and_then(|s| std::path::Path::new(s).file_name()).and_then(|n| n.to_str()).map(String::from)
+    };
+    let manifest = std::fs::read_to_string(gen_dir.join("manifest.json")).ok();
+    let v = manifest.and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()).ok_or(MANIFEST_UNREADABLE)?;
+    let files = v["files"].as_array().ok_or(MANIFEST_UNREADABLE)?;
+    let stamp = v["created_at"]
+        .as_f64()
+        .and_then(|c| chrono::DateTime::from_timestamp(c.floor() as i64, 0))
+        .map(|d| d.format("%Y%m%dT%H%M%SZ").to_string());
+    let stem = gen_dir.file_name().and_then(|n| n.to_str()).and_then(|n| n.get(..16));
+    if stamp.is_none() || stamp.as_deref() != stem {
+        return Err(MANIFEST_UNDATED);
+    }
+    let row = files
+        .iter()
+        .find(|e| {
+            e["source"].as_str().is_some_and(|src| {
+                let src = std::path::Path::new(src);
+                src.file_name().is_some_and(|n| n == "topology.json") && lane_file_key(src) == want
+            })
+        })
+        .ok_or_else(|| {
+            let live_file = format!("{}__topology.json", name_tag(&live.to_string_lossy()));
+            if files.iter().any(|e| stored_name(e).as_deref() == Some(live_file.as_str())) { LANE_MISMATCH } else { LANE_ABSENT }
+        })?;
+    let name = stored_name(row).ok_or(STORED_MISSING)?;
+    if name.split_once("__").is_some_and(|(tag, _)| tag != name_tag(row["source"].as_str().unwrap_or_default())) {
+        return Err(LANE_MISMATCH);
+    }
+    let bytes = std::fs::read(gen_dir.join(&name)).map_err(|_| STORED_MISSING)?;
+    if row["size"].as_u64() != Some(bytes.len() as u64)
+        || row["sha256"].as_str() != Some(format!("{:x}", Sha256::digest(&bytes)).as_str())
+    {
+        return Err(MANIFEST_INTEGRITY);
+    }
+    serde_json::from_slice::<serde_json::Value>(&bytes)
+        .ok()
+        .filter(|t| t["tombstones"].is_array())
+        .ok_or(COPY_UNREADABLE)
+}
+
+/// ★W2/P0-3 (0156-TOMBGEN): the tombstones of THIS lane in its newest usable generation, for a corrupt topology.json at boot. The lane is the parent of `source` against the socket's
+/// state dir, never a project root. A lookup without it returns another lane's set, which this daemon would seed and persist as its
+/// own, and that can stop a live seat resurrecting. Newest first; a generation with nothing usable for this lane falls back to an
+/// older one, which passes the same checks.
+fn tombstones_from_latest_generation(socket_path: &std::path::Path) -> LaneRead {
+    tombstones_from_generations(&cys::home_dir().join(".cys").join("state-generations"), socket_path)
+}
+
+fn tombstones_from_generations(root: &std::path::Path, socket_path: &std::path::Path) -> LaneRead {
+    let live = crate::state::state_dir(socket_path).join("topology.json");
+    let want = lane_file_key(&live);
+    let mut read = LaneRead {
+        tombstones: std::collections::HashSet::new(),
+        reason: GENERATION_ABSENT,
+        generation: None,
+        passed_over: std::collections::BTreeMap::new(),
+    };
+    let mut gens: Vec<String> = match std::fs::read_dir(root) {
         Ok(rd) => rd
             .flatten()
             .filter_map(|e| e.file_name().into_string().ok())
             .filter(|n| n.len() >= 16 && n.as_bytes()[8] == b'T')
             .collect(),
-        Err(_) => return std::collections::HashSet::new(),
+        Err(_) => return read,
     };
     gens.sort();
-    for g in gens.iter().rev() {
-        let p = root.join(g).join("topology.json");
-        if let Ok(s) = std::fs::read_to_string(&p) {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&s) {
-                return _tombs_from_value(&v);
+    for (i, g) in gens.iter().rev().enumerate() {
+        match lane_topology_in_generation(&root.join(g), &live, &want) {
+            Ok(v) => {
+                read.tombstones = _tombs_from_value(&v);
+                read.reason = if read.tombstones.is_empty() { LANE_EMPTY } else { LANE_FOUND };
+                read.generation = Some(g.clone());
+                return read;
+            }
+            Err(refusal) => {
+                if i == 0 {
+                    read.reason = refusal;
+                }
+                *read.passed_over.entry(refusal).or_default() += 1;
             }
         }
     }
-    std::collections::HashSet::new()
+    read
 }
 
 /// ★W2/P0-3: topology.json에서 묘비 집합을 읽는다(데몬 기동 시 in-메모리 tombstones seed용).
@@ -3229,7 +3641,7 @@ fn tombstones_from_latest_generation() -> std::collections::HashSet<String> {
 /// 이 데몬 유일)로 한다. topology.json 공유 키였다면 구(pre-WP-3) 바이너리가 topology를
 /// 재작성하는 순간 키가 소실돼(버전 스큐 = 이 시스템의 1급 조건) 삭제 부서가 부활한다 —
 /// 구 바이너리가 절대 건드리지 않는 신규 파일이 다운그레이드 면역의 정공법(단일-writer 마커 원칙).
-fn dept_tombstones_path(socket_path: &std::path::Path) -> std::path::PathBuf {
+pub(crate) fn dept_tombstones_path(socket_path: &std::path::Path) -> std::path::PathBuf {
     crate::state::state_dir(socket_path).join("dept_tombstones.json")
 }
 
@@ -3283,26 +3695,40 @@ pub fn load_dept_tombstones_from_disk(
 }
 
 pub fn load_tombstones_from_disk(socket_path: &std::path::Path) -> std::collections::HashSet<String> {
+    load_tombstones_noting_aside(socket_path).0
+}
+
+/// A4578 S1 D3 (head S1-R2 final, codex B1): the one owner of a malformed topology.json at start - this reader sets it aside
+/// (its tombstone recovery needs that) and returns the name, which Daemon::new hands to the boot step for its notice.
+pub(crate) fn load_tombstones_noting_aside(socket_path: &std::path::Path) -> (std::collections::HashSet<String>, Option<String>) {
     let dir = crate::state::state_dir(socket_path);
     let p = dir.join("topology.json");
+    let recover = |damage: String| {
+        let read = tombstones_from_latest_generation(socket_path);
+        eprintln!(
+            "[cysd] ★P0-3 topology.json 손상{damage} + 세대 스냅샷 tombstones 폴백({}개 복구 · reason={} generation={} passed_over={})",
+            read.tombstones.len(),
+            read.reason,
+            read.generation.as_deref().unwrap_or("-"),
+            json!(read.passed_over)
+        );
+        read.tombstones
+    };
     let s = match std::fs::read_to_string(&p) {
         Ok(s) => s,
-        Err(_) => return std::collections::HashSet::new(), // 부재 = fresh install 정상
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (std::collections::HashSet::new(), None), // 부재 = fresh install 정상
+        // Not UTF-8, or not readable at all: damage too. The file stays here; the boot step sets it aside and names it (A4578 X5b).
+        Err(e) => return (recover(format!("({e})")), None),
     };
     match serde_json::from_str::<serde_json::Value>(&s) {
-        Ok(v) => _tombs_from_value(&v), // valid(구 topology tombstones 키 부재=빈집합·하위호환)
+        Ok(v) => (_tombs_from_value(&v), None), // valid(구 topology tombstones 키 부재=빈집합·하위호환)
         Err(e) => {
             // 손상 — isolate + 세대 스냅샷 폴백(조용한 소실 금지).
             let ts = now_epoch() as u64;
-            let corrupt = dir.join(format!("topology.json.corrupt-{ts}"));
-            let _ = std::fs::rename(&p, &corrupt);
-            let recovered = tombstones_from_latest_generation();
-            eprintln!(
-                "[cysd] ★P0-3 topology.json 손상({e}) — {} isolate + 세대 스냅샷 tombstones 폴백({}개 복구)",
-                corrupt.display(),
-                recovered.len()
-            );
-            recovered
+            let name = format!("topology.json.corrupt-{ts}");
+            let corrupt = dir.join(&name);
+            let aside = std::fs::rename(&p, &corrupt).ok().map(|()| name);
+            (recover(format!("({e}) — {} isolate", corrupt.display())), aside)
         }
     }
 }
@@ -3544,6 +3970,10 @@ pub fn seat_state(sys: &System, s: &crate::state::Surface) -> SeatState {
     if sys.process(sysinfo::Pid::from_u32(s.pid)).is_none() {
         return SeatState::Unknown;
     }
+    #[cfg(unix)]
+    if let Some(slot) = s.claude_slot.get() {
+        return if slot.root_is_provider() { SeatState::Occupied } else { SeatState::Unknown };
+    }
     if collect_descendants(sys, s.pid).is_empty() {
         SeatState::Empty
     } else {
@@ -3594,7 +4024,7 @@ pub fn refresh_seat_cache(daemon: &Arc<Daemon>, sys: &System) {
         // (fail-closed · known_agent_candidates 의 기존 규약과 동일).
         let observed = seat == SeatState::Occupied
             && s.agent_meta.lock().unwrap().is_none()
-            && {
+            && (s.claude_slot.get().is_some_and(|slot| cfg!(unix) && slot.root_is_provider()) || {
                 let cands = candidates.get_or_insert_with(known_agent_candidates);
                 !cands.is_empty() && {
                     // ★argv 승격(U-5): 이 자리의 계약이 명시적으로
@@ -3607,9 +4037,10 @@ pub fn refresh_seat_cache(daemon: &Arc<Daemon>, sys: &System) {
                         .collect();
                     seat_agent_observed(&cmds, cands)
                 }
-            };
+            });
         s.seat_agent_cache.store(observed, Ordering::Relaxed);
     }
+    daemon.seat_looks.fetch_add(1, Ordering::Release); // A7135 C: this look is finished
 }
 
 /// ★SEAT 승계 봉쇄 판정 — 이 좌석의 agent_meta 가 승계를 막아야 하는가.
@@ -3672,6 +4103,7 @@ pub fn slot_agent_alive(s: &crate::state::Surface) -> bool {
     if s.exited.load(Ordering::Relaxed) {
         return false;
     }
+    if cfg!(unix) && s.claude_slot.get().is_some_and(|slot| slot.root_is_provider()) { return true; }
     let has_meta = s.agent_meta.lock().unwrap().is_some();
     has_meta
         && s.agent_seen.load(Ordering::Relaxed)
@@ -4233,7 +4665,7 @@ fn argv_snapshot(pids: &[u32]) -> HashMap<u32, String> {
 /// 쥐지 않은 채 부른다. OS 공통 sysinfo 판독(판독 규칙은 `walk_legacy` 와 같은 표) — cfg 분기 없음.
 /// 검체 이음매는 이 파일이 아니라 `usage::clear_lineage` 에 있다(이 파일의 소스핀은 첫 cfg(test) 속성을
 /// 프로덕션 경계로 쓴다 — 프로덕션 구간에 그 속성을 두면 경계가 당겨져 기존 소스핀이 조용히 약해진다).
-pub(crate) fn caller_lineage(root_pid: u32, caller_pid: u32, agent_bin: &str) -> Option<(usize, bool)> {
+pub(crate) fn caller_lineage(root_pid: u32, caller_pid: u32, agent_bin: &str, script: &str) -> Option<(usize, bool)> {
     if agent_bin.is_empty() {
         return None;
     }
@@ -4246,25 +4678,50 @@ pub(crate) fn caller_lineage(root_pid: u32, caller_pid: u32, agent_bin: &str) ->
     })?;
     let argv = argv_snapshot(&chain);
     let cmds: Vec<Option<String>> = chain.iter().map(|p| argv.get(p).cloned()).collect();
-    Some((agent_depth_in_chain(&cmds, agent_bin)?, hook_origin_in_chain(&cmds, agent_bin)?))
+    Some((agent_depth_in_chain(&cmds, agent_bin)?, hook_origin_in_chain(&cmds, agent_bin, script)?))
+}
+
+/// A5816 row j: the pid of the agent on the caller's chain to the seat root (the seat's top Claude once caller_lineage
+/// proved exactly one agent there) - the process whose working folder the witness keeps. Same table read as caller_lineage.
+pub(crate) fn caller_top_agent_pid(root_pid: u32, caller_pid: u32, agent_bin: &str) -> Option<u32> {
+    let mut sys = System::new();
+    sys.refresh_processes(ProcessesToUpdate::All, true);
+    let chain = ancestor_chain_to_root(caller_pid, root_pid, |cur| {
+        sys.process(Pid::from_u32(cur)).and_then(|p| p.parent()).map(|p| p.as_u32())
+    })?;
+    let argv = argv_snapshot(&chain);
+    chain.into_iter().find(|p| argv.get(p).is_some_and(|c| cmdline_matches_agent_exec(c, agent_bin)))
+}
+
+/// A5816 gap 5: the own profile words of the running Claude `pid`, from its process (claude_launch::own_profile_words). Windows:
+/// not read - the lane's line as before.
+pub(crate) fn own_profile_of(pid: u32) -> Option<Vec<String>> {
+    if cfg!(windows) {
+        return None;
+    }
+    let seen = cys::process_observation::observe(pid).ok()?;
+    let argv: Option<Vec<String>> = seen.invocation.argv.into_iter().map(|a| String::from_utf8(a).ok()).collect();
+    cys::claude_launch::own_profile_words(&argv?)
 }
 
 /// SessionStart 훅 스크립트의 basename — 팩이 등록하는 훅 명령(`sh <팩>/hooks/session-start.sh` · 레인 위임은 같은
 /// 이름으로 exec)과 같은 글자다(pack.rs `hook_command_for(.., "session-start.sh")`).
 pub(crate) const SESSION_START_HOOK_SCRIPT: &str = "session-start.sh";
+/// A5877: the status line's script (pack.rs HOOK table "statusLine") - Claude runs it after every answer.
+pub(crate) const STATUSLINE_SCRIPT: &str = "cys-statusline.sh";
 
 /// 순수: 사슬(발신의 부모 → 루트 순) 중 **첫 에이전트 실행보다 앞**(발신 쪽)에 argv 토큰 basename 이 정확히
 /// `session-start.sh` 인 조상이 있는가. 첫 에이전트가 없으면 false. 앞 구간 argv 가 하나라도 없으면 None(판정 불가 —
 /// 숨은 훅을 배제할 수 없다). 한계(정직 표기): argv 문자열 판정이라 같은 사용자가 훅을 가짜 입력으로 직접 돌리면
 /// 통과한다 — 그 경로의 해악(가득 찬 옛 대화로 재개)은 새 세션 증거(`usage::clear_transcript_fresh`)가 막는다.
-pub(crate) fn hook_origin_in_chain(cmds: &[Option<String>], agent_bin: &str) -> Option<bool> {
+pub(crate) fn hook_origin_in_chain(cmds: &[Option<String>], agent_bin: &str, script: &str) -> Option<bool> {
     for c in cmds {
         let c = c.as_deref()?;
         if cmdline_matches_agent_exec(c, agent_bin) {
             return Some(false);
         }
         if c.split_whitespace()
-            .any(|tok| tok.rsplit(['/', '\\']).next() == Some(SESSION_START_HOOK_SCRIPT))
+            .any(|tok| tok.rsplit(['/', '\\']).next() == Some(script))
         {
             // 훅 뒤(루트 쪽)에 에이전트가 정확히 있는지는 agent_depth_in_chain 이 따로 센다.
             return Some(cmds.iter().any(|x| {
@@ -4273,6 +4730,29 @@ pub(crate) fn hook_origin_in_chain(cmds: &[Option<String>], agent_bin: &str) -> 
         }
     }
     Some(false)
+}
+
+/// A4578 S7 C (HEAD-RULING-S7-DESIGN-697.md): may this caller ask the daemon to stop? Plain: `chain` = the caller's process and its ancestors as far as they
+/// can be read, None = the caller itself cannot; `panes` = the processes of this daemon's seats. Refused below a seat, below any cysd, and unread.
+#[cfg(any(windows, test))]
+pub(crate) fn stop_request_ok(chain: Option<&[u32]>, panes: &[u32], is_cysd: &dyn Fn(u32) -> bool) -> bool {
+    chain.is_some_and(|c| !c.is_empty() && !c.iter().any(|p| panes.contains(p) || is_cysd(*p)))
+}
+
+/// [`stop_request_ok`] on the living processes. A parent that has ended closes the chain: on Windows a child keeps the number of a parent that is gone.
+#[cfg(windows)]
+pub(crate) fn stop_request_allowed(daemon: &Daemon, caller: Option<u32>) -> bool {
+    let mut sys = System::new();
+    sys.refresh_processes(ProcessesToUpdate::All, true);
+    let mut chain = Vec::new();
+    let mut cur = caller;
+    while let Some(p) = cur.and_then(|c| sys.process(Pid::from_u32(c))).filter(|p| chain.len() < 32 && !chain.contains(&p.pid().as_u32())) {
+        chain.push(p.pid().as_u32());
+        cur = p.parent().map(|p| p.as_u32());
+    }
+    let panes: Vec<u32> = daemon.surfaces.lock().unwrap_or_else(|e| e.into_inner()).values().map(|s| s.pid).collect();
+    let cysd = |p: u32| sys.process(Pid::from_u32(p)).is_some_and(|p| p.name().to_string_lossy().trim_end_matches(".exe").eq_ignore_ascii_case("cysd"));
+    stop_request_ok((!chain.is_empty()).then_some(chain.as_slice()), &panes, &cysd)
 }
 
 /// 순수: `caller` 의 조상을 `root` 까지 모은다(caller 제외 · root 포함). 워크 규칙은 `walk_ancestry_with` 와
@@ -5198,6 +5678,15 @@ struct CloseOperation<'a> {
 
 fn close_surface_effect(daemon: &Arc<Daemon>, operation: CloseOperation<'_>, cause: CloseCause) -> Result<(), String> {
     let id = operation.surface.id;
+    if cause == CloseCause::Reap {
+        if let Some(slot) = operation.surface.claude_slot.get() {
+            let scope = slot.scope();
+            let owns_role = daemon.roles.lock().unwrap().get(&scope.role) == Some(&id);
+            if owns_role {
+                crate::claude_slot::fence_automatic_recovery(daemon, Some(scope));
+            }
+        }
+    }
     // ★(0.14.31 · 리뷰 R1 · codex blocking) 만료 큐 처분은 **맵에서 빼기 전에** 한다.
     //   종전에는 제거 뒤에 묘비를 시도했고, 실패분은 분리된 Surface 안에만 남아 다음 스냅샷에서
     //   사라졌다(원장도 없고 항목도 없다 = 조용한 유실). 제거 전이면 그 사이의 persist 도 항목을
@@ -5298,17 +5787,20 @@ fn close_surface_effect(daemon: &Arc<Daemon>, operation: CloseOperation<'_>, cau
     );
     // 미배달 큐 폐기 통지 — queued:true 응답을 받은 발신자의 무음 메시지 유실 차단
     // (★G1(W2-B): payload는 폐기 3발행처 공용 빌더 — 스키마 단일 소유).
-    let dropped: Vec<crate::state::QueueEntry> = drain_active_except_inflight(&surface);
+    let dropped: Vec<crate::state::QueueEntry> = drain_departing_active(&surface);
     if !dropped.is_empty() {
         // ★(0.14.31 · 리뷰 R2 · claude minor) 원장 묘비 먼저(최선 노력 · 배치) — 좌석이 사라지는
         //   경로라 항목을 보존할 자리가 없다. 기록 실패는 `delivery.record_failed` 로 드러난다.
-        record_active_drain(daemon, id, &dropped, "surface_closed");
-        daemon.bus.publish(
-            "queue.dropped",
-            "queue",
-            Some(id),
-            crate::state::queue_dropped_payload("surface_closed", &dropped, None),
-        );
+        if record_active_drain(daemon, id, &dropped, "surface_closed") {
+            daemon.bus.publish(
+                "queue.dropped",
+                "queue",
+                Some(id),
+                crate::state::queue_dropped_payload("surface_closed", &dropped, None),
+            );
+        } else {
+            keep_unsaved_drop(daemon, id, &dropped);
+        }
     }
     // ★(0.14.31 · WP-5 M) 만료 큐는 위(맵 제거 **전**)에서 이미 처분했다. 그 사이에 새로 만료된
     //   항목이 있을 수 있으므로 한 번 더 — 이 시점의 실패분은 보존소로 간다(도달 가능 유지).
@@ -5316,27 +5808,235 @@ fn close_surface_effect(daemon: &Arc<Daemon>, operation: CloseOperation<'_>, cau
     if park_expired_to_restored(daemon, &surface) > 0 {
         daemon.persist_queue_state();
     }
-    // 시간이 걸리는 sysinfo refresh·프로세스 킬은 락 밖에서 수행
-    let mut sys = System::new();
-    sys.refresh_processes(ProcessesToUpdate::All, true);
-    let descendants = collect_descendants_guarded(&sys, surface.pid);
-    for (pid, _) in &descendants {
-        kill_pid(*pid);
+    // A4578 S0 R-S0-2 (plan H1 M4, ADD-1 1.7 M4): an agent pane gets Ctrl-C, then up to 30 s to exit, and only then the
+    // kill below. A plain shell pane keeps the immediate kill. CYS_S0_LEGACY=1 = the v0.15.5 immediate kill everywhere.
+    // The surface already left the map and no lock is held here; a plan with a wait runs on its own thread so the close
+    // reply (surface.close RPC, reap) does not wait 30 s.
+    // An agent pane with nothing left running under it (the agent already exited) needs no grace: the kill at once.
+    let agent_pane = surface.agent_meta.lock().unwrap().is_some();
+    let agent_running = agent_pane && {
+        let mut sys = System::new();
+        sys.refresh_processes(ProcessesToUpdate::All, true);
+        !collect_descendants_guarded(&sys, surface.pid).is_empty()
+    };
+    let plan = stop_plan(agent_running && std::env::var_os("CYS_S0_LEGACY").is_none());
+    let graceful = plan.iter().any(|step| matches!(step, StopStep::Wait(_)));
+    let daemon_for_stop = Arc::clone(daemon);
+    #[cfg(windows)]
+    let fallback_surface = Arc::clone(&surface);
+    let surface_pid = surface.pid;
+    let finish = move || {
+        let daemon = &daemon_for_stop;
+        let mut descendants = Vec::new();
+        for step in &plan {
+            match step {
+                StopStep::CtrlC => stop_send_ctrl_c(&surface),
+                StopStep::Wait(limit) => {
+                    let waited = stop_wait_for_exit(&surface, *limit);
+                    daemon.bus.publish("surface.stop_wait", "surface", Some(id),
+                        json!({"surface_ref": cys::surface_ref(id), "waited_secs": waited.0, "exited": waited.1}));
+                }
+                StopStep::Kill => {
+                    // 시간이 걸리는 sysinfo refresh·프로세스 킬은 락 밖에서 수행
+                    let mut sys = System::new();
+                    sys.refresh_processes(ProcessesToUpdate::All, true);
+                    descendants = collect_descendants_guarded(&sys, surface.pid);
+                    for (pid, _) in &descendants {
+                        kill_pid(*pid);
+                    }
+                    let mut child = surface.child.lock().unwrap();
+                    let _ = child.kill();
+                    // kill 후 reap — 좀비 잔존 차단 (reader 스레드의 try_wait와는 같은 Mutex로 직렬화)
+                    let _ = child.wait();
+                }
+            }
+        }
+        #[cfg(windows)]
+        surface.teardown_console();
+        daemon.bus.publish(
+            "surface.closed",
+            "surface",
+            Some(id),
+            json!({"surface_ref": cys::surface_ref(id), "descendants_killed": descendants.len(), "graceful": graceful}),
+        );
+        persist_topology(daemon);
+    };
+    if graceful {
+        let spawned = std::thread::Builder::new().name(format!("cysd-stop-{id}")).spawn(finish);
+        if let Err(e) = spawned {
+            // No thread: the pane is not left running. The v0.15.5 immediate kill, and the reason in the event.
+            let mut sys = System::new();
+            sys.refresh_processes(ProcessesToUpdate::All, true);
+            let descendants = collect_descendants_guarded(&sys, surface_pid);
+            for (pid, _) in &descendants {
+                kill_pid(*pid);
+            }
+            kill_pid(surface_pid);
+            #[cfg(windows)]
+            fallback_surface.teardown_console();
+            daemon.bus.publish("surface.closed", "surface", Some(id),
+                json!({"surface_ref": cys::surface_ref(id), "descendants_killed": descendants.len(),
+                       "graceful": false, "stop_thread_error": e.to_string()}));
+            persist_topology(daemon);
+        }
+    } else {
+        finish();
     }
-    {
-        let mut child = surface.child.lock().unwrap();
-        let _ = child.kill();
-        // kill 후 reap — 좀비 잔존 차단 (reader 스레드의 try_wait와는 같은 Mutex로 직렬화)
-        let _ = child.wait();
-    }
-    daemon.bus.publish(
-        "surface.closed",
-        "surface",
-        Some(id),
-        json!({"surface_ref": cys::surface_ref(id), "descendants_killed": descendants.len()}),
-    );
-    persist_topology(daemon);
     Ok(())
+}
+
+/// A4578 S0 R-S0-2: one step of a pane stop. [`stop_plan`] gives the order; close_surface_effect runs it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum StopStep {
+    CtrlC,
+    Wait(Duration),
+    Kill,
+}
+
+/// A4578 S0 R-S0-2: how long an agent pane gets after Ctrl-C before the kill (plan H1 M4: "allow 25-30 s").
+pub(crate) const AGENT_STOP_GRACE: Duration = Duration::from_secs(30);
+
+/// A4578 S0 R-S0-2: the stop plan of one pane. An agent pane: Ctrl-C, up to [`AGENT_STOP_GRACE`] to exit, then the
+/// kill. Any other pane: the kill at once, as in v0.15.5.
+pub(crate) fn stop_plan(is_agent_pane: bool) -> Vec<StopStep> {
+    if is_agent_pane {
+        vec![StopStep::CtrlC, StopStep::Wait(AGENT_STOP_GRACE), StopStep::Kill]
+    } else {
+        vec![StopStep::Kill]
+    }
+}
+
+/// A4578 S0: Ctrl-C to the pane, twice 0.3 s apart - an idle Claude Code answers the first with "press Ctrl-C again
+/// to exit" and exits on the second; a busy one stops its turn on the first. Best effort: a full writer drops it and
+/// the wait + kill still follow.
+fn stop_send_ctrl_c(surface: &crate::state::Surface) {
+    ctrl_c_twice(surface, &mut || true);
+}
+
+/// The two keys of [`stop_send_ctrl_c`], each only if `still` holds right before it (0156-WIN5 S3).
+pub(crate) fn ctrl_c_twice(surface: &crate::state::Surface, still: &mut dyn FnMut() -> bool) {
+    for wait in [0, CTRL_C_GAP_MS] {
+        std::thread::sleep(Duration::from_millis(wait));
+        if !still() {
+            return;
+        }
+        send_ctrl_c(surface);
+    }
+}
+
+const CTRL_C_GAP_MS: u64 = 300;
+
+fn send_ctrl_c(surface: &crate::state::Surface) {
+    let _ = surface.write_tx.try_send_input(crate::state::WriteReq::Data(vec![0x03]), None,
+        crate::writer_gate::InputSource::Stop);
+}
+
+/// A4578 A5 P4, before the first Ctrl-C: the pause (never saved, it would freeze the next daemon), both files, then the flag
+/// behind their two write locks: a running save is finished, none starts after it. Limit: a message being typed at this moment
+/// may arrive twice.
+pub(crate) fn freeze_for_stop(daemon: &Arc<Daemon>) {
+    daemon.set_paused(true);
+    persist_topology(daemon);
+    daemon.persist_queue_state();
+    {
+        let _topology = daemon.topology_write.lock().unwrap_or_else(|e| e.into_inner());
+        daemon.stopping.store(true, Ordering::SeqCst);
+        daemon.paused.store(true, Ordering::SeqCst); // Z2: a resume that came during the two saves
+    }
+    drop(daemon.queue_persist_lock.lock().unwrap_or_else(|e| e.into_inner()));
+}
+
+/// The panes of a daemon stop, by index (the tests put a fake clock here); `alive` = ONE look at all panes.
+pub(crate) trait StopOps {
+    fn now_ms(&self) -> u64;
+    fn ctrl_c(&mut self, pane: usize);
+    fn alive(&mut self) -> Vec<bool>;
+    fn kill(&mut self, pane: usize);
+    fn pause(&mut self, ms: u64);
+}
+
+/// Ctrl-C to all panes at once, again 0.3 s later, up to [`AGENT_STOP_GRACE`] to exit, then the kill of what is left.
+pub(crate) fn run_forced_stop(panes: usize, ops: &mut dyn StopOps) {
+    let grace = AGENT_STOP_GRACE.as_millis() as u64;
+    (0..panes).for_each(|i| ops.ctrl_c(i));
+    ops.pause(CTRL_C_GAP_MS);
+    (0..panes).for_each(|i| ops.ctrl_c(i));
+    loop {
+        let (alive, now) = (ops.alive(), ops.now_ms());
+        if !alive.contains(&true) {
+            return;
+        }
+        if now >= grace {
+            return alive.iter().enumerate().filter(|(_, a)| **a).for_each(|(i, _)| ops.kill(i));
+        }
+        ops.pause((grace - now).min(1_000));
+    }
+}
+
+struct LivePanes {
+    panes: Vec<Arc<crate::state::Surface>>,
+    began: Instant,
+    sys: System,
+}
+
+impl StopOps for LivePanes {
+    fn now_ms(&self) -> u64 {
+        self.began.elapsed().as_millis() as u64
+    }
+    fn ctrl_c(&mut self, pane: usize) {
+        send_ctrl_c(&self.panes[pane]);
+    }
+    /// The rule of [`stop_wait_for_exit`]: gone = the pane's child exited, or no process is left under it.
+    fn alive(&mut self) -> Vec<bool> {
+        self.sys.refresh_processes(ProcessesToUpdate::All, true);
+        let exited = |s: &crate::state::Surface| s.child.lock().map(|mut c| matches!(c.try_wait(), Ok(Some(_)))).unwrap_or(false);
+        self.panes.iter().map(|s| !exited(s) && !collect_descendants_guarded(&self.sys, s.pid).is_empty()).collect()
+    }
+    fn kill(&mut self, pane: usize) {
+        for (pid, _) in collect_descendants_guarded(&self.sys, self.panes[pane].pid) {
+            kill_pid(pid);
+        }
+        if let Ok(mut child) = self.panes[pane].child.lock() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+    fn pause(&mut self, ms: u64) {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+}
+
+/// The panes' part of the daemon stop (a paused writer still passes the raw Ctrl-C). Limits; the kill follows in each case:
+/// (a) a pane with 128 waiting writes drops the Ctrl-C;
+/// (b) it waits behind a message that is being typed;
+/// (c) it waits behind a write to a program that does not read its input.
+pub(crate) fn stop_all_panes(daemon: &Arc<Daemon>) {
+    let panes: Vec<_> = daemon.surfaces.lock().unwrap_or_else(|e| e.into_inner()).values()
+        .filter(|s| !s.exited.load(Ordering::Relaxed)).cloned().collect();
+    if !panes.is_empty() && std::env::var_os("CYS_S0_LEGACY").is_none() {
+        run_forced_stop(panes.len(), &mut LivePanes { panes, began: Instant::now(), sys: System::new() });
+    }
+}
+
+/// A4578 S0: wait until the pane's agent is gone - the pane child exited, or no process is left under it - or until
+/// `limit`. Returns (seconds waited, whether it exited). Polls once a second.
+fn stop_wait_for_exit(surface: &crate::state::Surface, limit: Duration) -> (u64, bool) {
+    let started = Instant::now();
+    loop {
+        let child_done = surface.child.lock().map(|mut c| matches!(c.try_wait(), Ok(Some(_)))).unwrap_or(false);
+        let no_kids = {
+            let mut sys = System::new();
+            sys.refresh_processes(ProcessesToUpdate::All, true);
+            collect_descendants_guarded(&sys, surface.pid).is_empty()
+        };
+        if child_done || no_kids {
+            return (started.elapsed().as_secs(), true);
+        }
+        if started.elapsed() >= limit {
+            return (started.elapsed().as_secs(), false);
+        }
+        std::thread::sleep(Duration::from_secs(1).min(limit.saturating_sub(started.elapsed())));
+    }
 }
 
 /// ★B1(0.14.30): 병합 배달분 제거 — 인계에 성공한 id 집합만 큐에서 뺀다(순서 보존·나머지 유지).
@@ -5573,6 +6273,8 @@ impl Drop for TickSettleBudget {
 /// 보류로 접지 않기 위해서다(codex 설계 검토 Q1 — 2초 주기 스피너가 1s 임계를 지나치는 반례).
 /// gemini(agy · Antigravity CLI 2026-09-20 빌드)는 작업 중 상태줄에 `esc to cancel`을 쓴다(바이너리 문자열 스캔 · 체인지로그 "statusline shortcut hints (`? for shortcuts`) and redundant escape hints (`Esc to cancel`)"); 유휴 실측 4장에는 없으며 소문자 대조라 `Esc to cancel`도 잡힌다.
 pub(crate) const PROMPT_BUSY_TOKENS: [&str; 2] = ["esc to interrupt", "esc to cancel"];
+/// 0156-S11: Claude Code's own line under the input box while it waits at a usage limit ("… at <hour> · esc to cancel"): not a running turn.
+const LIMIT_WAIT_LINE: &str = "continuing automatically";
 /// 커서행 기준 위아래로 살피는 행 수.
 const PROMPT_BUSY_ROWS: u16 = 3;
 
@@ -5831,6 +6533,7 @@ pub(crate) fn direct_send_text_gate_kind(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DraftGateDenied {
+    LimitForm,
     PendingInput { bytes: u64 },
     HumanDraft { bytes: u64 },
     ScreenOccupied,
@@ -5854,6 +6557,7 @@ pub(crate) enum DraftGateDenied {
 impl DraftGateDenied {
     pub(crate) fn as_str(&self) -> &'static str {
         match self {
+            Self::LimitForm => "limit_form",
             Self::PendingInput { .. } => "pending_input",
             Self::HumanDraft { .. } => "human_draft",
             Self::ScreenOccupied => "screen_occupied",
@@ -5900,6 +6604,22 @@ pub(crate) fn seat_modal_foreground(s: &Arc<crate::state::Surface>) -> bool {
     };
     let obs = observe_prompt(s, &markers);
     obs_modal_foreground(&obs)
+}
+
+// Both watchdog signals can predate a new foreground job. Require live shell proof too.
+fn limit_form_is_history(s: &crate::state::Surface) -> bool {
+    s.agent_exit_notified.load(Ordering::Relaxed)
+        && SeatState::from_u8(s.seat_cache.load(Ordering::Relaxed)) == SeatState::Empty
+        && surface_shell_foreground(s).is_ok()
+}
+
+/// Authoritative sends skip the ordinary draft gate, never a billing choice.
+pub(crate) fn seat_limit_form(s: &crate::state::Surface) -> bool {
+    if s.agent_meta.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+        return false;
+    }
+    let screen = s.parser.lock().unwrap_or_else(|e| e.into_inner()).screen().contents();
+    cys::readiness::claude_limit_form(&screen).is_some() && !limit_form_is_history(s)
 }
 
 // ═══════════ ★(0.14.42 · 수정 2회차 F1) 제출 CR 보류 — 인계 뒤 뜬 질문·선택 창을 누르지 않는다 ═══════════
@@ -6100,6 +6820,12 @@ pub(crate) fn composer_block_is_machine_body(block: Option<&str>, body_norm: Opt
     end >= gap
 }
 
+/// Row 78: the block is the WHOLE body, from the marker on - [`composer_block_is_machine_body`] with a mark in front of both that
+/// neither can hold, so the first piece can only match at the body's start. Blanks stay ignored, as there.
+fn composer_block_is_whole_machine_body(block: &str, body: &str) -> bool {
+    composer_block_is_machine_body(Some(&format!("\0{block}")), Some(&format!("\0{body}")))
+}
+
 /// ★(F1 → 수정 3회차 FV2-1) 순수 — 지금 CR 을 쓰면 composer 가 아니라 **질문·선택 창**을 누르는가.
 /// `dialog_on_screen` = 등급별 화면 판정(Full: 전경 창 서명 ∨ 커서 선택지 행 · SelectorRowOnly: 커서 선택지 행).
 /// `own_composer` = 커서가 든 입력 블록이 우리 기계 본문([`composer_block_is_machine_body`]) — 그러면 포커스는 composer 다:
@@ -6246,6 +6972,17 @@ pub(crate) fn submit_cr_guard_context(s: &Arc<crate::state::Surface>) -> Option<
     Some(SubmitCrGuardCtx { markers, dialog_at_handoff })
 }
 
+/// Row 78: while a withheld Return stands, are these bytes NOT typing in the box - a key that answers the window on the screen
+/// (the look that withheld the Return), or a terminal's own report (a click into the pane)? They are written, but neither
+/// stamped as typing nor counted: the body's count and the record stay as the withheld Return left them. The look proves
+/// nothing (the window may have closed a moment ago), so the record counts the keys it lets through (`unproven`).
+pub(crate) fn beside_the_box(s: &Arc<crate::state::Surface>, bytes: &[u8]) -> bool {
+    let Some(w) = s.inject_track.withheld() else { return false };
+    std::str::from_utf8(bytes).is_ok_and(cys::mousereport::is_pure_terminal_autoreply)
+        || ((seat_limit_form(s) || submit_cr_guard_context(s).is_some_and(|c| c.dialog_at_handoff))
+            && s.inject_track.update_withheld_if(w.at, |w| w.unproven += 1).is_some())
+}
+
 /// ★(F1) writer 가 제출 CR 을 쓰기 직전 부르는 **보류 탐침** — `true` = 쓰지 않는다(이벤트 `queue.submit_withheld`
 /// 1건을 여기서 발행한다 · 탐침은 CR 1개당 정확히 한 번 불린다). `Weak` 로 잡아 채널의 요청이 좌석·데몬을 살려 두지
 /// 않는다. 데몬·좌석 소멸·관측 패닉은 `false`(= 종전처럼 쓴다 — 실패 방향은 수정 전 동작 · 패닉이 새면 writer 가 죽어
@@ -6280,7 +7017,9 @@ pub(crate) fn submit_cr_withhold_probe_with(
             let (Some(d), Some(s)) = (wd.upgrade(), ws.upgrade()) else {
                 return false;
             };
-            if !observe_submit_cr_hits_dialog(&s, &markers) {
+            // Row 78: a payment form is a window for this Return on every seat, also on one whose agent was not seen yet (there
+            //   the look above is for a numbered choice only). A queue job, `record` = false, keeps its hold.
+            if !observe_submit_cr_hits_dialog(&s, &markers) && !(record && seat_limit_form(&s)) {
                 return false;
             }
             // ★(재개 S91) 보류는 미룸이다 — 입력줄에 남는 기계 본문을 기록해 창이 닫힌 뒤 watchdog 틱이 이 CR 을 한 번 다시
@@ -6384,6 +7123,86 @@ pub(crate) fn resubmit_withheld_submits_at(daemon: &Arc<Daemon>, now: std::time:
     for s in seats {
         let _ = resubmit_withheld_one(daemon, &s, now);
     }
+    note_swallowed_returns(daemon, now);
+}
+
+/// 2.9: a Return this old that the program has not taken is not on its way any more, also on a slow machine (GUESSED, not measured).
+const SWALLOWED_RETURN_SECS: u64 = 15;
+
+/// 2.9 case 5: a machine text and its Return were written, the program did not take the Return, and the text stands in the box:
+/// every queued message waited behind it until a person pressed Enter. Such a Return gets the record of a withheld one, so the next
+/// tick looks a second time and sends it once, with every check of that road. With or without a queue behind it.
+/// The proof is that NOTHING was written after that Return ([`crate::state::InjectTrack::return_was_last`]): an Escape can bring a
+/// taken text back into the box, and a stopped order must not start again. The Return sent here ends the proof itself: once per text.
+/// A text once seen gone from the box was taken: it is never looked at again, also when the program puts it back by itself.
+/// Never a slash command: a late `/clear` would empty the seat. Unix only, like the withheld Return.
+fn note_swallowed_returns(daemon: &Arc<Daemon>, now: std::time::Instant) {
+    let due = |s: &Arc<crate::state::Surface>| {
+        let t = &s.inject_track;
+        t.withheld().is_none()
+            && t.submit_settle_obs(crate::state::settle_mono_ms(), u64::MAX).pending == 0
+            && t.last_body().is_some_and(|b| {
+                let age = b.returned.map_or(0, |(at, _)| now.saturating_duration_since(at).as_secs());
+                age >= SWALLOWED_RETURN_SECS && t.return_was_last(&b) && !b.norm.starts_with('/')
+            })
+    };
+    let seats: Vec<Arc<crate::state::Surface>> = daemon.surfaces.lock().unwrap().values().filter(|s| due(s)).cloned().collect();
+    if !cfg!(unix) || seats.is_empty() || crate::handlers::send_settle_disabled(daemon) {
+        return;
+    }
+    let adapters = load_adapter_defs();
+    for s in seats.iter().filter(|s| submit_guard_scope(s) != SubmitGuardScope::Off) {
+        let Some((body, obs)) = look_after_return(s, &adapters).filter(|(_, obs)| obs.frame_published()) else { continue };
+        if !whole_body_alone(&obs, &body.norm) {
+            if obs.block.is_some() {
+                s.inject_track.body_taken(body.at);
+            }
+        } else if obs.quiet_secs >= queue_quiet_secs() {
+            let new = crate::state::WithheldSubmit::new(now, body.at, None);
+            s.inject_track.note_swallowed(crate::state::WithheldSubmit { swallowed: true, unproven: 1, ..new });
+        }
+    }
+}
+
+/// 2.9: the last machine text and a look at the box - only when no person typed since and no byte is counted or on its way.
+fn look_after_return(
+    s: &Arc<crate::state::Surface>,
+    adapters: &(serde_json::Value, serde_json::Value),
+) -> Option<(crate::state::MachineBody, PromptObs)> {
+    let body = s.inject_track.last_body()?;
+    let view = s.pending_view();
+    let human_after =
+        s.last_human_input.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| t > body.at);
+    if view.count != 0 || view.human_raw != 0 || human_after {
+        return None;
+    }
+    let (markers, _) = surface_prompt_marker(s, adapters)?;
+    Some((body, observe_prompt_block(s, &markers)))
+}
+
+/// The input block is the whole body and nothing stands behind the cursor.
+fn whole_body_alone(obs: &PromptObs, body: &str) -> bool {
+    obs.line.as_ref().is_none_or(|(_, after)| after.trim().is_empty())
+        && composer_block_is_whole_machine_body(obs.block.as_ref().map_or("", |b| b.before_cursor.as_str()), body)
+}
+
+/// Row 78: one line to the seat whose withheld Return will not be sent, by the door of the expiry notice (never answered by
+/// another notice). A sender that is gone, or whose own queue is full, has the event only.
+fn tell_withheld_sender(daemon: &Arc<Daemon>, s: &Arc<crate::state::Surface>, from: Option<u64>, why: &str) {
+    let Some(sender) = from.filter(|f| *f != s.id).and_then(|f| daemon.get_surface(f)) else { return };
+    let seat = cys::surface_ref(s.id);
+    let text = format!("[queue.submit_withheld_dropped] The Return of your last message to {seat} was held back by a window and \
+        will not be sent ({why}). The text may still stand unsent in its input box: look with cys read-screen --surface {seat} \
+        before you send again.");
+    {
+        let mut q = sender.pending_queue.lock().unwrap();
+        if sender.exited.load(Ordering::Relaxed) || q.len() >= 100 {
+            return;
+        }
+        let Some(entry) = daemon.try_next_surface_queue_entry(&sender, text, None, QUEUE_NOTICE_ORIGIN, None) else { return };
+        q.push_back(entry);
+    }
+    daemon.persist_queue_state();
 }
 
 /// [`resubmit_withheld_submits`] 의 좌석 1개 — 반환 = 결과 표지(검체·로그용).
@@ -6413,9 +7232,11 @@ fn resubmit_withheld_one(
                     "from": from.map(cys::surface_ref),
                     "withheld_ms_ago": now.saturating_duration_since(at).as_millis() as u64,
                     "dialog_open_ms": gone.dialog_ms,
+                    "swallowed": gone.swallowed,
                     "note": "보류한 제출 CR 을 다시 쓰지 않는다 — 입력줄의 본문은 그대로 둔다(사람·다음 주입이 처리).",
                 }),
             );
+            tell_withheld_sender(daemon, s, from, why);
         }
         why
     };
@@ -6437,11 +7258,28 @@ fn resubmit_withheld_one(
     if body.at != w.body_at {
         return drop_it("newer_body");
     }
-    let human_bytes = s.pending_input.lock().unwrap_or_else(|e| e.into_inner()).human;
+    let human_bytes = s.pending_view().human_raw; // Ghost g3: settled + in flight (head ruling D1)
     let human_after =
         s.last_human_input.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| t > body.at);
     if human_bytes != 0 || human_after {
         return drop_it("human");
+    }
+    // ★(0.14.52 · S-a C7d · I10) The count is the one the withheld Return's settlement left (its body, byte-exact) at that
+    //   input generation - or 0 for a record whose Return was counted at hand-off (this path's own re-withhold).
+    // Row 78: anything else means the box was changed: told at once, never a silent wait. Asked only while the writer is idle
+    //   (a settlement runs inside its lease) and of the record as it is now: the settlement writes count and expectation.
+    // 2.9: a swallowed Return is sent again only while it is still the last thing written to the seat.
+    let as_left = |w: &crate::state::WithheldSubmit| {
+        let count = s.pending_input_bytes.load(Ordering::Relaxed);
+        w.expect.map_or(count == 0, |(n, gen)| count == n && s.input_gen.load(Ordering::Acquire) == gen)
+            && (!w.swallowed || s.inject_track.return_was_last(&body))
+    };
+    let changed = {
+        let _gate = s.input_gate.lock().unwrap();
+        s.write_tx.gate().pending() == 0 && s.inject_track.withheld().is_some_and(|w| w.at == at && !as_left(&w))
+    };
+    if changed {
+        return drop_it("box_moved");
     }
     if effective_quiescing_since(daemon, s).is_some() {
         // 창을 보지 않은 틱 — 창 시계는 더하지도 0 으로 돌리지도 않고 사슬만 끊는다.
@@ -6457,7 +7295,7 @@ fn resubmit_withheld_one(
     }
     let obs = observe_prompt_block(s, &markers);
     let v = submit_cr_verdict(scope, &obs, Some(body.norm.as_str()));
-    let dialog_open = v.hits || approval_or_gate_pending(daemon, s.id);
+    let dialog_open = v.hits || seat_limit_form(s) || approval_or_gate_pending(daemon, s.id);
     // ★(R3C-1) 창 대기 상한은 창이 **열려 있는** 시간만 잰다 — 닫힌 것을 보면 0(다음 창은 새 창).
     let Some(w) = s.inject_track.update_withheld_if(at, |w| w.observe_dialog(Some(dialog_open), elapsed_ms)) else {
         return "raced";
@@ -6468,13 +7306,10 @@ fn resubmit_withheld_one(
         }
         return "wait_dialog";
     }
-    if !v.own {
-        // 커서가 든 입력 블록이 선두 마커 뒤 빈 줄이면 누가 이미 제출·정리했다 — 기록은 끝났다. 그 밖(작업 출력 중 · 커서가
-        // 딴 데)은 기다린다.
-        if obs.block.as_ref().is_some_and(|b| b.before_cursor.trim().is_empty()) {
-            return drop_it("line_empty");
-        }
-        return "wait_line";
+    // 커서가 든 입력 블록이 선두 마커 뒤 빈 줄이면 누가 이미 제출·정리했다 — 기록은 끝났다. 그 밖(작업 출력 중 · 커서가
+    // 딴 데)은 기다린다.
+    if !v.own && obs.block.as_ref().is_some_and(|b| b.before_cursor.trim().is_empty()) {
+        return drop_it("line_empty");
     }
     // ★(수정 3회차 FV2-1 ②) 입력 블록의 주인이 이 본문이다 — 프롬프트 경계는 그 블록을 **빈 대기 프롬프트로 본 화면**에서
     //   잰다(입력줄 점유의 주인이 바로 이 본문이고, 블록 위 서명은 전경이 아니며, 대체화면의 레이아웃 양성 증거 — 입력 상자
@@ -6489,17 +7324,21 @@ fn resubmit_withheld_one(
     if prompt_gate_verdict(&gate) != PromptGate::Ready {
         return "wait_prompt";
     }
+    // Row 78: the seat waits at its prompt with another text in the box, or after an unproven answer with less or more than the
+    //   whole body - a key typed before the screen showed that the window had closed; no input count knows it.
+    if !v.own || (w.unproven > 0 && !whole_body_alone(&obs, &body.norm)) {
+        return drop_it("box_moved");
+    }
     {
         let _gate = s.input_gate.lock().unwrap();
         // 게이트 안 재확인(원자·leaf 판독뿐) — 관측과 인계 사이에 직접 send·사람 키가 끼었으면 이번 틱은 쓰지 않는다.
-        // ★(0.14.52 · S-a C7d · I10) The count is the one the withheld Return's settlement left (its body, byte-exact) at
-        //   that input generation - or 0 for a record whose Return was counted at hand-off (this path's own re-withhold).
-        let count_ok = match w.expect {
-            Some((count, gen)) => {
-                s.pending_input_bytes.load(Ordering::Relaxed) == count && s.input_gen.load(Ordering::Acquire) == gen
-            }
-            None => s.pending_input_bytes.load(Ordering::Relaxed) == 0,
-        };
+        // Ghost g3: and no plain write is in flight - its bytes would join the line after this check (head ruling D1).
+        // Row 78: and no key was let through since the look above, and no other Return is on its way, so the next one the
+        //   writer settles is this one (`submit_consumed`).
+        let count_ok = s.pending_view().in_flight == 0
+            && as_left(&w)
+            && s.inject_track.withheld().is_some_and(|now| now.unproven == w.unproven)
+            && s.inject_track.submit_settle_obs(crate::state::settle_mono_ms(), u64::MAX).pending == 0;
         if s.inject_track.last_body().map(|b| b.at) != Some(w.body_at)
             || !count_ok
             || !s.inject_track.clear_withheld_if(at)
@@ -6513,8 +7352,11 @@ fn resubmit_withheld_one(
             withhold: Some(probe),
         };
         s.inject_track.submit_handed();
+        // Row 78: given back if the writer refuses it. This hand-off counts the Return (below), so the count must then be 0.
+        s.inject_track.note_resubmitted(Some(crate::state::WithheldSubmit { expect: None, ..w }));
         if s.write_tx.try_send(req).is_err() {
             s.inject_track.submit_hand_failed();
+            s.inject_track.note_resubmitted(None);
             s.inject_track.note_withheld(w); // 인계 실패 — 기록을 되살려 다음 틱이 다시 본다
             return "write_failed";
         }
@@ -6528,7 +7370,12 @@ fn resubmit_withheld_one(
             "surface_ref": cys::surface_ref(s.id),
             "from": from.map(cys::surface_ref),
             "withheld_ms_ago": now.saturating_duration_since(at).as_millis() as u64,
-            "note": "창이 닫히고 입력줄이 보류한 기계 본문 그대로라 그 제출 CR 을 다시 썼다(쓰기 직전 창이 다시 뜨면 또 보류).",
+            "swallowed": w.swallowed,
+            "note": if w.swallowed {
+                "The program did not take the Return of this machine text: the text still stood whole in the input box and nothing was written since. One more Return was handed to the writer; there is no third."
+            } else {
+                "창이 닫히고 입력줄이 보류한 기계 본문 그대로라 그 제출 CR 을 writer 에 다시 넘겼다 — 썼다는 뜻은 아니다(쓰기 직전 창·결제 양식이 뜨면 쓰지 않고 다시 보류한다)."
+            },
         }),
     );
     "resubmitted"
@@ -7040,7 +7887,7 @@ pub(crate) fn effective_quiescing_since(daemon: &Arc<Daemon>, s: &crate::state::
         .map(|st| st.updated_at)?;
     let owner = *s.quiesce_owner.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((pid, at, _)) = owner {
-        if at == since && !crate::state::pid_alive(pid) && release_quiescing(daemon, s, "owner_exited") {
+        if at == since && !crate::state::pid_alive(pid) && release_quiescing_observed(daemon, s, "owner_exited", owner) {
             return None;
         }
     }
@@ -7065,9 +7912,20 @@ pub(crate) fn quiescing_since_and_age(daemon: &Arc<Daemon>, s: &crate::state::Su
 /// ★(0.14.42 · R2NC-F3 · R3SH-4) quiescing 해제(아직 quiescing 일 때만 — 그 사이 자기보고가 있었으면 불간섭 · `surface.quiesce
 /// off` 와 같은 전이). 해제했으면 true 와 `surface.quiescing{quiescing:false, reason}` 1건. 소유자 기록은 언제나 지운다.
 pub(crate) fn release_quiescing(daemon: &Arc<Daemon>, s: &crate::state::Surface, reason: &str) -> bool {
-    let owner = s.quiesce_owner.lock().unwrap_or_else(|e| e.into_inner()).take();
+    release_quiescing_observed(daemon,s,reason,None)
+}
+
+fn release_quiescing_observed(daemon:&Arc<Daemon>,s:&crate::state::Surface,reason:&str,expected:Option<(u32,f64,f64)>)->bool {
+    let emergency=s.clear_floor.active(crate::usage::ctx_guard_now(daemon));
+    // Keep the ordinary orphan path's original lock order and owner semantics.
+    let mut owner=if emergency {None} else {s.quiesce_owner.lock().unwrap_or_else(|e| e.into_inner()).take()};
     let released = {
         let mut cur = s.agent_status.lock().unwrap_or_else(|e| e.into_inner());
+        if emergency {
+            let mut holder=s.quiesce_owner.lock().unwrap_or_else(|e|e.into_inner());
+            if expected.is_some() && *holder!=expected {return false;}
+            owner=holder.take();
+        }
         match cur.as_mut() {
             Some(st) if st.state == "quiescing" => {
                 st.state = "working".into();
@@ -7088,10 +7946,10 @@ pub(crate) fn release_quiescing(daemon: &Arc<Daemon>, s: &crate::state::Surface,
         // ★(0.14.42 · clear 가드 v3) 데몬이 푼 것도 사이클 표지의 끝이다(소유자 사망·에이전트 재기동) — 가드는 수준을 다시 잰다.
         //   결과는 모른다(clear 전에 죽었을 수도 · 뒤에 죽었을 수도 — `Outcome::Unknown` · feed 는 clear 를 단정하지 않는다).
         //   agent_status 락은 위에서 놓았다(가드 락은 말단) · 발행은 가드 락 밖.
-        let out = s.ctx_loop_guard.lock().unwrap_or_else(|e| e.into_inner()).cycle_off(
-            crate::usage::clear_guard::Outcome::Unknown,
+        let out = s.ctx_loop_guard.lock().unwrap_or_else(|e| e.into_inner()).orphan_off(
             crate::usage::ctx_guard_now(daemon),
             daemon.paused.load(Ordering::Relaxed),
+            owner.map(|(_,at,_)|at.to_bits()),
         );
         crate::handlers::publish_ctx_guard(daemon, s, out, "cycle-marker", None);
     }
@@ -7347,8 +8205,9 @@ pub(crate) fn draft_machine_owned(s: &crate::state::Surface, screen_before: Opti
     {
         return Some(MachineDraft::OwnPaste);
     }
-    let human = s.pending_input.lock().unwrap_or_else(|e| e.into_inner()).human;
-    if human != 0 {
+    // Ghost g3: settled + in flight (head ruling D1). A plain write in flight is not yet attributed: not proven machine-owned.
+    let view = s.pending_view();
+    if view.human_raw != 0 || view.in_flight != 0 {
         return None;
     }
     if let Some(owner) = s.pending_input_owner() {
@@ -7616,8 +8475,8 @@ fn draft_gate_with(
     kind: DirectSendKind,
     cycle_clear: bool,
 ) -> Option<DraftGateDenied> {
-    let pending = s.pending_input_bytes.load(Ordering::Relaxed);
-    let human_pending = s.pending_input.lock().unwrap_or_else(|e| e.into_inner()).human.min(pending);
+    // Ghost g3: settled + in flight (head ruling D1).
+    let crate::state::PendingView { count: pending, human: human_pending, .. } = s.pending_view();
     if let Some(why) = draft_gate_verdict(kind, pending, human_pending, None, false, false) {
         return Some(why);
     }
@@ -7630,6 +8489,11 @@ fn draft_gate_with(
     let adapters = load_adapter_defs();
     let marker_def = surface_prompt_marker(s, &adapters);
     let obs = marker_def.as_ref().map(|(marker, _)| observe_prompt(s, marker));
+    if obs.as_ref().is_some_and(|o| cys::readiness::claude_limit_form(&o.screen).is_some())
+        && !limit_form_is_history(s)
+    {
+        return Some(DraftGateDenied::LimitForm);
+    }
     let line = obs.as_ref().and_then(|obs| {
         obs.line.as_ref().map(|(before, after)| PromptLine {
             before_cursor: before,
@@ -7722,6 +8586,88 @@ impl CycleAdmitted {
     }
 }
 
+/// Match only a configured reset in a legacy machine clear-first request.
+pub(crate) fn floor_reset_command(s:&crate::state::Surface,text:&str,pid:Option<u32>)->bool {
+    if pid.is_some() && s.cycle_claim.lock().unwrap_or_else(|e|e.into_inner()).as_ref().is_some_and(|c|c.pid==pid) {
+        // A cycle holder can also paste its resume; only classify the reset command.
+        if matches!(text.trim(),"/clear"|"/new"|"/compact") {return true;}
+    }
+    let Some(agent)=s.agent_meta.lock().unwrap_or_else(|e|e.into_inner()).as_ref().map(|a|a.0.clone()) else{return false;};
+    let (disk,embed)=load_adapter_defs();
+    disk[&agent]["clear_cmd"].as_str().or_else(||embed[&agent]["clear_cmd"].as_str()).is_some_and(|cmd|cmd==text.trim())
+}
+
+/// Additional checks for an emergency first byte after the storage wait. The
+/// fallback legacy request did not carry a CLI snapshot, so bind the daemon's
+/// current frame and the same composer/receiver criteria at handoff.
+pub(crate) fn emergency_cycle_guard(
+    daemon: &Arc<Daemon>,
+    seat: &Arc<crate::state::Surface>,
+    fence: Option<(u64, u64, CycleAdmitted)>,
+) -> Arc<crate::state::InjectGuard> {
+    let (out, input, admitted) = fence.unwrap_or_else(|| {
+        (
+            seat.output_gen.load(Ordering::Acquire),
+            seat.input_gen.load(Ordering::Acquire),
+            CycleAdmitted::Idle,
+        )
+    });
+    let adapters = load_adapter_defs();
+    let (markers, placeholder) = surface_prompt_marker(seat, &adapters)
+        .map(|(m, p)| (Some(m), p))
+        .unwrap_or_default();
+    let measurable = markers.is_some() || fence.is_some();
+    let probe = cycle_clear_probe(seat, markers, placeholder, input, admitted);
+    let epoch = seat.agent_epoch.load(Ordering::Acquire);
+    let (d, s) = (Arc::downgrade(daemon), Arc::downgrade(seat));
+    Arc::new(crate::state::InjectGuard::new(
+        Some(out),
+        seat.output_gen.clone(),
+        false,
+        Some(Arc::new(move || {
+            let Some((d, s)) = d.upgrade().zip(s.upgrade()) else {
+                return true;
+            };
+            if !measurable
+                || !d
+                    .get_surface(s.id)
+                    .is_some_and(|current| Arc::ptr_eq(&current, &s))
+                || d.paused.load(Ordering::Acquire)
+                || s.exited.load(Ordering::Acquire)
+                || s.agent_epoch.load(Ordering::Acquire) != epoch
+                || approval_or_gate_pending(&d, s.id)
+                || s.claude_slot
+                    .get()
+                    .is_some_and(|slot| !slot.allows_delivery())
+            {
+                return true;
+            }
+            #[cfg(unix)]
+            if s.receiver_proof
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none()
+                && !foreground_is_agent(
+                    s.foreground_pgid_now(),
+                    s.agent_fg_pgid.load(Ordering::Acquire),
+                )
+            {
+                return true;
+            }
+            #[cfg(windows)]
+            if s.receiver_proof
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none()
+                && !s.agent_seen.load(Ordering::Acquire)
+            {
+                return true;
+            }
+            probe() || s.agent_proof().admit().is_err()
+        })),
+    ))
+}
+
 /// ★(0.14.56 · P1 D5 · design r2 §6) The writer-side guard of a D4-valid cycle clear: `expect_gen` = the output generation of the
 /// CLI's composer observation (a moved generation aborts before the probe runs, `InjectGuard::claim_for_write`), the approval /
 /// first-run-gate fact at this decision, and [`cycle_clear_probe`]. Adapter markers are resolved here, so the writer thread does
@@ -7771,7 +8717,7 @@ fn cycle_clear_probe(
             #[cfg(test)]
             let s = crate::agent_queue_tests::WinDiagSurface::new(&s);
             if s.input_gen.load(Ordering::Acquire) != expect_input_gen
-                || s.pending_input.lock().unwrap_or_else(|e| e.into_inner()).human != 0
+                || s.pending_view().human_raw != 0 // Ghost g3: settled + in flight (head ruling D1)
                 || s.inject_track.busy_within(std::time::Duration::from_millis(OWN_PASTE_SETTLE_MS))
             {
                 return true;
@@ -7808,6 +8754,9 @@ pub(crate) struct PendingInputState {
     pub count: u64,
     /// 그중 **사람 경로**(surface.send_text human=true ∧ !machine_origin · GUI term.onData)로 들어온 바이트.
     pub human: u64,
+    /// The current count consists solely of measured Codex navigation events.
+    /// Other input and other input generations cannot inherit this proof.
+    pub codex_navigation: Option<CodexNavigationProof>,
     /// 괄호붙여넣기 봉투 안(ESC[200~ 뒤 · ESC[201~ 전).
     pub in_paste: bool,
     /// OPEN 을 본 시각(미종결 봉투 해제 TTL 의 기준).
@@ -7834,6 +8783,29 @@ pub(crate) struct PendingInputState {
     /// 틱은 이 표식이 서 있는 좌석의 지금 전경 그룹이 면제 당시 그룹이 아닌 것을 커널에 물어 보면 계수를 1 로 되돌린다(감산이 아니라 가산 정정 · [`esc_recount_due`]).
     /// 원자 미러는 `Surface::esc_exempt_pgid`(unix · 진실은 이 필드).
     pub esc_exempt_pgid: i32,
+    /// Ghost g5: transient step output - this chunk carried a human Return that was KEPT as line content (turn-source seat).
+    /// `Surface::apply_pending_input` records the Return generation from it and stores the state with it lowered.
+    pub kept_human_return: bool,
+    /// A5838: transient step output - this chunk carried a human Return outside a paste, on any seat and any OS. Lowered like
+    /// the field above; `Surface::apply_pending_input` hands it to the receipts.
+    pub person_return: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CodexNavigationProof {
+    pub input_gen: u64,
+    pub agent_epoch: u64,
+    pub conversation_epoch: u64,
+}
+
+impl CodexNavigationProof {
+    pub(crate) fn current(s: &crate::state::Surface) -> Self {
+        Self {
+            input_gen: s.input_gen.load(Ordering::Acquire),
+            agent_epoch: s.agent_epoch.load(Ordering::Acquire),
+            conversation_epoch: s.conversation_epoch.load(Ordering::Acquire),
+        }
+    }
 }
 
 /// ★(0.14.43 · R1F-IN ⓐ) [`PendingInputState::esc_exempt_pgid`] 의 **임시 값** — 스텝 함수가 "이번 청크에서 사람의 단독 Esc 를 V3 로 면제했다"고 알리는 표지다(전경 그룹 번호는 호출자가 채운다).
@@ -8030,12 +9002,64 @@ pub(crate) fn pending_input_step(
 
 /// [`pending_input_step`] 의 **본체** — 계수 모델을 명시한다(검체는 OS·env 와 무관하게 모델을 못박는다).
 /// 규칙 설명은 [`pending_input_step`] 의 머리 주석이 정본이다.
+///
+/// This form treats every recognised terminal reply as correlated (pure rule pins). The product path
+/// (`Surface::apply_pending_input`) uses [`pending_input_step_correlated`] with the pane's query record.
 pub(crate) fn pending_input_step_model(
     prev: &PendingInputState,
     chunk: &[u8],
     origin: InputOrigin,
     now: std::time::Instant,
     model: PendingInputModel,
+) -> PendingInputState {
+    pending_input_step_correlated(prev, chunk, origin, now, model, false, &mut |_| true)
+}
+
+/// Ghost FIX2 (head ruling 6bd32dfb127109e3): can `bytes`, written to a line outside any paste envelope, leave one open - an
+/// opening without its close, or a marker cut at the end - when they settle? The input step itself decides (one parser), from
+/// an empty line. A complete write (plain text, or a body fenced whole) cannot; nor can a pure terminal reply.
+pub(crate) fn write_can_leave_paste_open(bytes: &[u8]) -> bool {
+    let st = pending_input_step_correlated(
+        &PendingInputState::default(),
+        bytes,
+        InputOrigin::Machine,
+        std::time::Instant::now(),
+        PendingInputModel::V2,
+        false,
+        &mut |_| false,
+    );
+    st.in_paste || !st.tail.is_empty()
+}
+
+#[cfg(test)]
+mod ghost_fix2_paste_open_tests {
+    use super::write_can_leave_paste_open as opens;
+
+    /// The paste states a write can leave behind, through the input step's own parser.
+    #[test]
+    fn ghost_fix2_only_an_unclosed_or_cut_envelope_can_stay_open() {
+        for complete in ["", "echo ghost", "a\rb\n", "\x1b[200~echo ghost\x1b[201~", "x\x1b[200~a\nb\x1b[201~\r", "\x1b[O", "\x1b[201~", "ab\x1b"] {
+            assert!(!opens(complete.as_bytes()), "{complete:?} cannot leave an envelope open");
+        }
+        for open in ["\x1b[200~", "x\x1b[200~y", "\x1b[200~a\x1b[201~\x1b[200~b", "ab\x1b[20", "ab\x1b[201", "\x1b[200~a\x1b"] {
+            assert!(opens(open.as_bytes()), "{open:?} can leave an envelope open or a marker half-read");
+        }
+    }
+}
+
+/// [`pending_input_step_model`] with the Ghost g2 correlation: a reply-shaped segment outside a paste envelope is exempt only
+/// if `admit_reply` (the pane's `TerminalQueryLedger`: a query its program printed, or a reporting mode it holds on) admits
+/// it; otherwise the segment is ordinary input and counts. The same spelling typed by a person on a pane that asked nothing
+/// is not a terminal reply (design rev1 prevention row). Ghost g5: `keep_human_return` = the seat has a turn source
+/// ([`turn_source_seat`]) - a human Return is then line content, not a reset (see the reset branch).
+pub(crate) fn pending_input_step_correlated(
+    prev: &PendingInputState,
+    chunk: &[u8],
+    origin: InputOrigin,
+    now: std::time::Instant,
+    model: PendingInputModel,
+    keep_human_return: bool,
+    admit_reply: &mut dyn FnMut(&str) -> bool,
 ) -> PendingInputState {
     const OPEN: &[u8] = b"\x1b[200~";
     const CLOSE: &[u8] = b"\x1b[201~";
@@ -8102,8 +9126,7 @@ pub(crate) fn pending_input_step_model(
             }
             let seg = &buf[start..i];
             if std::str::from_utf8(seg)
-                .map(cys::mousereport::is_pure_terminal_autoreply)
-                .unwrap_or(false)
+                .is_ok_and(|t| cys::mousereport::is_pure_terminal_autoreply(t) && admit_reply(t))
             {
                 continue;
             }
@@ -8132,11 +9155,21 @@ pub(crate) fn pending_input_step_model(
             // carried 가드는 현재 봉투 밖 하한 2 아래에서는 도달 불가다(tail 의 끝은 ESC 가 아님).
             // 하한을 1로 되돌리거나 봉투 안 이월이 밖으로 새면 활성된다 —
             // `v2_carried_escape_then_cr_is_submit_not_meta_enter` 가 상태를 직접 만들어 고정한다.
+            let is_return = |pos: usize, byte: u8| {
+                byte == b'\n' || (byte == b'\r' && !(pos > 0 && seg[pos - 1] == 0x1b && start + pos - 1 >= carried))
+            };
+            // Ghost g5 (head ruling D2 (b) + amend): on a seat with a turn source a human Return is not proof of a submit (a
+            //   multiline editor keeps it as text). It stays line content and keeps human provenance; only a consumed turn of the
+            //   seat's pinned session retires the line (`retire_human_input_by_turn`), else the stale reset (quiet + empty
+            //   composer). Cancel keys (^U, ^C) still reset. Machine Returns and other seats keep the reset (residue C-GHOST-1).
+            let keep_return = keep_human_return && is_human;
+            st.person_return |= is_human && seg.iter().enumerate().any(|(pos, &byte)| is_return(pos, byte));
             let reset = seg.iter().enumerate().rposition(|(pos, &byte)| {
-                matches!(byte, b'\n' | 0x15 | 0x03)
-                    || (byte == b'\r'
-                        && !(pos > 0 && seg[pos - 1] == 0x1b && start + pos - 1 >= carried))
+                matches!(byte, 0x15 | 0x03) || (!keep_return && is_return(pos, byte))
             });
+            if keep_return && seg.iter().enumerate().skip(reset.map_or(0, |p| p + 1)).any(|(pos, &byte)| is_return(pos, byte)) {
+                st.kept_human_return = true;
+            }
             if let Some(pos) = reset {
                 st.count = (seg.len() - pos - 1) as u64;
                 st.human = if is_human { st.count } else { 0 };
@@ -8345,6 +9378,12 @@ fn observe_prompt(s: &Arc<crate::state::Surface>, markers: &[String]) -> PromptO
     observe_prompt_ext(s, markers, false)
 }
 
+pub(crate) fn observe_claude_startup(surface: &Arc<crate::state::Surface>) -> PromptObs {
+    let (_, embedded) = load_adapter_defs();
+    let markers = merged_prompt_marker(&serde_json::Value::Null, &embedded, "claude").unwrap_or_default();
+    observe_prompt(surface, &markers)
+}
+
 /// ★(0.14.42 · 수정 3회차 FV2-1) [`observe_prompt`] + 커서가 든 입력 블록([`PromptObs::block`]) — 같은 파서 락 한 번(같은
 /// 프레임). Used by submit withholding/resubmission and the slash-only complete-region admission.
 /// Ordinary queue messages retain the cheaper observation without block construction.
@@ -8419,7 +9458,14 @@ fn observe_prompt_ext(s: &Arc<crate::state::Surface>, markers: &[String], want_b
         .unwrap_or(false);
     let lo = cr.saturating_sub(PROMPT_BUSY_ROWS);
     let hi = (cr + PROMPT_BUSY_ROWS).min(rows.saturating_sub(1));
-    let near = screen.contents_between(lo, 0, hi, cols).to_lowercase();
+    let text = |from, to| screen.contents_between(from, 0, to, cols).to_lowercase();
+    let below = text(cr, hi);
+    // S11: only the waiting line's own "esc to cancel", on its own row under the box, is taken out; any other busy word still counts.
+    let own = below.split_once(LIMIT_WAIT_LINE).map(|(rule, rest)| {
+        let (row, more) = rest.split_once('\n').unwrap_or((rest, ""));
+        format!("{rule}{}\n{more}", row.replacen(PROMPT_BUSY_TOKENS[1], "", 1))
+    });
+    let near = text(lo, cr) + &own.unwrap_or(below);
     let busy_near_cursor = PROMPT_BUSY_TOKENS.iter().any(|t| near.contains(t));
     let block = if want_block {
         let rows_text: Vec<String> = screen.rows(0, cols).collect();
@@ -8487,6 +9533,7 @@ pub(crate) struct PromptGateInput {
     pub(crate) modal_foreground: bool,
     pub(crate) selector_row: bool,
     pub(crate) busy_near_cursor: bool,
+    pub(crate) limit_wait: bool,
     pub(crate) layout_ok: bool,
     pub(crate) quiet_for: u64,
     pub(crate) quiet: u64,
@@ -8505,8 +9552,18 @@ pub(crate) enum PromptGate {
 }
 
 pub(crate) const BLOCKED_APPROVAL: &str = "approval_pending(승인·관문 대기)";
+pub(crate) const BLOCKED_FIRST_ANSWER: &str = "first_answer_pending(started fresh: old conversation not found)";
+/// A4578 S1 1d: the longest the queue of a fresh-started seat waits for its first answer (a seat that never reports
+/// status must not hold its queue for ever). S1-R1 R12 (head H6): 180 s.
+pub(crate) const FIRST_ANSWER_WAIT_MAX_SECS: u64 = 180;
+/// A4578 S1-R1 R12: a fresh-started Claude seat's queue waits for its first answer, at most FIRST_ANSWER_WAIT_MAX_SECS. The tick
+/// and the one shared hand-off (`deliver_head_locked`) both ask this, so a forced hand-off waits too.
+pub(crate) fn first_answer_hold(since: u64, now: u64) -> bool {
+    since != 0 && now.saturating_sub(since) < FIRST_ANSWER_WAIT_MAX_SECS
+}
 pub(crate) const BLOCKED_MODAL: &str = "modal_pending(모달·선택기 전경)";
 pub(crate) const BLOCKED_BUSY: &str = "busy(출력 중)";
+pub(crate) const BLOCKED_LIMIT_WAIT: &str = "limit_wait(the seat waits at its usage limit; only a clean /exit passes)";
 pub(crate) const BLOCKED_INPUT_PENDING: &str = "input_pending(입력줄에 미제출 입력)";
 pub(crate) const BLOCKED_PROMPT_UNKNOWN: &str = "prompt_unknown(프롬프트 경계 관측 불능)";
 pub(crate) const BLOCKED_PROMPT_NOT_READY: &str = "prompt_not_ready(프롬프트 경계 미도달)";
@@ -8527,6 +9584,7 @@ pub(crate) const BLOCKED_SETTLE_BUDGET: &str =
 pub(crate) const BLOCKED_RECEIVER_HELD: &str = "receiver_held(쓰기 전 수신자 증명·기록 실패 — 1·2·4·8·30초 간격 재시도)";
 // Private: legacy code-less UI payloads have no writer_active prefix; current payloads carry remedy_code=wait.
 const BLOCKED_WRITER_ACTIVE: &str = "writer_active(쓰기 중이거나 대기 중인 쓰기가 있음 — writer 유휴 시 재시도)";
+const BLOCKED_CLAUDE_SLOT: &str = "claude_slot_held";
 /// ★(0.14.52 · S-a) An agent write stopped mid-request: never retyped, the composer is not erased;
 /// automatic delivery to this seat waits for that request's reconciliation (design 4.6 / S4-1).
 pub(crate) const BLOCKED_PARTIAL_WRITE: &str = "partial_write(요청 도중 멈춘 에이전트 쓰기 — 다시 치지 않고 보류 · 정리 대기)";
@@ -8551,6 +9609,7 @@ pub(crate) fn prompt_gate_verdict(i: &PromptGateInput) -> PromptGate {
     if !i.alt_screen {
         // 종전 4축(핀 불변) — approval 축은 위 ①에서 이미 걸렀다.
         return match prompt_boundary_verdict(i.marker_seen, i.input, false, false) {
+            PromptBoundary::Ready if i.limit_wait => PromptGate::Blocked(BLOCKED_LIMIT_WAIT),
             PromptBoundary::Ready => PromptGate::Ready,
             PromptBoundary::NotReady => PromptGate::Blocked(match i.input {
                 InputLine::Occupied => BLOCKED_INPUT_PENDING,
@@ -8580,7 +9639,14 @@ pub(crate) fn prompt_gate_verdict(i: &PromptGateInput) -> PromptGate {
     if i.quiet_for < i.quiet {
         return PromptGate::Blocked(BLOCKED_BUSY);
     }
+    if i.limit_wait { return PromptGate::Blocked(BLOCKED_LIMIT_WAIT); }
     PromptGate::Ready
+}
+
+/// 0156-S11: the verdict for the entry that would go now (`None` = the first). At its limit a seat takes a clean /exit and nothing else.
+fn queue_gate_verdict(s: &Arc<crate::state::Surface>, input: &PromptGateInput, entry_id: Option<&str>) -> PromptGate {
+    let exit = s.pending_queue.lock().unwrap().iter().find(|e| entry_id.map_or(true, |id| e.id == id)).is_some_and(|e| e.text == "/exit");
+    match prompt_gate_verdict(input) { PromptGate::Blocked(BLOCKED_LIMIT_WAIT) if exit => PromptGate::Ready, verdict => verdict }
 }
 
 /// 승인·관문 대기 — 관문 feed(`pending_gate_items`) ∨ 승인 feed(`Daemon::pending_daemon_approvals`).
@@ -8713,7 +9779,7 @@ fn prompt_gate_input_with_approval(
     obs: &PromptObs,
     approval_pending: bool,
 ) -> PromptGateInput {
-    let pending = s.pending_input_bytes.load(Ordering::Relaxed);
+    let pending = s.pending_view().count; // Ghost g3: settled + in flight (head ruling D1)
     // ★(0.14.56 · P1 R-1 · design r3 §3) On a measured seat `input` and `layout_ok` take the D1 verdict of THIS observation;
     //   elsewhere both keep the pin expressions. The pending count still wins first.
     let verdict = d1_governs(s).then(|| composer_verdict(obs, placeholder));
@@ -8757,6 +9823,7 @@ fn prompt_gate_input_with_approval(
         modal_foreground: cys::readiness::modal_foreground(&obs.screen, Some(marker)).is_some(),
         selector_row: obs.selector_row,
         busy_near_cursor: obs.busy_near_cursor,
+        limit_wait: obs.screen.rsplit(marker).next().is_some_and(|under| under.to_lowercase().contains(LIMIT_WAIT_LINE)),
         // ★(0.14.31 · 리뷰 R1(R6회차) · claude 적대) **엄격판**이다(관대판 아님). vt100 화면은 후행
         //   개행이 잘려 마커 행이 마지막이면 꼬리가 **항상 비고**, 관대판은 그때 무조건 참이라
         //   `prompt_gate_verdict` ⑤가 약속한 "레이아웃 양성 증거" 가 사실상 부재했다(빈 `❯ ` 한 장이
@@ -8872,6 +9939,8 @@ pub(crate) struct QueueBlockDiag {
     /// ★(codex 2차 검토 #4) 이 좌석은 다시 그리기 요청 **대상이 아니다** — 프롬프트 표지를 모르는 좌석(맨 셸·마커 미선언 어댑터 — 큐 틱의 마커 없는 경로는 nudge 를 부르지 않는다)
     /// 또는 전경이 에이전트가 아닌 대체 화면. 처방은 이 좌석에 요청을 약속하지 않는다.
     pub(crate) nudge_ineligible: bool,
+    /// 2.9: the visible text is our own last machine text and nothing else, its Return already counted ([`look_after_return`]).
+    pub(crate) machine_text: bool,
 }
 
 /// ★(0.14.45 · F3) 화면 동기 진단 묶음 — [`QueueBlockDiag`] 의 `cursor_row`·`marker_row`·`cursor_lead_cp`.
@@ -9175,6 +10244,10 @@ pub(crate) fn observe_composer_export(s: &Arc<crate::state::Surface>) -> serde_j
     let input_gen = s.input_gen.load(Ordering::Acquire);
     let pending_bytes = s.pending_input_bytes.load(Ordering::Relaxed);
     let human_bytes = s.pending_input.lock().unwrap_or_else(|e| e.into_inner()).human;
+    // Ghost owner reset (design rev1, recovery row 2): the frame the owner confirms carries its incarnation and geometry, read
+    // BEFORE the observation, so a later resize moves `geometry_gen` and the reset refuses the shown frame.
+    let geometry_gen = s.resize_gate.lock().unwrap_or_else(|e| e.into_inner()).gen;
+    let (rows, cols) = crate::repaint::current_size_for_resize(s);
     let obs = observe_prompt_ext(s, &markers, false);
     composer_export_observed(s);
     let owner = draft_machine_owned(s, obs.line.as_ref().map(|(before, _)| before.as_str()));
@@ -9210,6 +10283,10 @@ pub(crate) fn observe_composer_export(s: &Arc<crate::state::Surface>) -> serde_j
             "output_gen": consistent.then_some(obs.output_gen),
             "pending_bytes": pending_bytes,
             "human_bytes": human_bytes,
+            "created_at": s.created_at,
+            "rows": rows,
+            "cols": cols,
+            "geometry_gen": geometry_gen,
         },
     })
 }
@@ -9263,6 +10340,7 @@ pub(crate) fn input_line_visibility_for(
     }
     match composer_reads_empty(s, obs, placeholder) {
         Some(reading) => (reading.map(|empty| !empty), pin.1),
+        None if codex_placeholder_with_no_input(s, obs, placeholder) => (Some(false), pin.1),
         None => pin,
     }
 }
@@ -9394,6 +10472,9 @@ pub(crate) fn queue_block_diag_with(
         rows_too_small,
         repaint_unresolved,
         nudge_ineligible,
+        machine_text: pending == 0
+            && draft_visible == Some(true)
+            && look_after_return(s, &defs()).is_some_and(|(body, obs)| obs.frame_published() && whole_body_alone(&obs, &body.norm)),
     }
 }
 
@@ -9468,8 +10549,10 @@ pub(crate) const REMEDY_EMPTY_SEAT_COUNT_CLAUSE: &str = " — 다시 띄우기 �
 pub(crate) use cys::GHOST_CTRL_U_SUFFIX;
 
 /// 막힘 사유 → `wait`(일시 보류 · 스스로 풀린다) 접두 목록. `queue_paused` 는 좌석 pause 가 **이미 만료된** 경우(진단 시점 `paused=false`)다.
-const REMEDY_WAIT_PREFIXES: [&str; 7] = [
+const REMEDY_WAIT_PREFIXES: [&str; 9] = [
     "busy",
+    "limit_wait",           // S11: ends with the limit
+    "first_answer_pending", // A4578 S1 1d: released by the seat's first answer, or after FIRST_ANSWER_WAIT_MAX_SECS
     "delivery_interval",
     "settle",
     "quiescing",
@@ -9580,9 +10663,9 @@ pub(crate) fn paused_queue_remedy(
 /// |---|---|---|
 /// | 1 | `kill_switch` | `paused`(오너 문장) |
 /// | 2 | `paused`(좌석 pause 만) | `paused`(좌석 문장) |
-/// | 3 | 입력줄 ∧ c == 0 ∧ dv == Some(true) | `human_draft` |
-/// | 4 | 입력줄 ∧ c == 0 | `wait` |
-/// | 5 | 입력줄 ∧ dv == Some(true) ∧ h == 0 | `machine_residue` |
+/// | 3 | 입력줄 ∧ c == 0 ∧ dv == Some(true) ∧ not `machine_text` | `human_draft` |
+/// | 4 | 입력줄 ∧ c == 0 ∧ not `machine_text` | `wait` |
+/// | 5 | 입력줄 ∧ dv == Some(true) ∧ h == 0 (2.9: also c == 0 with `machine_text`: its Return was swallowed) | `machine_residue` |
 /// | 6 | 입력줄 ∧ dv == Some(true) ∧ h > 0 | `human_draft` |
 /// | 7 | 입력줄 ∧ dv == Some(false) ∧ ga == Some(true) | `after_cursor_text` |
 /// | 8 | 입력줄 ∧ dv == Some(false) | `phantom_count` |
@@ -9612,9 +10695,9 @@ pub(crate) fn queue_remedy(blocked_by: &str, d: &QueueBlockDiag) -> (&'static st
     };
     let (code, body): (&'static str, String) = if let Some(body) = pause_remedy_body(d.kill_switch, d.paused) {
         ("paused", body.into())
-    } else if input_line && d.pending_input_bytes == 0 && d.draft_visible == Some(true) {
+    } else if input_line && d.pending_input_bytes == 0 && d.draft_visible == Some(true) && !d.machine_text {
         ("human_draft", REMEDY_BODY_HUMAN_DRAFT.into())
-    } else if input_line && d.pending_input_bytes == 0 {
+    } else if input_line && d.pending_input_bytes == 0 && !d.machine_text {
         ("wait", "입력줄 계수는 이미 0 이다 — 다음 틱에 다시 판정된다(스스로 풀린다)".into())
     } else if input_line && d.draft_visible == Some(true) && d.pending_input_human_bytes == 0 {
         (
@@ -9697,6 +10780,8 @@ pub(crate) fn queue_remedy(blocked_by: &str, d: &QueueBlockDiag) -> (&'static st
         ("wait", "쓰기 전 수신자 증명·기록이 실패했다 — 한 바이트도 쓰지 않았고 항목은 큐에 있다 · 1·2·4·8·30초 간격으로 스스로 다시 시도한다".into())
     } else if blocked_by.starts_with("writer_active") {
         ("wait", "좌석이 쓰는 중이거나 대기 중인 쓰기가 있다 — writer가 비면 다시 배달한다 · 오래 지속되면 writer.claim_escalated로 알린다".into())
+    } else if blocked_by == BLOCKED_CLAUDE_SLOT {
+        ("wait", "Claude slot delivery is held until the matching launch is verified. The queue keeps its original expiry.".into())
     } else if blocked_by.starts_with("partial_write") {
         // ★(0.14.52 · S-a) calm for the owner: reconciliation belongs to the lane master (design 4.6), not to an owner key.
         ("wait", "에이전트 쓰기가 요청 도중 멈췄다 — 데몬은 입력줄을 지우지도 더 치지도 않는다 · 그 요청이 정리될 때까지 이 좌석의 자동 배달을 보류한다(항목·W-id 보존 · 정리는 그 레인의 master 몫)".into())
@@ -9802,7 +10887,7 @@ fn queue_blocked_sig(seats: &[BlockedSeat], daemon_paused: bool, restored_entrie
 /// 사유 파일의 한 행(본문·미리보기는 싣지 않는다 — 사유·수치·id 만).
 fn queue_blocked_row(r: &BlockedSeat, d: &QueueBlockDiag) -> Value {
     let (code, _) = queue_remedy(&r.blocked_by, d);
-    json!({
+    let mut row = json!({
         "surface_id": r.s.id,
         "surface_ref": cys::surface_ref(r.s.id),
         "role": r.s.role.lock().unwrap_or_else(|e| e.into_inner()).clone(),
@@ -9819,7 +10904,11 @@ fn queue_blocked_row(r: &BlockedSeat, d: &QueueBlockDiag) -> Value {
         "input_model": d.input_model,
         "remedy_code": code,
         "screen_diag": screen_diag_json(d),
-    })
+    });
+    if let Some(reason) = crate::codex_channel::off_for(&r.s, &r.head.id) {
+        row["codex_channel"] = json!(reason);
+    }
+    row
 }
 
 /// ★(0.14.43 · RQFIX2 m-6) 사유 파일 본문에 **사후 분석할 정보가 있는가**(순수) — `.prev` 회전 판정용. 정보 없음 = `surfaces` 가 **빈 배열** ∧ `restored_entries` 가 0 또는 없음 ∧
@@ -10145,7 +11234,7 @@ fn queue_digest_max_chars() -> usize {
 /// WP17: lexical classification only; preserve the original body, including whitespace and
 /// subsequent lines. A command word is ASCII letter + ASCII alphanumeric / '_' / '-', then
 /// Unicode whitespace or end. Paths such as /tmp/file are not command words; /tmp alone is.
-fn queued_slash_command(text: &str) -> bool {
+pub(crate) fn queued_slash_command(text: &str) -> bool {
     let Some(rest) = text.trim_start().strip_prefix('/') else { return false };
     let mut chars = rest.chars();
     if !chars.next().is_some_and(|c| c.is_ascii_alphabetic()) { return false; }
@@ -10237,6 +11326,53 @@ pub(crate) fn render_queue_digest(from: Option<&str>, texts: &[String]) -> Strin
         out.push_str(&format!("[{}/{}] {}\n", i + 1, texts.len(), t));
     }
     out
+}
+
+pub(crate) fn codex_handover_body(
+    daemon: &Daemon, q: &std::collections::VecDeque<crate::state::QueueEntry>,
+) -> (Vec<String>, String) {
+    let prefix = queue_digest_prefix(q.iter().map(|e| e.text.as_str()));
+    let from = q.front().and_then(|e| e.from.as_deref());
+    let froms: Vec<_> = q.iter().take(prefix).map(|e| e.from.clone()).collect();
+    let origins: Vec<_> = q.iter().take(prefix).map(merge_origin_key).collect();
+    let lengths: Vec<_> = q.iter().take(prefix).map(|e| e.text.chars().count()).collect();
+    let now = now_epoch();
+    let ttl = crate::state::queue_ttl_default_secs();
+    let (ids, parts): (Vec<_>, Vec<_>) = plan_queue_merge(
+        &froms, &origins, &lengths, queue_digest_max_items(), queue_digest_max_chars(),
+    ).into_iter().filter_map(|i| q.get(i))
+        .filter(|e| !crate::state::queue_entry_expired(e, now, ttl))
+        .filter(|e| !crate::codex_channel::persisted_id(daemon, &e.id))
+        .map(|e| (e.id.clone(), e.text.clone())).unzip();
+    (ids, cys::paste_fence::sanitize_owned(render_queue_digest(from, &parts)))
+}
+
+pub(crate) fn codex_handover_quiet(s: &crate::state::Surface) -> bool {
+    !s.last_human_input.lock().unwrap_or_else(|e| e.into_inner())
+        .is_some_and(|t| t.elapsed().as_secs() < queue_human_quiet_secs())
+}
+
+pub(crate) fn codex_handover_eligible(
+    daemon: &Arc<Daemon>, s: &Arc<crate::state::Surface>, epoch: u64,
+) -> bool {
+    use crate::codex_channel::candidate_reason as eligible_reason;
+    #[cfg(windows)]
+    if s.write_tx.gate().agent_fenced() { return false; }
+    if s.exited.load(Ordering::Acquire)
+        || daemon.paused.load(Ordering::Acquire)
+        || !daemon.get_surface(s.id).is_some_and(|current| Arc::ptr_eq(&current, s))
+        || s.agent_epoch.load(Ordering::Acquire) != epoch
+        || !codex_handover_quiet(s)
+        || s.queue_paused_until.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| t > Instant::now())
+        || quiesce_hold_active(quiescing_since_and_age(daemon, s).map(|(_, age)| age), queue_quiesce_hold_secs())
+    {
+        return false;
+    }
+    let defs = load_adapter_defs();
+    let Some((markers, placeholder)) = surface_prompt_marker(s, &defs) else { return false };
+    let obs = observe_prompt(s, &markers);
+    matches!(prompt_gate_verdict(&prompt_gate_input(daemon, s, &obs.marker, placeholder.as_deref(), &obs)),
+        PromptGate::Blocked(reason) if eligible_reason(reason))
 }
 
 /// ★G1(W2-D): 배달 성과 — deliver_head_locked 의 반환값. queue.deliver RPC(W2-E)가
@@ -10633,7 +11769,9 @@ fn d9_claim_probe(s: &Arc<crate::state::Surface>, claim: Arc<D9Claim>, inner: cr
             if s.inject_track.wrote() != wrote {
                 moved.push("wrote");
             }
-            if s.input_gen.load(Ordering::Acquire) != input_gen {
+            // Ghost g3 (head ruling D1): input admitted since the hand-off and still in flight is input received - it is
+            //   charged when written, behind this job, so the generation alone no longer shows it at the claim.
+            if s.input_gen.load(Ordering::Acquire) != input_gen || s.pending_view().in_flight != 0 {
                 moved.push("input_gen");
             }
             if *s.last_human_input.lock().unwrap_or_else(|e| e.into_inner()) != human_at {
@@ -10920,11 +12058,14 @@ fn settle_queue_write(
         T::WrittenSubmitted { .. } => {
             let mut remaining = d.remaining;
             if let Some(s) = &s {
+                let written: Vec<Value>;
                 {
                     let mut q = s.pending_queue.lock().unwrap();
                     let _gate = s.input_gate.lock().unwrap();
                     let mut slot = s.inject_reservation.lock().unwrap_or_else(|e| e.into_inner());
                     if !inflight_owner_matches(slot.as_ref(), stamp.reservation_guard.as_ref()) { return; }
+                    written = q.iter().filter(|e| d.merged_ids.contains(&e.id))
+                        .map(|e| crate::receipts::draft(&e.receipt, &e.text, &e.id)).collect();
                     // ★G1(W2-A)+B1: pop 판정은 방금 인계한 항목의 **id 집합** — 동일 텍스트 중복 항목 오삼킴 차단.
                     pop_delivered_ids(&mut q, &d.merged_ids);
                     remaining = q.len();
@@ -10937,7 +12078,9 @@ fn settle_queue_write(
                     }
                     *slot = None;
                 }
+                written.into_iter().for_each(|draft| crate::receipts::delivered(daemon, s, draft));
                 s.queue_completion_pending.store(true, Ordering::Release);
+                s.clear_floor.queue_delivered(&d.merged_ids, now_epoch());
             }
             // ★(0.14.52 · S-a C7a) A delivered item is no longer held (the file is rewritten only when it held something).
             let unheld = {
@@ -11145,6 +12288,7 @@ fn hold_partial_write(
             entry_ids: d.merged_ids.clone(),
             body_offset: envelope.body_offset,
             held_at,
+            handover: None,
         };
         for id in &d.merged_ids {
             w.insert(id.clone(), rec.clone());
@@ -11173,6 +12317,7 @@ fn publish_write_held(
         crate::state::QueueHoldKind::Refused => "refused",
         crate::state::QueueHoldKind::PartialExact => "partial_exact",
         crate::state::QueueHoldKind::PartialUnknown => "partial_unknown",
+        crate::state::QueueHoldKind::Handover => "handover",
     };
     daemon.bus.publish(
         "queue.write_held",
@@ -11218,6 +12363,7 @@ pub(crate) fn queue_write_hold_block_at(
         let mut h = s.queue_hold.lock().unwrap();
         let hold = h.as_mut()?;
         match hold.kind {
+            K::Handover => Some(crate::codex_channel::IN_FLIGHT),
             K::Refused => hold.next_retry.filter(|t| now < *t).map(|_| BLOCKED_RECEIVER_HELD),
             // A resumed run of this request is in the writer: its terminal settles the hold (no notice, no release).
             K::PartialExact | K::PartialUnknown if hold.resuming => Some(BLOCKED_PARTIAL_WRITE),
@@ -11446,7 +12592,7 @@ pub(crate) fn reconciliation_rows(daemon: &Arc<Daemon>, filter_sid: Option<u64>)
         let kind = match h.kind {
             K::PartialExact => "partial_exact",
             K::PartialUnknown => "partial_unknown",
-            K::Refused => continue,
+            K::Refused | K::Handover => continue,
         };
         listed.insert(h.request_id.clone());
         if filter_sid.is_some_and(|f| f != s.id) {
@@ -11535,7 +12681,7 @@ fn queue_write_admission_held(s: &crate::state::Surface, now: std::time::Instant
     s.queue_hold.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|hold| {
         match hold.kind {
             crate::state::QueueHoldKind::Refused => hold.next_retry.is_some_and(|due| now < due),
-            crate::state::QueueHoldKind::PartialExact | crate::state::QueueHoldKind::PartialUnknown => true,
+            crate::state::QueueHoldKind::PartialExact | crate::state::QueueHoldKind::PartialUnknown | crate::state::QueueHoldKind::Handover => true,
         }
     })
 }
@@ -11550,9 +12696,14 @@ fn adopt_persisted_write_hold(daemon: &Arc<Daemon>, s: &Arc<crate::state::Surfac
     if s.queue_hold.lock().unwrap().is_some() {
         return;
     }
-    let head = s.pending_queue.lock().unwrap().front().map(|e| e.id.clone());
-    let Some(head) = head else { return };
-    let Some(h) = daemon.write_holds.lock().unwrap_or_else(|e| e.into_inner()).get(&head).cloned() else { return };
+    let h = {
+        let q = s.pending_queue.lock().unwrap();
+        let holds = daemon.write_holds.lock().unwrap_or_else(|e| e.into_inner());
+        q.front().and_then(|head| holds.get(&head.id))
+            .filter(|hold| hold.kind != "handover")
+            .cloned()
+    };
+    let Some(h) = h else { return };
     let reason = format!("daemon_restart:{}", h.reason);
     let envelope = crate::agent_write::Envelope { body_offset: h.body_offset, ..Default::default() };
     {
@@ -11607,6 +12758,12 @@ fn release_partial_write_hold(
     reason: &str,
     held_secs: u64,
 ) {
+    // A6935 item 2: saved first; unwritten = the hold stays and the next tick tries again.
+    let held: Vec<crate::state::QueueEntry> =
+        s.pending_queue.lock().unwrap().iter().filter(|e| entry_ids.contains(&e.id)).cloned().collect();
+    if !crate::delivery::record_queue_tombstones(daemon, s.id, &held, "partial_write_released", now_epoch()) {
+        return;
+    }
     let removed: Vec<crate::state::QueueEntry> = {
         let mut q = s.pending_queue.lock().unwrap();
         let _gate = s.input_gate.lock().unwrap();
@@ -11624,12 +12781,12 @@ fn release_partial_write_hold(
         }
     }
     daemon.persist_write_holds();
-    crate::delivery::record_queue_tombstones(daemon, s.id, &removed, "partial_write_released", now_epoch());
     daemon.persist_queue_state();
     let kind = match kind {
         crate::state::QueueHoldKind::PartialExact => "partial_exact",
         crate::state::QueueHoldKind::PartialUnknown => "partial_unknown",
         crate::state::QueueHoldKind::Refused => "refused",
+        crate::state::QueueHoldKind::Handover => "handover",
     };
     daemon.bus.publish(
         "queue.write_released",
@@ -11688,19 +12845,18 @@ fn slash_known_occupied_region(obs: &PromptObs) -> bool {
     let Some(prefix) = block.as_empty_prompt.strip_suffix(block.below.as_str()) else { return false };
     let mut above = prefix.trim_end_matches('\n').lines().rev();
     above.next(); // the cursor-anchored marker row
-    let border = |line: &str| {
-        line.chars().all(|c| c.is_whitespace() || ('\u{2500}'..='\u{259f}').contains(&c))
-            && line.split_whitespace().any(|run| run.chars().count() >= cys::readiness::PROMPT_TRAILER_RULE_MIN_RUN)
-    };
+    use cys::readiness::{claude_composer_borders, is_rule_line};
+    // LONGTITLE-2: a top border with a title in it is known by the width of the closing one (the shared rule)
+    let Some(closing) = block.below.lines().find(|l| is_rule_line(l)) else { return false };
     let mut occupied = false;
     let mut opening = false;
     for line in above {
-        if border(line) { opening = true; break; }
+        if is_rule_line(line) || claude_composer_borders(line, closing) { opening = true; break; }
         occupied |= !line.trim().is_empty();
     }
     if !opening { return false; }
     for line in block.below.lines() {
-        if border(line) { return occupied; }
+        if is_rule_line(line) { return occupied; }
         occupied |= !line.trim().is_empty();
     }
     false // no observed closing boundary: unknown, not positively occupied
@@ -11715,6 +12871,7 @@ fn slash_command_admission(
     s: &Arc<crate::state::Surface>,
     marker: Option<&[String]>,
     placeholder: Option<&str>,
+    clean_exit: bool,
 ) -> Result<&'static str, &'static str> {
     let Some(markers) = marker else {
         return match no_marker_gate(daemon, s) {
@@ -11724,7 +12881,8 @@ fn slash_command_admission(
     };
     let obs = observe_prompt_block(s, markers);
     let input = prompt_gate_input(daemon, s, &obs.marker, placeholder, &obs);
-    if let PromptGate::Blocked(why) = prompt_gate_verdict(&input) { return Err(why); }
+    // S11: at a limit only the text that is written now may pass, and only if it is exactly "/exit" (codex: the look before can be out of date).
+    if let PromptGate::Blocked(why) = prompt_gate_verdict(&input) { if why != BLOCKED_LIMIT_WAIT || !clean_exit { return Err(why); } }
     if slash_known_occupied_region(&obs) { return Err(BLOCKED_INPUT_PENDING); }
     // A fresh full-region proof is stronger than a zero pending counter. Failure to recognise
     // the region is not proof of a draft: use the approved ordinary-message fallback instead.
@@ -11804,8 +12962,17 @@ pub(crate) fn deliver_head_locked(
             { crate::agent_queue_tests::win_diag(s, "queue.reservation_or_write_hold", (expect_output_gen, recheck.map(|r| r.gen_at_verdict))); }
             break 'tx None;
         }
+        // A4578 S1-R1 R12: a fresh-started Claude seat waits for its first answer - here, at the one hand-off, the tick and a
+        //   forced delivery are held alike (the entry stays queued).
+        if first_answer_hold(s.await_first_answer.load(Ordering::Relaxed), now as u64) {
+            d9_nonwriter_hold(s, ClaimProducer::Queue);
+            if let Some(reason) = hold_reason.as_deref_mut() {
+                *reason = Some(BLOCKED_FIRST_ANSWER);
+            }
+            break 'tx None;
+        }
         if let Some(want) = expect_pending {
-            if s.pending_input_bytes.load(Ordering::Relaxed) != want {
+            if s.pending_view().count != want { // Ghost g3: settled + in flight, as the verdict read it (head ruling D1)
                 d9_nonwriter_hold(s, ClaimProducer::Queue);
             #[cfg(test)]
             { crate::agent_queue_tests::win_diag(s, "queue.pending_changed", (expect_output_gen, recheck.map(|r| r.gen_at_verdict))); }
@@ -11876,6 +13043,20 @@ pub(crate) fn deliver_head_locked(
             { crate::agent_queue_tests::win_diag(s, "queue.expired", (expect_output_gen, recheck.map(|r| r.gen_at_verdict))); }
             break 'tx None;
         }
+        let mut slot_grant = match crate::claude_slot::delivery::admit_queued_write(
+            s.claude_slot.get(),
+            entry.claude_slot.as_ref(),
+            now as u64,
+        ) {
+            Ok(grant) => grant,
+            Err(()) => {
+                if let Some(reason) = hold_reason.as_deref_mut() {
+                    *reason = Some(BLOCKED_CLAUDE_SLOT);
+                }
+                mark_queue_blocked(s, BLOCKED_CLAUDE_SLOT);
+                break 'tx None;
+            }
+        };
         // Old daemons persisted bare Return entries. In D9 scope they can never
         // acquire a body or reach the writer, including through force-deliver.
         if d9_claim.is_some() {
@@ -11893,7 +13074,7 @@ pub(crate) fn deliver_head_locked(
         let slash_admission = if slash_command {
             match slash_command_admission(daemon, s,
                 recheck.and_then(|r| r.marker.as_deref()),
-                recheck.and_then(|r| r.placeholder.as_deref())) {
+                recheck.and_then(|r| r.placeholder.as_deref()), entry.text == "/exit") {
                 Ok(reason) => Some(reason),
                 Err(why) => { mark_queue_blocked(s, why); #[cfg(test)]
             { crate::agent_queue_tests::win_diag(s, "queue.slash_preledger", (expect_output_gen, recheck.map(|r| r.gen_at_verdict))); }
@@ -11909,7 +13090,13 @@ pub(crate) fn deliver_head_locked(
         }
         let merge_on = !forced && expect_head_id.is_none();
         let mut picked: Vec<usize> = if merge_on && q.len() > 1 {
-            let prefix = queue_digest_prefix(q.iter().map(|e| e.text.as_str()));
+            let same_scope = q.iter().take_while(|candidate| {
+                crate::claude_slot::delivery::QueueStamp::compatible(
+                    entry.claude_slot.as_ref(),
+                    candidate.claude_slot.as_ref(),
+                )
+            });
+            let prefix = queue_digest_prefix(same_scope.map(|e| e.text.as_str()));
             let froms: Vec<Option<String>> = q.iter().take(prefix).map(|e| e.from.clone()).collect();
             let origins: Vec<String> = q.iter().take(prefix).map(merge_origin_key).collect();
             let chars: Vec<usize> = q.iter().take(prefix).map(|e| e.text.chars().count()).collect();
@@ -11931,13 +13118,25 @@ pub(crate) fn deliver_head_locked(
                     .is_some_and(|e| !crate::state::queue_entry_expired(e, now, default_ttl))
         });
         let merged: Vec<crate::state::QueueEntry> =
-            picked.iter().filter_map(|&i| q.get(i).cloned()).collect();
+            picked.iter().filter_map(|&i| q.get(i))
+                .filter(|e| !crate::codex_channel::persisted_id(daemon, &e.id)).cloned().collect();
+        if merged.first().is_none_or(|e| e.id != entry.id) {
+            #[cfg(all(test, windows))]
+            if s.push4.is_some() { crate::conpty_exit::measure::site("queue.missing-merged-head"); }
+            break 'tx None;
+        }
+        if let Some(grant) = &mut slot_grant {
+            for stamp in merged.iter().filter_map(|part| part.claude_slot.as_ref()) {
+                grant.constrain_deadline(stamp);
+            }
+        }
         let texts: Vec<String> = merged.iter().map(|e| e.text.clone()).collect();
         // ★(0.14.42 · 설계 C D3) 원장 선기록 **앞**에서 살균 — 원장·Inject·`Delivered.body` 가 같은 값이다.
         //   머리의 발신 라벨(클라이언트 자기신고 from)까지 덮는다. 병합 판정(항목 수·글자 수)은 위에서 원문으로
         //   끝났다(무변경). `digest_parts[].sha256` 은 원문 항목 sha 그대로(유실 대조 축). O(n) — 아래 sha256 과
         //   같은 차수라 pending_queue·input_gate 락 보유 시간의 차수가 바뀌지 않는다. 표지 없는 본문은 복사 0.
         let body = cys::paste_fence::sanitize_owned(render_queue_digest(entry.from.as_deref(), &texts));
+        let clean_exit = body == "/exit";
         let merged_ids: Vec<String> = merged.iter().map(|e| e.id.clone()).collect();
         // ★B1(0.14.30): 큐 배달만 아는 사실을 원장에 동봉한다 — 원장 한 파일로 전수 지연을
         //   계산할 수 있어야 한다(queue-starvation-case.md §4-ⓓ: enqueue 시각 부재 때문에
@@ -12009,7 +13208,7 @@ pub(crate) fn deliver_head_locked(
         if slash_command {
             if let Err(why) = slash_command_admission(daemon, s,
                 recheck.and_then(|r| r.marker.as_deref()),
-                recheck.and_then(|r| r.placeholder.as_deref())) {
+                recheck.and_then(|r| r.placeholder.as_deref()), clean_exit) {
                 mark_queue_blocked(s, why);
                 #[cfg(test)]
             { crate::agent_queue_tests::win_diag(s, "queue.slash_postledger", (expect_output_gen, recheck.map(|r| r.gen_at_verdict))); }
@@ -12059,12 +13258,11 @@ pub(crate) fn deliver_head_locked(
             let ws = Arc::downgrade(s);
             let marker = recheck.and_then(|r| r.marker.clone());
             let placeholder = recheck.and_then(|r| r.placeholder.clone());
-            let ordinary = safety_probe;
             let probe: crate::state::SafetyProbe = Arc::new(move || {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    if ordinary() { return true; }
                     let (Some(d), Some(s)) = (wd.upgrade(), ws.upgrade()) else { return true };
-                    slash_command_admission(&d, &s, marker.as_deref(), placeholder.as_deref()).is_err()
+                    // S11: the admission asks the ordinary probe's questions (approval, gate, markerless seat) itself, all but the pause.
+                    queue_injection_paused(&d, &s) || slash_command_admission(&d, &s, marker.as_deref(), placeholder.as_deref(), clean_exit).is_err()
                 })).unwrap_or(true)
             });
             probe
@@ -12143,6 +13341,10 @@ pub(crate) fn deliver_head_locked(
             }),
             None => s.agent_proof(),
         };
+        let proof = match slot_grant {
+            Some(grant) => grant.wrap(proof),
+            None => proof,
+        };
         let mut stamp = HandoffStamp::of(s, request.clone(), proof, guard.clone());
         stamp.claim = d9_claim.clone();
         // ★(0.14.56 · P1 D9 pre-CR · D3-BOUND r2 §1.2) the claim baseline = S0, adjusted by the queue's ONE own mark between S0
@@ -12182,6 +13384,11 @@ pub(crate) fn deliver_head_locked(
             #[cfg(test)]
             { crate::agent_queue_tests::win_diag(s, "queue.writer_busy_or_channel_send", (expect_output_gen, recheck.map(|r| r.gen_at_verdict))); }
             break 'tx None;
+        }
+        #[cfg(all(test, windows))]
+        if s.push4.is_some() {
+            crate::conpty_exit::measure::writer(&s.write_tx.gate(), "admitted");
+            crate::conpty_exit::measure::site("queue.admitted");
         }
         inflight = Some(f);
         handed = Some(handle);
@@ -12531,6 +13738,9 @@ fn enforce_restored_expired_cap(daemon: &Arc<Daemon>, now: f64, budget: &mut usi
         let mut by_sid: HashMap<Option<u64>, Vec<(f64, usize)>> = HashMap::new();
         for (i, it) in rx.iter().enumerate() {
             let e = crate::state::queue_entry_from_row(it);
+            if crate::codex_channel::persisted_id(daemon, &e.id) {
+                continue;
+            }
             by_sid.entry(it.get("surface_id").and_then(|v| v.as_u64())).or_default()
                 .push((e.order_at(), i));
         }
@@ -12588,6 +13798,8 @@ fn enforce_restored_expired_global_cap(daemon: &Arc<Daemon>, now: f64, budget: &
         let mut keys: Vec<(bool, f64, usize)> = rx
             .iter()
             .enumerate()
+            .filter(|(_, row)| !row["id"].as_str().is_some_and(|id|
+                crate::codex_channel::persisted_id(daemon, id)))
             .map(|(i, it)| {
                 let active = it
                     .get("role")
@@ -12735,7 +13947,7 @@ fn park_active_into(
     s: &Arc<crate::state::Surface>,
     role: &str,
 ) -> Vec<crate::state::QueueEntry> {
-    let taken = drain_active_except_inflight(s);
+    let taken = drain_departing_active(s);
     let role_opt = Some(role.to_string());
     for e in &taken {
         if rq.iter().any(|it| it.get("id").and_then(|v| v.as_str()) == Some(e.id.as_str())) {
@@ -12772,8 +13984,16 @@ fn publish_parked(
 pub(crate) fn drain_active_except_inflight(
     s: &Arc<crate::state::Surface>,
 ) -> Vec<crate::state::QueueEntry> {
+    drain_active(s, false)
+}
+
+pub(crate) fn drain_departing_active(s: &Arc<crate::state::Surface>) -> Vec<crate::state::QueueEntry> {
+    drain_active(s, true)
+}
+
+fn drain_active(s: &crate::state::Surface, departing: bool) -> Vec<crate::state::QueueEntry> {
     let mut q = s.pending_queue.lock().unwrap();
-    let keep = s.cancel_inject_reservation();
+    let keep = keep_in_hand(s, departing);
     let mut out: Vec<crate::state::QueueEntry> = Vec::new();
     q.retain(|e| {
         if keep.iter().any(|k| k == &e.id) {
@@ -12786,14 +14006,45 @@ pub(crate) fn drain_active_except_inflight(
     out
 }
 
+/// The entries a disposal leaves: those being handed over. Call with the queue locked.
+fn keep_in_hand(s: &crate::state::Surface, departing: bool) -> Vec<String> {
+    let channel_members = s.queue_hold.lock().unwrap().as_ref()
+        .filter(|h| h.kind == crate::state::QueueHoldKind::Handover)
+        .map(|h| h.entry_ids.clone());
+    if let Some(members) = channel_members {
+        if departing {
+            // A winning pre-launch abort hands rollback to the channel
+            // owner. The departing queue must not dispose of its batch.
+            s.cancel_inject_reservation();
+        }
+        members
+    } else {
+        s.cancel_inject_reservation()
+    }
+}
+
+/// A6935 item 2 (codex rv-213730): `queue.clear`. The queue stays locked from choosing to removing, so delivery, a closing
+/// seat and the snapshot wait, and each finds a message either still queued or with its text on disk. None = the text
+/// could not be saved and nothing was removed. The record path takes alert_route
+/// (wake_news::lost), the ledger lock and the event bus only; nothing takes the queue while it holds one of them.
+pub(crate) fn clear_active_saved(daemon: &Arc<Daemon>, s: &Arc<crate::state::Surface>) -> Option<Vec<crate::state::QueueEntry>> {
+    let mut q = s.pending_queue.lock().unwrap();
+    let keep = keep_in_hand(s, false);
+    let chosen: Vec<crate::state::QueueEntry> = q.iter().filter(|e| !keep.iter().any(|k| k == &e.id)).cloned().collect();
+    if !chosen.is_empty() && !record_active_drain(daemon, s.id, &chosen, "cleared") {
+        return None;
+    }
+    q.retain(|e| keep.iter().any(|k| k == &e.id));
+    Some(chosen)
+}
+
 /// ★(0.14.31 · 리뷰 R2 · claude minor) **활성 큐 drain 의 원장 묘비.** 좌석 종료(`surface_closed`)·
 /// 자력 종료(`process_exited`)·운영자 `queue.clear`(`cleared`)는 종전에 버스 이벤트만 내고 원장에는
 /// 한 줄도 남기지 않았다 — 유실량이 가장 큰 경로가 정작 "원장 없는 삭제는 하지 않는다"는 새 불변
 /// 밖에 있었고, 수용 기준 §9 의 'sha 전수 유실 0' 대조가 그 구간에서 불가능했다.
 ///
-/// 만료 경로와 **다른 점 하나**: 여기서는 기록 실패가 폐기를 막지 못한다. 좌석은 이미 사라졌거나
-/// (종료) 운영자가 명시로 비운 것이라 항목을 보존할 자리가 없다. 그래서 기록은 **최선 노력**이고
-/// 실패는 `delivery.record_failed` 로 드러난다(침묵 금지). 배치라 fsync 는 한 번이다.
+/// A6935 item 2: false = the text could not be saved. The caller must not drop: `queue.clear` uses [`clear_active_saved`],
+/// a closing or exited seat hands them to [`keep_unsaved_drop`].
 pub(crate) fn record_active_drain(
     daemon: &Arc<Daemon>,
     surface_id: u64,
@@ -12804,6 +14055,17 @@ pub(crate) fn record_active_drain(
         return true;
     }
     crate::delivery::record_queue_tombstones(daemon, surface_id, dropped, reason, now_epoch())
+}
+
+/// A6935 item 2: the text could not be saved, so the messages are not dropped: they wait in the daemon's store.
+pub(crate) fn keep_unsaved_drop(daemon: &Arc<Daemon>, surface_id: u64, entries: &[crate::state::QueueEntry]) {
+    {
+        let mut rq = daemon.restored_queue.lock().unwrap();
+        for e in entries {
+            rq.push(crate::state::queue_entry_row(surface_id, &None, e));
+        }
+    }
+    daemon.persist_queue_state();
 }
 
 /// ★(0.14.31 · WP-5 M) 만료 큐 drain — 원장 묘비(사유 `reason`)를 남긴 항목만 폐기한다. surface
@@ -12817,8 +14079,9 @@ pub(crate) fn discard_expired_queue(
     let now = now_epoch();
     // ★(0.14.31 · 리뷰 R1 · minor) 원장 append(+fsync)는 **락 밖**에서 한다 — 종전에는 만료 큐
     //   락을 쥔 채 최대 100회 append 를 돌아 그 동안 `queue.list`·persist·revive/drop 이 막혔다.
-    let all: Vec<crate::state::QueueEntry> =
-        { s.expired_queue.lock().unwrap().iter().cloned().collect() };
+    let all: Vec<crate::state::QueueEntry> = s.expired_queue.lock().unwrap().iter()
+        .filter(|entry| !crate::codex_channel::persisted_id(daemon, &entry.id))
+        .cloned().collect();
     if all.is_empty() {
         return 0;
     }
@@ -12948,15 +14211,26 @@ pub(crate) fn queue_expiry_pass(daemon: &Arc<Daemon>) -> bool {
     //   경계 행을 만료시키면 안 된다). 목적지 없는 항목(role 결측 · `null` · 무매칭)은 종전에
     //   rehome 의 조기 return 으로 TTL 평가 전에 보존돼, 49h 가 지나도 만료·이벤트·통지·상한이 전부
     //   없었다 → 소비자의 W-id 는 영원히 inflight → TTL 마다 재enqueue(폭주 ①).
+    // Row 22: a role without a seat, unless its owner closed it, is expected back: its messages wait for it without ageing.
+    let vacant = {
+        let seated: std::collections::HashSet<String> = surfaces.iter()
+            .filter(|s| !s.exited.load(Ordering::Relaxed))
+            .filter_map(|s| s.role.lock().unwrap().clone())
+            .collect();
+        let closed = daemon.tombstones.lock().unwrap().clone();
+        move |role: &str| !seated.contains(role) && !closed.contains(role)
+    };
     changed |= restored_queue_lifecycle_pass(
         daemon,
         now,
         delta,
         daemon_paused,
+        &vacant,
         default_ttl,
         &mut expired_events,
         &mut notices,
     );
+    changed |= tell_waiting_roles(daemon, delta, &vacant);
     for s in &surfaces {
         // ★(리뷰 R1 · codex D) 상한 집행은 **exited 조기 continue 앞**이다 — 종료 좌석도 reap
         //   (close_surface) 전까지 맵에 남아 그 만료 큐가 매 persist 마다 파일에 쓰인다.
@@ -13007,6 +14281,7 @@ pub(crate) fn queue_expiry_pass(daemon: &Arc<Daemon>) -> bool {
             //   무조건 끊어, 무관한 항목 X 의 진행 중 인계가 매 틱 중단됐다(영수증 없는 원장 선기록).
             let expiring: Vec<String> = q
                 .iter()
+                .filter(|e| !crate::codex_channel::persisted_id(daemon, &e.id))
                 .filter(|e| crate::state::queue_entry_expired(e, now, default_ttl))
                 .map(|e| e.id.clone())
                 .collect();
@@ -13018,6 +14293,10 @@ pub(crate) fn queue_expiry_pass(daemon: &Arc<Daemon>) -> bool {
             let mut i = 0;
             while i < q.len() {
                 if inflight.iter().any(|k| *k == q[i].id) {
+                    i += 1;
+                    continue;
+                }
+                if crate::codex_channel::persisted_id(daemon, &q[i].id) {
                     i += 1;
                     continue;
                 }
@@ -13114,34 +14393,19 @@ pub(crate) fn queue_expiry_pass(daemon: &Arc<Daemon>) -> bool {
     }
     // 발신 surface 큐로 1줄 — 살아 있고 상한 여유가 있을 때만. 성공한 항목만 표식.
     let mut notified_ids: Vec<String> = Vec::new();
-    for ((sender_sid, _target_sid), (target_ref, ids)) in notices {
-        let Some(sender) = daemon.get_surface(sender_sid) else {
-            // 발신자 소멸 — 통지 불가. 표식을 남겨 매 틱 재시도를 끊는다(이벤트는 이미 나갔다).
-            notified_ids.extend(ids);
-            continue;
-        };
-        if sender.exited.load(Ordering::Relaxed) {
-            notified_ids.extend(ids);
-            continue;
+    // Row 22: after an update every sender has a new seat number. A message whose sender is gone is told to the head, one line per
+    //   target; without a head it stays untold and the next tick asks again.
+    let mut lines: HashMap<(u64, u64), (Arc<crate::state::Surface>, String, Vec<String>)> = HashMap::new();
+    for ((sender_sid, target_sid), (target, ids)) in notices {
+        if let Some(to) = living_seat(daemon, sender_sid).or_else(|| head_seat(daemon)) {
+            lines.entry((to.id, target_sid)).or_insert_with(|| (to, target, Vec::new())).2.extend(ids);
         }
-        let text = render_expired_notice(&target_ref, &ids);
+    }
+    for ((to_sid, target_sid), (to, target, ids)) in lines {
         // ★(0.14.31 · 리뷰 R1 · codex major) 통지 항목 id 는 **결정적**이다 — 재기동 재시도가 같은
         //   id 를 만들어 "이미 큐에 있으면 넣지 않는다"(멱등)가 성립한다.
-        let notice_id = expired_notice_id(sender_sid, &target_ref, &ids);
-        let enqueued = {
-            let mut q = sender.pending_queue.lock().unwrap();
-            if q.iter().any(|e| e.id == notice_id) {
-                true // 이미 이 통지가 큐에 있다(크래시 뒤 재시도) — 표식만 세우면 된다
-            } else if q.len() >= 100 {
-                false // 발신 큐 가득 — 표식 없이 다음 틱 재시도(유계 · 무부작용)
-            } else {
-                let mut entry = daemon.next_queue_entry(text, None, QUEUE_NOTICE_ORIGIN);
-                entry.id = notice_id;
-                q.push_back(entry);
-                true
-            }
-        };
-        if enqueued {
+        let notice_id = expired_notice_id(to_sid, &cys::surface_ref(target_sid), &ids);
+        if enqueue_queue_notice(daemon, &to, notice_id, render_expired_notice(&target, &ids)) {
             notified_ids.extend(ids);
         }
     }
@@ -13165,10 +14429,87 @@ pub(crate) fn queue_expiry_pass(daemon: &Arc<Daemon>) -> bool {
     changed
 }
 
+fn living_seat(daemon: &Arc<Daemon>, sid: u64) -> Option<Arc<crate::state::Surface>> {
+    daemon.get_surface(sid).filter(|s| !s.exited.load(Ordering::Relaxed))
+}
+
+/// The seat of this lane's head, if there is one.
+fn head_seat(daemon: &Arc<Daemon>) -> Option<Arc<crate::state::Surface>> {
+    let sid = daemon.roles.lock().unwrap().get("master").copied()?;
+    living_seat(daemon, sid)
+}
+
+/// One line of the queue about itself into the queue of `to`. False = no room now, ask again; a line with this id that stands there
+/// already is enough.
+fn enqueue_queue_notice(daemon: &Arc<Daemon>, to: &Arc<crate::state::Surface>, id: String, text: String) -> bool {
+    let id = daemon.queue_quarantine.as_ref().map_or(id.clone(), |runtime| runtime.expired_notice_id(&id));
+    let mut q = to.pending_queue.lock().unwrap();
+    if q.iter().any(|e| e.id == id) {
+        return true;
+    }
+    if q.len() >= 100 {
+        return false;
+    }
+    let Some(mut entry) = daemon.try_next_surface_queue_entry(to, text, None, QUEUE_NOTICE_ORIGIN, None) else {
+        return false;
+    };
+    entry.id = id;
+    q.push_back(entry);
+    true
+}
+
+/// Row 22: a seat that comes back after an update needs a few minutes; what waits longer is told.
+const ROLE_VACANT_TELL_SECS: f64 = 600.0;
+
+/// Row 22: messages wait for a role that has no seat. After [`ROLE_VACANT_TELL_SECS`] the head gets one line per role and vacancy;
+/// without a head the senders that still have a seat get it. Nobody there: asked again at the next tick.
+fn tell_waiting_roles(daemon: &Arc<Daemon>, delta: f64, vacant: &dyn Fn(&str) -> bool) -> bool {
+    let mut waiting: HashMap<String, Vec<crate::state::QueueEntry>> = HashMap::new();
+    for row in daemon.restored_queue.lock().unwrap().iter() {
+        if let Some(role) = row["role"].as_str().filter(|r| vacant(r)) {
+            waiting.entry(role.to_string()).or_default().push(crate::state::queue_entry_from_row(row));
+        }
+    }
+    let mut clock = daemon.role_vacancy.lock().unwrap();
+    clock.retain(|role, _| waiting.contains_key(role));
+    let mut any = false;
+    for (role, rows) in &waiting {
+        let (secs, told) = clock.entry(role.clone()).or_insert((0.0, false));
+        *secs += delta;
+        if *told || *secs < ROLE_VACANT_TELL_SECS {
+            continue;
+        }
+        let to: Vec<Arc<crate::state::Surface>> = match head_seat(daemon) {
+            Some(head) => vec![head],
+            None => {
+                let from: std::collections::BTreeSet<u64> =
+                    rows.iter().filter_map(|e| crate::delivery::split_queue_from(e.from.as_deref()).0).collect();
+                from.into_iter().filter_map(|sid| living_seat(daemon, sid)).collect()
+            }
+        };
+        let ids: Vec<String> = rows.iter().map(|e| e.id.clone()).collect();
+        let text = format!(
+            "[queue.waiting] {} message(s) wait for role '{role}', which has had no seat for {} minutes. They stay, in order, and are \
+             delivered when a seat takes the role (cys launch-agent --role {role} --agent <agent>). See them: cys queue list. Not wanted any more: \
+             cys queue drop <id> - {}{}",
+            ids.len(),
+            (*secs / 60.0) as u64,
+            ids[..ids.len().min(5)].join(", "),
+            if ids.len() > 5 { ", ..." } else { "" },
+        );
+        for seat in &to {
+            let id = format!("qwait.{role}.{}", expired_notice_id(seat.id, "role", &ids));
+            *told |= enqueue_queue_notice(daemon, seat, id, text.clone());
+        }
+        any |= *told;
+    }
+    any
+}
+
 /// ★(0.14.31 · 성찰 Q5) **보존소의 수명 패스** — 항목 수명(pause 크레딧 · TTL 스윕 · 만료 이벤트 ·
 /// 발신자 통지)을 **배달 목적지 결정(rehome)과 분리**한다. 좌석 경로의 4단과 같은 순서·같은 술어다.
 ///
-///   ① 크레딧: 데몬 pause 중이면 활성 복원 행의 `paused_total_secs` 에 틱 델타를 더한다(항목이
+///   ① 크레딧: 데몬 pause 중(row 22: or while the row's role is `vacant`)이면 활성 복원 행의 `paused_total_secs` 에 틱 델타를 더한다(항목이
 ///      존재한 시간 이내로 클램프). 좌석 헬스 pause 는 없다 — 좌석이 소멸했으므로(codex #6 · 계약).
 ///   ② 스윕: TTL 을 넘긴 활성 복원 행 → `restored_expired`(`expired_at=now` · id 중복 배제).
 ///   ③ 이벤트: `restored_expired` **전 행** 중 `expired_event_sent` 가 아닌 것(이번에 만료된 것만이
@@ -13182,6 +14523,7 @@ fn restored_queue_lifecycle_pass(
     now: f64,
     delta: f64,
     daemon_paused: bool,
+    vacant: &dyn Fn(&str) -> bool,
     default_ttl: u64,
     expired_events: &mut Vec<(u64, String, Value)>,
     notices: &mut HashMap<(u64, u64), (String, Vec<String>)>,
@@ -13194,18 +14536,21 @@ fn restored_queue_lifecycle_pass(
     }
     let sid_of = |it: &Value| it.get("surface_id").and_then(|v| v.as_u64()).unwrap_or(0);
     let role_of = |it: &Value| it.get("role").and_then(|v| v.as_str()).map(str::to_string);
+    let credited = |role: &Option<String>| delta > 0.0 && (daemon_paused || role.as_deref().is_some_and(vacant));
     // ① 크레딧 + ② 스윕 — 한 임계영역.
     let mut moved: Vec<Value> = Vec::new();
     rq.retain(|it| {
         let sid = sid_of(it);
         let role = role_of(it);
         let mut e = crate::state::queue_entry_from_row(it);
-        if daemon_paused && delta > 0.0 {
+        if credited(&role) {
             let alive_for = (now - e.order_at()).max(0.0);
+            let before = e.paused_total_secs;
             e.paused_total_secs += delta.min(alive_for);
-            changed = true;
+            // Row 22: a role can stay empty for days; the file is written once a minute for it, not at every tick.
+            changed |= daemon_paused || (before / 60.0).floor() != (e.paused_total_secs / 60.0).floor();
         }
-        if crate::state::queue_entry_expired(&e, now, default_ttl) {
+        if !crate::codex_channel::persisted_id(daemon, &e.id) && crate::state::queue_entry_expired(&e, now, default_ttl) {
             e.expired_at = Some(now);
             moved.push(crate::state::queue_entry_row(sid, &role, &e));
             return false;
@@ -13213,10 +14558,13 @@ fn restored_queue_lifecycle_pass(
         true
     });
     // 크레딧이 붙은 행은 다시 써야 한다(retain 은 제자리 수정을 허용하지 않는다 · 값 산식 하나).
-    if daemon_paused && delta > 0.0 {
+    if delta > 0.0 {
         for it in rq.iter_mut() {
             let sid = sid_of(it);
             let role = role_of(it);
+            if !credited(&role) {
+                continue;
+            }
             let mut e = crate::state::queue_entry_from_row(it);
             let alive_for = (now - e.order_at()).max(0.0);
             e.paused_total_secs += delta.min(alive_for);
@@ -13235,6 +14583,9 @@ fn restored_queue_lifecycle_pass(
         let sid = sid_of(it);
         let role = role_of(it);
         let e = crate::state::queue_entry_from_row(it);
+        if crate::codex_channel::persisted_id(daemon, &e.id) {
+            continue;
+        }
         let target_ref = cys::surface_ref(sid);
         if !e.expired_event_sent {
             let mut payload =
@@ -13246,13 +14597,15 @@ fn restored_queue_lifecycle_pass(
         if e.expired_notified {
             continue;
         }
-        let sender = crate::delivery::split_queue_from(e.from.as_deref())
-            .0
+        // Row 22: 0 = no seat is named as the sender (seat numbers begin at 1); such a message is told to the head.
+        let sender = Some(crate::delivery::split_queue_from(e.from.as_deref()).0.unwrap_or(0))
             .filter(|&n| n != sid && e.origin != QUEUE_NOTICE_ORIGIN);
         match sender {
             Some(n) => notices
                 .entry((n, sid))
-                .or_insert_with(|| (target_ref.clone(), Vec::new()))
+                .or_insert_with(|| {
+                    (role.as_ref().map_or(target_ref.clone(), |r| format!("{target_ref}, role '{r}'")), Vec::new())
+                })
                 .1
                 .push(e.id.clone()),
             None => {
@@ -13451,6 +14804,9 @@ pub(crate) fn revive_queue_entry(
     if let Some(s) = &home.surface {
         // 한 임계영역(pending → expired)에서 재탐색·이동 — 만료 스윕·배달과의 경합 차단.
         let mut q = s.pending_queue.lock().unwrap();
+        if crate::codex_channel::persisted_id(daemon, entry_id) {
+            return Err(QueueOpDenied::Inflight);
+        }
         if let Some(e) = q.iter().find(|e| e.id == entry_id) {
             return Ok((e.clone(), q.len(), true, Some(s.id)));
         }
@@ -13477,6 +14833,9 @@ pub(crate) fn revive_queue_entry(
     // 락 순서 계약: restored_queue → restored_expired(rehome_restored_queue 와 동일 · AB-BA 차단).
     let mut ra = daemon.restored_queue.lock().unwrap();
     let mut rx = daemon.restored_expired.lock().unwrap();
+    if crate::codex_channel::persisted_id(daemon, entry_id) {
+        return Err(QueueOpDenied::Inflight);
+    }
     let row_id = |it: &Value| {
         it.get("id")
             .and_then(|v| v.as_str())
@@ -13516,6 +14875,9 @@ pub(crate) fn drop_queue_entry(
     if let Some(s) = &home.surface {
         let mut q = s.pending_queue.lock().unwrap();
         let mut x = s.expired_queue.lock().unwrap();
+        if crate::codex_channel::persisted_id(daemon, entry_id) {
+            return Err(QueueOpDenied::Inflight);
+        }
         // ★(0.14.31 · 리뷰 R2 · codex blocking) 인계 중이면 먼저 취소한다 — 취소하지 못한(이미
         //   쓰기로 확정된) 항목은 폐기하지 않는다(폐기 보고 뒤 실제 주입 금지).
         // ★(0.14.31 · 성찰 Q13) 이 항목을 **겨눈** 예약만 끊는다 — 무관한 항목 X 의 인계는 계속된다.
@@ -13562,6 +14924,9 @@ pub(crate) fn drop_queue_entry(
     for (vec, active) in [(&daemon.restored_queue, true), (&daemon.restored_expired, false)] {
         let mut rows = vec.lock().unwrap();
         if let Some(pos) = rows.iter().position(|it| row_id(it).as_deref() == Some(entry_id)) {
+            if crate::codex_channel::persisted_id(daemon, entry_id) {
+                return Err(QueueOpDenied::Inflight);
+            }
             let e = crate::state::queue_entry_from_row(&rows[pos]);
             let sid = home.surface_id.unwrap_or(0);
             if !crate::delivery::record_queue_tombstone(daemon, sid, &e, "dropped", now) {
@@ -13742,7 +15107,7 @@ fn no_marker_gate(daemon: &Arc<Daemon>, s: &Arc<crate::state::Surface>) -> Optio
     if s.alt_screen.load(Ordering::Relaxed) {
         return Some(BLOCKED_ALT_SCREEN);
     }
-    if s.pending_input_bytes.load(Ordering::Relaxed) > 0 {
+    if s.pending_view().count > 0 { // Ghost g3: settled + in flight (head ruling D1)
         return Some(BLOCKED_INPUT_PENDING);
     }
     let screen = {
@@ -13821,7 +15186,7 @@ pub(crate) fn force_deliver_entry(
             // ★(리뷰 R5) 틱과 **같은 관측 규약** — quiet 는 화면과 한 창에서 뜬다.
             let obs = observe_prompt(s, &marker);
             let input = prompt_gate_input(daemon, s, obs.marker.as_str(), placeholder.as_deref(), &obs);
-            if let PromptGate::Blocked(why) = prompt_gate_verdict(&input) {
+            if let PromptGate::Blocked(why) = queue_gate_verdict(s, &input, entry_id) {
                 // ★(0.14.43 · C5) 유령 계수 처방 — 판정(거부)과 **같은 관측**(`obs`)에서 읽는다(재관측 없음 · 거부 결과 불변 · 문구만).
                 if blocked_is_input_pending(why) && input_line_visibility_for(&s, &obs, placeholder.as_deref()).0 == Some(false) {
                     return Err(ForceDeliverDenied::PromptGateGhost(why));
@@ -13840,7 +15205,7 @@ pub(crate) fn force_deliver_entry(
                 gen_at_verdict: obs.output_gen,
                 approval_pending: input.approval_pending,
             };
-            (Some(s.pending_input_bytes.load(Ordering::Relaxed)), gen, Some(recheck))
+            (Some(s.pending_view().count), gen, Some(recheck)) // Ghost g3: settled + in flight (head ruling D1)
         }
         None => {
             // [성찰 BLOCKER] forced 에도 overdue_quiet(기본 1s·하한 1s) — '출력 중 주입 금지'
@@ -13872,7 +15237,7 @@ pub(crate) fn force_deliver_entry(
                 gen_at_verdict: gen0,
                 approval_pending: approval_or_gate_pending(daemon, s.id),
             };
-            (Some(s.pending_input_bytes.load(Ordering::Relaxed)), Some(gen0), Some(recheck))
+            (Some(s.pending_view().count), Some(gen0), Some(recheck)) // Ghost g3: settled + in flight (head ruling D1)
         }
     };
     // 조준 해석(+ 필요 시 머리 끌어올림) — pending_queue 락 한 임계영역에서 원자 수행.
@@ -13880,6 +15245,9 @@ pub(crate) fn force_deliver_entry(
         let mut q = s.pending_queue.lock().unwrap();
         if q.is_empty() {
             return Err(ForceDeliverDenied::QueueEmpty);
+        }
+        if crate::codex_channel::persisted_id(daemon, entry_id.unwrap_or(&q[0].id)) {
+            return Err(ForceDeliverDenied::Raced);
         }
         match entry_id {
             None => (q.front().expect("non-empty").clone(), None),
@@ -13919,6 +15287,8 @@ pub(crate) fn force_deliver_entry(
     // expect_head_id: 게이트·조준과 실배달 사이 창에서 틱이 먼저 배달했거나 clear 가 drain
     // 했으면 무부작용 None → Raced(조준 아닌 다음 항목을 forced 로 오배달하지 않는다).
     // ★(0.14.31) expect_pending: 판정이 본 입력줄 점유량을 임계영역에서 재확인(틱과 동일).
+    // A4578 S1-R1 R12: a hold for the first answer is named (prompt_gate), not reported as a race.
+    let mut reason: Option<&'static str> = None;
     deliver_head_locked(
         daemon,
         s,
@@ -13928,9 +15298,12 @@ pub(crate) fn force_deliver_entry(
         expect_pending,
         expect_gen,
         recheck.as_ref(),
-        None,
+        Some(&mut reason),
     )
-        .ok_or(ForceDeliverDenied::Raced)
+    .ok_or(match reason {
+        Some(w) if w == BLOCKED_FIRST_ANSWER => ForceDeliverDenied::PromptGate(w),
+        _ => ForceDeliverDenied::Raced,
+    })
 }
 
 /// 인플라이트 큐 배달자: 대상 surface가 quiet 임계(기본 3초) 이상 조용하면 큐에서 한 건 주입.
@@ -14010,6 +15383,9 @@ fn deliver_queued(
     quiesce_stale: &mut HashMap<u64, f64>,
 ) {
     // ★(0.14.31 · 리뷰 R2 · codex major) 이 틱 전체의 인계 결판 예산을 세운다(RAII).
+    if daemon.queue_quarantine_refusal().is_some() {
+        return;
+    }
     let _settle_budget = TickSettleBudget::begin();
     // ★Phase 5 ①c: WAL로 살아난 restored_queue를 같은 role의 살아있는 surface로 재홈한 뒤 배달.
     // (Phase 3에서 restored_queue가 배달 경로에 미배선이라, 재기동 생존 메시지가 idle에도 미배달로
@@ -14019,8 +15395,10 @@ fn deliver_queued(
     //   수명)에서는 데몬 pause 중 TTL 경계의 복원 행이 이번 틱 크레딧을 받기 **전에** rehome 의 폴백
     //   분류로 만료됐다. 지금은 보존소가 먼저 크레딧·스윕을 받고, 그 뒤 rehome 이 목적지만 배정한다
     //   (같은 틱 델타의 이중 적립도 없다 — rehome 된 행은 이 틱의 좌석 순회에 아직 없었다).
+    crate::codex_channel::retry_settlements(daemon);
     let mut persist = queue_expiry_pass(daemon);
     persist |= daemon.rehome_restored_queue() > 0;
+    persist |= withdraw_closed_wakeups(daemon);
     // ★(0.14.31 · 리뷰 R1 · codex blocking) **미영속 재시도** — 직전 persist 가 어느 단계에서든
     //   실패했으면 큐 변경이 없어도 다시 쓴다. 종전에는 enqueue 가 `queued:true` 를 돌려준 뒤
     //   persist 가 실패하고 그 뒤 큐 변경이 없으면 재시도 기회가 영영 오지 않아, 데몬이 죽으면
@@ -14180,6 +15558,11 @@ fn deliver_queued(
             block("empty_seat(좌석에 에이전트 미연결)");
             continue;
         }
+        // A4578 S1 1d: a seat that started fresh (old conversation not found) gets queued messages after its first answer.
+        if first_answer_hold(s.await_first_answer.load(Ordering::Relaxed), crate::state::now_epoch() as u64) {
+            block(BLOCKED_FIRST_ANSWER);
+            continue;
+        }
         // ★(0.14.42 · 설계 H1) 사이클 창(quiescing) 동안 큐 **틱** 배달을 보류한다.
         //   【왜】 cycle-agent 는 `/clear` 직전에 quiescing 을 켜고 RESUME 주입(`inject_text`)이 돌아오면 곧바로
         //   끈다(cys.rs cycle). 그 창에서 큐 항목이 나가면 지침 없는 새 세션에 떨어진다(ⓕ). 스케줄 push 가
@@ -14243,7 +15626,7 @@ fn deliver_queued(
         // ★R1-blocking-2: 준비 판정이 **본** 입력줄 점유량. 배달 직전 임계영역에서 이 값이
         //   그대로인지 재확인해 판정↔주입 사이에 끼어든 직접 send 와의 합쳐짐을 막는다.
         //   마커 없는 quiet 폴백 경로도 같은 값을 쓴다(그 경로도 같은 writer 로 들어간다).
-        let pending_at_verdict = s.pending_input_bytes.load(Ordering::Relaxed);
+        let pending_at_verdict = s.pending_view().count; // Ghost g3: settled + in flight (head ruling D1)
         let (overdue, expect_gen, recheck) = if let Some((markers, placeholder)) = marker.as_ref() {
             let placeholder = placeholder.as_deref();
             // ★(리뷰 R5 · codex major) quiet 표본은 관측 **안**에서 뜬다(종전엔 관측 앞에서 따로 떴다).
@@ -14257,7 +15640,7 @@ fn deliver_queued(
                 continue;
             }
             let input = prompt_gate_input(daemon, &s, marker, placeholder, &obs);
-            let verdict = prompt_gate_verdict(&input);
+            let verdict = queue_gate_verdict(&s, &input, None);
             // ★(0.14.45 · F2) 화면 사본이 어긋난 좌석(커서 행에 마커가 없어 입력줄을 못 읽는 채 막힘)은 키 입력 없이
             //   다시 그리기를 요청한다(PTY 높이 한 줄 흔들기 · 전용 스레드 · 좌석당 5분 이상 간격). 판독 불가가 아니면 시계를
             //   지우고, **판독 가능**(준비 판정 또는 커서 행 관측)일 때만 미복구 배수도 지운다(A4 — 대체 화면·선택기 행 같은
@@ -14272,6 +15655,11 @@ fn deliver_queued(
                     // 사유를 갈라 기록한다 — 손잡이가 다르다(입력줄 점유는 사람이 비워야 풀리고,
                     // 경계 미도달은 화면이 바뀌면 저절로 풀린다).
                     block(why);
+                    // ★(0156 · codex-channel slice 1) The two pane-size holds of a Codex seat may be taken over by `codex queue`
+                    //   (the row keeps its `blocked_by`; the hand-over runs off this thread). Every other reason is untouched.
+                    if crate::codex_channel::candidate_reason(why) {
+                        crate::codex_channel::try_handover(daemon, &s, why);
+                    }
                     continue;
                 }
                 // 프롬프트 경계 배달은 quiet 대기를 거치지 않는다 — overdue(제한 배달) 표식도 아니다.
@@ -14391,6 +15779,7 @@ fn reset_stale_count_on_idle_seat(
     tick_defs: &dyn Fn() -> Arc<(serde_json::Value, serde_json::Value)>,
 ) {
     if s.pending_input_bytes.load(Ordering::Relaxed) == 0
+        || s.pending_view().in_flight != 0 // Ghost g3: a write in flight is not stale (head ruling D1)
         || !s.pending_queue.lock().unwrap().is_empty()
         || !crate::alert_route::seat_is_agent_backed(s)
     {
@@ -14412,6 +15801,145 @@ fn reset_stale_count_on_idle_seat(
     maybe_reset_stale_pending_input(daemon, s, &obs, quiet, &obs.marker, placeholder.as_deref());
 }
 
+const MEASURED_CODEX_PLACEHOLDER: &str = "Ask Codex to do anything";
+const MEASURED_CODEX_MARKER: &str = "›";
+
+/// Only whole navigation keys from the measured interactive Codex run.
+/// History/selection and mixed or split terminal input stay unclassified.
+pub(crate) fn codex_navigation_key(chunk: &[u8]) -> bool {
+    matches!(chunk, b"\x1b[D" | b"\x1b[C" | b"\x1b[H" | b"\x1b[F")
+}
+
+/// The platform where the Codex frame proof (`lock_codex_placeholder`) is measured. Ghost g5 (head ruling on
+/// ASK-G5-CODEX-WINDOWS 5b68a28c2f226a1c, option (a)): Codex is a turn source only here (`turn_source_agent`).
+const CODEX_FRAME_PROOF_MEASURED: bool = cfg!(target_os = "macos");
+
+fn measured_codex_surface(s: &crate::state::Surface) -> bool {
+    CODEX_FRAME_PROOF_MEASURED
+        && !s.exited.load(Ordering::Relaxed)
+        && !s.agent_exit_notified.load(Ordering::Relaxed)
+        && s.agent_meta.lock().ok().is_some_and(|meta| {
+            meta.as_ref().is_some_and(|(agent, _)| agent == "codex")
+        })
+}
+
+fn codex_placeholder_configured(s: &crate::state::Surface) -> bool {
+    if !measured_codex_surface(s) {
+        return false;
+    }
+    let (disk, embedded) = load_adapter_defs();
+    merged_composer_placeholder(&disk, &embedded, "codex").as_deref() == Some(MEASURED_CODEX_PLACEHOLDER)
+        && merged_prompt_marker(&disk, &embedded, "codex")
+            .is_some_and(|markers| markers.iter().any(|marker| marker == MEASURED_CODEX_MARKER))
+}
+
+/// Hold the actual boxed composer frame. Codex emits SGR 2 on the first
+/// placeholder glyph too; Claude's inverse-cursor exception cannot prove it.
+fn lock_codex_placeholder(
+    s: &crate::state::Surface,
+    output_gen: u64,
+) -> Option<std::sync::MutexGuard<'_, vt100::Parser>> {
+    if output_gen % 2 != 0 {
+        return None;
+    }
+    let parser = s.parser.lock().ok()?;
+    let screen = parser.screen();
+    let (row, col) = screen.cursor_position();
+    let (rows, cols) = screen.size();
+    let placeholder_width = u16::try_from(MEASURED_CODEX_PLACEHOLDER.chars().count()).ok()?;
+    let text_end = col.checked_add(placeholder_width)?;
+    if col != 2
+        || row == 0
+        || row + 1 >= rows
+        || text_end >= cols
+        || !screen.cell(row, 0).is_some_and(|cell| cell.contents() == MEASURED_CODEX_MARKER)
+        || !screen.cell(row, 1).is_some_and(|cell| cell.contents().trim().is_empty())
+        || !screen.contents_between(row, text_end, row, cols).trim().is_empty()
+    {
+        return None;
+    }
+    for border in [row - 1, row + 1] {
+        if !(0..cols).all(|column| screen.cell(border, column).is_some_and(|c| c.contents() == "─")) {
+            return None;
+        }
+    }
+    for (column, character) in (col..text_end).zip(MEASURED_CODEX_PLACEHOLDER.chars()) {
+        if !screen.cell(row, column)
+            .is_some_and(|c| c.dim() && c.contents().chars().eq([character]))
+        {
+            return None;
+        }
+    }
+    (s.output_gen.load(Ordering::Acquire) == output_gen).then_some(parser)
+}
+
+/// Only the already-unoccupied, measured Codex frame gets the diagnostic
+/// correction. This does not clear accounting or grant a delivery exception.
+fn codex_placeholder_with_no_input(
+    s: &crate::state::Surface,
+    obs: &PromptObs,
+    placeholder: Option<&str>,
+) -> bool {
+    if placeholder != Some(MEASURED_CODEX_PLACEHOLDER)
+        || obs.marker != MEASURED_CODEX_MARKER
+        || !obs.frame_consistent()
+        || obs.selector_row
+        || obs.busy_near_cursor
+        || obs_modal_foreground(obs)
+        || !measured_codex_surface(s)
+        || s.pending_view().count != 0 // Ghost g3: settled + in flight (head ruling D1)
+    {
+        return false;
+    }
+    let input_gen = s.input_gen.load(Ordering::Acquire);
+    let Some(_frame) = lock_codex_placeholder(s, obs.output_gen) else {
+        return false;
+    };
+    let empty = {
+        let Ok(input) = s.pending_input.lock() else {
+            return false;
+        };
+        input.count == 0
+            && input.human == 0
+            && !input.in_paste
+            && input.tail.is_empty()
+            && s.pending_input_bytes.load(Ordering::Acquire) == 0
+            && s.input_gen.load(Ordering::Acquire) == input_gen
+            && s.output_gen.load(Ordering::Acquire) == obs.output_gen
+    };
+    // Ghost g3: read after the leaf is released (the view takes the same leaf).
+    empty && s.pending_view().in_flight == 0
+}
+
+pub(crate) fn codex_navigation_anchor(s: &crate::state::Surface) -> bool {
+    codex_placeholder_configured(s)
+        && lock_codex_placeholder(s, s.output_gen.load(Ordering::Acquire)).is_some()
+}
+
+fn codex_navigation_proven(s: &crate::state::Surface, pending: u64) -> bool {
+    let Ok(state) = s.pending_input.lock() else {
+        return false;
+    };
+    state.count == pending
+        && state.human == pending
+        && !state.in_paste
+        && state.tail.is_empty()
+        && state.codex_navigation == Some(CodexNavigationProof::current(s))
+}
+
+/// Ghost g5 (head ruling on ASK-G5-CODEX-STALE 784e9003e51f5eca, option (i)): the count is a kept owner Return - the owner's
+/// line was recorded with its Return at `gen` (`Surface::human_return`) and nothing was written since - so the stale reset may
+/// read the measured Codex placeholder frame (`lock_codex_placeholder`) as the empty composer a consumed turn leaves. With no
+/// transcript signal this is what releases the queue (the queue-block side of the fatal pair); typed text never shows as
+/// that frame.
+fn codex_kept_return(s: &crate::state::Surface, pending: u64, gen: u64) -> bool {
+    let kept = s.human_return.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|(at_gen, _)| at_gen == gen);
+    let Ok(state) = s.pending_input.lock() else {
+        return false;
+    };
+    kept && state.count == pending && state.human == pending && !state.in_paste && state.tail.is_empty()
+}
+
 /// ★(0.14.31 · WP-5 B-2②) stale `pending_input_bytes` 리셋 — 조건 전부 AND:
 ///   · 계수 > 0 ∧ 커서행에 마커가 있고 커서 앞이 공백뿐(화면상 빈 입력줄) ∧ 출력 정적 ≥ quiet
 ///     ∧ 선택기 행·작업 중 어휘·전경 모달 없음
@@ -14428,6 +15956,10 @@ fn maybe_reset_stale_pending_input(
     placeholder: Option<&str>,
 ) -> bool {
     let quiet_for = obs.quiet_secs;
+    // Ghost g3: a plain write in flight is not a stale count - no reset until it settles (head ruling D1).
+    if s.pending_view().in_flight != 0 {
+        return false;
+    }
     let pending = s.pending_input_bytes.load(Ordering::Relaxed);
     let gen = s.input_gen.load(Ordering::Acquire);
     // ★(0.14.31 · 리뷰 R1 · 양 리뷰어 blocking) **줄 전체**가 비어 있어야 한다 — 커서 앞만 보면
@@ -14447,7 +15979,16 @@ fn maybe_reset_stale_pending_input(
     //   stale count now lets the count reset (it held delivery forever); a Home-moved or continuation draft still blocks the
     //   reset. Unmeasured seats keep the pin expression below. Fail direction: only the all-dim row qualifies; no dim reading
     //   is a draft.
-    let screen_empty = match composer_reads_empty(s, obs, placeholder) {
+    // Ghost g5 (head ruling on ASK-G5-CODEX-STALE 784e9003e51f5eca, option (i)): a kept owner Return on a Codex seat may use
+    //   the same measured frame proof (`codex_kept_return`); no new heuristic, no other seat kind changed.
+    let codex_navigation = pending > 0
+        && placeholder == Some(MEASURED_CODEX_PLACEHOLDER)
+        && marker == MEASURED_CODEX_MARKER
+        && obs.frame_consistent()
+        && (codex_navigation_proven(s, pending) || codex_kept_return(s, pending, gen))
+        && codex_placeholder_configured(s)
+        && lock_codex_placeholder(s, obs.output_gen).is_some();
+    let screen_empty = codex_navigation || match composer_reads_empty(s, obs, placeholder) {
         Some(reading) => reading == Some(true),
         None => {
             obs.line
@@ -14490,12 +16031,31 @@ fn maybe_reset_stale_pending_input(
     drop(slot);
     {
         let _gate = s.input_gate.lock().unwrap();
+        let _codex_frame = if codex_navigation {
+            if !(codex_navigation_proven(s, pending) || codex_kept_return(s, pending, gen))
+                || !codex_placeholder_configured(s)
+                || approval_or_gate_pending(daemon, s.id)
+                || quiesce_hold_active(
+                    quiescing_since_and_age(daemon, s).map(|(_, age)| age),
+                    queue_quiesce_hold_secs(),
+                )
+            {
+                return false;
+            }
+            let Some(frame) = lock_codex_placeholder(s, obs.output_gen) else {
+                return false;
+            };
+            Some(frame)
+        } else {
+            None
+        };
         // ★(리뷰 R5 · codex major) **상태 변경 시점에도** 관측의 유효성을 재확인한다 — 입력 세대·
         //   바이트 수만 보면 "일관된 빈 화면을 본 뒤 reader 가 실제 초안·선택기를 그렸는데 입력
         //   세대는 그대로" 인 인터리빙에서 낡은 관측으로 계수를 0 으로 만든다.
         if s.output_gen.load(Ordering::Acquire) != obs.output_gen
             || s.input_gen.load(Ordering::Acquire) != gen
             || s.pending_input_bytes.load(Ordering::Relaxed) != pending
+            || s.pending_view().in_flight != 0 // Ghost g3: admitted under this gate - re-read inside it
         {
             return false;
         }
@@ -14511,6 +16071,191 @@ fn maybe_reset_stale_pending_input(
             pending,
             stale_secs,
         ),
+    );
+    true
+}
+
+/// Ghost owner action "Reset pending-input record" (design rev1 recovery row 2; amendment RG-REV1-m1). The owner, in the
+/// trusted app, was shown ONE composer frame (`surface.read_text {composer:true}`: generations, counts, incarnation, geometry)
+/// and confirmed the composer is empty after checking for draft text scrolled or clipped out of view. This resets ACCOUNTING
+/// ONLY, for exactly that frame: the same incarnation (`created_at`), geometry (rows, cols, `geometry_gen`), input
+/// and output generations and counts, no write in flight on the seat writer and no queue hand-off reserved. It writes no byte
+/// (no Ctrl-U, Esc or Return), submits nothing and leaves no proof of emptiness behind: any later input, output or resize
+/// moves a generation and the shown frame is refused. Normal delivery checks still apply afterwards. Caller authority (owner,
+/// not a pane, never the CLI) is the handler's (`caller_is_owner`).
+pub(crate) fn reset_pending_input_by_owner(
+    daemon: &Daemon,
+    s: &crate::state::Surface,
+    shown: &Value,
+) -> Result<Value, (&'static str, String)> {
+    let num = |k: &str| shown.get(k).and_then(Value::as_u64);
+    if shown.get("confirmed_empty").and_then(Value::as_bool) != Some(true) {
+        return Err(("not_confirmed", "the owner did not confirm an empty composer".into()));
+    }
+    // Ghost FIX1 (codex minor C-GHOST-2, head ruling 7c598592973bb6ed): `geometry_gen` is required - without it a same-size
+    //   resize cycle would pass the geometry check.
+    let (Some(input_gen), Some(output_gen), Some(pending), Some(human), Some(rows), Some(cols), Some(geometry_gen)) = (
+        num("input_gen"),
+        num("output_gen"),
+        num("pending_input_bytes"),
+        num("pending_input_human_bytes"),
+        num("rows"),
+        num("cols"),
+        num("geometry_gen"),
+    ) else {
+        return Err((
+            "invalid_params",
+            "the shown frame needs input_gen, output_gen, pending_input_bytes, pending_input_human_bytes, rows, cols and geometry_gen"
+                .into(),
+        ));
+    };
+    if shown.get("created_at").and_then(Value::as_f64) != Some(s.created_at) {
+        return Err(("surface_replaced", "the pane was replaced after the frame was shown".into()));
+    }
+    // The resize gate is held across the whole check and the clear, so no resize lands between them. Lock order: resize_gate,
+    // then the parser (released at once, as `repaint::current_size_for_resize` reads it), then input_gate. Nothing takes
+    // resize_gate while holding input_gate.
+    let geometry = s.resize_gate.lock().unwrap_or_else(|e| e.into_inner());
+    let (cur_rows, cur_cols) = match geometry.nudge_origin {
+        Some(origin) => origin,
+        None => s.parser.lock().unwrap_or_else(|e| e.into_inner()).screen().size(),
+    };
+    if (u64::from(cur_rows), u64::from(cur_cols)) != (rows, cols) || geometry_gen != geometry.gen {
+        return Err(("geometry_changed", "the pane was resized after the frame was shown; nothing was reset".into()));
+    }
+    let before = {
+        let _gate = s.input_gate.lock().unwrap_or_else(|e| e.into_inner());
+        let before = (
+            s.pending_input_bytes.load(Ordering::Relaxed),
+            s.pending_input.lock().unwrap_or_else(|e| e.into_inner()).human,
+        );
+        let refusal: Option<(&'static str, &str)> =
+            if s.input_gen.load(Ordering::Acquire) != input_gen {
+                Some(("input_changed", "input reached the pane after the frame was shown"))
+            } else if s.output_gen.load(Ordering::Acquire) != output_gen {
+                Some(("output_changed", "the pane drew new output after the frame was shown"))
+            } else if before != (pending, human) {
+                Some(("counts_changed", "the pending-input record changed after the frame was shown"))
+            } else if s.write_tx.gate().pending() != 0 {
+                Some(("writer_in_flight", "a write to the pane is still in flight"))
+            } else if s.inject_reserved() {
+                Some(("delivery_in_flight", "a queued delivery to the pane is in flight"))
+            } else {
+                None
+            };
+        if let Some((code, why)) = refusal {
+            return Err((code, format!("{why}; nothing was reset")));
+        }
+        s.clear_pending_input();
+        before
+    };
+    drop(geometry);
+    let message = "Pending-input record reset; normal delivery checks still apply.";
+    daemon.bus.publish(
+        "surface.pending_input_reset",
+        "surface",
+        Some(s.id),
+        json!({"surface_ref": cys::surface_ref(s.id), "by": "owner", "pending_input_bytes_before": before.0,
+               "pending_input_human_bytes_before": before.1, "input_gen": input_gen, "output_gen": output_gen,
+               "note": "Accounting only: no byte was written and nothing was submitted."}),
+    );
+    Ok(json!({"surface_id": s.id, "reset": true, "pending_input_bytes_before": before.0,
+              "pending_input_human_bytes_before": before.1, "message": message}))
+}
+
+/// Ghost g5: the seats whose turns are observed (head ruling D2 (b) + amend) - Claude and Codex, through the usage collector's
+/// user-turn reading of the pinned session transcript. Their human Return is kept as line content until such a turn retires it.
+/// Every other seat keeps today's Return reset (residue C-GHOST-1). `agent_meta` is read and released before [`d1_governs`]
+/// reads it again.
+pub(crate) fn turn_source_seat(s: &crate::state::Surface) -> bool {
+    let agent = s.agent_meta.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(agent, _)| agent.clone());
+    agent.is_some_and(|agent| turn_source_agent(&agent, d1_governs(s), CODEX_FRAME_PROOF_MEASURED))
+}
+
+/// Ghost g5 (head ruling on ASK-G5-CODEX-WINDOWS 5b68a28c2f226a1c, option (a)) + FIX1 M3 (head ruling 7c598592973bb6ed): the
+/// platform choice, pure so every branch is pinned on every build. A seat keeps the owner's Return only where a
+/// production-proven recovery lets the stale reset release it with no transcript signal (the queue-block side of the fatal
+/// pair): Claude where the D1 composer verdict governs the seat (`d1_governs`: macOS - it reads a rendered suggestion after
+/// the cursor as an empty composer), Codex where its frame proof is measured (macOS). Elsewhere (native Windows) both keep
+/// today's Return reset, residue C-GHOST-1.
+fn turn_source_agent(agent: &str, d1_governs: bool, codex_frame_proof_measured: bool) -> bool {
+    (agent == "claude" && d1_governs) || (agent == "codex" && codex_frame_proof_measured)
+}
+
+#[cfg(test)]
+mod ghost_g5_turn_source_tests {
+    use super::{turn_source_agent, CODEX_FRAME_PROOF_MEASURED};
+
+    /// Both branches of the platform choice, on every build (native Windows UNMEASURED: this pins the choice, not a run).
+    #[test]
+    fn ghost_g5_turn_source_platform_choice() {
+        for codex in [false, true] {
+            assert!(turn_source_agent("claude", true, codex), "Claude where the D1 composer verdict governs");
+            assert!(!turn_source_agent("claude", false, codex), "Claude without D1 keeps the Return reset (C-GHOST-1, FIX1 M3)");
+        }
+        for d1 in [false, true] {
+            assert!(turn_source_agent("codex", d1, true), "Codex where its frame proof is measured");
+            assert!(!turn_source_agent("codex", d1, false), "Codex without the frame proof keeps the Return reset (C-GHOST-1)");
+        }
+        for agent in ["gemini", "agy", "grok", ""] {
+            for (d1, codex) in [(false, false), (false, true), (true, false), (true, true)] {
+                assert!(!turn_source_agent(agent, d1, codex), "{agent:?}: C-GHOST-1");
+            }
+        }
+        assert_eq!(CODEX_FRAME_PROOF_MEASURED, cfg!(target_os = "macos"), "the frame proof is measured on macOS only");
+    }
+}
+
+/// Ghost g5 (frozen design rev1 recovery row 1: "A real event may retire stale accounting only for the matching consumed
+/// input lineage. Bind actual seat incarnation, submitted input generation and current generation under the writer gate, with
+/// no intervening human edit or in-flight claim. A mere Return byte, old unrelated completion or completion after a new draft
+/// cannot retire human provenance."). A turn the provider consumed from `session` - the seat's pinned session - retires the
+/// human input record bound to `bound_gen`: only if the session is the pinned one, the owner's Return was kept at `bound_gen`
+/// (`Surface::human_return`, recorded by the input accounting - Ghost FIX1 M1: no Return, nothing to retire), the input
+/// generation is still `bound_gen` (no edit since), the writer has nothing admitted, no plain write is in flight, no delivery
+/// is reserved and a human share is recorded; the kept Return is cleared with the record. Accounting only: no byte is written.
+/// Caller: the usage collector's user-turn line - the recorder's own transcript observation. A seat's own report
+/// (`usage.event`) retires nothing (Ghost FIX1 M1). Returns whether it retired.
+pub(crate) fn retire_human_input_by_turn(
+    daemon: &Arc<Daemon>,
+    s: &crate::state::Surface,
+    session: &str,
+    bound_gen: u64,
+    source: &'static str,
+) -> bool {
+    if s.agent_session_id.lock().unwrap_or_else(|e| e.into_inner()).as_deref() != Some(session) {
+        return false;
+    }
+    let (count, human) = {
+        let _gate = s.input_gate.lock().unwrap_or_else(|e| e.into_inner());
+        let view = s.pending_view();
+        let kept = s.human_return.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|(at_gen, _)| at_gen == bound_gen);
+        if !kept
+            || s.input_gen.load(Ordering::Acquire) != bound_gen
+            || s.write_tx.gate().pending() != 0
+            || view.in_flight != 0
+            || s.inject_reserved()
+            || view.human_raw == 0
+        {
+            return false;
+        }
+        let before = (s.pending_input_bytes.load(Ordering::Relaxed), view.human_raw);
+        s.clear_pending_input();
+        *s.human_return.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        before
+    };
+    daemon.bus.publish(
+        "surface.pending_input_retired",
+        "surface",
+        Some(s.id),
+        json!({
+            "surface_ref": cys::surface_ref(s.id),
+            "source": source,
+            "input_gen": bound_gen,
+            "pending_input_bytes": count,
+            "pending_input_human_bytes": human,
+            "note": "A turn the provider consumed from this seat's pinned session retired the input record; no byte was written.",
+        }),
     );
     true
 }
@@ -14626,6 +16371,2194 @@ impl Drop for ReapEnvGuard {
 
 #[cfg(test)]
 mod tests {
+    // ═════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════
+    // 0156 codex-channel slice 1 — integration tests, written FIRST (commit 1). They drive the real `deliver_queued` through `tick`,
+    // the real queue/ledger/event/RPC surfaces and the boot adoption; only the machine (process lookup, lsof, `codex --version`,
+    // the `codex queue` child, the clock) is a fake behind `crate::codex_channel::Env`.
+    // Why inside `governance::tests`: `wp5_seat`, `paint_screen`, `tick`, `quiet_since`, `blocked_reason`, `QUEUE_ENV_LOCK` are private to
+    // this module; a sibling file would need ten existing lines widened (deviation from the scope page's `codex_channel_tests.rs`).
+    // Label per test: R = red at commit 1 (the stub answers "old path"), G = guard (green by design; non-vacuous because an R test
+    // runs the same frame with the one differing condition and expects the hand-over).
+    // ═════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════
+    mod codex_channel_tests {
+        use super::{blocked_reason, c5_read_blocked_file, paint_screen, quiet_since, tick, wp5_env, wp5_seat, QUEUE_ENV_LOCK};
+        use crate::codex_channel::fixtures::*;
+        use crate::codex_channel::{self as cc, AgentProc, CliRun, Env, HomeFacts};
+        use crate::state::{Daemon, Surface};
+        use serde_json::{json, Value};
+        use std::collections::VecDeque;
+        use std::path::{Path, PathBuf};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{mpsc, Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        fn hold_record(id: &str, kind: &str) -> crate::state::PersistedWriteHold {
+            crate::state::PersistedWriteHold {
+                kind: kind.into(), reason: "fixture".into(), request_id: id.into(),
+                entry_ids: vec![id.into()], body_offset: 0, held_at: crate::state::now_epoch(),
+                handover: None,
+            }
+        }
+
+        #[test]
+        fn cc_dark_default_is_off_without_a_fixture_override() {
+            let _lock = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-dark-default");
+            let daemon = super::drill_daemon("cc-dark-default");
+            assert!(!cc::handover_enabled(&daemon), "release default admits Codex handover");
+        }
+
+        #[test]
+        fn cc_dark_release_switch_rejects_user_activation() {
+            let _lock = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (pack, _env) = wp5_env("cc-dark-user-inputs");
+            let codex_home = pack.join("codex-home");
+            std::fs::create_dir_all(&codex_home).unwrap();
+            std::fs::write(codex_home.join("config.toml"),
+                "[features]\ncodex_handover = true\ncodex_channel = true\n").unwrap();
+            let _on = super::QueueEnvGuard::set(&[
+                ("CODEX_HOME", codex_home.to_str().unwrap()),
+                ("CYS_CODEX_HANDOVER", "on"),
+                ("CYS_CODEX_HANDOVER_ENABLED", "1"),
+                ("CYS_CODEX_CHANNEL", "on"),
+                ("CYS_CODEX_CHANNEL_ENABLED", "1"),
+            ]);
+            let (_, builtin) = cys::pack::PACK_ALL.iter().find(|(name, _)| *name == "agents.json").unwrap();
+            let mut agents: Value = serde_json::from_str(builtin).unwrap();
+            agents["codex"]["handover_enabled"] = json!(true);
+            agents["codex"]["channel_enabled"] = json!(true);
+            std::fs::write(pack.join("agents.json"), serde_json::to_vec(&agents).unwrap()).unwrap();
+
+            for flag in ["--codex-handover", "--codex-channel", "--enable-codex-handover"] {
+                for args in [vec![flag.into()], vec![format!("{flag}=on")], vec![flag.into(), "on".into()]] {
+                    let first = args[0].clone();
+                    assert_eq!(crate::parse_cysd_args(args), crate::CysdCli::Unknown(first));
+                }
+            }
+
+            let (daemon, seat) = wp5_seat("cc-dark-user-inputs", "codex");
+            let _seat_cleanup = SeatCleanup(seat.clone());
+            let state = crate::state::state_dir(&daemon.socket_path);
+            let hold_path = state.join(crate::state::WRITE_HOLDS_FILE);
+            std::fs::write(state.join("autopilot.json"), serde_json::to_vec(&json!({
+                "paused": false, "codex_handover_enabled": true, "codex_channel_enabled": true
+            })).unwrap()).unwrap();
+            for method in ["queue.handover.enable", "queue.codex_channel.enable"] {
+                let request = cys::Request { id: json!(1), method: method.into(), params: json!({"enabled": true}) };
+                let crate::handlers::Reply::Single(response) =
+                    crate::handlers::dispatch(&daemon, request, Some(std::process::id())) else {
+                        panic!("expected one response for {method}");
+                    };
+                assert_eq!(response["error"]["code"], "method_not_found", "{method}: {response}");
+            }
+            // No install_env: this is the same constant the release build uses.
+            assert!(!cc::handover_enabled(&daemon), "release gate admitted handover with user inputs set to ON");
+            arm_held(&seat);
+            let sent = dark_rpc(&daemon, "surface.send_text", json!({
+                "surface_id": seat.id, "text": "ordinary message with activation candidates",
+                "queued": true, "quiet": true, "codex_handover": true, "codex_channel": true,
+            }));
+            assert_eq!(sent["queued"], true);
+            let id = sent["queue_entry_id"].as_str().unwrap();
+            let role = "worker-dark-inputs";
+            *seat.role.lock().unwrap() = Some(role.into());
+            daemon.roles.lock().unwrap().insert(role.into(), seat.id);
+            tick(&daemon);
+            assert!(blocked_reason(&seat).starts_with("alt_screen"), "ordinary queue hit the eligible pane verdict");
+            assert!(!cc::test_seat_busy(&seat), "handover worker started");
+            assert!(!hold_path.try_exists().unwrap(), "queued send created a hold file");
+            daemon.persist_queue_state();
+            assert!(daemon.queue_wal_durable());
+
+            let reboot = Daemon::new(daemon.socket_path.clone());
+            assert!(!cc::handover_enabled(&reboot), "restart admitted a user switch");
+            assert!(reboot.restored_queue.lock().unwrap().iter().any(|row| row["id"] == id));
+            let target = reboot.create_surface(None, Some("sleep 30".into()), None, Some(role.into()), 24, 80).unwrap();
+            let _target_cleanup = SeatCleanup(target.clone());
+            reboot.surfaces.lock().unwrap().insert(target.id, target.clone());
+            *target.agent_meta.lock().unwrap() = Some(("codex".into(), "worker".into()));
+            arm_held(&target);
+            tick(&reboot);
+            assert!(blocked_reason(&target).starts_with("alt_screen"), "restored row hit the eligible pane verdict");
+            assert!(target.pending_queue.lock().unwrap().iter().any(|entry| entry.id == id));
+            assert!(!cc::test_seat_busy(&target), "restart started a handover worker");
+            assert!(!hold_path.try_exists().unwrap(), "restart created a hold file");
+
+            // Separate positive premise for settlement: supply a readable old
+            // hold after the clean restart checks, then leave it unchanged on boot.
+            let hold = hold_record(id, "handover");
+            reboot.persist_queue_state();
+            let bytes = serde_json::to_vec(&[&hold]).unwrap();
+            std::fs::write(&hold_path, &bytes).unwrap();
+            let recovery = Daemon::new(reboot.socket_path.clone());
+            assert!(cc::test_recovery_waiting(&recovery, &hold.request_id), "boot loaded eligible settlement work");
+            tick(&recovery);
+            assert!(cc::test_recovery_waiting(&recovery, &hold.request_id), "settlement worker started");
+            assert_eq!(std::fs::read(&hold_path).unwrap(), bytes);
+            for d in [&daemon, &reboot, &recovery] {
+                for name in ["queue.handed_over", "queue.handover_unknown", "queue.codex_channel_skipped", "queue.handover_settlement_failed"] {
+                    assert!(events(d, name).is_empty(), "user inputs caused channel event {name}");
+                }
+            }
+        }
+
+        fn dark_rpc(daemon: &Arc<Daemon>, method: &str, params: Value) -> Value {
+            let req = cys::Request { id: json!(1), method: method.into(), params };
+            let crate::handlers::Reply::Single(response) = crate::handlers::dispatch(daemon, req, Some(std::process::id())) else {
+                panic!("expected one {method} response");
+            };
+            assert_eq!(response["ok"], true, "{method}: {response}");
+            response["result"].clone()
+        }
+
+        fn assert_dark_no_records(daemon: &Arc<Daemon>, fake: &Fake, phase: &str) {
+            let dir = crate::state::state_dir(&daemon.socket_path);
+            assert!(!daemon.write_holds.lock().unwrap().values().any(|hold| hold.kind == "handover"), "{phase}: RAM hold");
+            assert!(!crate::state::load_write_holds(&dir).values().any(|hold| hold.kind == "handover"), "{phase}: saved hold");
+            assert!(!ledger_recs(daemon).iter().any(|row| {
+                row["origin"].as_str().is_some_and(|origin| origin.starts_with("queue_handover"))
+            }), "{phase}: terminal record");
+            for name in ["queue.handed_over", "queue.handover_unknown", "queue.codex_channel_skipped", "queue.handover_settlement_failed"] {
+                assert!(events(daemon, name).is_empty(), "{phase}: {name}");
+            }
+            assert!(fake.calls().is_empty(), "{phase}: no channel machine call");
+        }
+
+        #[test]
+        fn cc_dark_lifecycle_creates_no_handover_and_preserves_typed_delivery() {
+            let _lock = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-dark-lifecycle");
+            let (daemon, seat) = wp5_seat("cc-dark-lifecycle", "codex");
+            let _seat_cleanup = SeatCleanup(seat.clone());
+            let fake = Fake::new();
+            fake.handover_enabled.store(false, Ordering::Relaxed);
+            let installed = cc::install_env(&daemon, fake.clone());
+            arm_held(&seat);
+            let send = dark_rpc(&daemon, "surface.send_text", json!({
+                "surface_id": seat.id, "text": "ordinary dark queue send", "queued": true, "quiet": true,
+            }));
+            assert_eq!(send["queued"], true);
+            tick(&daemon);
+            assert!(blocked_reason(&seat).starts_with("alt_screen"), "prove the pane reached the handover candidate branch");
+            assert!(!cc::test_seat_busy(&seat), "OFF did not admit a worker");
+            assert_dark_no_records(&daemon, &fake, "send and blocked tick");
+
+            assert_eq!(daemon.set_paused(true), 0);
+            let cleared = dark_rpc(&daemon, "queue.clear", json!({"surface_id": seat.id}));
+            assert_eq!(cleared["cleared"], 1, "cancel removed the ordinary queued request");
+            daemon.set_paused(false);
+            assert_dark_no_records(&daemon, &fake, "cancel");
+
+            let body = enqueue(&daemon, &seat, "ordinary body to rehome", None);
+            let role = "worker-dark";
+            #[cfg(windows)]
+            let _trace = crate::state::channel_eof_trace::arm(6);
+            let successor = daemon.create_surface(None, Some("sleep 30".into()), None, Some(role.into()), 24, 80).unwrap();
+            let _successor_cleanup = SeatCleanup(successor.clone());
+            daemon.surfaces.lock().unwrap().insert(successor.id, successor.clone());
+            daemon.roles.lock().unwrap().insert(role.into(), successor.id);
+            crate::handlers::test_migrate_seat_queue(&daemon, &seat, &successor, role);
+            assert_eq!(successor.pending_queue.lock().unwrap().front().map(|entry| entry.id.as_str()), Some(body.as_str()));
+            assert_dark_no_records(&daemon, &fake, "takeover queue migration");
+
+            successor.child.lock().unwrap().kill().expect("stop the fixture seat before production reap");
+            wait_for_eof("fixture successor EOF", &successor);
+            super::super::close_surface(&daemon, successor.id, super::super::CloseCause::Reap).unwrap();
+            assert!(daemon.restored_queue.lock().unwrap().iter().any(|row| row["id"] == body));
+            assert_dark_no_records(&daemon, &fake, "reap");
+            drop(installed);
+
+            let reboot = Daemon::new(daemon.socket_path.clone());
+            let _installed = cc::install_env(&reboot, fake.clone());
+            assert!(reboot.restored_queue.lock().unwrap().iter().any(|row| row["id"] == body));
+            let ready = reboot.create_surface(None, Some("sleep 30".into()), None, Some(role.into()), 24, 80).unwrap();
+            let _ready_cleanup = SeatCleanup(ready.clone());
+            reboot.surfaces.lock().unwrap().insert(ready.id, ready.clone());
+            *ready.agent_meta.lock().unwrap() = Some(("codex".into(), "worker".into()));
+            arm_ready(&ready);
+            wait_for("ordinary typed receipt after restart", 8, || {
+                tick(&reboot);
+                ledger_recs(&reboot).iter().any(|row| row["origin"] == "queue_receipt" && row["queue_entry_id"] == body)
+            });
+            assert_dark_no_records(&reboot, &fake, "restart and ready-pane delivery");
+        }
+
+        #[test]
+        fn cc_dark_existing_recovery_remains_held_without_new_records() {
+            let _lock = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-dark-recovery");
+            let (daemon, seat) = wp5_seat("cc-dark-recovery", "codex");
+            let _cleanup = SeatCleanup(seat.clone());
+            let id = enqueue(&daemon, &seat, "preexisting handover fixture", None);
+            let hold = hold_record(&id, "handover");
+            daemon.write_holds.lock().unwrap().insert(id.clone(), hold.clone());
+            #[cfg(windows)]
+            let _seed_sync = cc::mac_sync::enable(&daemon);
+            cc::test_persist_holds(&daemon).unwrap();
+            daemon.persist_queue_state();
+            let reboot = Daemon::new(daemon.socket_path.clone());
+            let fake = Fake::new();
+            fake.handover_enabled.store(false, Ordering::Relaxed);
+            let _installed = cc::install_env(&reboot, fake.clone());
+            assert!(cc::test_recovery_waiting(&reboot, &hold.request_id), "prior pending work exists on boot");
+            tick(&reboot);
+            assert!(cc::test_recovery_waiting(&reboot, &hold.request_id), "OFF must not schedule boot settlement");
+            let dir = crate::state::state_dir(&reboot.socket_path);
+            let holds = crate::state::load_write_holds(&dir);
+            assert_eq!(holds.len(), 1);
+            assert_eq!(holds.get(&id), Some(&hold));
+            assert!(ledger_recs(&reboot).is_empty());
+            assert!(fake.calls().is_empty());
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn cc_reordered_wal_keeps_non_head_handover_out_of_both_selectors() {
+            let _lock = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-reordered-wal");
+            let control = super::drill_daemon("cc-reordered-control");
+            let received = crate::state::state_dir(&control.socket_path).join("typed-wire.bin");
+            let command = format!("stty raw -echo; exec cat > '{}'", received.display());
+            let control_seat = control.create_surface(None, Some(command), None, None, 24, 110).unwrap();
+            let _control_cleanup = SeatCleanup(control_seat.clone());
+            control.surfaces.lock().unwrap().insert(control_seat.id, control_seat.clone());
+            *control_seat.agent_meta.lock().unwrap() = Some(("codex".into(), "worker".into()));
+            crate::agent_queue_tests::recorder_file_ready(&received);
+            enqueue(&control, &control_seat, "ordinary control", Some("surface:9"));
+            enqueue(&control, &control_seat, "second control", Some("surface:9"));
+            arm_ready(&control_seat);
+            let baseline = "[큐 다이제스트 2건 · 발신 surface:9]\n[1/2] ordinary control\n[2/2] second control\n";
+            let expected = crate::agent_write::Plan::paste(baseline).with_submit(400, 0).planned_bytes();
+            wait_for("ordinary typed digest reaches its PTY", 6, || {
+                tick(&control);
+                std::fs::metadata(&received).is_ok_and(|m| m.len() >= expected.len() as u64)
+            });
+            assert_eq!(std::fs::read(&received).unwrap(), expected, "ordinary typed wire bytes");
+
+            let mut repeated = Vec::new();
+            for held in [false, true] {
+                let tag = if held { "cc-reordered-channel" } else { "cc-reordered-typed" };
+                let (before, old) = wp5_seat(tag, "codex");
+                let _old_cleanup = SeatCleanup(old.clone());
+                let role = format!("{tag}-seat");
+                *old.role.lock().unwrap() = Some(role.clone());
+                let earlier = crate::state::now_epoch() - 20.0;
+                let owned = enqueue(&before, &old, "previously handed over", Some("surface:9"));
+                let ordinary = enqueue(&before, &old, "send this once", Some("surface:9"));
+                old.pending_queue.lock().unwrap().back_mut().unwrap().enqueued_at = earlier;
+                before.write_holds.lock().unwrap().insert(owned.clone(), hold_record(&owned, "handover"));
+                before.persist_write_holds();
+                before.persist_queue_state();
+                assert!(before.queue_wal_durable(), "fixture WAL write");
+
+                let restarted = Daemon::new(before.socket_path.clone());
+                assert_eq!(restarted.write_holds.lock().unwrap().get(&owned).unwrap().request_id, owned);
+                let state = restarted.create_surface(None, Some("sleep 30".into()), None, Some(role),
+                    24, 80).expect("fresh restart surface");
+                let _new_cleanup = SeatCleanup(state.clone());
+                restarted.surfaces.lock().unwrap().insert(state.id, state.clone());
+                *state.agent_meta.lock().unwrap() = Some(("codex".into(), "worker".into()));
+                assert_eq!(restarted.rehome_restored_queue(), 1, "daemon-owned row does not rehome");
+                let protected = restarted.restored_queue.lock().unwrap().iter()
+                    .find(|row| row["id"] == owned).cloned().expect("owned WAL row");
+                // Also exercise the selector against a live queue projection
+                // of the exact same protected member behind the ordinary head.
+                state.pending_queue.lock().unwrap().push_back(crate::state::queue_entry_from_row(&protected));
+                assert_eq!(state.pending_queue.lock().unwrap().iter().map(|entry| entry.id.clone())
+                    .collect::<Vec<_>>(), [ordinary.clone(), owned.clone()], "WAL rehome must put the earlier ordinary row first");
+
+                let fake = Fake::new();
+                let _fake = cc::install_env(&restarted, fake.clone());
+                if held { arm_held(&state); } else { arm_ready(&state); }
+                let combined_sha = crate::delivery::digest_text(
+                    "[큐 다이제스트 2건 · 발신 surface:9]\n[1/2] send this once\n[2/2] previously handed over\n",
+                );
+                let mut duplicate = false;
+                wait_for("the two restored rows resolve separately or the old request is repeated", 8, || {
+                    tick(&restarted);
+                    let ledger = ledger_recs(&restarted);
+                    duplicate = ledger.iter().any(|row| row["origin"] == "queue"
+                        && row["queue_entry_id"] == ordinary
+                        && (row["sha256"] == combined_sha || row["digest_parts"].as_array().is_some_and(|parts|
+                            parts.iter().any(|part| part["queue_entry_id"] == owned))))
+                        || fake.cli_calls().iter().any(|call| matches!(call, Call::Cli { argv, .. }
+                            if argv.iter().any(|arg| arg.contains("previously handed over"))));
+                    let ordinary_done = if held {
+                        sender_events(&restarted, "queue.handed_over").iter().any(|event|
+                            event["payload"]["entry_ids"] == json!([ordinary]))
+                    } else {
+                        ledger.iter().any(|row| row["origin"] == "queue_receipt"
+                            && row["queue_entry_id"] == ordinary)
+                    };
+                    let old_done = sender_events(&restarted, "queue.handover_unknown").iter().any(|event|
+                        event["payload"]["entry_ids"] == json!([owned]) && event["payload"]["request_id"] == owned);
+                    duplicate || (ordinary_done && old_done)
+                });
+                if duplicate { repeated.push(tag); }
+            }
+            assert!(repeated.is_empty(), "protected non-head row was selected again by {repeated:?}");
+        }
+
+        #[test]
+        fn cc_reaped_seat_leaves_failed_terminal_settlement_reachable() {
+            let _lock = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-reaped-settlement");
+            let (control, ordinary) = wp5_seat("cc-ordinary-wal-bytes", "codex");
+            let _ordinary_cleanup = SeatCleanup(ordinary.clone());
+            let role = Some("cc-ordinary-wal".to_string());
+            *ordinary.role.lock().unwrap() = role.clone();
+            enqueue(&control, &ordinary, "ordinary queued body", Some("surface:9"));
+            let row = crate::state::queue_entry_row(ordinary.id, &role, ordinary.pending_queue.lock().unwrap().front().unwrap());
+            let control_dir = crate::state::state_dir(&control.socket_path);
+            control.persist_queue_state();
+            assert_eq!(std::fs::read(control_dir.join("queue-state.json")).unwrap(), serde_json::to_vec(&[row]).unwrap(),
+                "the ordinary active WAL is byte-for-byte the existing row format");
+            assert_eq!(std::fs::read(control_dir.join("queue-expired.json")).unwrap(), b"[]");
+
+            #[cfg(windows)]
+            let _trace = crate::state::channel_eof_trace::arm(18);
+            let (d, s) = wp5_seat("cc-reaped-settlement", "codex");
+            let _cleanup = SeatCleanup(s.clone());
+            *s.role.lock().unwrap() = Some("cc-reap-fixture".into());
+            let fake = Fake::new();
+            let _fake = cc::install_env(&d, fake.clone());
+            let ledger = crate::delivery::ledger_path(&d.socket_path);
+            let saved = ledger.with_extension("fixture-before-terminal");
+            let (blocked_path, prior) = (ledger.clone(), saved.clone());
+            *fake.on_cli.lock().unwrap() = Some(Box::new(move || {
+                std::fs::rename(&blocked_path, &prior).expect("pre-record must already exist");
+                std::fs::create_dir(&blocked_path).expect("a directory refuses the terminal append");
+                json!({"terminal_append_blocked": true})
+            }));
+            fake.set_cli(vec![CliRun { timed_out: true, ..CliRun::default() }]);
+            let id = enqueue(&d, &s, "handover outcome after reap", Some("surface:9"));
+            arm_held(&s);
+            tick(&d);
+            wait_for("terminal append refused", 6, || !events(&d, "delivery.record_failed").is_empty());
+            assert_eq!(fake.cli_calls().len(), 1, "claimed child ran once");
+            assert!(sender_events(&d, "queue.handover_unknown").is_empty());
+            assert!(saved.is_file() && ledger.is_dir(), "fixture must refuse terminal append without a row");
+            s.child.lock().unwrap().kill().expect("stop only the fixture seat");
+            wait_for_eof("fixture seat EOF", &s);
+            super::super::close_surface(&d, s.id, super::super::CloseCause::Reap).expect("actual fixture reap path");
+            assert!(d.get_surface(s.id).is_none(), "reap removed the original seat");
+            d.persist_queue_state();
+            let wal = crate::state::state_dir(&d.socket_path).join("queue-state.json");
+            let before: Vec<Value> = serde_json::from_slice(&std::fs::read(&wal).unwrap()).unwrap();
+            let retained_during_failure = before.iter().any(|entry| entry["id"] == id);
+            std::fs::rename(&ledger, ledger.with_extension("fixture-block-disabled")).expect("preserve blocked destination fixture");
+            std::fs::rename(&saved, &ledger).expect("restore the usable ledger");
+            wait_for("daemon settles UNKNOWN after seat removal", 8, || {
+                tick(&d);
+                sender_events(&d, "queue.handover_unknown").iter().any(|event| event["payload"]["entry_ids"] == json!([id]))
+            });
+            assert!(retained_during_failure, "a failed terminal record must leave the claimed row in the WAL through reap");
+            d.persist_queue_state();
+            let after: Vec<Value> = serde_json::from_slice(&std::fs::read(&wal).unwrap()).unwrap();
+            assert!(!after.iter().any(|entry| entry["id"] == id));
+            assert_eq!(sender_events(&d, "queue.handover_unknown").len(), 1);
+            assert_eq!(ledger_recs(&d).iter().filter(|row| row["origin"] == "queue_handover_unknown"
+                && row["queue_entry_id"] == id).count(), 1);
+            assert_eq!(fake.cli_calls().len(), 1, "reconciliation must never re-hand the row");
+        }
+
+        fn writer_body<'a>(source: &'a str, name: &str) -> &'a str {
+            let start = source.find(&format!("fn {name}(")).expect("writer declaration");
+            let body = &source[start..];
+            &body[..body.find("\n    }").expect("writer end")]
+        }
+
+        #[test]
+        fn cc_red_r2_stale_live_snapshot_cannot_adopt_after_rollback() {
+            let _lock = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-r2-stale");
+            let (d, s) = wp5_seat("cc-r2-stale", "codex");
+            let _cleanup = SeatCleanup(s.clone());
+            let fake = Fake::new();
+            let _fake = cc::install_env(&d, fake.clone());
+            fake.set_cli(vec![norollout_for(LSOF_THREAD)]);
+            let resume_cli = fake.hold_next_cli();
+            let id = enqueue(&d, &s, "original row survives exact refusal", None);
+            arm_held(&s);
+            tick(&d);
+            wait_for("live attempt waiting for its exact no-rollout result", 6, || fake.cli_calls().len() == 1);
+            // The delayed caller carries exactly the value that tick adoption clones under pending_queue.
+            let snapshot = d.write_holds.lock().unwrap().get(&id).cloned().expect("live intent");
+            let state = crate::state::state_dir(&d.socket_path);
+            assert_eq!(crate::state::load_write_holds(&state).get(&id), Some(&snapshot));
+            resume_cli.send(()).unwrap();
+            wait_for("live rollback released the exact intent", 6, || !cc::test_seat_busy(&s));
+            assert!(!crate::state::load_write_holds(&state).contains_key(&id));
+            assert_eq!(s.pending_queue.lock().unwrap().front().unwrap().id, id);
+
+            cc::adopt_handover(&d, &s, snapshot);
+            wait_for("stale snapshot handling ends", 6, || !cc::test_seat_busy(&s));
+            let queued = list_rows(&d, &s).iter().any(|row| row["id"] == id);
+            let unknown = sender_events(&d, "queue.handover_unknown").len();
+            assert_eq!((queued, unknown, fake.cli_calls().len()), (true, 0, 1),
+                "R2-M1: stale live intent discarded the rolled-back row or invented UNKNOWN");
+        }
+
+        #[test]
+        fn cc_red_r2_reaped_timeout_settles_after_boot_without_a_role() {
+            let _lock = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-r2-no-role");
+            #[cfg(windows)]
+            let _trace = crate::state::channel_eof_trace::arm(22);
+            let (d, s) = wp5_seat("cc-r2-no-role", "codex");
+            let _cleanup = SeatCleanup(s.clone());
+            assert_eq!(*s.role.lock().unwrap(), None);
+            let fake = Fake::new();
+            let _fake = cc::install_env(&d, fake.clone());
+            let ledger = crate::delivery::ledger_path(&d.socket_path);
+            let saved = ledger.with_extension("pre-terminal");
+            let (blocked, previous) = (ledger.clone(), saved.clone());
+            *fake.on_cli.lock().unwrap() = Some(Box::new(move || {
+                std::fs::rename(&blocked, &previous).expect("pre-record exists before child invocation");
+                std::fs::create_dir(&blocked).expect("refuse terminal append");
+                json!(true)
+            }));
+            fake.set_cli(vec![CliRun { timed_out: true, ..CliRun::default() }]);
+            let id = enqueue(&d, &s, "roleless row retained after timeout", None);
+            arm_held(&s);
+            tick(&d);
+            wait_for("settlement parked on terminal append refusal", 6, || {
+                !events(&d, "delivery.record_failed").is_empty() && !cc::test_seat_busy(&s)
+            });
+            assert_eq!(fake.cli_calls().len(), 1);
+            assert!(ledger.is_dir() && saved.is_file());
+            assert!(events(&d, "queue.handover_unknown").is_empty());
+            let state = crate::state::state_dir(&d.socket_path);
+            let intent = crate::state::load_write_holds(&state)[&id].clone();
+            s.child.lock().unwrap().kill().expect("stop only the fixture seat");
+            wait_for_eof("fixture seat EOF", &s);
+            super::super::close_surface(&d, s.id, super::super::CloseCause::Reap).unwrap();
+            assert!(d.get_surface(s.id).is_none());
+            d.try_persist_queue_state(std::slice::from_ref(&id), true).unwrap();
+            std::fs::rename(&ledger, ledger.with_extension("terminal-block-removed")).unwrap();
+            std::fs::rename(&saved, &ledger).unwrap();
+
+            drop(_fake);
+            let restarted = Daemon::new(d.socket_path.clone());
+            let new_fake = Fake::new();
+            let _new_fake = cc::install_env(&restarted, new_fake.clone());
+            assert!(!Arc::ptr_eq(&restarted, &d));
+            assert!(restarted.surfaces.lock().unwrap().is_empty());
+            assert_eq!(restarted.write_holds.lock().unwrap().get(&id), Some(&intent));
+            assert!(restarted.restored_queue.lock().unwrap().iter()
+                .any(|row| row["id"] == id && row["role"].is_null()));
+            assert!(!ledger_recs(&restarted).iter().any(|row| row["request_id"] == intent.request_id));
+            wait_for("R2-M2: writable ledger settles the original request without any replacement seat", 5, || {
+                tick(&restarted);
+                ledger_recs(&restarted).iter().any(|row| row["request_id"] == intent.request_id
+                    && row["origin"] == "queue_handover_unknown")
+                    && !restarted.write_holds.lock().unwrap().contains_key(&id)
+            });
+            let rows = ledger_recs(&restarted);
+            let terminals: Vec<_> = rows.iter().filter(|row| row["request_id"] == intent.request_id).collect();
+            assert_eq!(terminals.len(), 1);
+            assert_eq!(terminals[0]["entry_ids"], json!([id]));
+            assert!(!rpc_entries(&restarted, json!({"include_expired": true})).iter().any(|row| row["id"] == id));
+            for name in ["queue-state.json", "queue-expired.json"] {
+                let rows: Vec<Value> = serde_json::from_slice(&std::fs::read(state.join(name)).unwrap()).unwrap();
+                assert!(!rows.iter().any(|row| row["id"] == id), "{name} retained the settled row");
+            }
+            assert!(new_fake.cli_calls().is_empty(), "recovery must never start a channel child");
+        }
+
+        #[test]
+        fn cc_red_d1_pause_and_mutations_respect_the_launch_boundary() {
+            let _lock = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-d1-launch");
+            let (before, pre) = wp5_seat("cc-d1-pre-claim", "codex");
+            let _pre_cleanup = SeatCleanup(pre.clone());
+            let pre_fake = Fake::new();
+            let _pre_fake = cc::install_env(&before, pre_fake.clone());
+            let (at_probe, probing) = mpsc::channel();
+            let (release_probe, wait_probe) = mpsc::channel();
+            *pre_fake.final_lsof_latch.lock().unwrap() = Some((at_probe, wait_probe));
+            let pre_id = enqueue(&before, &pre, "pause wins before claim", None);
+            arm_held(&pre);
+            tick(&before);
+            probing.recv_timeout(Duration::from_secs(6)).expect("before final launch claim");
+            let pre_state = crate::state::state_dir(&before.socket_path);
+            assert!(crate::state::load_write_holds(&pre_state).contains_key(&pre_id));
+            assert_eq!(before.set_paused(true), 0, "pending claim is cancellable");
+            release_probe.send(()).unwrap();
+            wait_for("pre-claim cancellation rolls back", 6, || !cc::test_seat_busy(&pre));
+            assert!(pre_fake.cli_calls().is_empty(), "no native boundary call after cancellation wins");
+            assert!(!crate::state::load_write_holds(&pre_state).contains_key(&pre_id));
+            assert_eq!(pre.pending_queue.lock().unwrap().front().unwrap().id, pre_id);
+
+            #[cfg(windows)]
+            let _trace = crate::state::channel_eof_trace::arm(19);
+            let (after, post) = wp5_seat("cc-d1-post-claim", "codex");
+            let _post_cleanup = SeatCleanup(post.clone());
+            let post_fake = Fake::new();
+            let _post_fake = cc::install_env(&after, post_fake.clone());
+            let (at_cli, at_spawn_boundary) = mpsc::channel();
+            *post_fake.on_cli.lock().unwrap() = Some(Box::new(move || {
+                at_cli.send(()).unwrap();
+                Value::Null
+            }));
+            let release_cli = post_fake.hold_next_cli();
+            let first = enqueue(&after, &post, "committed head", Some("surface:9"));
+            let second = enqueue(&after, &post, "committed second member", Some("surface:9"));
+            let members = [first.clone(), second.clone()];
+            for row in post.pending_queue.lock().unwrap().iter_mut() {
+                row.enqueued_at -= 60.0;
+            }
+            arm_held(&post);
+            tick(&after);
+            at_spawn_boundary.recv_timeout(Duration::from_secs(6)).expect("after claim, at fake native-call boundary");
+            let post_state = crate::state::state_dir(&after.socket_path);
+            assert_eq!(crate::state::load_write_holds(&post_state)[&first].entry_ids, members);
+            let wrote = post.inject_track.wrote();
+            arm_ready(&post);
+            let forced = super::super::force_deliver_entry(&after, &post, Some(&second), true);
+            assert!(forced.is_err(), "force cannot type the claimed member");
+            let reordered = !events(&after, "queue.reordered").is_empty();
+            let order: Vec<_> = post.pending_queue.lock().unwrap().iter().map(|row| row.id.clone()).collect();
+            let dropped = super::super::drop_queue_entry(&after, &second, Some(post.id), crate::state::now_epoch(), false);
+            assert!(matches!(dropped, Err(super::super::QueueOpDenied::Inflight)));
+            let clear = cys::Request { id: json!(1), method: "queue.clear".into(), params: json!({"surface_id": post.id}) };
+            let crate::handlers::Reply::Single(cleared) = crate::handlers::dispatch(&after, clear, None) else {
+                panic!("expected queue.clear response");
+            };
+            assert_eq!(cleared["ok"], true, "{cleared}");
+            assert_eq!(cleared["result"]["cleared"], 0, "{cleared}");
+            for row in post.pending_queue.lock().unwrap().iter_mut() {
+                row.ttl_secs = Some(1);
+            }
+            super::super::queue_expiry_pass(&after);
+            assert!(post.expired_queue.lock().unwrap().is_empty());
+            let next = after.create_surface(None, Some("sleep 30".into()), None, None, 24, 80).unwrap();
+            let _next_cleanup = SeatCleanup(next.clone());
+            crate::handlers::test_migrate_seat_queue(&after, &post, &next, "worker");
+            assert!(next.pending_queue.lock().unwrap().is_empty(), "migration left the claimed batch with its owner");
+            assert_eq!(after.set_paused(true), 1, "pause reports a committed seat as uncancellable");
+            post.child.lock().unwrap().kill().expect("stop only the fixture seat");
+            wait_for_eof("committed fixture EOF", &post);
+            super::super::close_surface(&after, post.id, super::super::CloseCause::Reap).unwrap();
+            assert!(after.get_surface(post.id).is_none());
+            let detached_uncancellable = after.set_paused(true);
+            assert!(sender_events(&after, "queue.handed_over").is_empty());
+            assert!(crate::state::load_write_holds(&post_state).contains_key(&first));
+            release_cli.send(()).unwrap();
+            wait_for("committed runner completes after reap", 6, || !cc::test_seat_busy(&post));
+            let results = sender_events(&after, "queue.handed_over");
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0]["payload"]["entry_ids"], json!(members));
+            assert_eq!(post_fake.cli_calls().len(), 1);
+            assert_eq!(post.inject_track.wrote(), wrote);
+            assert_eq!((reordered, order, detached_uncancellable), (false, members.to_vec(), 1),
+                "D1: a committed non-head was reordered or a detached launch went unreported");
+        }
+
+        #[test]
+        fn cc_red_d2_same_second_restart_does_not_reuse_a_cleanup_member_id() {
+            let _lock = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-d2-boot-seed");
+            let old = super::drill_daemon("cc-d2-boot-seed");
+            let state = crate::state::state_dir(&old.socket_path);
+            old.persist_queue_state();
+            for name in ["queue-state.json", "queue-expired.json"] {
+                assert_eq!(std::fs::read(state.join(name)).unwrap(), b"[]");
+            }
+            let previous = old.next_queue_entry("prior body already handed over".into(), None, "test");
+            assert_eq!(previous.seq, 1, "the prior request uses the next empty-WAL ID");
+            let intent = hold_record(&previous.id, "handover");
+            old.write_holds.lock().unwrap().insert(previous.id.clone(), intent.clone());
+            #[cfg(windows)]
+            let _seed_sync = cc::mac_sync::enable(&old);
+            cc::test_persist_holds(&old).unwrap();
+            #[cfg(windows)]
+            let terminal = cc::mac_sync::terminal_scope(&old);
+            assert!(crate::delivery::record_handover_terminal(&old, 1, &json!({
+                "request_id": intent.request_id, "entry_ids": intent.entry_ids,
+                "state": "handed_over", "confirmed": false, "via": "codex-queue",
+            }), false));
+            #[cfg(windows)]
+            drop(terminal);
+
+            let mut restarted = Daemon::new(old.socket_path.clone());
+            // Pin the allocator's start second only. The constructor has already read the real WALs and intent.
+            Arc::get_mut(&mut restarted).expect("private, fresh daemon").started_at = old.started_at;
+            let _channel = cc::install_env(&restarted, Fake::new());
+            assert!(!Arc::ptr_eq(&restarted, &old));
+            assert_eq!(crate::state::load_write_holds(&state)[&previous.id], intent);
+            let s = restarted.create_surface(None, Some("sleep 30".into()), None, None, 24, 80).unwrap();
+            let _cleanup = SeatCleanup(s.clone());
+            restarted.surfaces.lock().unwrap().insert(s.id, s.clone());
+            *s.agent_meta.lock().unwrap() = Some(("codex".into(), "worker".into()));
+            let id = enqueue(&restarted, &s, "new ordinary body", None);
+            restarted.persist_queue_state();
+            let entry = rpc_entries(&restarted, json!({"full": true})).into_iter()
+                .find(|row| row["id"] == id).expect("fresh row independently addressable before cleanup");
+            assert_eq!(entry["text"], "new ordinary body");
+            arm_ready(&s);
+            wait_for("cleanup finishes so the new row can take the ordinary path", 6, || {
+                tick(&restarted);
+                !restarted.write_holds.lock().unwrap().contains_key(&previous.id) && !cc::test_seat_busy(&s)
+                    && (id == previous.id || ledger_recs(&restarted).iter()
+                        .any(|row| row["origin"] == "queue_receipt" && row["queue_entry_id"] == id))
+            });
+            let records = ledger_recs(&restarted);
+            let delivered = records.iter().filter(|row| row["origin"] == "queue_receipt" && row["queue_entry_id"] == id).count();
+            assert_ne!(id, previous.id,
+                "D2: same-second boot reused the old cleanup member ID, new-body delivery receipts={delivered}");
+            assert_eq!(delivered, 1, "the freshly allocated body was delivered once");
+        }
+
+        #[test]
+        fn cc_red_d2_cleanup_does_not_remove_a_conflicting_live_body() {
+            let _lock = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-d2-member-conflict");
+            let old = super::drill_daemon("cc-d2-member-conflict");
+            let previous = old.next_queue_entry("old cleanup member".into(), None, "test");
+            let intent = hold_record(&previous.id, "handover");
+            old.write_holds.lock().unwrap().insert(previous.id.clone(), intent.clone());
+            #[cfg(windows)]
+            let _seed_sync = cc::mac_sync::enable(&old);
+            cc::test_persist_holds(&old).unwrap();
+            old.persist_queue_state();
+            #[cfg(windows)]
+            let terminal = cc::mac_sync::terminal_scope(&old);
+            assert!(crate::delivery::record_handover_terminal(&old, 1, &json!({
+                "request_id": intent.request_id, "entry_ids": intent.entry_ids,
+                "state": "handed_over", "confirmed": false, "via": "codex-queue",
+            }), false));
+            #[cfg(windows)]
+            drop(terminal);
+
+            let restarted = Daemon::new(old.socket_path.clone());
+            let _channel = cc::install_env(&restarted, Fake::new());
+            let s = restarted.create_surface(None, Some("sleep 30".into()), None, None, 24, 80).unwrap();
+            let _cleanup = SeatCleanup(s.clone());
+            restarted.surfaces.lock().unwrap().insert(s.id, s.clone());
+            *s.agent_meta.lock().unwrap() = Some(("codex".into(), "worker".into()));
+            let _ = restarted.next_queue_entry("use the first suffix in the fixture".into(), None, "test");
+            let mut new = restarted.next_queue_entry("different body with conflicting member ID".into(), None, "test");
+            assert_ne!(new.seq, previous.seq, "immutable sequence witnesses the conflicting member");
+            new.id.clone_from(&previous.id);
+            s.pending_queue.lock().unwrap().push_back(new.clone());
+            restarted.try_persist_queue_state(std::slice::from_ref(&new.id), true).unwrap();
+            arm_ready(&s);
+            tick(&restarted);
+            wait_for("cleanup or conflict decision finishes", 6, || !cc::test_seat_busy(&s));
+            let state = crate::state::state_dir(&restarted.socket_path);
+            let rows: Vec<Value> = serde_json::from_slice(&std::fs::read(state.join("queue-state.json")).unwrap()).unwrap();
+            assert!(rows.iter().any(|row| row["id"] == new.id && row["text"] == new.text && row["seq"] == new.seq),
+                "D2: old cleanup removed a different live-born body from the WAL");
+        }
+
+        #[test]
+        fn cc_option_b_checkpoints_outcome_in_a_legacy_readable_active_hold() {
+            // v0.15.5 deserializes the whole array into records with these six required fields.
+            #[derive(Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+            struct LegacyHold {
+                kind: String,
+                reason: String,
+                request_id: String,
+                entry_ids: Vec<String>,
+                body_offset: usize,
+                held_at: f64,
+            }
+
+            let _lock = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-b-legacy");
+            let (d, s) = wp5_seat("cc-b-legacy", "codex");
+            let _seat = SeatCleanup(s.clone());
+            let fake = Fake::new();
+            let env = cc::install_env(&d, fake.clone());
+            let dir = crate::state::state_dir(&d.socket_path);
+            let holds_path = dir.join(crate::state::WRITE_HOLDS_FILE);
+            let mut typed = hold_record("typed-control", "partial_unknown");
+            typed.held_at = 1.25;
+            d.write_holds.lock().unwrap().insert(typed.entry_ids[0].clone(), typed);
+            d.persist_write_holds();
+            let typed_bytes = std::fs::read(&holds_path).unwrap();
+            let typed_only: Vec<LegacyHold> = serde_json::from_slice(&typed_bytes).unwrap();
+            assert_eq!(typed_only.len(), 1);
+            assert_eq!(typed_bytes, serde_json::to_vec(&typed_only).unwrap(), "typed-only wire remains byte-identical");
+
+            let ledger = crate::delivery::ledger_path(&d.socket_path);
+            let saved_ledger = ledger.with_extension("b-before-terminal");
+            let (path, prior) = (ledger.clone(), saved_ledger.clone());
+            *fake.on_cli.lock().unwrap() = Some(Box::new(move || {
+                std::fs::rename(&path, &prior).unwrap();
+                std::fs::create_dir(&path).unwrap();
+                Value::Null
+            }));
+            let id = enqueue(&d, &s, "accepted before a terminal ledger refusal", None);
+            arm_held(&s);
+            tick(&d);
+            wait_for("terminal append refused with saved transport result", 6, || {
+                !events(&d, "delivery.record_failed").is_empty() && !cc::test_seat_busy(&s)
+            });
+            assert!(ledger.is_dir() && saved_ledger.is_file());
+            let active_bytes = std::fs::read(&holds_path).unwrap();
+            let old_reader: Vec<LegacyHold> = serde_json::from_slice(&active_bytes).expect("v0.15.5 whole-array decoder");
+            assert!(old_reader.contains(&typed_only[0]), "active channel record must preserve typed protection in the old reader");
+            let active = old_reader.iter().find(|row| row.kind == "handover").unwrap();
+            assert_eq!(active.entry_ids, [id.clone()]);
+            let rows: Vec<Value> = serde_json::from_slice(&active_bytes).unwrap();
+            let new = rows.iter().find(|row| row["request_id"] == active.request_id).unwrap();
+            assert_eq!(new["handover"]["phase"], "outcome", "B: accepted transport must be durable before terminal ledger append");
+            assert_eq!(new["handover"]["terminal"]["state"], "handed_over");
+
+            std::fs::rename(&ledger, ledger.with_extension("b-disabled-block")).unwrap();
+            std::fs::rename(&saved_ledger, &ledger).unwrap();
+            drop(env);
+            let reboot = Daemon::new(d.socket_path.clone());
+            let _channel = cc::install_env(&reboot, Fake::new());
+            assert!(reboot.surfaces.lock().unwrap().is_empty());
+            wait_for("accepted outcome settles after restart without a seat", 6, || {
+                tick(&reboot);
+                sender_events(&reboot, "queue.handed_over").len() == 1
+            });
+            assert!(sender_events(&reboot, "queue.handover_unknown").is_empty());
+            let rows: Vec<LegacyHold> = serde_json::from_slice(&std::fs::read(holds_path).unwrap()).unwrap();
+            assert_eq!(rows, typed_only, "retirement clears only the active channel record");
+        }
+
+        #[test]
+        fn cc_option_b_wal_failure_retains_the_audited_outcome_until_retirement() {
+            let _lock = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-b-wal-cut");
+            let (d, s) = wp5_seat("cc-b-wal-cut", "codex");
+            let _seat = SeatCleanup(s.clone());
+            let fake = Fake::new();
+            let env = cc::install_env(&d, fake.clone());
+            let dir = crate::state::state_dir(&d.socket_path);
+            let active = dir.join("queue-state.json");
+            let saved = active.with_extension("b-before-cleanup");
+            let (path, prior) = (active.clone(), saved.clone());
+            *fake.on_cli.lock().unwrap() = Some(Box::new(move || {
+                std::fs::rename(&path, &prior).unwrap();
+                std::fs::create_dir(&path).unwrap();
+                Value::Null
+            }));
+            let id = enqueue(&d, &s, "accepted before queue WAL removal failed", None);
+            arm_held(&s);
+            tick(&d);
+            wait_for("audited terminal followed by failed WAL removal", 6, || {
+                !cc::test_seat_busy(&s) && ledger_recs(&d).iter().any(|row| row["origin"] == "queue_handover")
+            });
+            assert!(active.is_dir() && saved.is_file());
+            assert!(sender_events(&d, "queue.handed_over").is_empty());
+            let holds_path = dir.join(crate::state::WRITE_HOLDS_FILE);
+            let rows: Vec<Value> = serde_json::from_slice(&std::fs::read(&holds_path).unwrap()).unwrap();
+            let protected = rows.iter().find(|row| row["entry_ids"] == json!([id])).expect("active guard retained");
+            assert_eq!(protected["handover"]["phase"], "terminal_recorded", "B: WAL failure must preserve the audited-result checkpoint");
+            std::fs::rename(&active, active.with_extension("b-disabled-block")).unwrap();
+            std::fs::rename(&saved, &active).unwrap();
+            let ledger = crate::delivery::ledger_path(&d.socket_path);
+            std::fs::rename(&ledger, ledger.with_extension("b-aged-out")).unwrap();
+            drop(env);
+
+            let reboot = Daemon::new(d.socket_path.clone());
+            let reboot_fake = Fake::new();
+            let _env = cc::install_env(&reboot, reboot_fake.clone());
+            assert!(reboot.restored_queue.lock().unwrap().iter().any(|row| row["id"] == id));
+            wait_for("boot protects the old WAL member until it can retire", 6, || {
+                tick(&reboot);
+                sender_events(&reboot, "queue.handed_over").len() == 1
+            });
+            assert!(reboot_fake.calls().is_empty(), "startup must not replay the accepted body");
+            assert!(sender_events(&reboot, "queue.handover_unknown").is_empty());
+            assert!(ledger_recs(&reboot).is_empty(), "audited checkpoint skips repeat ledger append");
+            assert!(crate::state::load_write_holds(&dir).is_empty());
+            assert_eq!(std::fs::read(active).unwrap(), b"[]");
+        }
+
+        #[test]
+        fn cc_off_reason_refreshes_blocked_file_without_prompt_change() {
+            let _lock = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-off-dirty");
+            let (daemon, s) = wp5_seat("cc-off-dirty", "codex");
+            let _cleanup = SeatCleanup(s.clone());
+            let fake = Fake::new();
+            fake.set_lsof(vec![Err("fixture lookup refusal".into())]);
+            let _env = cc::install_env(&daemon, fake);
+            let id = enqueue(&daemon, &s, "off reason fixture", Some("surface:9"));
+            arm_held(&s);
+            super::super::mark_queue_blocked(&s, super::super::BLOCKED_ALT_SCREEN);
+            super::super::persist_queue_blocked_at(&daemon, Instant::now());
+            let before = c5_read_blocked_file(&daemon);
+            let before = &before["surfaces"][0];
+            assert_eq!(before["head_entry_id"], id);
+            assert!(before["codex_channel"].is_null());
+
+            tick(&daemon);
+            wait_for("live lookup refusal", 5, || cc::off_for(&s, &id).as_deref() == Some("off:codex_lookup_failed"));
+            super::super::persist_queue_blocked_at(&daemon, Instant::now());
+            let after = c5_read_blocked_file(&daemon);
+            let after = &after["surfaces"][0];
+            assert_eq!(after["head_entry_id"], before["head_entry_id"]);
+            assert_eq!(after["blocked_by"], before["blocked_by"]);
+            assert_eq!(after["blocked_since"], before["blocked_since"]);
+            assert_eq!(after["codex_channel"], "off:codex_lookup_failed");
+        }
+
+        /// Wiring witness for signatures and the two sync policies; no injected directory-sync failure.
+        #[test]
+        fn cc_typed_persistence_still_uses_best_effort_directory_sync() {
+            let _typed_holds: fn(&Daemon) = Daemon::persist_write_holds;
+            let _typed_queue: fn(&Daemon) = Daemon::persist_queue_state;
+            let state = include_str!("state.rs");
+            let holds = writer_body(state, "persist_write_holds");
+            assert!(holds.contains("write_json_atomic(&state_dir"), "typed writer changed");
+            assert!(include_str!("governance.rs").contains("let _ = d.sync_all();"), "typed directory sync must stay best effort");
+            let checked = "try_persist_write_holds_durable";
+            let implementation = writer_body(state, checked);
+            assert!(implementation.contains("write_atomic_durable"), "the checked writer must have its own strict call");
+        }
+
+        /// Concurrent round trip and lock-shape pin; it does not park a stale snapshot after capture.
+        #[test]
+        fn cc_typed_and_channel_writers_share_one_snapshot_lock() {
+            let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-concurrent-hold-write");
+            let d = super::drill_daemon("cc-concurrent-hold-write");
+            #[cfg(windows)]
+            let _simulated = cc::mac_sync::enable(&d);
+            let dir = crate::state::state_dir(&d.socket_path);
+            std::fs::create_dir_all(&dir).unwrap();
+            let barrier = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    d.write_holds.lock().unwrap().insert("typed".into(), hold_record("typed", "partial_unknown"));
+                    barrier.wait();
+                    d.persist_write_holds();
+                });
+                d.write_holds.lock().unwrap().insert("channel".into(), hold_record("channel", "handover"));
+                barrier.wait();
+                assert!(cc::test_persist_holds(&d).is_ok(), "checked writer must persist concurrently with the typed writer");
+            });
+            let saved = crate::state::load_write_holds(&dir);
+            assert_eq!(saved.len(), 2);
+            assert_eq!(saved["typed"].kind, "partial_unknown");
+            assert_eq!(saved["channel"].kind, "handover");
+            let state = include_str!("state.rs");
+            for method in ["persist_write_holds", "try_persist_write_holds_durable"] {
+                let writer = writer_body(state, method);
+                let serial = writer.find("write_holds_persist_lock").expect("shared serialization before the snapshot");
+                assert!(serial < writer.find("self.write_holds.lock").expect("snapshot"));
+            }
+        }
+
+        fn checked_writer_calls_in_production(source: &str, needle: &str) -> usize {
+            // An exact leading inner attribute gates the whole module in Rust.
+            // File names and ambiguous cfg expressions still receive the full scan.
+            if source.lines().next() == Some("#![cfg(test)]") {
+                return 0;
+            }
+            let production = source.split("\n#[cfg(test)]\nmod tests {").next().unwrap();
+            production.matches(needle).count()
+        }
+
+        #[test]
+        fn cc_checked_writer_census_distinguishes_test_only_files_from_production() {
+            let needle = ".try_persist_write_holds_durable(";
+            let call = "fn outside_channel(d: &Daemon) { d.try_persist_write_holds_durable(); }\n";
+            let test_file = format!("#![cfg(test)]\n{call}");
+
+            assert_eq!(checked_writer_calls_in_production(call, needle), 1,
+                "a checked writer call in a non-test file must still fail the production census");
+            assert_eq!(checked_writer_calls_in_production(&test_file, needle), 0,
+                "a file compiled only with cfg(test) contributes no production calls");
+        }
+
+        /// Source wiring witness for direct calls to these two checked APIs.
+        #[test]
+        fn cc_checked_writers_have_only_channel_callers() {
+            fn uses_outside_channel(path: &Path, needle: &str) -> usize {
+                if path.is_dir() {
+                    return std::fs::read_dir(path).unwrap().map(|p| uses_outside_channel(&p.unwrap().path(), needle)).sum();
+                }
+                if path.extension().and_then(|ext| ext.to_str()) != Some("rs")
+                    || path.file_name().and_then(|name| name.to_str()) == Some("codex_channel.rs") {
+                    return 0;
+                }
+                let source = std::fs::read_to_string(path).unwrap();
+                checked_writer_calls_in_production(&source, needle)
+            }
+            let channel = include_str!("codex_channel.rs");
+            let runtime = channel.split("\n#[cfg(test)]\nmod tests {").next().unwrap();
+            for writer in ["try_persist_write_holds_durable", "try_persist_queue_state"] {
+                let needle = format!(".{writer}(");
+                assert!(runtime.lines().any(|line| line.contains(&needle) && !line.contains("_daemon.")), "{writer} needs a real channel caller");
+                assert_eq!(uses_outside_channel(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &needle), 0, "{writer}");
+            }
+        }
+
+        #[test]
+        fn cc_corrupt_hold_file_retains_the_existing_empty_map_loader() {
+            let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-corrupt-hold-load");
+            let d = super::drill_daemon("cc-corrupt-hold-load");
+            let dir = crate::state::state_dir(&d.socket_path);
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join(crate::state::WRITE_HOLDS_FILE);
+            std::fs::write(&path, serde_json::to_vec(&[hold_record("valid", "handover")]).unwrap()).unwrap();
+            assert_eq!(crate::state::load_write_holds(&dir).len(), 1, "valid input control");
+            std::fs::write(path, b"{broken json").unwrap();
+            assert!(Daemon::new(d.socket_path.clone()).write_holds.lock().unwrap().is_empty());
+        }
+
+        // ── the fake machine ─────────────────────────────────────────────────────────────────────────────────────────────
+
+        #[derive(Clone, Debug, PartialEq)]
+        enum Call {
+            Agent,
+            Lsof(u32),
+            Version(PathBuf),
+            Cli { exe: PathBuf, home: PathBuf, argv: Vec<String>, timeout: Duration },
+        }
+
+        struct Fake {
+            handover_enabled: AtomicBool,
+            macos: AtomicBool,
+            agent: Mutex<Option<AgentProc>>,
+            lsof: Mutex<VecDeque<Result<String, String>>>,
+            facts: Mutex<HomeFacts>,
+            version: Mutex<Result<String, String>>,
+            /// Scripted `codex queue` runs, one per call, the last one repeating. EMPTY = every call is accepted for its own thread.
+            cli: Mutex<VecDeque<CliRun>>,
+            calls: Mutex<Vec<(Call, std::thread::ThreadId)>>,
+            now: Mutex<Instant>,
+            /// When set, the next `run_cli` blocks until the sender fires (or 20 s pass).
+            gate: Mutex<Option<mpsc::Receiver<()>>>,
+            /// Test-only latch before returning the second process-lock sample, before launch can be claimed.
+            final_lsof_latch: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+            active: AtomicUsize,
+            max_active: AtomicUsize,
+            /// Runs inside `run_cli` before the run is answered; its value is kept in `observed`.
+            on_cli: Mutex<Option<Box<dyn Fn() -> Value + Send + Sync>>>,
+            observed: Mutex<Vec<Value>>,
+        }
+
+        fn pop_repeat<T: Clone>(m: &Mutex<VecDeque<T>>) -> T {
+            let mut q = m.lock().unwrap_or_else(|e| e.into_inner());
+            if q.len() > 1 {
+                q.pop_front().expect("len > 1")
+            } else {
+                q.front().cloned().expect("a scripted value")
+            }
+        }
+
+        fn accepted(argv: &[String]) -> CliRun {
+            let thread = argv.iter().position(|a| a == "--thread").and_then(|i| argv.get(i + 1)).cloned().unwrap_or_default();
+            CliRun {
+                rc: Some(0),
+                stdout: format!("Queued message 01a25adf-c749-7b50-aa2b-afb56e3abbf5 for thread {thread}.\n"),
+                ..CliRun::default()
+            }
+        }
+
+        impl Fake {
+            fn new() -> Arc<Fake> {
+                Arc::new(Fake {
+                    handover_enabled: AtomicBool::new(true),
+                    macos: AtomicBool::new(true),
+                    agent: Mutex::new(Some(AgentProc { pid: 4242, exe: PathBuf::from(SEAT_EXE) })),
+                    lsof: Mutex::new(VecDeque::from(vec![Ok(LSOF_1_LOCK.to_string())])),
+                    facts: Mutex::new(HomeFacts::default()),
+                    version: Mutex::new(Ok(VERSION_STDOUT.to_string())),
+                    cli: Mutex::new(VecDeque::new()),
+                    calls: Mutex::new(Vec::new()),
+                    now: Mutex::new(Instant::now()),
+                    gate: Mutex::new(None),
+                    final_lsof_latch: Mutex::new(None),
+                    active: AtomicUsize::new(0),
+                    max_active: AtomicUsize::new(0),
+                    on_cli: Mutex::new(None),
+                    observed: Mutex::new(Vec::new()),
+                })
+            }
+            fn rec(&self, c: Call) {
+                self.calls.lock().unwrap_or_else(|e| e.into_inner()).push((c, std::thread::current().id()));
+            }
+            fn calls(&self) -> Vec<Call> {
+                self.calls.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(c, _)| c.clone()).collect()
+            }
+            fn call_threads(&self) -> Vec<std::thread::ThreadId> {
+                self.calls.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(_, t)| *t).collect()
+            }
+            fn cli_calls(&self) -> Vec<Call> {
+                self.calls().into_iter().filter(|c| matches!(c, Call::Cli { .. })).collect()
+            }
+            fn set_lsof(&self, v: Vec<Result<String, String>>) {
+                *self.lsof.lock().unwrap_or_else(|e| e.into_inner()) = VecDeque::from(v);
+            }
+            fn set_cli(&self, v: Vec<CliRun>) {
+                *self.cli.lock().unwrap_or_else(|e| e.into_inner()) = VecDeque::from(v);
+            }
+            fn advance(&self, d: Duration) {
+                *self.now.lock().unwrap_or_else(|e| e.into_inner()) += d;
+            }
+            fn hold_next_cli(&self) -> mpsc::Sender<()> {
+                let (tx, rx) = mpsc::channel();
+                *self.gate.lock().unwrap_or_else(|e| e.into_inner()) = Some(rx);
+                tx
+            }
+            fn observed(&self) -> Vec<Value> {
+                self.observed.lock().unwrap_or_else(|e| e.into_inner()).clone()
+            }
+        }
+
+        impl Env for Fake {
+            #[cfg(windows)]
+            fn simulate_mac_persistence(&self) -> bool { true }
+
+            fn handover_enabled(&self) -> bool {
+                self.handover_enabled.load(Ordering::Relaxed)
+            }
+
+            fn is_macos(&self) -> bool {
+                self.macos.load(Ordering::SeqCst)
+            }
+            fn now(&self) -> Instant {
+                *self.now.lock().unwrap_or_else(|e| e.into_inner())
+            }
+            fn agent_proc(&self, _s: &Surface) -> Option<AgentProc> {
+                self.rec(Call::Agent);
+                self.agent.lock().unwrap_or_else(|e| e.into_inner()).clone()
+            }
+            fn lsof(&self, pid: u32) -> Result<String, String> {
+                self.rec(Call::Lsof(pid));
+                #[cfg(windows)]
+                eprintln!("channel lookup count={}", self.calls().iter().filter(|c| matches!(c, Call::Lsof(_))).count());
+                let latch = {
+                    let mut latch = self.final_lsof_latch.lock().unwrap();
+                    if latch.is_some() && self.calls().iter().filter(|call| matches!(call, Call::Lsof(_))).count() == 2 {
+                        latch.take()
+                    } else {
+                        None
+                    }
+                };
+                if let Some((reached, resume)) = latch {
+                    reached.send(()).expect("probe boundary observer");
+                    resume.recv_timeout(Duration::from_secs(20)).expect("release final probe");
+                }
+                pop_repeat(&self.lsof).map(|raw| selection_paths(&raw, cfg!(windows)))
+            }
+            fn home_facts(&self, _home: &Path) -> HomeFacts {
+                self.facts.lock().unwrap_or_else(|e| e.into_inner()).clone()
+            }
+            fn version(&self, exe: &Path) -> Result<String, String> {
+                self.rec(Call::Version(exe.to_path_buf()));
+                self.version.lock().unwrap_or_else(|e| e.into_inner()).clone()
+            }
+            fn run_cli(&self, exe: &Path, codex_home: &Path, argv: &[String], timeout: Duration) -> CliRun {
+                self.rec(Call::Cli { exe: exe.to_path_buf(), home: codex_home.to_path_buf(), argv: argv.to_vec(), timeout });
+                let now_active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_active.fetch_max(now_active, Ordering::SeqCst);
+                let seen = self.on_cli.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|f| f());
+                if let Some(v) = seen {
+                    self.observed.lock().unwrap_or_else(|e| e.into_inner()).push(v);
+                }
+                let rx = self.gate.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some(rx) = rx {
+                    let _ = rx.recv_timeout(Duration::from_secs(20));
+                }
+                let scripted_empty = self.cli.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+                let run = if scripted_empty { accepted(argv) } else { pop_repeat(&self.cli) };
+                self.active.fetch_sub(1, Ordering::SeqCst);
+                run
+            }
+        }
+
+        // ── the fixtures: a Codex seat on the rig's screens (u1 frame) ───────────────────────────────────────────────────
+
+        fn frame(composer: &'static str, busy: &[&'static str]) -> Vec<&'static str> {
+            let mut v: Vec<&'static str> = vec![
+                "  'DIRECTIVE-ACK-' 그", "  리고 '84947704'", " ", " ", "• DIRECTIVE-ACK-", "  84947704", " ",
+                "  Worked for 2s • 7:44 ", "  AM                   ", " ",
+            ];
+            v.extend_from_slice(busy);
+            v.extend_from_slice(&[" ", composer, " ", "  GPT-6-Luna medium ·", "  ~/dev · 검토 지침 확", "  인", "  ← for agents     ⚠ 2"]);
+            v
+        }
+
+        fn arm(s: &Arc<Surface>, cols: u16, lines: &[&str]) {
+            *s.last_queue_delivery_at.lock().unwrap() = None;
+            s.set_pending_input(0);
+            *s.queue_blocked.lock().unwrap() = None;
+            s.parser.lock().unwrap().set_size(24, cols);
+            let row = lines.iter().position(|l| l.starts_with('›')).expect("composer row") as u16;
+            paint_screen(s, lines, row, 2, true);
+            quiet_since(s, 5);
+        }
+
+        /// 23 columns, the user's own text at the edge: the typed path is held by `alt_screen` (u1 fixture, same assertion there).
+        fn arm_held(s: &Arc<Surface>) {
+            arm(s, 23, &frame("› fix the failing test", &[]));
+        }
+
+        /// 110 columns, the whole placeholder: the typed path delivers (u1 control).
+        fn arm_ready(s: &Arc<Surface>) {
+            arm(s, 110, &frame("› Ask Codex to do anything", &[]));
+        }
+
+        fn enqueue(daemon: &Arc<Daemon>, s: &Arc<Surface>, body: &str, from: Option<&str>) -> String {
+            let e = daemon.next_queue_entry(body.to_string(), from.map(str::to_string), "test");
+            let id = e.id.clone();
+            s.pending_queue.lock().unwrap().push_back(e);
+            id
+        }
+
+        fn events(d: &Arc<Daemon>, name: &str) -> Vec<Value> {
+            d.bus.replay_after(0).into_iter().filter(|e| e["name"] == name).collect()
+        }
+
+        fn wait_for_eof(what: &str, seat: &Arc<Surface>) {
+            #[cfg(windows)]
+            let what = &crate::state::channel_eof_trace::Wait::new(what, seat);
+            #[cfg(not(windows))]
+            let start = Instant::now();
+            wait_for(what, 6, || {
+                let exited = seat.exited.load(Ordering::Acquire);
+                #[cfg(windows)]
+                if !exited { what.observe_child(); }
+                #[cfg(not(windows))]
+                if !exited && start.elapsed() >= Duration::from_secs(6) {
+                    let status = seat.child.try_lock().ok().map(|mut child| child.try_wait());
+                    eprintln!("channel {what} pid={} child={status:?} reader_eof={exited} output_gen={}",
+                        seat.pid, seat.output_gen.load(Ordering::Acquire));
+                }
+                exited
+            });
+        }
+
+        fn wait_for(
+            #[cfg(windows)] what: impl std::fmt::Display,
+            #[cfg(not(windows))] what: &str,
+            secs: u64, mut f: impl FnMut() -> bool,
+        ) {
+            let dl = Instant::now() + Duration::from_secs(secs);
+            while Instant::now() < dl {
+                if f() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(f(), "timed out after {secs} s waiting for: {what}");
+        }
+
+        fn rpc_entries(daemon: &Arc<Daemon>, params: Value) -> Vec<Value> {
+            let req = cys::Request { id: json!(7), method: "queue.list".into(), params };
+            let crate::handlers::Reply::Single(resp) = crate::handlers::dispatch(daemon, req, Some(std::process::id())) else {
+                panic!("queue.list: a single reply was expected");
+            };
+            assert_eq!(resp["ok"], json!(true), "{resp}");
+            resp["result"]["entries"].as_array().cloned().unwrap_or_default()
+        }
+
+        /// The default `queue.list` rows (what a sender sees of rows still waiting).
+        fn list_rows(daemon: &Arc<Daemon>, s: &Surface) -> Vec<Value> {
+            rpc_entries(daemon, json!({"surface_id": s.id, "full": false, "include_expired": false}))
+        }
+
+        /// The terminal event path used by the existing cys events command.
+        fn sender_events(daemon: &Arc<Daemon>, name: &str) -> Vec<Value> {
+            let req = cys::Request { id: json!(1), method: "events.stream".into(),
+                params: json!({"after_seq": 0, "names": [name], "categories": ["queue"]}) };
+            let crate::handlers::Reply::EventStream { ack, after_seq, names, categories } =
+                crate::handlers::dispatch(daemon, req, Some(std::process::id())) else {
+                    panic!("events.stream did not accept a CLI-shaped request");
+                };
+            assert_eq!(ack["ok"], true);
+            daemon.bus.replay_after(after_seq.unwrap_or(0)).into_iter()
+                .filter(|row| names.iter().any(|name| row["name"].as_str() == Some(name.as_str()))
+                    && categories.iter().any(|cat| row["category"].as_str() == Some(cat.as_str())))
+                .collect()
+        }
+
+        fn force_rpc(daemon: &Arc<Daemon>, s: &Arc<Surface>, id: &str) -> Value {
+            let req = cys::Request { id: json!(9), method: "queue.deliver".into(),
+                params: json!({"surface_id": s.id, "entry_id": id}) };
+            let crate::handlers::Reply::Single(resp) =
+                crate::handlers::dispatch(daemon, req, Some(std::process::id())) else {
+                    panic!("queue.deliver did not return a single response");
+                };
+            resp
+        }
+
+        fn ledger_recs(daemon: &Arc<Daemon>) -> Vec<Value> {
+            let body = std::fs::read_to_string(crate::delivery::ledger_path(&daemon.socket_path)).unwrap_or_default();
+            body.lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
+        }
+
+        fn lsof_for(home: &str, uuid: &str) -> String {
+            format!("p5555\nn{home}/thread-writer-locks/{uuid}.lock\nn{home}/sessions/2026/12/10/rollout-2026-12-10T19-04-39-{uuid}.jsonl\n")
+        }
+
+        struct SeatCleanup(Arc<Surface>);
+
+        impl Drop for SeatCleanup {
+            fn drop(&mut self) {
+                let _ = self.0.child.lock().unwrap_or_else(|e| e.into_inner()).kill();
+            }
+        }
+
+        fn norollout_for(thread: &str) -> CliRun {
+            CliRun { rc: Some(1), stderr: CLI_NOROLLOUT_STDERR.replace(CLI_QUEUED_THREAD, thread), ..CliRun::default() }
+        }
+
+        // ── 1 · which reasons may be taken over ──────────────────────────────────────────────────────────────────────────
+
+        /// R · SCOPE-SLICE1 test 1: the channel branch exists for `alt_screen` and `prompt_unknown` only; the table is complete
+        /// against the `const BLOCKED_*` declarations of this file, so a new reason has to be classified here.
+        #[test]
+        fn cc_branch_only_for_alt_screen_and_prompt_unknown() {
+            use crate::governance as g;
+            let table: Vec<(&str, &str, bool)> = vec![
+                ("BLOCKED_ALT_SCREEN", g::BLOCKED_ALT_SCREEN, true),
+                ("BLOCKED_PROMPT_UNKNOWN", g::BLOCKED_PROMPT_UNKNOWN, true),
+                ("BLOCKED_APPROVAL", g::BLOCKED_APPROVAL, false),
+                ("BLOCKED_MODAL", g::BLOCKED_MODAL, false),
+                ("BLOCKED_BUSY", g::BLOCKED_BUSY, false),
+                ("BLOCKED_LIMIT_WAIT", g::BLOCKED_LIMIT_WAIT, false),
+                ("BLOCKED_INPUT_PENDING", g::BLOCKED_INPUT_PENDING, false),
+                ("BLOCKED_PROMPT_NOT_READY", g::BLOCKED_PROMPT_NOT_READY, false),
+                ("BLOCKED_INTERVAL", g::BLOCKED_INTERVAL, false),
+                ("BLOCKED_QUIESCING", g::BLOCKED_QUIESCING, false),
+                ("BLOCKED_SETTLE_BUDGET", g::BLOCKED_SETTLE_BUDGET, false),
+                ("BLOCKED_RECEIVER_HELD", g::BLOCKED_RECEIVER_HELD, false),
+                ("BLOCKED_WRITER_ACTIVE", super::super::BLOCKED_WRITER_ACTIVE, false),
+                ("BLOCKED_CLAUDE_SLOT", g::BLOCKED_CLAUDE_SLOT, false),
+                ("BLOCKED_FIRST_ANSWER", g::BLOCKED_FIRST_ANSWER, false),
+                ("BLOCKED_PARTIAL_WRITE", g::BLOCKED_PARTIAL_WRITE, false),
+                ("BLOCKED_PAUSED_KILL_SWITCH", g::BLOCKED_PAUSED_KILL_SWITCH, false),
+                ("BLOCKED_QUEUE_PAUSED", g::BLOCKED_QUEUE_PAUSED, false),
+            ];
+            for (name, text, want) in &table {
+                assert_eq!(cc::candidate_reason(text), *want, "{name} = {text:?}");
+            }
+            for other in ["human_typing(사람 입력 직후)", "empty_seat", "", "handover_in_flight(x)"] {
+                assert!(!cc::candidate_reason(other), "{other:?}");
+            }
+            let src = include_str!("governance.rs");
+            let prod = &src[..src.find("\n#[cfg(test)]\nmod tests {").expect("test module anchor")];
+            for (i, _) in prod.match_indices("const BLOCKED_") {
+                let name: String = prod[i + 6..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                assert!(table.iter().any(|(n, _, _)| *n == name), "{name} is not classified for the codex channel; add it to this table");
+            }
+        }
+
+        // ── 2 · the hand-over, end to end ────────────────────────────────────────────────────────────────────────────────
+
+        /// R · SCOPE-SLICE1 tests 7 + 13 + the R9 argv contract: one row on an `alt_screen`-held Codex seat goes to `codex queue`
+        /// from the seat's own exe and CODEX_HOME, in the `--message=` form, with a 20 s timeout, all off the tick thread; the row
+        /// is popped, `queue.handed_over` (confirmed:false) is published, NO `queue.delivered`, a `queue_handover` ledger line
+        /// follows the pre-record, no `queue_receipt`; composer bytes, pending count and cursor are untouched; the sender sees it.
+        #[test]
+        fn cc_handover_end_to_end_alt_screen() {
+            let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-e2e");
+            let fake = Fake::new();
+            *fake.agent.lock().unwrap() = Some(AgentProc { pid: 57297, exe: EXE_0175.into() });
+            *fake.version.lock().unwrap() = Ok(VERSION_0175.into());
+            fake.set_lsof(vec![Ok(LSOF_0175.into())]);
+            fake.set_cli(vec![CliRun { rc: Some(0), stdout: QUEUED_0175.into(), ..CliRun::default() }]);
+            let (daemon, s) = wp5_seat("cc-e2e", "codex");
+            let _cleanup_s = SeatCleanup(s.clone());
+            let _ev = cc::install_env(&daemon, fake.clone());
+            let body = "[보고] cc end-to-end 한글 /slash !bang";
+            let id = enqueue(&daemon, &s, body, Some("surface:9"));
+            arm_held(&s);
+            let (wrote0, pend0) = (s.inject_track.wrote(), s.pending_input_bytes.load(Ordering::Relaxed));
+            let cursor0 = s.parser.lock().unwrap().screen().cursor_position();
+            tick(&daemon);
+            assert!(blocked_reason(&s).starts_with("alt_screen"), "PREMISE: the fixture frame must hold the typed path: {}", blocked_reason(&s));
+            wait_for("queue.handed_over", 3, || !events(&daemon, "queue.handed_over").is_empty());
+
+            let exe = PathBuf::from(EXE_0175);
+            let calls = fake.calls();
+            assert!(calls.contains(&Call::Version(exe.clone())), "{calls:?}");
+            assert_eq!(calls.iter().filter(|c| **c == Call::Lsof(57297)).count(), 2, "{calls:?}");
+            assert_eq!(calls.last(), Some(&Call::Cli {
+                exe,
+                home: selection_home(HOME_0175),
+                argv: vec!["queue".into(), "--thread".into(), THREAD_0175.into(), format!("--message={body}")],
+                timeout: Duration::from_secs(20),
+            }), "R9: spawn uses the measured 0.175.0 thread");
+            let me = std::thread::current().id();
+            assert!(fake.call_threads().iter().all(|t| *t != me), "process lookup, lsof, --version and the child run off the tick thread");
+
+            // the row's fate
+            assert!(s.pending_queue.lock().unwrap().is_empty(), "handed-over row is popped");
+            assert!(list_rows(&daemon, &s).is_empty(), "depth excludes it");
+            let ev = events(&daemon, "queue.handed_over");
+            assert_eq!(ev.len(), 1, "{ev:?}");
+            let p = &ev[0]["payload"];
+            assert_eq!(p["entry_ids"], json!([id]));
+            assert_eq!(p["thread"], json!(THREAD_0175));
+            assert_eq!(p["via"], json!("codex-queue"));
+            assert_eq!(p["confirmed"], json!(false), "handed over is not arrival");
+            assert!(events(&daemon, "queue.delivered").is_empty(), "never `delivered`");
+
+            // the ledger: the pre-record stays, a queue_handover line follows it, no receipt
+            let recs = ledger_recs(&daemon);
+            let pre = recs.iter().find(|r| r["origin"] == "queue" && r["queue_entry_id"] == json!(id)).expect("pre-record of the body");
+            let ho = recs.iter().find(|r| r["origin"] == "queue_handover" && r["queue_entry_id"] == json!(id)).expect("queue_handover line");
+            assert_eq!(ho["body_sha256"], pre["sha256"], "the handover line names the recorded body");
+            assert!(!recs.iter().any(|r| r["origin"] == "queue_receipt"), "a receipt would claim a typed delivery");
+
+            // the composer was never touched
+            assert_eq!(s.inject_track.wrote(), wrote0, "nothing typed");
+            assert_eq!(s.pending_input_bytes.load(Ordering::Relaxed), pend0);
+            assert_eq!(s.parser.lock().unwrap().screen().cursor_position(), cursor0);
+
+            let sender = sender_events(&daemon, "queue.handed_over");
+            assert_eq!(sender, ev, "the existing event stream can replay the terminal outcome");
+        }
+
+        /// R · the body that goes out is the body that was recorded: a leading `-` passes, and a paste-fence marker is stripped the
+        /// way the typed path strips it (`sanitize_owned`), so the mission gate's sha of the later user turn matches the ledger.
+        #[test]
+        fn cc_body_sent_is_the_sanitised_recorded_body() {
+            let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-sanitise");
+            let fake = Fake::new();
+            let (daemon, s) = wp5_seat("cc-sanitise", "codex");
+            let _cleanup_s = SeatCleanup(s.clone());
+            let _ev = cc::install_env(&daemon, fake.clone());
+            let raw = "-x a\u{1b}[201~b";
+            let want = cys::paste_fence::sanitize_owned(raw.to_string());
+            assert_ne!(want, raw, "PREMISE: the marker must be stripped by the typed path's sanitiser");
+            let id = enqueue(&daemon, &s, raw, None);
+            arm_held(&s);
+            tick(&daemon);
+            wait_for("queue.handed_over", 3, || !events(&daemon, "queue.handed_over").is_empty());
+            match &fake.cli_calls()[0] {
+                Call::Cli { argv, .. } => assert_eq!(argv[3], format!("--message={want}")),
+                other => panic!("{other:?}"),
+            }
+            let recs = ledger_recs(&daemon);
+            let pre = recs.iter().find(|r| r["origin"] == "queue" && r["queue_entry_id"] == json!(id)).expect("pre-record");
+            assert_eq!(pre["sha256"], json!(crate::delivery::digest_text(&want)), "the ledger holds the body that Codex receives");
+        }
+
+        /// R · SCOPE-SLICE1 test 12 (merge half): rows of ONE sender are one hand-over whose body is byte-equal (by ledger sha) to
+        /// the body the typed path records for the same rows on a ready pane.
+        #[test]
+        fn cc_same_sender_rows_go_as_one_digest_equal_to_the_typed_body() {
+            let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-digest");
+            let fake = Fake::new();
+            // typed reference: the same two rows on a ready pane
+            let (d1, s1) = wp5_seat("cc-digest-typed", "codex");
+            let _cleanup_s1 = SeatCleanup(s1.clone());
+            let a1 = enqueue(&d1, &s1, "first row", Some("surface:9"));
+            let _b1 = enqueue(&d1, &s1, "second row", Some("surface:9"));
+            arm_ready(&s1);
+            tick(&d1);
+            assert!(s1.pending_queue.lock().unwrap().is_empty(), "PREMISE: the ready pane types both rows as one digest");
+            let typed_sha = ledger_recs(&d1)
+                .iter()
+                .find(|r| r["origin"] == "queue" && r["queue_entry_id"] == json!(a1))
+                .map(|r| r["sha256"].clone())
+                .expect("typed pre-record");
+            assert!(fake.calls().is_empty(), "a ready pane never consults the channel");
+            // the channel: same rows on a held pane
+            let (d2, s2) = wp5_seat("cc-digest-chan", "codex");
+            let _cleanup_s2 = SeatCleanup(s2.clone());
+            let _ev = cc::install_env(&d2, fake.clone());
+            let a2 = enqueue(&d2, &s2, "first row", Some("surface:9"));
+            let b2 = enqueue(&d2, &s2, "second row", Some("surface:9"));
+            arm_held(&s2);
+            tick(&d2);
+            wait_for("queue.handed_over", 3, || !events(&d2, "queue.handed_over").is_empty());
+            assert_eq!(fake.cli_calls().len(), 1, "one hand-over for the merged rows");
+            let body = match &fake.cli_calls()[0] {
+                Call::Cli { argv, .. } => argv[3].strip_prefix("--message=").expect("= form").to_string(),
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(json!(crate::delivery::digest_text(&body)), typed_sha, "the digest body equals the typed path's body");
+            assert_eq!(events(&d2, "queue.handed_over")[0]["payload"]["entry_ids"], json!([a2, b2]));
+            assert!(s2.pending_queue.lock().unwrap().is_empty());
+        }
+
+        // ── 3 · when the channel stays off, and what the sender sees ─────────────────────────────────────────────────────
+
+        fn off_case(label: &str, body: &str, setup: &dyn Fn(&Fake), want: &str, want_total_calls: Option<usize>) {
+            let fake = Fake::new();
+            setup(&*fake);
+            let (daemon, s) = wp5_seat(&format!("cc-off-{label}"), "codex");
+            let _cleanup_s = SeatCleanup(s.clone());
+            let _ev = cc::install_env(&daemon, fake.clone());
+            let id = enqueue(&daemon, &s, body, Some("surface:9"));
+            arm_held(&s);
+            let wrote0 = s.inject_track.wrote();
+            tick(&daemon);
+            assert!(blocked_reason(&s).starts_with("alt_screen"), "PREMISE [{label}]: the frame must hold the typed path: {}", blocked_reason(&s));
+            let want_v = json!(format!("off:{want}"));
+            wait_for(label, 3, || list_rows(&daemon, &s).iter().any(|r| r["id"] == json!(id) && r["codex_channel"] == want_v));
+            let rows = list_rows(&daemon, &s);
+            let row = rows.iter().find(|r| r["id"] == json!(id)).expect("row still queued");
+            assert!(row["blocked_by"].as_str().unwrap_or("").starts_with("alt_screen"), "[{label}] the row keeps its own reason: {row}");
+            assert_eq!(fake.cli_calls().len(), 0, "[{label}] no child");
+            if let Some(n) = want_total_calls {
+                assert_eq!(fake.calls().len(), n, "[{label}] {:?}", fake.calls());
+            }
+            assert_eq!(s.pending_queue.lock().unwrap().len(), 1, "[{label}] the row stays");
+            assert!(events(&daemon, "queue.handed_over").is_empty() && events(&daemon, "queue.handover_unknown").is_empty());
+            assert_eq!(s.inject_track.wrote(), wrote0, "[{label}] nothing typed");
+            // the same reason in the queue-blocked file
+            super::super::persist_queue_blocked_at(&daemon, Instant::now());
+            let v = c5_read_blocked_file(&daemon);
+            let seat = v["surfaces"].as_array().expect("surfaces").iter().find(|r| r["surface_id"] == json!(s.id)).cloned();
+            let seat = seat.unwrap_or_else(|| panic!("[{label}] no row for the seat in {v}"));
+            assert_eq!(seat["codex_channel"], want_v, "[{label}] blocked file");
+        }
+
+        /// R · SCOPE-SLICE1 tests 2 + 4 + 6 + 14 and ruling R7: every refusal keeps the old path AND is visible on the sender side
+        /// (`queue.list` row key `codex_channel: "off:<code>"` and the same key in the blocked-file row), with the row's own
+        /// `blocked_by` unchanged. The cheap gates (OS, body) decide before ANY environment call.
+        #[test]
+        fn cc_every_off_reason_keeps_the_old_path_and_is_visible_to_the_sender() {
+            let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-off");
+            let ok = "[보고] off case";
+            off_case("not_macos", ok, &|f: &Fake| f.macos.store(false, Ordering::SeqCst), "not_macos", Some(0));
+            off_case("body_nul", "a\0b", &|_: &Fake| {}, "body_has_nul", Some(0));
+            off_case("body_big", &"x".repeat(cc::MAX_BODY_BYTES + 1), &|_: &Fake| {}, "body_too_large", Some(0));
+            off_case("body_empty", "", &|_: &Fake| {}, "body_empty", Some(0));
+            off_case("no_agent", ok, &|f: &Fake| *f.agent.lock().unwrap() = None, "no_agent_process", None);
+            off_case("version_err", ok, &|f: &Fake| *f.version.lock().unwrap() = Err("boom".into()), "codex_version_unreadable", None);
+            off_case("version_junk", ok, &|f: &Fake| *f.version.lock().unwrap() = Ok("hello\n".into()), "codex_version_unreadable", None);
+            off_case(
+                "version_old",
+                ok,
+                &|f: &Fake| *f.version.lock().unwrap() = Ok("codex-cli 0.170.0\n".into()),
+                "codex_version_not_allowed(0.170.0)",
+                None,
+            );
+            off_case("lsof_err", ok, &|f: &Fake| f.set_lsof(vec![Err("lsof failed".into())]), "codex_lookup_failed", None);
+            off_case("no_lock", ok, &|f: &Fake| f.set_lsof(vec![Ok("p4242\nn/x/work\n".into())]), "codex_no_thread", None);
+            off_case("two_locks", ok, &|f: &Fake| f.set_lsof(vec![Ok(LSOF_2_LOCKS.into())]), "codex_thread_ambiguous(2)", None);
+            off_case(
+                "foreign_home",
+                ok,
+                &|f: &Fake| {
+                    f.set_lsof(vec![Ok(format!(
+                        "p1\nn/RIG/a/thread-writer-locks/{LSOF_THREAD}.lock\nn/RIG/b/sessions/2026/12/10/rollout-2026-12-10T19-04-39-{LSOF_THREAD}.jsonl\n"
+                    ))])
+                },
+                "codex_home_foreign",
+                None,
+            );
+            off_case(
+                "home_not_ours",
+                ok,
+                &|f: &Fake| *f.facts.lock().unwrap() = HomeFacts { sessions_dir: true, owned_by_daemon: false },
+                "codex_home_foreign",
+                None,
+            );
+        }
+
+        /// G · SCOPE-SLICE1 test 3: a seat that is not a Codex seat (no agent meta, claude, gemini) never touches the environment,
+        /// whatever its pane says. (Non-vacuous at GREEN: `cc_handover_end_to_end_alt_screen` hands over on the same frame.)
+        #[test]
+        fn cc_not_a_codex_seat_never_touches_the_environment() {
+            let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-notcodex");
+            for (tag, agent) in [("none", None), ("claude", Some("claude")), ("gemini", Some("gemini"))] {
+                let fake = Fake::new();
+                let (daemon, s) = wp5_seat(&format!("cc-notcodex-{tag}"), "codex");
+                let _cleanup_s = SeatCleanup(s.clone());
+                let _ev = cc::install_env(&daemon, fake.clone());
+                *s.agent_meta.lock().unwrap() = agent.map(|a| (a.to_string(), "worker".to_string()));
+                let id = enqueue(&daemon, &s, "[보고] not codex", Some("surface:9"));
+                arm_held(&s);
+                tick(&daemon);
+                wait_for("a hand-over worker of this seat, if one started, is through", 60, || !cc::test_seat_busy(&s));
+                assert!(fake.calls().is_empty(), "[{tag}] {:?}", fake.calls());
+                assert_eq!(s.pending_queue.lock().unwrap().len(), 1, "[{tag}] the row stays");
+                let rows = list_rows(&daemon, &s);
+                let row = rows.iter().find(|r| r["id"] == json!(id)).expect("row");
+                assert!(row["codex_channel"].is_null(), "[{tag}] a non-Codex seat shows nothing: {row}");
+            }
+        }
+
+        /// G · SCOPE-SLICE1 ruling "every other reason stays": a busy Codex seat is held by `busy`, not by the pane size; the
+        /// environment is never consulted.
+        #[test]
+        fn cc_busy_seat_keeps_the_old_path() {
+            let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-busy");
+            let fake = Fake::new();
+            let (daemon, s) = wp5_seat("cc-busy", "codex");
+            let _cleanup_s = SeatCleanup(s.clone());
+            let _ev = cc::install_env(&daemon, fake.clone());
+            enqueue(&daemon, &s, "[보고] busy", Some("surface:9"));
+            arm(&s, 23, &frame("› Ask Codex to do anyt", &["• Working (1s •", "  esc to interrupt)"]));
+            tick(&daemon);
+            assert!(blocked_reason(&s).starts_with("busy"), "PREMISE: busy frame: {}", blocked_reason(&s));
+            wait_for("a hand-over worker of this seat, if one started, is through", 60, || !cc::test_seat_busy(&s));
+            assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+            assert_eq!(s.pending_queue.lock().unwrap().len(), 1);
+        }
+
+        /// G · a ready Codex pane is typed as today and the channel is never consulted.
+        #[test]
+        fn cc_ready_pane_still_types_and_never_consults_the_channel() {
+            let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-ready");
+            let fake = Fake::new();
+            let (daemon, s) = wp5_seat("cc-ready", "codex");
+            let _cleanup_s = SeatCleanup(s.clone());
+            let _ev = cc::install_env(&daemon, fake.clone());
+            enqueue(&daemon, &s, "[보고] ready", Some("surface:9"));
+            arm_ready(&s);
+            tick(&daemon);
+            assert!(s.pending_queue.lock().unwrap().is_empty(), "PREMISE: the ready pane delivers typed: {}", blocked_reason(&s));
+            assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+            assert!(events(&daemon, "queue.handed_over").is_empty());
+        }
+
+        /// R · ruling R7: the skip event is published once per (seat, reason) episode, not every tick; a new reason is a new episode.
+        #[test]
+        fn cc_skip_event_is_debounced_per_seat_and_reason() {
+            let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-skip");
+            let fake = Fake::new();
+            fake.macos.store(false, Ordering::SeqCst);
+            let (daemon, s) = wp5_seat("cc-skip", "codex");
+            let _cleanup_s = SeatCleanup(s.clone());
+            let _ev = cc::install_env(&daemon, fake.clone());
+            enqueue(&daemon, &s, "[보고] skip", Some("surface:9"));
+            arm_held(&s);
+            for _ in 0..4 {
+                tick(&daemon);
+            }
+            let ev = events(&daemon, "queue.codex_channel_skipped");
+            assert_eq!(ev.len(), 1, "one event for four ticks: {ev:?}");
+            assert_eq!(ev[0]["payload"]["reason"], json!("not_macos"));
+            assert_eq!(ev[0]["payload"]["surface_ref"], json!(cys::surface_ref(s.id)));
+            fake.macos.store(true, Ordering::SeqCst);
+            fake.set_lsof(vec![Ok("p4242\nn/x/work\n".into())]);
+            fake.advance(Duration::from_secs(3600));
+            tick(&daemon);
+            wait_for("second episode", 3, || events(&daemon, "queue.codex_channel_skipped").len() == 2);
+            let reasons: Vec<Value> = events(&daemon, "queue.codex_channel_skipped").iter().map(|e| e["payload"]["reason"].clone()).collect();
+            assert_eq!(reasons, vec![json!("not_macos"), json!("codex_no_thread")]);
+        }
+
+        /// R · ruling D4: `human_recent` holds the hand-over like it holds the typed path (a draft would be overtaken by the hand-over's
+        /// own user turn); after the window the hand-over goes.
+        #[test]
+        fn cc_human_typing_window_holds_the_handover() {
+            let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-human");
+            let fake = Fake::new();
+            let (daemon, s) = wp5_seat("cc-human", "codex");
+            let _cleanup_s = SeatCleanup(s.clone());
+            let _ev = cc::install_env(&daemon, fake.clone());
+            enqueue(&daemon, &s, "[보고] human", Some("surface:9"));
+            arm_held(&s);
+            *s.last_human_input.lock().unwrap() = Some(Instant::now());
+            for _ in 0..3 {
+                tick(&daemon);
+            }
+            wait_for("a hand-over worker of this seat, if one started, is through", 60, || !cc::test_seat_busy(&s));
+            assert!(fake.calls().is_empty(), "no hand-over inside the typing window: {:?}", fake.calls());
+            assert_eq!(s.pending_queue.lock().unwrap().len(), 1);
+            *s.last_human_input.lock().unwrap() = None;
+            tick(&daemon);
+            wait_for("queue.handed_over after the window", 3, || !events(&daemon, "queue.handed_over").is_empty());
+        }
+
+        // ── 4 · the outcomes of the child, and no double delivery ────────────────────────────────────────────────────────
+
+        /// R · SCOPE-SLICE1 tests 8 + 9 + R6: rc 0 alone, a timeout, a spawn error, any other rc / text = UNKNOWN: the row leaves the
+        /// active queue with `queue.handover_unknown`, is shown to the sender as state `unknown` (never `handed_over`, never
+        /// `delivered`), nothing is typed, nothing is re-handed even with the clock far ahead; the seat is not wedged (the next row goes).
+        #[test]
+        fn cc_unknown_outcomes_never_type_never_rehand_and_are_visible() {
+            let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-unknown");
+            let other_thread = "01a25aaa-0000-7000-8000-000000000001";
+            let cases: Vec<(&str, CliRun)> = vec![
+                ("rc0_empty_stdout", CliRun { rc: Some(0), ..CliRun::default() }),
+                (
+                    "rc0_other_thread",
+                    CliRun { rc: Some(0), stdout: format!("Queued message 01a25adf-c749-7b50-aa2b-afb56e3abbf5 for thread {other_thread}.\n"), ..CliRun::default() },
+                ),
+                ("timeout", CliRun { rc: None, timed_out: true, ..CliRun::default() }),
+                ("spawn_error", CliRun { spawn_error: Some("No such file or directory".into()), ..CliRun::default() }),
+                ("rc2_clap", CliRun { rc: Some(2), stderr: "error: unexpected argument '-x' found\n".into(), ..CliRun::default() }),
+                ("rc1_other_text", CliRun { rc: Some(1), stderr: "Error: database is locked\n".into(), ..CliRun::default() }),
+            ];
+            for (label, run) in cases {
+                let fake = Fake::new();
+                fake.set_cli(vec![run]);
+                let (daemon, s) = wp5_seat(&format!("cc-unknown-{label}"), "codex");
+                let _cleanup_s = SeatCleanup(s.clone());
+                let _ev = cc::install_env(&daemon, fake.clone());
+                let id = enqueue(&daemon, &s, "[보고] unknown outcome", Some("surface:9"));
+                arm_held(&s);
+                let wrote0 = s.inject_track.wrote();
+                tick(&daemon);
+                assert!(blocked_reason(&s).starts_with("alt_screen"), "PREMISE [{label}]: {}", blocked_reason(&s));
+                wait_for(label, 3, || !events(&daemon, "queue.handover_unknown").is_empty());
+                assert!(s.pending_queue.lock().unwrap().is_empty(), "[{label}] the row leaves the active queue");
+                assert_eq!(events(&daemon, "queue.handover_unknown")[0]["payload"]["entry_ids"], json!([id]), "[{label}]");
+                assert!(events(&daemon, "queue.handed_over").is_empty(), "[{label}] not claimed as handed over");
+                assert!(events(&daemon, "queue.delivered").is_empty(), "[{label}] not claimed as delivered");
+                let sender = sender_events(&daemon, "queue.handover_unknown");
+                assert_eq!(sender.len(), 1, "[{label}] {sender:?}");
+                assert_eq!(sender[0]["payload"]["entry_ids"], json!([id]), "[{label}]");
+                assert_eq!(sender[0]["payload"]["confirmed"], json!(false), "[{label}]");
+                let ledger = ledger_recs(&daemon);
+                assert!(ledger.iter().any(|r| r["queue_entry_id"] == json!(id) && r["origin"] == "queue_handover_unknown"),
+                    "[{label}] UNKNOWN needs a sender-visible terminal ledger record");
+                // far ahead, pane grown: still nothing re-handed or typed for that row
+                fake.advance(Duration::from_secs(7200));
+                arm_ready(&s);
+                for _ in 0..3 {
+                    tick(&daemon);
+                }
+                assert_eq!(fake.cli_calls().len(), 1, "[{label}] never re-handed");
+                assert_eq!(s.inject_track.wrote(), wrote0, "[{label}] never typed");
+                assert!(events(&daemon, "queue.delivered").is_empty(), "[{label}]");
+                // the seat is not wedged: the next row, on a held pane again, is handed over normally
+                fake.set_cli(vec![]);
+                let id2 = enqueue(&daemon, &s, "[보고] next row", Some("surface:9"));
+                arm_held(&s);
+                tick(&daemon);
+                wait_for(label, 3, || !events(&daemon, "queue.handed_over").is_empty());
+                assert_eq!(events(&daemon, "queue.handed_over")[0]["payload"]["entry_ids"], json!([id2]), "[{label}]");
+            }
+        }
+
+        /// R · SCOPE-SLICE1 test 5 + ruling R9: rc 1 with Codex's own no-rollout text = proven not queued: the row stays, the sender
+        /// sees `off:codex_not_queued`, nothing is typed. The next attempt re-reads EVERYTHING (process, exe, version, lock set): the
+        /// seat now lives under another pid, binary, home and thread, and the child gets exactly those; nothing of attempt 1 is reused.
+        #[test]
+        fn cc_identity_is_read_fresh_for_every_attempt() {
+            let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-fresh");
+            let fake = Fake::new();
+            fake.set_cli(vec![norollout_for(LSOF_THREAD)]);
+            let (daemon, s) = wp5_seat("cc-fresh", "codex");
+            let _cleanup_s = SeatCleanup(s.clone());
+            let _ev = cc::install_env(&daemon, fake.clone());
+            let id = enqueue(&daemon, &s, "[보고] fresh", Some("surface:9"));
+            arm_held(&s);
+            let wrote0 = s.inject_track.wrote();
+            tick(&daemon);
+            wait_for("attempt 1 shown as not queued", 3, || {
+                list_rows(&daemon, &s).iter().any(|r| r["id"] == json!(id) && r["codex_channel"] == json!("off:codex_not_queued"))
+            });
+            assert_eq!(s.pending_queue.lock().unwrap().len(), 1, "proven not queued: the row stays");
+            assert!(events(&daemon, "queue.handover_unknown").is_empty() && events(&daemon, "queue.handed_over").is_empty());
+            assert_eq!(s.inject_track.wrote(), wrote0, "nothing typed");
+
+            let b = "01a25f70-0000-7000-8000-0000000000b2";
+            let exe2 = PathBuf::from("/RIG/other/bin/codex");
+            fake.set_lsof(vec![Ok(lsof_for("/RIG/hb", b))]);
+            *fake.agent.lock().unwrap() = Some(AgentProc { pid: 5555, exe: exe2.clone() });
+            fake.set_cli(vec![]);
+            fake.advance(Duration::from_secs(3600));
+            tick(&daemon);
+            wait_for("attempt 2 handed over", 3, || !events(&daemon, "queue.handed_over").is_empty());
+            let cli = fake.cli_calls();
+            assert_eq!(cli.len(), 2, "{cli:?}");
+            match &cli[1] {
+                Call::Cli { exe, home, argv, .. } => {
+                    assert_eq!(exe, &exe2, "the child is the pid's own exe as read now");
+                    assert_eq!(home, &selection_home("/RIG/hb"), "CODEX_HOME is the home of the lock read now");
+                    assert_eq!(argv[2], b, "the thread is the lock read now; the first attempt's id is never reused");
+                }
+                other => panic!("{other:?}"),
+            }
+            let calls = fake.calls();
+            let count = |f: &dyn Fn(&Call) -> bool| calls.iter().filter(|c| f(*c)).count();
+            assert!(count(&|c| *c == Call::Agent) >= 2, "process looked up per attempt: {calls:?}");
+            assert_eq!(count(&|c| matches!(c, Call::Version(_))), 2, "version run per attempt: {calls:?}");
+            assert_eq!(count(&|c| matches!(c, Call::Lsof(_))), 4, "initial and final lock set read per attempt: {calls:?}");
+            assert!(calls.contains(&Call::Version(exe2)) && calls.contains(&Call::Lsof(5555)), "{calls:?}");
+        }
+
+        /// R · SCOPE-SLICE1 test 10 (first half) + R8: the intent is on disk, in the map and on the seat BEFORE the child is spawned,
+        /// with the ledger pre-record already written and the row still queued; after the outcome the intent is gone.
+        #[test]
+        fn cc_intent_is_persisted_before_the_spawn() {
+            let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-intent");
+            let fake = Fake::new();
+            let (daemon, s) = wp5_seat("cc-intent", "codex");
+            let _cleanup_s = SeatCleanup(s.clone());
+            let _ev = cc::install_env(&daemon, fake.clone());
+            let id = enqueue(&daemon, &s, "[보고] intent", Some("surface:9"));
+            let (d2, s2, id2) = (daemon.clone(), s.clone(), id.clone());
+            *fake.on_cli.lock().unwrap() = Some(Box::new(move || {
+                let intent = d2.write_holds.lock().unwrap_or_else(|e| e.into_inner()).get(&id2).cloned();
+                let file = std::fs::read_to_string(crate::state::state_dir(&d2.socket_path).join(crate::state::WRITE_HOLDS_FILE)).unwrap_or_default();
+                let pre = std::fs::read_to_string(crate::delivery::ledger_path(&d2.socket_path))
+                    .unwrap_or_default()
+                    .lines()
+                    .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                    .any(|r| r["origin"] == "queue" && r["queue_entry_id"] == json!(id2));
+                json!({
+                    "intent_kind": intent.as_ref().map(|h| h.kind.clone()),
+                    "intent_ids": intent.as_ref().map(|h| h.entry_ids.clone()),
+                    "file_has_intent": file.contains(&id2) && file.contains("handover"),
+                    "seat_hold": s2.queue_hold.lock().unwrap_or_else(|e| e.into_inner()).is_some(),
+                    "row_still_queued": s2.pending_queue.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|e| e.id == id2),
+                    "pre_record": pre,
+                })
+            }));
+            arm_held(&s);
+            tick(&daemon);
+            wait_for("queue.handed_over", 3, || !events(&daemon, "queue.handed_over").is_empty());
+            let seen = fake.observed();
+            assert_eq!(seen.len(), 1, "{seen:?}");
+            let o = &seen[0];
+            assert_eq!(o["intent_kind"], json!("handover"), "{o}");
+            assert_eq!(o["intent_ids"], json!([id]), "{o}");
+            assert_eq!(o["file_has_intent"], json!(true), "{o}");
+            assert_eq!(o["seat_hold"], json!(true), "{o}");
+            assert_eq!(o["row_still_queued"], json!(true), "the row leaves the queue only at the outcome: {o}");
+            assert_eq!(o["pre_record"], json!(true), "{o}");
+            // the outcome ends the intent
+            wait_for("intent cleared", 3, || daemon.write_holds.lock().unwrap().get(&id).is_none() && s.queue_hold.lock().unwrap().is_none());
+            let file = std::fs::read_to_string(crate::state::state_dir(&daemon.socket_path).join(crate::state::WRITE_HOLDS_FILE)).unwrap_or_default();
+            assert!(!file.contains(&id), "the file no longer lists it: {file}");
+        }
+
+        /// R · SCOPE-SLICE1 test 10 + R8 (the typed path never runs for a row with a hand-over intent): a restart left an intent
+        /// with no outcome. At the next tick the restored head row is adopted as `handover_unknown` on a held AND on a ready pane:
+        /// never typed, never handed again, the row leaves the active queue, the sender sees `unknown`, the intent is resolved.
+        #[test]
+        fn cc_restart_adopts_an_intent_as_unknown_and_neither_types_nor_rehands() {
+            let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-restart");
+            for (label, ready) in [("held_pane", false), ("ready_pane", true)] {
+                let fake = Fake::new();
+                let (daemon, s) = wp5_seat(&format!("cc-restart-{label}"), "codex");
+                let _cleanup_s = SeatCleanup(s.clone());
+                let id = enqueue(&daemon, &s, "[보고] restart", Some("surface:9"));
+                let intent = crate::state::PersistedWriteHold {
+                    kind: "handover".into(),
+                    reason: "handover:in_flight".into(),
+                    request_id: "req-ho-1".into(),
+                    entry_ids: vec![id.clone()],
+                    body_offset: 0,
+                    held_at: crate::state::now_epoch() - 30.0,
+                    handover: None,
+                };
+                let dir = crate::state::state_dir(&daemon.socket_path);
+                std::fs::create_dir_all(&dir).expect("fixture state directory");
+                super::super::write_json_atomic(
+                    &dir, crate::state::WRITE_HOLDS_FILE,
+                    &serde_json::to_string(&[intent.clone()]).expect("serialize intent"),
+                ).expect("persist intent");
+                daemon.persist_queue_state();
+                let restarted = Daemon::new(daemon.socket_path.clone());
+                assert_eq!(restarted.write_holds.lock().unwrap().get(&id), Some(&intent));
+                restarted.surfaces.lock().unwrap().insert(s.id, s.clone());
+                let daemon = restarted;
+                let _ev = cc::install_env(&daemon, fake.clone());
+                if ready {
+                    arm_ready(&s);
+                } else {
+                    arm_held(&s);
+                }
+                let wrote0 = s.inject_track.wrote();
+                for _ in 0..3 {
+                    tick(&daemon);
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                wait_for("the old intent is settled", 60, || !events(&daemon, "queue.handover_unknown").is_empty());
+                let ev = events(&daemon, "queue.handover_unknown");
+                assert_eq!(ev.len(), 1, "[{label}] {ev:?} holds={:?} pending={:?} lookups={} failed_settlements={:?} write_failures={:?}",
+                    daemon.write_holds.try_lock().ok().map(|g| g.len()), s.pending_queue.try_lock().ok().map(|q| q.len()),
+                    fake.calls().iter().filter(|c| matches!(c, Call::Lsof(_))).count(),
+                    events(&daemon, "queue.handover_settlement_failed"), events(&daemon, "queue.write_holds_persist_failed"));
+                assert_eq!(ev[0]["payload"]["entry_ids"], json!([id]), "[{label}]");
+                assert!(s.pending_queue.lock().unwrap().is_empty(), "[{label}] the row left the active queue");
+                assert!(fake.calls().is_empty(), "[{label}] never handed again: {:?}", fake.calls());
+                assert_eq!(s.inject_track.wrote(), wrote0, "[{label}] never typed");
+                assert!(events(&daemon, "queue.delivered").is_empty() && events(&daemon, "queue.handed_over").is_empty(), "[{label}]");
+                assert!(daemon.write_holds.lock().unwrap().get(&id).is_none(), "[{label}] the intent is resolved");
+                assert_eq!(sender_events(&daemon, "queue.handover_unknown").len(), 1, "[{label}]");
+            }
+        }
+
+        /// G · R8 other direction: a partial typed write (`partial_unknown` hold present) is never followed by a hand-over of that
+        /// row, even on a held pane. (Non-vacuous at GREEN: `cc_handover_end_to_end_alt_screen` hands over on the same frame.)
+        #[test]
+        fn cc_partial_write_hold_blocks_the_handover() {
+            let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-partial");
+            let fake = Fake::new();
+            let (daemon, s) = wp5_seat("cc-partial", "codex");
+            let _cleanup_s = SeatCleanup(s.clone());
+            let _ev = cc::install_env(&daemon, fake.clone());
+            let id = enqueue(&daemon, &s, "[보고] partial", Some("surface:9"));
+            daemon.write_holds.lock().unwrap().insert(
+                id.clone(),
+                crate::state::PersistedWriteHold {
+                    kind: "partial_unknown".into(),
+                    reason: "unknown:test".into(),
+                    request_id: "req-partial-1".into(),
+                    entry_ids: vec![id.clone()],
+                    body_offset: 7,
+                    held_at: crate::state::now_epoch() - 30.0,
+                    handover: None,
+                },
+            );
+            arm_held(&s);
+            for _ in 0..3 {
+                tick(&daemon);
+            }
+            wait_for("a hand-over worker of this seat, if one started, is through", 60, || !cc::test_seat_busy(&s));
+            assert!(blocked_reason(&s).starts_with("partial_write"), "PREMISE: {}", blocked_reason(&s));
+            assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+            assert_eq!(s.pending_queue.lock().unwrap().len(), 1);
+        }
+
+        /// R · SCOPE-SLICE1 test 11: after a hand-over the row is gone; when the pane later grows nothing is typed for it, and a
+        /// NEW row on the ready pane is typed as always (the control that shows the ready pane would have typed the old one).
+        #[test]
+        fn cc_no_double_delivery_after_the_pane_grows() {
+            let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-grow");
+            let fake = Fake::new();
+            let (daemon, s) = wp5_seat("cc-grow", "codex");
+            let _cleanup_s = SeatCleanup(s.clone());
+            let _ev = cc::install_env(&daemon, fake.clone());
+            enqueue(&daemon, &s, "[보고] grow A", Some("surface:9"));
+            arm_held(&s);
+            tick(&daemon);
+            wait_for("queue.handed_over", 3, || !events(&daemon, "queue.handed_over").is_empty());
+            let wrote0 = s.inject_track.wrote();
+            arm_ready(&s);
+            for _ in 0..3 {
+                tick(&daemon);
+            }
+            assert_eq!(s.inject_track.wrote(), wrote0, "nothing typed for the handed-over row");
+            assert!(events(&daemon, "queue.delivered").is_empty());
+            assert_eq!(fake.cli_calls().len(), 1);
+            // control
+            enqueue(&daemon, &s, "[보고] grow C", Some("surface:9"));
+            arm_ready(&s);
+            tick(&daemon);
+            assert!(s.pending_queue.lock().unwrap().is_empty(), "CONTROL: a new row on the ready pane is typed: {}", blocked_reason(&s));
+            assert!(s.inject_track.wrote() > wrote0, "the control row was typed");
+            assert_eq!(fake.cli_calls().len(), 1, "and not handed over");
+        }
+
+        /// R · ruling D2 (the part that holds): two rows of different senders held by the same reason go through the channel IN ORDER
+        /// and ONE AT A TIME. While the first child runs the seat reports `handover_in_flight`, no second child starts, nothing is typed.
+        /// (Order BETWEEN the typed and the channel path is NOT guaranteed in slice 1 and is not asserted: ruling D2.)
+        #[test]
+        fn cc_two_rows_go_through_the_channel_in_order_one_in_flight() {
+            let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-order");
+            let fake = Fake::new();
+            let release = fake.hold_next_cli();
+            let (daemon, s) = wp5_seat("cc-order", "codex");
+            let _cleanup_s = SeatCleanup(s.clone());
+            let _ev = cc::install_env(&daemon, fake.clone());
+            let a = enqueue(&daemon, &s, "[보고] order A", Some("surface:9"));
+            let b = enqueue(&daemon, &s, "[보고] order B", Some("surface:10"));
+            arm_held(&s);
+            let wrote0 = s.inject_track.wrote();
+            let (tick_done, returned) = mpsc::channel();
+            let tick_daemon = daemon.clone();
+            let tick_thread = std::thread::spawn(move || {
+                tick(&tick_daemon);
+                let _ = tick_done.send(());
+            });
+            if returned.recv_timeout(Duration::from_secs(8)).is_err() {
+                drop(release);
+                tick_thread.join().expect("tick thread");
+                panic!("tick did not return while child A was parked");
+            }
+            tick_thread.join().expect("tick thread");
+            wait_for("child A started", 3, || fake.cli_calls().len() == 1);
+            for _ in 0..3 {
+                tick(&daemon);
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert_eq!(fake.cli_calls().len(), 1, "no second child while the first runs");
+            assert!(blocked_reason(&s).starts_with("handover_in_flight"), "{}", blocked_reason(&s));
+            assert_eq!(s.pending_queue.lock().unwrap().len(), 2, "both rows wait until A's outcome");
+            assert_eq!(s.inject_track.wrote(), wrote0, "nothing typed");
+            release.send(()).expect("release the first child");
+            wait_for("A handed over", 3, || events(&daemon, "queue.handed_over").len() == 1);
+            wait_for("seat free again", 3, || s.queue_hold.lock().unwrap().is_none());
+            tick(&daemon);
+            wait_for("B handed over", 3, || events(&daemon, "queue.handed_over").len() == 2);
+            let ids: Vec<Value> = events(&daemon, "queue.handed_over").iter().map(|e| e["payload"]["entry_ids"].clone()).collect();
+            assert_eq!(ids, vec![json!([a]), json!([b])], "in order");
+            let bodies: Vec<String> = fake
+                .cli_calls()
+                .iter()
+                .map(|c| match c {
+                    Call::Cli { argv, .. } => argv[3].clone(),
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            assert_eq!(bodies, vec!["--message=[보고] order A".to_string(), "--message=[보고] order B".to_string()]);
+            assert_eq!(fake.max_active.load(Ordering::SeqCst), 1, "never two children at once");
+        }
+
+        /// R · SCOPE-SLICE1 section 3: the per-seat handed-over list is bounded to the last 20, oldest dropped, newest last.
+        #[test]
+        fn cc_handed_over_list_keeps_the_last_twenty() {
+            let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-list20");
+            let fake = Fake::new();
+            let (daemon, s) = wp5_seat("cc-list20", "codex");
+            let _cleanup_s = SeatCleanup(s.clone());
+            let _ev = cc::install_env(&daemon, fake.clone());
+            arm_held(&s);
+            let mut ids: Vec<String> = Vec::new();
+            for i in 0..22usize {
+                let from = format!("surface:{}", 100 + i);
+                ids.push(enqueue(&daemon, &s, &format!("[보고] list {i}"), Some(&from)));
+                tick(&daemon);
+                wait_for("handed over", 3, || events(&daemon, "queue.handed_over").len() == i + 1);
+                wait_for("seat free", 3, || s.queue_hold.lock().unwrap().is_none());
+            }
+            let view = rpc_entries(&daemon, json!({"handed_over": true}));
+            assert_eq!(view.len(), cc::HANDED_LIST_MAX, "{}", view.len());
+            let got: Vec<Value> = view.iter().map(|r| r["entry_ids"][0].clone()).collect();
+            let want: Vec<Value> = ids[2..].iter().map(|i| json!(i)).collect();
+            assert_eq!(got, want, "the 20 newest, oldest first");
+        }
+
+        /// R · the operator's `queue.deliver` meets a hand-over in flight: it must not type the row the child is carrying (no
+        /// second delivery of the same row by the typed path), and the row is handed over exactly once.
+        #[test]
+        fn cc_operator_deliver_cannot_type_a_row_in_flight() {
+            let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-operator");
+            let (control, ready) = wp5_seat("cc-operator-no-intent", "codex");
+            let _cleanup_ready = SeatCleanup(ready.clone());
+            let control_id = enqueue(&control, &ready, "[보고] operator", Some("surface:9"));
+            arm_ready(&ready);
+            let control_resp = force_rpc(&control, &ready, &control_id);
+            assert_eq!(control_resp["result"]["delivered"], json!(true), "matched ready control: {control_resp}");
+            let fake = Fake::new();
+            let release = fake.hold_next_cli();
+            let (daemon, s) = wp5_seat("cc-operator", "codex");
+            let _cleanup_s = SeatCleanup(s.clone());
+            let _ev = cc::install_env(&daemon, fake.clone());
+            let id = enqueue(&daemon, &s, "[보고] operator", Some("surface:9"));
+            arm_held(&s);
+            tick(&daemon);
+            wait_for("child started", 3, || fake.cli_calls().len() == 1);
+            let wrote0 = s.inject_track.wrote();
+            arm_ready(&s);
+            let resp = force_rpc(&daemon, &s, &id);
+            assert_eq!(resp["error"]["code"], json!("delivery_failed"), "must reach the existing writer reservation gate: {resp}");
+            assert_eq!(s.pending_queue.lock().unwrap().front().map(|e| e.id.as_str()), Some(id.as_str()));
+            assert_eq!(s.inject_track.wrote(), wrote0, "nothing typed while the child runs: {resp}");
+            release.send(()).expect("release the child");
+            wait_for("handed over", 3, || events(&daemon, "queue.handed_over").len() == 1);
+            assert_eq!(fake.cli_calls().len(), 1);
+            assert_eq!(s.inject_track.wrote(), wrote0, "nothing typed after it either");
+            assert!(events(&daemon, "queue.delivered").is_empty());
+        }
+
+        // This control deliberately keeps the Windows filesystem checks real.
+        #[cfg(windows)]
+        #[test]
+        fn cc_windows_real_writer_refusal_preserves_one_row_and_never_spawns() {
+            let _lock = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-real-win");
+            let (daemon, seat) = wp5_seat("cc-real-win", "codex");
+            let _cleanup = SeatCleanup(seat.clone());
+            let fake = Fake::new();
+            let _env_guard = cc::install_real_writers(&daemon, fake.clone());
+            let id = enqueue(&daemon, &seat, "checked persistence refusal", None);
+            let error = daemon.try_persist_queue_state(std::slice::from_ref(&id), true)
+                .expect_err("unadapted Windows WAL sync must refuse");
+            assert_eq!(error.raw_os_error(), Some(5), "real WAL stage: {error:?}");
+            let error = cc::test_persist_holds(&daemon).expect_err("unadapted Windows hold sync must refuse");
+            assert_eq!(error.raw_os_error(), Some(5), "real hold stage: {error:?}");
+            arm_held(&seat);
+            let wrote = seat.inject_track.wrote();
+            tick(&daemon);
+            wait_for("visible real writer refusal", 3, || {
+                !cc::test_seat_busy(&seat) && list_rows(&daemon, &seat).iter().any(|row|
+                    row["id"] == id && row["codex_channel"] == "off:codex_intent_write_failed")
+            });
+            assert_eq!(fake.calls().iter().filter(|c| matches!(c, Call::Lsof(_))).count(), 1);
+            assert!(fake.cli_calls().is_empty());
+            assert_eq!(seat.inject_track.wrote(), wrote);
+            let pending = seat.pending_queue.lock().unwrap();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].id, id);
+            drop(pending);
+            for event in ["queue.delivered", "queue.handed_over", "queue.handover_unknown"] {
+                assert!(events(&daemon, event).is_empty(), "{event}");
+            }
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn cc_windows_mac_simulation_is_scoped_and_propagates_write_failure() {
+            let _lock = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-sim-win");
+            let d = super::drill_daemon("cc-sim-win");
+            let dir = crate::state::state_dir(&d.socket_path);
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut hold = hold_record("sim-1", "handover");
+            hold.held_at = 100.0;
+            d.write_holds.lock().unwrap().insert("sim-1".into(), hold.clone());
+            let guard = cc::install_env(&d, Fake::new());
+            cc::test_persist_holds(&d).expect("simulated Mac hold snapshot");
+            assert_eq!(crate::state::load_write_holds(&dir)["sim-1"], hold);
+            let other = Daemon::new(d.socket_path.clone());
+            assert!(cc::test_persist_holds(&other).is_err(), "same path must not grant simulation");
+            let target = dir.join(crate::state::WRITE_HOLDS_FILE);
+            let saved = target.with_extension("sim-saved");
+            std::fs::rename(&target, &saved).unwrap();
+            std::fs::create_dir(&target).unwrap();
+            assert!(d.try_clear_handover_intent_durable("sim-1").is_err());
+            assert!(d.write_holds.lock().unwrap().contains_key("sim-1"));
+            std::fs::remove_dir(&target).unwrap();
+            std::fs::rename(&saved, &target).unwrap();
+            d.try_clear_handover_intent_durable("sim-1").unwrap();
+            assert!(crate::state::load_write_holds(&dir).is_empty());
+            drop(guard);
+            assert!(cc::test_persist_holds(&d).is_err(), "guard drop must restore real sync");
+        }
+
+        /// G: only the owning daemon sees its installed test double.
+        #[test]
+        fn cc_test_env_is_scoped_to_fixture_daemon() {
+            let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-env-scope");
+            let owner = super::drill_daemon("cc-env-owner");
+            let other = super::drill_daemon("cc-env-other");
+            let fake: Arc<dyn Env> = Fake::new();
+            let guard = cc::install_env(&owner, fake.clone());
+            assert!(Arc::ptr_eq(&cc::env_for(&owner), &fake));
+            assert!(!Arc::ptr_eq(&cc::env_for(&other), &fake));
+            drop(guard);
+            assert!(!Arc::ptr_eq(&cc::env_for(&owner), &fake));
+        }
+
+        /// R: the plain-screen frame has a prompt marker away from its cursor.
+        #[test]
+        fn cc_prompt_unknown_uses_the_real_tick() {
+            let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-unknown-prompt");
+            let fake = Fake::new();
+            let (daemon, s) = wp5_seat("cc-unknown-prompt", "codex");
+            let _cleanup = SeatCleanup(s.clone());
+            let _ev = cc::install_env(&daemon, fake.clone());
+            let id = enqueue(&daemon, &s, "[report] unknown-prompt fixture", Some("surface:9"));
+            paint_screen(&s, &["previous output", "› Ask Codex to do anything"], 0, 0, false);
+            quiet_since(&s, 5);
+            tick(&daemon);
+            assert_eq!(blocked_reason(&s), super::super::BLOCKED_PROMPT_UNKNOWN, "fixture premise");
+            wait_for("unknown prompt handed over", 3, || !events(&daemon, "queue.handed_over").is_empty());
+            assert_eq!(fake.cli_calls().len(), 1);
+            assert_eq!(sender_events(&daemon, "queue.handed_over")[0]["payload"]["entry_ids"], json!([id]));
+        }
+
+        /// R: a valid preliminary identity becomes ambiguous before this attempt can spawn.
+        #[test]
+        fn cc_same_attempt_identity_change_prevents_spawn() {
+            let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-change-before-spawn");
+            let fake = Fake::new();
+            fake.set_lsof(vec![Ok(LSOF_1_LOCK.into()), Ok(LSOF_2_LOCKS.into())]);
+            let (daemon, s) = wp5_seat("cc-change-before-spawn", "codex");
+            let _cleanup = SeatCleanup(s.clone());
+            let _ev = cc::install_env(&daemon, fake.clone());
+            let id = enqueue(&daemon, &s, "[report] changing seat identity", Some("surface:9"));
+            arm_held(&s);
+            let wrote = s.inject_track.wrote();
+            tick(&daemon);
+            wait_for("final identity refused", 3, || list_rows(&daemon, &s).iter().any(|row|
+                row["id"] == json!(id) && row["codex_channel"] == "off:codex_thread_ambiguous(2)"));
+            assert_eq!(fake.calls().iter().filter(|call| matches!(call, Call::Lsof(_))).count(), 2);
+            assert!(fake.cli_calls().is_empty());
+            assert_eq!(s.inject_track.wrote(), wrote);
+            assert_eq!(s.pending_queue.lock().unwrap().front().map(|e| e.id.as_str()), Some(id.as_str()));
+        }
+
+        /// R: fail the real intent write before any invocation can reach the CLI.
+        #[test]
+        fn cc_intent_write_failure_leaves_row_and_never_spawns() {
+            let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-intent-refused");
+            let fake = Fake::new();
+            let (daemon, s) = wp5_seat("cc-intent-refused", "codex");
+            let _cleanup = SeatCleanup(s.clone());
+            let _ev = cc::install_env(&daemon, fake.clone());
+            let id = enqueue(&daemon, &s, "[report] intent write failure", Some("surface:9"));
+            let intent_path = crate::state::state_dir(&daemon.socket_path).join(crate::state::WRITE_HOLDS_FILE);
+            std::fs::create_dir_all(&intent_path).expect("fixture directory that rejects file replacement");
+            arm_held(&s);
+            let wrote = s.inject_track.wrote();
+            tick(&daemon);
+            wait_for("durability refusal visible in queue.list", 3, || {
+                !events(&daemon, "queue.write_holds_persist_failed").is_empty()
+                    && list_rows(&daemon, &s).iter().any(|row|
+                        row["id"] == json!(id) && row["codex_channel"].as_str().is_some_and(|reason| reason.starts_with("off:")))
+            });
+            assert!(fake.cli_calls().is_empty());
+            assert_eq!(s.inject_track.wrote(), wrote);
+            assert_eq!(s.pending_queue.lock().unwrap().front().map(|e| e.id.as_str()), Some(id.as_str()));
+        }
+
+        /// R: exercise a plain path body, the slash barrier behind it, and a slash head.
+        #[test]
+        fn cc_command_stays_on_typed_path_and_preserves_fifo_barrier() {
+            assert!(super::super::queued_slash_command("/clear"));
+            assert!(!super::super::queued_slash_command("/tmp/file"));
+            let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (_pack, _env) = wp5_env("cc-slash-barrier");
+            let fake = Fake::new();
+            let (daemon, s) = wp5_seat("cc-slash-barrier", "codex");
+            let _cleanup = SeatCleanup(s.clone());
+            let _ev = cc::install_env(&daemon, fake.clone());
+            let path = enqueue(&daemon, &s, "/tmp/file", Some("surface:9"));
+            let slash = enqueue(&daemon, &s, "/clear", Some("surface:9"));
+            let later = enqueue(&daemon, &s, "ordinary message after slash", Some("surface:9"));
+            arm_held(&s);
+            tick(&daemon);
+            wait_for("ordinary path handed over", 3, || events(&daemon, "queue.handed_over").len() == 1);
+            assert_eq!(sender_events(&daemon, "queue.handed_over")[0]["payload"]["entry_ids"], json!([path]));
+            assert!(matches!(&fake.cli_calls()[0], Call::Cli { argv, .. } if argv[3] == "--message=/tmp/file"));
+            wait_for("first handover settled", 3, || s.queue_hold.lock().unwrap().is_none());
+            arm_held(&s);
+            tick(&daemon);
+            let remaining: Vec<_> = s.pending_queue.lock().unwrap().iter().map(|e| e.id.clone()).collect();
+            assert_eq!(remaining, [slash, later]);
+            assert_eq!(fake.cli_calls().len(), 1, "slash head and following row never reach the channel");
+        }
+
+        // ── 5 · guards on the shape of the change ────────────────────────────────────────────────────────────────────────
+
+        /// G · ruling D3 + R10: the operator path `queue.deliver` (`force_deliver_entry`) is untouched, the tick has ONE hook, the
+        /// hook is the one call under `candidate_reason`, and the `codex queue` argv is built only in codex_channel.rs.
+        #[test]
+        fn cc_source_pins_hook_is_one_call_and_the_forced_path_is_untouched() {
+            let src = include_str!("governance.rs");
+            let prod = &src[..src.find("\n#[cfg(test)]\nmod tests {").expect("test module anchor")];
+            assert_eq!(prod.matches("crate::codex_channel::try_handover(").count(), 1, "one hook");
+            assert_eq!(prod.matches("crate::codex_channel::candidate_reason(").count(), 1, "one candidate test");
+            let force = &prod[prod.find("pub(crate) fn force_deliver_entry(").expect("force_deliver_entry")..];
+            let force = &force[..force.find("\n}\n").expect("end")];
+            assert!(!force.contains("try_handover"), "the operator path still cannot start a channel handover");
+            assert!(!prod.contains("\"--thread\""), "the `codex queue` argv is built in codex_channel.rs only");
+        }
+    }
+
     #[test]
     fn c8pp_old_cleanup_cannot_change_a_new_reservation_or_its_marks() {
         let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -14895,30 +18828,75 @@ mod tests {
         assert!(on(None, Some(&json!({"CYS_DESC_START_GUARD": 1}))));
     }
 
-    /// 소스 핀 — 보정판은 감시 틱의 계수·중복 판정 루프(check_surfaces)와 좌석 닫기의 종료 목록 두 곳에서만 부른다.
+    /// 소스 핀 — 보정판은 감시 틱의 계수·중복 판정 루프(check_surfaces, 그 한 줄)와 좌석 닫기(close_surface_effect 와 그
+    /// 정지 대기 stop_wait_for_exit)에서만 부른다. 수가 아니라 함수 이름으로 고정한다: 다른 함수의 호출은 빨강이다
+    /// (head 12-16, full2: S0 piece 1 3fdcd74e 가 호출처 2 를 5 로 만들었고, 새 넷은 모두 좌석 닫기다).
     #[test]
     fn wh_guarded_collectors_called_only_from_two_sites() {
+        /// (enclosing fn, line) of every production line that names a guarded collector; fn lines open a function.
+        fn scan(prod: &str) -> Vec<(&str, &str)> {
+            let mut hits = Vec::new();
+            let mut current = "";
+            for line in prod.lines() {
+                let t = line.trim_start();
+                if t.starts_with("//") {
+                    continue;
+                }
+                let mut words =
+                    t.split_whitespace().skip_while(|w| matches!(*w, "pub" | "pub(crate)" | "pub(super)" | "async" | "unsafe" | "const"));
+                if words.next() == Some("fn") {
+                    current = words.next().and_then(|n| n.split(|c: char| !(c.is_alphanumeric() || c == '_')).next()).unwrap_or("");
+                    continue;
+                }
+                if ["collect_descendants_guarded(", "collect_descendants_with_cmd_src_guarded(", "guarded_descendant_pids("]
+                    .iter()
+                    .any(|n| line.contains(*n))
+                {
+                    hits.push((current, t));
+                }
+            }
+            hits
+        }
+        // control: a call inside another function is counted for that function
+        assert_eq!(
+            scan("fn other() {\n    let d = collect_descendants_guarded(&sys, pid);\n}\n"),
+            [("other", "let d = collect_descendants_guarded(&sys, pid);")]
+        );
         let src = include_str!("governance.rs");
         let prod = src.split("\n#[cfg(test)]\nmod tests {").next().expect("프로덕션 구간");
-        let mut hits: Vec<&str> = Vec::new();
-        for line in prod.lines() {
-            let t = line.trim_start();
-            if t.starts_with("//") {
-                continue;
-            }
-            if (line.contains("collect_descendants_guarded(") || line.contains("collect_descendants_with_cmd_src_guarded(") || line.contains("guarded_descendant_pids("))
-                && !t.starts_with("pub fn ")
-                && !t.starts_with("fn ")
-            {
-                hits.push(t);
-            }
+        let hits = scan(prod);
+        let (inner, callers): (Vec<_>, Vec<_>) = hits.iter().partition(|(_, h)| h.contains("guarded_descendant_pids("));
+        // 보정판 내부 위임 2: 두 collect 함수만 guarded_descendant_pids 를 부른다
+        assert!(
+            inner.len() == 2
+                && inner.iter().all(|(f, _)| matches!(*f, "collect_descendants_guarded" | "collect_descendants_with_cmd_src_guarded")),
+            "{inner:?}"
+        );
+        // INT3 R9: A5 P4 (f580c0e1e) added the daemon stop's two calls, `impl StopOps for LivePanes` alive and kill; the seat-close
+        // calls stay. Production reaches them only from the daemon stop: begin_stop -> shutdown_cleanup -> stop_all_panes ->
+        // run_forced_stop (stop_all_panes is the one maker of LivePanes). The two names are bound to that impl below.
+        let outside: Vec<_> = callers
+            .iter()
+            .filter(|(f, _)| !matches!(*f, "check_surfaces" | "close_surface_effect" | "stop_wait_for_exit" | "alive" | "kill"))
+            .collect();
+        assert!(outside.is_empty(), "보정판이 다른 함수에서 불린다: {outside:?}");
+        let imp = prod.find("impl StopOps for LivePanes {").expect("the daemon stop's panes");
+        let maker = prod.find("pub(crate) fn stop_all_panes(").expect("the daemon stop");
+        let stop_calls: Vec<_> = callers.iter().filter(|(f, _)| matches!(*f, "alive" | "kill")).collect();
+        assert_eq!(stop_calls.len(), 2, "alive and kill call the guarded collector once each: {stop_calls:?}");
+        for (_, line) in &stop_calls {
+            let at = prod.find(*line).expect("the hit line");
+            assert!(prod.matches(*line).count() == 1 && imp < at && at < maker, "{line} is not in impl StopOps for LivePanes");
         }
-        // 호출처: 계수·중복 루프 1 · 닫기 목록 1 · 보정판 내부 위임 2(두 collect 함수가 guarded_descendant_pids 를 부름)
-        let callers: Vec<_> = hits.iter().filter(|h| !h.contains("guarded_descendant_pids(")).collect();
-        assert_eq!(callers.len(), 2, "보정판 호출처가 둘이 아니다: {callers:?}");
-        assert!(callers.iter().any(|h| h.contains("let descendants = collect_descendants_with_cmd_src_guarded(sys, *root_pid)")));
-        assert!(callers.iter().any(|h| h.contains("let descendants = collect_descendants_guarded(&sys, surface.pid)")));
-        assert_eq!(hits.iter().filter(|h| h.contains("guarded_descendant_pids(")).count(), 2);
+        assert_eq!(prod.matches("impl StopOps for").count(), 1, "one production StopOps: LivePanes");
+        let named: Vec<_> = prod.match_indices("LivePanes").map(|(i, _)| i).collect();
+        assert!(named.len() == 3 && named[1] == imp + "impl StopOps for ".len() && named[2] > maker, "LivePanes outside its struct, impl, maker: {named:?}");
+        let count_loop: Vec<_> = callers.iter().filter(|(f, _)| *f == "check_surfaces").collect();
+        assert_eq!(count_loop.len(), 1, "계수·중복 루프의 호출이 한 줄이 아니다: {count_loop:?}");
+        assert!(count_loop[0].1.contains("let descendants = collect_descendants_with_cmd_src_guarded(sys, *root_pid)"), "{count_loop:?}");
+        for f in ["close_surface_effect", "stop_wait_for_exit"] {
+            assert!(callers.iter().any(|(g, _)| *g == f), "{f} 가 보정판을 부르지 않는다: {callers:?}");
+        }
         // 다른 파일은 보정판을 부르지 않는다.
         for (name, other) in [("handlers.rs", include_str!("handlers.rs")), ("usage.rs", include_str!("usage.rs"))] {
             assert!(!other.contains("collect_descendants_guarded") && !other.contains("_guarded("), "{name} 가 보정판을 부른다");
@@ -17703,6 +21681,8 @@ mod tests {
             expired_at: None,
             revived_at: None,
             expired_notified: false,
+            claude_slot: None,
+            receipt: serde_json::Value::Null,
             expired_event_sent: false,
             authoritative: false,
         }
@@ -19339,6 +23319,245 @@ mod tests {
         daemon.bus.tail(80).into_iter().filter(|ev| ev["name"] == "queue.input_pending_reset").count()
     }
 
+    const A3821_PLACEHOLDER: &str = "Ask Codex to do anything";
+
+    fn a3821_paint(s: &Arc<crate::state::Surface>, input: &str, continuation: &str) {
+        let row = format!("› {input}");
+        let mut lines = vec![RULE, row.as_str()];
+        if !continuation.is_empty() {
+            lines.push(continuation);
+        }
+        lines.extend([RULE, "  gpt-5 · ~"]);
+        paint_screen(s, &lines, 1, 2, false);
+    }
+
+    fn a3821_dim() -> String {
+        format!("\x1b[2m{A3821_PLACEHOLDER}\x1b[22m")
+    }
+
+    #[test]
+    fn a3821_empty_codex_reconciles_only_on_measured_platform() {
+        let _guard = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let pack = empty_pack_dir("a3821-empty");
+        let _env = QueueEnvGuard::set(&[("CYS_PACK_DIR", pack.to_str().unwrap()), ("CYS_QUEUE_QUIET_SECS", "1")]);
+        for queued in [false, true] {
+            let (daemon, s) = wp5_seat("a3821-empty", "codex");
+            crate::state::test_until_no_pty_output(&s, "A3821 phantom count", || {
+                s.clear_pending_input();
+                s.pending_queue.lock().unwrap().clear();
+                a3821_paint(&s, &a3821_dim(), "");
+                // Installed 0.15.4 scratch: two separate Left events leave 6/6 with the same dim line.
+                s.apply_pending_input(b"\x1b[D", InputOrigin::Human);
+                s.apply_pending_input(b"\x1b[D", InputOrigin::Human);
+                let before = e0_read(&daemon, &s, true);
+                assert_eq!(before["composer"]["pending_bytes"], json!(6), "{before}");
+                assert_eq!(before["composer"]["human_bytes"], json!(6), "{before}");
+                if queued {
+                    let entry = daemon.next_queue_entry("A3821 scratch marker".into(), None, "test");
+                    s.pending_queue.lock().unwrap().push_back(entry);
+                }
+                let marker = "›";
+                quiet_since(&s, 10);
+                let obs = super::observe_prompt(&s, &[marker.to_string()]);
+                assert_eq!(obs.after_cursor_dim, Some(true));
+                assert!(!super::maybe_reset_stale_pending_input(&daemon, &s, &obs, 1, marker, Some(A3821_PLACEHOLDER)));
+                if let Some(stamp) = s.pending_input_stale.lock().unwrap().as_mut() {
+                    stamp.2 -= std::time::Duration::from_secs(10);
+                }
+                let writes = s.inject_track.wrote();
+                let result = super::maybe_reset_stale_pending_input(&daemon, &s, &obs, 1, marker, Some(A3821_PLACEHOLDER));
+                let after = e0_read(&daemon, &s, true);
+                let expect_reset = cfg!(target_os = "macos");
+                assert_eq!(result, expect_reset, "{after}");
+                let expected_bytes = if expect_reset { 0 } else { 6 };
+                assert_eq!(after["composer"]["pending_bytes"], json!(expected_bytes));
+                assert_eq!(after["composer"]["human_bytes"], json!(expected_bytes));
+                assert_eq!(after["text"], before["text"]);
+                assert_eq!(after["composer"]["output_gen"], before["composer"]["output_gen"]);
+                assert_eq!(s.inject_track.wrote(), writes, "reset issued a PTY injection");
+                assert_eq!(s.pending_queue.lock().unwrap().len(), usize::from(queued));
+                assert_eq!(emptydraft_resets(&daemon), usize::from(expect_reset));
+            });
+            let expect_allow = cfg!(target_os = "macos");
+            assert_eq!(super::draft_gate(&daemon, &s, DirectSendKind::Text).is_none(), expect_allow);
+            assert_eq!(super::draft_gate(&daemon, &s, DirectSendKind::CancelKey).is_none(), expect_allow);
+            assert_eq!(super::draft_gate_cycle_clear(&daemon, &s).is_none(), expect_allow);
+            if queued {
+                assert_eq!(wp5_force(&daemon, &s, None, false).is_ok(), expect_allow);
+            }
+        }
+    }
+
+    #[test]
+    fn a3821_draft_and_unproved_placeholders_keep_their_count() {
+        let _guard = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let pack = empty_pack_dir("a3821-keep");
+        let _env = QueueEnvGuard::set(&[("CYS_PACK_DIR", pack.to_str().unwrap()), ("CYS_QUEUE_QUIET_SECS", "1")]);
+        let inverse = format!("\x1b[7mA\x1b[27m\x1b[2m{}\x1b[22m", &A3821_PLACEHOLDER[1..]);
+        let other_dim = "\x1b[2mRun the tests\x1b[22m";
+        let dim = a3821_dim();
+        for (label, input, frame, continuation) in [
+            ("typed", b"draft".as_slice(), "draft", ""),
+            ("paste", b"\x1b[200~line one\nline two\x1b[201~", "line one", "line two"),
+            ("home-moved", b"real draft\x1b[H", "real draft", ""),
+            ("literal placeholder", A3821_PLACEHOLDER.as_bytes(), A3821_PLACEHOLDER, ""),
+            ("inverse first glyph", b"\x1b[D", inverse.as_str(), ""),
+            ("different dim run", b"\x1b[D", other_dim, ""),
+            ("dim run above continuation", b"\x1b[D", dim.as_str(), "hidden draft"),
+            ("printable counted behind dim row", b"draft", dim.as_str(), ""),
+            ("history key", b"\x1b[A", dim.as_str(), ""),
+        ] {
+            let (daemon, s) = wp5_seat("a3821-keep", "codex");
+            crate::state::test_until_no_pty_output(&s, label, || {
+                s.clear_pending_input();
+                s.pending_queue.lock().unwrap().clear();
+                a3821_paint(&s, &a3821_dim(), "");
+                s.apply_pending_input(input, InputOrigin::Human);
+                a3821_paint(&s, frame, continuation);
+                let before = e0_read(&daemon, &s, true);
+                let count = before["composer"]["pending_bytes"].as_u64().unwrap();
+                assert!(count > 0, "{label}");
+                assert_eq!(emptydraft_two_ticks(&daemon, &s), count, "{label}");
+                assert_eq!(emptydraft_resets(&daemon), 0, "{label}");
+                assert!(matches!(super::draft_gate(&daemon, &s, DirectSendKind::Text),
+                                 Some(DraftGateDenied::PendingInput { bytes }) if bytes == count), "{label}");
+                for kind in [
+                    DirectSendKind::SubmitKey,
+                    DirectSendKind::ClearFirst,
+                    DirectSendKind::CancelKey,
+                ] {
+                    assert!(matches!(super::draft_gate(&daemon, &s, kind), Some(DraftGateDenied::HumanDraft { .. })), "{label}");
+                }
+                assert!(matches!(super::draft_gate_cycle_clear(&daemon, &s), Some(DraftGateDenied::HumanDraft { .. })), "{label}");
+                let after = e0_read(&daemon, &s, true);
+                assert_eq!(after["text"], before["text"]);
+                assert_eq!(after["composer"]["input_gen"], before["composer"]["input_gen"]);
+            });
+        }
+    }
+
+    #[test]
+    fn a3821_changed_frame_and_replaced_input_identity_never_reconcile() {
+        let _guard = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let pack = empty_pack_dir("a3821-race");
+        let _env = QueueEnvGuard::set(&[("CYS_PACK_DIR", pack.to_str().unwrap()), ("CYS_QUEUE_QUIET_SECS", "1")]);
+        for change in ["frame", "input generation", "agent epoch"] {
+            let (daemon, s) = wp5_seat("a3821-race", "codex");
+            let marker = "›";
+            let stale = crate::state::test_until_no_pty_output(&s, change, || {
+                s.clear_pending_input();
+                s.pending_queue.lock().unwrap().clear();
+                a3821_paint(&s, &a3821_dim(), "");
+                s.apply_pending_input(b"\x1b[D", InputOrigin::Human);
+                quiet_since(&s, 10);
+                let stale = super::observe_prompt(&s, &[marker.to_string()]);
+                assert!(!super::maybe_reset_stale_pending_input(
+                    &daemon, &s, &stale, 1, marker, Some(A3821_PLACEHOLDER)
+                ));
+                stale
+            });
+            if let Some(stamp) = s.pending_input_stale.lock().unwrap().as_mut() {
+                stamp.2 -= std::time::Duration::from_secs(10);
+            }
+            match change {
+                "frame" => { s.output_gen.fetch_add(2, AtomicOrdering::AcqRel); }
+                "input generation" => s.set_pending_input(3),
+                "agent epoch" => s.bump_agent_epoch(),
+                _ => unreachable!(),
+            }
+            let writes = s.inject_track.wrote();
+            assert!(!super::maybe_reset_stale_pending_input(
+                &daemon, &s, &stale, 1, marker, Some(A3821_PLACEHOLDER)
+            ));
+            assert_eq!(s.pending_input_bytes.load(AtomicOrdering::Relaxed), 3, "{change}");
+            assert_eq!(s.pending_input.lock().unwrap().human, 3, "{change}");
+            assert_eq!(s.inject_track.wrote(), writes, "{change}");
+        }
+    }
+
+    #[test]
+    fn a3821_negotiated_focus_reports_stay_unaccounted_and_draft_blocks() {
+        let _guard = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let pack = empty_pack_dir("a3821-focus");
+        let _env = QueueEnvGuard::set(&[("CYS_PACK_DIR", pack.to_str().unwrap())]);
+        let (daemon, s) = wp5_seat("a3821-focus", "codex");
+        // Ghost g2: the receiver negotiated focus reporting (the reports below are correlated, not a typed look-alike).
+        crate::state::test_pane_printed(&s, b"\x1b[?1004h");
+        for report in [b"\x1b[O", b"\x1b[I"] {
+            let state = s.apply_pending_input(report, InputOrigin::Human);
+            assert_eq!((state.count, state.human), (0, 0));
+        }
+        let state = s.apply_pending_input(b"focus draft", InputOrigin::Human);
+        assert_eq!((state.count, state.human), (11, 11));
+        assert!(matches!(super::draft_gate(&daemon, &s, DirectSendKind::CancelKey),
+                         Some(DraftGateDenied::HumanDraft { bytes: 11 })));
+    }
+
+    #[test]
+    fn a3821_native_01773_startup_replies_do_not_create_a_human_draft() {
+        let _guard = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let pack = empty_pack_dir("a3821-startup-01773");
+        let _env = QueueEnvGuard::set(&[("CYS_PACK_DIR", pack.to_str().unwrap())]);
+        let (daemon, s) = wp5_seat("a3821-startup-01773", "codex");
+        let measured_platform = cfg!(target_os = "macos");
+        crate::state::test_until_no_pty_output(&s, "A3821 native Codex startup", || {
+            s.clear_pending_input();
+            s.pending_queue.lock().unwrap().clear();
+            let writes = s.inject_track.wrote();
+            // Codex 0.177.3, the 64-row restart-shaped xterm 5.5 trace.
+            // CPR is a control; only the ANSI mode reply caused 0 -> 7.
+            // Ghost g2: Codex printed the queries these reports answer (focus mode, DECRQM 8 and ?1007, DA1, CPR).
+            crate::state::test_pane_printed(&s, b"\x1b[?1004h\x1b[8$p\x1b[?1007$p\x1b[c\x1b[6n");
+            for report in [
+                &b"\x1b[O"[..], b"\x1b[8;0$y", b"\x1b[?1007;0$y", b"\x1b[?1;2c", b"\x1b[63;3R",
+            ] {
+                s.apply_pending_input(report, InputOrigin::Human);
+            }
+            let placeholder = format!("› {}", a3821_dim());
+            paint_screen(
+                &s,
+                &[RULE, &placeholder, RULE, "  gpt-5 default · scratch", "  ← for agents · ? for shortcuts"],
+                1, 2, true,
+            );
+            quiet_since(&s, 10);
+            let state = e0_read(&daemon, &s, true);
+            let expected = if measured_platform { 0 } else { 7 };
+            assert_eq!(state["composer"]["human_bytes"], json!(expected), "{state}");
+            assert_eq!(state["composer"]["pending_bytes"], json!(expected), "{state}");
+            assert_eq!(state["composer"]["after_cursor_dim"], json!(true));
+            assert_eq!(state["composer"]["before_cursor_empty"], json!(true));
+            assert_eq!(s.inject_track.wrote(), writes, "accounting or frame observation wrote to the PTY");
+            assert_eq!(super::draft_gate(&daemon, &s, DirectSendKind::Text).is_none(), measured_platform);
+            let obs = super::observe_prompt(&s, &["›".to_string()]);
+            let (visible, ghost) = super::input_line_visibility_for(&s, &obs, Some(A3821_PLACEHOLDER));
+            assert_eq!(ghost, Some(true));
+            if measured_platform {
+                assert_eq!(visible, Some(false), "the exact dim placeholder is not a visible draft");
+            }
+            let delivery = super::prompt_gate_input_with_approval(
+                &s, "›", Some(A3821_PLACEHOLDER), &obs, false,
+            );
+            let expected_gate = if measured_platform {
+                super::PromptGate::Ready
+            } else {
+                super::PromptGate::Blocked(super::BLOCKED_INPUT_PENDING)
+            };
+            assert_eq!(super::prompt_gate_verdict(&delivery), expected_gate);
+
+            // A report arriving after real text must never clear or submit it.
+            let typed = s.apply_pending_input(A3821_PLACEHOLDER.as_bytes(), InputOrigin::Human);
+            crate::state::test_pane_printed(&s, b"\x1b[8$p"); // Ghost g2: a correlated report (asked again)
+            let report = s.apply_pending_input(b"\x1b[8;0$y", InputOrigin::Human);
+            assert_eq!(report.human, typed.human + if measured_platform { 0 } else { 7 });
+            a3821_paint(&s, A3821_PLACEHOLDER, "");
+            assert!(matches!(super::draft_gate(&daemon, &s, DirectSendKind::SubmitKey),
+                             Some(DraftGateDenied::HumanDraft { .. })));
+            assert!(matches!(super::draft_gate_cycle_clear(&daemon, &s),
+                             Some(DraftGateDenied::HumanDraft { .. })));
+            assert_eq!(s.inject_track.wrote(), writes, "observing the real draft wrote to the PTY");
+        });
+    }
+
     /// Paint an empty composer and run the two ticks inside a window without PTY output; returns (count, human share,
     /// reset events). A new Windows seat still prints its start-up output, which lands on a prompt painted at once (the
     /// 0.15.2-rc1 Windows red: the count of 5 stayed). `after_paint` is where a cell forces such output.
@@ -19600,9 +23819,19 @@ mod tests {
         let esc = s.apply_pending_input(b"\x1b", InputOrigin::Human);
         assert_eq!((esc.count, esc.human), (1, 1), "표식을 다시 내리면 V2 — 단독 Esc 1");
 
-        // 봉투·리셋 규칙은 두 모델이 같다 — 표식과 무관하게 CR 은 제출이다.
+        // 봉투·리셋 규칙은 두 모델이 같다 — 표식과 무관하게 취소 키는 리셋이다.
+        // Ghost g5 (head ruling D2 (b)) + FIX1 M3: on this Claude seat the owner's Return is line content until a consumed turn
+        //   retires it - in both models - where the D1 composer verdict governs (a turn source); elsewhere it keeps today's
+        //   reset (C-GHOST-1). The cancel key keeps the reset.
+        let kept = crate::governance::d1_governs(&s);
         let cr = s.apply_pending_input(b"\r", InputOrigin::Human);
-        assert_eq!((cr.count, cr.human), (0, 0), "CR 제출은 표식과 무관");
+        assert_eq!(
+            (cr.count, cr.human),
+            if kept { (2, 2) } else { (0, 0) },
+            "Ghost g5 + FIX1 M3: D1 좌석(턴 출처)의 사람 CR 은 내용, 그 밖은 리셋 — 표식과 무관"
+        );
+        let cancel = s.apply_pending_input(b"\x15", InputOrigin::Human);
+        assert_eq!((cancel.count, cancel.human), (0, 0), "취소 리셋은 표식과 무관");
         kill_job_seat(&s, job);
     }
 
@@ -20432,11 +24661,13 @@ mod tests {
         let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let pack = empty_pack_dir("r1f-in-f");
         let _env = QueueEnvGuard::set(&[("CYS_PACK_DIR", pack.to_str().unwrap())]);
-        for (tag, origin) in [("r1f-in-f1", InputOrigin::Human), ("r1f-in-f2", InputOrigin::Machine)] {
+        // Ghost g5 (head ruling D2 (b)): on this Claude seat (a turn source) the owner's CR is line content, so the owner's
+        //   reset here is the cancel key; a machine CR stays a submission.
+        for (tag, origin, reset) in [("r1f-in-f1", InputOrigin::Human, b"\x15"), ("r1f-in-f2", InputOrigin::Machine, b"\r")] {
             let (daemon, s, job) = wp5_job_seat(tag, "claude");
             r1f_in_arm(&daemon, &s, job);
-            let cr = s.apply_pending_input(b"\r", origin);
-            assert_eq!((cr.count, cr.human), (0, 0), "{origin:?} CR 은 제출이다");
+            let cr = s.apply_pending_input(reset, origin);
+            assert_eq!((cr.count, cr.human), (0, 0), "{origin:?} 리셋(사람 C-u · 기계 CR)");
             assert_eq!(esc_marker(&s), (0, 0), "{origin:?}: 리셋이 표식을 내린다(leaf·미러)");
             kill_pid(job as u32);
             wait_foreground(&s, false, "작업 종료 뒤 전경이 셸(뿌리 그룹)로 복귀");
@@ -20593,8 +24824,12 @@ mod tests {
             s.apply_pending_input(chunk, origin);
             assert_eq!(esc_marker(&s), (job, job), "{name}: 표식 유지");
         }
-        let cr = s.apply_pending_input(b"\r", InputOrigin::Human);
-        assert_eq!((cr.count, cr.esc_exempt_pgid), (0, 0), "CR: 리셋이 표식을 내린다");
+        // Ghost g5 (head ruling D2 (b)): on this Claude seat the owner's Return is line content, not a reset - the marker stays;
+        //   the cancel key is the reset that lowers it.
+        s.apply_pending_input(b"\r", InputOrigin::Human);
+        assert_eq!(esc_marker(&s), (job, job), "Ghost g5: 턴 출처 좌석의 사람 CR 은 리셋이 아니다 — 표식 유지");
+        let cr = s.apply_pending_input(b"\x15", InputOrigin::Human);
+        assert_eq!((cr.count, cr.esc_exempt_pgid), (0, 0), "C-u: 리셋이 표식을 내린다");
         assert_eq!(esc_marker(&s), (0, 0));
         // 기계 Esc 만으로는 세우지 않는다.
         s.apply_pending_input(b"\x1b", InputOrigin::Machine);
@@ -20737,7 +24972,12 @@ mod tests {
             // ★(0.14.52 · S-a C7b) +2 set: `try_resume_partial_write` - the resumed run's hand-off counts the line as submitted
             //   and LOWERS the exempt marker (`take_esc_exempt`, as `deliver_head_locked` does); its failed hand-off restores
             //   count and marker together (`restore_esc_exempt`, the rollback rule). A re-hold restores both in `hold_partial_write`.
-            ("governance", 6, 2, 1),
+            // Ghost g6 +1 clear: `reset_pending_input_by_owner` - the owner's "Reset pending-input record" (app only, owner token)
+            //   clears the record after the shown frame (sizes, generations, counts, no writer or delivery in flight) is re-proven
+            //   under `resize_gate` + `input_gate`. Accounting only - no byte is written, so no exempt marker question arises.
+            // Ghost g5 +1 clear: `retire_human_input_by_turn` - a consumed turn of the pinned session retires the line bound to its
+            //   input generation (writer idle, nothing in flight, no reservation). Accounting only; the line was consumed.
+            ("governance", 6, 4, 1),
             // ★(0.14.52 · S-a C5b) +1 clear, +1 apply: the direct agent write's settlement (`DirectSettle::run`) applies the
             //   SAME clear-first reset / accepted-bytes step the handler applied at hand-off - moved to after the terminal.
             // ★(0.14.56 · L-MODAL b65b993f) +1 apply: `send_frame_bound_modal_key` counts the accepted modal-key bytes as Machine
@@ -20751,12 +24991,22 @@ mod tests {
             //   moved after the write; zero bytes written = nothing counted. It sets no count directly, but the line's
             //   trailing Return DOES reset the count and the human share (FIX3 R-B, review r3) - so it runs only while
             //   `input_gen` is unchanged since the hand-off: a newer owner draft is never reset by this older line.
+            // Ghost g3 -1 apply: the plain `surface.send_text` body is no longer applied at admission - its accepted bytes are
+            //   applied by the writer's settlement (`counted_send` -> `Surface::apply_written_input`, state +1 below).
+            // Ghost FIX2 B +1 apply: `key_at_turn` - a key handed while counted writes are in flight applies its count step
+            //   (B1 0.14.30: CR submits, Ctrl-U/Ctrl-C cancel, other keys accumulate) at its turn in the writer, under
+            //   `input_gate`, instead of at hand-off (send_key skips its own apply then). Ghost FIX2 B2: it runs only while
+            //   nothing outside the writer chain touched the line since the hand-off (`Surface::only_writer_chain_since`:
+            //   `input_gen` moved by exactly the `writer_chain_gen` steps) - the 0.15.3 idle-shell rule: a newer owner draft is
+            //   never reset by this older key; the body ahead settled by the writer still lets it land.
             ("handlers", 0, 2, 5),
             // ★(0.14.52 · S-a C6a) the set (count reset) moved into the push settlement after the written Return; +1 apply: a push
             //   stopped before its Return counts its accepted prefix as machine input (`ScheduleSettle::count_prefix`) - the line was
             //   NOT submitted, so the exempt marker is not lowered (same rule as the queue's partial-write prefix).
             ("schedule", 1, 0, 1),
-            ("state", 4, 1, 1),
+            // Ghost g3 +1 apply: `apply_written_input` - the counted write's settlement applies exactly the accepted prefix under
+            //   `input_gate` (the same step the handler applied at admission; it sets and clears nothing itself).
+            ("state", 4, 1, 2),
             ("channels", 0, 0, 0),
         ];
         for ((name, src), (wname, w_set, w_clear, w_apply)) in files.iter().zip(want) {
@@ -20830,8 +25080,10 @@ mod tests {
         let body = &body[..body.find("\nfn learn_stuck_candidates(").expect("본체 끝 앵커")];
         let tick = body.find("recount_exempted_esc_at_tick(daemon, &s);").expect("틱 되돌리기 호출");
         let exited = body.find("s.exited.load(").expect("종료 좌석 갈래");
-        let liveness = body.find("let liveness = decide_agent_liveness(").expect("생존 판정");
-        assert!(tick < exited && tick < liveness, "되돌리기는 좌석 루프 맨 앞(종료·맨 셸·생존 판정 갈래보다 앞)이다");
+        let governed = body.find("slot.root_is_provider()").expect("verified governed root");
+        let ordinary = body.find("decide_agent_liveness(&cmdlines, &bin_base)").expect("ordinary descendant liveness");
+        assert!(tick < exited && tick < governed && tick < ordinary,
+            "ESC recount must precede the exit check and both liveness paths");
         assert_eq!(body.matches("recount_exempted_esc_at_tick(").count(), 1, "되돌리기 호출은 한 곳");
         let helper = &prod[prod.find("fn recount_exempted_esc_at_tick(").expect("되돌리기 본체")..];
         let helper = &helper[..helper.find("\n}\n").expect("끝")];
@@ -21098,7 +25350,8 @@ mod tests {
         let apply = &st[st.find("pub fn apply_pending_input(").expect("apply_pending_input")..];
         let apply = &apply[..apply.find("\n    }\n").expect("apply 끝")];
         assert!(apply.contains("self.pending_input_model_with_fg()"), "⑤ 좌석 표식 모델로 본체를 부른다(전경은 한 번만 읽는다)");
-        assert!(apply.contains("pending_input_step_model("), "⑤ 본체 직접 호출");
+        // Ghost g2: the body is called in its correlated form (the pane's terminal-query record admits reply-shaped segments).
+        assert!(apply.contains("pending_input_step_correlated("), "⑤ 본체 직접 호출");
         assert!(!apply.contains("pending_input_step("), "⑤ 전역 래퍼 호출 금지");
         // ★(RQFIX2 m-2) 시스템 콜(전경 판정)은 `pending_input` leaf 를 잡기 **전**에 끝낸다 — 모델 계산이 락 앞이다.
         let model_at = apply.find("let (model, fg_used) = self.pending_input_model_with_fg();").expect("모델은 락을 잡기 전에 계산한다");
@@ -22112,6 +26365,8 @@ mod tests {
     const LB_C3: &str = include_str!("fixtures/labelled_border/c3-nolabel-echo.txt");
     const LB_C4: &str = include_str!("fixtures/labelled_border/c4-605-shape.txt");
     const LB_C8: &str = include_str!("fixtures/labelled_border/c8-label-korean-echo.txt");
+    const LT_S381: &str = include_str!("../../testdata/composer_labelled_border/s381-1555-empty-60x64.txt");
+    const LT_S133: &str = include_str!("../../testdata/composer_labelled_border/s133-empty-60-plain-border.txt");
     const LB_GHOST: &str = "Resend your message to try again";
 
     fn lb_seat(tag: &str, rows: u16) -> (Arc<Daemon>, Arc<crate::state::Surface>) {
@@ -22191,6 +26446,43 @@ mod tests {
             assert_eq!(super::machine_direct_hold_masked(&daemon, &s, axes, axes), Some(super::MachineHold::Draft), "{name}");
             lb_paint(&s, scr, "", "a Home-moved line", false);
             assert_eq!(p1_verdict(&s), V::Draft, "{name}: Home-moved");
+            assert_eq!(super::machine_direct_hold_masked(&daemon, &s, axes, axes), Some(super::MachineHold::Draft), "{name}");
+        }
+    }
+
+    /// A6605 (owner order 2026-12-21): the CEO seat s381 sat idle under a session title that fills the top border (60 columns, no box
+    /// character at its start) and its queue was held as a draft, 109 of 129 min. The saved screen (text masked), painted into a
+    /// seat: verdict Empty, 0 human bytes, delivery not held. Control: s133, a plain border.
+    #[test]
+    fn a6605_idle_composer_under_a_title_that_fills_the_border_is_not_a_draft() {
+        use super::ComposerVerdict as V;
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let pack = empty_pack_dir("a6605-idle");
+        let _env = QueueEnvGuard::set(&[("CYS_PACK_DIR", pack.to_str().unwrap())]);
+        let axes = super::MachineHoldAxes { draft: true, ..super::MachineHoldAxes::NONE };
+        for (i, (name, scr)) in [("s133 control: a plain border", LT_S133), ("s381: the title fills the border", LT_S381)].into_iter().enumerate() {
+            let (daemon, s) = lb_seat(&format!("a6605-idle-{i}"), 68);
+            lb_paint(&s, scr, "", "", false);
+            assert_eq!(p1_verdict(&s), V::Empty, "{name}");
+            assert_eq!(super::machine_direct_hold_masked(&daemon, &s, axes, axes), None, "{name}: delivery held as a draft");
+            let c = e0_read(&daemon, &s, true);
+            assert_eq!((&c["composer"]["human_bytes"], &c["composer"]["verdict"]), (&json!(0), &json!("empty")), "{name}: {c}");
+        }
+    }
+
+    /// The costly direction, green before and after: under the same border a typed line, and the same line with the cursor moved
+    /// Home, stay a draft and hold delivery.
+    #[test]
+    fn a6605_a_typed_line_under_a_title_that_fills_the_border_still_holds() {
+        use super::ComposerVerdict as V;
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let pack = empty_pack_dir("a6605-draft");
+        let _env = QueueEnvGuard::set(&[("CYS_PACK_DIR", pack.to_str().unwrap())]);
+        let axes = super::MachineHoldAxes { draft: true, ..super::MachineHoldAxes::NONE };
+        let (daemon, s) = lb_seat("a6605-draft", 68);
+        for (name, typed, after) in [("typed", "a typed but unsent line", ""), ("Home-moved", "", "a Home-moved line")] {
+            lb_paint(&s, LT_S381, typed, after, false);
+            assert_eq!(p1_verdict(&s), V::Draft, "{name}");
             assert_eq!(super::machine_direct_hold_masked(&daemon, &s, axes, axes), Some(super::MachineHold::Draft), "{name}");
         }
     }
@@ -23417,6 +27709,807 @@ mod tests {
         );
     }
 
+    /// LONGTITLE-2: what the road for commands (/exit, /clear) sees in the box; the cursor stands behind the marker of `row`.
+    fn longtitle2_occupied(s: &Arc<crate::state::Surface>, lines: &[&str], row: usize) -> bool {
+        paint_screen(s, lines, row as u16, 2, true);
+        super::slash_known_occupied_region(&super::observe_prompt_block(s, &["❯".to_string()]))
+    }
+
+    /// The top border as claude draws it with a title in it, `width` columns wide.
+    fn longtitle2_top(title: &str, width: usize) -> String {
+        let cells: usize = title.chars().map(|c| if c >= '\u{1100}' { 2 } else { 1 }).sum();
+        format!("{} {title} ─", "─".repeat(width - 3 - cells))
+    }
+
+    /// The screen of dept-7 s114 on v0.15.5 (59 columns, other words): /exit was held as input_pending over an empty box.
+    const LONGTITLE2_S114: &str = include_str!("fixtures/labelled_border/s114-command-empty-59x86.txt");
+
+    #[test]
+    fn longtitle2_a_command_sees_an_empty_box_under_a_title() {
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_pack, _env) = wp5_env("longtitle2");
+        let (_daemon, s) = wp5_seat("longtitle2", "claude");
+        let lines: Vec<&str> = LONGTITLE2_S114.lines().collect();
+        let row = lines.iter().position(|l| l.starts_with('❯')).unwrap();
+        let mut wrong = Vec::new();
+        s.parser.lock().unwrap().set_size(86, 59);
+        if longtitle2_occupied(&s, &lines, row) {
+            wrong.push("s114".to_string());
+        }
+        // a rule stands in the text above, as in s114: the look for the border must not go on up to it
+        for width in [59, 80, 120] {
+            s.parser.lock().unwrap().set_size(24, width as u16);
+            let bottom = "─".repeat(width);
+            for title in ["login", "login (Branch)", "가가가 가가 가가가가", &"x".repeat(width - 3)] {
+                let top = longtitle2_top(title, width);
+                if longtitle2_occupied(&s, &["xxxx xxx", "  ────────────────────", "  xxx xxxx", "", &top, "❯ ", &bottom, "  xxxx"], 5) {
+                    wrong.push(top);
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "an empty box is taken for a draft: {wrong:#?}");
+    }
+
+    /// P3: the same with a sign in the title whose width the border rule does not know; and a draft under it stays a draft.
+    #[test]
+    fn longtitle2_a_command_sees_an_empty_box_under_a_title_with_a_sign() {
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_pack, _env) = wp5_env("longtitle2-sign");
+        let (_daemon, s) = wp5_seat("longtitle2-sign", "claude");
+        let mut wrong = Vec::new();
+        for width in [59, 80, 120] {
+            s.parser.lock().unwrap().set_size(24, width as u16);
+            let bottom = "─".repeat(width);
+            for (title, cells) in [("a → b", 5), ("✓ xxxx", 6), ("✅ xxxx", 7), ("😀 xxxx", 7), ("งานใหม่", 6)] {
+                let top = format!("{} {title} ─", "─".repeat(width - 3 - cells));
+                let above = ["xxxx xxx", "  ────────────────────", "  xxx xxxx", "", top.as_str()];
+                let draft = [&above[..], &["❯ xxxx xxx", "❯ ", bottom.as_str(), "  xxxx"]].concat();
+                assert!(longtitle2_occupied(&s, &draft, 6), "a draft is taken for an empty box under {top}");
+                if longtitle2_occupied(&s, &[&above[..], &["❯ ", bottom.as_str(), "  xxxx"]].concat(), 5) {
+                    wrong.push(top);
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "an empty box is taken for a draft: {wrong:#?}");
+    }
+
+    #[test]
+    fn longtitle2_exit_goes_out_over_an_empty_box_under_a_title() {
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_pack, _env) = wp5_env("longtitle2-exit");
+        let _state = crate::delivery::tests::isolate_state_dir("longtitle2-exit");
+        let (daemon, s) = wp5_seat("longtitle2-exit", "claude");
+        let entry = daemon.next_queue_entry("/exit".into(), None, "test");
+        s.pending_queue.lock().unwrap().push_back(entry);
+        s.parser.lock().unwrap().set_size(86, 59);
+        let lines: Vec<&str> = LONGTITLE2_S114.lines().collect();
+        paint_screen(&s, &lines, lines.iter().position(|l| l.starts_with('❯')).unwrap() as u16, 2, true);
+        quiet_since(&s, 4);
+        tick(&daemon);
+        assert!(s.pending_queue.lock().unwrap().is_empty(), "held: {}", blocked_reason(&s));
+    }
+
+    /// CEO A7444, what held dept-7 s114: a command at the head of the queue and a harmless line behind it.
+    fn longtitle2_two_lines(tag: &str) -> (Arc<Daemon>, Arc<crate::state::Surface>, String) {
+        let (daemon, s) = wp5_seat(tag, "claude");
+        s.parser.lock().unwrap().set_size(86, 59);
+        let command = daemon.next_queue_entry("/exit".into(), None, "test");
+        let line = daemon.next_queue_entry("xxxx".into(), None, "test");
+        let id = line.id.clone();
+        s.pending_queue.lock().unwrap().extend([command, line]);
+        (daemon, s, id)
+    }
+
+    /// The s114 screen with `draft` in the box, long quiet, nothing pending, no person at the keys.
+    fn longtitle2_show(s: &Arc<crate::state::Surface>, draft: &[&str]) {
+        let mut lines: Vec<&str> = LONGTITLE2_S114.lines().collect();
+        let mut row = lines.iter().position(|l| l.starts_with('❯')).unwrap();
+        if !draft.is_empty() {
+            lines.splice(row..=row, draft.iter().copied());
+            row += draft.len() - 1;
+        }
+        let col = draft.last().map_or(2, |l| l.chars().count());
+        paint_screen(s, &lines, row as u16, col as u16, true);
+        *s.last_queue_delivery_at.lock().unwrap() = None;
+        s.set_pending_input(0);
+        *s.queue_blocked.lock().unwrap() = None;
+        quiet_since(s, 4);
+    }
+
+    fn longtitle2_waiting(s: &Arc<crate::state::Surface>) -> Vec<String> {
+        s.pending_queue.lock().unwrap().iter().map(|e| e.text.clone()).collect()
+    }
+
+    #[test]
+    fn longtitle2_a_command_and_the_line_behind_it_go_out_in_order() {
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_pack, _env) = wp5_env("longtitle2-two");
+        let _state = crate::delivery::tests::isolate_state_dir("longtitle2-two");
+        let (daemon, s, _) = longtitle2_two_lines("longtitle2-two");
+        for left in [vec!["xxxx"], vec![]] {
+            longtitle2_show(&s, &[]);
+            tick(&daemon);
+            assert_eq!(longtitle2_waiting(&s), left, "still waiting, held as {:?}", blocked_reason(&s));
+        }
+    }
+
+    /// Controls, the same before and after: by force the line goes in past the command, over the same screen; and a real
+    /// draft in the box, on one row or on two, holds both lines.
+    #[test]
+    fn longtitle2_by_force_the_line_goes_in_and_a_draft_holds_both() {
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_pack, _env) = wp5_env("longtitle2-hold");
+        let _state = crate::delivery::tests::isolate_state_dir("longtitle2-hold");
+        let (daemon, s, line) = longtitle2_two_lines("longtitle2-hold");
+        for draft in [&["❯ xxxx xxx"][..], &["❯ xxxx xxx", "  xxxx"][..]] {
+            for _ in 0..2 {
+                longtitle2_show(&s, draft);
+                tick(&daemon);
+                assert_eq!(longtitle2_waiting(&s), ["/exit", "xxxx"], "typed into the draft {draft:?}");
+            }
+        }
+        longtitle2_show(&s, &[]);
+        let sent = super::force_deliver_entry(&daemon, &s, Some(&line), true).expect("the line by force");
+        assert_eq!(sent.entry.id, line);
+        assert_eq!(longtitle2_waiting(&s), ["/exit"]);
+    }
+
+    /// Controls, the same before and after: what a person has in the box stays theirs, under a title as under a plain border.
+    #[test]
+    fn longtitle2_a_draft_stays_a_draft_and_an_unknown_box_unknown() {
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_pack, _env) = wp5_env("longtitle2-draft");
+        let (_daemon, s) = wp5_seat("longtitle2-draft", "claude");
+        let above = ["xxxx xxx", "  ────────────────────", "  xxx xxxx", ""];
+        let title = longtitle2_top("가가가 가가", 80);
+        let as_wide_as_the_box = format!("  {}", longtitle2_top("xxx", 78));
+        for top in [title.as_str(), RULE] {
+            assert!(!longtitle2_occupied(&s, &[&above[..], &[top, "❯ "]].concat(), 5), "no closing border: unknown, as today");
+            for (what, rows, cursor) in [
+                ("a line above the cursor", vec!["❯ xxxx xxx", "❯ "], 1),
+                ("a line below the cursor", vec!["❯ ", "  xxxx"], 0),
+                ("a line like a titled border (c6, c10)", vec!["❯ xxxx", "  ──────────────────────────────────────── foo ─", "❯ "], 2),
+                ("the same, up to the edge of the box", vec!["❯ xxxx", &as_wide_as_the_box, "❯ "], 2),
+            ] {
+                let screen = [&above[..], &[top], &rows[..], &[RULE, STATUS1]].concat();
+                assert!(longtitle2_occupied(&s, &screen, above.len() + 1 + cursor), "{what}, under {top:?}");
+            }
+        }
+        let narrow = longtitle2_top("가가가 가가", 79);
+        assert!(longtitle2_occupied(&s, &[&above[..], &[narrow.as_str(), "❯ ", RULE]].concat(), 5), "a title that does not span the box is no border");
+    }
+
+    #[test]
+    fn a6946_feed_above_full_title() {
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = a6946_pack("title6946");
+        let (daemon, s) = wp5_seat("title6946", "claude");
+        s.parser.lock().unwrap().process("\x1b]0;✳ Claude Code\x07".as_bytes());
+        for width in [60, 80] {
+            s.parser.lock().unwrap().set_size(24, width as u16);
+            let top = format!(" {} ─", "x".repeat(width - 3));
+            let bottom = "─".repeat(width);
+            paint_screen(&s, &["❯ older message", "❯ [alert]", "Do you want to proceed?", &top, "❯ ", &bottom], 4, 2, true);
+            super::check_approvals(&daemon, &mut HashMap::new(), &mut ScanCaches::default());
+            assert!(!super::approval_or_gate_pending(&daemon, s.id), "{width}");
+        }
+    }
+
+    /// A7421, dept-1 s60 on v0.15.5 (other words): a resting head whose own report quotes the question - in an old turn, in a
+    /// tool line and its output, and in a point of the report, there over two rows. 11 lines waited behind it.
+    const A7421: &str = include_str!("fixtures/a7421-resting-report-81x86.txt");
+    const A7421_KINDS: [&str; 4] = ["Do you want to proceed", "Do you want to make this edit", "Do you want to allow", "Do you want to run"];
+
+    /// Through the real scan and the real queue: at rest nothing is held; seen while it works it may be, but no longer than
+    /// to the first look after it rests.
+    fn a7421_the_report_holds_nothing(question: &str) {
+        for seen_at_work in [false, true] {
+            let (daemon, s) = wp5_seat(&format!("report7421-{}-{seen_at_work}", question.len()), "claude");
+            let entry = daemon.next_queue_entry("test message".into(), None, "test");
+            s.pending_queue.lock().unwrap().push_back(entry);
+            s.parser.lock().unwrap().set_size(86, 81);
+            let text = A7421.replace(A7421_KINDS[0], question);
+            let lines: Vec<&str> = text.lines().collect();
+            let row = lines.iter().rposition(|l| l.starts_with('❯')).unwrap() as u16;
+            let (mut debounce, mut caches) = (HashMap::new(), ScanCaches::default());
+            let titles: &[&str] = if seen_at_work { &["◐ xxxx", "✳ xxxx"] } else { &["✳ xxxx"] };
+            for title in titles {
+                s.parser.lock().unwrap().process(format!("\x1b]0;{title}\x07").as_bytes());
+                paint_screen(&s, &lines, row, 2, true);
+                super::check_approvals(&daemon, &mut debounce, &mut caches);
+            }
+            assert!(!daemon.has_pending_daemon_approval(s.id), "{question:?}, seen at work {seen_at_work}: an approval nobody asked for");
+            assert!(!super::approval_or_gate_pending(&daemon, s.id), "{question:?}, seen at work {seen_at_work}");
+            quiet_since(&s, 4);
+            tick(&daemon);
+            assert!(s.pending_queue.lock().unwrap().is_empty(), "{question:?}, seen at work {seen_at_work}: {}", blocked_reason(&s));
+        }
+    }
+
+    #[test]
+    fn a7421_a_report_that_quotes_the_question_holds_nothing() {
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = a6946_pack("report7421");
+        let _state = crate::delivery::tests::isolate_state_dir("report7421");
+        a7421_the_report_holds_nothing(A7421_KINDS[0]);
+    }
+
+    #[test]
+    fn a7421_a_report_that_quotes_another_shipped_question_holds_nothing() {
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = a6946_pack("others7421");
+        let _state = crate::delivery::tests::isolate_state_dir("others7421");
+        for question in &A7421_KINDS[1..] {
+            a7421_the_report_holds_nothing(question);
+        }
+    }
+
+    /// Controls, the same before and after: a real window of each kind is held, at rest and at work, also with an old box
+    /// still drawn below it; and a report that has the menu row as a line of its own (in doubt: a window is open).
+    #[test]
+    fn a7421_a_real_window_of_each_kind_stays_held() {
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = a6946_pack("window7421");
+        let (daemon, s) = wp5_seat("window7421", "claude");
+        let look = |title: &str, lines: &[&str], row: u16| {
+            s.parser.lock().unwrap().process(format!("\x1b]0;{title}\x07").as_bytes());
+            paint_screen(&s, lines, row, 2, true);
+            super::check_approvals(&daemon, &mut HashMap::new(), &mut ScanCaches::default());
+            super::approval_or_gate_pending(&daemon, s.id)
+        };
+        for question in A7421_KINDS {
+            let asked: &str = &format!(" {question} xxxx?");
+            for title in ["✳ xxxx", "◐ xxxx"] {
+                for (what, lines, row) in [
+                    ("a window", vec!["⏺ xxxx", asked, " ❯ 1. Yes", "   2. Yes, xxxx", "   3. No", " Esc to cancel"], 2),
+                    ("the second answer chosen", vec!["⏺ xxxx", asked, "   1. Yes", " ❯ 2. Yes, xxxx", "   3. No"], 3),
+                    ("an old box below", vec![asked, " ❯ 1. Yes", "   2. No", RULE, "❯ ", RULE], 4),
+                    ("the menu row in a report", vec![asked, "  1. Yes", "xxxx", RULE, "❯ ", RULE], 4),
+                ] {
+                    assert!(look(title, &lines, row), "{question:?}, {title}: {what}");
+                    assert!(!look(title, &[RULE, "❯ ", RULE], 1), "{question:?}, {title}: the end of {what}");
+                }
+            }
+        }
+    }
+
+    /// 0156-P4, A7534: a shipped question as quoted words above an empty prompt is no window: no feed item, no wake line, the
+    /// queue goes on. The frame is that of a head's seat, deaf for 24 minutes on v0.15.5 (other words): the daemon's own alert
+    /// carried the matched line, and the title fills the whole border.
+    const P4_TRUST: &str = "Do you trust the files in this folder";
+    fn p4_quoted_words_hold_nothing(question: &str) {
+        let (title, rule) = (format!(" {} ─", "x".repeat(78)), "─".repeat(81));
+        let mut wrong = Vec::new();
+        for (n, (what, first, second)) in [
+            ("the alert of 0.15.5", "❯ [승인감지] claude surface:7에 승인 프롬프트 대기 — read-screen으로 확인 후", format!("  즉시 처리하라: {question}?")),
+            ("an answer", "⏺ xxxx xx xxxx:", format!("  \"{question}?\" xxxx")),
+            ("a file view", "⏺ Read(xxxx.rs)", format!("     350              \"{question}\",")),
+            ("a diff line", "⏺ Update(xxxx.rs)", format!("     350 +            \"{question}\",")),
+        ].into_iter().enumerate() {
+            let (daemon, s) = wp5_seat(&format!("quote-p4-{}-{n}", question.len()), "claude");
+            let master = daemon.create_surface(None, Some("sleep 30".into()), None, None, 24, 80).unwrap();
+            daemon.surfaces.lock().unwrap().insert(master.id, master.clone());
+            daemon.roles.lock().unwrap().insert("master".into(), master.id);
+            let entry = daemon.next_queue_entry("test message".into(), None, "test");
+            s.pending_queue.lock().unwrap().push_back(entry);
+            s.parser.lock().unwrap().set_size(24, 81);
+            s.parser.lock().unwrap().process("\x1b]0;✳ xxxx\x07".as_bytes());
+            paint_screen(&s, &[first, &second, "", "✻ xxxx for 16s", "", &title, "❯ ", &rule, STATUS1, STATUS2], 6, 2, true);
+            super::check_approvals(&daemon, &mut HashMap::new(), &mut ScanCaches::default());
+            let (feed, woken) = (super::approval_or_gate_pending(&daemon, s.id), !master.pending_queue.lock().unwrap().is_empty());
+            quiet_since(&s, 4);
+            tick(&daemon);
+            let waits = !s.pending_queue.lock().unwrap().is_empty();
+            if feed || woken || waits {
+                wrong.push(format!("{what}: feed item {feed}, wake line {woken}, queue waits {waits} ({})", blocked_reason(&s)));
+            }
+        }
+        assert!(wrong.is_empty(), "{question:?} as quoted words: {wrong:#?}");
+    }
+
+    /// The tool question: green before P4 already (A6946, A7421, A6605).
+    #[test]
+    fn p4_the_quoted_tool_question_holds_nothing() {
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = a6946_pack("quote-tool-p4");
+        let _state = crate::delivery::tests::isolate_state_dir("quote-tool-p4");
+        p4_quoted_words_hold_nothing(A7421_KINDS[0]);
+    }
+
+    /// MEASURED at a head's seat on v0.15.5 (12-23 02:31): the alarm carried the question it had read, was typed into the head's
+    /// seat, and that seat was then reported as waiting itself. That line, word for word, above an empty prompt reports nothing
+    /// (A6946); the alarm of today reports nothing at work either; the true window it speaks of stays reported all the time.
+    #[test]
+    fn p4_the_alarm_in_the_heads_seat_is_no_window() {
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = a6946_pack("alarm-p4");
+        let (daemon, head) = wp5_seat("alarm-p4", "claude"); // first, so that the alarm names surface 2: equal alarms are sent once in 5 minutes
+        daemon.roles.lock().unwrap().insert("master".into(), head.id);
+        let s = daemon.create_surface(None, Some("echo p4-started; sleep 30".into()), None, None, 24, 80).unwrap();
+        daemon.surfaces.lock().unwrap().insert(s.id, s.clone());
+        *s.agent_meta.lock().unwrap() = Some(("claude".to_string(), "worker".to_string()));
+        // Its shell prints nothing behind this mark and its line end: from then on nothing is written over the window painted below.
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let (text, column) = {
+                let p = s.parser.lock().unwrap();
+                (p.screen().contents(), p.screen().cursor_position().1)
+            };
+            if text.contains("p4-started") && column == 0 {
+                break;
+            }
+            if std::time::Instant::now() >= limit {
+                panic!("the seat's program has not started within 60 s: {text:?}");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(p4_look(&daemon, &s, "✳ xxxx", &["Do you want to proceed?", "❯ 1. Yes", "  2. No"]), 1, "the true window");
+        let told = head.pending_queue.lock().unwrap().front().expect("the alarm goes to the head").text.clone();
+        assert!(told.contains(&cys::surface_ref(s.id)), "{told}");
+        let old = "[승인감지] claude surface:753에 승인 프롬프트 대기 — read-screen으로 확인 후 즉시 처리하라: Do you want to proceed?";
+        let rule = "─".repeat(120);
+        head.parser.lock().unwrap().set_size(24, 120);
+        for (title, alarm) in [("✳ xxxx", old), ("✳ xxxx", told.as_str()), ("◐ xxxx", told.as_str())] {
+            head.parser.lock().unwrap().process(format!("\x1b]0;{title}\x07").as_bytes());
+            paint_screen(&head, &[&format!("❯ {alarm}"), "", "✻ xxxx for 3s", "", &rule, "❯ ", &rule, STATUS1, STATUS2], 5, 2, true);
+            super::check_approvals(&daemon, &mut HashMap::new(), &mut ScanCaches::default());
+            assert!(!head.exited.load(AtomicOrdering::Relaxed), "{title}: the head's seat has ended, nobody looked at it");
+            assert!(!super::approval_or_gate_pending(&daemon, head.id), "{title}: the head's seat is reported by {alarm:?}");
+            assert_eq!(daemon.pending_daemon_approvals(s.id).len(), 1, "{title}: the true window stays reported");
+        }
+    }
+
+    #[test]
+    fn p4_the_quoted_trust_question_holds_nothing() {
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = a6946_pack("quote-trust-p4");
+        let _state = crate::delivery::tests::isolate_state_dir("quote-trust-p4");
+        p4_quoted_words_hold_nothing(P4_TRUST);
+    }
+
+    /// Controls, the same before and after: a real trust window is held, at rest and at work, and so is every doubt; it ends
+    /// with the window. The first-start scan knows the same words and is closed after the awakening: here only the approval reader looks.
+    #[test]
+    fn p4_a_real_trust_window_stays_held() {
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = a6946_pack("window-p4");
+        let (daemon, s) = wp5_seat("window-p4", "claude");
+        *s.awakened_at.lock().unwrap() = Some(super::now_epoch());
+        let look = |title: &str, lines: &[&str], row: u16| {
+            s.parser.lock().unwrap().process(format!("\x1b]0;{title}\x07").as_bytes());
+            paint_screen(&s, lines, row, 2, true);
+            super::check_approvals(&daemon, &mut HashMap::new(), &mut ScanCaches::default());
+            daemon.has_pending_daemon_approval(s.id)
+        };
+        let asked: &str = &format!(" {P4_TRUST}?");
+        for title in ["✳ xxxx", "◐ xxxx"] {
+            for (what, lines, row) in [
+                ("a window", vec!["xxxx", asked, " ❯ 1. Yes, proceed", "   2. No, exit", " Enter to confirm · Esc to cancel"], 2),
+                ("the second answer chosen", vec!["xxxx", asked, "   1. Yes, proceed", " ❯ 2. No, exit"], 3),
+                ("an old box below", vec![asked, " ❯ 1. Yes, proceed", "   2. No, exit", RULE, "❯ ", RULE], 4),
+                ("the menu row in a report", vec![asked, "  1. Yes, proceed", "xxxx", RULE, "❯ ", RULE], 4),
+                ("the question below an old box", vec![RULE, "❯ ", RULE, asked], 1),
+            ] {
+                assert!(look(title, &lines, row), "{title}: {what}");
+                assert!(!look(title, &[RULE, "❯ ", RULE], 1), "{title}: the end of {what}");
+            }
+        }
+    }
+
+    /// 0156-P4, FINDS 2.8: a Codex seat that asks waits in silence. Its window title says so: title read from the program
+    /// 0.179.0 and 0.172.0, no real window saved; the rows are those of activity_tests.rs, built by hand.
+    const P4_CODEX_WINDOW: [&str; 5] = ["  Would you like to run the following command?", "  $ xxxx", "› 1. Yes, proceed (y)", "  2. No, xxxx (esc)", "  Press enter to confirm or esc to cancel"];
+    fn p4_look(daemon: &Arc<Daemon>, s: &Arc<crate::state::Surface>, title: &str, lines: &[&str]) -> usize {
+        s.parser.lock().unwrap().process(format!("\x1b]0;{title}\x07").as_bytes());
+        paint_screen(s, lines, lines.len() as u16 - 1, 2, true);
+        super::check_approvals(daemon, &mut HashMap::new(), &mut ScanCaches::default());
+        daemon.pending_daemon_approvals(s.id).len()
+    }
+
+    #[test]
+    fn p4_codex_is_reported_as_long_as_its_title_asks() {
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = a6946_pack("codex-p4");
+        let (daemon, s) = wp5_seat("codex-p4", "codex");
+        let master = daemon.create_surface(None, Some("sleep 30".into()), None, None, 24, 80).unwrap();
+        daemon.surfaces.lock().unwrap().insert(master.id, master.clone());
+        daemon.roles.lock().unwrap().insert("master".into(), master.id);
+        for (what, lines) in [("the command window", &P4_CODEX_WINDOW[..]), ("rows that say nothing", &["xxxx", "› "][..])] {
+            assert_eq!(p4_look(&daemon, &s, "[ ! ] Action Required | work", lines), 1, "{what}");
+            assert!(super::approval_or_gate_pending(&daemon, s.id), "{what}: the queue of the seat waits");
+            assert_eq!(p4_look(&daemon, &s, "[ . ] Action Required | work", lines), 1, "{what}: the two titles take turns, one report");
+            assert_eq!(p4_look(&daemon, &s, "work", lines), 0, "{what}: the end of the title ends the report");
+        }
+        let lines = master.pending_queue.lock().unwrap().iter().map(|e| e.text.clone()).collect::<Vec<_>>();
+        assert!(lines.len() == 1 && lines[0].contains(&cys::surface_ref(s.id)), "one line to the head: {lines:?}");
+        assert!(s.pending_queue.lock().unwrap().is_empty(), "nothing goes to the seat itself");
+    }
+
+    /// Controls, the same before and after: words on the screen, another title and another program raise nothing by the title;
+    /// the words that are read today are read as before.
+    #[test]
+    fn p4_codex_quoted_words_and_other_titles_report_nothing() {
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = a6946_pack("codex-quote-p4");
+        let (daemon, s) = wp5_seat("codex-quote-p4", "codex");
+        let quoted = [&["• xxxx \"[ ! ] Action Required\" xxxx"][..], &P4_CODEX_WINDOW[..], &["", "› "][..]].concat();
+        for title in ["work", "⠹ work", "work | [ ! ] Action Required", "Action Required", "[ ! ] xxxx", ""] {
+            assert_eq!(p4_look(&daemon, &s, title, &quoted), 0, "{title:?}");
+        }
+        assert_eq!(p4_look(&daemon, &s, "work", &["  Allow this request?", "› 1. xxxx"]), 1, "the words read today");
+        let (daemon, s) = wp5_seat("codex-other-p4", "claude");
+        assert_eq!(p4_look(&daemon, &s, "[ ! ] Action Required | work", &["xxxx", RULE, "❯ ", RULE]), 0, "a Claude seat");
+    }
+
+    #[test]
+    fn a6946_clipped_menu_notice_is_only_a_notice() {
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = a6946_pack("notice6946");
+        let (daemon, s) = wp5_seat("notice6946", "claude");
+        s.parser.lock().unwrap().process("\x1b]0;✳ Claude Code\x07".as_bytes());
+        let mut caches = ScanCaches::default();
+        let mut debounce = HashMap::new();
+        let notices = || daemon.feed_items.lock().unwrap().iter()
+            .filter(|i| i.kind == "permission-notice" && i.status == "pending")
+            .map(|i| (i.request_id.clone(), i.body.clone())).collect::<Vec<_>>();
+        for (name, screen) in [
+            ("login", frg::fixtures::LOGIN_METHOD),
+            ("trust", frg::fixtures::FOLDER_TRUST),
+            // A6648 model picker, menu rows only. Narrow and wide captures.
+            ("picker", "    1.  Default  Opus\n        (recom   5.6\n        mended)\n  ❯ 2.  Opus  ✔  For\n        5.6      complex"),
+            ("picker2", "  ❯ 5.  Haiku    Fastest\n        5.5      for\n                 quick\n                 answers"),
+            ("p387", "    3.  Fable 5.2              For your toughest challenges\n  ❯ 4.  Sonnet 5.6 ✔           Most efficient for simpler tasks\n    5.  Haiku 5.5              Fastest for quick answers"),
+            ("p387b", "    4.  Sonnet 5.6 ✔           Most efficient for simpler tasks\n  ❯ 5.  Haiku 5.5              Fastest for quick answers"),
+            // Synthetic controls, no native transcripts for these three here.
+            ("effort", "Select effort\n❯ 1. Low\n  2. Medium"),
+            ("resume", "Resume session\n❯ 1. Previous conversation\n  2. Earlier"),
+            ("plan", "Would you like to proceed?\n❯ 1. Yes\n  2. No"),
+        ] {
+            let pos = screen.lines().position(|l| l.trim_start().starts_with('❯')).unwrap();
+            paint_screen(&s, &screen.lines().collect::<Vec<_>>(), pos as u16, 2, false);
+            super::check_approvals(&daemon, &mut debounce, &mut caches);
+            assert!(notices().is_empty(), "{name}");
+        }
+        let mut previous = String::new();
+        for lines in [
+            vec!["Do you want to", "proceed?", "  1. Yes", "❯ 2. Yes, and don't", "     ask again for:", "     touch *", "  3. No"],
+            vec!["  1. Yes", "  2. Yes, and don't", "     ask again for:", "     touch *", "❯ 4. No"],
+        ] {
+            s.parser.lock().unwrap().set_size(24, 24);
+            let pos = lines.iter().position(|l| l.starts_with('❯')).unwrap() as u16;
+            paint_screen(&s, &lines, pos, 2, false);
+            super::check_approvals(&daemon, &mut debounce, &mut caches);
+            let first = notices();
+            assert_eq!(first.len(), 1);
+            assert_ne!(first[0].0, previous);
+            previous = first[0].0.clone();
+            assert!(!first[0].1.contains("Yes"));
+            for transition in ["\x1b[?2026h", "\x1b[?2026l", "\x1b]0;◐ Claude Code\x07", "\x1b]0;✳ Claude Code\x07"] {
+                s.parser.lock().unwrap().process(transition.as_bytes());
+                super::check_approvals(&daemon, &mut debounce, &mut caches);
+                assert_eq!(notices(), first, "{transition:?}");
+            }
+            super::check_approvals(&daemon, &mut debounce, &mut caches);
+            assert_eq!(notices(), first);
+            assert!(!super::approval_or_gate_pending(&daemon, s.id));
+            assert!(super::inject_safety_probe(&daemon, &s, Some(vec!["❯".into()]), None)());
+            paint_screen(&s, &["────────", "❯ ", "────────"], 1, 2, false);
+            super::check_approvals(&daemon, &mut debounce, &mut caches);
+            assert!(notices().is_empty());
+        }
+    }
+
+    #[test]
+    fn a6946_numbered_history_feed_and_clipped_controls() {
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = a6946_pack("list6946");
+        let (daemon, s) = wp5_seat("list6946", "claude");
+        s.parser.lock().unwrap().process("\x1b]0;✳ Claude Code\x07".as_bytes());
+        for (line, held) in [("❯ 1. Yes", true), ("1. Yes", true), ("  3. No", true), ("2. Report results", false)] {
+            paint_screen(&s, &["❯ [alert]", "Do you want to proceed?", line, RULE, "❯ ", RULE], 4, 2, true);
+            super::check_approvals(&daemon, &mut HashMap::new(), &mut ScanCaches::default());
+            assert_eq!(super::approval_or_gate_pending(&daemon, s.id), held, "{line}");
+        }
+    }
+
+    // A7119: menu rows only, no account information or amounts.
+    const SPEND: &str = "What do you want to do?\n  usage credit balance: …\n  ❯ Adjust monthly spend limit: …\n    ←/→ to adjust · delete to remove limit\n    Wait for limit to reset\n  → to raise the limit · delete to remove it\n  enter to confirm · esc to cancel";
+    const RATE: &str = "What do you want to do?\n  ❯ 1. Stop and wait for limit to reset\n    2. Wait here, then continue automatically\n    3. Switch to usage credits\n  enter to confirm · esc to cancel";
+
+    #[test]
+    fn a7119_limit_holds_all_automatic_paths_until_the_composer_returns() {
+        use super::{DirectSendKind as K, MachineHoldAxes as Axes, MachineHold};
+        use cys::{inject_guard as ig, readiness as rd};
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _state = crate::delivery::tests::isolate_state_dir("limit7119");
+        let (_pack, _env) = wp5_env("limit7119");
+        let (daemon, s) = wp5_seat("limit7119", "claude");
+        let gates = frg::builtin();
+        let mut misses = Vec::new();
+        for (name, menu) in [
+            ("spend", SPEND), ("rate", RATE),
+            ("half", "What do you want to do?\nusage credit balance: …\n❯ Adjust"),
+            ("clipped", "❯ Adjust monthly spend limit: …\n←/→ to adjust\nWait for limit to reset\nenter to confirm · esc to cancel"),
+            ("other choice", "What do you want to do?\nusage credit balance: …\nAdjust monthly spend limit: …\n❯ Wait for limit to reset"),
+            ("narrow", "What do you\nwant to do?\nusage credit\nbalance:\n…\n❯ Adjust\nmonthly\nspend\nlimit:\n…\n←/→ to adj…\nWait for\nlimit to\nreset\nenter to\nconfirm · esc\nto cancel"),
+        ] {
+            for cols in [17, 24, 49, 80] {
+                for title in ["✳ Claude Code", "◐ Claude Code"] {
+                    let mut p = vt100::Parser::new(40, cols, 0);
+                    p.process(format!("\x1b]0;{title}\x07{}", menu.replace('\n', "\r\n")).as_bytes());
+                    *s.parser.lock().unwrap() = p;
+                    quiet_since(&s, 60);
+                    let screen = s.parser.lock().unwrap().screen().contents();
+                    let axes = Axes { modal: true, ..Axes::NONE };
+                    let ready = |site| rd::judge(&rd::Observed {
+                        site, agent_alive: Some(true), screen: &screen, delta: &screen,
+                        marker: Some("❯"), gates: &gates, tail_is_shell_prompt: Some(false),
+                        bare_shell: Some(false), time_fallback_reached: true, idle_quiet: Some(true),
+                        legacy_v1: false, codex_seat: false,
+                    }).is_ready();
+                    let guard = ig::Observed {
+                        screen: &screen, gates: &gates, awakened: Some(false), guard_off: false,
+                        readiness_legacy: false, cli_versions: &[], version_pin_legacy: false,
+                    };
+                    let obs = super::observe_prompt(&s, &["❯".into()]);
+                    let q = super::prompt_gate_input(&daemon, &s, "❯", None, &obs);
+                    for (path, held) in [
+                        ("schedule/fresh/CEO/channel", super::machine_direct_hold_masked(&daemon, &s, axes, axes) == Some(MachineHold::Modal)),
+                        ("queue/wakeup", super::prompt_gate_verdict(&q) != super::PromptGate::Ready),
+                        ("writer", super::inject_safety_probe(&daemon, &s, Some(vec!["❯".into()]), None)()),
+                        ("direct/cycle-save", super::draft_gate(&daemon, &s, K::Text).is_some()),
+                        ("return", super::draft_gate(&daemon, &s, K::SubmitKey).is_some()),
+                        ("cycle-clear", super::draft_gate_cycle_clear(&daemon, &s).is_some()),
+                        ("boot", !ready(rd::Site::Boot)), ("reinject", !ready(rd::Site::Reinject)),
+                        ("startup", ig::decide(&guard).blocks()),
+                        ("auto-confirm", !gates.iter().any(|g| ig::confirm_allowed(&guard, &g.id))),
+                    ] {
+                        if !held { misses.push((name, cols, title, path)); }
+                    }
+                }
+            }
+        }
+        for menu in [SPEND, RATE] {
+            let history = format!("{menu}\n{RULE}\n❯ \n{RULE}");
+            assert!(rd::modal_foreground(&history, Some("❯")).is_none());
+        }
+        paint_screen(&s, &["❯ [alert]", "Adjust monthly spend limit", RULE, "❯ ", RULE], 3, 2, false);
+        quiet_since(&s, 60);
+        assert!(!super::inject_safety_probe(&daemon, &s, Some(vec!["❯".into()]), None)());
+        assert!(misses.is_empty(), "unheld: {misses:?}");
+    }
+
+    fn a6946_pack(tag: &str) -> QueueEnvGuard {
+        let (pack, env) = wp5_env(tag);
+        std::fs::write(pack.join("agents.json"), "{}").unwrap();
+        env
+    }
+
+    #[test]
+    fn a6946_real_approval_alert_cannot_trigger_any_builtin_detector() {
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = a6946_pack("alert6946");
+        let (daemon, s) = wp5_seat("alert6946", "claude");
+        let master = daemon.create_surface(None, Some("sleep 30".into()), None, None, 24, 80).unwrap();
+        daemon.surfaces.lock().unwrap().insert(master.id, master.clone());
+        daemon.roles.lock().unwrap().insert("master".into(), master.id);
+        paint_screen(&s, &["Do you want to proceed?", "❯ 1. Yes", "  2. No"], 1, 2, false);
+        super::check_approvals(&daemon, &mut HashMap::new(), &mut ScanCaches::default());
+        assert!(super::approval_or_gate_pending(&daemon, s.id));
+        let text = master.pending_queue.lock().unwrap().front().unwrap().text.clone();
+        assert!(text.contains(&cys::surface_ref(s.id)) && text.contains("승인"));
+        let defs: serde_json::Value = serde_json::from_str(include_str!("../../../cysjavis-pack/agents.json")).unwrap();
+        let mut alerts = vec![text];
+        for g in frg::builtin() {
+            alerts.push(gate_escalation_text("surface:7", &GateSighting {
+                id: g.id, title: g.title, human_only: g.passability == frg::Passability::HumanOnly,
+            }));
+        }
+        for alert in alerts {
+            assert!(gate_sighting(&frg::builtin(), &alert).is_none());
+            assert!(cys::readiness::modal_signature(&alert).is_none());
+            for agent in defs.as_object().unwrap().keys() {
+                for p in merged_approval_patterns(&defs, &serde_json::Value::Null, agent) {
+                    let detector = regex::Regex::new(p["pattern"].as_str().unwrap()).unwrap();
+                    assert!(!detector.is_match(&alert), "{agent}: {alert}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a6946_queue_holds_real_menu_then_delivers_over_quoted_question() {
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = a6946_pack("queue6946");
+        let _state = crate::delivery::tests::isolate_state_dir("queue6946");
+        let (daemon, s) = wp5_seat("queue6946", "claude");
+        let mut caches = ScanCaches::default();
+        let mut debounce = HashMap::new();
+        let entry = daemon.next_queue_entry("test message".into(), None, "test");
+        s.pending_queue.lock().unwrap().push_back(entry);
+        s.parser.lock().unwrap().process("\x1b]0;✳ Claude Code\x07".as_bytes());
+        for (lines, row, held) in [
+            (vec!["Do you want to proceed?", "  1. Yes", "❯ 2. No"], 2, true),
+            (vec!["❯ 1. Check release notes", "❯ [alert] surface:7", "Do you want to proceed?", RULE, "❯ ", RULE, STATUS1, STATUS2], 4, false),
+        ] {
+            paint_screen(&s, &lines, row, 2, true);
+            quiet_since(&s, 4);
+            super::check_approvals(&daemon, &mut debounce, &mut caches);
+            assert_eq!(super::approval_or_gate_pending(&daemon, s.id), held);
+            assert_eq!(cys::readiness::modal_foreground(&lines.join("\n"), Some("❯")).is_some(), held);
+            tick(&daemon);
+            assert_eq!(s.pending_queue.lock().unwrap().len(), usize::from(held), "{}", blocked_reason(&s));
+        }
+        // A second genuine panel within the old debounce interval must still block.
+        paint_screen(&s, &["❯ 1. Yes", "❯ [alert]", "Do you want to proceed?", RULE, "❯ ", RULE], 4, 2, true);
+        super::check_approvals(&daemon, &mut debounce, &mut caches);
+        assert!(super::approval_or_gate_pending(&daemon, s.id), "selected permission above old composer");
+        paint_screen(&s, &["Do you want to proceed?", RULE, "❯ ", RULE], 2, 2, true);
+        super::check_approvals(&daemon, &mut debounce, &mut caches);
+        assert!(!super::approval_or_gate_pending(&daemon, s.id));
+        paint_screen(&s, &["Do you want to proceed?", "❯ 1. Yes", "  2. No"], 1, 2, true);
+        super::check_approvals(&daemon, &mut debounce, &mut caches);
+        assert!(super::approval_or_gate_pending(&daemon, s.id), "second approval lost");
+        // Physical wrap prior to the composer must not displace its cursor.
+        let wrapped = format!("{}Do you want to proceed?", " ".repeat(75));
+        paint_screen(&s, &[&wrapped, "", RULE, "❯ ", RULE, STATUS1, STATUS2], 3, 2, true);
+        super::check_approvals(&daemon, &mut debounce, &mut caches);
+        assert!(!super::approval_or_gate_pending(&daemon, s.id), "soft wrap");
+    }
+
+    /// 0156-WAKES2: two seats that ask and a head whose delivery stands still, so a line can leave its queue only by being withdrawn.
+    struct Wakes2 {
+        daemon: Arc<Daemon>,
+        asks: [Arc<crate::state::Surface>; 2],
+        head: Arc<crate::state::Surface>,
+        _state: crate::delivery::tests::StateDirGuard,
+        _env: QueueEnvGuard,
+    }
+
+    /// The memory of the last wake words is one per process and seat numbers repeat from daemon to daemon: leave none behind.
+    impl Drop for Wakes2 {
+        fn drop(&mut self) {
+            super::approval_wakeup_recent().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+    }
+
+    impl Wakes2 {
+        fn new(tag: &str) -> Self {
+            super::approval_wakeup_recent().lock().unwrap_or_else(|e| e.into_inner()).clear();
+            let env = a6946_pack(tag);
+            let state = crate::delivery::tests::isolate_state_dir(tag);
+            let (daemon, first) = wp5_seat(tag, "claude");
+            let more = || {
+                let s = daemon.create_surface(None, Some("sleep 30".into()), None, None, 24, 80).expect("create surface");
+                daemon.surfaces.lock().unwrap().insert(s.id, s.clone());
+                s
+            };
+            let (second, head) = (more(), more());
+            std::thread::sleep(std::time::Duration::from_millis(600)); // as wp5_seat: the shell's first output comes before the paint
+            *second.agent_meta.lock().unwrap() = Some(("claude".into(), "worker".into()));
+            daemon.roles.lock().unwrap().insert("master".into(), head.id);
+            *head.queue_paused_until.lock().unwrap() = Some(std::time::Instant::now() + std::time::Duration::from_secs(600));
+            Wakes2 { daemon, asks: [first, second], head, _state: state, _env: env }
+        }
+
+        fn scan(&self) {
+            super::check_approvals(&self.daemon, &mut HashMap::new(), &mut ScanCaches::default());
+        }
+
+        fn open(&self, seat: usize) -> Vec<String> {
+            self.daemon.pending_daemon_approvals(self.asks[seat].id)
+        }
+
+        /// The seat shows its question, the scan sees it: the id of the item it made.
+        fn ask(&self, seat: usize) -> String {
+            paint_screen(&self.asks[seat], &["Do you want to proceed?", "❯ 1. Yes", "  2. No"], 1, 2, false);
+            self.scan();
+            let open = self.open(seat);
+            assert_eq!(open.len(), 1, "premise: one open question at seat {seat}");
+            open[0].clone()
+        }
+
+        fn lines(&self) -> Vec<crate::state::QueueEntry> {
+            self.head.pending_queue.lock().unwrap().iter().cloned().collect()
+        }
+
+        fn tombstones(&self, entry: &str) -> Vec<serde_json::Value> {
+            std::fs::read_to_string(crate::delivery::ledger_path(&self.daemon.socket_path)).unwrap_or_default().lines()
+                .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+                .filter(|r| r["origin"] == "queue_tombstone" && r["queue_entry_id"] == entry).collect()
+        }
+    }
+
+    #[test]
+    fn wakes2_a_closed_question_takes_every_waiting_line_of_it_out_of_the_queue() {
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let rig = Wakes2::new("wakes2-gone");
+        let (closed, open) = (rig.ask(0), rig.ask(1));
+        let first = rig.lines();
+        assert_eq!(first.len(), 2, "premise: each question has its line");
+        let mut twin = first[0].clone();
+        twin.id = "wakes2-twin".into();
+        rig.head.pending_queue.lock().unwrap().push_back(twin);
+        tick(&rig.daemon);
+        assert_eq!(rig.lines().len(), 3, "both questions are open: no line may leave");
+        // the question of the first seat goes from its screen: the scan closes the item as stale
+        paint_screen(&rig.asks[0], &[RULE, "❯ ", RULE], 1, 2, false);
+        rig.scan();
+        assert!(!rig.daemon.feed_item_pending(&closed) && rig.daemon.feed_item_pending(&open), "premise: one closed, one open");
+        tick(&rig.daemon);
+        let left: Vec<String> = rig.lines().into_iter().map(|e| e.id).collect();
+        assert_eq!(left, vec![first[1].id.clone()], "WAKES2 a line of a closed question still waits for the head, or the open one lost its line");
+        for id in [first[0].id.as_str(), "wakes2-twin"] {
+            let rows = rig.tombstones(id);
+            assert_eq!(rows.len(), 1, "WAKES2 {id} ended without its one record");
+            assert_eq!(rows[0]["reason"], "dropped");
+        }
+        assert!(rig.tombstones(&first[1].id).is_empty(), "the open question's line has an end record");
+        let events = rig.daemon.bus.tail(200).into_iter().filter(|e| e["name"] == "queue.dropped").count();
+        assert_eq!(events, 2, "WAKES2 a line left the queue without its event");
+    }
+
+    #[test]
+    fn wakes2_an_answered_question_that_comes_back_with_the_same_words_wakes_again() {
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let rig = Wakes2::new("wakes2-again");
+        let first = rig.ask(0);
+        assert_eq!(rig.lines().len(), 1, "premise: the question has its line");
+        assert!(rig.daemon.resolve_feed_item(&first, "allow").is_some());
+        tick(&rig.daemon);
+        assert!(rig.lines().is_empty(), "WAKES2 the line of an answered question still waits for the head");
+        // the question still stands on the seat's screen: a new item with the same words, long before the 300 s of the word memory
+        let second = rig.ask(0);
+        assert_ne!(first, second, "premise: a new item");
+        tick(&rig.daemon);
+        assert_eq!(rig.lines().len(), 1, "WAKES2 nobody hears of the new question: its words count as told, but no one was told");
+    }
+
+    #[test]
+    fn wakes2_a_line_stays_while_its_seat_has_an_open_question_without_a_line() {
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let rig = Wakes2::new("wakes2-seat");
+        let sid = rig.asks[0].id;
+        // (a) closed and asked again before the next tick: the new item got no line, the old one stood in the queue
+        let first = rig.ask(0);
+        assert!(rig.daemon.resolve_feed_item(&first, "allow").is_some());
+        let second = rig.ask(0);
+        assert!(first != second && rig.lines().len() == 1, "premise: two items, one line");
+        tick(&rig.daemon);
+        assert_eq!(rig.lines().len(), 1, "WAKES2 the open question of this seat lost the only line that speaks of it");
+        // (b) a first-run gate gets no line of its own while a question of the same seat is open (scan_first_run_gate)
+        let gate = rig.daemon.push_feed_notice_id(GATE_FEED_KIND, "gate", "gate", Some(sid));
+        // what no person has to answer does not hold a line
+        rig.daemon.push_feed_notification("warn", "news", "news", Some(sid));
+        assert!(rig.daemon.resolve_feed_item(&second, "allow").is_some());
+        tick(&rig.daemon);
+        assert_eq!(rig.lines().len(), 1, "WAKES2 the open gate of this seat lost the only line that speaks of it");
+        assert!(rig.daemon.resolve_feed_item(&gate, "stale-cleared").is_some());
+        tick(&rig.daemon);
+        assert!(rig.lines().is_empty(), "WAKES2 nothing is open at this seat any more and its line still waits for the head");
+    }
+
+    #[test]
+    fn wakes2_a_line_that_comes_back_after_a_restart_still_knows_its_question() {
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let rig = Wakes2::new("wakes2-back");
+        let item = rig.ask(0);
+        let line = rig.lines().remove(0);
+        // as the restart does it: out of the seat, through the saved row, back by the role
+        *rig.head.role.lock().unwrap() = Some("master".into());
+        let row = crate::state::queue_entry_row(rig.head.id, &Some("master".into()), &line);
+        rig.head.pending_queue.lock().unwrap().clear();
+        rig.daemon.restored_queue.lock().unwrap().push(row);
+        tick(&rig.daemon);
+        let back = rig.lines();
+        assert_eq!(back.iter().map(|e| e.id.clone()).collect::<Vec<_>>(), vec![line.id.clone()], "premise: the open question's line is back");
+        assert!(crate::receipts::draft(&back[0].receipt, &back[0].text, &back[0].id).is_null(), "WAKES2 the daemon's own line got a receipt of a sender");
+        assert!(rig.daemon.resolve_feed_item(&item, "stale-restart").is_some());
+        tick(&rig.daemon);
+        assert!(rig.lines().is_empty(), "WAKES2 a saved line forgot its question and still waits for the head");
+        assert_eq!(rig.tombstones(&line.id).len(), 1, "WAKES2 it ended without its one record");
+    }
+
     /// ★라이브 회귀의 본체: alt-screen 상주 claude 좌석의 유휴 `❯` 프롬프트는 배달 자격이다
     /// (0.14.30 은 2h 동안 prompt_not_ready 로 배달 0건 — hub 109·112·116 · dept-1 62 실측).
     #[test]
@@ -23482,6 +28575,171 @@ mod tests {
         quiet_since(&s, 5);
         tick(&daemon);
         assert!(s.pending_queue.lock().unwrap().is_empty(), "본문 인용은 작업 중 증거가 아니다");
+    }
+
+    /// 0156-S11: the rows Claude Code draws under its input box while it waits at a usage limit, as four pane widths show them (hours made up).
+    const S11_WAIT: [&[&str]; 4] = [
+        &["  ⚠ Usage limit reached · limit resets 6:00pm · clau.de/wrap-up", "    Continuing automatically at 6:00pm · esc to cancel"],
+        &["  ⚠ Usage limit reached · limit resets 6:00pm ·", "  clau.de/wrap-up", "    Continuing automatically at 6:00pm · esc to cancel"],
+        &["  ⚠ Usage limit reached · limit resets 6:00pm ·", "  clau.de/wrap-up", "    Continuing automatically at 6:00pm · esc to", "    cancel"],
+        &["  ⚠ Usage limit reached · limit", "  resets 6:00pm", "    Continuing automatically at", "    6:00pm · esc to cancel"],
+    ];
+
+    /// One quiet Claude screen: `above` stands right over the empty input box, `under` between the box and the status rows. The queue holds `queued`.
+    fn s11_frame(daemon: &Arc<Daemon>, s: &Arc<crate::state::Surface>, above: &[&str], under: &[&str], alt: bool, queued: &[&str]) -> Vec<String> {
+        let entries: Vec<_> = queued.iter().map(|t| daemon.next_queue_entry(t.to_string(), None, "test")).collect();
+        let ids = entries.iter().map(|e| e.id.clone()).collect();
+        *s.pending_queue.lock().unwrap() = entries.into();
+        let mut lines = vec!["  a finished answer", ""];
+        lines.extend_from_slice(above);
+        let row = lines.len() as u16 + 1;
+        lines.extend_from_slice(&[RULE, "❯ ", RULE]);
+        lines.extend_from_slice(under);
+        lines.extend_from_slice(&[STATUS1, STATUS2]);
+        paint_screen(s, &lines, row, 2, alt);
+        quiet_since(s, 30);
+        *s.last_queue_delivery_at.lock().unwrap() = None;
+        s.set_pending_input(0);
+        *s.queue_blocked.lock().unwrap() = None;
+        ids
+    }
+
+    fn s11_left(s: &Arc<crate::state::Surface>) -> Vec<String> {
+        s.pending_queue.lock().unwrap().iter().map(|e| e.text.clone()).collect()
+    }
+
+    #[test]
+    fn s11_a_seat_that_waits_at_its_limit_is_not_busy_and_keeps_its_queue() {
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_pack, _env) = wp5_env("s11-wait");
+        let (daemon, s) = wp5_seat("s11-wait", "claude");
+        for alt in [false, true] {
+            for (shape, under) in S11_WAIT.iter().enumerate() {
+                s11_frame(&daemon, &s, &[], under, alt, &["[report] a finished job"]);
+                tick(&daemon);
+                let why = blocked_reason(&s);
+                assert!(why.starts_with("limit_wait"), "S11 shape {shape}, alt {alt}: a waiting seat is called {why:?}");
+                assert_eq!(s11_left(&s), ["[report] a finished job"], "S11 shape {shape}, alt {alt}: a line went to a seat that cannot answer");
+                assert_eq!(super::queue_remedy(&why, &c5_diag(0, 0, None)).0, "wait", "S11 the reason has no remedy of its own");
+            }
+        }
+    }
+
+    #[test]
+    fn s11_only_a_clean_exit_reaches_a_seat_that_waits_at_its_limit() {
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_pack, _env) = wp5_env("s11-exit");
+        let (daemon, s) = wp5_seat("s11-exit", "claude");
+        for (shape, under) in S11_WAIT.iter().enumerate() {
+            s11_frame(&daemon, &s, &[], under, false, &["/exit", "[report] behind it"]);
+            tick(&daemon);
+            assert_eq!(s11_left(&s), ["[report] behind it"], "S11 shape {shape}: the /exit did not reach the waiting seat ({})", blocked_reason(&s));
+        }
+        for other in ["/clear", "/exit now", "please /exit", "/exit "] {
+            s11_frame(&daemon, &s, &[], S11_WAIT[0], false, &[other]);
+            tick(&daemon);
+            assert_eq!(s11_left(&s), [other], "S11 {other:?} went to a seat that waits at its limit");
+        }
+        // by hand: the same rule for the entry that is named, not for the one in front
+        let ids = s11_frame(&daemon, &s, &[], S11_WAIT[0], false, &["[report] first in line", "/exit"]);
+        match wp5_force(&daemon, &s, Some(&ids[0]), true) {
+            Err(Wp5Denied::PromptGate(why)) => assert!(why.starts_with("limit_wait"), "S11 by hand the waiting seat is called {why:?}"),
+            other => panic!("S11 by hand an ordinary line was not refused by the gate: ok={}", other.is_ok()),
+        }
+        assert!(wp5_force(&daemon, &s, Some(&ids[1]), true).is_ok(), "S11 by hand the /exit did not reach the waiting seat");
+        assert_eq!(s11_left(&s), ["[report] first in line"]);
+    }
+
+    /// The writer has ended with the last job and the queue knows it.
+    fn s11_settled(s: &Arc<crate::state::Surface>) {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while s.write_tx.gate().pending() > 0 || s.inject_reserved() {
+            assert!(std::time::Instant::now() < until, "S11 premise: the writer did not end");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// codex, S11 finding 1: the seat is free at every check before the hand-off, and its limit comes while the writer still has another job.
+    #[test]
+    fn s11_a_limit_that_comes_after_the_hand_off_lets_only_a_clean_exit_through() {
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_pack, _env) = wp5_env("s11-late");
+        for (n, (text, left)) in [("/clear", 1), ("[report] a finished job", 1), ("/exit", 0)].into_iter().enumerate() {
+            // a seat of its own for each: a refused hand-off leaves a pause behind
+            let (daemon, s) = wp5_seat(&format!("s11-late-{n}"), "claude");
+            s11_frame(&daemon, &s, &[], &[], false, &[text]);
+            let release = crate::agent_queue_tests::hold_writer(&s);
+            let ahead = s.write_tx.gate().pending();
+            let seat = s.clone();
+            let late = std::thread::spawn(move || {
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while seat.write_tx.gate().pending() <= ahead && std::time::Instant::now() < until {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                let handed = seat.write_tx.gate().pending() > ahead;
+                let mut lines = vec!["  a finished answer", "", RULE, "❯ ", RULE];
+                lines.extend_from_slice(S11_WAIT[0]);
+                lines.extend_from_slice(&[STATUS1, STATUS2]);
+                paint_screen(&seat, &lines, 3, 2, false);
+                release.send(()).unwrap();
+                handed
+            });
+            tick(&daemon);
+            assert!(late.join().unwrap(), "S11 premise: {text:?} was not handed off while the seat was free ({})", blocked_reason(&s));
+            s11_settled(&s);
+            assert_eq!(s11_left(&s).len(), left, "S11 {text:?}: the limit came after the hand-off");
+        }
+    }
+
+    /// codex, S11 finding 2: the look saw a /exit in front; when the hand-off takes the queue, that entry is gone and another one stands there.
+    #[test]
+    fn s11_the_next_line_does_not_inherit_the_way_of_an_exit_that_is_gone() {
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_pack, _env) = wp5_env("s11-heir");
+        for alt in [false, true] {
+            for (n, (gone, next)) in [(true, "/clear"), (true, "[report] behind it"), (false, "/clear")].into_iter().enumerate() {
+                let (daemon, s) = wp5_seat(&format!("s11-heir-{alt}-{n}"), "claude");
+                s11_frame(&daemon, &s, &[], S11_WAIT[0], alt, &["/exit", next]);
+                let gen = s.output_gen.load(AtomicOrdering::Acquire);
+                let look = super::ScreenRecheck { marker: Some(vec!["❯".to_string()]), placeholder: None, gen_at_verdict: gen, approval_pending: false };
+                if gone { s.pending_queue.lock().unwrap().pop_front(); }
+                deliver_head_locked(&daemon, &s, false, false, None, Some(0), alt.then_some(gen), Some(&look), None);
+                s11_settled(&s);
+                // gone: the next line stays; not gone (control): the /exit went, by the same call
+                assert_eq!(s11_left(&s), [next], "S11 alt {alt}, the /exit gone: {gone}");
+            }
+        }
+    }
+
+    /// Guard, green before the cure too (but for the row of something else to cancel): the waiting line never turns a working seat into a waiting one, and talk about it holds nothing.
+    #[test]
+    fn s11_a_working_seat_is_busy_and_an_idle_one_gets_its_line() {
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_pack, _env) = wp5_env("s11-work");
+        let (daemon, s) = wp5_seat("s11-work", "claude");
+        let quote = "  Continuing automatically at 6:00pm · esc to cancel";
+        let working = "✻ Thinking… (esc to interrupt)";
+        for alt in [false, true] {
+            for (case, above, under) in [
+                ("working", vec![working], &[] as &[&str]),
+                ("working under a quoted waiting line", vec![quote, working], &[] as &[&str]),
+                ("working with the waiting line under the box", vec![working], S11_WAIT[0]),
+                ("something of its own to cancel under the waiting line", vec![], &["  Continuing automatically at 6:00pm", "  Fetching… esc to cancel"] as &[&str]),
+            ] {
+                for text in ["[report] a finished job", "/exit"] {
+                    s11_frame(&daemon, &s, &above, under, alt, &[text]);
+                    tick(&daemon);
+                    assert_eq!((blocked_reason(&s).as_str(), s11_left(&s).len()), (BLOCKED_BUSY, 1), "S11 {case}, alt {alt}, {text:?}");
+                }
+            }
+            let mut far = vec![quote];
+            far.extend([""; 8]);
+            for (case, above) in [("idle", vec![]), ("idle, the waiting line quoted far above", far)] {
+                s11_frame(&daemon, &s, &above, &[], alt, &["[report] a finished job"]);
+                tick(&daemon);
+                assert!(s11_left(&s).is_empty(), "S11 {case}, alt {alt}: the line stayed, {}", blocked_reason(&s));
+            }
+        }
     }
 
     /// 빈 `❯ ` 줄 아래에 레이아웃 양성 증거(괘선·상태줄)가 없으면 composer 가 아니다(codex Q2 반례:
@@ -25608,6 +30866,86 @@ mod tests {
         assert_eq!(s.expired_queue.lock().unwrap().len(), 1, "만료 큐로 옮기지 않았다");
     }
 
+    // ── A6935 item 2: the full text is written before a message is dropped; unwritten = not dropped ──
+    fn dropped_text_file(daemon: &Arc<Daemon>) -> std::path::PathBuf {
+        let ledger = crate::delivery::ledger_path(&daemon.socket_path);
+        ledger.with_file_name(format!("dropped-{}", ledger.file_name().unwrap().to_string_lossy()))
+    }
+
+    #[test]
+    fn a6935_a_dropped_message_is_saved_in_full() {
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_pack, _env) = wp5_env("a6935-saved");
+        let (daemon, s) = wp5_seat("a6935-saved", "claude");
+        let text = "[report] the whole text of a message\nand its second line";
+        let e = daemon.next_queue_entry(text.into(), None, "test");
+        let id = e.id.clone();
+        s.pending_queue.lock().unwrap().push_back(e);
+        assert!(drop_queue_entry(&daemon, &id, Some(s.id), now_epoch(), false).is_ok());
+        let kept = std::fs::read_to_string(dropped_text_file(&daemon)).expect("the dropped text is kept");
+        let row: Value = kept.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .find(|r| r["queue_entry_id"] == json!(id.clone())).expect("a row for the dropped entry");
+        assert_eq!(row["text"], json!(text));
+    }
+
+    /// codex rv-213730: while `queue.clear` waits for the disk, the message stays where every other reader of the queue
+    /// (delivery, a closing seat, the snapshot) finds it, or makes them wait.
+    #[test]
+    fn a6935_a_clear_that_waits_for_the_disk_hides_no_message() {
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_pack, _env) = wp5_env("a6935-clear");
+        let (daemon, s) = wp5_seat("a6935-clear", "claude");
+        let e = daemon.next_queue_entry("[report] seen until saved".into(), None, "test");
+        s.pending_queue.lock().unwrap().push_back(e);
+        let disk = crate::delivery::ledger_lock_for_test();
+        let (d, sid) = (daemon.clone(), s.id);
+        let clear = std::thread::spawn(move || {
+            let req = cys::Request { id: json!(1), method: "queue.clear".into(), params: json!({"surface_id": sid}) };
+            let crate::handlers::Reply::Single(r) = crate::handlers::dispatch(&d, req, Some(std::process::id())) else { panic!("one reply") };
+            r
+        });
+        // Until the clear stands at the disk: the message is gone from the open queue, or the queue stays locked (20 looks in a row).
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let mut locked = 0;
+        let seen = loop {
+            match s.pending_queue.try_lock() {
+                Ok(q) if q.is_empty() => break false,
+                Ok(_) => locked = 0, // the clear has not come this far yet
+                Err(_) => locked += 1,
+            }
+            if locked == 20 {
+                break true;
+            }
+            if std::time::Instant::now() >= limit {
+                panic!("the clear has not reached the queue within 60 s");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert!(!clear.is_finished(), "the clear did not wait for the disk: this test holds the wrong lock");
+        drop(disk);
+        let reply = clear.join().expect("clear");
+        assert!(seen, "the message was out of the queue before its text was on disk");
+        assert_eq!(reply["result"]["cleared"], json!(1), "{reply}");
+        assert!(s.pending_queue.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a6935_a_message_whose_text_cannot_be_saved_is_not_dropped() {
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_pack, _env) = wp5_env("a6935-kept");
+        let (daemon, s) = wp5_seat("a6935-kept", "claude");
+        std::fs::create_dir_all(dropped_text_file(&daemon)).unwrap(); // a folder in its place: unwritable
+        let e = daemon.next_queue_entry("[report] must stay".into(), None, "test");
+        let id = e.id.clone();
+        s.pending_queue.lock().unwrap().push_back(e);
+        assert!(drop_queue_entry(&daemon, &id, Some(s.id), now_epoch(), false).is_err(), "dropped without its text");
+        assert_eq!(s.pending_queue.lock().unwrap().len(), 1);
+        // closing a seat that has no role: its waiting message goes to the daemon's store, not away
+        let _ = close_surface(&daemon, s.id, CloseCause::Reap);
+        let held = daemon.restored_queue.lock().unwrap().iter().any(|r| r["id"] == json!(id.clone()));
+        assert!(held, "the message of a closed seat was lost although its text was not saved");
+    }
+
     /// ★(0.14.31 · 리뷰 R2 · claude minor) **활성 큐 drain 도 원장에 남는다.**
     /// `queue.clear`·좌석 종료는 종전에 버스 이벤트만 냈다 — 유실량이 가장 큰 경로가 정작
     /// "원장 없는 삭제는 하지 않는다" 는 새 불변 밖에 있었다(수용 기준 §9 'sha 전수 유실 0' 의 구멍).
@@ -26788,6 +32126,7 @@ mod tests {
             modal_foreground: false,
             selector_row: false,
             busy_near_cursor: false,
+            limit_wait: false,
             layout_ok: alt,
             quiet_for: 5,
             quiet: 3,
@@ -27658,6 +32997,28 @@ mod tests {
     /// 빈 큐는 None(부작용 0 — queue.delivered 미발행). watchdog 틱·queue.deliver RPC
     /// (W2-E)가 이 단일 헬퍼를 공유한다는 전제의 기초 핀.
     #[test]
+    fn u229_fix3_dead_writer_rolls_back_without_consuming_the_head() {
+        let daemon = drill_daemon("fix3-rollback");
+        let s = daemon.create_surface(None, Some("sleep 30".into()), None, None, 24, 80).unwrap();
+        let entry = daemon.next_queue_entry("hold for successor".into(), None, "test");
+        let id = entry.id.clone();
+        s.pending_queue.lock().unwrap().push_back(entry);
+        s.write_tx.gate().fence_agent();
+        for forced in [false, true] {
+            let handoff = deliver_head_locked(&daemon, &s, forced, false, Some(&id), None, None, None, None);
+            assert!(handoff.is_none());
+            let queue = s.pending_queue.lock().unwrap();
+            assert_eq!(queue.len(), 1);
+            assert_eq!(queue[0].id, id);
+            drop(queue);
+            assert!(!s.inject_reserved());
+            assert!(s.last_queue_delivery_at.lock().unwrap().is_none());
+        }
+        assert!(!daemon.bus.replay_after(0).iter().any(|ev| ev["name"] == "queue.delivered"));
+        crate::state::test_stop_daemon(&daemon);
+    }
+
+    #[test]
     fn deliver_head_locked_pops_by_id_and_reports_remaining() {
         let daemon = drill_daemon("w2d-headlock");
         let s = daemon
@@ -27703,16 +33064,105 @@ mod tests {
 
     // ─────────── 13c (TICKET-S1-RULES-13bc (ii)): the recording language check ───────────
 
+    #[cfg(windows)]
+    type R13cDaemon = DeadmanFixture;
+    #[cfg(not(windows))]
+    type R13cDaemon = Arc<Daemon>;
+
     /// A drained seat (input read and dropped), an isolated ledger.
-    fn r13c_rig(tag: &str) -> (Arc<Daemon>, Arc<crate::state::Surface>) {
+    fn r13c_rig(tag: &str) -> (R13cDaemon, Arc<crate::state::Surface>) {
         crate::delivery::tests::isolate_state_dir_for_thread(tag);
         let daemon = drill_daemon(tag);
+        #[cfg(windows)]
+        let daemon = DeadmanFixture(daemon);
+        #[cfg(windows)]
+        let command = crate::conpty_exit::measure::R13C_READER;
+        #[cfg(not(windows))]
+        let command = "cat >/dev/null";
         let s = daemon
-            .create_surface(None, Some("cat >/dev/null".into()), None, None, 24, 80)
+            .create_surface(None, Some(command.into()), None, None, 24, 80)
             .expect("create surface");
         daemon.surfaces.lock().unwrap().insert(s.id, s.clone());
         std::thread::sleep(std::time::Duration::from_millis(700));
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::{Foundation::WAIT_TIMEOUT, System::Threading::WaitForSingleObject};
+            let mut child = s.child.lock().unwrap();
+            let handle = child.as_raw_handle().expect("R13C missing root process handle");
+            // Borrow the owned root handle under its lock. A zero-time poll cannot wait.
+            let state = unsafe { WaitForSingleObject(handle, 0) };
+            if state != WAIT_TIMEOUT {
+                let status = child.try_wait();
+                drop(child);
+                panic!("{tag} reader unavailable before enqueue: pid={} command={command} wait={state} status={status:?}", s.pid);
+            }
+        }
         (daemon, s)
+    }
+
+    #[test]
+    fn a4094_replayed_scoped_work_cannot_use_the_legacy_writer_even_when_forced() {
+        use crate::claude_slot::{delivery::QueueStamp, readiness::LaunchScope};
+
+        let (daemon, legacy) = r13c_rig("a4094-scoped-wal-legacy");
+        let other = daemon
+            .create_surface(None, Some("cat >/dev/null".into()), None, None, 24, 80)
+            .expect("other legacy writer");
+        let now = now_epoch() as u64;
+        let mut saved = daemon.next_queue_entry("scoped fixture".into(), None, "send");
+        saved.claude_slot = Some(QueueStamp::new(
+            LaunchScope {
+                lane: "base".into(),
+                role: "worker-3".into(),
+                slot: "verified-fixture".into(),
+                lease: 7,
+                surface: legacy.id,
+                boot: 3,
+                nonce_hash: "previous-governed-nonce".into(),
+            },
+            now,
+            Some(60),
+            0,
+        ));
+        let saved_id = saved.id.clone();
+        legacy.pending_queue.lock().unwrap().push_back(saved);
+        let ordinary = daemon.next_queue_entry("legacy fixture".into(), None, "send");
+        let ordinary_id = ordinary.id.clone();
+        other.pending_queue.lock().unwrap().push_back(ordinary);
+
+        let offered = deliver_head_locked(
+            &daemon,
+            &legacy,
+            true,
+            false,
+            Some(&saved_id),
+            None,
+            None,
+            None,
+            None,
+        );
+        let retained = legacy
+            .pending_queue
+            .lock()
+            .unwrap()
+            .front()
+            .map(|entry| entry.id.clone());
+        let normal = deliver_head_locked(
+            &daemon,
+            &other,
+            true,
+            false,
+            Some(&ordinary_id),
+            None,
+            None,
+            None,
+            None,
+        );
+        crate::state::test_stop_daemon(&daemon);
+
+        assert!(offered.is_none(), "scoped work reached the unrelated writer");
+        assert_eq!(retained, Some(saved_id), "held work was removed before expiry");
+        assert!(normal.is_some(), "a governed hold stopped another seat's delivery");
     }
 
     /// One forced delivery of the head: waits for the seat writer to settle its previous job, retries briefly while the
@@ -27725,9 +33175,15 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
             let mut reason: Option<&'static str> = None;
+            #[cfg(all(test, windows))]
+            crate::conpty_exit::measure::begin(s);
             if let Some(d) = deliver_head_locked(daemon, s, true, false, None, None, None, None, Some(&mut reason)) {
+                #[cfg(all(test, windows))]
+                crate::conpty_exit::measure::finish(s, true, reason);
                 return d;
             }
+            #[cfg(all(test, windows))]
+            crate::conpty_exit::measure::finish(s, false, reason);
             last = reason.or(last);
             assert!(
                 std::time::Instant::now() < deadline,
@@ -27751,6 +33207,8 @@ mod tests {
     /// line with no seat sender (none, or a label such as a CLI) records none. The delivered body is the text as sent.
     #[test]
     fn r13c_seat_to_seat_rows_record_their_hangul_share_and_others_do_not() {
+        #[cfg(all(test, windows))]
+        let _trace4 = crate::conpty_exit::measure::arm("B");
         let (daemon, s) = r13c_rig("r13c-share");
         let cases: [(&str, Option<&str>, Option<f64>); 4] = [
             ("[worker-3 -> head] 한국어 보고", Some("surface:9"), Some(0.333)),
@@ -27761,7 +33219,11 @@ mod tests {
         for (text, from, want) in cases {
             let e = daemon.next_queue_entry(text.into(), from.map(String::from), "send");
             let id = e.id.clone();
+            #[cfg(all(test, windows))]
+            crate::conpty_exit::measure::enqueue(&s);
             s.pending_queue.lock().unwrap().push_back(e);
+            #[cfg(all(test, windows))]
+            crate::conpty_exit::measure::enqueue(&s);
             let d = r13c_deliver(&daemon, &s);
             assert!(d.body.contains(text), "the body is not rewritten: {:?}", d.body);
             let rows = r13c_queue_rows(&daemon);
@@ -27812,8 +33274,12 @@ mod tests {
     #[test]
     fn r13c_burst_of_200_seat_lines_drains_and_the_check_costs_under_5ms() {
         use std::time::{Duration, Instant};
+        #[cfg(all(test, windows))]
+        let _trace4 = crate::conpty_exit::measure::arm("A");
         let (daemon, s) = r13c_rig("r13c-burst");
         let mut ids = Vec::new();
+        #[cfg(all(test, windows))]
+        crate::conpty_exit::measure::enqueue(&s);
         {
             let mut q = s.pending_queue.lock().unwrap();
             for i in 0..200 {
@@ -27826,6 +33292,8 @@ mod tests {
                 q.push_back(e);
             }
         }
+        #[cfg(all(test, windows))]
+        crate::conpty_exit::measure::enqueue(&s);
         let (mut calls, mut worst_call, mut worst_check, mut total_call) = (0u32, Duration::ZERO, Duration::ZERO, Duration::ZERO);
         while !s.pending_queue.lock().unwrap().is_empty() {
             assert!(calls < 200, "more deliveries than entries");
@@ -28423,6 +33891,575 @@ mod tests {
         assert!(!dir.join("topology.json").exists(), "손상 원본이 isolate 안 되고 그대로 남음");
     }
 
+    // ─────────── 0156-TOMBGEN: the generation reader is addressed by lane, through the manifest (30f73cb19, 0.14.57 P0) ───────────
+    // P0-RED-BEGIN: everything down to P0-RED-END is the red commit: it goes through interfaces the pre-fix tree has, so it compiles and runs there.
+
+    /// One lane in a generation fixture: its state dir and the stored bytes.
+    struct P0Lane<'a> {
+        state: &'a std::path::Path,
+        body: String,
+    }
+
+    /// Stop the process unless each axis is inside the rig: HOME, cwd, TMPDIR, the socket's parent, the state dir, the generation store
+    /// the daemon reads, and no other socket or state variable. One assert each, so a failure names its axis. Before any operation.
+    fn p0_assert_sealed(rig: &std::path::Path) {
+        let rig = rig.canonicalize().unwrap();
+        let within = |axis: &str, p: &std::path::Path| {
+            let mut at = p.to_path_buf();
+            while !at.exists() && at.pop() {}
+            let real = at.canonicalize().unwrap();
+            assert!(real.starts_with(&rig), "{axis} {} is outside the rig {}", p.display(), rig.display());
+        };
+        within("HOME", &cys::home_dir());
+        within("cwd", &std::env::current_dir().unwrap());
+        within("TMPDIR", &std::env::temp_dir());
+        let socket = cys::socket_path();
+        within("CYS_SOCKET parent", socket.parent().unwrap());
+        within("state dir", &crate::state::state_dir(&socket));
+        within("generation store", &cys::home_dir().join(".cys").join("state-generations"));
+        for (k, _) in std::env::vars() {
+            let state_var = (k.starts_with("CYS_") && k != "CYS_SOCKET") || k.starts_with("JAVIS_") || k.starts_with("AITERM_") || k == "CLAUDE_CONFIG_DIR";
+            assert!(!state_var, "{k} is set: it can reach a lane outside the rig");
+        }
+    }
+
+    fn p0_scratch(tag: &str) -> std::path::PathBuf {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if let Ok(rig) = std::env::var("P0_RIG") {
+            p0_assert_sealed(std::path::Path::new(&rig));
+        }
+        let n = SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("cys-p0-{tag}-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A child test with every axis sealed to the rig: HOME, cwd, TMPDIR and CYS_SOCKET set, every other socket or state variable removed.
+    #[cfg(unix)]
+    fn p0_sealed_child(rig: &std::path::Path, socket: &std::path::Path, cwd: &std::path::Path, args: &[&str]) -> std::process::Command {
+        use crate::state::HideConsole;
+        let tmp = rig.join("tmp");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        for (k, _) in std::env::vars() {
+            if k.starts_with("CYS_") || k.starts_with("JAVIS_") || k.starts_with("AITERM_") || k == "CLAUDE_CONFIG_DIR" {
+                child.env_remove(k);
+            }
+        }
+        child.args(args).current_dir(cwd).env("HOME", rig).env("TMPDIR", &tmp).env("CYS_SOCKET", socket).env("P0_RIG", rig).hide_console();
+        child
+    }
+
+    fn p0_lane_dir(tmp: &std::path::Path, name: &str) -> std::path::PathBuf {
+        let d = tmp.join(name);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn p0_body(roles: &[String]) -> String {
+        serde_json::to_string(&json!({"schema_version": 1, "tombstones_rev": 75, "entries": [], "tombstones": roles})).unwrap()
+    }
+
+    fn p0_roles(prefix: &str, n: usize) -> Vec<String> {
+        (0..n).map(|i| format!("{prefix}-{i:02}")).collect()
+    }
+
+    fn p0_sha(bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(bytes))
+    }
+
+    /// The name do_snapshot stores a lane's copy under: the first 8 of the sha of the source path.
+    fn p0_stored(state: &std::path::Path) -> String {
+        format!("{}__topology.json", &p0_sha(state.join("topology.json").to_string_lossy().as_bytes())[..8])
+    }
+
+    /// A generation in the layout javis_state_snapshot writes: `<sha8>__topology.json` per lane, a row each in manifest.json.
+    fn p0_generation(root: &std::path::Path, name: &str, lanes: &[P0Lane<'_>]) -> std::path::PathBuf {
+        let g = root.join(name);
+        std::fs::create_dir_all(&g).unwrap();
+        let mut files = vec![];
+        for l in lanes {
+            std::fs::write(g.join(p0_stored(l.state)), &l.body).unwrap();
+            files.push(json!({"source": l.state.join("topology.json"), "stored_as": p0_stored(l.state),
+                              "sha256": p0_sha(l.body.as_bytes()), "size": l.body.len()}));
+        }
+        let at = chrono::NaiveDateTime::parse_from_str(&name[..16], "%Y%m%dT%H%M%SZ").unwrap().and_utc().timestamp();
+        let m = json!({"created_at": at as f64 + 0.25, "generator": "javis_state_snapshot.py", "files": files});
+        std::fs::write(g.join("manifest.json"), m.to_string()).unwrap();
+        g
+    }
+
+    /// The child half of the boot test: a real process with a real HOME and CYS_SOCKET. Does nothing in a plain run.
+    #[test]
+    fn p0_boot_child() {
+        let Ok(out) = std::env::var("P0_BOOT_OUT") else { return };
+        p0_assert_sealed(std::path::Path::new(&std::env::var("P0_RIG").unwrap()));
+        let socket = cys::socket_path();
+        let dir = crate::state::state_dir(&socket);
+        let mut seeded: Vec<String> = Vec::new();
+        let (mut baseline, mut rev) = (0, 0);
+        if std::env::var("P0_BOOT_LOAD_ONLY").is_ok() {
+            seeded = load_tombstones_from_disk(&socket).into_iter().collect();
+        } else {
+            let daemon = Daemon::new(socket.clone());
+            seeded.extend(daemon.tombstones.lock().unwrap().iter().cloned());
+            baseline = daemon.last_persisted_tombstones.lock().unwrap().len();
+            rev = daemon.tombstones_rev.load(AtomicOrdering::SeqCst);
+            persist_topology(&daemon);
+        }
+        seeded.sort();
+        let isolates = std::fs::read_dir(&dir).unwrap().flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("topology.json.corrupt-")).count();
+        let persisted: serde_json::Value = std::fs::read_to_string(dir.join("topology.json")).ok()
+            .and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(json!(null));
+        std::fs::write(out, json!({"seeded": seeded, "baseline": baseline, "rev": rev, "isolates": isolates, "persisted": persisted}).to_string()).unwrap();
+    }
+
+    /// Run the boot child with this rig, this CYS_SOCKET and this working directory; the socket and the cwd name different lanes on purpose.
+    #[cfg(unix)]
+    fn p0_run_child(rig: &std::path::Path, socket: &std::path::Path, cwd: &std::path::Path, load_only: bool) -> serde_json::Value {
+        let out = rig.join(format!("child-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&out);
+        let mut child = p0_sealed_child(rig, socket, cwd, &["--exact", "governance::tests::p0_boot_child"]);
+        child.env("P0_BOOT_OUT", &out).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        if load_only {
+            child.env("P0_BOOT_LOAD_ONLY", "1");
+        }
+        assert!(child.status().unwrap().success(), "the child test failed, or an axis is outside the rig");
+        serde_json::from_str(&std::fs::read_to_string(&out).expect("the child test ran")).unwrap()
+    }
+
+    /// SEEN RED on the pre-fix tree: its `load_tombstones_from_disk` reads a bare name that a real generation does not have, so the set
+    /// comes back empty. Corrupt topology.json, a real-layout generation of three lanes, HOME and CYS_SOCKET set, the working directory
+    /// in another lane. Both ways round, so a reader that took the working directory or any other lane fails whichever it picked.
+    /// This is also BINDING case 3: cwd != socket resolves by socket.
+    #[cfg(unix)]
+    #[test]
+    fn p0_red_a_corrupt_topology_loads_the_lanes_known_set_from_its_generation() {
+        let home = p0_scratch("red");
+        let state = home.join(".local").join("state");
+        let (a, b, base) = (p0_lane_dir(&state, "cys-dept-dept-5"), p0_lane_dir(&state, "cys-dept-dept-6"), p0_lane_dir(&state, "cys"));
+        let root = home.join(".cys").join("state-generations");
+        // The marker exists in this rig's store and nowhere else: coming back, it shows which store was read.
+        let mut set_a = p0_roles("worker", 28);
+        set_a.push(format!("zz-rig-only-{}", std::process::id()));
+        let set_b = p0_roles("other", 1);
+        p0_generation(&root, "20261101T104113Z", &[
+            P0Lane { state: &base, body: p0_body(&[]) },
+            P0Lane { state: &a, body: p0_body(&set_a) },
+            P0Lane { state: &b, body: p0_body(&set_b) },
+        ]);
+        for (lane, other, want) in [(&a, &b, &set_a), (&b, &a, &set_b)] {
+            std::fs::write(lane.join("topology.json"), "{ torn").unwrap();
+            let got = p0_run_child(&home, &lane.join("cys.sock"), other, true);
+            assert_eq!(got["seeded"], json!(want), "lane {} from a cwd in {}", lane.display(), other.display());
+        }
+    }
+
+    /// Boot end to end through `Daemon::new`. The first load isolates the corrupt file and recovers the set, the second reads absent,
+    /// and that second result must seed only `last_persisted_tombstones`: that difference makes the first persist write the set at rev 1.
+    #[cfg(unix)]
+    #[test]
+    fn p0_boot_on_a_corrupt_topology_seeds_the_lane_set_and_the_first_persist_carries_it() {
+        let home = p0_scratch("boot");
+        let state = home.join(".local").join("state");
+        let (me, other) = (p0_lane_dir(&state, "cys-dept-dept-5"), p0_lane_dir(&state, "cys-dept-dept-6"));
+        let root = home.join(".cys").join("state-generations");
+        let mut roles = p0_roles("worker", 28);
+        roles.push(format!("zz-rig-only-{}", std::process::id()));
+        p0_generation(&root, "20261101T104113Z", &[
+            P0Lane { state: &other, body: p0_body(&p0_roles("foreign", 1)) },
+            P0Lane { state: &me, body: p0_body(&roles) },
+        ]);
+        std::fs::write(me.join("topology.json"), "{ torn").unwrap();
+        let socket = me.join("cys.sock");
+
+        let got = p0_run_child(&home, &socket, &other, false);
+        assert_eq!(got["seeded"], json!(roles), "the boot seeds the lane's set");
+        assert_eq!(got["baseline"], json!(0), "the second load read an absent file");
+        assert_eq!(got["rev"], json!(0), "rev seeds from the absent file");
+        assert_eq!(got["isolates"], json!(1), "the second load must not isolate anything");
+        assert_eq!(got["persisted"]["tombstones"], json!(roles), "the first persist carries the set");
+        assert_eq!(got["persisted"]["tombstones_rev"], json!(1));
+        assert_eq!(got["persisted"]["schema_version"], json!(1));
+        if let Ok(path) = std::env::var("P0_PERSISTED_OUT") {
+            std::fs::copy(me.join("topology.json"), path).unwrap();
+        }
+
+        let next = p0_run_child(&home, &socket, &other, false);
+        assert_eq!(next["seeded"], json!(roles), "the next boot reads it back");
+        assert_eq!(next["rev"], json!(1));
+    }
+
+    /// RED on d46d50cda: one byte that is not UTF-8 made the reader take a damaged file for a fresh install, so the closed seats came back.
+    /// The file itself stays where it is: the boot step sets it aside and names it (a4578_s1_r2, case b).
+    #[cfg(unix)]
+    #[test]
+    fn p0_red_bytes_that_are_not_utf8_are_damage_not_a_fresh_install() {
+        let home = p0_scratch("notutf8");
+        let state = home.join(".local").join("state");
+        let (me, other) = (p0_lane_dir(&state, "cys-dept-dept-5"), p0_lane_dir(&state, "cys-dept-dept-6"));
+        let roles = p0_roles("worker", 3);
+        p0_generation(&home.join(".cys").join("state-generations"), "20261101T104113Z", &[
+            P0Lane { state: &other, body: p0_body(&p0_roles("foreign", 1)) },
+            P0Lane { state: &me, body: p0_body(&roles) },
+        ]);
+        let mut damaged = p0_body(&roles).into_bytes();
+        let at = damaged.windows(6).position(|w| w == b"worker").unwrap();
+        damaged[at] = 0xff;
+        std::fs::write(me.join("topology.json"), &damaged).unwrap();
+        let socket = me.join("cys.sock");
+
+        let got = p0_run_child(&home, &socket, &other, true);
+        assert_eq!(got["seeded"], json!(roles), "the closed seats of the lane were forgotten");
+        assert_eq!(std::fs::read(me.join("topology.json")).unwrap(), damaged, "the reader touched the file that the boot step sets aside");
+
+        let boot = p0_run_child(&home, &socket, &other, false);
+        assert_eq!(boot["seeded"], json!(roles), "the boot seeds the lane's set");
+        assert_eq!(boot["persisted"]["tombstones"], json!(roles), "the first persist carries the set");
+    }
+
+    // P0-RED-END: the tests below read the conclusion, which the pre-fix tree does not have.
+
+    use super::{tombstones_from_generations, COPY_UNREADABLE, GENERATION_ABSENT, LANE_ABSENT, LANE_EMPTY, LANE_FOUND, LANE_MISMATCH,
+                MANIFEST_INTEGRITY, MANIFEST_UNDATED, MANIFEST_UNREADABLE, STORED_MISSING};
+
+    fn p0_sorted(set: std::collections::HashSet<String>) -> Vec<String> {
+        let mut v: Vec<String> = set.into_iter().collect();
+        v.sort();
+        v
+    }
+
+    /// Replace a lane's stored bytes and its row together, so the row still matches.
+    fn p0_rewrite_copy(g: &std::path::Path, state: &std::path::Path, body: &str) {
+        std::fs::write(g.join(p0_stored(state)), body).unwrap();
+        p0_edit_manifest(g, |m| {
+            let row = m["files"].as_array_mut().unwrap().iter_mut()
+                .find(|e| e["stored_as"] == json!(p0_stored(state))).unwrap();
+            row["sha256"] = json!(p0_sha(body.as_bytes()));
+            row["size"] = json!(body.len());
+        });
+    }
+
+    fn p0_edit_manifest(g: &std::path::Path, edit: impl FnOnce(&mut serde_json::Value)) {
+        let p = g.join("manifest.json");
+        let mut m: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        edit(&mut m);
+        std::fs::write(p, m.to_string()).unwrap();
+    }
+
+    /// Every read specimen again, in a process with HOME, cwd, TMPDIR and CYS_SOCKET sealed to a rig. A plain run passes the read an
+    /// absolute root and socket and reads neither HOME nor cwd; this run shows the same specimens with those axes asserted in `p0_scratch`.
+    #[cfg(unix)]
+    #[test]
+    fn p0_every_read_specimen_under_a_sealed_process() {
+        if std::env::var("P0_RIG").is_ok() {
+            return;
+        }
+        let rig = p0_scratch("sealed");
+        let lane = p0_lane_dir(&rig, "cys-dept-dept-5");
+        let cwd = p0_lane_dir(&rig, "cys-dept-dept-6");
+        let got = p0_sealed_child(&rig, &lane.join("cys.sock"), &cwd, &["governance::tests::p0_", "--skip", "p0_boot", "--skip", "p0_red"])
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&got.stdout);
+        let passed = text.lines().find(|l| l.starts_with("test result:")).and_then(|l| l.split_whitespace().nth(3)?.parse::<u32>().ok());
+        assert!(got.status.success() && passed.is_some_and(|n| n >= 13), "{text}");
+    }
+
+    /// CEO's positive control, each run: a known set in a named lane, and a planted file raises the count from 0.
+    #[test]
+    fn p0_positive_control_a_planted_copy_raises_the_count_from_zero() {
+        let tmp = p0_scratch("positive");
+        let lane = p0_lane_dir(&tmp, "cys-dept-dept-5");
+        let root = tmp.join("gen");
+        let socket = lane.join("cys.sock");
+        let before = tombstones_from_generations(&root, &socket);
+        assert_eq!((before.tombstones.len(), before.reason), (0, GENERATION_ABSENT), "before planting");
+        let roles = p0_roles("worker", 29);
+        p0_generation(&root, "20261101T104113Z", &[P0Lane { state: &lane, body: p0_body(&roles) }]);
+        let after = tombstones_from_generations(&root, &socket);
+        assert_eq!(after.reason, LANE_FOUND);
+        assert_eq!(after.generation.as_deref(), Some("20261101T104113Z"));
+        assert_eq!(p0_sorted(after.tombstones), roles, "after planting");
+    }
+
+    /// Fails on a key-only reader: the two foreign lanes come first and last and hold sets of their own. A named lane reads its known
+    /// set in the same run, and a lane with no row refuses with its own code, so the empty result is shown to be the right one.
+    #[test]
+    fn p0_wrong_lane_a_generation_of_three_lanes_gives_only_this_lanes_set() {
+        let tmp = p0_scratch("wronglane");
+        let (a, me, c) = (p0_lane_dir(&tmp, "cys"), p0_lane_dir(&tmp, "cys-dept-dept-5"), p0_lane_dir(&tmp, "cys-dept-dept-6"));
+        let stranger = p0_lane_dir(&tmp, "cys-dept-dept-7");
+        let root = tmp.join("gen");
+        let mine = p0_roles("mine", 3);
+        p0_generation(&root, "20261101T104113Z", &[
+            P0Lane { state: &a, body: p0_body(&p0_roles("foreign-a", 2)) },
+            P0Lane { state: &me, body: p0_body(&mine) },
+            P0Lane { state: &c, body: p0_body(&p0_roles("foreign-c", 1)) },
+        ]);
+        assert_eq!(p0_sorted(tombstones_from_generations(&root, &me.join("cys.sock")).tombstones), mine, "the known set");
+        let refused = tombstones_from_generations(&root, &stranger.join("cys.sock"));
+        assert!(refused.tombstones.is_empty(), "a foreign lane's set leaked: {:?}", refused.tombstones);
+        assert_eq!(refused.reason, LANE_ABSENT, "empty for the wrong reason");
+        assert_eq!(refused.passed_over.get(LANE_ABSENT), Some(&1));
+    }
+
+    /// The codes: each fires in its own well-formed state, and they are distinct. Absent and legitimately empty are both an empty set,
+    /// so only the code tells them apart.
+    #[test]
+    fn p0_each_reason_code_fires_in_its_own_state() {
+        let codes = [LANE_FOUND, LANE_EMPTY, LANE_ABSENT, LANE_MISMATCH, GENERATION_ABSENT, MANIFEST_UNREADABLE, MANIFEST_UNDATED,
+                     STORED_MISSING, MANIFEST_INTEGRITY, COPY_UNREADABLE];
+        assert_eq!(codes.iter().collect::<std::collections::BTreeSet<_>>().len(), codes.len(), "two states share a code");
+        let tmp = p0_scratch("codes");
+        let (me, other) = (p0_lane_dir(&tmp, "cys-dept-dept-5"), p0_lane_dir(&tmp, "cys-dept-dept-6"));
+        let socket = me.join("cys.sock");
+        let reason = |root: &std::path::Path| {
+            let r = tombstones_from_generations(root, &socket);
+            assert!(r.tombstones.is_empty(), "{:?}", r.tombstones);
+            r.reason
+        };
+        let mine = || vec![P0Lane { state: &me, body: p0_body(&p0_roles("mine", 2)) }];
+        let name = "20261101T000000Z";
+
+        assert_eq!(reason(&tmp.join("no-such-root")), GENERATION_ABSENT, "no root");
+        let root = tmp.join("empty-root");
+        std::fs::create_dir_all(&root).unwrap();
+        assert_eq!(reason(&root), GENERATION_ABSENT, "a root with no generation");
+
+        let root = tmp.join("absent");
+        p0_generation(&root, name, &[P0Lane { state: &other, body: p0_body(&p0_roles("foreign", 3)) }]);
+        assert_eq!(reason(&root), LANE_ABSENT);
+
+        let root = tmp.join("empty");
+        p0_generation(&root, name, &[P0Lane { state: &me, body: p0_body(&[]) }]);
+        assert_eq!(reason(&root), LANE_EMPTY);
+
+        let root = tmp.join("torn");
+        let g = p0_generation(&root, name, &mine());
+        std::fs::write(g.join("manifest.json"), "{ torn").unwrap();
+        assert_eq!(reason(&root), MANIFEST_UNREADABLE, "a torn manifest");
+        std::fs::remove_file(g.join("manifest.json")).unwrap();
+        assert_eq!(reason(&root), MANIFEST_UNREADABLE, "no manifest");
+
+        let root = tmp.join("undated");
+        let g = p0_generation(&root, name, &mine());
+        p0_edit_manifest(&g, |m| { m.as_object_mut().unwrap().remove("created_at"); });
+        assert_eq!(reason(&root), MANIFEST_UNDATED, "no created_at");
+        p0_edit_manifest(&g, |m| m["created_at"] = json!("yesterday"));
+        assert_eq!(reason(&root), MANIFEST_UNDATED, "not a number");
+        p0_edit_manifest(&g, |m| m["created_at"] = json!(1790000000.0));
+        assert_eq!(reason(&root), MANIFEST_UNDATED, "another generation's date");
+
+        let root = tmp.join("missing");
+        let g = p0_generation(&root, name, &mine());
+        std::fs::remove_file(g.join(p0_stored(&me))).unwrap();
+        assert_eq!(reason(&root), STORED_MISSING);
+
+        let root = tmp.join("sha");
+        let g = p0_generation(&root, name, &mine());
+        let body = std::fs::read_to_string(g.join(p0_stored(&me))).unwrap();
+        std::fs::write(g.join(p0_stored(&me)), body.replace("mine-00", "mine-99")).unwrap();
+        assert_eq!(reason(&root), MANIFEST_INTEGRITY, "same size, other bytes");
+        std::fs::write(g.join(p0_stored(&me)), format!("{body} ")).unwrap();
+        assert_eq!(reason(&root), MANIFEST_INTEGRITY, "one byte more");
+        std::fs::write(g.join(p0_stored(&me)), &body).unwrap();
+        p0_edit_manifest(&g, |m| { m["files"][0].as_object_mut().unwrap().remove("size"); });
+        assert_eq!(reason(&root), MANIFEST_INTEGRITY, "a row with no size");
+
+        let root = tmp.join("copy");
+        let g = p0_generation(&root, name, &mine());
+        p0_rewrite_copy(&g, &me, "{\"entries\": []}");
+        assert_eq!(reason(&root), COPY_UNREADABLE, "bytes that match their row, with no tombstones list");
+    }
+
+    /// BINDING, case 1: live == stored returns the set.
+    #[test]
+    fn p0_binding_live_equal_to_stored_returns_the_set() {
+        let tmp = p0_scratch("bind1");
+        let me = p0_lane_dir(&tmp, "cys-dept-dept-5");
+        let root = tmp.join("gen");
+        let roles = p0_roles("worker", 29);
+        p0_generation(&root, "20261101T000000Z", &[P0Lane { state: &me, body: p0_body(&roles) }]);
+        let read = tombstones_from_generations(&root, &me.join("cys.sock"));
+        assert_eq!((read.reason, p0_sorted(read.tombstones)), (LANE_FOUND, roles));
+    }
+
+    /// BINDING, case 2: live != stored must refuse and never return the 29. A row filed under the caller's own name whose `source` is
+    /// another lane, and every data check passes: the bytes are good, sha and size match, the attribution is true. Only the comparison
+    /// of the two keys refuses it. Fails on a reader that takes the stored half alone.
+    #[test]
+    fn p0_binding_live_different_from_stored_refuses_and_never_returns_the_set() {
+        let tmp = p0_scratch("bind2");
+        let (caller, owner) = (p0_lane_dir(&tmp, "cys-dept-dept-6"), p0_lane_dir(&tmp, "cys-dept-dept-5"));
+        let root = tmp.join("gen");
+        let body = p0_body(&p0_roles("worker", 29));
+        let g = p0_generation(&root, "20261101T000000Z", &[P0Lane { state: &owner, body: body.clone() }]);
+        std::fs::rename(g.join(p0_stored(&owner)), g.join(p0_stored(&caller))).unwrap();
+        p0_edit_manifest(&g, |m| m["files"][0]["stored_as"] = json!(p0_stored(&caller)));
+        let read = tombstones_from_generations(&root, &caller.join("cys.sock"));
+        assert!(read.tombstones.is_empty(), "the owner's set went to the wrong caller: {} roles", read.tombstones.len());
+        assert_eq!(read.reason, LANE_MISMATCH);
+    }
+
+    /// A row that says this lane, over another lane's stored file with that file's true sha and size. Also a mismatch: the row's stored
+    /// key and the file's name name two lanes.
+    #[test]
+    fn p0_binding_a_row_pointing_at_another_lanes_file_is_refused() {
+        let tmp = p0_scratch("repoint");
+        let (me, other) = (p0_lane_dir(&tmp, "cys-dept-dept-5"), p0_lane_dir(&tmp, "cys-dept-dept-6"));
+        let root = tmp.join("gen");
+        let foreign = p0_body(&p0_roles("foreign", 3));
+        let g = p0_generation(&root, "20261101T000000Z", &[
+            P0Lane { state: &me, body: p0_body(&p0_roles("mine", 2)) },
+            P0Lane { state: &other, body: foreign.clone() },
+        ]);
+        p0_edit_manifest(&g, |m| {
+            let row = m["files"].as_array_mut().unwrap().iter_mut().find(|e| e["stored_as"] == json!(p0_stored(&me))).unwrap();
+            row["stored_as"] = json!(p0_stored(&other));
+            row["sha256"] = json!(p0_sha(foreign.as_bytes()));
+            row["size"] = json!(foreign.len());
+        });
+        let read = tombstones_from_generations(&root, &me.join("cys.sock"));
+        assert!(read.tombstones.is_empty(), "another lane's set came back: {:?}", read.tombstones);
+        assert_eq!(read.reason, LANE_MISMATCH);
+    }
+
+    /// Base and dept sockets each get their own, and names that share a prefix stay apart. Fails on a prefix or suffix match.
+    #[test]
+    fn p0_base_and_dept_sockets_each_get_their_own_set() {
+        let tmp = p0_scratch("eachown");
+        let root = tmp.join("gen");
+        let names = ["cys", "cys-dept-dept-1", "cys-dept-dept-10"];
+        let dirs: Vec<_> = names.iter().map(|n| p0_lane_dir(&tmp, n)).collect();
+        let sets: Vec<Vec<String>> = (0..3).map(|i| p0_roles(&format!("lane{i}"), i + 1)).collect();
+        let lanes: Vec<P0Lane<'_>> = (0..3).map(|i| P0Lane { state: &dirs[i], body: p0_body(&sets[i]) }).collect();
+        p0_generation(&root, "20261101T104113Z", &lanes);
+        for i in 0..3 {
+            assert_eq!(p0_sorted(tombstones_from_generations(&root, &dirs[i].join("cys.sock")).tombstones), sets[i], "{}", names[i]);
+        }
+    }
+
+    /// Each newest generation below is refused in a different way; the older copy answers, and the code says why it was passed over.
+    #[test]
+    fn p0_a_refused_newest_generation_falls_back_to_an_older_one() {
+        let older = p0_roles("older", 4);
+        type Spoil = fn(&std::path::Path, &std::path::Path, &std::path::Path);
+        let cases: [(&str, &str, Spoil); 7] = [
+            ("copy is not JSON", COPY_UNREADABLE, |g, me, _| p0_rewrite_copy(g, me, "{ torn")),
+            ("copy has no tombstones list", COPY_UNREADABLE, |g, me, _| p0_rewrite_copy(g, me, "{\"entries\": []}")),
+            ("copy is missing", STORED_MISSING, |g, me, _| std::fs::remove_file(g.join(p0_stored(me))).unwrap()),
+            ("copy does not match its row", MANIFEST_INTEGRITY, |g, me, _| std::fs::write(g.join(p0_stored(me)), "{}").unwrap()),
+            ("manifest is not JSON", MANIFEST_UNREADABLE, |g, _, _| std::fs::write(g.join("manifest.json"), "{ torn").unwrap()),
+            ("this lane's file, a row that names another lane", LANE_MISMATCH, |g, me, other| p0_edit_manifest(g, |m| {
+                let row = m["files"].as_array_mut().unwrap().iter_mut().find(|e| e["stored_as"] == json!(p0_stored(me))).unwrap();
+                row["source"] = json!(other.join("topology.json"));
+            })),
+            ("no row for this lane", LANE_ABSENT, |g, _, _| p0_edit_manifest(g, |m| m["files"] = json!([]))),
+        ];
+        for (what, code, spoil) in cases {
+            let tmp = p0_scratch("fallback");
+            let (me, other) = (p0_lane_dir(&tmp, "cys-dept-dept-5"), p0_lane_dir(&tmp, "cys-dept-dept-6"));
+            let root = tmp.join("gen");
+            p0_generation(&root, "20261031T000000Z", &[P0Lane { state: &me, body: p0_body(&older) }]);
+            let newest = p0_generation(&root, "20261101T000000Z", &[P0Lane { state: &me, body: p0_body(&p0_roles("newest", 2)) }]);
+            spoil(&newest, &me, &other);
+            let read = tombstones_from_generations(&root, &me.join("cys.sock"));
+            assert_eq!(read.reason, LANE_FOUND, "{what}");
+            assert_eq!(read.generation.as_deref(), Some("20261031T000000Z"), "{what}");
+            assert_eq!(read.passed_over.get(code), Some(&1), "{what}: {:?}", read.passed_over);
+            assert_eq!(p0_sorted(read.tombstones), older, "{what}");
+        }
+    }
+
+    /// Fails if the walk starts at the oldest: both generations are good, and the newer set is the truth.
+    #[test]
+    fn p0_two_good_generations_the_newest_answers() {
+        let tmp = p0_scratch("newest");
+        let me = p0_lane_dir(&tmp, "cys-dept-dept-5");
+        let root = tmp.join("gen");
+        let newer = p0_roles("newer", 2);
+        p0_generation(&root, "20261031T000000Z", &[P0Lane { state: &me, body: p0_body(&p0_roles("older", 4)) }]);
+        p0_generation(&root, "20261101T000000Z", &[P0Lane { state: &me, body: p0_body(&newer) }]);
+        assert_eq!(p0_sorted(tombstones_from_generations(&root, &me.join("cys.sock")).tombstones), newer);
+    }
+
+    /// A legitimately empty set is the truth, not a gap: the walk stops there, and an older set does not come back.
+    #[test]
+    fn p0_a_legitimately_empty_newest_set_stops_the_walk() {
+        let tmp = p0_scratch("emptystops");
+        let me = p0_lane_dir(&tmp, "cys-dept-dept-5");
+        let root = tmp.join("gen");
+        p0_generation(&root, "20261031T000000Z", &[P0Lane { state: &me, body: p0_body(&p0_roles("reopened", 4)) }]);
+        p0_generation(&root, "20261101T000000Z", &[P0Lane { state: &me, body: p0_body(&[]) }]);
+        let read = tombstones_from_generations(&root, &me.join("cys.sock"));
+        assert!(read.tombstones.is_empty(), "{:?}", read.tombstones);
+        assert_eq!(read.reason, LANE_EMPTY);
+    }
+
+    /// Manifest absent: a bare topology.json and a `*__topology.json` both sit in the generation, and neither is read, by any lane.
+    /// This is the path where a lane-less fallback would silently put the defect back.
+    #[test]
+    fn p0_a_generation_with_no_manifest_never_falls_back_to_a_lane_less_name() {
+        let tmp = p0_scratch("bare");
+        let me = p0_lane_dir(&tmp, "cys-dept-dept-5");
+        let root = tmp.join("gen");
+        let g = root.join("20261101T000000Z");
+        std::fs::create_dir_all(&g).unwrap();
+        std::fs::write(g.join("topology.json"), p0_body(&p0_roles("bare", 3))).unwrap();
+        std::fs::write(g.join(p0_stored(&me)), p0_body(&p0_roles("glob", 3))).unwrap();
+        let read = tombstones_from_generations(&root, &me.join("cys.sock"));
+        assert!(read.tombstones.is_empty(), "read a file nothing names: {:?}", read.tombstones);
+        assert_eq!(read.reason, MANIFEST_UNREADABLE);
+    }
+
+    /// `stored_as` is a name inside the generation: a path in it is reduced to its last part, as P4 does.
+    #[test]
+    fn p0_stored_as_stays_inside_the_generation() {
+        let tmp = p0_scratch("storedas");
+        let me = p0_lane_dir(&tmp, "cys-dept-dept-5");
+        let root = tmp.join("gen");
+        let body = p0_body(&p0_roles("outside", 1));
+        std::fs::write(tmp.join("outside.json"), &body).unwrap();
+        let g = p0_generation(&root, "20261101T000000Z", &[P0Lane { state: &me, body: body.clone() }]);
+        p0_edit_manifest(&g, |m| m["files"][0]["stored_as"] = json!("../../outside.json"));
+        let read = tombstones_from_generations(&root, &me.join("cys.sock"));
+        assert!(read.tombstones.is_empty(), "read outside the generation: {:?}", read.tombstones);
+        assert_eq!(read.reason, STORED_MISSING);
+    }
+
+    /// Fails if the comparison is on spelling alone. A manifest `source` and the state dir can differ by a link.
+    #[cfg(unix)]
+    #[test]
+    fn p0_the_lane_is_compared_by_real_path_not_spelling() {
+        let tmp = p0_scratch("link");
+        let real = p0_lane_dir(&tmp, "cys-dept-dept-5");
+        let link = tmp.join("link-to-lane");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let root = tmp.join("gen");
+        let roles = p0_roles("linked", 2);
+        p0_generation(&root, "20261101T000000Z", &[P0Lane { state: &link, body: p0_body(&roles) }]);
+        assert_eq!(p0_sorted(tombstones_from_generations(&root, &real.join("cys.sock")).tombstones), roles);
+    }
+
+    /// The Windows side of the comparison, on every host.
+    #[test]
+    fn p0_normcase_table() {
+        let windows = [
+            (r"C:\Data\Local\cys\topology.json", r"c:\data\local\cys\topology.json"),
+            ("C:/Data/Local/cys/topology.json", r"c:\data\local\cys\topology.json"),
+            (r"\\?\C:\Data\Local\cys\topology.json", r"c:\data\local\cys\topology.json"),
+            (r"\\?\UNC\Host\Share\cys\topology.json", r"\\host\share\cys\topology.json"),
+            (r"\\Host\Share\cys\topology.json", r"\\host\share\cys\topology.json"),
+        ];
+        for (raw, want) in windows {
+            assert_eq!(super::normcase_path(raw, true), want);
+        }
+        assert_eq!(super::normcase_path("/Data/Lane/topology.json", false), "/Data/Lane/topology.json", "no case fold off Windows");
+    }
+
     /// ★W2/P0-3: 부재(fresh install)는 손상과 구분 — isolate 없이 빈집합(정상 부팅).
     #[test]
     fn missing_topology_is_empty_not_corrupt() {
@@ -28833,15 +34870,65 @@ mod tests {
     /// child (process-group SIGKILL), which also frees such a helper.
     #[test]
     fn reap_owned_child_within_is_bounded_and_reaps_only_an_exited_child() {
+        #[cfg(all(test, windows))]
+        let _trace4 = crate::conpty_exit::measure::arm("C");
         let (daemon,sid)=deadman_daemon("reap-bound");let s=daemon.get_surface(sid).unwrap();
         let (tx,rx)=std::sync::mpsc::channel();
         let s2=s.clone();
         std::thread::spawn(move||{let _=tx.send(reap_owned_child_within(&s2,Duration::from_millis(300)));});
         let got=rx.recv_timeout(Duration::from_secs(30)) // wallclock: guard 100x the helper's 300 ms bound; expiry means the helper is unbounded
             .expect("reap_owned_child_within did not return within 30 s on a live child: it waits without bound");
+        #[cfg(all(test, windows))]
+        if let Some(t) = &s.push4 {
+            let bound = matches!(&got, Err(e) if e.contains("was not reaped within"));
+            t.mark(if bound { &t.e.helper_bound } else { &t.e.helper_other });
+        }
         let err=got.expect_err("reap_owned_child_within reported a reap of a child that is still running");
         assert!(err.contains("was not reaped within"),"{err}");
         assert!(crate::state::pid_alive(s.pid),"the helper stopped or reaped a running child");
+    }
+
+    // Repeat C in one libtest process. Bound the entire fixture drop, including
+    // kill/wait before test_stop_daemon starts its own five-second replay check.
+    #[cfg(all(test, windows))]
+    #[test]
+    fn reap_owned_child_within_deliberate_teardown_72_fresh_seats() {
+        const RUNS: usize = 72;
+        const BOUND: Duration = Duration::from_secs(5);
+        let mut worst = Duration::ZERO;
+        let mut worst_run = 0;
+        for run in 1..=RUNS {
+            let (start_tx, start_rx) = std::sync::mpsc::channel();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let (daemon, sid) = deadman_daemon("reap-bound");
+                let seat = daemon.get_surface(sid).unwrap();
+                let err = reap_owned_child_within(&seat, Duration::from_millis(300))
+                    .expect_err("C requires a live child");
+                assert!(err.contains("was not reaped within"), "{err}");
+                assert!(crate::state::pid_alive(seat.pid), "C root died before teardown");
+                drop(seat);
+                let start = Instant::now();
+                start_tx.send(start).unwrap();
+                drop(daemon);
+                done_tx.send(start.elapsed()).unwrap();
+            });
+            let passed = run - 1;
+            let start = start_rx.recv_timeout(Duration::from_secs(30)).unwrap_or_else(|e| {
+                panic!("FIX6-C run={run} passed={passed}/{RUNS} worst={worst:?} setup={e:?}")
+            });
+            let took = done_rx.recv_timeout(BOUND.saturating_sub(start.elapsed())).unwrap_or_else(|e| {
+                panic!("FIX6-C run={run} passed={passed}/{RUNS} worst={worst:?} teardown={e:?} elapsed={:?}", start.elapsed())
+            });
+            worker.join().expect("C teardown worker panicked");
+            assert!(took <= BOUND, "FIX6-C run={run} passed={passed}/{RUNS} teardown={took:?} bound={BOUND:?}");
+            if took > worst {
+                worst = took;
+                worst_run = run;
+            }
+        }
+        eprintln!("FIX6-C pid={} passed={RUNS}/{RUNS} worst_ns={} worst_run={worst_run} bound_ns={}",
+            std::process::id(), worst.as_nanos(), BOUND.as_nanos());
     }
 
     /// ★D-R2-3 상설 덤프 — ★실패 경로에서만 찍는다(통과 때 출력 0 ⇒ 로그 비용 0).
@@ -30685,6 +36772,13 @@ after-tick liveness alone does not attribute a clock defect",
                 "human_draft",
                 &["입력줄에 제출되지 않은 글이 있다", "기계는 지우지 않는다", "사람이 그 창에서 제출하거나 지운다", "오너에게 알린다"],
             );
+            // 2.9: the same with our own last text in the box (its Return was swallowed, so the count is 0).
+            check(
+                blocked,
+                &QueueBlockDiag { machine_text: true, ..c5_diag_ga(0, 0, Some(true), None) },
+                "machine_residue",
+                &["기계가 넣고 제출되지 않은 본문이 입력줄에 보인다", "Enter 로 제출하거나 지운다"],
+            );
             // 4행 wait(I-7) — 계수가 이미 0 이고 글도 안 보이거나 관측 불능이면 처방할 것이 없다.
             for dv in [Some(false), None] {
                 for ga in [None, Some(false), Some(true)] {
@@ -30876,10 +36970,12 @@ after-tick liveness alone does not attribute a clock defect",
         ks.paused = true;
         ks.kill_switch = true;
         // (상수 이름, 값, d0 에서의 code) — 소스의 `const BLOCKED_*` 선언과 **이름 집합이 같아야** 한다(아래 전수 가드).
-        let consts: [(&str, &str, &str); 15] = [
+        let consts = [
+            ("BLOCKED_FIRST_ANSWER", super::BLOCKED_FIRST_ANSWER, "wait"), // A4578 S1 1d
             ("BLOCKED_APPROVAL", BLOCKED_APPROVAL, "approval"),
             ("BLOCKED_MODAL", BLOCKED_MODAL, "answer_modal"),
             ("BLOCKED_BUSY", BLOCKED_BUSY, "wait"),
+            ("BLOCKED_LIMIT_WAIT", super::BLOCKED_LIMIT_WAIT, "wait"), // S11: ends with the limit
             ("BLOCKED_INPUT_PENDING", BLOCKED_INPUT_PENDING, "wait"), // 계수 0 → 4행(I-7). 계수 > 0 은 아래 dpos
             ("BLOCKED_PROMPT_UNKNOWN", BLOCKED_PROMPT_UNKNOWN, "prompt_unknown"),
             ("BLOCKED_PROMPT_NOT_READY", super::BLOCKED_PROMPT_NOT_READY, "wait"),
@@ -30889,6 +36985,7 @@ after-tick liveness alone does not attribute a clock defect",
             ("BLOCKED_SETTLE_BUDGET", super::BLOCKED_SETTLE_BUDGET, "wait"),
             ("BLOCKED_RECEIVER_HELD", super::BLOCKED_RECEIVER_HELD, "wait"),
             ("BLOCKED_WRITER_ACTIVE", super::BLOCKED_WRITER_ACTIVE, "wait"),
+            ("BLOCKED_CLAUDE_SLOT", super::BLOCKED_CLAUDE_SLOT, "wait"),
             ("BLOCKED_PARTIAL_WRITE", super::BLOCKED_PARTIAL_WRITE, "wait"),
             ("BLOCKED_QUEUE_PAUSED", super::BLOCKED_QUEUE_PAUSED, "wait"), // 좌석 pause 가 진단 시점에 이미 만료(paused=false)
             ("BLOCKED_PAUSED_KILL_SWITCH", super::BLOCKED_PAUSED_KILL_SWITCH, "unknown"), // kill_switch=false 인 d0 에서는 미분류 — 실사용은 아래 ks(1행)
@@ -32573,6 +38670,17 @@ mod todo_decl_tests {
         );
     }
 
+    /// 0156-SAVECHECK, FINDS 2.10: 긴 todo 도 끝까지 센다. 앞 65,536자만 세던 때는 그 뒤의 항목이 말없이 빠졌다(실물 311파일 중 41파일).
+    #[test]
+    fn a_long_todo_is_counted_to_its_end() {
+        let _g = TODO_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let f = Fixture::new("long");
+        let lines = |mark: &str, n: usize| format!("- [{mark}] a line of the usual length in a to-do file\n").repeat(n);
+        f.write("WORKER_TODO.md", &format!("{}{}{}", decl(MY, "active"), lines("x", 3000), lines(" ", 2000)));
+        f.tick();
+        assert_eq!(f.progress("WORKER_TODO.md"), Some((3000, 5000)));
+    }
+
     /// 은퇴·타 스코프는 **이벤트도 발행하지 않는다**. 등재 배제만 하고 이벤트를 흘리면
     /// HUD·구독자가 유령의 갱신을 계속 그린다.
     #[test]
@@ -33143,6 +39251,25 @@ mod reflect_queue_tests {
         assert!(!own(Some("1. Yes\n   2. No"), Some(w1)), "창의 선택지 행 묶음은 우리 본문이 아니다");
         assert!(!own(Some("human typed tail"), Some(w1)), "본문 꼬리가 아닌 글자(사람 초안 등)");
         assert!(!own(Some("\n  \n"), Some(w1)), "공백뿐인 블록");
+    }
+
+    /// Row 78: the whole-body rule beside the suffix rule. `ab X ab` holds its own tail at its start as well.
+    #[test]
+    fn w78_whole_body_matcher_table() {
+        use super::{composer_block_is_machine_body as tail, composer_block_is_whole_machine_body as whole};
+        for (block, body, want) in [
+            (" M|x|AAA ", "M|x|AAA", true),
+            ("|x|AAA", "M|x|AAA", false),
+            ("ab", "ab X ab", false),
+            ("ab X\n  ab", "ab X ab", true),
+            ("[Pasted text #1 +3 lines]", "a b c d", true),
+            ("intro [Pasted text #1 +3 lines] outro", "intro one intro two outro", true),
+            ("ntro [Pasted text #1 +3 lines] outro", "intro one intro two outro", false),
+        ] {
+            assert!(tail(Some(block), Some(body)), "premise: the suffix rule takes {block:?}");
+            assert_eq!(whole(block, body), want, "{block:?} of {body:?}");
+        }
+        assert!(!whole("", "x") && !whole("x", "") && !whole("M|x|AAA wait", "M|x|AAA"));
     }
 
     /// ★(0.14.42 · 수정 3회차 FV2-1) 입력 블록 찾기 표 — 커서행이 선두 마커 행 · 연속행(접힘·여러 줄 · 빈 행) · 블록 아님
@@ -33763,6 +39890,120 @@ mod reflect_queue_tests {
             .expect("복원 항목이 만료됐다(크레딧 없음 — 비대칭)");
         assert!((seat_credit - restored_credit).abs() < 1e-6, "크레딧이 다르다: 좌석 {seat_credit} · 복원 {restored_credit}");
         assert!(restored_credit >= 199.0, "크레딧이 틱 델타에 미치지 못한다: {restored_credit}");
+        let _ = close_surface(&daemon, s.id, CloseCause::OwnerClose);
+    }
+
+    // ─── row 22 (N27): a message for a role that has no seat after an update ───
+
+    /// Fixed in the rows: other tests set the daemon's default to one second for the whole process.
+    const ROW22_TTL: f64 = 6.0 * 3600.0;
+
+    /// One waiting row in the daemon's store, `age` seconds old.
+    fn row22_wait(daemon: &Arc<Daemon>, id: &str, seq: u64, role: &str, from: Option<&str>, age: f64) {
+        daemon.restored_queue.lock().unwrap().push(json!({
+            "id": id, "seq": seq, "surface_id": 900, "role": role, "text": format!("[order] {id}"),
+            "enqueued_at": now_epoch() - age, "from": from, "origin": "send", "ttl_secs": ROW22_TTL as u64,
+        }));
+    }
+
+    /// One pass, `secs` after the last one: the waiting rows are that much older too.
+    fn row22_pass(daemon: &Arc<Daemon>, secs: f64) {
+        for row in daemon.restored_queue.lock().unwrap().iter_mut() {
+            row["enqueued_at"] = json!(row["enqueued_at"].as_f64().unwrap() - secs);
+        }
+        *daemon.queue_tick_at.lock().unwrap() = Some(now_epoch() - secs);
+        queue_expiry_pass(daemon);
+    }
+
+    /// The daemon's own lines in the queue of `s` that contain `word`.
+    fn row22_lines(s: &Arc<crate::state::Surface>, word: &str) -> usize {
+        let q = s.pending_queue.lock().unwrap();
+        q.iter().filter(|e| e.origin == QUEUE_NOTICE_ORIGIN && e.text.contains(word)).count()
+    }
+
+    fn row22_ids(rows: &std::sync::Mutex<Vec<Value>>) -> Vec<String> {
+        rows.lock().unwrap().iter().filter_map(|r| r["id"].as_str().map(str::to_string)).collect()
+    }
+
+    /// Red before: the 6 hours ran on while nobody could receive it. It is kept, and goes to the next seat in the old order, once.
+    #[test]
+    fn row22_a_message_for_an_empty_role_is_kept_until_the_role_has_a_seat() {
+        let (daemon, s, _pack) = probe_seat("row22-kept");
+        row22_wait(&daemon, "second", 2, "worker-9", None, ROW22_TTL - 200.0);
+        row22_wait(&daemon, "first", 1, "worker-9", None, ROW22_TTL - 100.0);
+        for _ in 0..3 {
+            row22_pass(&daemon, 3600.0);
+        }
+        assert_eq!(row22_ids(&daemon.restored_queue), ["second", "first"], "it ended while the role had no seat");
+        let credit = || daemon.restored_queue.lock().unwrap()[0]["paused_total_secs"].as_f64().unwrap();
+        let kept = credit();
+        let seat = role_seat(&daemon, "worker-9", "sleep 30");
+        row22_pass(&daemon, 50.0);
+        assert_eq!(credit(), kept, "with a seat the time runs on");
+        assert_eq!(daemon.rehome_restored_queue(), 2);
+        let got: Vec<String> = seat.pending_queue.lock().unwrap().iter().map(|e| e.id.clone()).collect();
+        assert_eq!(got, ["first", "second"], "the old order");
+        assert_eq!(daemon.rehome_restored_queue(), 0, "once");
+        for x in [&seat, &s] {
+            let _ = close_surface(&daemon, x.id, CloseCause::OwnerClose);
+        }
+    }
+
+    /// Red before: nobody heard that messages wait for a role without a seat. The head is told once, after 10 minutes; without a
+    /// head the senders that still have a seat are.
+    #[test]
+    fn row22_a_waiting_message_is_told_once() {
+        let (daemon, s, _pack) = probe_seat("row22-told");
+        let from = cys::surface_ref(s.id);
+        row22_wait(&daemon, "alone", 1, "worker-8", Some(from.as_str()), 60.0);
+        row22_pass(&daemon, 700.0);
+        row22_pass(&daemon, 5.0);
+        assert_eq!(row22_lines(&s, "worker-8"), 1, "no head: the sender is told, once");
+        let head = role_seat(&daemon, "master", "sleep 30");
+        row22_wait(&daemon, "after the update", 2, "worker-9", Some("surface:99999"), 60.0);
+        row22_pass(&daemon, 300.0);
+        assert_eq!(row22_lines(&head, "worker-9"), 0, "a seat that comes back within minutes is no news");
+        row22_pass(&daemon, 400.0);
+        assert_eq!(row22_lines(&head, "worker-9"), 1, "the head is told");
+        head.pending_queue.lock().unwrap().clear(); // delivered
+        for secs in [5.0, 3600.0] {
+            row22_pass(&daemon, secs);
+        }
+        assert_eq!(row22_lines(&head, "worker-9"), 0, "once");
+        assert_eq!(row22_ids(&daemon.restored_queue), ["alone", "after the update"], "both still wait");
+        for x in [&head, &s] {
+            let _ = close_surface(&daemon, x.id, CloseCause::OwnerClose);
+        }
+    }
+
+    /// Red before: a message that ended was marked as told when the seat of its sender was gone - after an update every sender is.
+    #[test]
+    fn row22_the_end_of_a_message_is_told_to_the_head_when_its_sender_is_gone() {
+        let (daemon, s, _pack) = probe_seat("row22-end");
+        for (i, (id, from)) in [("gone", Some("surface:99999")), ("unknown", None)].into_iter().enumerate() {
+            row22_wait(&daemon, id, i as u64, "worker-9", from, 49.0 * 3600.0);
+        }
+        row22_pass(&daemon, 5.0);
+        assert_eq!(row22_ids(&daemon.restored_expired).len(), 2, "49 h with the machine off: ended, as before");
+        let head = role_seat(&daemon, "master", "sleep 30");
+        row22_pass(&daemon, 5.0);
+        row22_pass(&daemon, 5.0);
+        for id in ["gone", "unknown"] {
+            assert_eq!(row22_lines(&head, id), 1, "{id}: told once, as soon as there is a head");
+        }
+        for x in [&head, &s] {
+            let _ = close_surface(&daemon, x.id, CloseCause::OwnerClose);
+        }
+    }
+
+    /// Green before too: a role that its owner closed does not come back, its messages end after their time.
+    #[test]
+    fn row22_a_message_for_a_closed_role_still_ends() {
+        let (daemon, s, _pack) = probe_seat("row22-closed");
+        daemon.tombstones.lock().unwrap().insert("worker-9".into());
+        row22_wait(&daemon, "x", 1, "worker-9", None, ROW22_TTL - 100.0);
+        row22_pass(&daemon, 3600.0);
+        assert_eq!(row22_ids(&daemon.restored_expired), ["x"]);
         let _ = close_surface(&daemon, s.id, CloseCause::OwnerClose);
     }
 
@@ -35007,13 +41248,21 @@ mod h_machine_hold_tests {
         }
     }
 
+    // `release_guard` is an unrelated startup-writer field. Match the
+    // complete `guard` field name so the injection producer census stays exact.
+    fn unguarded_field_offsets(code: &str) -> impl Iterator<Item = usize> + '_ {
+        code.match_indices("guard: None").filter_map(|(at, _)| {
+            code[..at].chars().next_back()
+                .is_none_or(|previous| !previous.is_alphanumeric() && previous != '_')
+                .then_some(at)
+        })
+    }
+
     /// `guard: None` 을 담은 **생산 함수** 이름 집합(각 출현의 가장 가까운 앞 `fn 이름(`).
     fn guard_none_producers(file: &str, src: &str) -> std::collections::BTreeSet<String> {
         let code = strip_line_comments(&production(src));
         let mut out = std::collections::BTreeSet::new();
-        let mut from = 0;
-        while let Some(i) = code[from..].find("guard: None") {
-            let at = from + i;
+        for at in unguarded_field_offsets(&code) {
             let head = &code[..at];
             let fn_at = head.rfind("fn ").expect("guard: None 앞에 fn 이 없다");
             let name: String = head[fn_at + 3..]
@@ -35021,7 +41270,6 @@ mod h_machine_hold_tests {
                 .take_while(|c| c.is_alphanumeric() || *c == '_')
                 .collect();
             out.insert(format!("{file}::{name}"));
-            from = at + 1;
         }
         out
     }
@@ -35068,7 +41316,7 @@ mod h_machine_hold_tests {
             }
             let src = std::fs::read_to_string(dir.join(&name)).expect("소스 읽기");
             assert!(
-                !strip_line_comments(&production(&src)).contains("guard: None"),
+                unguarded_field_offsets(&strip_line_comments(&production(&src))).next().is_none(),
                 "{name}: 목록 밖 파일에 guard: None 생산자가 있다 — daemon_sources 에 넣고 허용목록을 판정하라"
             );
         }
@@ -35170,7 +41418,7 @@ mod h_machine_hold_tests {
             assert!(g < i, "{f}::{body_fn}: 판정이 주입 뒤로 갔다");
         }
         // 탐지기 생존 증명 — 합성 변조본에 가짜 생산자를 심으면 적발한다(주석 속 guard 는 무시).
-        let fake = "fn legit() {}\nfn sneaky_producer(x: u8) {\n    let _ = WriteReq::Inject { text, cr_delay_ms: 0, clear_first: false, guard: None };\n}\n// fn commented() { guard: None }\n#[cfg(test)]\nmod tests {\n    fn t() { let _ = X { guard: None }; }\n}\nfn after_tests() {}\n";
+        let fake = "fn legit() { let _ = QueuedWrite { release_guard: None }; }\nfn sneaky_producer(x: u8) {\n    let _ = WriteReq::Inject { text, cr_delay_ms: 0, clear_first: false, guard: None };\n}\n// fn commented() { guard: None }\n#[cfg(test)]\nmod tests {\n    fn t() { let _ = X { guard: None }; }\n}\nfn after_tests() {}\n";
         let got = guard_none_producers("fake", fake);
         assert_eq!(got.into_iter().collect::<Vec<_>>(), vec!["fake::sneaky_producer".to_string()]);
     }
@@ -35206,12 +41454,20 @@ mod h_machine_hold_tests {
     /// Integration UNION: 55 shared + 6 SOCKET-only + 31 P1-only = 92; the historical parent counts above are superseded.
     /// ★(0.14.56 · PKG1-M1) 92 -> **103**: class C +11 recorder-seat specimens of the `authoritative` hold axis (`pkg1_*`:
     /// agent_queue_tests 2 · boot_supervisor 2 · channels 1 · handlers 2 · schedule 4). Renamed `_of_103` (the CI comment too).
+    /// Row 31 H adds two direct POSIX helper fixtures (class E).
+    /// Row 31 I isolates the executable bit (class F).
+    /// ★(0.15.6 · A5860) 107 -> **108**: class C +1, the reader that dies before its exit event sits behind a POSIX seat command
+    /// (head 731, 2026-12-22). Renamed `_of_108` (the CI comment too).
+    /// ★(0.15.6 · row 78) 108 -> **109**: class C +1, the queue job held under a bound answer sits behind a POSIX seat command
+    /// (head 745, 2026-12-23). Renamed `_of_109` (the CI comment too).
     #[test]
-    fn r2f_dm_windows_ignore_attributes_are_exactly_the_decided_set_of_104() {
+    fn r2f_dm_windows_ignore_attributes_are_exactly_the_decided_set_of_109() {
         const REASON_A: &str = "S21 제출 정착·창 위 CR 보류는 유닉스 한정(send_settle_applies)";
         const REASON_B: &str = "윈도우 기본 H 마스크는 draft 축을 끈다(hold_axes_default(true)) — 이 검체는 유닉스 기본(draft 축) 동작을 본다";
         const REASON_C: &str = "좌석 명령이 POSIX 셸 문법";
         const REASON_D: &str = "윈도우 ConPTY 는 자식이 끝나도 출력 파이프를 닫지 않는다 — reader EOF 로 좌석 종료를 아는 경로는 유닉스 전제";
+        const REASON_E: &str = "Windows has no POSIX /bin/sh helper pipe or waitpid contract";
+        const REASON_F: &str = "Windows staged files have no POSIX executable bit";
         let want: Vec<(&str, &str, char)> = vec![
             ("send_settle_tests", "c5_settle_proof_denial_never_carries_the_ghost_prescription", 'A'),
             ("send_settle_tests", "c7d_withheld_return_counts_the_body_bytes_and_is_resubmitted_once", 'A'),
@@ -35338,6 +41594,13 @@ mod h_machine_hold_tests {
             ("schedule", "pkg1_s7_the_monotonic_insertion_age_governs_not_the_wall_clock", 'C'),
             // (0.15.2 WIN-WP17) class C +1: the late start-up output specimen runs a POSIX shell seat command.
             ("agent_queue_tests", "wp17_r2_upper_draft_waits_out_start_up_output_before_painting", 'C'),
+            // (0.15.6 A5860) class C +1: the reader that dies before its exit event sits behind a POSIX seat command.
+            ("agent_queue_tests", "a5860_a_panicking_reader_still_sends_its_receipt", 'C'),
+            // (0.15.6 row 78) class C +1: the held queue job of this specimen sits behind a POSIX seat command.
+            ("agent_queue_tests", "w78_a_bound_answer_over_a_held_queue_job_is_not_foreign_input", 'C'),
+            ("repair_approval_tests", "only_the_requests_success_record_approves", 'E'),
+            ("repair_approval_tests", "thread_failure_and_a_slow_helper_never_block", 'E'),
+            ("repair_approval_tests", "submit_rejects_an_exec_bit_change", 'F'),
         ];
         let needle = concat!("#[cfg_attr(not(unix), ", "ignore = \"");
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/bin/cysd");
@@ -35354,6 +41617,8 @@ mod h_machine_hold_tests {
                     REASON_B => 'B',
                     REASON_C => 'C',
                     REASON_D => 'D',
+                    REASON_E => 'E',
+                    REASON_F => 'F',
                     other => panic!("{stem}: 결정에 없는 `ignore` 사유 — {other}"),
                 };
                 let after = &rest[rest.find('\n').expect("속성 줄 끝")..];
@@ -35367,9 +41632,9 @@ mod h_machine_hold_tests {
         want_sorted.sort();
         let missing: Vec<_> = got.iter().filter(|entry| !want_sorted.contains(entry)).collect();
         let extra: Vec<_> = want_sorted.iter().filter(|entry| !got.contains(entry)).collect();
-        assert_eq!(want.len(), 104, "union registry must contain 104 entries; missing={missing:?}; extra={extra:?}");
-        assert_eq!(got.len(), 104, "윈도우 `ignore` 가 {}건이다(결정 104건) — 새로 더했거나 뺐다: {got:?}", got.len());
-        assert_eq!(got, want_sorted, "윈도우 `ignore` 집합이 결정한 104건과 다르다 — 목록과 `ignore` 사유를 함께 고쳐라");
+        assert_eq!(want.len(), 109, "union registry must contain 109 entries; missing={missing:?}; extra={extra:?}");
+        assert_eq!(got.len(), 109, "윈도우 `ignore` 가 {}건이다(결정 109건) — 새로 더했거나 뺐다: {got:?}", got.len());
+        assert_eq!(got, want_sorted, "윈도우 `ignore` 집합이 결정한 109건과 다르다 — 목록과 `ignore` 사유를 함께 고쳐라");
     }
 }
 
@@ -36218,7 +42483,7 @@ mod r3_1_lineage_tests {
         let top = s("claude --dangerously-skip-permissions --resume 298c0478-c5f4-4867-989d-a7cac849ae39");
         let root = s("/bin/zsh -l");
         let tool = s("/bin/zsh -c source /Users/x/.claude-3/shell-snapshots/snapshot.sh && eval 'cys usage-register --transcript /Users/x/.claude/projects/-p/a.jsonl --source clear'");
-        let o = |c: &[Option<String>]| hook_origin_in_chain(c, "claude");
+        let o = |c: &[Option<String>]| hook_origin_in_chain(c, "claude", super::SESSION_START_HOOK_SCRIPT);
         // 좌석 최상위 훅(래퍼·서브셸 포함)·레인 위임 훅 = 참
         assert_eq!(o(&[wrap.clone(), hook.clone(), hook.clone(), top.clone(), root.clone()]), Some(true));
         assert_eq!(o(&[lane.clone(), top.clone(), root.clone()]), Some(true));
@@ -36289,8 +42554,8 @@ mod r3_1_lineage_tests {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
-            let got = caller.and_then(|c| super::caller_lineage(root, c, "claude"));
-            let stray = caller.and_then(|c| super::caller_lineage(1, c, "claude"));
+            let got = caller.and_then(|c| super::caller_lineage(root, c, "claude", super::SESSION_START_HOOK_SCRIPT));
+            let stray = caller.and_then(|c| super::caller_lineage(1, c, "claude", super::SESSION_START_HOOK_SCRIPT));
             unsafe {
                 libc::kill(-(root as i32), libc::SIGKILL);
             }
@@ -36301,6 +42566,7 @@ mod r3_1_lineage_tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+
 }
 
 /// ★(0.14.45 · F3) 화면 동기 진단(순수)과 화면 판독 불가 처방 문장.
@@ -36386,4 +42652,822 @@ mod shell_foreground_proof_tests {
             assert!(shell_foreground_proof(fg, sh).is_err(), "unknown is not proof: {fg:?} {sh:?}");
         }
     }
+}
+
+// A4578 RED stubs (head 684, 12-16: "stubs first; no product path may reach a todo!()"). Replaced by the slice code.
+// RED-2 (head ruling 5, 12-16): B2 witness = <folder>/projects/<component(saved cwd)>/<id>.jsonl only; unreadable = unknown;
+// record = lane folder with no file = Fresh (folder and conversation are two decisions).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum B2Decision {
+    Follow(String),
+    Keep,
+    Hold,
+    Fresh,
+}
+#[derive(Debug, Default, Clone, PartialEq)]
+pub(crate) struct B2Witness {
+    pub found: Vec<String>,
+    pub unknown: Vec<String>,
+}
+
+/// A4578 S1 B2 (head ruling 5; S1-R1 R4): the transcript witness. A folder counts only when
+/// `<folder>/projects/<claude_project_component(saved cwd)>/<session_id>.jsonl` is a regular FILE (the path resume looks at,
+/// cys.rs resolve_resume_suffix); it is never opened. One file under two folder names is ONE witness (canonical path, first
+/// name given). A lookup error other than "not found" makes the folder UNKNOWN. Folders are reported in the order given.
+pub(crate) fn b2_transcript_folders(session_id: &str, saved_cwd: &str, folders: &[&std::path::Path]) -> B2Witness {
+    let mut w = B2Witness::default();
+    if session_id.is_empty() {
+        return w;
+    }
+    let comp = cys::claude_project_component(saved_cwd);
+    let name = format!("{session_id}.jsonl");
+    let mut seen: Vec<std::path::PathBuf> = Vec::new();
+    for f in folders {
+        let leaf = f.join("projects").join(&comp).join(&name);
+        match std::fs::metadata(&leaf) {
+            Ok(m) if m.is_file() => match std::fs::canonicalize(&leaf) {
+                Ok(c) if seen.contains(&c) => {}
+                Ok(c) => {
+                    seen.push(c);
+                    w.found.push(f.to_string_lossy().into_owned());
+                }
+                Err(_) => w.unknown.push(f.to_string_lossy().into_owned()),
+            },
+            Ok(_) => {} // R4 (D9): a folder or other non-file at the transcript name is no transcript here
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // A path part that exists but is not a folder cannot be read (Windows reports it as "not found").
+                let blocked = [f.to_path_buf(), f.join("projects"), f.join("projects").join(&comp)]
+                    .iter()
+                    .any(|p| std::fs::metadata(p).map(|m| !m.is_dir()).unwrap_or(false));
+                if blocked {
+                    w.unknown.push(f.to_string_lossy().into_owned());
+                }
+            }
+            Err(_) => w.unknown.push(f.to_string_lossy().into_owned()),
+        }
+    }
+    w
+}
+
+fn b2_same_folder(a: &str, b: &str) -> bool {
+    b2_same_folder_on(a, b, cfg!(windows))
+}
+
+/// 0156-WIN5 S2: on Windows `/` and `\`, capitals and `\\?\` make no other folder.
+fn b2_same_folder_on(a: &str, b: &str, windows: bool) -> bool {
+    if windows {
+        let key = |p: &str| cys::claude_tui::normalize_profile_path(std::path::Path::new(p), true);
+        return key(a) == key(b);
+    }
+    a.trim_end_matches(['/', '\\']) == b.trim_end_matches(['/', '\\'])
+}
+
+#[cfg(test)]
+mod win5_same_folder_tests {
+    use super::b2_same_folder_on;
+
+    /// 0156-WIN5 S2: the seat spec's `$HOME/.cys/claude` gives `C:\Users\x/.cys/claude`, the daemon writes `C:\Users\x\.cys\claude`: on Windows
+    /// one folder, compared as text two. Elsewhere `\` is a letter of a name and a capital makes another folder: the rule there stays as it was.
+    #[test]
+    fn win5_one_windows_folder_in_two_spellings_is_one_folder() {
+        let one = r"C:\Users\x\.cys\claude";
+        let mut wrong = Vec::new();
+        for other in [r"C:\Users\x/.cys/claude", "C:/Users/x/.cys/claude/", r"c:\users\X\.cys\claude", r"\\?\C:\Users\x\.cys\claude"] {
+            if !b2_same_folder_on(one, other, true) { wrong.push(other); }
+        }
+        assert!(wrong.is_empty(), "the same folder taken for another: {wrong:?}");
+        for other in [r"C:\Users\x\.cys\claude-2", r"C:\Other\x\.cys\claude", r"D:\Users\x\.cys\claude", r"C:\Users\x\.cys", ""] {
+            assert!(!b2_same_folder_on(one, other, true), "CONTROL: another folder: {other}");
+        }
+        assert!(b2_same_folder_on("/Users/x/.cys/claude", "/Users/x/.cys/claude/", false), "CONTROL: a slash at the end");
+        for (a, b) in [("/Users/x/.cys/claude", "/Users/x/.cys/Claude"), ("/Users/x/a\\b", "/Users/x/a/b"), ("/Users/x/x/../claude", "/Users/x/claude")] {
+            assert!(!b2_same_folder_on(a, b, false), "CONTROL: elsewhere as before: {a} {b}");
+        }
+    }
+}
+
+/// A5816 gap 2 (a): the witness of a registered transcript `<folder>/projects/<component>/<id>.jsonl` - the folder and the
+/// session id read off the path, and when it was seen. Row j: `cwd` = the top Claude's working folder read from its process,
+/// kept only when its component is that project folder's name. Never any transcript text. A path of another shape gives none.
+pub(crate) fn launch_witness_of(transcript: &std::path::Path, cwd: Option<&str>, observed_at: f64) -> Option<Value> {
+    let sid = transcript.file_stem()?.to_str()?;
+    let project = transcript.parent()?;
+    let projects = project.parent()?;
+    let folder = projects.parent()?;
+    let ok = transcript.is_absolute()
+        && transcript.extension().is_some_and(|e| e == "jsonl")
+        && projects.file_name().is_some_and(|n| n == "projects")
+        && crate::usage::is_plausible_session_id(sid);
+    let mut w = json!({"folder": folder.to_string_lossy(), "session_id": sid, "observed_at": observed_at});
+    if let Some(c) = cwd.filter(|c| project.file_name().and_then(|n| n.to_str()) == Some(cys::claude_project_component(c).as_str())) {
+        w["cwd"] = json!(c);
+    }
+    ok.then_some(w)
+}
+
+/// A5816 gap 2 (c): the time (ms) of a copy's last record - the last line of its last 256 KiB that parses as JSON with an
+/// RFC 3339 `timestamp`; Ok(None) = no timed record there. Only the time leaves this function. A dataless (cloud) file is
+/// not opened: an error, as an unreadable one.
+pub(crate) fn b2_last_record_ms(copy: &std::path::Path) -> std::io::Result<Option<i64>> {
+    b2_last_ms(copy, 256 * 1024, |_| true)
+}
+
+/// UPDATE4-2: when Claude itself answered last in this conversation (its last 4 MiB). What was said TO the seat does not count, nor does a
+/// note the program wrote in Claude's place. No answer yet (a seat cleared a minute ago): when the conversation began.
+fn b2_last_answer_ms(copy: &std::path::Path) -> std::io::Result<Option<i64>> {
+    use std::io::BufRead;
+    if let Some(t) = b2_last_ms(copy, 4 * 1024 * 1024, |v| v["type"] == "assistant" && v["message"]["model"] != "<synthetic>")? {
+        return Ok(Some(t));
+    }
+    let head = std::io::Read::take(std::fs::File::open(copy)?, 1024 * 1024);
+    Ok(std::io::BufReader::new(head).lines().map_while(Result::ok).find_map(|l| record_ms(&serde_json::from_str(&l).ok()?)))
+}
+
+fn record_ms(v: &Value) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(v["timestamp"].as_str()?).ok().map(|t| t.timestamp_millis())
+}
+
+fn b2_last_ms(copy: &std::path::Path, tail: u64, counts: impl Fn(&Value) -> bool) -> std::io::Result<Option<i64>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let m = std::fs::metadata(copy)?;
+    #[cfg(target_os = "macos")]
+    {
+        if std::os::macos::fs::MetadataExt::st_flags(&m) & 0x4000_0000 != 0 {
+            return Err(std::io::Error::other("dataless file, not opened"));
+        }
+    }
+    let mut f = std::fs::File::open(copy)?;
+    f.seek(SeekFrom::Start(m.len().saturating_sub(tail)))?;
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf)?;
+    let records = String::from_utf8_lossy(&buf);
+    let found = records.lines().rev().filter_map(|l| serde_json::from_str::<Value>(l).ok()).filter(|v| counts(v)).find_map(|v| record_ms(&v));
+    Ok(found)
+}
+
+/// A5816 gap 2 (c): two or more copies and every folder read - the copy whose last record is newest is followed (never a
+/// file time); an unreadable copy holds the seat, with a note naming it. A tie or a copy without a timed record decides
+/// nothing here (today's rule, b2_decide).
+fn b2_newest_copy(sid: &str, cwd: &str, w: &B2Witness) -> Option<(B2Decision, String)> {
+    if w.found.len() < 2 || !w.unknown.is_empty() {
+        return None;
+    }
+    let comp = cys::claude_project_component(cwd);
+    let leaf = |f: &String| std::path::Path::new(f).join("projects").join(&comp).join(format!("{sid}.jsonl"));
+    let times: Vec<_> = w.found.iter().map(|f| b2_last_record_ms(&leaf(f))).collect();
+    let bad: Vec<&str> = w.found.iter().zip(&times).filter(|(_, t)| t.is_err()).map(|(f, _)| f.as_str()).collect();
+    if !bad.is_empty() {
+        return Some((B2Decision::Hold, format!("copy unreadable in {}", bad.join(", "))));
+    }
+    let t: Vec<i64> = times.into_iter().map(|t| t.ok().flatten()).collect::<Option<_>>()?;
+    let max = *t.iter().max()?;
+    let mut at = t.iter().enumerate().filter(|(_, x)| **x == max).map(|(i, _)| i);
+    match (at.next(), at.next()) {
+        (Some(i), None) => Some((B2Decision::Follow(w.found[i].clone()), String::new())),
+        _ => None,
+    }
+}
+
+/// A4578 S1 B2 decision for one record. Exactly one folder holds the file: the record follows it when no folder is unknown,
+/// and (ADD2 C1) also when that folder is the record's own or the lane folder - the conversation is there, and an unreadable
+/// folder could not start the seat anyway. Otherwise a record that differs from the lane folder is HELD (no file, two copies,
+/// or the one file only in a third folder while a folder is unknown); a record on the lane folder with no file anywhere starts
+/// FRESH there (one visible line, never "resumed"); a record on the lane folder with two copies or an unknown folder keeps it.
+pub(crate) fn b2_decide(record: &str, lane_folder: &str, witness: &B2Witness) -> B2Decision {
+    if let [f] = witness.found.as_slice() {
+        if witness.unknown.is_empty() || b2_same_folder(f, record) || b2_same_folder(f, lane_folder) {
+            return B2Decision::Follow(f.clone());
+        }
+    }
+    if !b2_same_folder(record, lane_folder) {
+        return B2Decision::Hold;
+    }
+    if witness.found.is_empty() && witness.unknown.is_empty() {
+        return B2Decision::Fresh;
+    }
+    B2Decision::Keep
+}
+
+const B2_BACKUP: &str = "topology.json.pre-a4578";
+const B2_DONE: &str = "a4578-b2.done";
+
+fn b2_is_claude(e: &Value) -> bool {
+    e["agent"].as_str() == Some("claude") || e["agent_bin"].as_str() == Some("claude")
+}
+
+/// A4578 S1-R1 R1/R2/H1: what this daemon holds for its life (login folder unknown), set by the boot step: the held records
+/// persist_topology carries, the held roles with their recorded folders, the lane folder, and the roles already noticed.
+#[derive(Debug, Default)]
+pub(crate) struct B2Held {
+    pub entries: Vec<Value>,
+    pub roles: std::collections::BTreeMap<String, Vec<String>>,
+    pub lane: String,
+    pub alerted: std::collections::BTreeSet<String>,
+    /// D3: the name Daemon::new's tombstone reader set a malformed topology.json aside under (taken by the boot step).
+    pub corrupt_aside: Option<String>,
+    /// A5834 u2: a held role's own text when the pre-update check listed it (its file and the one command), else b2_held_text.
+    pub texts: std::collections::BTreeMap<String, String>,
+}
+
+/// The held records persist_topology carries (head S1-R2 final, B2 second half): one whose role has a live entry only while
+/// topology.json.pre-a4578 does not exist - its write failed, so the record is its only copy.
+pub(crate) fn b2_carried(held: &[Value], live: &[Value], backup: bool) -> Vec<Value> {
+    held.iter().filter(|h| !backup || !live.iter().any(|l| l["role"] == h["role"])).cloned().collect()
+}
+
+/// The one text of a held seat: the feed notice, the create refusal and `cys status` say the same.
+pub(crate) fn b2_held_text(role: &str, folders: &[String], lane: &str) -> String {
+    format!(
+        "{role}: hold - login folder unknown (recorded {}; lane folder {lane}); not started. Start it on the folder you \
+         choose: cys launch-agent --role {role} --agent claude --resolve-hold --config-dir <folder>",
+        folders.join(", ")
+    )
+}
+
+/// A4578 S1-R1 R1 (ADD1 X1): a create of a held role is refused unless the call resolves the hold.
+pub(crate) fn b2_held_refusal(daemon: &Arc<Daemon>, role: &str) -> Option<String> {
+    let h = daemon.b2_held.lock().unwrap_or_else(|e| e.into_inner());
+    h.roles.get(role).map(|f| h.texts.get(role).cloned().unwrap_or_else(|| b2_held_text(role, f, &h.lane)))
+}
+
+/// A4578 S1-R1 R1: a create that resolved the hold started the role on the owner's folder - no longer held (the marker keeps it).
+pub(crate) fn b2_release_role(daemon: &Arc<Daemon>, role: &str) {
+    let mut h = daemon.b2_held.lock().unwrap_or_else(|e| e.into_inner());
+    h.roles.remove(role);
+    h.texts.remove(role);
+    h.entries.retain(|e| e["role"].as_str() != Some(role));
+}
+
+/// A4578 S1-R1 H1: org.status `held_seats`, each with the notice text.
+pub(crate) fn b2_held_seats(daemon: &Arc<Daemon>) -> Vec<Value> {
+    let h = daemon.b2_held.lock().unwrap_or_else(|e| e.into_inner());
+    let text = |r: &String, f: &[String]| h.texts.get(r).cloned().unwrap_or_else(|| b2_held_text(r, f, &h.lane));
+    h.roles.iter().map(|(r, f)| json!({"role": r, "folders": f, "text": text(r, f)})).collect()
+}
+
+/// A4578 S1 1d: the cold migration of topology.json, before the daemon serves anything. Each claude record is decided by ITS
+/// OWN session id and saved cwd; the 0.15.5 bytes are backed up once; the result is written atomically and the marker last (a
+/// crash reruns to the same result). S1-R1 R5: the marker limits HOLDS, not the witness (a later boot still follows a unique
+/// witness, nothing is newly held); a record with a session id and no folder is decided on the daemon default. H3: no session
+/// id = the lane folder, a fresh start. A moved record keeps its ORIGINAL old value and the provenance. R7: the marker lists
+/// the decisions. Returns the entries after the decisions.
+pub(crate) fn b2_migrate_topology_in(
+    state_dir: &std::path::Path,
+    lane_folder: &str,
+    daemon_default: &str,
+    config_folders: &[&std::path::Path],
+    listing_unknown: &[String],
+) -> std::io::Result<Vec<Value>> {
+    b2_migrate_listed_in(state_dir, lane_folder, daemon_default, config_folders, listing_unknown, &[])
+}
+
+/// UPDATE4-2 (CEO A6172): of several records of one role a restore takes the seat that answered last (cys.rs one_record_per_role and its twin in
+/// phoenix). `answered_at` (seconds) is noted here, once the record names the folder its conversation lies in, and only for a role with more than
+/// one record. No time = no conversation, or not readable; a time of an earlier start never stands in for it.
+fn note_last_answers(doc: &mut Value) -> bool {
+    let Some(rows) = doc.get_mut("entries").and_then(|v| v.as_array_mut()) else { return false };
+    let roles: Vec<Value> = rows.iter().map(|e| e["role"].clone()).collect();
+    let mut changed = false;
+    for e in rows {
+        let twins = roles.iter().filter(|r| **r == e["role"]).count() > 1;
+        let file = (twins && b2_is_claude(e)).then(|| cys::saved_conversation_file(e)).flatten().map(|(.., file)| file);
+        let at = file.and_then(|f| {
+            b2_last_answer_ms(&f).map_err(|err| eprintln!("[cysd] UPDATE4 {}: conversation {} not readable: {err}", e["role"], e["session_id"])).ok()?
+        });
+        let (at, was) = (at.map(|ms| json!(ms as f64 / 1000.0)), e.get("answered_at").cloned());
+        if at == was {
+            continue;
+        }
+        let Some(m) = e.as_object_mut() else { continue };
+        changed = true;
+        match at {
+            Some(t) => m.insert("answered_at".into(), t),
+            None => m.remove("answered_at"),
+        };
+    }
+    changed
+}
+
+/// A5834 u2: the boot step with the seats the pre-update check listed (`cys restore-check --record`, run by `cys drain`).
+pub(crate) fn b2_migrate_listed_in(
+    state_dir: &std::path::Path,
+    lane_folder: &str,
+    daemon_default: &str,
+    config_folders: &[&std::path::Path],
+    listing_unknown: &[String],
+    listed: &[Value],
+) -> std::io::Result<Vec<Value>> {
+    let bad = |e: serde_json::Error| std::io::Error::new(std::io::ErrorKind::InvalidData, e);
+    let text = match std::fs::read_to_string(state_dir.join("topology.json")) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut doc: Value = serde_json::from_str(&text).map_err(bad)?;
+    if !state_dir.join(B2_BACKUP).exists() {
+        write_json_atomic(state_dir, B2_BACKUP, &text)?;
+    }
+    let done = state_dir.join(B2_DONE).exists();
+    let (mut changed, mut rows) = (false, Vec::new());
+    for e in doc.get_mut("entries").and_then(|v| v.as_array_mut()).into_iter().flatten() {
+        if !b2_is_claude(e) {
+            continue;
+        }
+        let held = e["unknown_kept"].as_bool() == Some(true);
+        // A5816 gap 2: the seat's own witness (folder + session id its top Claude registered); a null pin takes its session
+        let ws = e["launch_witness"]["session_id"].as_str().filter(|s| crate::usage::is_plausible_session_id(s)).map(String::from);
+        let pin = e["session_id"].as_str().unwrap_or("").to_string();
+        let took = pin.trim().is_empty() && ws.is_some();
+        let sid = if took { ws.clone().unwrap_or_default() } else { pin };
+        let wit = e["launch_witness"]["folder"].as_str().filter(|_| ws.as_deref() == Some(sid.as_str())).map(String::from);
+        // row j: the conversation lies in the project of the top Claude's working folder (the record's cwd keeps its meaning)
+        let cwd = wit.as_ref().and(e["launch_witness"]["cwd"].as_str()).or(e["cwd"].as_str()).unwrap_or("").to_string();
+        // A5834 u2: a seat the check listed whose pin is still the listed one (and whose resume is not its file) is held -
+        //   whatever B2 decides, also on a later boot while the record keeps the row - until the owner starts it.
+        let pin_now = e["session_id"].as_str().filter(|s| !s.trim().is_empty());
+        let listed_row = listed.iter().find(|l| l["role"] == e["role"]).cloned().or_else(|| e.get("update_listed").cloned()).filter(|l| {
+            l["pin"].as_str() == pin_now && std::path::Path::new(l["file"].as_str().unwrap_or("")).file_stem() != Some(std::ffi::OsStr::new(&sid))
+        });
+        let own = e["claude_config_dir"].as_str().filter(|s| !s.trim().is_empty()).map(String::from);
+        // R5: a record with a session id and no folder is decided as if its folder were the daemon default
+        let Some(record) = own.clone().or_else(|| (!sid.trim().is_empty()).then(|| daemon_default.to_string())) else {
+            continue;
+        };
+        let no_session = sid.trim().is_empty() && (!done || held) && !b2_same_folder(&record, lane_folder);
+        let (role, session) = (e["role"].clone(), if no_session { Value::Null } else if took { json!(sid) } else { e["session_id"].clone() });
+        // R4: the record's own folder first (its name wins for one file under two names); a listing error = unknown
+        let mut folders: Vec<&std::path::Path> = vec![std::path::Path::new(record.as_str())];
+        for f in config_folders.iter().copied().chain([std::path::Path::new(lane_folder)]).chain(wit.as_deref().map(std::path::Path::new)) {
+            if !folders.iter().any(|g| b2_same_folder(&g.to_string_lossy(), &f.to_string_lossy())) {
+                folders.push(f);
+            }
+        }
+        let mut w = b2_transcript_folders(&sid, &cwd, &folders);
+        w.unknown.extend(listing_unknown.iter().cloned());
+        let mut note = String::new();
+        let pick = if let Some(f) = wit.as_ref().filter(|f| w.found.iter().any(|x| b2_same_folder(x, f))) {
+            B2Decision::Follow(f.clone()) // the pin's file where the seat's own top Claude really runs wins
+        } else if let Some((d, n)) = b2_newest_copy(&sid, &cwd, &w) {
+            note = n;
+            d
+        } else {
+            b2_decide(&record, lane_folder, &w)
+        };
+        if note.is_empty() && w.found.len() > 1 {
+            note = format!("copies in {}", w.found.join(", "));
+        }
+        let Some(m) = e.as_object_mut() else { continue };
+        let before = m.clone();
+        if took {
+            m.insert("session_id".into(), Value::String(sid.clone()));
+        }
+        let (decision, moved_to) = if listed_row.is_some() { ("update-listed", None) } else { match (no_session, pick) {
+            (true, _) => ("keep", None), // H3: no conversation to lose, so not held; its folder stays
+            (_, B2Decision::Follow(f)) if own.is_none() || !b2_same_folder(&f, &record) => ("follow", Some((f, "b2-transcript"))),
+            (_, B2Decision::Follow(_)) => ("follow", None),
+            (_, B2Decision::Hold) => ("hold", None),
+            (_, B2Decision::Keep) => ("keep", None),
+            (_, B2Decision::Fresh) => ("fresh", None),
+        } };
+        m.remove("update_listed"); // set again below while the seat stays listed
+        if decision != "hold" {
+            m.remove("unknown_kept");
+            m.remove("b2_hold_note");
+        } else if !done || held {
+            m.insert("unknown_kept".into(), Value::Bool(true)); // R5: the marker limits holds - no new hold on a later boot
+            if !note.is_empty() {
+                m.insert("b2_hold_note".into(), Value::String(note)); // A5816: the copies, or the unreadable one
+            }
+        }
+        if let Some(l) = listed_row {
+            m.insert("unknown_kept".into(), Value::Bool(true)); // A5834 u2: held whatever B2 decided, never moved
+            m.insert("update_listed".into(), l);
+        }
+        if let Some((folder, provenance)) = moved_to {
+            m.entry("b2_old_claude_config_dir").or_insert_with(|| own.clone().map(Value::String).unwrap_or(Value::Null));
+            m.insert("b2_provenance".into(), Value::String(provenance.into()));
+            m.insert("claude_config_dir".into(), Value::String(folder));
+        }
+        let moved = *m != before;
+        changed |= moved;
+        if !done || moved {
+            // R7 (D8): the first boot lists every Claude record decided; a later boot only a record it changed
+            let new = m.get("claude_config_dir").cloned().unwrap_or(Value::Null);
+            let old = own.map(Value::String).unwrap_or(Value::Null);
+            rows.push(json!({"role": role, "session_id": session, "old_folder": old, "new_folder": new, "decision": decision}));
+        }
+    }
+    changed |= note_last_answers(&mut doc);
+    if changed {
+        write_json_atomic(state_dir, "topology.json", &serde_json::to_string_pretty(&doc).map_err(bad)?)?;
+    }
+    // R7: the marker (written last) holds the list; a later boot replaces the rows of the records it changed (role + session id)
+    let list = if !done {
+        Some(rows)
+    } else if rows.is_empty() {
+        None
+    } else if let Some(old) = std::fs::read_to_string(state_dir.join(B2_DONE)).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()) {
+        let mut all = old["decisions"].as_array().cloned().unwrap_or_default();
+        for n in rows {
+            match all.iter_mut().find(|o| o["role"] == n["role"] && o["session_id"] == n["session_id"]) {
+                Some(o) => *o = n,
+                None => all.push(n),
+            }
+        }
+        Some(all)
+    } else {
+        eprintln!("[cysd] A4578 marker unreadable; its list is not updated this boot");
+        None
+    };
+    if let Some(list) = list {
+        write_json_atomic(state_dir, B2_DONE, &serde_json::to_string_pretty(&json!({"a4578_b2": 1, "decisions": list})).map_err(bad)?)?;
+    }
+    Ok(doc["entries"].as_array().cloned().unwrap_or_default())
+}
+
+/// The 3-argument form of the reviewed RED tests: the daemon default is the lane folder, no listing errors.
+#[cfg(test)]
+pub(crate) fn b2_migrate_topology(state_dir: &std::path::Path, lane_folder: &str, config_folders: &[&std::path::Path]) -> std::io::Result<Vec<Value>> {
+    b2_migrate_topology_in(state_dir, lane_folder, lane_folder, config_folders, &[])
+}
+
+/// A4578 S1 1d: the lane folder = the seat spec's claude folder (agents.json, disk first, then the embedded copy),
+/// expanded in this daemon's env; the daemon default when the spec names none.
+pub(crate) fn b2_lane_folder() -> String {
+    let (disk, embed) = load_adapter_defs();
+    let spec = disk["claude"]["env"]["CLAUDE_CONFIG_DIR"]
+        .as_str()
+        .or_else(|| embed["claude"]["env"]["CLAUDE_CONFIG_DIR"].as_str())
+        .map(String::from);
+    match spec {
+        Some(s) => {
+            let home = cys::home_dir().to_string_lossy().into_owned();
+            cys::expand_env_template(&s, &|k: &str| std::env::var(k).ok(), &home)
+        }
+        None => cys::resolve_claude_config_dir(),
+    }
+}
+
+/// A4578 S1-R1 R4: the boot list - the lane folder, the daemon default, every `~/.cys/claude*` folder, `~/.claude` and every
+/// `account_dir` in depts.json (a record's own folder is added per record) - and the listing errors, each of which makes a
+/// decision unknown. A missing ~/.cys or registry lists nothing (no lanes is no error).
+pub(crate) fn b2_boot_folders(
+    home: &std::path::Path,
+    registry: &std::path::Path,
+    lane: &str,
+    daemon_default: &str,
+) -> (Vec<std::path::PathBuf>, Vec<String>) {
+    let mut owned = vec![std::path::PathBuf::from(lane), std::path::PathBuf::from(daemon_default)];
+    let mut unknown: Vec<String> = Vec::new();
+    let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+    let cys_dir = home.join(".cys");
+    match std::fs::read_dir(&cys_dir) {
+        Ok(rd) => {
+            let mut v = Vec::new();
+            for d in rd {
+                match d.map(|d| d.path()) {
+                    Ok(p) if !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("claude")) => {}
+                    Ok(p) => match std::fs::metadata(&p) {
+                        Ok(m) if m.is_dir() => v.push(p),
+                        Err(e) if !gone(&e) => unknown.push(format!("{}: {e}", p.display())),
+                        _ => {} // a file, or a dangling link: no folder
+                    },
+                    Err(e) => unknown.push(format!("{}: {e}", cys_dir.display())),
+                }
+            }
+            v.sort();
+            owned.extend(v);
+        }
+        Err(e) if !gone(&e) => unknown.push(format!("{}: {e}", cys_dir.display())),
+        Err(_) => {}
+    }
+    owned.push(home.join(".claude"));
+    // A5816 gap 1: every ~/.claude-<digits> folder (a seat an old lane line moved to its own login folder)
+    match std::fs::read_dir(home) {
+        Ok(rd) => {
+            let mut v = Vec::new();
+            for d in rd {
+                let p = match d {
+                    Ok(d) => d.path(),
+                    Err(e) => {
+                        unknown.push(format!("{}: {e}", home.display()));
+                        continue;
+                    }
+                };
+                let digits = p.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix(".claude-"));
+                if !digits.is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())) {
+                    continue;
+                }
+                match std::fs::metadata(&p) {
+                    Ok(m) if m.is_dir() => v.push(p),
+                    Err(e) if !gone(&e) => unknown.push(format!("{}: {e}", p.display())),
+                    _ => {}
+                }
+            }
+            v.sort();
+            owned.extend(v);
+        }
+        Err(e) if !gone(&e) => unknown.push(format!("{}: {e}", home.display())),
+        Err(_) => {}
+    }
+    match std::fs::read_to_string(registry).map(|t| serde_json::from_str::<Value>(cys::strip_utf8_bom(&t))) {
+        Ok(Ok(v)) => owned.extend(
+            v["depts"].as_object().into_iter().flat_map(|m| m.values()).filter_map(|d| d["account_dir"].as_str())
+                .filter(|s| !s.trim().is_empty()).map(std::path::PathBuf::from),
+        ),
+        Ok(Err(e)) => unknown.push(format!("{}: {e}", registry.display())),
+        Err(e) if !gone(&e) => unknown.push(format!("{}: {e}", registry.display())),
+        Err(_) => {}
+    }
+    let mut folders: Vec<std::path::PathBuf> = Vec::new();
+    for p in owned {
+        if !folders.iter().any(|f| b2_same_folder(&f.to_string_lossy(), &p.to_string_lossy())) {
+            folders.push(p);
+        }
+    }
+    (folders, unknown)
+}
+
+/// A5816 words file: why row `i` of the seat book may not put its seat's record right; None = it may. `on` = the rows that still stand.
+fn own_words_refusal(entries: &[Value], rows: &[Value], on: &[bool], i: usize, folders: &[&std::path::Path]) -> Option<String> {
+    let key = |v: &Value, k: &str| v[k].as_str().unwrap_or("").to_string();
+    let (row, role) = (&rows[i], key(&rows[i], "role"));
+    if rows.iter().filter(|r| key(r, "role") == role).count() != 1 {
+        return Some("two rows name this role".into());
+    }
+    let recs: Vec<&Value> = entries.iter().filter(|e| b2_is_claude(e) && key(e, "role") == role).collect();
+    let [rec] = recs.as_slice() else { return Some(format!("{} records of this role", recs.len())) };
+    if !rec["launch_witness"].is_null() {
+        return Some("the record has a witness of its own".into());
+    }
+    let (sid, folder, cwd) = (key(row, "session_id"), key(row, "folder"), key(row, "cwd"));
+    if !folders.iter().any(|f| b2_same_folder(&f.to_string_lossy(), &folder)) {
+        return Some("its login folder is not one of this lane".into());
+    }
+    let leaf = |f: &str, cwd: &str, sid: &str| std::path::Path::new(f).join("projects").join(cys::claude_project_component(cwd)).join(format!("{sid}.jsonl"));
+    let file = leaf(&folder, &cwd, &sid);
+    if !crate::usage::is_plausible_session_id(&sid) || !file.is_file() {
+        return Some("its conversation file is not there".into());
+    }
+    if rows.iter().filter(|r| key(r, "session_id") == sid).count() != 1 {
+        return Some("two rows claim this conversation".into());
+    }
+    let stands = |k: &str, v: &str| rows.iter().zip(on).any(|(r, on)| *on && key(r, k) == v);
+    // a conversation in another seat's record is free only when that seat's own row moves it elsewhere
+    let has = |e: &&Value| key(e, "role") != role && cys::restore_resume_target(e).0.as_deref() == Some(sid.as_str());
+    if let Some(other) = entries.iter().filter(has).map(|e| key(e, "role")).find(|r| !stands("role", r)) {
+        return Some(format!("it is the conversation in the record of {other}"));
+    }
+    let old = key(rec, "session_id");
+    if old.is_empty() || old == sid || stands("session_id", &old) {
+        return None; // nothing to compare: no conversation, the same one, or one that belongs to another row
+    }
+    let (old_cwd, own) = (key(rec, "cwd"), key(rec, "claude_config_dir"));
+    let mut all = folders.to_vec();
+    all.push(std::path::Path::new(&own));
+    let w = b2_transcript_folders(&old, &old_cwd, &all);
+    let times: std::io::Result<Vec<_>> = w.found.iter().map(|f| b2_last_record_ms(&leaf(f, &old_cwd, &old))).collect();
+    match (times, b2_last_record_ms(&file)) {
+        (Ok(t), Ok(new)) if w.unknown.is_empty() => (!t.is_empty() && new <= t.into_iter().max().flatten()).then(|| "not newer than the conversation in the record".into()),
+        _ => Some("the two conversations could not be compared".into()),
+    }
+}
+
+/// A5816 words file (head 712, 12-20): a seat that 0.15.5 started has no witness, so the first start of 0.15.6 would follow a wrong record.
+/// A row of the seat book that passes own_words_refusal becomes that witness, once; everything after it is the usual way. The records of
+/// before stay in `topology.json.pre-own-words`, what was done per row in `own-words.done`; the file is set aside, never deleted.
+fn own_words_step(dir: &std::path::Path, path: &std::path::Path, folders: &[&std::path::Path]) -> std::io::Result<()> {
+    let bad = |e: serde_json::Error| std::io::Error::new(std::io::ErrorKind::InvalidData, e);
+    let book: Value = serde_json::from_slice(&std::fs::read(path)?).map_err(bad)?;
+    let rows = book["rows"].as_array().cloned().unwrap_or_default();
+    let text = std::fs::read_to_string(dir.join("topology.json"))?;
+    let mut doc: Value = serde_json::from_str(&text).map_err(bad)?;
+    let mut entries = doc["entries"].as_array().cloned().unwrap_or_default();
+    let mut why: Vec<Option<String>> = vec![None; rows.len()];
+    loop {
+        let on: Vec<bool> = why.iter().map(Option::is_none).collect();
+        let Some((i, no)) = (0..rows.len()).filter(|i| on[*i]).find_map(|i| Some((i, own_words_refusal(&entries, &rows, &on, i, folders)?))) else { break };
+        why[i] = Some(no);
+    }
+    let mut said = Vec::new();
+    for (row, no) in rows.iter().zip(&why) {
+        let role = row["role"].as_str().unwrap_or("-");
+        let e = entries.iter_mut().find(|e| no.is_none() && b2_is_claude(e) && e["role"] == role);
+        let Some(e) = e else {
+            said.push(format!("{role}: the record stays, {}", no.as_deref().unwrap_or("no record")));
+            continue;
+        };
+        let args: Vec<String> = row["args"].as_array().into_iter().flatten().map(|a| a.as_str().unwrap_or("").to_string()).collect();
+        let argv: Vec<String> = std::iter::once("claude".to_string()).chain(args.iter().cloned()).collect();
+        let mut w = json!({"folder": row["folder"], "session_id": row["session_id"], "cwd": row["cwd"], "observed_at": now_epoch()});
+        let plain = cys::claude_launch::own_profile_words(&argv).as_ref() == Some(&args);
+        if plain {
+            w["args"] = json!(args);
+        }
+        let words = if plain || args.is_empty() { "" } else { ", without its own words: one of them is not allowed" };
+        said.push(format!("{role}: {} -> {}{words}", e["session_id"].as_str().unwrap_or("none"), row["session_id"].as_str().unwrap_or("")));
+        (e["session_id"], e["launch_witness"]) = (row["session_id"].clone(), w);
+    }
+    if why.iter().any(Option::is_none) {
+        if !dir.join("topology.json.pre-own-words").exists() {
+            write_json_atomic(dir, "topology.json.pre-own-words", &text)?;
+        }
+        doc["entries"] = json!(entries);
+        write_json_atomic(dir, "topology.json", &serde_json::to_string_pretty(&doc).map_err(bad)?)?;
+    }
+    said.iter().for_each(|l| eprintln!("[cysd] A5816 seat book, {l}"));
+    write_json_atomic(dir, "own-words.done", &(said.join("\n") + "\n"))?;
+    std::fs::rename(path, path.with_extension(format!("json.used-{}", now_epoch() as u64)))
+}
+
+/// A4578 S1-R1 R2: the boot step - the migration up to 3 times (100 ms apart). Still failing: the records stay as they were
+/// and for this daemon life (X5a) with the marker only the records already flagged, without it every Claude record off the
+/// lane folder, are held; (X5b) an unreadable topology.json is set aside as `topology.json.unreadable-<epoch>` before anything
+/// writes over it (D3: a malformed one was set aside by Daemon::new as `.corrupt-<ts>`; the notice names either). The holds
+/// live in MEMORY (persist_topology carries them); a role is held only if no decided record of it is left, of any agent (H5,
+/// as phoenix's _decided); the feed gets one notice per held role once per daemon life (H1), after a failed migration one for
+/// all.
+pub(crate) fn b2_boot_with(daemon: &Arc<Daemon>, lane: &str, folders: &[&std::path::Path], listing_unknown: &[String]) {
+    let (dir, default) = (crate::state::state_dir(&daemon.socket_path), cys::resolve_claude_config_dir());
+    let book = cys::lane::own_words_path_in(&crate::delivery::pack_state_dir(), &daemon.socket_path);
+    if book.exists() {
+        if let Err(e) = own_words_step(&dir, &book, folders) {
+            eprintln!("[cysd] A5816 the seat book {} was not read through, the next start tries again: {e}", book.display());
+        }
+    }
+    // A5834 u2: the seats `cys drain` listed before the update - read once, then set aside (kept as .used-<time>, never deleted)
+    let list_path = cys::lane::update_listed_path_in(&crate::delivery::pack_state_dir(), &daemon.socket_path);
+    let listed = std::fs::read_to_string(&list_path).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok());
+    let listed = listed.and_then(|v| v["seats"].as_array().cloned()).unwrap_or_default();
+    let mut result = b2_migrate_listed_in(&dir, lane, &default, folders, listing_unknown, &listed);
+    for _ in 1..3 {
+        if result.is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        result = b2_migrate_listed_in(&dir, lane, &default, folders, listing_unknown, &listed);
+    }
+    if result.is_ok() && list_path.exists() {
+        let aside = list_path.with_extension(format!("json.used-{}", now_epoch() as u64));
+        if let Err(e) = std::fs::rename(&list_path, &aside) {
+            eprintln!("[cysd] A5834 the list {} was not set aside: {e}", list_path.display());
+        }
+    }
+    // ADD2 C2: the set-aside file is named in the notice. D3: Daemon::new's tombstone reader already set a malformed
+    //   topology.json aside - the step then found no file, which is a failure too, not a fresh install.
+    let mut aside = daemon.b2_held.lock().unwrap_or_else(|e| e.into_inner()).corrupt_aside.take();
+    let failed = match (&result, &aside) {
+        (Err(e), _) => Some(format!("failed 3 times ({e})")),
+        (Ok(_), Some(_)) => Some("found topology.json malformed".to_string()),
+        (Ok(_), None) => None,
+    };
+    let mut entries = result.unwrap_or_default();
+    if let Some(err) = &failed {
+        eprintln!("[cysd] A4578 seat folder check {err} (records unchanged; Claude seats off the lane folder held)");
+        let (done, topo) = (dir.join(B2_DONE).exists(), dir.join("topology.json"));
+        match std::fs::read_to_string(&topo).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()) {
+            Some(doc) => entries = doc["entries"].as_array().cloned().unwrap_or_default(),
+            None if topo.exists() => {
+                let name = format!("topology.json.unreadable-{}", now_epoch() as u64);
+                match std::fs::rename(&topo, dir.join(&name)) {
+                    Ok(()) => aside = Some(name),
+                    Err(e) => eprintln!("[cysd] A4578 could not set aside {}: {e}", topo.display()),
+                }
+            }
+            None => {}
+        }
+        for e in entries.iter_mut().filter(|e| b2_is_claude(e)) {
+            let rec = e["claude_config_dir"].as_str().unwrap_or(default.as_str()).to_string();
+            let hold = if done { e["unknown_kept"] == json!(true) } else { !b2_same_folder(&rec, lane) };
+            if let (true, Some(m)) = (hold, e.as_object_mut()) {
+                m.insert("unknown_kept".into(), Value::Bool(true)); // memory only: the disk stays as it was
+            }
+        }
+    }
+    let held: Vec<Value> = entries.iter().filter(|e| e["unknown_kept"] == json!(true)).cloned().collect();
+    let decided: std::collections::BTreeSet<&str> =
+        entries.iter().filter(|e| e["unknown_kept"] != json!(true)).filter_map(|e| e["role"].as_str()).collect();
+    let mut roles: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    let mut texts: std::collections::BTreeMap<String, String> = Default::default();
+    for e in &held {
+        match e["role"].as_str() {
+            Some(r) if !decided.contains(r) => {
+                if e["update_listed"].is_object() {
+                    texts.insert(r.to_string(), cys::update_listed_line_stored(&e["update_listed"], &daemon.socket_path));
+                }
+                let rec = e["claude_config_dir"].as_str().unwrap_or("-");
+                let shown = e["b2_hold_note"].as_str().map_or(rec.to_string(), |n| format!("{rec}; {n}"));
+                roles.entry(r.to_string()).or_default().push(shown)
+            }
+            _ => {}
+        }
+    }
+    let mut notices: Vec<(String, String)> = Vec::new();
+    {
+        let mut h = daemon.b2_held.lock().unwrap_or_else(|e| e.into_inner());
+        h.entries = held;
+        h.lane = lane.to_string();
+        h.roles = roles.clone();
+        h.texts = texts.clone();
+        if let Some(err) = &failed {
+            if h.alerted.insert("*".to_string()) {
+                // ADD2 C2: with no held role the notice says so, and it names a set-aside file
+                let names = roles.keys().cloned().collect::<Vec<_>>().join(", ");
+                let (title, held_text) = if names.is_empty() {
+                    ("Seat folder check failed - no seat held", "No seat is held.".to_string())
+                } else {
+                    ("Seat folder check failed - Claude seats held", format!("For this daemon life these Claude seats are held: \
+                      {names}. Start one on the folder you choose: cys launch-agent --role <role> --agent claude --resolve-hold \
+                      --config-dir <folder>"))
+                };
+                let set_aside = aside.as_deref().map(|n| format!(" The unreadable topology.json was set aside as {n}.")).unwrap_or_default();
+                notices.push((title.to_string(), format!("The seat folder check {err}. {held_text}{set_aside}")));
+            }
+        } else {
+            for (r, f) in &roles {
+                if h.alerted.insert(r.clone()) {
+                    notices.push((format!("Seat held: {r}"), texts.get(r).cloned().unwrap_or_else(|| b2_held_text(r, f, lane))));
+                }
+            }
+        }
+    }
+    for (title, body) in notices {
+        daemon.push_feed_notification("warn", &title, &body, None);
+    }
+}
+
+/// A4578 S1 boot step (main.rs, right after Daemon::new, before the listener): the boot list, then the boot step.
+pub(crate) fn b2_boot_migration(daemon: &Arc<Daemon>) {
+    let lane = b2_lane_folder();
+    let (owned, unknown) = b2_boot_folders(&cys::home_dir(), &cys::lane::registry_path(), &lane, &cys::resolve_claude_config_dir());
+    let folders: Vec<&std::path::Path> = owned.iter().map(std::path::PathBuf::as_path).collect();
+    b2_boot_with(daemon, &lane, &folders, &unknown);
+}
+
+/// A4578 A5 ruling 5 B1: one lane of the copy (lane-intent.json) against depts.json.
+pub(crate) struct LaneFacts<'a> {
+    pub name: &'a str,
+    pub copy_row: &'a Value,
+    pub in_registry: bool,
+    pub socket_answers: bool,
+    pub tombstone: bool,
+    pub old_removal_record: bool,
+    pub generation: u64,
+    pub owner_delete_generation: Option<u64>,
+}
+#[derive(Debug, PartialEq)]
+pub(crate) enum LaneVerdict {
+    Keep,
+    PutBack(Value),
+    Hold { notice: Option<String> },
+    Deleted,
+}
+/// Only an owner delete of this generation deletes; a missing lane that answers is put back whole; a dead missing lane,
+/// or a row with the removal mark of an older version, is a visible hold, said once.
+pub(crate) fn lane_put_back_decision(f: &LaneFacts, noticed: &mut std::collections::HashSet<String>) -> LaneVerdict {
+    if f.owner_delete_generation == Some(f.generation) {
+        return LaneVerdict::Deleted;
+    }
+    if f.in_registry && !f.tombstone && !f.old_removal_record {
+        return LaneVerdict::Keep;
+    }
+    if !f.in_registry && f.socket_answers {
+        return LaneVerdict::PutBack(f.copy_row.clone());
+    }
+    let what = if f.in_registry { "has the removal mark of an older version" } else { "is not in the list any more" };
+    LaneVerdict::Hold { notice: noticed.insert(f.name.to_string()).then(|| format!("department {} {what}: start or delete?", f.name)) }
+}
+/// The stop's timeline in whole seconds: [`run_forced_stop`] itself on a fake clock, each pane's first Ctrl-C and its kill.
+/// `exits_after` = seconds from its Ctrl-C to its exit. The login folder plays no part (one stop for all).
+#[cfg(test)]
+pub(crate) fn forced_stop_timeline(folders: &[&str], exits_after: &[Option<u64>]) -> Vec<(u64, usize, StopStep)> {
+    struct Clock<'a>(u64, &'a [Option<u64>], Vec<(u64, usize, StopStep)>);
+    impl StopOps for Clock<'_> {
+        fn now_ms(&self) -> u64 {
+            self.0
+        }
+        fn ctrl_c(&mut self, i: usize) {
+            if !self.2.iter().any(|(_, p, _)| *p == i) {
+                self.2.push((self.0 / 1_000, i, StopStep::CtrlC));
+            }
+        }
+        fn alive(&mut self) -> Vec<bool> {
+            let at = |i: usize| self.2.iter().find(|(_, p, _)| *p == i).map_or(0, |(t, _, _)| t * 1_000);
+            (0..self.1.len()).map(|i| self.1[i].is_none_or(|e| self.0 < at(i) + e * 1_000)).collect()
+        }
+        fn kill(&mut self, i: usize) {
+            self.2.push((self.0 / 1_000, i, StopStep::Kill));
+        }
+        fn pause(&mut self, ms: u64) {
+            self.0 += ms;
+        }
+    }
+    let mut clock = Clock(0, exits_after, Vec::new());
+    run_forced_stop(folders.len(), &mut clock);
+    clock.2
+}
+
+#[cfg(test)]
+pub(crate) fn a4094_fixture_tick(daemon: &Arc<Daemon>) {
+    deliver_queued(daemon, &mut Default::default(), &mut Default::default(), &mut Default::default());
 }

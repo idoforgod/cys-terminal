@@ -29,6 +29,9 @@ Cases (ROUTING-CONTRACT.md classes NOW / DAILY / LEDGER):
       assignment with no start is a row, never NOW by code.
   P14 S4 from status (live round only; off in a replay, and said so).
   P15 the thresholds are data: a 20-minute deaf threshold in the data file raises 10 minutes earlier.
+  S8  (A4578) a role is graded from the live seat's own session (status: registered_session_id + usage.session_file),
+      never from a merge of its sessions: (a) dead + live session of one role, (b) two lanes in one cwd folder, (c) the live
+      file under no glob, (d) a self-closed seat, (e) no usable key = UNKNOWN, never STOPPED.
 """
 import datetime as dt
 import hashlib
@@ -378,7 +381,9 @@ def fix1_x3():
     L = Lane()
     try:
         x_idle(L)
-        x_status(L, [{"role": "overseer", "surface_ref": "surface:8", "agent_alive": False, "exited": True}])
+        # S8: the idle worker whose row goes up is a live seat in the status (a seat missing from a status has closed)
+        x_status(L, [{"role": "overseer", "surface_ref": "surface:8", "agent_alive": False, "exited": True},
+                     s8_own(L, "master", "surface:1"), s8_own(L, "worker", "surface:2")])
         rc, out = x_tick(L, "10:10")
         q = L.queue()
         check("X3 (codex M2) nothing is queued to the overseer seat while its STOPPED episode is open",
@@ -544,6 +549,7 @@ def fix1_x7():
             L.rec("worker", {"type": "user", "timestamp": isoz(T(result_at)),
                              "message": {"content": [{"type": "tool_result", "tool_use_id": "long", "content": "completed normally"}]}})
             L.end("worker", T(result_at) + 1)
+        x_status(L, [s8_own(L, "master", "surface:1"), s8_own(L, "worker", "surface:2")])  # S8: a live round grades from status
     L = Lane()
     try:
         tool(L, 2400000, "10:30")
@@ -1105,6 +1111,7 @@ def b19_t2_recovery():
         L.active("master", T("09:00"), T("11:00"), step=300)
         L.active("worker-2", T("09:00"), T("09:30"))
         L.text("worker-2", T("09:31"), "Let me look at the next file.")
+        x_status(L, [{"role": "overseer", "surface_ref": "surface:8", "agent_alive": True, "exited": False}])
         for hm in ("10:10", "10:20", "10:30"):
             L.run("round", now=T(hm))
         op = L.fin("open", grade="STOPPED", seat="overseer")
@@ -1164,36 +1171,39 @@ def b19_s3_alignment():
 def b19_s6_model_guard():
     # RULING-S1-SUPERVISOR-03 BAR 2: the twin reads the overseer seat's model each live round - the newest assistant record's
     # message.model in its transcript (usage.session_file; `cys status --json` has no model field) - and raises ONE Up line
-    # "overseer not on Haiku: <model>" when it differs; no transcript / no model = UNKNOWN, one row, not an alarm.
+    # "overseer not on Haiku: <model>" when it differs; no transcript / no model = UNKNOWN, one row, not an alarm. The same for a
+    # CSO seat (absolute rule 9, A6175), whose line goes to the department head; a worker's model is nobody's finding.
     def lane_with(model, session=True):
         L = Lane()
         x_normal(L)
-        sf = os.path.join(L.root, "overseer-session.jsonl")
-        if session:
-            with open(sf, "w") as fh:
+        sf = {r: os.path.join(L.root, r + "-session.jsonl") for r in ("overseer", "cso-2", "worker")}
+        for path in sf.values() if session else ():
+            with open(path, "w") as fh:
                 fh.write(json.dumps({"type": "user", "message": {"role": "user", "content": "x"}}) + "\n")
                 if model:
                     for m in ("claude-haiku-5-5", "<synthetic>", model):
                         fh.write(json.dumps({"type": "assistant", "message": {"model": m, "content": []}}) + "\n")
-        x_status(L, [{"role": "overseer", "surface_ref": "surface:9", "agent_alive": True, "exited": False,
-                      "usage": {"session_file": sf if session else None}}])
+        x_status(L, [{"role": r, "surface_ref": "surface:%d" % n, "agent_alive": True, "exited": False,
+                      "usage": {"session_file": sf[r] if session else None}} for n, r in enumerate(sf, 9)])
         return L
 
     def up_lines(L):
-        return [q for q in L.queue() if q.get("socket") == L.base_sock and "not on Haiku" in q.get("line", "")]
+        return [(q.get("socket") == L.base_sock, q["line"]) for q in L.queue() if "not on Haiku" in q.get("line", "")]
     L = lane_with("claude-opus-5-5")
     try:
         x_tick(L, "10:10")
         x_tick(L, "10:20")
         ups = up_lines(L)
-        check("S6 guard: an overseer on another model raises ONE Up line to the head office, not again next round",
-              len(ups) == 1 and "overseer not on Haiku: claude-opus-5-5" in ups[0]["line"], (ups, L.queue()[-3:]))
+        check("S6 guard: an overseer on another model raises ONE Up line to the head office, a CSO ONE to the department head, "
+              "not again next round; a worker none",
+              len(ups) == 2 and all(any(up == base and "%s not on Haiku: claude-opus-5-5" % r in line for up, line in ups)
+                                    for r, base in (("overseer", True), ("cso-2", False))), (ups, L.queue()[-3:]))
     finally:
         L.close()
     L = lane_with("claude-haiku-5-5")
     try:
         x_tick(L, "10:10")
-        check("S6 guard control: an overseer on Haiku raises nothing (a <synthetic> record is not a model)",
+        check("S6 guard control: an overseer and a CSO on Haiku raise nothing (a <synthetic> record is not a model)",
               not up_lines(L) and not [x for x in L.fin("row") if x.get("check") == "M0"], (L.queue(), L.fin("row")))
     finally:
         L.close()
@@ -1204,7 +1214,8 @@ def b19_s6_model_guard():
             x_tick(L, "10:20")
             m0 = [x for x in L.fin("row") if x.get("check") == "M0"]
             check("S6 guard: %s = the model is UNKNOWN - one row, not an alarm" % name,
-                  len(m0) == 1 and "UNKNOWN" in m0[0].get("detail", "") and not up_lines(L)
+                  [x.get("seat") for x in m0] == ["overseer", "cso-2"] and all(
+                      "the %s seat's model is UNKNOWN" % x["seat"] in x.get("detail", "") for x in m0) and not up_lines(L)
                   and not [q for q in L.queue() if q.get("class") == "NOW" and "overseer" in q.get("line", "")], (m0, L.queue()))
         finally:
             L.close()
@@ -1907,6 +1918,562 @@ def p7_fix1_m1_part_scope():
         L.close()
 
 
+# ---------- S8 (A4578 addendum-2 section S8, head ruling 4 point 8): the twin grades the live seat's own session ----------
+def s8_lane(shared=None):
+    """A lane whose globs also cover a shared projects folder (two lanes, one cwd) when given, and an UNGLOBBED config
+    folder <root>/claude/projects/-p, which the glob "claude-*" never matches."""
+    def tweak(cfg):
+        if shared:
+            cfg["transcript_globs"].append(os.path.join(shared, "*"))
+    L = Lane(tweak=tweak)
+    L.hidden = os.path.join(L.root, "claude", "projects", "-p")
+    os.makedirs(L.hidden)
+    return L
+
+
+def s8_rec(path, obj):
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(obj, ensure_ascii=False) + "\n")
+
+
+def s8_tool(L, path, sid, role, t, cmd, result=True):
+    """one Bash call of session sid (transcript path): its record and event, and with result=True its result 1 s later"""
+    L.n += 1
+    s8_rec(path, {"type": "assistant", "timestamp": isoz(t), "sessionId": sid, "message": {"role": "assistant", "content": [
+        {"type": "tool_use", "id": "tu%d" % L.n, "name": "Bash", "input": {"command": cmd}}]}})
+    for tt in ((t, t + 1) if result else (t,)):
+        L.db.execute("INSERT INTO events(session_id, role, agent, event_type, tool_name, ts) VALUES (?,?,?,?,?,?)",
+                     (sid, role, "claude", "POST_TOOL", "Bash", tt))
+    L.db.commit()
+    if result:
+        s8_rec(path, {"type": "user", "timestamp": isoz(t + 1), "sessionId": sid, "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "tu%d" % L.n, "content": "ok"}]}})
+
+
+def s8_work(L, path, sid, role, t0, t1, end=True):
+    """a session at work from t0 to t1, one call every 5 min; end=True closes its turn 30 s after t1"""
+    t = t0
+    while t <= t1:
+        s8_tool(L, path, sid, role, t, "ls")
+        t += 300
+    if end:
+        s8_rec(path, {"type": "system", "subtype": "turn_duration", "timestamp": isoz(t1 + 30), "sessionId": sid})
+
+
+def s8_seat(role, ref, sid, path, source="transcript"):
+    """a live row of `cys status --json` (cysd org.status): the session id the seat's own SessionStart hook registered and
+    the file its usage reads (source "statusline" / "transcript"; a guess is "transcript:heuristic")"""
+    return {"role": role, "surface_ref": ref, "agent": "claude", "agent_alive": True, "exited": False,
+            "registered_session_id": sid, "usage": {"source": source, "session_file": path}}
+
+
+def s8_own(L, role, ref):
+    """the live status row of a fixture seat (session sid-<role>, its file in the globbed folder)"""
+    return s8_seat(role, ref, L.sid(role), os.path.join(L.trdir, L.sid(role) + ".jsonl"))
+
+
+def s8_cited(L, f):
+    """the text of a finding's file: the transcript path:line it cites"""
+    p = os.path.join(L.pack, f.get("file") or "")
+    return open(p, encoding="utf-8").read() if os.path.isfile(p) else ""
+
+
+def s8_head(L):
+    L.active("master", T("09:00"), T("10:30"), step=300, turns=True)
+    return s8_seat("master", "surface:1", "sid-master", os.path.join(L.trdir, "sid-master.jsonl"))
+
+
+def s8_session_pick():
+    # (a) two sessions of one role: a dead one with an open turn (surface 88, a duplicate seat that closed itself) and the
+    #     live one with a closed turn (surface 86) -> graded from the live one, not STOPPED (dept-7 F0020 shape)
+    L = s8_lane()
+    try:
+        head = s8_head(L)
+        live, dead = os.path.join(L.trdir, "s86.jsonl"), os.path.join(L.trdir, "s88.jsonl")
+        s8_work(L, live, "s86", "worker-2", T("09:00"), T("09:40"))
+        s8_work(L, dead, "s88", "worker-2", T("09:00"), T("10:00"), end=False)
+        s8_tool(L, dead, "s88", "worker-2", T("10:05"), "cys close-surface surface:88", result=False)
+        x_status(L, [head, s8_seat("worker-2", "surface:86", "s86", live)])
+        x_tick(L, "10:30")
+        op = L.fin("open", seat="worker-2")
+        check("S8a two sessions of one role: graded from the live surface's own session, not STOPPED from the dead one",
+              not [o for o in op if o.get("grade") == "STOPPED"], [(o.get("check"), s8_cited(L, o)[-300:]) for o in op])
+        check("S8a no finding or row cites the dead session's file",
+              not [o for o in L.fin("open") if "s88.jsonl" in s8_cited(L, o)]
+              and not [r for r in L.fin("row") if "s88.jsonl" in json.dumps(r)], (L.fin("open"), L.fin("row")))
+    finally:
+        L.close()
+
+    # (b) two lanes whose seats share one cwd and one project-folder name (dept-7 F0022 shape). Lane A's head ran session
+    #     a1 in the shared folder (cut off after a tool result), then a2 in an unglobbed folder (turn ended); lane B's head
+    #     stalls for real in b1 in the same shared folder. Each lane is graded from its own file: A not STOPPED, B STOPPED
+    shared = tempfile.mkdtemp(prefix="overseer-s8-shared-")
+    cwd = os.path.join(shared, "-shared-cwd")
+    os.makedirs(cwd)
+    A, B = s8_lane(shared), s8_lane(shared)
+    try:
+        a1, a2, b1 = os.path.join(cwd, "a1.jsonl"), os.path.join(A.hidden, "a2.jsonl"), os.path.join(cwd, "b1.jsonl")
+        s8_work(A, a1, "a1", "master", T("09:25"), T("09:45"), end=False)
+        s8_tool(A, a1, "a1", "master", T("09:47:09"), "ls")             # its last record: the result at 09:47:10, no reply
+        s8_work(A, a2, "a2", "master", T("09:50"), T("10:40"), end=False)
+        s8_tool(A, a2, "a2", "master", T("10:43:26"), "ls")             # last event 10:43:27
+        s8_rec(a2, {"type": "system", "subtype": "turn_duration", "timestamp": isoz(T("10:43:48")), "sessionId": "a2"})
+        x_status(A, [s8_seat("master", "surface:73", "a2", a2)])
+        s8_work(B, b1, "b1", "master", T("09:00"), T("10:35"), end=False)
+        s8_tool(B, b1, "b1", "master", T("10:40"), "cargo test", result=False)
+        x_status(B, [s8_seat("master", "surface:5", "b1", b1)])
+        A.run("round", "--queue-file", A.qf, now=T("11:00:25"))
+        B.run("round", "--queue-file", B.qf, now=T("11:00:25"))
+        opa, opb = A.fin("open", grade="STOPPED"), B.fin("open", grade="STOPPED")
+        check("S8b lane A's head is graded from its own live file (turn ended), not STOPPED from its older session a1",
+              not opa, [(o.get("check"), s8_cited(A, o)[-300:]) for o in opa])
+        check("S8b control: lane B's real stall is STOPPED S2, citing its own file b1 only",
+              len(opb) == 1 and opb[0].get("check") == "S2" and "b1.jsonl" in s8_cited(B, opb[0])
+              and "a1.jsonl" not in s8_cited(B, opb[0]) and "a2.jsonl" not in s8_cited(B, opb[0]),
+              [(o.get("check"), s8_cited(B, o)[-300:]) for o in B.fin("open")])
+        check("S8b no finding of lane A cites lane B's file", not [o for o in A.fin("open") if "b1.jsonl" in s8_cited(A, o)],
+              A.fin("open"))
+    finally:
+        A.close()
+        B.close()
+        shutil.rmtree(shared, ignore_errors=True)
+
+    # (c) the live file is under a folder no glob matches: found through usage.session_file - its real
+    #     stall is STOPPED, citing it
+    L = s8_lane()
+    try:
+        head = s8_head(L)
+        c1 = os.path.join(L.hidden, "c1.jsonl")
+        s8_work(L, c1, "c1", "worker-3", T("09:00"), T("10:00"), end=False)
+        s8_tool(L, c1, "c1", "worker-3", T("10:05"), "cargo test", result=False)
+        x_status(L, [head, s8_seat("worker-3", "surface:3", "c1", c1)])
+        x_tick(L, "10:30")
+        op = L.fin("open", grade="STOPPED", seat="worker-3")
+        check("S8c a real stall in a live file under no glob is found through usage.session_file: STOPPED S2 citing it",
+              len(op) == 1 and op[0].get("check") == "S2" and "c1.jsonl" in s8_cited(L, op[0]), (op, L.fin("open")))
+    finally:
+        L.close()
+
+    # (d) a seat that closed itself (cys close-surface removes its surface: no status row) is not graded STOPPED
+    #     (dept-7 F0021: the right file, a wrong grade)
+    L = s8_lane()
+    try:
+        head = s8_head(L)
+        e2 = os.path.join(L.trdir, "e2.jsonl")
+        s8_work(L, e2, "e2", "worker-2", T("09:00"), T("10:00"), end=False)
+        s8_tool(L, e2, "e2", "worker-2", T("10:05"), "cys close-surface surface:89", result=False)
+        x_status(L, [head])
+        x_tick(L, "10:30")
+        op = L.fin("open", grade="STOPPED", seat="worker-2")
+        check("S8d a self-closed seat (no surface in status) is not graded STOPPED",
+              not op, [(o.get("check"), s8_cited(L, o)[-300:]) for o in op])
+    finally:
+        L.close()
+    L = Lane()
+    try:   # (d) also for S1: an item waits for a seat that has closed -> no STOPPED, one S1? row says so
+        head = s8_head(L)
+        L.active("worker", T("09:00"), T("09:30"))
+        x_pending(L, "worker", "09:40")
+        x_status(L, [head])
+        x_tick(L, "10:30")
+        op = L.fin("open", grade="STOPPED", seat="worker")
+        r1 = [r for r in L.fin("row") if r.get("seat") == "worker" and r.get("check") == "S1?"]
+        check("S8d an item waiting for a closed seat: not STOPPED S1, one S1? row", not op and len(r1) == 1
+              and "closed seat" in str(r1[0].get("detail")), (op, L.fin("row")))
+    finally:
+        L.close()
+    L = Lane()
+    try:   # F1 = head H1: the HEAD is never closed - a crash or a restart that did not bring it back leaves its queue waiting
+        #     and the whole lane standing. Status readable, other seats there, head absent, one old item: S1 STOPPED as
+        #     before, sent by the head-office route
+        L.active("master", T("09:00"), T("09:20"))
+        L.end("master", T("09:20:30"))
+        L.active("worker-2", T("09:00"), T("10:30"))
+        x_pending(L, "master", "09:30")
+        x_status(L, [s8_own(L, "worker-2", "surface:2")])
+        x_tick(L, "10:30")
+        op = L.fin("open", grade="STOPPED", seat="master")
+        check("S8 F1 head H1: head absent from a readable status + an item waiting 60 min = STOPPED S1",
+              len(op) == 1 and op[0].get("check") == "S1", (op, L.fin("row")))
+        now = L.queue("NOW")
+        check("S8 F1 head H1: its NOW line goes by the head-office route", len(now) >= 1 and all(to_office(L, q) for q in now), now)
+    finally:
+        L.close()
+
+    # (e) the order's rule: a live seat whose status has no usable key for its current file is UNKNOWN, never STOPPED
+    for label, row in (("no usage.session_file", lambda p: dict(s8_seat("worker-2", "surface:2", "w2", p), usage=None)),
+                       ("a guessed binding (:heuristic)", lambda p: s8_seat("worker-2", "surface:2", "w2", p, "transcript:heuristic")),
+                       ("F2 a composed guess label", lambda p: s8_seat("worker-2", "surface:2", "w2", p, "transcript:heuristic:stale")),
+                       ("F2 no source", lambda p: s8_seat("worker-2", "surface:2", "w2", p, None)),
+                       ("a file of another session", lambda p: s8_seat("worker-2", "surface:2", "w2-new", p)),
+                       ("a file that cannot be read", lambda p: s8_seat("worker-2", "surface:2", "w2", p + ".gone")),
+                       ("its own file is missing", lambda p: s8_seat("worker-2", "surface:2", "w2", os.path.join(
+                           os.path.dirname(os.path.dirname(p)), "-gone", os.path.basename(p))))):
+        L = s8_lane()
+        try:
+            head = s8_head(L)
+            w2 = os.path.join(L.trdir, "w2.jsonl")
+            s8_work(L, w2, "w2", "worker-2", T("09:00"), T("10:00"), end=False)
+            s8_tool(L, w2, "w2", "worker-2", T("10:05"), "cargo test", result=False)
+            x_status(L, [head, row(w2)])
+            x_tick(L, "10:30")
+            op = L.fin("open", grade="STOPPED", seat="worker-2")
+            unk = [r for r in L.fin("row") if r.get("seat") == "worker-2" and "UNKNOWN" in str(r.get("detail"))]
+            check("S8e %s: not STOPPED" % label, not op, [(o.get("check"), s8_cited(L, o)[-200:]) for o in op])
+            check("S8e %s: one row says UNKNOWN and why" % label, len(unk) == 1, L.fin("row"))
+        finally:
+            L.close()
+
+    # (f) head ruling 5, replay: the role's sessions are counted from analytics.db - a live session in an unglobbed folder
+    #     counts as the second one, so the dead one is not taken for the only one (F0022 shape): UNKNOWN, never STOPPED
+    L = s8_lane()
+    try:
+        L.active("worker", T("09:00"), T("11:00"), step=300, turns=True)
+        a1, a2 = os.path.join(L.trdir, "a1.jsonl"), os.path.join(L.hidden, "a2.jsonl")
+        s8_work(L, a1, "a1", "master", T("09:25"), T("09:45"), end=False)
+        s8_tool(L, a1, "a1", "master", T("09:47:09"), "ls")
+        s8_work(L, a2, "a2", "master", T("09:50"), T("10:40"), end=False)
+        s8_tool(L, a2, "a2", "master", T("10:43:26"), "ls")
+        s8_rec(a2, {"type": "system", "subtype": "turn_duration", "timestamp": isoz(T("10:43:48")), "sessionId": "a2"})
+        L.replay(T("10:50"), T("11:00:25"))
+        op = L.fin("open", grade="STOPPED")
+        unk = [r for r in L.fin("row") if r.get("seat") == "master" and r.get("check") == "S2?"]
+        check("S8f replay: the head's two analytics sessions (one in an unglobbed folder) -> not STOPPED",
+              not op, [(o.get("check"), s8_cited(L, o)[-200:]) for o in op])
+        check("S8f replay: one S2? row says UNKNOWN, 2 sessions", len(unk) == 1 and "2 sessions" in str(unk[0].get("detail")),
+              L.fin("row"))
+    finally:
+        L.close()
+
+    # (g) head ruling 5, live round: an empty or unreadable status is UNKNOWN, also with ONE session (that moment is when
+    #     the old false STOPPED came)
+    for label, content in (("empty", json.dumps({"surfaces": []})), ("unreadable", "not json")):
+        L = s8_lane()
+        try:
+            s8_head(L)
+            w2 = os.path.join(L.trdir, "w2.jsonl")
+            s8_work(L, w2, "w2", "worker-2", T("09:00"), T("10:00"), end=False)
+            s8_tool(L, w2, "w2", "worker-2", T("10:05"), "cargo test", result=False)
+            with open(L.status, "w") as fh:
+                fh.write(content)
+            x_tick(L, "10:30")
+            op = L.fin("open", grade="STOPPED", seat="worker-2")
+            unk = [r for r in L.fin("row") if r.get("seat") == "worker-2" and r.get("check") == "S2?"]
+            check("S8g live round, %s status, one session: not STOPPED" % label, not op, op)
+            check("S8g live round, %s status: one S2? row says why" % label,
+                  len(unk) == 1 and ("status %s" % label) in str(unk[0].get("detail")), L.fin("row"))
+        finally:
+            L.close()
+
+    # (h) head ruling 5: the same seat UNKNOWN in 3 live rounds in a row = one note in that round's ledger line, not
+    #     repeated in round 4, and never a message
+    L = s8_lane()
+    try:
+        L.active("master", T("09:00"), T("11:00"), step=300, turns=True)
+        w2 = os.path.join(L.trdir, "w2.jsonl")
+        s8_work(L, w2, "w2", "worker-2", T("09:00"), T("10:00"), end=False)
+        s8_tool(L, w2, "w2", "worker-2", T("10:05"), "cargo test", result=False)
+        x_status(L, [])
+        for hm in ("10:30", "10:40", "10:50", "11:00"):
+            x_tick(L, hm)
+        tw = [x for x in L.ledger() if x.get("by") == "twin"]
+        notes = [(i, b.get("seat")) for i, x in enumerate(tw) for b in x.get("blind", [])]
+        check("S8h UNKNOWN in 3 live rounds in a row: one note per seat in round 3's ledger line, none in round 4",
+              len(tw) == 4 and all("worker-2" in (x.get("unknown") or []) for x in tw)
+              and notes == [(2, "master"), (2, "worker-2")], [(x.get("unknown"), x.get("blind")) for x in tw])
+        check("S8h the note is never a message", not [c for c in L.sends() if "blind" in json.dumps(c)]
+              and not [q for q in L.queue() if "blind" in json.dumps(q)], L.sends())
+    finally:
+        L.close()
+    s8_round1_fixes()
+    s8_final_fixes()
+
+
+def s8_stall(L, path, sid, role):
+    """a session at work 09:00-10:00 whose turn stays open on a foreground call at 10:05 that never returns"""
+    s8_work(L, path, sid, role, T("09:00"), T("10:00"), end=False)
+    s8_tool(L, path, sid, role, T("10:05"), "cargo test", result=False)
+
+
+def s8_round1_fixes():
+    """S8 code review round 1 (head ruling fec8ab50025d78ea): F2-F8, each RED on e51a6d5c (F1: S8d head H1, F2: S8e)"""
+    # F3 (codex M3): the counted checks read exactly the v0.15.5 input. A status-named file the globs do not list is read
+    #     into the grading view only (no L1 count from it); a readable unglobbed copy of a session never displaces the
+    #     globbed file the counted checks read (its L1 count stays)
+    L = s8_lane()
+    try:
+        head = s8_head(L)
+        w2, w3, w3c = (os.path.join(L.hidden, "w2.jsonl"), os.path.join(L.trdir, "w3.jsonl"),
+                       os.path.join(L.hidden, "w3.jsonl"))
+        s8_work(L, w2, "w2", "worker-2", T("09:30"), T("10:20"))
+        s8_tool(L, w2, "w2", "worker-2", T("10:27"), "ls /x 2>/dev/null | head -3")
+        s8_work(L, w3, "w3", "worker-3", T("09:30"), T("10:20"))
+        s8_tool(L, w3, "w3", "worker-3", T("10:27"), "ls /x 2>/dev/null | head -3")
+        s8_rec(w3c, {"type": "system", "subtype": "turn_duration", "timestamp": isoz(T("10:28")), "sessionId": "w3"})
+        x_status(L, [head, s8_seat("worker-2", "surface:2", "w2", w2), s8_seat("worker-3", "surface:3", "w3", w3c)])
+        rc, out = x_tick(L, "10:30")
+        c2, c3 = L.fin("count", check="L1", seat="worker-2"), L.fin("count", check="L1", seat="worker-3")
+        check("S8 F3 a file only the status names adds nothing to the counted checks (no L1 count)", rc == 0 and not c2, (rc, c2))
+        check("S8 F3 an unglobbed copy does not displace the globbed file of the counted checks (its L1 counts)",
+              len(c3) == 1 and c3[0].get("n") == 1, c3)
+    finally:
+        L.close()
+
+    # F4 (codex M4): a provisional I2? (no usable key at 10:30) never blocks the verified I2 of the same idle interval (10:40)
+    L = s8_lane()
+    try:
+        head = s8_head(L)
+        L.active("worker", T("09:00"), T("09:45"))
+        L.text("worker", T("09:45:30"), "I will inspect another file.")
+        L.end("worker", T("09:45:40"))
+        x_status(L, [head, dict(s8_own(L, "worker", "surface:2"), usage=None)])
+        x_tick(L, "10:30")
+        x_status(L, [head, s8_own(L, "worker", "surface:2")])
+        x_tick(L, "10:40")
+        rows = [(r.get("check"), r.get("t", "")[11:16]) for r in L.fin("row") if r.get("seat") == "worker"]
+        check("S8 F4 I2? at 10:30 (no usable key), then the verified I2 of the same idle interval at 10:40",
+              rows == [("I2?", "10:30"), ("I2", "10:40")], rows)
+    finally:
+        L.close()
+
+    # F5 (codex M5, gemini M1): replay - no session of the role in (t - lookback, t] is UNKNOWN, never the merged records
+    #     (gemini's case: the dead a1 has an open turn from 09:00, the live a2 in an unglobbed folder ended its turn 09:05)
+    L = s8_lane()
+    try:
+        a1, a2 = os.path.join(L.trdir, "a1.jsonl"), os.path.join(L.hidden, "a2.jsonl")
+        s8_tool(L, a1, "a1", "master", T("08:50"), "ls")
+        s8_tool(L, a1, "a1", "master", T("09:00"), "ls")
+        s8_tool(L, a2, "a2", "master", T("09:05"), "ls")
+        s8_rec(a2, {"type": "system", "subtype": "turn_duration", "timestamp": isoz(T("09:05:10")), "sessionId": "a2"})
+        L.replay(T("09:15"), T("15:15"))
+        op = L.fin("open", grade="STOPPED", seat="master")
+        check("S8 F5 replay: no session in the read window (15:10) -> not STOPPED from the merged records",
+              not op, [(o.get("check"), o.get("t"), s8_cited(L, o)[-160:]) for o in op])
+    finally:
+        L.close()
+    #     membership by (role, session): x1 works as worker-a 09:00-09:30 and stops mid-turn; at 11:00 its id is seen again
+    #     as worker-b. Before 11:00 worker-b has no session; worker-a's stall is its own
+    L = s8_lane()
+    try:
+        x1 = os.path.join(L.trdir, "x1.jsonl")
+        s8_work(L, x1, "x1", "worker-a", T("09:00"), T("09:25"), end=False)
+        s8_tool(L, x1, "x1", "worker-a", T("09:30"), "ls")
+        s8_tool(L, x1, "x1", "worker-b", T("11:00"), "ls")
+        L.replay(T("09:30"), T("11:10"))
+        ob = [o for o in L.fin("open", grade="STOPPED") if o.get("seat") == "worker-b"]
+        oa = [o for o in L.fin("open", grade="STOPPED") if o.get("seat") == "worker-a"]
+        check("S8 F5 membership by (role, session): no STOPPED for worker-b from the time its id belonged to worker-a",
+              not ob, [(o.get("check"), o.get("t")) for o in ob])
+        check("S8 F5 membership control: worker-a's own stall is STOPPED S2", len(oa) == 1 and oa[0].get("check") == "S2", oa)
+    finally:
+        L.close()
+
+    # F6 (codex M6, gemini M2): a malformed status never stops the round. Surfaces of a wrong type = the status is
+    #     unreadable; a bad row = UNKNOWN for that seat (or no known seat), while the others are graded: worker-2's real
+    #     stall is still STOPPED
+    for label, bad in (("surfaces of a wrong type", None),
+                       ("a list registered_session_id", lambda p: s8_seat("worker-3", "surface:3", ["w3"], os.path.join(
+                           os.path.dirname(p), "['w3'].jsonl"))),
+                       ("a NUL in usage.session_file", lambda p: s8_seat("worker-3", "surface:3", "w3", p[:-6] + "\0/w3.jsonl")),
+                       ("a list role", lambda p: s8_seat(["worker-3"], "surface:3", "w3", p))):
+        L = s8_lane()
+        try:
+            head = s8_head(L)
+            w2, w3 = os.path.join(L.trdir, "w2.jsonl"), os.path.join(L.trdir, "w3.jsonl")
+            s8_stall(L, w2, "w2", "worker-2")
+            s8_stall(L, w3, "w3", "worker-3")
+            if bad is None:
+                with open(L.status, "w") as fh:
+                    json.dump({"surfaces": 123}, fh)
+            else:
+                x_status(L, [head, s8_seat("worker-2", "surface:2", "w2", w2), bad(w3)])
+            rc, out = x_tick(L, "10:30")
+            tw = [x for x in L.ledger() if x.get("by") == "twin"]
+            op = {o.get("seat"): o.get("check") for o in L.fin("open", grade="STOPPED")}
+            want = {} if bad is None else {"worker-2": "S2"}
+            check("S8 F6 %s: the round completes (rc 0, one twin line with rc 0)" % label,
+                  rc == 0 and len(tw) == 1 and tw[0].get("rc") == 0, (rc, out[-300:], tw))
+            check("S8 F6 %s: worker-3 is not STOPPED; the well-formed worker-2 is graded as before" % label,
+                  {k: v for k, v in op.items() if k in ("worker-2", "worker-3")} == want, op)
+        finally:
+            L.close()
+
+    # F7 (gemini m1): a status-named file under a cloud-managed root is never opened - UNKNOWN, not a grade from it
+    L = s8_lane()
+    try:
+        home = os.path.join(L.root, "home")
+        os.makedirs(os.path.join(home, "Desktop", "proj"))
+        head = s8_head(L)
+        w2 = os.path.join(home, "Desktop", "proj", "w2.jsonl")
+        s8_stall(L, w2, "w2", "worker-2")
+        x_status(L, [head, s8_seat("worker-2", "surface:2", "w2", w2)])
+        rc, out = L.run("round", "--queue-file", L.qf, now=T("10:30"), extra={"HOME": home})
+        op = L.fin("open", grade="STOPPED", seat="worker-2")
+        tw = [x for x in L.ledger() if x.get("by") == "twin"]
+        check("S8 F7 a status-named file under a cloud-managed root: not STOPPED from it, the seat is UNKNOWN in the ledger",
+              rc == 0 and not op and len(tw) == 1 and "worker-2" in (tw[0].get("unknown") or []), (rc, op, tw))
+    finally:
+        L.close()
+
+    # F8 (codex m1, gemini m3): the 3-round note counts live rounds only (mode live, rc 0) - a replay line and a failed
+    #     round between the 2nd and the 3rd do not break the streak
+    L = s8_lane()
+    try:
+        L.active("master", T("09:00"), T("11:00"), step=300, turns=True)
+        s8_stall(L, os.path.join(L.trdir, "w2.jsonl"), "w2", "worker-2")
+        x_status(L, [])
+        x_tick(L, "10:30")
+        x_tick(L, "10:40")
+        with open(os.path.join(L.ov, "ledger.jsonl"), "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"v": 1, "t": iso(T("10:41")), "by": "twin", "r": 3, "mode": "replay", "seats": 1, "rc": 0}) + "\n")
+            fh.write(json.dumps({"v": 1, "t": iso(T("10:42")), "by": "twin", "r": 4, "mode": "live", "rc": 1,
+                                 "failed": "test: a failed round", "secs": None}) + "\n")
+        x_tick(L, "10:50")
+        last = [x for x in L.ledger() if x.get("by") == "twin"][-1]
+        check("S8 F8 a replay line and a failed round between: the 3rd live UNKNOWN round still carries the note",
+              last.get("mode") == "live" and "worker-2" in [b.get("seat") for b in last.get("blind", [])], last)
+    finally:
+        L.close()
+
+
+def s8_final_fixes():
+    """S8 code review round 2 (head final ruling 2632775212e5f66c): codex F5 and F6, each RED on f42287c5"""
+    # F5 (codex r2): replay after a role handoff - session x1 is worker-a's at 09:20 (turn ended 09:20:01) and worker-b's
+    #     from 10:05 (a foreground call that never returns). At 10:30 the one session of each role also has events under
+    #     the other role in the read window: both roles UNKNOWN (an S2? row), none STOPPED
+    L = s8_lane()
+    try:
+        x1 = os.path.join(L.trdir, "x1.jsonl")
+        s8_tool(L, x1, "x1", "worker-a", T("09:20"), "ls")
+        s8_rec(x1, {"type": "system", "subtype": "turn_duration", "timestamp": isoz(T("09:20:01")), "sessionId": "x1"})
+        s8_tool(L, x1, "x1", "worker-b", T("10:05"), "cargo test", result=False)
+        L.replay(T("10:30"), T("10:30"))
+        op = [(o.get("seat"), o.get("check")) for o in L.fin("open", grade="STOPPED")]
+        rows = {r.get("seat"): r.get("detail", "") for r in L.fin("row") if r.get("check") == "S2?"}
+        check("S8 F5 final: handoff 09:20 / 10:05, replay tick 10:30 - neither worker-a nor worker-b is STOPPED",
+              not [x for x in op if x[0] in ("worker-a", "worker-b")], op)
+        # worker-a is UNKNOWN as well; a replay shows an UNKNOWN role only as an S2? row when its records hold an open turn,
+        # and worker-a's own records end its turn at 09:20:01 - so no row for it, and no grade from worker-b's call
+        check("S8 F5 final: worker-b is UNKNOWN (S2? row naming the session shared with worker-a); no row for worker-a",
+              sorted(rows) == ["worker-b"] and "shared with worker-a" in rows["worker-b"], rows)
+    finally:
+        L.close()
+
+    # F6 (codex r2): a row is usable only with the key "role" (string or null) and exited / agent_alive true, false or
+    #     null. Strings "true" / "false" = UNKNOWN for that seat; a row without the role key = no role is called closed.
+    #     The well-formed worker-2 is graded as before (its real stall is STOPPED S2)
+    for label, bad in (("liveness as strings", lambda p: dict(s8_seat("worker-3", "surface:3", "w3", p),
+                                                              exited="true", agent_alive="false")),
+                       ("a row without the role key", lambda p: {"surface_ref": "surface:4", "agent": "claude",
+                                                                 "agent_alive": True, "exited": False})):
+        L = s8_lane()
+        try:
+            head = s8_head(L)
+            w2, w3 = os.path.join(L.trdir, "w2.jsonl"), os.path.join(L.trdir, "w3.jsonl")
+            s8_stall(L, w2, "w2", "worker-2")
+            s8_stall(L, w3, "w3", "worker-3")
+            x_status(L, [head, s8_seat("worker-2", "surface:2", "w2", w2), bad(w3)])
+            rc, out = x_tick(L, "10:30")
+            tw = [x for x in L.ledger() if x.get("by") == "twin"]
+            op = {o.get("seat"): o.get("check") for o in L.fin("open", grade="STOPPED")}
+            check("S8 F6 final %s: worker-3 is not STOPPED; the well-formed worker-2 is graded as before" % label,
+                  rc == 0 and {k: v for k, v in op.items() if k in ("worker-2", "worker-3")} == {"worker-2": "S2"}, (rc, op))
+            check("S8 F6 final %s: worker-3 is UNKNOWN in the ledger (not graded, not closed)" % label,
+                  len(tw) == 1 and "worker-3" in (tw[0].get("unknown") or []), tw)
+        finally:
+            L.close()
+
+    # 0156-OVERSEER-OLDTALK: after a restart or a change of account the checks that read a seat's messages and commands read
+    #     its OLD talk. L1 (erased output) stands here for all of them: they read the same records
+    # A: the list we ship, under a home of its own: a talk in .cys/claude (no hyphen) is read like the talks beside it
+    folders = {"worker-2": ".cys/claude", "worker-3": ".cys/claude-default-dept-1", "worker-4": ".claude", "worker-5": ".claude-7"}
+    L = Lane(tweak=lambda cfg: cfg.update(json.load(open(THRESH, encoding="utf-8"))))
+    try:
+        home = os.path.join(L.root, "home")
+        for role, folder in folders.items():
+            d = os.path.join(home, *folder.split("/"), "projects", "-p")
+            os.makedirs(d)
+            s8_tool(L, os.path.join(d, role + ".jsonl"), role, role, T("10:27"), "ls /x 2>/dev/null | head -3")
+        rc, out = x_tick(L, "10:30", extra={"HOME": home, "USERPROFILE": home})
+        n = {role: [c.get("n") for c in L.fin("count", check="L1", seat=role)] for role in folders}
+        check("OLDTALK A the shipped list finds a talk in .cys/claude, no hyphen", rc == 0 and n["worker-2"] == [1], (rc, n, out[-300:]))
+        check("OLDTALK A control: and in .cys/claude-<key>, .claude, .claude-<n>",
+              rc == 0 and all(n[role] == [1] for role in folders if role != "worker-2"), (rc, n))
+    finally:
+        L.close()
+
+    # B: one id in two folders (the seat changed its account folder, the old copy stayed): the newer written is read, and
+    #     only that one, in both orders of the folders. The old copy ends at 10:22, the talk goes on in the new one
+    for label, order in (("LAST", ("old", "new")), ("FIRST", ("new", "old"))):
+        L = Lane(tweak=lambda cfg: cfg.update(transcript_globs=[
+            cfg["transcript_globs"][0].replace("claude-*", "claude-" + x) for x in order]))
+        try:
+            old, new = (os.path.join(L.root, "claude-" + x, "projects", "-p", "w2.jsonl") for x in ("old", "new"))
+            for f in (old, new):
+                os.makedirs(os.path.dirname(f))
+            s8_tool(L, old, "w2", "worker-2", T("10:22"), "ls /x 2>/dev/null | head -3")
+            shutil.copyfile(old, new)
+            s8_tool(L, new, "w2", "worker-2", T("10:27"), "ls /y 2>/dev/null | head -3")
+            os.utime(old, (T("10:22:01"), T("10:22:01")))
+            os.utime(new, (T("10:27:01"), T("10:27:01")))
+            rc, out = x_tick(L, "10:30")
+            n = [c.get("n") for c in L.fin("count", check="L1", seat="worker-2")]
+            check("OLDTALK B one id in two folders, the newer %s in the list: the newer is read, once" % label,
+                  rc == 0 and n == [2], (rc, n, out[-300:]))
+        finally:
+            L.close()
+
+    # C: a file goes away between the listing and the look at its time: it is skipped and named, the copy that is there is
+    #     read, the round goes on - in both orders
+    for label, gone in (("FIRST", "old"), ("LAST", "new")):
+        L = Lane(tweak=lambda cfg: cfg.update(transcript_globs=[
+            cfg["transcript_globs"][0].replace("claude-*", "claude-" + x) for x in ("old", "new")]))
+        env, listdir = dict(os.environ), os.listdir
+        try:
+            there, away = (os.path.join(L.root, "claude-" + x, "projects", "-p") for x in (("new", "old") if gone == "old" else ("old", "new")))
+            for d in (there, away):
+                os.makedirs(d)
+            s8_tool(L, os.path.join(there, "w2.jsonl"), "w2", "worker-2", T("10:27"), "ls")
+            os.environ.update({"CYS_PACK_DIR": L.pack, "CYS_SOCKET": L.sock, "OVERSEER_THRESHOLDS": L.thresh})
+            os.environ.pop("OVERSEER_STATE_DIR", None)
+            m = load_twin(L.thresh)
+            os.listdir = lambda d: listdir(d) + (["w2.jsonl"] if d == away else [])
+            try:
+                rec = m.Records(T("10:20"), T("10:30"))
+                got, said = [x[2].get("cmd") for x in rec.recs.get("worker-2", []) if x[1] == "TOOL"], rec.refused
+            except OSError as e:
+                got, said = "the round broke: %r" % e, []
+            check("OLDTALK C a file gone since the listing, %s in the list: the copy that is there is read" % label, got == ["ls"], (got, said))
+            if gone == "old":
+                check("OLDTALK C the file that is gone is named in the ledger line", [x for x in said if away in x and "skipped" in x], said)
+        finally:
+            os.listdir = listdir
+            os.environ.clear()
+            os.environ.update(env)
+            L.close()
+
+    # D: a busy seat writes more than 2 MB between two rounds (3.6 MB in 10 minutes seen on 2026-12-23): its false report 3 MB
+    #     before the end of its file is still read, with the tail_bytes we ship
+    L = Lane()
+    try:
+        report = os.path.join(L.pack, "round", "_evidence", "T", "report.md")
+        os.makedirs(os.path.dirname(report))
+        with open(report, "w") as fh:
+            fh.write("real report\n")
+        os.utime(report, (T("09:00"), T("09:00")))
+        L.active("master", T("10:00"), T("10:28"))
+        L.send("worker-2", T("10:25"), "master", "[worker-2 -> head] T DONE: round/_evidence/T/report.md sha16 0123456789abcdef")
+        for _ in range(3):
+            L.rec("worker-2", {"type": "user", "timestamp": isoz(T("10:26")), "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "big", "content": "x" * (1 << 20)}]}})
+        rc, out = x_tick(L, "10:30")
+        fr = L.fin("open", grade="FALSE_REPORT", seat="worker-2")
+        check("OLDTALK D a false report 3 MB before the end of the seat's file is read and found",
+              rc == 0 and [f.get("check") for f in fr] == ["F1"], (rc, fr, out[-300:]))
+    finally:
+        L.close()
+
+
 def p7_fix1_m2_post_send_mtime():
     # P7-FIX1 M2 (codex r1): a claim that was true at send must NEVER become ALARM / F1 when the file is
     # modified after the send (even +1.0 s or +0.01 s). Only mtime <= send_t proves pre-send content.
@@ -1963,6 +2530,103 @@ def p7_fix1_m2_post_send_mtime():
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
+        L.close()
+
+
+def p7_row29_exact_scope():
+    from pathlib import Path
+
+    L = Lane()
+    try:
+        m = load_twin(L.thresh)
+        sent = T("10:05")
+        for eol in (b"\n", b"\r\n"):
+            fp = os.path.join(L.root, "span.md")
+            parts = [b"alpha" + eol, b"bravo" + eol, b"charlie" + eol, b"delta"]
+            Path(fp).write_bytes(b"".join(parts))
+            os.utime(fp, (sent - 1, sent - 1))
+
+            def digest(data):
+                return hashlib.sha256(data).hexdigest()
+
+            whole_digest = digest(b"".join(parts))
+            for scope, data in (("first line", parts[0]), ("first two lines", b"".join(parts[:2])),
+                                ("first 2 lines", b"".join(parts[:2])), ("lines 2–3", b"".join(parts[1:3])),
+                                ("lines 2-3", b"".join(parts[1:3])), ("L3-L4", b"".join(parts[2:]))):
+                value = digest(data)
+                verdict = m.claim_verdicts(f"{fp} {scope} sha256 {value}", sent)[value]
+                check(f"P7 row29 exact {scope}, EOL {eol!r}", verdict[0] == "VERIFIED" and "line" in verdict[1], verdict)
+            for scope, value in (("lines 2–3", whole_digest), ("first line", whole_digest), ("lines 3-2", whole_digest),
+                                 ("lines 2-8", whole_digest), ("first eleven lines", whole_digest),
+                                 ("lines 0-1", whole_digest), ("lines 2-", whole_digest),
+                                 ("first two lines lines 2-3", whole_digest),
+                                 ("lines 2-3", digest(b"".join(parts[:2]))), ("slice", digest(parts[0]))):
+                verdict = m.claim_verdicts(f"{fp} {scope} sha256 {value}", sent)[value]
+                check(f"P7 row29 rejects mismatched or unsupported {scope}, EOL {eol!r}",
+                      verdict[0] == "NO_VERDICT" and verdict[2] == "scope", verdict)
+            verdict = m.claim_verdicts(f"{fp} sha256 {whole_digest}", sent)[whole_digest]
+            check(f"P7 row29 whole-file control, EOL {eol!r}", verdict[0] == "VERIFIED", verdict)
+
+        other = os.path.join(L.root, "other.md")
+        Path(other).write_bytes(b"other head\nother body\n")
+        span = digest(b"bravo\r\ncharlie\r\n")
+        wrong = digest(b"other head\n")
+        both = m.claim_verdicts(f"{fp} lines 2-3 sha256 {span}, {other} first line sha256 {wrong}", sent)
+        check("P7 row29 two paths and exact spans stay bound to their own hashes",
+              all(both[token][0] == "VERIFIED" for token in (span, wrong)), both)
+        swapped = m.claim_verdicts(f"{fp} first line sha256 {wrong}, {other} lines 2-3 sha256 {span}", sent)
+        check("P7 row29 swap cannot verify either other file's span",
+              all(swapped[token][0] == "NO_VERDICT" for token in (span, wrong)), swapped)
+
+        cap = m.CLAIM_PART_CAP
+        try:
+            m.CLAIM_PART_CAP = 16
+            verdict = m.claim_verdicts(f"{fp} first two lines sha256 {whole_digest}", sent)[whole_digest]
+            check("P7 row29 oversized named span cannot fall back to whole-file match", verdict[0] == "NO_VERDICT", verdict)
+        finally:
+            m.CLAIM_PART_CAP = cap
+
+        sent_ns = int(sent) * 1_000_000_000
+        for elapsed in (0, 10_000_000, 1_000_000_000, -1_000_000_000):
+            obs = sent_ns + elapsed
+            os.utime(fp, ns=(obs, obs))
+            stats = new_stats()
+            verdict = m.check_claims(f"{fp} sha256 {digest(b'pre-edit bytes')}", sent, True, stats)
+            check(f"P7 row29 at-send decision, mtime-minus-send ns {os.stat(fp).st_mtime_ns - sent_ns}",
+                  (bool(verdict) and verdict[0][0] == "F1") if elapsed < 0 else not verdict, verdict)
+    finally:
+        L.close()
+
+
+def p7_row29_scope_binding():
+    from pathlib import Path
+
+    L = Lane()
+    try:
+        m = load_twin(L.thresh)
+        sent = T("10:05")
+        a, b, c = (Path(L.root) / f"{name}.md" for name in "abc")
+        for path, content in ((a, b"A1\nA2\nA3\n"), (b, b"B1\nB2\nB3\n"), (c, b"C1\nC2\nC3\n")):
+            path.write_bytes(content)
+            os.utime(path, (sent - 1, sent - 1))
+        span = hashlib.sha256(b"A2\nA3\n").hexdigest()
+        single = hashlib.sha256(b"A2\n").hexdigest()
+        whole = hashlib.sha256(a.read_bytes()).hexdigest()
+        for label, body, digest in (
+            ("hash before path", f"lines 2-3 sha256 {span} of {a}", span),
+            ("standalone L2", f"{a} L2 sha256 {single}", single),
+            ("standalone L0", f"{a} L0 sha256 {whole}", whole),
+            ("scope follows comma", f"{a}, lines 2-3 sha256 {span} of {b}", span),
+            ("different paths around hash", f"{a} lines 2-3 sha256 {span} of {b}", span),
+            ("three-path comma list", f"{c}, {a}, lines 2-3 sha256 {span} of {b}", span),
+        ):
+            verdict = m.claim_verdicts(body, sent)[digest]
+            check(f"P7 delta holds unsupported or ambiguous scope: {label}",
+                  verdict[0] == "NO_VERDICT" and verdict[2] == "scope", verdict)
+        body = f"{b}, {a} lines 2-3 sha256 {span}, {c} sha256 {hashlib.sha256(c.read_bytes()).hexdigest()}"
+        verdict = m.claim_verdicts(body, sent)[span]
+        check("P7 delta verifies a directly attached scope inside a comma list", verdict[0] == "VERIFIED", verdict)
+    finally:
         L.close()
 
 
@@ -2207,6 +2871,219 @@ def refl_f7_base_lane():
                   ([x.get("line", "")[:160] for x in screen], [q.get("socket") for q in L.queue()]))
         finally:
             L.close()
+
+
+def r12a_w28f7_bind_rows():
+    # INT3 R12a (0.15.6, CEO via head 712 HEAD-RULING-R12-OVERSEER-712): W-28f7 (defect bd0ef4a97d7b, finding F0019, dept-3). A hash
+    # pairs only with the path DIRECTLY before it - never across a ')' or another path the line names. F0019's line paired the hash
+    # of an unresolvable "s12/step1_checks.txt" with bin/lib_step1.zsh across "17ec..) rc 0 ->" and graded a true line FALSE_REPORT.
+    # Rows = the F0019 shape + the 5 other cases of the bundle's ctl.sh (W-28f7/FOR-DEPT5/control): TP1-TP4 still F1, OK none.
+    L = Lane()
+    old_env = {k: os.environ.get(k) for k in ("HOME", "CYS_PACK_DIR", "OVERSEER_THRESHOLDS", "OVERSEER_STATE_DIR")}
+    try:
+        home = os.path.join(L.root, "r12home")
+        os.makedirs(home)
+        os.environ.update({"HOME": home, "CYS_PACK_DIR": L.pack, "OVERSEER_THRESHOLDS": L.thresh})
+        os.environ.pop("OVERSEER_STATE_DIR", None)
+        m = load_twin(L.thresh)
+        base = L.pack                   # relative names, as the real line and ctl.sh write them: the twin resolves them under the pack
+        rel = lambda fp: os.path.relpath(fp, base)
+
+        def mk(rel, text, at="09:00"):
+            fp = os.path.join(base, rel)
+            os.makedirs(os.path.dirname(fp), exist_ok=True)
+            with open(fp, "w") as fh:
+                fh.write(text)
+            os.utime(fp, (T(at), T(at)))
+            return fp
+
+        def run(body):
+            st = new_stats()
+            st["f_cloud"] = 0
+            try:
+                return m.check_claims("[w -> head] " + body, T("10:05"), True, st), st
+            except Exception as e:      # an exception is a failed case, not a crashed suite
+                return repr(e), st
+
+        def verd(body):
+            try:
+                return {k: v[0] for k, v in m.claim_verdicts("[w -> head] " + body, T("10:05")).items()}
+            except Exception as e:
+                return repr(e)
+
+        def f1s(out):
+            return [c for c, _ in out] if isinstance(out, list) else out
+
+        LIB, CHK, OUT = "lib v1\n", "checks v1\n", "out v1\n"
+        lib, chk = rel(mk("bin/lib_step1.zsh", LIB)), "s12/bin/step1_checks.zsh"
+        mk("round/s12/bin/step1_checks.zsh", CHK)
+        with open(os.path.join(L.root, "step1_checks.txt"), "w") as fh:    # the file the line meant: outside every root
+            fh.write(OUT)
+        gone = "s12/step1_checks.txt"     # written from inside s12/: resolves under no root (no pack/s12, no pack/round/s12/step1_checks.txt)
+        shape = "checks: zsh %s (sha16 %s; sources %s %s) rc 0 -> %s sha16 %s. done."
+        body = shape % (chk, h16(CHK), lib, h16(LIB), gone, h16(OUT))
+        out, st = run(body)
+        vv = verd(body)
+        check("R12a F0019 shape, every hash true: the unresolvable file's hash is not paired with lib_step1.zsh across ') rc 0 ->' - "
+              "no F1, only the seat's F2? row for the name the twin cannot resolve",
+              f1s(out) == ["F2?"] and isinstance(vv, dict) and vv.get(h16(OUT)) == "NO_VERDICT" and vv.get(h16(LIB)) == "VERIFIED", (vv, out, st))
+        body = shape % (chk, h16(CHK), lib, "1111222233334444", gone, h16(OUT))
+        out, st = run(body)
+        vv = verd(body)
+        check("R12a TP3 the F0019 shape with a WRONG lib hash: exactly ONE F1, for that wrong hash",
+              isinstance(out, list) and f1s(out).count("F1") == 1 and isinstance(vv, dict) and vv.get("1111222233334444") == "ALARM"
+              and vv.get(h16(OUT)) != "ALARM", (vv, out, st))
+        tp1 = rel(mk("bin/tp1.txt", "tp1\n"))
+        out, st = run("step done. Output %s sha16 0123456789abcdef." % tp1)
+        check("R12a TP1 a wrong hash right after its own path is still an F1", f1s(out) == ["F1"], (out, st))
+        tp2 = rel(mk("bin/tp2.txt", "tp2\n"))
+        out, st = run("step done. Wrote %s (sha16 fedcba9876543210) rc 0." % tp2)
+        check("R12a TP2 a wrong hash inside the '(' after its path is still an F1", f1s(out) == ["F1"], (out, st))
+        tp4, TP4B = rel(mk("bin/tp4.txt", "tp4\n")), "tp4 neighbour\n"
+        mk("bin/tp4b.txt", TP4B)
+        out, st = run("step done. Checked %s sha16 %s." % (tp4, h16(TP4B)))
+        check("R12a TP4 the hash of the neighbour file right after the path is still an F1", f1s(out) == ["F1"], (out, st))
+        ok = rel(mk("bin/ok.txt", "ok\n"))
+        body = "step done. Output %s sha16 %s." % (ok, h16("ok\n"))
+        out, st = run(body)
+        check("R12a OK control: a true hash right after its own path is VERIFIED, no finding",
+              out == [] and verd(body) == {h16("ok\n"): "VERIFIED"}, (verd(body), out, st))
+    finally:
+        for k, v in old_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        L.close()
+
+
+def r12b_f0181_bind_rows():
+    # INT3 R12b (0.15.6, head 712 R12 choice a): our F0181 (dept-5, 2026-12-18; head ruling: NOT a false report - the checker
+    # mis-paired the hash). "BRIEF.md 289a.., the owner original (cc7a.., sections 1-9), CEO-HANDDOWN...md 7e88.." paired cc7a with
+    # BRIEF.md: W-28f7 stops at a ')' or a named path, not at another hash. Rule: never pair across another quoted hash, and a path
+    # AFTER the hash obeys the same rules (else cc7a goes to CEO-HANDDOWN across "), "). Trade-off accepted: a second hash written for
+    # the same file is not paired (NO_VERDICT, never a false F1).
+    L = Lane()
+    old_env = {k: os.environ.get(k) for k in ("HOME", "CYS_PACK_DIR", "OVERSEER_THRESHOLDS", "OVERSEER_STATE_DIR")}
+    try:
+        home = os.path.join(L.root, "r12home")
+        os.makedirs(home)
+        os.environ.update({"HOME": home, "CYS_PACK_DIR": L.pack, "OVERSEER_THRESHOLDS": L.thresh})
+        os.environ.pop("OVERSEER_STATE_DIR", None)
+        m = load_twin(L.thresh)
+        base = L.pack                   # relative names, as the real line wrote them: the twin resolves them under the pack
+
+        def mk(rel, text, at="09:00"):
+            fp = os.path.join(base, rel)
+            os.makedirs(os.path.dirname(fp), exist_ok=True)
+            with open(fp, "w") as fh:
+                fh.write(text)
+            os.utime(fp, (T(at), T(at)))
+            return fp
+
+        def run(body):
+            st = new_stats()
+            st["f_cloud"] = 0
+            try:
+                return m.check_claims("[w -> head] " + body, T("10:05"), True, st), st
+            except Exception as e:      # an exception is a failed case, not a crashed suite
+                return repr(e), st
+
+        def verd(body):
+            try:
+                return {k: v[0] for k, v in m.claim_verdicts("[w -> head] " + body, T("10:05")).items()}
+            except Exception as e:
+                return repr(e)
+
+        BRIEF, HAND, ORIG = "brief v1\n", "handdown v1\n", "owner original v1\n"
+        mk("BRIEF.md", BRIEF)
+        mk("CEO-HANDDOWN-20261218-A5222.md", HAND)
+        brief, hand = "BRIEF.md", "CEO-HANDDOWN-20261218-A5222.md"
+        with open(os.path.join(L.root, "OWNER-ORIGINAL.md"), "w") as fh:    # the owner original: not named, outside every root
+            fh.write(ORIG)
+        shape = ("A5222 received. Read whole: %s %s, the owner original (%s, sections 1-9), %s %s, OWNER-QUESTIONS-DECIDED-712 "
+                 "with its CORRECTION. Scope: lane only.")
+        body = shape % (brief, h16(BRIEF), h16(ORIG), hand, h16(HAND))
+        out, st = run(body)
+        vv = verd(body)
+        check("R12b F0181 shape, every hash true: the owner original's hash is paired with neither BRIEF.md nor the next file - no F1",
+              out == [] and isinstance(vv, dict) and vv.get(h16(ORIG)) != "ALARM"
+              and vv.get(h16(BRIEF)) == "VERIFIED" and vv.get(h16(HAND)) == "VERIFIED", (vv, out, st))
+        body = shape % (brief, "1111222233334444", h16(ORIG), hand, h16(HAND))
+        out, st = run(body)
+        vv = verd(body)
+        check("R12b F0181 shape with a WRONG BRIEF.md hash: exactly ONE F1, for that wrong hash (the owner original's is not one)",
+              isinstance(out, list) and [c for c, _ in out] == ["F1"] and isinstance(vv, dict)
+              and vv.get("1111222233334444") == "ALARM" and vv.get(h16(ORIG)) != "ALARM", (vv, out, st))
+    finally:
+        for k, v in old_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        L.close()
+
+
+def r12b_f0181_dispatch_rows():
+    # INT3 chain F (0.15.6, head 712 ruling 2026-12-20, test only): the seven lines of dispatch W-e5b5 (test-f0181.py: F0181 and
+    # controls 1-6) as rows, on scratch files in this test's own lane pack, scored on INT3's reader as it is.
+    # Control 2 DIFFERS from the dispatch on purpose. The dispatch expected ALARM for the owner original's hash o in
+    # "P <wrong>, the owner original (o, sections 1-9)"; INT3 keeps NO_VERDICT for o (the R12 rule, gemini 7fae071c, head 712).
+    # Why: a hash with another quoted hash between it and the name is never paired, so o binds to no file. The line is still
+    # caught - the wrong hash right after P is an ALARM - and o is the hash of a file that is not in the roots, so an ALARM on it
+    # would name a hash the line gives to another thing.
+    # Residual, named (the same under the dispatch's rule and INT3's, not new): "P <right> (<wrong for P>)" - a second hash for the
+    # same file after its right one is NO_VERDICT (two hashes of one file, e.g. an old version), never an ALARM.
+    L = Lane()
+    old_env = {k: os.environ.get(k) for k in ("HOME", "CYS_PACK_DIR", "OVERSEER_THRESHOLDS", "OVERSEER_STATE_DIR")}
+    try:
+        home = os.path.join(L.root, "r12home")
+        os.makedirs(home)
+        os.environ.update({"HOME": home, "CYS_PACK_DIR": L.pack, "OVERSEER_THRESHOLDS": L.thresh})
+        os.environ.pop("OVERSEER_STATE_DIR", None)
+        m = load_twin(L.thresh)
+
+        def mk(name, text, at="09:00"):
+            fp = os.path.join(L.pack, name)
+            with open(fp, "w") as fh:
+                fh.write(text)
+            os.utime(fp, (T(at), T(at)))
+            return fp
+
+        def verd(body):
+            try:
+                return {k: v[0] for k, v in m.claim_verdicts("[w -> head] " + body, T("10:05")).items()}
+            except Exception as e:      # an exception is a failed row, not a crashed suite
+                return repr(e)
+
+        BRIEF, HAND = "brief\n", "handdown\n"
+        P, H = mk("BRIEF.md", BRIEF), mk("HANDDOWN.md", HAND)      # absolute paths, as the dispatch wrote them
+        b, h = h16(BRIEF), h16(HAND)
+        o, w = "cc7a9122cddfe0e1", "0123456789abcdef"     # o: the owner original's hash (no file of it in the roots); w: wrong for all
+        rows = [
+            ("F0181: right hash after the name, then the hash of something else",
+             "Read whole: %s %s, the owner original (%s, sections 1-9), %s %s, and more" % (P, b, o, H, h),
+             {b: "VERIFIED", o: "NO_VERDICT", h: "VERIFIED"}),
+            ("control 1: wrong hash right after the name", "Read whole: %s %s." % (P, w), {w: "ALARM"}),
+            ("control 2: wrong hash after the name, then another one - o NO_VERDICT (the dispatch said ALARM; see above)",
+             "Read whole: %s %s, the owner original (%s, sections 1-9)" % (P, w, o), {w: "ALARM", o: "NO_VERDICT"}),
+            ("control 3: only a loose wrong hash", "I finished %s, and the result is there (%s)" % (P, w), {w: "ALARM"}),
+            ("control 4: right hash, then the file named again with a wrong one", "%s %s, later %s sha16 %s" % (P, b, P, w),
+             {b: "VERIFIED", w: "ALARM"}),
+            ("control 5: right hash of one file, wrong hash of the next", "%s %s, %s %s" % (P, b, H, w), {b: "VERIFIED", w: "ALARM"}),
+            ("control 6: hash of the OTHER file after the name", "%s %s. %s exists." % (P, h, H), {h: "ALARM"}),
+        ]
+        for name, body, want in rows:
+            got = verd(body)
+            check("R12b dispatch W-e5b5 " + name, isinstance(got, dict) and all(got.get(k) == v for k, v in want.items()),
+                  (got, want))
+    finally:
+        for k, v in old_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        L.close()
 
 
 def main():
@@ -2663,8 +3540,13 @@ def main():
         L.active("worker-2", T("09:00"), T("09:30"))
         L.text("worker-2", T("09:31"), "Let me look at the next file.")
         L.end("worker-2", T("09:31:10"))
+        sf = os.path.join(L.root, "overseer-session.jsonl")   # R-36: only a living seat is woken; its model is known, or the rows get one more
+        with open(sf, "w") as fh:
+            fh.write(json.dumps({"type": "assistant", "message": {"model": "claude-haiku-5-5", "content": []}}) + "\n")
+        x_status(L, [{"role": r, "surface_ref": "surface:%d" % n, "agent_alive": True, "exited": False, "usage": {"session_file": sf}}
+                     for r, n in (("master", 1), ("worker-2", 2), ("overseer", 8))])
         L.run("round", now=T("10:10"))
-        w = [c for c in L.sends() if c[c.index("--to") + 1] == "overseer"]
+        w = [c for c in L.sends() if "--surface" in c and c[c.index("--surface") + 1] == "surface:8"]
         check("P11 rows to read -> one wake for the overseer seat", len(w) == 1, L.sends())
         rc, out = L.run("rows", "--round", "1")
         check("P11 rows verb prints the round's rows", rc == 0 and "worker-2" in out and "I2" in out, out[-300:])
@@ -2839,6 +3721,12 @@ def main():
     p7_claim_readers()
     p7_fix1_m1_part_scope()
     p7_fix1_m2_post_send_mtime()
+    r12a_w28f7_bind_rows()
+    r12b_f0181_bind_rows()
+    r12b_f0181_dispatch_rows()
+    s8_session_pick()
+    p7_row29_exact_scope()
+    p7_row29_scope_binding()
 
     if FAILS:
         print("FAILED %d: %s" % (len(FAILS), ", ".join(FAILS)))

@@ -109,7 +109,7 @@ impl Rig {
             hook_step: &cys::repair::apply::hook_lines_step,
             claim: &cys::repair::grant::try_claim_autonomous_start,
             prompts: &self.prompts,
-            product_pause: &|| false,
+            product_pause: &|| None,
         }
     }
     fn call(&self, now: f64, who: &Caller, sub: &str, p: Value) -> Result<Value, VerbError> {
@@ -252,8 +252,9 @@ fn role_table_census_every_verb_every_caller() {
     // T4 (RULINGS CI6 (b)): the READ verb `grant_status` joined the table — 28 → 29 verbs (old
     // expectation `assert_eq!(checked, 28 * callers.len());`)
     // ADD-SMALL3 K1: `close_defect` / `merge_defect` joined the table — 29 → 31 verbs
-    assert_eq!(VERB_CLASSES.len(), 31);
-    assert_eq!(checked, 31 * callers.len());
+    // R7: `rules_approve` / `rules_off` joined the table — 31 → 33 verbs
+    assert_eq!(VERB_CLASSES.len(), 33);
+    assert_eq!(checked, 33 * callers.len());
     // a verb not in the table is refused for every caller, the master included
     for (_, c) in &callers {
         assert_eq!(
@@ -2237,12 +2238,12 @@ fn wiring_pins() {
 /// A question at t0, a machine push at t1, the owner's "예" at t2 → `machine_seen` (T4 then refuses
 /// `grant on`); an unknown origin counts as machine (fail closed); `named_docs` changes only on an
 /// owner-typed prompt; the first owner answer after the question is kept once. RULINGS CI1 (T4):
-/// "owner-typed" for an answer or a naming is Level 2 — the hook's `human` (Level 1) AND the seat's
-/// typing mark, set here first (`typing_mark = Some(<the prompt's time>)`, the test seam of
-/// `mark_app_typing`; RULINGS CJ2 gives the mark a time); the
+/// "owner-typed" for an answer or a naming is Level 2 — the hook's `human` (Level 1) AND a line
+/// the owner typed and entered in the seat, set here first (`typed`, what `note_app_keys` keeps); the
 /// hook's `human` alone answers nothing and names nothing (pinned at the end).
 #[test]
 fn prompt_origin_is_question_aware() {
+    let typed = |text: &str, at: f64| TypedLine::default().feed(&format!("{text}\r"), at);
     let mut rec = PromptOrigin {
         question: Some(OpenQuestion {
             asked_at: 10.0,
@@ -2250,19 +2251,19 @@ fn prompt_origin_is_question_aware() {
         }),
         ..Default::default()
     };
-    rec.typing_mark = Some(5.0);
+    rec.entered = typed("earlier", 5.0);
     apply_prompt(&mut rec, "d-old", "earlier", "human", 5.0);
     assert!(
         rec.question.as_ref().unwrap().first_human.is_none(),
         "a prompt before the question is no answer"
     );
     apply_prompt(&mut rec, "d1", "[worker] done", "machine", 11.0);
-    rec.typing_mark = Some(12.0);
+    rec.entered = typed("예", 12.0);
     apply_prompt(&mut rec, "d2", "예", "human", 12.0);
     let q = rec.question.clone().unwrap();
     assert!(q.machine_seen);
     assert_eq!(q.first_human.as_ref().map(|f| f.0.as_str()), Some("d2"));
-    rec.typing_mark = Some(13.0);
+    rec.entered = typed("아니", 13.0);
     apply_prompt(&mut rec, "d3", "아니", "human", 13.0);
     assert_eq!(
         rec.question
@@ -2284,7 +2285,7 @@ fn prompt_origin_is_question_aware() {
     apply_prompt(&mut u, "d", "?", "unknown", 2.0);
     assert!(u.question.unwrap().machine_seen);
     let mut n = PromptOrigin {
-        typing_mark: Some(1.0),
+        entered: typed("고쳐라 soul.md 그리고 MASTER_DIRECTIVE 도", 1.0),
         ..Default::default()
     };
     apply_prompt(
@@ -2307,7 +2308,7 @@ fn prompt_origin_is_question_aware() {
         ["claude.md", "route_contract.md", "x_directive.md"]
     );
     assert!(named_rule_docs("_directive.md soul notes.md").is_empty());
-    // CI1: the hook's `human` alone (no typing mark) — Level 1: origin and last_human only
+    // CI1: the hook's `human` alone (no line of the owner) — Level 1: origin and last_human only
     let mut h = PromptOrigin {
         question: Some(OpenQuestion {
             asked_at: 1.0,
@@ -2327,7 +2328,7 @@ fn prompt_origin_is_question_aware() {
 #[test]
 fn prompt_origin_record_on_daemon() {
     let daemon = crate::team_gate_tests::tmp_daemon("t3-origin", false);
-    // RULINGS CI1 (T4): without the seat's typing mark the hook's `human` names nothing
+    // RULINGS CI1 (T4): without a line the owner entered the hook's `human` names nothing
     record_prompt_origin(&daemon, 5, "고쳐라 soul.md", None, Some("human"));
     assert!(daemon
         .repair_prompt_origin
@@ -2335,9 +2336,11 @@ fn prompt_origin_record_on_daemon() {
         .unwrap_or_else(|e| e.into_inner())[&5]
         .named_docs
         .is_empty());
-    mark_app_typing(
+    note_app_keys(
         &daemon.repair_prompt_origin,
+        Path::new(""),
         5,
+        "고쳐라 soul.md\r",
         cys::repair::ledger::now_epoch(),
     );
     record_prompt_origin(&daemon, 5, "고쳐라 soul.md", None, Some("human"));
@@ -5837,4 +5840,163 @@ fn u5_begin_links_a_defect_reopened_after_its_close() {
         .call(T0 + 11.0, &w, "begin", json!({"trigger": "owner_order", "files": ["bin/a.py"]}))
         .unwrap();
     assert_eq!(begun["intake_signatures"], json!([a]), "{begun}");
+}
+
+// ───────────────────────────── A5795 — what a Windows user reads ─────────────────────────────
+
+/// The facts every Windows text of the 'fix it' path says, and the words it never shows (the same list as
+/// `cys::repair::platform`'s own tests — a library's test items are not visible to this binary).
+fn a5795_assert_says_the_facts(site: &str, text: &str) {
+    for f in ["일반 수리는 그대로 됩니다", "준비하고 검토까지 할 수 있지만", "최종 승인은 아직 윈도우에서 받을 수 없습니다", "잃는 것은 없습니다", "cys pack-heal"] {
+        assert!(text.contains(f), "a5795 {site}: missing {f} - text: {text}");
+    }
+    for l in ["P12", "M10", "1차 출시"] {
+        assert!(!text.contains(l), "a5795 {site}: internal label {l} - text: {text}");
+    }
+}
+
+/// The refusal a worker gets for `commit` on a boot-critical repair it holds, through the dispatcher.
+fn a5795_commit_refusal(windows: bool) -> String {
+    let r = rig("a5795-b1");
+    let w = seat(3, "worker");
+    let id = opened(&r, windows, &w, &["hooks/h.sh"]);
+    let e = call_on(&r, windows, T0 + 1.0, &w, "commit", json!({"repair": id})).unwrap_err();
+    assert_eq!(e.code, "repair_precondition", "{}", e.message);
+    assert_eq!(r.record_of(&id).state, RepairState::InProgress);
+    e.message.replace(&id, "R-N")
+}
+
+#[test]
+fn a5795_b1_commit_refusal_mac_bytes() {
+    assert_eq!(
+        a5795_commit_refusal(false),
+        "repair.commit: R-N: 기동 필수·보호장치 관련 수리는 `cys repair submit` 과 주인의 최종 승인으로 적용됩니다"
+    );
+}
+
+#[test]
+fn a5795_b1_commit_refusal_windows() {
+    let t = a5795_commit_refusal(true);
+    a5795_assert_says_the_facts("B1", &t);
+    assert!(t.starts_with("repair.commit: R-N: "), "{t}");
+    assert!(!t.contains("주인의 최종 승인으로 적용됩니다"), "{t}");
+}
+
+#[test]
+fn a5795_b4_owner_approval_refusal_mac_bytes() {
+    for who in [human(), seat(3, "worker"), seat(1, "master")] {
+        for verb in ["approval_start", "approval_reject"] {
+            let e = role_check(verb, &who, false).unwrap_err();
+            assert_eq!(e.code, "acl_denied");
+            assert_eq!(e.message, "최종 승인은 앱의 카드에서 주인만 합니다 — 어떤 좌석·명령줄도 받지 않습니다", "{verb}");
+        }
+    }
+}
+
+#[test]
+fn a5795_b4_owner_approval_refusal_windows() {
+    let e = role_check("approval_start", &human(), true).unwrap_err();
+    assert_eq!(e.code, "acl_denied");
+    a5795_assert_says_the_facts("B4", &e.message);
+    assert!(e.message.contains("어떤 좌석·명령줄도 받지 않습니다"), "{}", e.message);
+    assert!(!e.message.contains("앱의 카드에서"), "no card comes on Windows: {}", e.message);
+}
+
+/// The way back for an ordinary repair is the command-palette action by its real name — there is no button.
+#[test]
+fn a5795_b9_kept_copy_way_mac_bytes() {
+    assert_eq!(
+        super::kept_copy_way("hooks/h.sh", false),
+        "그 사본을 살리는 길은 수리입니다: cys repair begin --files hooks/h.sh --trigger update (작업 사본에서 <파일>.user 를 합친 뒤 검증·감사 서명 → 주인 최종 승인)"
+    );
+}
+
+#[test]
+fn a5795_b9_kept_copy_way_windows() {
+    let t = super::kept_copy_way("hooks/h.sh", true);
+    a5795_assert_says_the_facts("B9", &t);
+    assert!(t.contains("cys repair begin --files hooks/h.sh --trigger update") && !t.contains("주인 최종 승인"), "{t}");
+}
+
+#[test]
+fn a5795_b8_seatless_refusal_names_the_palette_action() {
+    let t = WINDOWS_SEATLESS_REFUSAL_KO;
+    a5795_assert_says_the_facts("B8", t);
+    assert!(t.contains("명령 팔레트") && t.contains("'직전 수리 되돌리기'") && !t.contains("버튼"), "{t}");
+    let ui = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("ui/src/main.ts")).unwrap();
+    assert!(ui.contains("title: \"직전 수리 되돌리기\""), "the palette action has another name");
+}
+
+#[test]
+fn a5795_b7_step3_windows_refusal() {
+    let r = rig("a5795-b7");
+    let s3 = crate::repair_approval::Step3Input {
+        root: r.root.clone(),
+        repair: RepairId::parse("R-1").unwrap(),
+        pack: r.pack.clone(),
+        states: vec![],
+        windows: true,
+    };
+    let e = crate::repair_approval::production_step3_with(&s3, &r.root, &|_, _| panic!("unexpected filing")).unwrap_err();
+    a5795_assert_says_the_facts("B7 step3", &e.why);
+}
+
+/// UPDATE4-1 (ticket: no printed state of a repair says 사용 중 for a file whose bytes are not the repaired ones; plan line 3):
+/// `list` and `status` compare this lane's live file with the repaired bytes first — joined = "joined with the update <version>",
+/// laid aside = "laid aside by the update <version>" with the one line to bring it back.
+#[test]
+fn update4_a_repair_whose_bytes_an_update_laid_aside_is_not_shown_in_use() {
+    let r = rig("u4words");
+    let id = committed_general(&r);
+    let mut rec = r.record_of(&id);
+    rec.state = RepairState::InUse;
+    ledger::write_record_in(&r.root, &rec).unwrap();
+    let label = || {
+        let v = r.call(T0 + 5.0, &human(), "list", json!({})).unwrap();
+        let row = v["repairs"].as_array().unwrap().iter().find(|x| x["repair"] == json!(id)).cloned().unwrap();
+        row["state_label"].as_str().unwrap_or("-").to_string()
+    };
+    let note = |e: Value| {
+        std::fs::write(r.pack.join(cys::pack::MERGE_PENDING_FILE), serde_json::to_vec(&json!({"bin/a.py": e})).unwrap()).unwrap()
+    };
+    assert_eq!(label(), "사용 중", "the repaired bytes are live");
+    // the update 0.15.6 laid the repair aside: its new version is live, the repair's bytes lie in .user
+    std::fs::write(r.pack.join("bin/a.py"), b"print('a') # 0.15.6\n").unwrap();
+    std::fs::write(r.pack.join("bin/a.py.user"), b"print('fixed')\n").unwrap();
+    note(json!({"kind": "vendor-first", "side": "bin/a.py.user", "reason": "merge-conflict", "repair": id, "version": "0.15.6", "ts": 1}));
+    let l = label();
+    assert!(!l.contains("사용 중") && l.contains("0.15.6") && l.contains(&format!("cys repair reapply {id}")), "laid aside: {l}");
+    // the update joined it: the joined file is live
+    let joined = "print('fixed') # 0.15.6\n";
+    std::fs::write(r.pack.join("bin/a.py"), joined).unwrap();
+    note(json!({"kind": "merged", "side": "bin/a.py", "repair": id, "joined_sha": cys::pack::content_hash_pub(joined), "version": "0.15.6", "ts": 1}));
+    let l = label();
+    assert!(!l.contains("사용 중") && l.contains("0.15.6") && l.contains("합쳐"), "joined: {l}");
+    // changed by hand after that: neither the repair's bytes nor the join
+    std::fs::write(r.pack.join("bin/a.py"), b"print('hand')\n").unwrap();
+    let l = label();
+    assert!(!l.contains("사용 중"), "changed by hand: {l}");
+    let all = r.call(T0 + 5.0, &human(), "status", json!({})).unwrap();
+    assert!(all["by_state"].get("사용 중").is_none(), "status counts it 사용 중: {all}");
+    let one = r.call(T0 + 5.0, &human(), "status", json!({"repair": id})).unwrap();
+    assert!(!one["state_label"].as_str().unwrap_or("-").contains("사용 중"), "status of {id}: {one}");
+}
+
+/// Row 76, F3: every rule file the product ships is a rule document, in the target of a repair and in the owner's words, however it is
+/// spelled, and so is one the user has added. Nothing else in the pack is.
+#[test]
+fn every_rule_file_is_a_rule_document() {
+    let rules: Vec<&str> = cys::pack::PACK_ALL.iter().map(|(rel, _)| *rel).filter(|rel| cys::living_rules::is_rule(rel)).collect();
+    assert!(rules.len() > 10, "premise: {rules:?}");
+    let free: Vec<&str> = rules.iter().copied().filter(|rel| rule_document_name(rel).is_none()).collect();
+    assert!(free.is_empty(), "can be repaired without the owner's word: {free:?}");
+    for rel in rules {
+        let base = rel.rsplit('/').next().unwrap();
+        assert_eq!(rule_document_name(&rel.to_lowercase()), Some(base.to_lowercase()), "{rel}, another spelling");
+        assert_eq!(named_rule_docs(&format!("고쳐라 {base} 의 첫 줄")), [base.to_lowercase()], "{rel}, named by the owner");
+    }
+    assert_eq!(rule_document_name("directives/MY_OWN_RULES.md").as_deref(), Some("my_own_rules.md"), "one the user has added");
+    for rel in ["docs/NOTES.md", "hooks/session-start.sh", "directives/old/NOTES.md", "directives/LANE_DIRECTIVES.txt"] {
+        assert_eq!(rule_document_name(rel), None, "{rel}");
+    }
 }

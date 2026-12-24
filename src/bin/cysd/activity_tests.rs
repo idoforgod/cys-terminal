@@ -2203,8 +2203,9 @@ mod turn_tests {
         let extra: BTreeSet<&str> = row.as_object().expect("row").keys().map(String::as_str).filter(|k| !golden.contains(k)).collect();
         // On the merged 0.15.4 tree the row also carries item 3's `needs_owner` (set after these keys, handlers.rs org.status arm):
         // the three turn keys plus that one, and nothing else.
-        let want: BTreeSet<&str> = NEW_ROW_KEYS.iter().copied().chain(["needs_owner"]).collect();
-        assert_eq!(extra, want, "additive only: exactly the three new turn keys (+ item 3's needs_owner)");
+        // ... and A5838 R2's `order_list_gap` (receipts.rs `gap`: why what is typed at the seat reaches no order list; rs8 pins it)
+        let want: BTreeSet<&str> = NEW_ROW_KEYS.iter().copied().chain(["needs_owner", "order_list_gap"]).collect();
+        assert_eq!(extra, want, "additive only: exactly the three new turn keys (+ item 3's needs_owner, A5838 R2's order_list_gap)");
     }
 
     #[test]
@@ -2241,8 +2242,8 @@ mod turn_tests {
             let w = wire_at(&f.daemon.activity, &s, 1.0, &P);
             (w["state"].clone(), turn_wire(&w), names(&turn_events(&f, base)))
         });
-        assert_eq!(state, "waiting_for_input", "premise: the existing grammar reads this idle frame as a decision panel");
-        assert_eq!(tw, (json!(null), json!(null)), "not known, never true");
+        assert_eq!(state, "waiting", "a quoted question behind an idle composer");
+        assert_eq!(tw, (json!(false), json!("screen")), "idle, never running");
         assert!(ev.is_empty(), "no started event from a decision-panel reading: {ev:?}");
     }
 
@@ -2414,5 +2415,94 @@ mod turn_tests {
         });
         assert_eq!(stale, vec!["turn.started"], "an edge was published from a reading older than the lease");
         assert_eq!(fresh, vec!["turn.started", "turn.ended"]);
+    }
+}
+
+#[test]
+fn a6946_alert_above_resting_composer_is_idle() {
+    for (a, b) in [
+        ("[승인감지] surface:7", "Do you want to proceed?"),
+        ("[승인감지] Do you want", "to proceed?"),
+        ("[승인감지] surface:7", "Esc to cancel · Tab to amend"),
+    ] {
+        let frame = frame_of(&[(1, a), (2, b), (5, RULE), (6, "❯"), (7, RULE)], (6, 2), "✳ Claude Code");
+        assert_eq!(prod(Family::Claude, &frame, 24), Sample::Idle, "{a} / {b}");
+    }
+}
+
+#[test]
+fn a6946_real_menu_survives_wrap_scroll_and_moving_selection() {
+    for rows in [
+        vec!["Do you want to proceed?", "❯ 1. Yes", "  2. No"],
+        vec!["Do you want to", "proceed?", "  1. Yes", "❯ 2. Yes, and don't ask again", "   for: touch *", "  3. No"],
+        vec!["  1. Yes", "  2. Yes, and don’t ask again", "❯ 4. No"],
+        vec!["Do you want to proceed?", "❯", "  2. Yes, and don't ask again"],
+    ] {
+        let lines: Vec<_> = rows.iter().enumerate().map(|(i, l)| (i as u16, *l)).collect();
+        let frame = frame_of(&lines, (0, 0), "✳ Claude Code");
+        assert_eq!(prod(Family::Claude, &frame, 24), Sample::Decision(DecisionKind::Permission), "{rows:?}");
+    }
+}
+
+#[test]
+fn a6946_old_user_turns_and_wrapped_alert_are_not_selectors() {
+    let frame = frame_of(&[
+        (0, "❯ 1. Check release notes"), (1, "❯ [alert] surface:7"),
+        (2, "Do you want to proceed?"), (3, RULE), (4, "❯ "), (5, RULE),
+    ], (4, 2), "✳ Claude Code");
+    assert_eq!(prod(Family::Claude, &frame, 24), Sample::Idle);
+}
+
+#[test]
+fn a6946_scrolled_menu_long_no_and_wrapped_footer() {
+    for width in [24, 40, 80] {
+        let mut p = vt100::Parser::new(24, width, 0);
+        p.process("\x1b]0;✳ Claude Code\x07".as_bytes());
+        p.process("  1. Yes\r\n  2. Yes, and don't ask again\r\n❯ 3. No, and tell Claude what to do differently (esc)\r\n Esc to cancel ·\r\n Tab to amend\x1b[4;3H".as_bytes());
+        let mut frame = Frame::new();
+        assert!(copy_window(p.screen(), &mut frame));
+        assert_eq!(sample_frame(Family::Claude, &frame, grammars()).0,
+            Sample::Decision(DecisionKind::Permission), "width {width}");
+    }
+}
+
+#[test]
+fn a6946_partial_menu_and_old_composer_are_held() {
+    for choice in ["❯ 1. Yes", "❯", "❯ 3. No, and tell Claude what to do differently (esc)"] {
+        let frame = frame_of(&[
+            (0, "Do you want to proceed?"), (1, choice),
+            (2, RULE), (3, "❯ "), (4, RULE),
+        ], (3, 2), "✳ Claude Code");
+        assert_eq!(prod(Family::Claude, &frame, 80), Sample::Decision(DecisionKind::Permission));
+    }
+}
+
+#[test]
+fn a6946_quote_above_full_title() {
+    for width in [60, 80] {
+        let top = format!(" {} ─", "x".repeat(width - 3));
+        let bottom = "─".repeat(width);
+        let frame = frame_of(&[
+            (0, "Do you want to proceed?"), (1, &top), (2, "❯ "), (3, &bottom),
+        ], (2, 2), "✳ Claude Code");
+        assert_eq!(prod(Family::Claude, &frame, width as u16), Sample::Idle, "{width}");
+    }
+}
+
+#[test]
+fn a6946_numbered_history_and_selector_clipped_controls() {
+    for (line, expected) in [
+        ("1. Check the release notes", Sample::Idle),
+        ("❯ 1. Other selection", Sample::Decision(DecisionKind::Permission)),
+        ("1. Yes", Sample::Decision(DecisionKind::Permission)),
+        ("2. Yes, and don't ask again", Sample::Decision(DecisionKind::Permission)),
+        ("3. No", Sample::Decision(DecisionKind::Permission)),
+        ("3. No, and tell Claude what to do differently (esc)", Sample::Decision(DecisionKind::Permission)),
+    ] {
+        let frame = frame_of(&[
+            (0, "❯ [alert]"), (1, "Do you want to proceed?"), (2, line),
+            (3, RULE), (4, "❯ "), (5, RULE),
+        ], (4, 2), "✳ Claude Code");
+        assert_eq!(prod(Family::Claude, &frame, 80), expected, "{line}");
     }
 }

@@ -36,8 +36,11 @@ is the one inspected; the component walk itself is not bound to handles. Stdlib 
 """
 import contextlib
 import errno
+import io
+import json
 import os
 import posixpath
+import re
 import secrets
 import stat
 import sys
@@ -246,31 +249,51 @@ def open_regular(path, deadline=None, owned_dir=None):
     closes it."""
     _require_platform(path)
     _check_deadline(deadline, path)
-    flags = os.O_RDONLY | (_NT_FLAGS if _NT else os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
     if owned_dir is not None and not _NT:
         pfd, name = _posix_parent(path, owned_dir)
         try:
-            lst = _lstat_at(name, pfd)
-            if lst is None:
-                raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), path)
-            check_lstat(lst, path)
-            _check_deadline(deadline, path)
-            fd = _open(name, flags, 0, pfd, path)
+            return _open_checked_regular(name, pfd, path, deadline)
         finally:
             os.close(pfd)
-    else:
-        target = _nt_target(path, owned_dir) if owned_dir is not None else path
-        lst = os.lstat(target)
-        check_lstat(lst, path)
-        _check_deadline(deadline, path)
-        fd = _open(target, flags, 0, None, path)
+    target = _nt_target(path, owned_dir) if owned_dir is not None else path
+    return _open_checked_regular(target, None, path, deadline)
+
+
+def _open_checked_regular(name, pfd, path, deadline=None):
+    flags = os.O_RDONLY | (_NT_FLAGS if _NT else os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
+    lst = os.lstat(name) if pfd is None else _lstat_at(name, pfd)
+    if lst is None:
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), path)
+    check_lstat(lst, path)
+    _check_deadline(deadline, path)
+    fd = _open(name, flags, 0, pfd, path)
     try:
         check_same_file(lst, os.fstat(fd), path)
-        _check_deadline(deadline, path)  # an open that ran past the deadline is refused, not handed out
+        _check_deadline(deadline, path)
     except BaseException:
         os.close(fd)
         raise
     return fd
+
+
+def _read_regular_fd(fd, path, cap, deadline=None):
+    chunks, got = [], 0
+    while True:
+        _check_deadline(deadline, path)
+        try:
+            block = os.read(fd, min(CHUNK, cap + 1 - got))  # st_size can lie
+        except BlockingIOError:
+            if deadline is None:
+                raise
+            time.sleep(0.001)
+            continue
+        if not block:
+            _check_deadline(deadline, path)
+            return b"".join(chunks)
+        chunks.append(block)
+        got += len(block)
+        if got > cap:
+            raise Refused("too-big", path, "more than %d bytes" % cap)
 
 
 def read_regular(path, cap, deadline=None, owned_dir=None):
@@ -280,26 +303,92 @@ def read_regular(path, cap, deadline=None, owned_dir=None):
         raise ValueError("cap must be >= 0")
     fd = open_regular(path, deadline, owned_dir)
     try:
-        chunks, got = [], 0
-        while True:
-            _check_deadline(deadline, path)
-            try:
-                block = os.read(fd, min(CHUNK, cap + 1 - got))  # st_size can lie: read at most cap + 1
-            except BlockingIOError:  # O_NONBLOCK: not for a regular file in practice; wait out to the deadline
-                if deadline is None:
-                    raise
-                time.sleep(0.001)
-                continue
-            if not block:
-                _check_deadline(deadline, path)  # the last read ran past the deadline: refused, not a success
-                return b"".join(chunks)
-            chunks.append(block)
-            got += len(block)
-            if got > cap:
-                raise Refused("too-big", path, "more than %d bytes" % cap)
+        return _read_regular_fd(fd, path, cap, deadline)
     finally:
         os.close(fd)
 
+
+def _identity(st):
+    return st.st_dev, st.st_ino
+
+
+def _file_stamp(st):
+    return _identity(st), st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+@contextlib.contextmanager
+def _hold_snapshot_path(path, owned_dir):
+    """Keep the selected parent open on POSIX, and the selected file open on every platform."""
+    if _NT:
+        parent = os.path.dirname(path)
+        before = os.lstat(parent)
+        check_dir_component(before, parent)
+        if not before.st_ino:
+            raise Refused("no-identity", parent, "the platform reports no directory id")
+        fd = open_regular(path, owned_dir=owned_dir)
+        try:
+            def check_named(observed):
+                named = open_regular(path, owned_dir=owned_dir)
+                try:
+                    named_parent = os.lstat(parent)
+                    check_dir_component(named_parent, parent)
+                    if _identity(named_parent) != _identity(before):
+                        raise Refused("changed", parent, "parent directory identity changed")
+                    if _file_stamp(os.fstat(named)) != observed:
+                        raise Refused("changed", path, "named file identity or extent changed")
+                finally:
+                    os.close(named)
+
+            yield fd, check_named
+        finally:
+            os.close(fd)
+        return
+
+    pfd, name = _posix_parent(path, owned_dir)
+    try:
+        fd = _open_checked_regular(name, pfd, path)
+        try:
+            def check_named(observed):
+                named_parent, _ = _posix_parent(path, owned_dir)
+                try:
+                    if _identity(os.fstat(named_parent)) != _identity(os.fstat(pfd)):
+                        raise Refused("changed", path, "parent directory identity changed")
+                    named_leaf = _lstat_at(name, named_parent)
+                    if named_leaf is None or _file_stamp(named_leaf) != observed:
+                        raise Refused("changed", path, "named file identity or extent changed")
+                    check_lstat(named_leaf, path)
+                finally:
+                    os.close(named_parent)
+
+            yield fd, check_named
+        finally:
+            os.close(fd)
+    finally:
+        os.close(pfd)
+
+
+def read_regular_snapshot(path, cap, *, owned_dir):
+    """Read a bounded regular-file snapshot and confirm its extent and current name."""
+    _require_platform(path)
+    path = os.path.abspath(path)
+    with _hold_snapshot_path(path, owned_dir) as (fd, check_named):
+        before = os.fstat(fd)
+        if cap < before.st_size:
+            raise Refused("too-big", path, "more than %d bytes" % cap)
+        try:
+            data = _read_regular_fd(fd, path, cap)
+        except Refused as exc:
+            if exc.reason == "too-big" and _file_stamp(before) != _file_stamp(os.fstat(fd)):
+                raise Refused("changed", path, "file extent changed during read") from exc
+            raise
+        observed = _file_stamp(os.fstat(fd))
+        if len(data) != before.st_size or observed != _file_stamp(before):
+            raise Refused("changed", path, "file extent changed during read")
+        try:
+            check_named(observed)
+        except FileNotFoundError as exc:
+            raise Refused("changed", path, "named file vanished during read") from exc
+        return data
 
 
 _SUPERVISED = []                    # the worker of the last supervised read; at most one is ever running
@@ -636,3 +725,232 @@ def resolve_local(path, home=None, follow_leaf=True, max_links=MAX_LINKS):
         # link into a cloud root is refused at the root's own name, never lstat-ed
         rest = [c for c in target.split("/") if c] + rest
     return out
+
+
+# Native approval feed journal (both Python approval consumers).
+
+
+class FeedRecords(dict):
+    """Inspectable rows and the scope in which a damaged row withholds authority."""
+
+    def __init__(self, read_error="", changed=False):
+        super().__init__()
+        self.read_error = read_error
+        self.changed = changed
+        self.damaged_rows = 0
+        self.incomplete_tail = False
+        self._hold_all_reasons = set()
+        self._held = {}
+        self._malformed = False
+
+    def hold(self, rid, kind, *, malformed):
+        self.damaged_rows += 1
+        self._malformed |= malformed
+        self._held.setdefault(rid, set()).add(kind)
+
+    def _hold_all(self, reason):
+        self._hold_all_reasons.add(reason)
+        if reason in ("identity", "duplicate-request-id"):
+            self.damaged_rows += 1
+        elif reason in ("torn", "team-tail"):
+            self.incomplete_tail = True
+
+    def _problem(self, damaged):
+        if self.read_error:
+            return self.read_error
+        parts = []
+        if damaged:
+            parts.append("damaged feed rows: %d" % damaged)
+        if self.incomplete_tail:
+            parts.append("incomplete feed tail")
+        return ", ".join(parts)
+
+    @property
+    def problem(self):
+        return self._problem(self.damaged_rows)
+
+    def problem_for_request(self, rid):
+        # An intact neighbor can authorize its own request. A missing row
+        # alongside structural damage is insufficient evidence to send a deny.
+        relevant = (self._hold_all_reasons or rid in self._held
+                    or (rid not in self and self._malformed))
+        return self._problem(self.damaged_rows if relevant else 0)
+
+    def problem_for_kind(self, kind):
+        # A pending-team count needs every potential proposal. A damaged
+        # snapshot can also have an earlier intact row under the same ID.
+        relevant = self._hold_all_reasons or any(
+            None in kinds or kind in kinds or self.get(rid, {}).get("kind") == kind
+            for rid, kinds in self._held.items()
+        )
+        return self._problem(self.damaged_rows if relevant else 0)
+
+
+# FeedItem's declaration order is also its positional wire order. The third
+# column records an explicit serde default. Optional map fields also allow
+# absence without a default. Keep map output sparse for existing callers.
+_FEED_FIELDS = (
+    ("request_id", "String", None),
+    ("kind", "String", None),
+    ("title", "String", None),
+    ("body", "String", None),
+    ("surface_id", "Option<u64>", None),
+    ("status", "String", None),
+    ("decision", "Option<String>", None),
+    ("created_at", "f64", None),
+    ("resolved_at", "Option<f64>", None),
+    ("tier", "Option<String>", "None"),
+    ("publisher_pid", "Option<u32>", "None"),
+    ("publisher_pgid", "Option<u32>", "None"),
+    ("publisher_surface", "Option<u64>", "None"),
+    ("risk_class", "Option<String>", "None"),
+    ("auto_route", "bool", "false"),
+    ("resolver_surface", "Option<u64>", "None"),
+    ("resolver_pid", "Option<u32>", "None"),
+)
+_STATUSES = ("pending", "resolved", "timeout")
+_DUPLICATE = object()
+_SURROGATE = re.compile(r"[\ud800-\udfff]")
+_U64_MAX = (1 << 64) - 1
+
+
+def _string(value):
+    return type(value) is str and not _SURROGATE.search(value)
+
+
+def _finite(value):
+    return type(value) in (int, float) and -sys.float_info.max <= value <= sys.float_info.max
+
+
+def _uint(value, maximum):
+    return type(value) is int and 0 <= value <= maximum
+
+
+_FEED_TYPES = {
+    "String": _string,
+    "f64": _finite,
+    "bool": lambda value: type(value) is bool,
+    "u64": lambda value: _uint(value, _U64_MAX),
+    "u32": lambda value: _uint(value, (1 << 32) - 1),
+}
+
+
+class _FeedObject(dict):
+    def __init__(self, pairs):
+        super().__init__()
+        self.duplicates = set()
+        for key, value in pairs:
+            if key in self:
+                self.duplicates.add(key)
+            self[key] = value
+
+
+def _wire_float(token):
+    value = float(token)
+    if abs(value) < 1e308:
+        return value
+    # At the overflow boundary, serde_json's default parser scales the
+    # largest u64 significand prefix. Correct rounding of the whole decimal
+    # (Python's float()) can disagree about whether the result is finite.
+    mantissa, _, exponent = token.lower().partition("e")
+    whole, _, fraction = mantissa.lstrip("-").partition(".")
+    digits = (whole + fraction).lstrip("0")
+    prefix = digits[:20]
+    if int(prefix) > _U64_MAX:
+        prefix = prefix[:19]
+    exp_digits = exponent.lstrip("+-0")
+    if len(exp_digits) > 9:
+        return value
+    exp = int(exp_digits or "0")
+    if exponent.startswith("-"):
+        exp = -exp
+    scale = exp + len(digits) - len(prefix) - len(fraction)
+    rounded = float(prefix) * float("1e%d" % scale)
+    return -rounded if token.startswith("-") else rounded
+
+
+def _wire_integer(token):
+    if token == "-0":
+        return -0.0
+    if len(token.lstrip("-")) <= 20:
+        return int(token)
+    # Limit conversion work before the field type is known. The only field
+    # type that can accept a wider integer is f64.
+    return _wire_float(token)
+
+
+def _non_json_constant(_):
+    raise ValueError("non-JSON constant")
+
+
+def _decode(line):
+    try:
+        value = json.loads(line.decode("utf-8"), object_pairs_hook=_FeedObject,
+                           parse_int=_wire_integer, parse_float=_wire_float,
+                           parse_constant=_non_json_constant)
+    except (ValueError, RecursionError):
+        return None, False
+
+    sequence = type(value) is list
+    if sequence:
+        row = {field[0]: item for field, item in zip(_FEED_FIELDS, value)}
+        valid = len(value) <= len(_FEED_FIELDS)
+    elif isinstance(value, _FeedObject):
+        row = dict(value)
+        valid = True
+    else:
+        return {}, False
+
+    for name, rust_type, default in _FEED_FIELDS:
+        optional = rust_type.startswith("Option<")
+        if not sequence and name in value.duplicates:
+            row[name] = _DUPLICATE
+            valid = False
+        elif name not in row:
+            valid &= default is not None or (optional and not sequence)
+        elif row[name] is not None or not optional:
+            inner = rust_type[7:-1] if optional else rust_type
+            valid &= _FEED_TYPES[inner](row[name])
+    return row, valid
+
+
+def read_feed_snapshot(path, cap, *, accept_complete_eof, owned_dir):
+    """Decode complete LF-framed records from the pack's held-file reader."""
+    try:
+        raw = read_regular_snapshot(path, cap, owned_dir=owned_dir)
+    except Refused as exc:
+        records = FeedRecords("feed unavailable: %s" % exc, changed=exc.reason == "changed")
+        records._hold_all("snapshot-refused")
+        return records
+    except OSError as exc:
+        records = FeedRecords("feed unavailable: %s" % exc)
+        records._hold_all("snapshot-io-error")
+        return records
+
+    records = FeedRecords()
+    for line in io.BytesIO(raw):
+        if not line.strip():
+            continue
+        unframed = not line.endswith(b"\n")
+        if unframed and not accept_complete_eof:
+            records._hold_all("team-tail")
+            continue
+        row, valid = _decode(line)
+        if unframed and row is None:
+            records._hold_all("torn")
+            continue
+        rid = row.get("request_id") if row is not None else None
+        if rid is _DUPLICATE:
+            records._hold_all("duplicate-request-id")
+            continue
+        if not _string(rid):
+            records._hold_all("identity")
+            continue
+        if not valid or row["status"] not in _STATUSES:
+            kind = row.get("kind")
+            records.hold(rid, kind if _string(kind) else None, malformed=not valid)
+            continue
+        prior = records.get(rid)
+        if prior is None or prior["status"] == "pending" or row["status"] != "pending":
+            records[rid] = row
+    return records

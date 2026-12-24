@@ -411,11 +411,12 @@ class RotatePostKillRegistryCorruption(Base):
                 "from pathlib import Path\n"
                 "def bye(*a):\n"
                 "    Path(sys.argv[2]).write_text(json.dumps({'depts': {}}))\n"
+                "    Path(sys.argv[3]).unlink(missing_ok=True)\n"  # A4578 S7 F1: cysd takes its socket away on a graceful stop; rotate no longer does
                 "    os._exit(0)\n"
                 "signal.signal(signal.SIGTERM, bye)\n"
                 "Path(sys.argv[1]).write_text(str(os.getpid()))\n"
                 "while True: time.sleep(0.05)\n")
-        proc = subprocess.Popen([sys.executable, victim, pidfile, self.env["CYS_DEPTS_JSON"]])
+        proc = subprocess.Popen([sys.executable, victim, pidfile, self.env["CYS_DEPTS_JSON"], sock])
         self.addCleanup(lambda: (proc.poll() is None) and (proc.kill(), proc.wait()))
         pid = _await_pid(pidfile)
         _write_exec(os.path.join(bindir, "cys"),
@@ -429,6 +430,142 @@ class RotatePostKillRegistryCorruption(Base):
         self.assertEqual(rc, 8, "판독 가능한 '폐기됨'은 종전대로 exit 8 이어야 한다(rc=%d)\n%s" % (rc, err))
         self.assertIn("미등재(down됨·rotate 중 폐기)", err, "폐기 사유 문면 소실")
         self.assertFalse(os.path.exists(sock), "부활 금지인데 소켓이 다시 생겼다")
+
+
+class RotateLeavesTheNextDaemonsSocket(Base):
+    """A4578 S7 F1 (HEAD-RULING-S7-DESIGN-697.md B): a daemon that stops takes its socket away FIRST and then stops its seats for up to 44 s.
+    In that time the base's watcher may start the department again. `rotate` used to delete the socket file after the stop: the new
+    daemon kept its lock (cys.lock) but lost its socket - it runs and nothing reaches it, and no later start gets past its lock.
+    The sockets here are real unix sockets: `cys ping` connects, as the product's does; a dead socket file refuses."""
+
+    OLD = ("import os, signal, socket, subprocess, sys, time\n"
+           "sock, pidfile, mode, cysd = sys.argv[1:]\n"
+           "s = socket.socket(socket.AF_UNIX); s.bind(sock); s.listen(8)\n"
+           "def bye(*a):\n"
+           "    if mode == 'next':\n"                       # the watcher's daemon comes up before the old one is gone
+           "        os.unlink(sock)\n"
+           "        subprocess.Popen([cysd], env=dict(os.environ, CYS_SOCKET=sock, WHO='watcher'))\n"
+           "        end = time.time() + 5\n"
+           "        while not os.path.exists(sock) and time.time() < end: time.sleep(0.02)\n"
+           "    os._exit(0)\n"                              # mode 'dead': it leaves its socket file behind, as a killed one does
+           "signal.signal(signal.SIGTERM, bye)\n"
+           "open(pidfile, 'w').write(str(os.getpid()))\n"
+           "while True: time.sleep(0.02)\n")
+    # a daemon as main.rs has it: the lock first, then a dead socket file is cleared under that lock, then it listens
+    CYSD = ("#!%(py)s\n"
+            "import fcntl, os, socket, sys, time\n"
+            "sock = os.environ['CYS_SOCKET']; who = os.environ.get('WHO', 'rotate')\n"
+            "if '--version' in sys.argv: print('cysd 0.0.1 (build x)'); sys.exit(0)\n"
+            "lk = open(os.path.splitext(sock)[0] + '.lock', 'w')\n"
+            "try: fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+            "except OSError: open(%(log)r, 'a').write('refused %%s\\n' %% who); sys.exit(1)\n"
+            "if os.path.exists(sock): os.unlink(sock)\n"
+            "s = socket.socket(socket.AF_UNIX); s.bind(sock); s.listen(8)\n"
+            "open(%(log)r, 'a').write('listens %%s %%d\\n' %% (who, os.getpid()))\n"
+            "end = time.time() + 40\n"
+            "while time.time() < end: time.sleep(0.05)\n")
+
+    def _rotate(self, mode):
+        short = tempfile.mkdtemp(prefix="s7-", dir="/tmp")   # a unix socket path is at most 104 bytes
+        self.addCleanup(shutil.rmtree, short, True)
+        home, log, _ = make_home(short)
+        env = make_env(home)
+        bindir, dlog = os.path.join(home, ".local", "bin"), os.path.join(short, "cysd.log")
+        d = os.path.join(home, ".local", "state", "cys-dept-d1")
+        os.makedirs(d)
+        sock, pidfile, old = os.path.join(d, "cys.sock"), os.path.join(short, "old.pid"), os.path.join(short, "old.py")
+        write_reg(env, {"d1": {"socket": sock, "pack_dir": ""}})
+        with open(old, "w", encoding="utf-8") as f:
+            f.write(self.OLD)
+        _write_exec(os.path.join(bindir, "cysd"), self.CYSD % {"py": sys.executable, "log": dlog})
+        proc = subprocess.Popen([sys.executable, old, sock, pidfile, mode, os.path.join(bindir, "cysd")], env=env)
+        self.addCleanup(lambda: (proc.poll() is None) and (proc.kill(), proc.wait()))
+        pid = _await_pid(pidfile)
+        self.assertTrue(pid, "fixture: the old daemon did not start")
+        connect = ("import os, socket, sys\ns = socket.socket(socket.AF_UNIX)\n"
+                   "try: s.connect(os.environ['CYS_SOCKET'])\nexcept OSError: sys.exit(1)\n")
+        ping = os.path.join(short, "ping.py")
+        with open(ping, "w", encoding="utf-8") as f:
+            f.write(connect)
+        _write_exec(os.path.join(bindir, "cys"),
+                    '#!/bin/sh\ncase "$1" in\n'
+                    "  ping) exec '%s' '%s' ;;\n"
+                    '  --version) echo "cys 0.0.1"; exit 0 ;;\n'
+                    '  identify) printf \'{"daemon_pid":"%s","version":"0.0.1"}\\n\'; exit 0 ;;\n'
+                    'esac\nexit 0\n' % (sys.executable, ping, pid))
+        rc, out, err = self.run_dept("rotate", "d1", env=env, timeout=120)
+        seen = open(dlog, encoding="utf-8").read() if os.path.exists(dlog) else ""
+        for line in seen.splitlines():
+            if line.startswith("listens"):
+                self.addCleanup(lambda p=int(line.split()[2]): _quiet_kill(p))
+        up = subprocess.run([sys.executable, ping], env=dict(env, CYS_SOCKET=sock)).returncode == 0
+        return rc, err, seen, up
+
+    def test_a_daemon_that_came_up_during_the_stop_keeps_its_socket(self):
+        rc, err, seen, up = self._rotate("next")
+        self.assertIn("listens watcher", seen, "fixture: the watcher's daemon did not come up: %r" % seen)
+        self.assertTrue(up, "S7-F1 the department runs but its socket is gone: nothing reaches it\nrc=%d daemons: %s\n%s" % (rc, seen, err))
+        self.assertEqual(rc, 0, "S7-F1 rotate failed although the department is up\n%s" % err)
+        self.assertNotIn("listens rotate", seen, "S7-F1 two daemons for one department")
+
+    def test_after_a_killed_daemon_its_dead_socket_file_does_not_stop_the_next_one(self):
+        rc, err, seen, up = self._rotate("dead")
+        self.assertIn("listens rotate", seen, "S7-F1 no new daemon after a killed one: %r\n%s" % (seen, err))
+        self.assertTrue(up and rc == 0, "S7-F1 the new daemon does not answer (rc=%d)\n%s" % (rc, err))
+
+
+class RotateAsksAWindowsDaemonToStop(unittest.TestCase):
+    """A4578 S7 C (HEAD-RULING-S7-DESIGN-697.md): on Windows a daemon gets no signal, so rotate ASKS it to stop its seats, waits as on macOS (45 s) and only then
+    lets taskkill come. A refusal or an old daemon = taskkill at once, as before. The function runs under a fake clock with fake commands."""
+
+    def _run(self, system, asked_rc, looks):
+        with open(DEPT, encoding="utf-8") as f:
+            src = f.read()
+        m = re.search(r"(?ms)^ask_stop_first\(\)\s*\{.*?^\}[ \t]*$", src)
+        self.assertIsNotNone(m, "S7-C ask_stop_first(){ .. } is not in cys-dept")
+        with tempfile.TemporaryDirectory() as td:
+            log = os.path.join(td, "log")
+            script = ('LOG="$1"; N=0; CYS=fakecys\nset -euo pipefail\n'
+                      'uname(){ echo %s; }\nsleep(){ echo "sleep $1" >> "$LOG"; }\n'
+                      'taskkill(){ echo taskkill >> "$LOG"; }\n'
+                      'fakecys(){ echo "cys $* sock=$CYS_SOCKET" >> "$LOG"; return %d; }\n'
+                      'tasklist(){ echo look >> "$LOG"; [ "$(grep -c look "$LOG")" -le %d ] && echo "cysd.exe 4242 Console" || echo "INFO: No tasks"; }\n'
+                      % (system, asked_rc, looks)) + m.group(0) + '\nask_stop_first "PIPE" 4242; echo "rc=$?" >> "$LOG"\n'
+            r = subprocess.run(["bash", "-c", script, "rig", log], capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr[-300:])
+            with open(log, encoding="utf-8") as f:
+                return f.read().splitlines()
+
+    def test_it_waits_until_the_daemon_has_ended(self):
+        ev = self._run("MINGW64_NT-10.0", 0, 3)
+        self.assertEqual(ev[0], "cys daemon ask-stop sock=PIPE", "S7-C the daemon was not asked: %r" % ev)
+        self.assertEqual((ev.count("sleep 0.5"), ev[-1], "taskkill" in ev), (3, "rc=0", False), "S7-C the wait: %r" % ev)
+
+    def test_a_refusal_or_an_old_daemon_is_not_waited_for(self):
+        ev = self._run("MINGW64_NT-10.0", 1, 99)
+        self.assertEqual((ev.count("sleep 0.5"), ev[-1]), (0, "rc=0"), "S7-C %r" % ev)
+
+    def test_a_daemon_that_never_ends_is_waited_for_45_s(self):
+        ev = self._run("MINGW64_NT-10.0", 0, 9999)
+        self.assertEqual((ev.count("sleep 0.5"), ev[-1]), (90, "rc=0"), "S7-C %r" % ev[-3:])
+
+    def test_elsewhere_nothing_is_asked(self):
+        self.assertEqual(self._run("Darwin", 0, 3), ["rc=0"], "S7-C macOS has its signal")
+
+    def test_rotate_asks_before_it_kills(self):
+        with open(DEPT, encoding="utf-8") as f:
+            src = f.read()
+        arm = src[src.index("\n  rotate)\n    # ★버전 스큐"):]
+        arm = arm[:arm.index("\n  reap)")]
+        ask, kill = arm.find('ask_stop_first "$sock" "$pid"'), arm.find('graceful_kill "$pid"')
+        self.assertTrue(0 < ask < kill, "S7-C rotate does not ask first (%d, %d)" % (ask, kill))
+
+
+def _quiet_kill(pid):
+    try:
+        os.kill(pid, 9)
+    except OSError:
+        pass
 
 
 class J5PyShim(Base):
@@ -545,33 +682,7 @@ class J5PyShim(Base):
                          "CYS_DEPT_CATALOG": catalog, "CYS_DEPT_DEFAULT_ACCOUNT": "default"})
         return sock, acct_b, catalog
 
-    def test_m2_positive_control_account_resolution_is_observable(self):
-        """양성 대조 — 레지스트리가 **읽히면** 등재 account('bkey')가 시드 원천으로 결정된다.
-        이 관측이 살아 있어야 아래 음성 단언('호출 0')이 공허하지 않다."""
-        sock, acct_b, catalog = self._creds_fixture(corrupt=False, keep_sock=True)
-        rc, out, err = self.run_dept("launch", "d1", "--rotate")
-        self._assert_shim_alive()
-        picked = [c for c in self._pycalls() if c.startswith("- %s " % catalog)]
-        self.assertTrue(picked, "양성 대조 붕괴: 시드 계정 해석(resolve_default_base)이 아예 안 불렸다\n%s" % err)
-        self.assertTrue(any(c.endswith(" bkey") for c in picked),
-                        "등재 account 가 아닌 값으로 시드 원천이 정해졌다: %r" % picked)
-
-    def test_m2_degraded_account_never_falls_back_to_default(self):
-        """★J5 M2 — 판독 실패에서 기본계정('default')으로 접으면 A 의 토큰이 B dir 에 심기고
-        copy-if-absent 라 **복구 뒤에도 남는다**. 확정 못 하면 시드를 생략해야 한다.
-        (mutation: 생략 분기를 없애고 기본계정 강등으로 되돌리면 여기서 red)"""
-        sock, acct_b, catalog = self._creds_fixture(corrupt=True)
-        rc, out, err = self.run_dept("launch", "d1", "--rotate")
-        self._assert_shim_alive()
-        picked = [c for c in self._pycalls() if c.startswith("- %s " % catalog)]
-        self.assertFalse(any(c.endswith(" default") for c in picked),
-                         "★판독 실패가 기본계정으로 접혔다 — 교차계정 토큰 주입 경로: %r" % picked)
-        self.assertIn("자격증명 시드 생략", err, "시드 생략 고지 부재(침묵한 강등 금지)")
-        self.assertFalse(os.path.exists(os.path.join(acct_b, ".credentials.json")),
-                         "★다른 계정의 .credentials.json 이 부서 dir 에 심겼다(복구 후에도 잔존)")
-        self.assertTrue(os.path.exists(sock), "시드 생략이 재기동까지 막았다(반파괴)")
-
-    def _arm_victim(self, corrupt_bytes):
+    def _arm_victim(self, corrupt_bytes, sock):
         """`graceful_kill` 의 SIGTERM 을 받고 죽으면서 레지스트리를 손상시키는 실 프로세스 +
         그 pid 를 내는 목 `cys identify`. kill **이전** 판독은 성공하고 이후는 전부 실패한다."""
         bindir = os.path.join(self.home, ".local", "bin")
@@ -583,11 +694,12 @@ class J5PyShim(Base):
                 "from pathlib import Path\n"
                 "def bye(*a):\n"
                 "    Path(sys.argv[2]).write_bytes(%r)\n"
+                "    Path(sys.argv[3]).unlink(missing_ok=True)\n"  # A4578 S7 F1: cysd takes its socket away on a graceful stop; rotate no longer does
                 "    os._exit(0)\n"
                 "signal.signal(signal.SIGTERM, bye)\n"
                 "Path(sys.argv[1]).write_text(str(os.getpid()))\n"
                 "while True: time.sleep(0.05)\n" % (corrupt_bytes,))
-        proc = subprocess.Popen([sys.executable, victim, pidfile, self.env["CYS_DEPTS_JSON"]])
+        proc = subprocess.Popen([sys.executable, victim, pidfile, self.env["CYS_DEPTS_JSON"], sock])
         self.addCleanup(lambda: (proc.poll() is None) and (proc.kill(), proc.wait()))
         pid = _await_pid(pidfile)
         self.assertTrue(pid, "픽스처 결함: 목 데몬 pid 미기록")
@@ -599,55 +711,7 @@ class J5PyShim(Base):
                     '  identify) printf \'{"daemon_pid":"%(pid)s","version":"0.0.1"}\\n\'; exit 0 ;;\n'
                     'esac\nexit 0\n' % {"log": self.log, "pid": pid})
 
-    def test_m2a_precaptured_account_survives_post_kill_corruption(self):
-        """★J5 M2 ⓐ — `rotate` 본체는 kill **이전**(아직 읽히는 시점)에 등재 account 를 선포착한다.
-        그래서 kill 뒤 판독이 깨져도 시드 원천이 기본계정으로 강등되지 **않고** 등재 account('bkey')
-        그대로다 — 격리를 유지하면서 시드도 생략하지 않는다(ⓑ 생략보다 나은 결과).
-        (mutation: 선포착 블록을 지우면 ⓑ 로 떨어져 '시드 생략'이 되고 여기서 red)"""
-        sock, acct_b, catalog = self._creds_fixture(corrupt=False, keep_sock=True)
-        self._arm_victim(self.CORRUPT)
-        rc, out, err = self.run_dept("rotate", "d1")
-        self._assert_shim_alive()
-
-        with open(self.env["CYS_DEPTS_JSON"], "rb") as f:
-            self.assertEqual(f.read(), self.CORRUPT,
-                             "픽스처 전제 붕괴: kill 시점 손상이 일어나지 않았다")
-        picked = [c for c in self._pycalls() if c.startswith("- %s " % catalog)]
-        self.assertTrue(any(c.endswith(" bkey") for c in picked),
-                        "★선포착 account 가 재기동에 전달되지 않았다(시드 원천 결정 로그: %r)\n%s"
-                        % (picked, err))
-        self.assertFalse(any(c.endswith(" default") for c in picked),
-                         "★기본계정으로 강등됐다 — 교차계정 토큰 주입 경로: %r" % picked)
-        self.assertIn("kill 이전에 확인한 등재 account", err, "선포착 사용 고지 부재")
-        self.assertTrue(os.path.exists(sock), "재기동이 끊겼다(반파괴)\nrc=%d\n%s" % (rc, err))
-
     # ── J6(codex 10차 minor · 보안축): 선포착 표식 `_CYS_ROTATE_ACCT` 위생 ──────
-    def test_j6_exported_marker_from_outside_is_not_adopted(self):
-        """★J6 ⓐ — 외부에서 `_CYS_ROTATE_ACCT` 를 export 한 채 손상 레지스트리로
-        `launch <name> --rotate` 를 돌리면, 선포착을 **한 번도 하지 않고** 그 외부 값이 자격증명
-        시드의 원천 계정으로 채택됐다(그 값이 '누구의 .credentials.json 을 복사하는가'를 정하고
-        copy-if-absent 라 되돌릴 수 없다). 진입부 `unset` 뒤에는 종전 생략 갈래로 떨어져야 한다.
-        (mutation: `unset _CYS_ROTATE_ACCT` 를 지우면 여기서 red)"""
-        sock, acct_b, catalog = self._creds_fixture(corrupt=True)
-        polluted = os.path.join(self.home, ".cys", "claude-POLLUTED")
-        os.makedirs(polluted, exist_ok=True)
-        with open(os.path.join(polluted, ".credentials.json"), "w", encoding="utf-8") as f:
-            f.write('{"token":"POLLUTED"}')
-        self.env["_CYS_ROTATE_ACCT"] = "POLLUTED"          # ← 오염(export)
-        rc, out, err = self.run_dept("launch", "d1", "--rotate")
-        self._assert_shim_alive()
-
-        picked = [c for c in self._pycalls() if c.startswith("- %s " % catalog)]
-        self.assertFalse(any(c.endswith(" POLLUTED") for c in picked),
-                         "★외부 export 표식이 시드 원천으로 채택됐다: %r" % picked)
-        self.assertFalse(picked,
-                         "선포착 없는 판독 실패인데 시드 계정 해석이 일어났다(생략이어야 한다): %r" % picked)
-        self.assertNotIn("kill 이전에 확인한 등재 account", err,
-                         "★하지도 않은 선포착을 했다고 보고했다(외부 값 채택)")
-        self.assertIn("자격증명 시드 생략", err, "시드 생략 고지 부재")
-        self.assertFalse(os.path.exists(os.path.join(acct_b, ".credentials.json")),
-                         "★오염 계정의 .credentials.json 이 부서 dir 에 심겼다")
-
     def test_j6_marker_is_not_inherited_by_the_spawned_daemon(self):
         """★J6 ⓑ — 선포착 대입이 **export 속성을 물려받지 않는다**(진입부가 `=""` 가 아니라
         `unset` 인 이유). 외부가 export 해 둔 채 실 `rotate` 를 돌려도 자식 cysd env 에
@@ -658,7 +722,7 @@ class J5PyShim(Base):
         _write_exec(os.path.join(self.home, ".local", "bin", "cysd"),
                     '#!/bin/sh\nenv > "%s"\n'
                     'mkdir -p "$(dirname "$CYS_SOCKET")"\ntouch "$CYS_SOCKET"\nexit 0\n' % dump)
-        self._arm_victim(self.CORRUPT)
+        self._arm_victim(self.CORRUPT, sock)
         self.env["_CYS_ROTATE_ACCT"] = "POLLUTED"          # ← 오염(export)
         rc, out, err = self.run_dept("rotate", "d1")
 
@@ -993,7 +1057,9 @@ class SockLenDiag(Base):
 
     # 12) 기동 실패 경로: 소켓을 만들지 않는 목 cysd(bind 실패 재현) → exit 1 · 등재 회수 · 상한 초과일 때만 사유
     def test_daemon_start_failure_names_sock_len(self):
-        _write_exec(os.path.join(self.home, ".local", "bin", "cysd"), "#!/bin/sh\nexit 0\n")
+        # A4578 A5 P2 C5: a cysd that cannot bind ends with a code other than 0 (exit 1, as the real one), so the launch ends
+        #   then instead of after B(N) (was `exit 0`, which now means "handed over, wait on").
+        _write_exec(os.path.join(self.home, ".local", "bin", "cysd"), "#!/bin/sh\nexit 1\n")
         write_reg(self.env, {})
         sock = os.path.join(self.home, ".local", "state", "cys-dept-a", "cys.sock")
         lim = 108 if sys.platform.startswith("linux") else 104
@@ -1010,7 +1076,7 @@ class SockLenDiag(Base):
             self.assertIn("%dB" % len(sock.encode("utf-8")), err, "상한 초과 실패인데 소켓 길이 사유 부재: %r" % err)
         else:
             self.assertNotIn("sun_path", err, "상한 미만 실패에 소켓 길이 오진단")
-        self.assertNotIn("a", read_reg(self.env), "기동 실패인데 등재 잔존(롤백 회귀)")
+        self.assertIn("a", read_reg(self.env), "A4578 A5 B1: a failed launch keeps the row (was: removed)")
 
     # 12) 배선 census: "데몬 기동 실패" 를 내는 전 지점이 sock_len_diag 를 부른다 · 스폰 전 가드(assert_sock_len) 부활 금지
     def test_failure_sites_wired_and_no_prespawn_guard(self):

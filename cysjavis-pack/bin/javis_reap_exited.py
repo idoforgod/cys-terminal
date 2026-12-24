@@ -22,16 +22,15 @@ CSO_DIRECTIVE [절대규칙 — exited surface 자동 reap](제품 기본 절차
   - grace_not_elapsed / state_changed → 실패 아님(deferred). grace(기본 60s)는 포렌식·
     노드복구 창이며, 데몬 자동 reap 레인(reap_exited_surfaces · 기본 활성 · 큐 잔존 무관
     회수)이 grace 경과 시 어차피 회수한다 — 다음 사이클 재시도로 수렴.
-  - queue_not_empty → `cys queue clear <ref>`(권위 role + exited 예외 = exited_reclaim,
-    queue.dropped 감사) 선행 후 reap 1회 재시도하는 2단계. reap 이 큐를 자동 drop 하지
-    않는 것은 설계다(인멸을 명시 행위로 강제).
+  - queue_not_empty → 큐를 비우지 않는다(A6935). 역할 있는 좌석 = "waiting"(데몬이 대기 메시지를 같은 역할의
+    다음 좌석에 넘긴다), 역할 없는 좌석 = "queue-held-no-role" 로 보고(ok=False).
   - 그 외(caller_unresolved·caller_role_forbidden·active_surface·agent_still_alive·
     daemon_ancestor) → 진짜 거부로 보고(ok=False). caller_* 는 이 스크립트를 master/cso
     pane 안에서 실행해야 한다는 신호다(수동 회수는 '누가'가 감사의 핵심 — 익명 금지).
 
 ★수동 RPC 의 실효 창(정직 표기): 데몬 자동 reap 레인이 기본 활성이므로, 이 도구의 실효는
   ①grace 경과 후 자동 틱(기본 30s 간격)보다 앞선 즉시 회수 ②자동 레인 비활성
-  (CYS_REAP_EXITED=0) 환경 ③큐 잔존 좌석의 명시 2단계 정리 — 셋이다.
+  (CYS_REAP_EXITED=0) 환경 ③큐 잔존 좌석의 "waiting"·보고 — 셋이다.
 
 ★안전 불변식(코드 강제·deny-by-default):
   - reap 은 오직 exited==true 로 수집된 ref 에만 호출된다. live(exited=false) surface 는
@@ -162,7 +161,7 @@ def _legacy_unavailable(rc, err):
     return rc == 1 and "method_not_found" in e
 
 
-def _reap_one(ref, runner):
+def _reap_one(ref, runner, role=None):
     """단일 ref 회수 시도 — (action, ok, detail) 반환. 사유별 분기는 여기 한 곳.
     action="unclassified" 는 호출측이 _still_present race 판정으로 마무리한다."""
     rc, _out, err = runner(["cys", "reap-surface", ref])
@@ -180,15 +179,11 @@ def _reap_one(ref, runner):
         # 사이클이 수렴한다. partial-failure 허위 경보를 내지 않는다.
         return "deferred-" + reason, True, ""
     if reason == "queue_not_empty":
-        # 2단계: 큐 인멸은 명시 행위(queue.clear exited_reclaim 예외·queue.dropped 감사)
-        # 로만 — 정리 후 reap 1회 재시도.
-        qrc, _qo, qerr = runner(["cys", "queue", "clear", ref])
-        if qrc != 0:
-            return "queue-clear-failed", False, (qerr or "").strip()[:200]
-        rc3, _o3, err3 = runner(["cys", "reap-surface", ref])
-        if rc3 == 0:
-            return "reaped-after-queue-clear", True, ""
-        return "reap-denied", False, (err3 or "").strip()[:200]
+        # 큐를 비우지 않는다(A6935): clear 는 대기 메시지를 저장 없이 버린다. 역할 있는 좌석의 메시지는 데몬이 다음 좌석에
+        # 순서대로 넘긴다(park_active_to_restored) → "waiting". 역할 없는 좌석은 넘길 곳이 없어 보고한다.
+        if isinstance(role, str) and role.strip():
+            return "waiting", True, ""
+        return "queue-held-no-role", False, "queue_not_empty; no role: not cleared, tell the head"
     if reason is not None:
         # caller_unresolved/caller_role_forbidden = master/cso pane 밖 실행 신호,
         # active_surface/agent_still_alive/daemon_ancestor = 진짜 거부 — 그대로 보고.
@@ -204,7 +199,7 @@ def reap(targets, runner=_run, dry_run=False, log_dir=None):
         if dry_run:
             results.append(dict(t, action="dry-run", snapshot=None, ok=True))
             continue
-        action, ok, detail = _reap_one(ref, runner)
+        action, ok, detail = _reap_one(ref, runner, t.get("role"))
         if action == "unclassified" and not _still_present(ref, runner):
             # ★실측된 race(E2E 2026-07-16): fetch↔reap 사이 타 주체(데몬 자동 레인·CSO)가
             #   선회수. 대상 소멸 = 목적 달성 — partial-failure 허위 경보를 내지 않는다.
@@ -344,26 +339,21 @@ def self_test():
         if not (r6[0]["ok"] and r6[0]["action"] == "deferred-grace_not_elapsed"):
             fails.append("⑩grace 미경과가 deferred 로 처리되지 않음: %s" % r6)
 
-        # ⑪ queue_not_empty 2단계: queue clear(exited_reclaim) 선행 후 reap 재시도 성공.
-        two_calls = []
+        # ⑪ queue_not_empty: 큐를 비우지 않는다 — 역할 있음 = waiting, 역할 없음 = 보고.
         def stub_queue(cmd, timeout=TIMEOUT):
             two_calls.append(cmd)
             if cmd[:2] == ["cys", "reap-surface"]:
-                n = len([c for c in two_calls if c[:2] == ["cys", "reap-surface"]])
-                if n == 1:
-                    return 7, "", "error: reap_denied: surface.reap denied: queue_not_empty"
-                return 0, "", ""
+                return 7, "", "error: reap_denied: surface.reap denied: queue_not_empty"
             if cmd[:2] == ["cys", "read-screen"]:
                 return 0, "x", ""
             return 0, "", ""
-        r7 = reap(t, runner=stub_queue, log_dir=td)
-        if not (r7[0]["ok"] and r7[0]["action"] == "reaped-after-queue-clear"):
-            fails.append("⑪queue 2단계 실패: %s" % r7)
-        seq = [c for c in two_calls if c[:2] in (["cys", "reap-surface"], ["cys", "queue"])]
-        if seq != [["cys", "reap-surface", "surface:2"],
-                   ["cys", "queue", "clear", "surface:2"],
-                   ["cys", "reap-surface", "surface:2"]]:
-            fails.append("⑪b 2단계 호출 순서 불일치: %s" % seq)
+        for role, action, ok in (("worker", "waiting", True), (None, "queue-held-no-role", False)):
+            two_calls = []
+            r7 = reap([dict(t[0], role=role)], runner=stub_queue, log_dir=td)
+            if (r7[0]["action"], r7[0]["ok"]) != (action, ok):
+                fails.append("⑪queue_not_empty 처리 불일치: %s" % r7)
+            if any(c[:2] == ["cys", "queue"] for c in two_calls):
+                fails.append("⑪b 큐를 건드림: %s" % two_calls)
 
         # ⑫ 그 외 게이트 거부(caller_role_forbidden 등)는 진짜 거부로 보고(ok=False).
         def stub_forbidden(cmd, timeout=TIMEOUT):
@@ -385,7 +375,7 @@ def self_test():
                       "covers": "불변식(bool엄격·ref검증)·빈입력·정상reap(신RPC)·스냅샷·"
                                 "degrade·reap실패보고·선회수race·조회불가미집행·dry-run·"
                                 "구바이너리폴백(명시증거한정)·구데몬스큐폴백(method_not_found)·"
-                                "grace-deferred·queue2단계·게이트거부",
+                                "grace-deferred·queue 보존·게이트거부",
                      },
                      ensure_ascii=False))
     return 0

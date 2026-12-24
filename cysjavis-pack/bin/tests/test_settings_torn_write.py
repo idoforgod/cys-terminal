@@ -110,7 +110,7 @@ for mod in PY_WRITERS:
     check("2 %s: settings 제자리 쓰기 0" % mod, not inplace, repr(inplace))
     check("2 %s: mkstemp 경유" % mod, "mkstemp(" in code or "atomic_write" in code)
 
-for rs, needle in (("src/pack.rs", "write_atomic(settings_path"),
+for rs, needle in (("src/pack.rs", "write_atomic_mode(settings_path"),
                    ("src/bin/cys.rs", "std::fs::write(settings_path")):
     rp = os.path.join(REPO, rs)
     if not os.path.isfile(rp):

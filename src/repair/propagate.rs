@@ -16,7 +16,7 @@ use super::ledger::{
     self, DirIdentity, GateVerdict, HoldCause, JobState, LaneRecord, MergeRecord, PackGeneration, RegisteredLanes,
     RepairRecord,
 };
-use super::platform::ApplyForm;
+use super::platform::{ApplyForm, WINDOWS_REPAIR_TRUTH_KO};
 use super::rehearsal::CheckResult;
 use super::types::{Classification, LaneKey, LaneState, Observed, RepairError, RepairId, RepairState, TargetState};
 use std::path::{Path, PathBuf};
@@ -306,13 +306,20 @@ pub const AWAITING_FINAL_APPROVAL_EN: &str =
 /// The sentence of a HELD cause (what `cys repair gate` and `task-prompt` print). Built from what the gate
 /// observed — never a promise of an automatic way out that cannot come (P3 · F1-3 / F2-4).
 pub fn hold_text(cause: &HoldCause) -> String {
+    hold_text_on(cause, super::platform::on_windows())
+}
+
+/// A5795: [`hold_text`] per OS form (`windows` = what a Windows user can do today).
+pub fn hold_text_on(cause: &HoldCause, windows: bool) -> String {
     match cause {
         HoldCause::Pending { pending, conflict } => {
             let mut s = format!("이 부서가 아직 따라잡지 못한 수리가 있습니다(대기 {pending}건 · 승인이 필요한 충돌 {conflict}건)");
             if *pending > 0 {
                 s.push_str(" — 대기 건은 이 부서 데몬의 다음 차례에 결정됩니다(데몬이 꺼져 있으면 결정되지 않습니다)");
             }
-            if *conflict > 0 {
+            if *conflict > 0 && windows {
+                s.push_str(&format!(" — 승인이 필요한 충돌 건은 데몬이 적용하지 않습니다 — {WINDOWS_REPAIR_TRUTH_KO}"));
+            } else if *conflict > 0 {
                 s.push_str(" — 승인이 필요한 충돌 건은 데몬이 적용하지 않고, 이 부서의 후보 · 리뷰어 두 서명 · 주인의 최종 승인이 있어야 풀립니다(Windows 에서는 이 최종 승인 경로가 이 릴리스에 아직 없습니다 · P12)");
             }
             s.push_str(" · 수리 티켓과 팀 편성은 되고, 일반 작업 배정은 풀린 뒤에 됩니다(cys repair status)");
@@ -323,6 +330,9 @@ pub fn hold_text(cause: &HoldCause) -> String {
         HoldCause::PackInstanceChanged => {
             "이 부서의 팩이 바뀌었습니다(pack instance changed — first pass not done) — 이 부서의 데몬이 켜져 있으면 다음 차례에 팩 식별을 다시 맞추고 행을 새로 결정합니다. 그 결과 대기 건이나 승인이 필요한 충돌이 남으면 계속 보류되고, 데몬이 꺼져 있으면 열리지 않습니다".to_string()
         }
+        HoldCause::AwaitingFinalApproval { rows } if windows => format!(
+            "이 부서의 기동 필수·보호장치 수리 충돌 {rows}건: 데몬은 이 행을 적용하지 않고, 윈도우에서 최종 승인을 받을 수 있게 될 때까지 이 부서의 일반 작업 배정은 보류됩니다 ({AWAITING_FINAL_APPROVAL_EN}) — {WINDOWS_REPAIR_TRUTH_KO}"
+        ),
         HoldCause::AwaitingFinalApproval { rows } => format!(
             "이 부서의 기동 필수·보호장치 수리 충돌 {rows}건: 이 부서에서 후보, 리뷰어 두 서명, 주인의 최종 승인이 필요합니다 ({AWAITING_FINAL_APPROVAL_EN}) — 데몬은 이 행을 적용하지 않습니다. Windows 에서는 기동 필수 파일의 최종 승인 경로가 이 릴리스에 아직 없습니다(P12 의 승인 경로가 필요합니다) — 그때까지 이 부서의 일반 작업 배정은 보류됩니다"
         ),
@@ -423,11 +433,15 @@ pub fn conflict_summary_line_in(root: &Path, registry: &Path) -> Option<String> 
     }
     by_lane.sort();
     let list: Vec<String> = by_lane.iter().map(|(l, v)| format!("{l}({})", v.join(", "))).collect();
-    Some(format!(
-        "수리 충돌로 남은 부서 {}곳: {} — 일반 수리 충돌은 작업 배정을 막지 않고 그 부서의 티켓마다 경고로 따라갑니다(합치는 길: 그 부서 워커가 `cys repair begin --joins <R>` 로 합친 뒤 `cys repair recheck <R>`). [{APPROVAL_MARK}] 표시는 작업 배정을 막습니다(그 부서의 후보 · 리뷰어 두 서명 · 주인의 최종 승인)",
-        by_lane.len(),
-        list.join(", ")
-    ))
+    Some(conflict_summary_text(by_lane.len(), &list.join(", "), super::platform::on_windows()))
+}
+
+/// The sentence of [`conflict_summary_line_in`] per OS form (A5795).
+fn conflict_summary_text(lanes: usize, list: &str, windows: bool) -> String {
+    let held = if windows { format!(" — {WINDOWS_REPAIR_TRUTH_KO}") } else { "(그 부서의 후보 · 리뷰어 두 서명 · 주인의 최종 승인)".to_string() };
+    format!(
+        "수리 충돌로 남은 부서 {lanes}곳: {list} — 일반 수리 충돌은 작업 배정을 막지 않고 그 부서의 티켓마다 경고로 따라갑니다(합치는 길: 그 부서 워커가 `cys repair begin --joins <R>` 로 합친 뒤 `cys repair recheck <R>`). [{APPROVAL_MARK}] 표시는 작업 배정을 막습니다{held}"
+    )
 }
 
 // ───────────────────────────── the pack-instance pass (I8 · K2 · K7 · L1 · L5 · O4 · O5) ─────────────────────────────
@@ -1329,11 +1343,27 @@ pub fn approval_conflict_text(rec: &RepairRecord) -> String {
         super::types::Trigger::Grant => "grant",
         super::types::Trigger::Update => "update",
     };
+    approval_conflict_text_on(&files.join(" "), trigger, rec.id.as_str(), super::platform::on_windows())
+}
+
+/// The sentence of [`approval_conflict_text`] per OS form (A5795). The stored row is cut at 400 characters
+/// ([`finish_as`]): the Windows form says the facts first, so only the command can be cut.
+fn approval_conflict_text_on(files: &str, trigger: &str, id: &str, windows: bool) -> String {
+    if windows {
+        return format!("{APPROVAL_CONFLICT_PREFIX} — {WINDOWS_REPAIR_TRUTH_KO} · 이 부서의 후보를 준비하려면: cys repair begin --files {files} --trigger {trigger} --resolves {id}");
+    }
     format!(
-        "{APPROVAL_CONFLICT_PREFIX} — 이 부서의 워커가 `cys repair begin --files {} --trigger {trigger} --resolves {}` 로 이 부서의 수리를 시작해 후보를 만들고, 리뷰어 두 서명과 주인의 최종 승인을 받습니다(cys repair status · {AWAITING_FINAL_APPROVAL_EN})",
-        files.join(" "),
-        rec.id.as_str()
+        "{APPROVAL_CONFLICT_PREFIX} — 이 부서의 워커가 `cys repair begin --files {files} --trigger {trigger} --resolves {id}` 로 이 부서의 수리를 시작해 후보를 만들고, 리뷰어 두 서명과 주인의 최종 승인을 받습니다(cys repair status · {AWAITING_FINAL_APPROVAL_EN})"
     )
+}
+
+/// The cause of the origin lane's own approval-class row whose approved bytes are not live any more, per
+/// OS form (A5795).
+fn approved_bytes_gone_text(windows: bool) -> String {
+    if windows {
+        return format!("이 부서에서 승인되어 적용된 수리의 내용이 지금 살아 있지 않습니다 — 다시 적용할 후보를 이 부서의 수리로 준비할 수 있습니다(cys repair status) — {WINDOWS_REPAIR_TRUTH_KO}");
+    }
+    "이 부서에서 승인되어 적용된 수리의 내용이 지금 살아 있지 않습니다 — 다시 적용하려면 이 부서의 수리로 후보·리뷰어 두 서명·주인의 최종 승인을 거칩니다(cys repair status)".to_string()
 }
 
 /// RULINGS HJ1 (+ U1 (a), R6, R7, interpretation 42) — a row of a boot-critical / protection-related
@@ -1701,7 +1731,7 @@ fn decide_pending(
     if approval {
         // the ORIGIN's own approval-class row (receiving lanes never reach here — HJ1): its approved
         // bytes are not live any more; the daemon writes nothing without a new approval
-        return finish(env, rec, stored, row, LaneState::Conflict, "이 부서에서 승인되어 적용된 수리의 내용이 지금 살아 있지 않습니다 — 다시 적용하려면 이 부서의 수리로 후보·리뷰어 두 서명·주인의 최종 승인을 거칩니다(cys repair status)", stamp, report);
+        return finish(env, rec, stored, row, LaneState::Conflict, &approved_bytes_gone_text(super::platform::on_windows()), stamp, report);
     }
     if *bound == Bound::Unknown {
         let why = "팩 세대를 알 수 없어 이번 차례에는 적용하지 않습니다";

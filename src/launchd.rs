@@ -71,6 +71,7 @@ pub fn render_plist(daemon: &Path, log: &Path) -> String {
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>ThrottleInterval</key><integer>10</integer>
+  <key>ProcessType</key><string>Interactive</string>
   <key>StandardOutPath</key><string>{log}</string>
   <key>StandardErrorPath</key><string>{log}</string>
 </dict>
@@ -135,19 +136,58 @@ fn extract_env_path(content: &str) -> Option<String> {
     Some(s.split("</string>").next()?.to_string())
 }
 
-/// 현재 기록된 plist가 원하는 상태와 일치하는가 — **cysd 경로 ∧ PATH env** 둘 다.
+/// 현재 기록된 plist가 원하는 상태와 일치하는가 — **cysd 경로 ∧ PATH env ∧ ProcessType Interactive**.
 /// plist가 없거나 파싱 실패 시 false(=불일치로 간주 → 재기록 유도).
 fn plist_path_matches(daemon: &Path) -> bool {
-    let Ok(content) = std::fs::read_to_string(plist_path()) else {
-        return false;
-    };
-    let path_ok = extract_program_path(&content).as_deref()
+    std::fs::read_to_string(plist_path()).is_ok_and(|content| plist_text_matches(&content, daemon))
+}
+
+/// plist_path_matches on a plist text (A5 PT: testable without the user's LaunchAgents file).
+fn plist_text_matches(content: &str, daemon: &Path) -> bool {
+    let path_ok = extract_program_path(content).as_deref()
         == Some(xml_escape(&daemon.display().to_string()).as_str());
     // ★B3(#6): PATH 결손·드리프트도 stale 이다. 이 항이 없으면 구형 plist 가 '신선'으로
     //   판정돼 재기록되지 않고, 결손이 그 기계에 영구 잔존한다.
-    let env_ok = extract_env_path(&content).as_deref()
+    let env_ok = extract_env_path(content).as_deref()
         == Some(xml_escape(&launchd_env_path(&crate::home_dir())).as_str());
-    path_ok && env_ok
+    // A5 PT (CEO A4720): a plist without the Interactive class (all before this row) is stale too.
+    path_ok && env_ok && content.contains("<key>ProcessType</key><string>Interactive</string>")
+}
+
+/// A4578 A5 M3 (`cys daemon start`): the base service before a start. No plist = Missing; a plist for this daemon and
+/// PATH that launchd has loaded = Present; anything else = Stale, which `register_if_absent` repairs.
+pub fn base_task_state(daemon: &Path) -> crate::BaseTaskState {
+    if !plist_path().exists() {
+        crate::BaseTaskState::Missing
+    } else if plist_path_matches(daemon) && is_loaded() {
+        crate::BaseTaskState::Present
+    } else {
+        crate::BaseTaskState::Stale
+    }
+}
+
+/// A4578 A5 P1 (head ruling P1 M2): what `cys daemon start` may register or repair. Only a cysd inside
+/// /Applications/cys.app or ~/Applications/cys.app (the app's rule for its own registration: classify_bundle_dir in
+/// src-tauri main.rs), and never over a plist whose program file exists and is another cysd. Err = the reason; the
+/// caller then takes the failed-registration branch (one line, one direct start).
+pub fn start_may_register(daemon: &Path) -> Result<(), String> {
+    let apps = daemon
+        .parent()
+        .filter(|d| d.ends_with("cys.app/Contents/MacOS"))
+        .and_then(|d| d.parent()?.parent()?.parent());
+    let is = |d: PathBuf| apps == Some(std::fs::canonicalize(&d).unwrap_or(d).as_path()); // `daemon` is resolved: so are these
+    let installed = is("/Applications".into()) || is(crate::home_dir().join("Applications"));
+    if !installed || daemon.to_string_lossy().contains("/AppTranslocation/") {
+        return Err(format!("{} is not inside /Applications or ~/Applications", daemon.display()));
+    }
+    let named = std::fs::read_to_string(plist_path()).ok().and_then(|c| extract_program_path(&c));
+    if let Some(other) = named.filter(|p| *p != xml_escape(&daemon.display().to_string())) {
+        let other = other.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&"); // xml_escape, reversed
+        if Path::new(&other).exists() {
+            return Err(format!("the service runs {other}, which exists: it is left as it is"));
+        }
+    }
+    Ok(())
 }
 
 /// 이 결과에서 launchd가 cysd 기동을 책임지는가 — 앱 setup이 **수동 spawn을 건너뛰고**
@@ -419,5 +459,272 @@ mod tests {
         assert!(launchd_will_serve(AlreadyRegistered));
         // 기존 데몬 가동 중(deferred) → launchd 미적재, connect로 충분 → 수동 경로 허용.
         assert!(!launchd_will_serve(DeferredDaemonRunning));
+    }
+
+    const PT_DAEMON: &str = "/Applications/cys.app/Contents/MacOS/cysd";
+
+    fn pt_lane() -> LanePlist<'static> {
+        LanePlist {
+            lane: "dept-7",
+            daemon: Path::new(PT_DAEMON),
+            log: Path::new("/srv/pt/cysd-dept-7.log"),
+            home: Path::new("/srv/pt"),
+            socket: Path::new("/srv/pt/.local/state/cys-dept-dept-7/cys.sock"),
+            pack: Path::new("/srv/pt/.cys/pack-dept-dept-7"),
+            account: Some(Path::new("/srv/pt/.cys/claude-dept-7")),
+        }
+    }
+
+    /// A5 PT (CEO A4720; head ruling HEAD-RULING-A4578-A5-PROCESSTYPE-684.md): the base and the lane plist both ask
+    /// launchd for the Interactive class, each exactly once.
+    #[test]
+    fn pt_both_plists_carry_process_type_interactive_once() {
+        let base = render_plist(Path::new(PT_DAEMON), Path::new("/tmp/cysd.log"));
+        let lane = render_lane_plist(&pt_lane());
+        for (what, p) in [("base", &base), ("lane", &lane)] {
+            assert_eq!(p.matches("<key>ProcessType</key><string>Interactive</string>").count(), 1, "{what}:\n{p}");
+            assert_eq!(p.matches("ProcessType").count(), 1, "{what}: one ProcessType key:\n{p}");
+        }
+    }
+
+    /// A5 PT: a base plist with the right cysd and the right PATH but no ProcessType (every plist written before this
+    /// row), or with another class, is stale, so register_if_absent writes it again; the current plist is not stale.
+    #[test]
+    fn pt_a_base_plist_without_interactive_is_stale_and_the_current_one_is_not() {
+        let daemon = Path::new(PT_DAEMON);
+        let fresh = render_plist(daemon, Path::new("/tmp/cysd.log"));
+        assert!(plist_text_matches(&fresh, daemon), "the current plist must read fresh:\n{fresh}");
+        let old: String = fresh.lines().filter(|l| !l.contains("ProcessType")).map(|l| format!("{l}\n")).collect();
+        assert_eq!(extract_program_path(&old).as_deref(), Some(PT_DAEMON), "old plist: right program:\n{old}");
+        let path = xml_escape(&launchd_env_path(&crate::home_dir()));
+        assert_eq!(extract_env_path(&old).as_deref(), Some(path.as_str()), "old plist: right PATH:\n{old}");
+        assert!(!plist_text_matches(&old, daemon), "right program and PATH, no ProcessType = stale:\n{old}");
+        let standard = old.replacen(
+            "  <key>RunAtLoad</key>",
+            "  <key>ProcessType</key><string>Standard</string>\n  <key>RunAtLoad</key>",
+            1,
+        );
+        assert!(standard.contains("<key>ProcessType</key><string>Standard</string>"), "{standard}");
+        assert!(!plist_text_matches(&standard, daemon), "ProcessType Standard = stale:\n{standard}");
+    }
+
+    /// A5 PT: both rendered plists pass `plutil -lint`, macOS's own plist parser.
+    #[test]
+    fn pt_plutil_lints_both_rendered_plists() {
+        let base = render_plist(Path::new(PT_DAEMON), Path::new("/tmp/cysd.log"));
+        let lane = render_lane_plist(&pt_lane());
+        for (what, text) in [("base", base), ("lane", lane)] {
+            let f = std::env::temp_dir().join(format!("cys-pt-lint-{}-{what}.plist", std::process::id()));
+            std::fs::write(&f, &text).expect("write the rendered plist");
+            let out = std::process::Command::new("/usr/bin/plutil").arg("-lint").arg(&f).output();
+            let _ = std::fs::remove_file(&f);
+            let out = out.expect("run /usr/bin/plutil");
+            assert!(out.status.success(), "{what}: plutil -lint: {}\n{text}", String::from_utf8_lossy(&out.stdout));
+        }
+    }
+}
+
+// A4578 A5 P2: each department lane has its own launchd service (rulings 4, 5 N3; addendum 2 A3/A4); used by lane_start.
+/// What the lane's launchd plist states (plan A5: cwd HOME and the lane's socket, pack and login folder).
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy)]
+pub struct LanePlist<'a> {
+    pub lane: &'a str,
+    pub daemon: &'a Path,
+    pub log: &'a Path,
+    pub home: &'a Path,
+    pub socket: &'a Path,
+    pub pack: &'a Path,
+    pub account: Option<&'a Path>,
+}
+/// The lane's launchd plist: RunAtLoad and KeepAlive false (only the base watcher restarts a lane); launchd waits 135 s
+/// after SIGTERM (the 120 s lane stop of P4 plus margin). No login folder of its own = no CYS_ACCOUNT_DIR key.
+#[doc(hidden)]
+pub fn render_lane_plist(p: &LanePlist) -> String {
+    let s = |path: &Path| xml_escape(&path.display().to_string());
+    let account = p.account.map(|a| format!("<key>CYS_ACCOUNT_DIR</key><string>{}</string>", s(a))).unwrap_or_default();
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>{label}</string>
+  <key>ProgramArguments</key><array><string>{daemon}</string></array>
+  <key>WorkingDirectory</key><string>{home}</string>
+  <key>EnvironmentVariables</key><dict><key>PATH</key><string>{path}</string><key>CYS_SOCKET</key><string>{socket}</string><key>CYS_PACK_DIR</key><string>{pack}</string>{account}</dict>
+  <key>RunAtLoad</key><false/>
+  <key>KeepAlive</key><false/>
+  <key>ExitTimeOut</key><integer>135</integer>
+  <key>ProcessType</key><string>Interactive</string>
+  <key>StandardOutPath</key><string>{log}</string>
+  <key>StandardErrorPath</key><string>{log}</string>
+</dict>
+</plist>
+"#,
+        label = xml_escape(&lane_label(p.lane)),
+        daemon = s(p.daemon),
+        home = s(p.home),
+        path = xml_escape(&launchd_env_path(p.home)),
+        socket = s(p.socket),
+        pack = s(p.pack),
+        log = s(p.log),
+    )
+}
+/// com.cysjavis.cysd.<lane>; a test build may take the rig's throwaway CYS_A5_TEST_LABEL (label_override_allowed).
+#[doc(hidden)]
+pub fn lane_label(lane: &str) -> String {
+    match std::env::var("CYS_A5_TEST_LABEL") {
+        Ok(v) if label_override_allowed(&v, !cfg!(debug_assertions)) => v,
+        _ => format!("{LAUNCHD_LABEL}.{lane}"),
+    }
+}
+/// Head, RED list: only com.cysjavis.test.<name> (letters, digits, `.`, `-`, `_`), and never in a release build.
+#[doc(hidden)]
+pub fn label_override_allowed(value: &str, release_build: bool) -> bool {
+    let name = value.strip_prefix("com.cysjavis.test.").unwrap_or("");
+    !release_build && !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+}
+/// The registered installation's cysd: the program the base plist names (ruling 5 N3), else this process's own file.
+#[doc(hidden)]
+pub fn installed_daemon() -> Option<PathBuf> {
+    let named = std::fs::read_to_string(plist_path()).ok().and_then(|c| extract_program_path(&c));
+    let named = named.map(|p| PathBuf::from(p.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")));
+    named.filter(|p| p.is_file()).or_else(|| std::env::current_exe().ok())
+}
+/// `launchctl <args>` with at most `secs` seconds: Some(exit code, stdout), None = not run, no exit code or timed out.
+#[doc(hidden)]
+pub fn launchctl(args: &[&str], secs: u64) -> Option<(i32, String)> {
+    use std::io::Read;
+    let mut child = std::process::Command::new("launchctl").args(args).stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().ok()?;
+    let mut pipe = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut out = String::new();
+        let _ = pipe.read_to_string(&mut out);
+        out
+    });
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => return Some((st.code()?, reader.join().ok()?)),
+            Ok(None) if std::time::Instant::now() < end => std::thread::sleep(std::time::Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+/// `launchctl print`: 0 = loaded (`pid = N` names the job), 113 = no such service, else or no answer = unknown (Q2.3).
+#[doc(hidden)]
+pub fn label_reply(reply: Option<(i32, String)>) -> LabelReply {
+    match reply {
+        Some((0, out)) => LabelReply::Loaded { pid: out.lines().find_map(|l| l.trim().strip_prefix("pid = ")?.trim().parse().ok()) },
+        Some((113, _)) => LabelReply::NotLoaded,
+        _ => LabelReply::Unreadable,
+    }
+}
+/// A4578 A5 P5 (M5): the lane services of ours in `dir`: file name, Label and program (a cysd) agree; another file with our prefix is
+/// left alone, one line. Never by pattern.
+#[doc(hidden)]
+pub fn our_lane_services(dir: &Path) -> Vec<(String, PathBuf)> {
+    let files = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path());
+    files.filter_map(|p| Some((p.file_name()?.to_str()?.strip_suffix(".plist").filter(|l| l.starts_with("com.cysjavis.cysd."))?.to_string(), p)))
+        .filter(|(label, p)| is_ours(label, p)).collect()
+}
+fn is_ours(label: &str, plist: &Path) -> bool {
+    let text = std::fs::read_to_string(plist).unwrap_or_default();
+    let ours = text.contains(&format!("<key>Label</key><string>{label}</string>")) && extract_program_path(&text).is_some_and(|p| p.ends_with("/cysd"));
+    if !ours {
+        eprintln!("[cys] {}: not a service of ours, left alone", plist.display());
+    }
+    ours
+}
+/// One service out of launchd, measured: its job may take 44 s to stop. The plist is the caller's.
+fn boot_out(label: &str) -> Result<(), String> {
+    let target = format!("gui/{}/{label}", unsafe { libc::getuid() });
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(60); // one deadline for all questions (F-13)
+    let _ = launchctl(&["bootout", target.as_str()], 10);
+    while std::time::Instant::now() < end {
+        if label_reply(launchctl(&["print", target.as_str()], 10)) == LabelReply::NotLoaded {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    Err(format!("{label} is still in launchd; remove it with: launchctl bootout {target}"))
+}
+/// Every lane service of ours in `dir` out of launchd, all at once; Ok = their plists, for the caller to remove.
+#[doc(hidden)]
+pub fn boot_out_lane_services(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let ours = our_lane_services(dir);
+    let jobs: Vec<_> = ours.iter().map(|(label, _)| label.clone()).map(|l| std::thread::spawn(move || boot_out(&l))).collect();
+    let left: Vec<String> = jobs.into_iter().filter_map(|j| j.join().unwrap_or_else(|_| Err("a check of one service broke off".into())).err()).collect();
+    if left.is_empty() { Ok(ours.into_iter().map(|o| o.1).collect()) } else { Err(left.join("; ")) }
+}
+/// The service of one lane that its owner deleted: out of launchd, then its plist. Ok(false) = there is none.
+#[doc(hidden)]
+pub fn remove_lane_service(lane: &str) -> Result<bool, String> {
+    let label = lane_label(lane);
+    let plist = plist_path().with_file_name(format!("{label}.plist"));
+    if plist.exists() {
+        if !is_ours(&label, &plist) {
+            return Ok(false);
+        }
+        boot_out(&label)?;
+        return std::fs::remove_file(&plist).map(|()| true).map_err(|e| format!("{}: {e}", plist.display()));
+    }
+    // F-5: no file, but the job may still be loaded; launchd itself says which program it runs
+    match launchctl(&["print", format!("gui/{}/{label}", unsafe { libc::getuid() }).as_str()], 10) {
+        Some((113, _)) => Ok(false),
+        Some((0, out)) => match out.lines().find_map(|l| l.trim().strip_prefix("program = ")) {
+            Some(p) if p.ends_with("/cysd") => boot_out(&label).map(|()| true),
+            p => Err(format!("{label} runs {}, not a cysd of ours: left alone", p.unwrap_or("an unknown program"))),
+        },
+        _ => Err(format!("launchctl does not say whether {label} is loaded")),
+    }
+}
+/// What `launchctl print gui/<uid>/<label>` answered.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LabelReply {
+    NotLoaded,
+    Loaded { pid: Option<u32> },
+    Unreadable,
+}
+/// What a starting cysd (lane or base) does.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum StartMove {
+    Listen,
+    HandOff,
+    JoinWaitVerify,
+    StartInPlaceWithNotice,
+}
+/// The facts a starting cysd decides from (service_failed: lane = its own handoff failed; base = CYS_DAEMON_DIRECT_START).
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy)]
+pub struct StartFacts {
+    pub base: bool,
+    pub label: LabelReply,
+    pub own_pid: u32,
+    pub gui_session: bool,
+    pub service_failed: bool,
+    pub secs_since_handoff: Option<u64>,
+}
+/// A3/A4 + ruling 4 point 3 + review F13. Base: a running job keeps ownership; else a direct start (its service failed) runs
+/// in place, and one by hand joins a loaded label or listens. Lane: failed service or no GUI = in place; unknown reply or a handoff under 60 s ago = join; else hand off.
+#[doc(hidden)]
+pub fn start_move(f: &StartFacts) -> StartMove {
+    match f.label {
+        LabelReply::Loaded { pid: Some(p) } if p == f.own_pid => StartMove::Listen,
+        LabelReply::Loaded { pid: Some(_) } => StartMove::JoinWaitVerify,
+        _ if f.base && f.service_failed => StartMove::StartInPlaceWithNotice,
+        LabelReply::NotLoaded if f.base => StartMove::Listen,
+        _ if f.base => StartMove::JoinWaitVerify,
+        _ if f.service_failed || !f.gui_session => StartMove::StartInPlaceWithNotice,
+        LabelReply::Unreadable => StartMove::JoinWaitVerify,
+        _ if f.secs_since_handoff.is_some_and(|s| s < 60) => StartMove::JoinWaitVerify,
+        _ => StartMove::HandOff,
     }
 }

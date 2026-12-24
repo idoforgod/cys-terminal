@@ -51,6 +51,7 @@ def setup():
     os.makedirs(OUT, exist_ok=True)
     for d in ("home", "s", "config", "captures", "state", "shim", "rx"):
         os.makedirs(os.path.join(RUN, d))
+    open(os.path.join(RUN, "s", "any-app"), "w").close()    # this test shows the app's token itself (cys::app_only)
     shimlog = os.path.join(RUN, "shim-calls.log")
     for name in ("launchctl", "curl", "lsof", "cys"):
         p = os.path.join(RUN, "shim", name)

@@ -264,10 +264,10 @@ def cys_status():
 
 
 def count_checkboxes(path):
-    """(done, total) — 64KB 상한(거대 파일 방어, governance.rs와 동일 정신)."""
+    """(done, total) — 파일 전체를 센다(governance.rs 도 같다). 앞 65,536자만 세던 때는 긴 todo 의 수가 말없이 틀렸다."""
     try:
         with open(path, encoding="utf-8", errors="replace") as f:
-            content = f.read(65536)
+            content = f.read()
     except OSError:
         return None
     done = len(RE_DONE.findall(content))
@@ -1148,6 +1148,17 @@ def render_text(rep):
 
 
 def main():
+    # A4264 W2: the reviewed-result reader is Rust (`cys reviewed-result`, owner rule 0). Its two operations go
+    #   there with the same arguments; stdout, stderr and the exit code are cys's. Every other call is unchanged.
+    if sys.argv[1:2] in (["--reviewed-result"], ["--resolve-reviewed"]):
+        cys = os.environ.get("CYS_BIN") or shutil.which("cys") or "/usr/local/bin/cys"
+        argv = [cys, "reviewed-result"] + sys.argv[1:]
+        try:
+            if os.name == "nt":
+                return subprocess.call(argv)
+            os.execv(cys, argv)
+        except OSError as e:
+            sys.exit("javis_report: cannot run %s reviewed-result: %s" % (cys, e))
     ap = argparse.ArgumentParser(description="5분 주기 진행% 결정론 보고 산출기")
     ap.add_argument("--json", action="store_true", help="JSON 출력")
     ap.add_argument("--extra-dir", action="append", default=[], metavar="DIR",

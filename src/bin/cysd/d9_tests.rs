@@ -999,6 +999,7 @@ fn d9_order_a3_never_ahead_of_a_held_head() {
                     entry_ids: vec![head.clone()],
                     body_offset: 3,
                     held_at: crate::state::now_epoch(),
+                    handover: None,
                 },
             );
         } else {
@@ -1063,6 +1064,8 @@ fn qe(id: &str, from: &str, enqueued_at: f64, authoritative: bool) -> crate::sta
         expired_at: None,
         revived_at: None,
         expired_notified: false,
+        claude_slot: None,
+        receipt: Value::Null,
         expired_event_sent: false,
         authoritative,
     }
@@ -1403,7 +1406,20 @@ fn e_modal_persisted_key_outside_d9_keeps_legacy_delivery() {
     crate::agent_write::set_test_sync_settle(true);
     let (s, mut out) = e_modal_recorder(&f, "scope", "worker-2");
     s.pending_queue.lock().unwrap().push_back(f.daemon.next_queue_entry(String::new(), None, "send-key"));
-    assert!(crate::governance::deliver_head_locked(&f.daemon, &s, true, false, None, None, None, None, None).is_some(), "E-K6-SCOPE: worker's legacy empty queue job is unchanged");
+    // head 12-16 (full2 red here, s326's idea): a red says what held the delivery - the call's own hold reason, then the queue,
+    // the reservation and the writer hold as read right after the call (test only; each lock is taken alone).
+    let mut held: Option<&'static str> = None;
+    let handed = crate::governance::deliver_head_locked(&f.daemon, &s, true, false, None, None, None, None, Some(&mut held)).is_some();
+    let queue_len = s.pending_queue.lock().unwrap().len();
+    let queue_hold = s.queue_hold.lock().unwrap().clone();
+    let queue_blocked = s.queue_blocked.lock().unwrap().clone();
+    assert!(
+        handed,
+        "E-K6-SCOPE: worker's legacy empty queue job is unchanged; held by {held:?}, queue {queue_len}, reservation {:?}, \
+         queue_hold {queue_hold:?}, writer_holds {}, queue_blocked {queue_blocked:?}",
+        s.inject_reservation_ids(),
+        s.writer_holds.load(std::sync::atomic::Ordering::Relaxed)
+    );
     let want = crate::agent_write::Plan::paste("").with_submit(500, 0).planned_bytes();
     assert_eq!(out.barrier(), want);
     assert!(!f.daemon.bus.tail(1000).iter().any(|e|e["name"]=="queue.dropped"));
@@ -1609,4 +1625,545 @@ fn pkg1_s10b_queue_full_on_a_converted_send_names_the_conversion() {
     assert!(msg.contains("converted to one queue job") && msg.contains("nothing was typed or queued"), "m4: {msg}");
     assert_eq!(m.pending_queue.lock().unwrap().len(), 100, "nothing was queued");
     assert_eq!(gen(&m), g0, "nothing was typed");
+}
+
+#[test]
+#[cfg(unix)]
+fn a7119_spend_only_bound_escape() {
+    for role in ["master", "worker-9"] {
+        let f = fx("limit7119");
+        let (s, mut rx) = e_modal_recorder(&f, "target", role);
+        let _sender = e_modal_peer(&f, "worker-1", P + 427);
+        let mut p = vt100::Parser::new(24, 80, 0);
+        p.process("What do you want to do?\r\nusage credit balance: …\r\n❯ Adjust monthly spend limit: …\r\nenter to confirm · esc to cancel".as_bytes());
+        *s.parser.lock().unwrap() = p;
+        s.output_gen.store(2, Ordering::Release);
+        for key in ["Return", "Tab", "1", "Right", "Down"] {
+            let r = rpc(&f, Some(P + 427), "surface.send_key", json!({"surface_id":s.id,"key":key,"expect_output_gen":2}));
+            assert_ne!(r["ok"], json!(true), "{key}");
+        }
+        assert!(rx.barrier().is_empty());
+        let r = rpc(&f, Some(P + 427), "surface.send_key", json!({"surface_id":s.id,"key":"Escape","expect_output_gen":2}));
+        assert_eq!(r["ok"], json!(true), "{r}");
+        assert_eq!(rx.barrier(), b"\x1b");
+    }
+}
+
+/// A7119. No agent or account: the recipient is a byte recorder. Boot,
+/// reinjection and cycle save use the CLI's authoritative paste and Return.
+#[test]
+#[cfg(unix)]
+fn a7119_unbound_writes_never_answer_either_limit_form() {
+    let mut leaks = Vec::new();
+    for (form, menu) in [
+        ("spend", "What do you want to do?\r\nusage credit balance: …\r\n❯ Adjust monthly spend limit: …\r\nenter to confirm · esc to cancel"),
+        ("rate", "What do you want to do?\r\n❯ 1. Stop and wait for limit to reset\r\n2. Wait here, then continue automatically\r\n3. Switch to usage credits\r\nenter to confirm · esc to cancel"),
+    ] {
+        for role in ["master", "worker-9"] {
+            for path in ["push", "fresh", "plain", "submit", "return", "boot", "reinject", "save", "clear"] {
+                let f = fx("limit-bytes");
+                let (s, mut rx) = e_modal_recorder(&f, "target", role);
+                let me = std::process::id();
+                let _sender = e_modal_peer(&f, "cso", me);
+                *_sender.surface.role.lock().unwrap() = Some("cso".into());
+                *s.role.lock().unwrap() = Some(role.into());
+                let mut p = vt100::Parser::new(24, 80, 0);
+                p.process(format!("\x1b]0;✳ Claude Code\x07{menu}\x1b[24;3H").as_bytes());
+                *s.parser.lock().unwrap() = p;
+                *s.last_output.lock().unwrap() = std::time::Instant::now() - std::time::Duration::from_secs(60);
+                s.output_gen.store(2, Ordering::Release);
+                let pid = Some(me);
+                let mut diverted = true;
+                let response = match path {
+                    "push" | "fresh" => {
+                        let result = crate::schedule::limit_test_push(&f.daemon, s.id, role, path == "fresh");
+                        diverted = result.as_ref().is_ok_and(|r| r.starts_with("queued")) && !queue_texts(&s).is_empty();
+                        json!({"status":result.unwrap_or("refused")})
+                    }
+                    "submit" => send(&f, pid, &s, "fixture", json!({"submit":true})),
+                    "return" => ret(&f, pid, &s, json!({})),
+                    "clear" => {
+                        *s.cycle_claim.lock().unwrap() = Some(crate::state::CycleClaim {
+                            pid, since: crate::state::now_epoch(), mono: crate::usage::ctx_guard_now(&f.daemon), fire_id: None,
+                        });
+                        send(&f, pid, &s, "/clear", json!({"clear_first":true,"cycle_clear":true,
+                            "expect_output_gen":2,"expect_input_gen":gen(&s),"admitted":"idle"}))
+                    }
+                    _ => {
+                        let auth = path != "plain";
+                        let text = if auth { cys::paste_fence::wrap(path) } else { path.to_string() };
+                        let r = send(&f, pid, &s, &text, json!({"authoritative":auth}));
+                        if r["ok"] == true && r["result"]["converted"] != "one_job" {
+                            ret(&f, pid, &s, json!({"authoritative":auth}))
+                        } else { r }
+                    }
+                };
+                let bytes = rx.barrier();
+                let status = response["error"]["code"].as_str().or(response["status"].as_str())
+                    .or(response["result"]["converted"].as_str()).unwrap_or("ok");
+                println!("A7119-BYTES\t{form}\t{role}\t{path}\t{status}\t{}\t{}\t{}",
+                    bytes.len(), bytes.contains(&13), queue_texts(&s).len());
+                if !bytes.is_empty() || !diverted {
+                    leaks.push((form, role, path, bytes.len(), bytes.contains(&13), diverted));
+                }
+            }
+        }
+    }
+    assert!(leaks.is_empty(), "form, role, path, bytes, CR, diversion ok: {leaks:?}");
+}
+
+#[test]
+#[cfg(unix)]
+fn a7119_k1_unbound_keys() {
+    let mut failures = 0;
+    for (form, menu) in [
+        ("spend", "What do you want to do?\r\nusage credit balance: …\r\n❯ Adjust monthly spend limit: …"),
+        ("rate", "What do you want to do?\r\n❯ 1. Stop and wait for limit to reset"),
+        ("idle", "❯ "),
+        ("permission", "Do you want to proceed?\r\n❯ 1. Yes\r\n2. No"),
+    ] {
+        for role in ["master", "worker-9"] {
+            for auth in [false, true] {
+                for queued in [false, true] {
+                    let f = fx("limit-keys");
+                    let (s, mut rx) = e_modal_recorder(&f, "target", role);
+                    let pid = std::process::id();
+                    let sender = e_modal_peer(&f, "cso", pid);
+                    *sender.surface.role.lock().unwrap() = Some("cso".into());
+                    *s.role.lock().unwrap() = Some(role.into());
+                    let mut p = vt100::Parser::new(24, 80, 0);
+                    p.process(format!("\x1b]0;✳ Claude Code\x07{menu}").as_bytes());
+                    *s.parser.lock().unwrap() = p;
+                    if form == "idle" { paint_empty_box(&s); }
+                    assert_eq!(crate::governance::seat_limit_form(&s), matches!(form, "spend" | "rate"));
+                    let mut offset = 0;
+                    for key in ["Right", "Left", "Up", "Down", "Delete", "Backspace", "Tab", "Space",
+                                "1", "3", "y", "Escape", "C-u", "C-c", "C-j", "C-m"] {
+                        s.output_gen.store(2, Ordering::Release);
+                        let r = rpc(&f, Some(pid), "surface.send_key", json!({
+                            "surface_id":s.id,"key":key,"authoritative":auth,"queued":queued
+                        }));
+                        let prefix = rx.barrier();
+                        let bytes = &prefix[offset..];
+                        offset = prefix.len();
+                        let code = r["error"]["code"].as_str().unwrap_or("ok");
+                        let rows = queue_texts(&s).len();
+                        println!("K1\t{form}\t{role}\t{auth}\t{queued}\t{key}\t{code}\t{bytes:?}\t{rows}");
+                        if matches!(form, "spend" | "rate")
+                            && (code != cys::ERR_COMPOSER_KEY_DENIED || !bytes.is_empty() || rows != 0)
+                        {
+                            failures += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(failures, 0);
+}
+
+#[cfg(unix)]
+pub(crate) fn limit_frame(s: &Arc<Surface>, menu: &str) {
+    let mut p = vt100::Parser::new(24, 80, 0);
+    p.process(format!("\x1b]0;✳ Claude Code\x07{menu}\r\nenter to confirm · esc to cancel").as_bytes());
+    *s.parser.lock().unwrap() = p;
+    s.output_gen.store(2, Ordering::Release);
+}
+
+#[test]
+#[cfg(unix)]
+fn a7119_k1_to_k4_k2_limit_text() {
+    let mut failed = 0;
+    for menu in ["❯ Adjust monthly spend limit: …", "❯ 1. Stop and wait for limit to reset"] {
+        for role in ["worker-9", "master"] {
+            for (text, human) in [("\x03", false), ("\x15", false), ("y", true), ("\r", true)] {
+                let f = fx("limit-text");
+                let (s, mut rx) = e_modal_recorder(&f, "target", role);
+                let _sender = e_modal_peer(&f, "worker-1", P + 428);
+                *s.role.lock().unwrap() = Some(role.into());
+                limit_frame(&s, menu);
+                let r = send(&f, Some(P + 428), &s, text, json!({"human":human}));
+                let bytes = rx.barrier();
+                println!("K2 {role} {menu} {text:?} {bytes:?} {}", r["error"]["code"]);
+                if !bytes.is_empty() || r["ok"] == true && queue_texts(&s).is_empty() { failed += 1; }
+            }
+            let f = fx("limit-owner");
+            let (s, mut rx) = e_modal_recorder(&f, "target", role);
+            limit_frame(&s, menu);
+            let tok = f.daemon.operator_token.as_ref().unwrap();
+            for (text, extra) in [("y", json!({"human":true,"operator_token":tok})), ("\x1b[I", json!({"human":true}))] {
+                let r = send(&f, None, &s, text, extra);
+                assert_eq!(r["ok"], true, "{r}");
+            }
+            assert_eq!(rx.barrier(), b"y\x1b[I");
+        }
+    }
+    assert_eq!(failed, 0);
+}
+
+#[test]
+#[cfg(unix)]
+fn a7119_k1_to_k4_k3_limit_opens_in_writer() {
+    use crate::agent_write::{Phase, Proof}; use crate::receiver::ProofLoss;
+    struct Change(std::sync::Weak<Surface>, &'static str);
+    impl Change {
+        fn paint(&self) { limit_frame(&self.0.upgrade().unwrap(), "❯ Adjust monthly spend limit: …"); }
+    }
+    impl Proof for Change {
+        fn admit(&self) -> Result<(), ProofLoss> {
+            if self.1 == "first" { self.paint(); }
+            Ok(())
+        }
+        fn recheck(&self, phase: Phase) -> Result<(), ProofLoss> {
+            if self.1 == "gap" && phase == Phase::Submit { self.paint(); }
+            Ok(())
+        }
+    }
+    let mut failed = 0;
+    for when in ["first", "gap", "unchanged"] {
+        let f = fx("limit-gap");
+        let (s, mut rx) = e_modal_recorder(&f, "target", "worker-9");
+        *s.role.lock().unwrap() = Some("worker-9".into());
+        paint_empty_box(&s);
+        *s.last_output.lock().unwrap() = std::time::Instant::now() - std::time::Duration::from_secs(60);
+        *s.receiver_proof.lock().unwrap() = Some(Arc::new(Change(Arc::downgrade(&s), when)));
+        let start = std::time::Instant::now();
+        let result = crate::schedule::limit_test_push(&f.daemon, s.id, "worker-9", true);
+        let bytes = rx.barrier();
+        let elapsed = start.elapsed();
+        println!("K3 {when} {result:?} {elapsed:?} {bytes:?}");
+        let body = cys::paste_fence::wrap("fixture");
+        let expected = match when {
+            "first" => String::new(),
+            "gap" => body,
+            _ => { assert!(elapsed.as_millis() >= 500); format!("{body}\r") } // wallclock: guard a lower bound: the writer itself pauses 500 ms before the Return; a slow machine only makes it longer
+        };
+        assert_eq!(crate::governance::seat_limit_form(&s), when != "unchanged");
+        if bytes != expected.as_bytes() { failed += 1; }
+    }
+    assert_eq!(failed, 0);
+}
+
+#[test]
+#[cfg(unix)]
+fn a7119_k1_to_k4_k4_clipped_wait_selection() {
+    let f = fx("limit-clip");
+    let (s, mut rx) = e_modal_recorder(&f, "target", "worker-9");
+    let _sender = e_modal_peer(&f, "worker-1", P + 429);
+    for (menu, allowed) in [
+        ("❯ 1. Stop and wait for limit to reset", true),
+        ("Do you want to proceed?\r\n❯ 1. Yes\r\n2. No", true),
+        ("→ to raise the limit · delete to remove limit\r\n❯ Wait for limit to reset", false),
+    ] {
+        limit_frame(&s, menu);
+        let r = rpc(&f, Some(P + 429), "surface.send_key", json!({"surface_id":s.id,"key":"Down","expect_output_gen":2}));
+        let bytes = rx.barrier();
+        println!("K4 {menu:?} {bytes:?} {}", r["error"]["code"]);
+        assert_eq!(r["ok"] == true, allowed);
+        assert_eq!(bytes, if allowed && menu.starts_with('❯') { b"\x1b[B".as_slice() } else { b"\x1b[B\x1b[B".as_slice() });
+    }
+}
+
+#[cfg(unix)]
+fn a7119_keys() -> Vec<String> {
+    let mut keys: Vec<String> = "Return Enter Tab BTab BackTab Space Escape Esc Backspace Delete DC Up Down Right Left Home End PageUp PPage PageDown NPage C-Space C-space"
+        .split_whitespace().map(str::to_owned).collect();
+    keys.extend((1..=12).map(|n| format!("F{n}")));
+    keys.extend(('a'..='z').map(|c| format!("C-{c}")));
+    keys.extend("yn0123456789!한\r\n\x03\x15\x1b\x7f".chars().map(|c| c.to_string()));
+    keys.extend(["M-\r", "M-3", "M-[C", "M-[3~"].map(str::to_owned));
+    let src = include_str!("../../lib.rs").split_once("pub fn key_to_bytes(").unwrap().1
+        .split_once("\n}").unwrap().0;
+    for line in src.lines().filter_map(|l| l.split_once("=>").map(|p| p.0)) {
+        for name in line.split('|').map(str::trim).filter(|s| s.starts_with('"')) {
+            let name = name.trim_matches('"');
+            assert!(keys.iter().any(|k| k == name || k == &format!("C-{name}")), "uncovered key {name}");
+        }
+    }
+    assert!(keys.iter().all(|key| cys::key_to_bytes(key).is_some()));
+    keys
+}
+
+#[test]
+#[cfg(unix)]
+fn a7119_all_keys() {
+    let keys = a7119_keys();
+    let mut failures = 0;
+    for (form, menu) in [("spend", "❯ Adjust monthly spend limit: …"),
+                         ("rate", "❯ 1. Stop and wait for limit to reset"), ("idle", "")] {
+        for role in ["master", "worker-9"] {
+            for caller in ["plain", "authoritative", "external", "self"] {
+                let f = fx("all-keys");
+                let (s, mut rx) = e_modal_recorder(&f, "target", role);
+                *s.role.lock().unwrap() = Some(role.into());
+                let me = std::process::id();
+                let pid = (caller != "external").then_some(me);
+                let _peer = match caller {
+                    "external" => None,
+                    "self" => { bind(&f, me, s.id); None }
+                    _ => {
+                        let peer = e_modal_peer(&f, "cso", me);
+                        *peer.surface.role.lock().unwrap() = Some("cso".into());
+                        Some(peer)
+                    }
+                };
+                if menu.is_empty() { paint_empty_box(&s); } else { limit_frame(&s, menu); }
+                let sid = rpc(&f, pid, "system.resolve_role", json!({"role":role}))["result"]["surface_id"].clone();
+                assert_eq!(sid, s.id);
+                let missing = rpc(&f, pid, "surface.send_key", json!({"key":"Right"}));
+                assert_eq!(missing["error"]["code"], "invalid_params");
+                let mut offset = 0;
+                for key in &keys {
+                    let r = rpc(&f, pid, "surface.send_key", json!({"surface_id":sid,"key":key,
+                        "authoritative":caller=="authoritative"}));
+                    let prefix = rx.barrier();
+                    let bytes = &prefix[offset..];
+                    offset = prefix.len();
+                    let code = r["error"]["code"].as_str().unwrap_or("ok");
+                    let rows = queue_texts(&s).len();
+                    println!("ALLKEYS\t{form}\t{role}\t{caller}\t{key:?}\t{code}\t{bytes:?}\t{rows}");
+                    let denied = code == cys::ERR_COMPOSER_KEY_DENIED || key == "!" && code == "shell_sign";
+                    if !menu.is_empty() && (!denied || !bytes.is_empty() || rows != 0) { failures += 1; }
+                }
+            }
+        }
+    }
+    assert_eq!(failures, 0);
+}
+
+#[test]
+#[cfg(unix)]
+fn a7119_owner_input_on_limit_forms() {
+    let mut failures = 0;
+    for menu in ["❯ Adjust monthly spend limit: …", "❯ 1. Stop and wait for limit to reset"] {
+        for role in ["master", "worker-9"] {
+            let f = fx("limit-owner-app");
+            let (s, mut rx) = e_modal_recorder(&f, "target", role);
+            *s.role.lock().unwrap() = Some(role.into());
+            s.parser.lock().unwrap().process(format!("{menu}\r\nenter to confirm · esc to cancel").as_bytes());
+            assert!(crate::governance::seat_limit_form(&s));
+            let mut offset = 0;
+            for path in ["no-token", "invalid", "terminal", "app"] {
+                let r = if path == "terminal" {
+                    rpc(&f, None, "surface.send_key", json!({"surface_id":s.id,"key":"Right"}))
+                } else {
+                    let mut extra = json!({"human":true,"queued":false,"clear_first":false,"machine_origin":false});
+                    if path == "app" {
+                        let token = f.daemon.operator_token.as_ref().unwrap();
+                        extra["owner_token"] = json!(token);
+                        extra["operator_token"] = json!(token);
+                    } else if path == "invalid" {
+                        extra["operator_token"] = json!("invalid");
+                    }
+                    send(&f, None, &s, "\x1b[C", extra)
+                };
+                let prefix = rx.barrier();
+                let bytes = &prefix[offset..];
+                offset = prefix.len();
+                let msg = r["error"]["message"].as_str().unwrap_or("");
+                let guidance = msg.contains("open this window in the app") && msg.contains("press the key there")
+                    && msg.contains("start the app again");
+                println!("OWNER {role} {menu} {path} {bytes:?} guidance={guidance}");
+                let ok = if path == "app" { r["ok"] == true && bytes == b"\x1b[C" }
+                    else { r["error"].is_object() && bytes.is_empty() && guidance };
+                if !ok || !queue_texts(&s).is_empty() { failures += 1; }
+            }
+        }
+    }
+    assert_eq!(failures, 0);
+}
+
+#[test]
+#[cfg(unix)]
+fn a7119_k5_busy_writer_and_submit_gap() {
+    use crate::state::WriteReq;
+    let mut failures = 0;
+    for path in ["key", "program", "owner", "reply", "gap"] {
+        for opens in [false, true] {
+            let f = fx("limit-busy");
+            let (s, mut rx) = e_modal_recorder(&f, "target", "worker-9");
+            *s.role.lock().unwrap() = Some("worker-9".into());
+            let pid = std::process::id();
+            let peer = e_modal_peer(&f, "cso", pid);
+            *peer.surface.role.lock().unwrap() = Some("cso".into());
+            paint_empty_box(&s);
+            let hold = crate::agent_queue_tests::p1_hold_writer(&s);
+            let r = match path {
+                "gap" => {
+                    // Force a real writer-side gap, independent of the RPC thread's scheduling.
+                    s.write_tx.send(WriteReq::Program(b"x".to_vec())).unwrap();
+                    if opens {
+                        *s.inject_track.limit_gap_frame.lock().unwrap() = Some(Arc::downgrade(&s));
+                    }
+                    ret(&f, Some(pid), &s, json!({"authoritative":true}))
+                }
+                "key" => rpc(&f, Some(pid), "surface.send_key", json!({"surface_id":s.id,"key":"Right"})),
+                "program" => send(&f, Some(pid), &s, "y", json!({"human":true})),
+                "reply" => send(&f, None, &s, "\x1b[I", json!({"human":true})),
+                _ => send(&f, None, &s, "y", json!({"human":true,"operator_token":f.daemon.operator_token})),
+            };
+            assert_eq!(r["ok"], true, "{path} {:?}", r["error"]["code"]);
+            if opens && path != "gap" { limit_frame(&s, "❯ Adjust monthly spend limit: …"); }
+            let start = std::time::Instant::now();
+            hold.release();
+            let bytes = rx.barrier();
+            let elapsed = start.elapsed();
+            println!("K5 {path} opens={opens} {elapsed:?} {bytes:?}");
+            assert_eq!(crate::governance::seat_limit_form(&s), opens);
+            assert!(!s.counted_writes_in_flight());
+            let expected: &[u8] = match path {
+                "gap" => {
+                    assert_eq!(s.inject_track.submit_settle_obs(0, u64::MAX).pending, 0);
+                    assert!(elapsed.as_millis() >= u128::from(crate::handlers::cr_min_gap_ms())); // wallclock: guard a lower bound: the writer itself keeps this gap between the body and the Return; a slow machine only makes it longer
+                    if opens { b"x" } else { b"x\r" }
+                }
+                "owner" => b"y",
+                "reply" => b"\x1b[I",
+                _ if opens => b"",
+                "key" => b"\x1b[C",
+                _ => b"y",
+            };
+            if bytes != expected { failures += 1; }
+        }
+    }
+    assert_eq!(failures, 0);
+}
+
+/// Row 78 (codex on A7119 K5): a key that waits for its turn behind a counted write, and is refused there because a limit form
+/// opened meanwhile, never reached the seat - so it is not counted either.
+#[test]
+#[cfg(unix)]
+fn w78_a_key_refused_at_its_turn_is_not_counted() {
+    for opens in [false, true] {
+        let f = fx("w78-turn");
+        let (s, mut rx) = e_modal_recorder(&f, "target", "worker-9");
+        *s.role.lock().unwrap() = Some("worker-9".into());
+        let pid = std::process::id();
+        let peer = e_modal_peer(&f, "cso", pid);
+        *peer.surface.role.lock().unwrap() = Some("cso".into());
+        paint_empty_box(&s);
+        let hold = crate::agent_queue_tests::p1_hold_writer(&s);
+        let r = send(&f, Some(pid), &s, "y", json!({"human":true}));
+        assert_eq!(r["ok"], true, "{r}");
+        assert!(s.counted_writes_in_flight(), "premise: the key waits behind a counted write");
+        *s.last_human_input.lock().unwrap() = None; // the person's key is older than the 3 s of the typing guard, which is not what this test is about
+        let r = rpc(&f, Some(pid), "surface.send_key", json!({"surface_id":s.id,"key":"Right"}));
+        assert_eq!(r["ok"], true, "{r}");
+        if opens { limit_frame(&s, "❯ Adjust monthly spend limit: …"); }
+        hold.release();
+        let bytes = rx.barrier();
+        let counted = s.pending_input_bytes.load(Ordering::Relaxed);
+        println!("W78 turn opens={opens} {bytes:?} counted={counted}");
+        assert!(!s.counted_writes_in_flight());
+        assert_eq!(bytes.is_empty(), opens);
+        assert_eq!(counted == 0, opens, "the count does not say what the seat received");
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn a7119_k6_limit_during_clear_settle() {
+    use crate::agent_write::{Phase, Proof};
+    use crate::receiver::ProofLoss;
+    struct AfterClear(std::sync::Weak<Surface>);
+    impl Proof for AfterClear {
+        fn admit(&self) -> Result<(), ProofLoss> { Ok(()) }
+        fn recheck(&self, phase: Phase) -> Result<(), ProofLoss> {
+            if phase == Phase::OpenFence {
+                limit_frame(&self.0.upgrade().unwrap(), "❯ Adjust monthly spend limit: …");
+            }
+            Ok(())
+        }
+    }
+    for opens in [false, true] {
+        let f = fx("limit-clear");
+        let (s, mut rx) = e_modal_recorder(&f, "target", "worker-9");
+        let pid = std::process::id();
+        let peer = e_modal_peer(&f, "cso", pid);
+        *peer.surface.role.lock().unwrap() = Some("cso".into());
+        *s.role.lock().unwrap() = Some("worker-9".into());
+        paint_empty_box(&s);
+        if opens { *s.receiver_proof.lock().unwrap() = Some(Arc::new(AfterClear(Arc::downgrade(&s)))); }
+        let start = std::time::Instant::now();
+        let r = send(&f, Some(pid), &s, "fixture", json!({"clear_first":true,"authoritative":true}));
+        let bytes = rx.barrier();
+        let elapsed = start.elapsed();
+        println!("K6 opens={opens} {elapsed:?} {bytes:?} {:?}", r["error"]["code"]);
+        assert_eq!(crate::governance::seat_limit_form(&s), opens);
+        assert!(elapsed.as_millis() >= u128::from(crate::state::clear_settle_ms()) + if opens { 0 } else { 400 }); // wallclock: guard a lower bound: the writer itself pauses after the Ctrl-U and before the Return; a slow machine only makes it longer
+        if opens { assert_eq!(bytes, b"\x15"); }
+        else { assert_eq!(bytes, format!("\x15{}\r", cys::paste_fence::wrap("fixture")).as_bytes()); }
+    }
+}
+
+/// A7119 1e: a dead agent's last menu must not strand a known bare shell.
+/// Exercise the node-recover key, launch body and matching Return on a byte recorder.
+#[test]
+#[cfg(unix)]
+fn a7119_recover_only_after_exit_and_empty_seat() {
+    use crate::governance::{self, SeatState};
+    for menu in ["❯ Adjust monthly spend limit: …", "❯ 1. Stop and wait for limit to reset"] {
+        for exited in [false, true] {
+            for seat in [SeatState::Unknown, SeatState::Occupied, SeatState::Empty] {
+                let f = fx("limit-recover");
+                let (s, mut rx) = e_modal_recorder(&f, "target", "worker-9");
+                let pid = std::process::id();
+                let peer = e_modal_peer(&f, "cso", pid);
+                *peer.surface.role.lock().unwrap() = Some("cso".into());
+                *s.role.lock().unwrap() = Some("worker-9".into());
+                limit_frame(&s, menu);
+                tick_flags(&s, !exited, Some(seat));
+                let bare = exited && seat == SeatState::Empty;
+                assert_eq!(governance::seat_limit_form(&s), !bare);
+                let draft = governance::draft_gate(&f.daemon, &s, governance::DirectSendKind::Text);
+                assert_eq!(matches!(draft, Some(governance::DraftGateDenied::LimitForm)), !bare);
+                let clear = rpc(&f, Some(pid), "surface.send_key",
+                    json!({"surface_id":s.id,"key":"C-u","authoritative":true}));
+                let line = send(&f, Some(pid), &s, "fixture-launch", json!({"authoritative":true}));
+                let submit = ret(&f, Some(pid), &s, json!({"authoritative":true}));
+                let bytes = rx.barrier();
+                println!("1e {menu} exited={exited} {seat:?} {bytes:?}");
+                for reply in [clear, line, submit] {
+                    assert_eq!(reply["ok"] == true, bare, "{seat:?} {exited} {reply}");
+                }
+                if bare { assert_eq!(bytes, b"\x15fixture-launch\r"); }
+                else { assert!(bytes.is_empty()); }
+            }
+        }
+    }
+}
+
+/// Both watchdog signals can still describe the previous tick while a new foreground
+/// job is already reading keys. Use a separate job-control group and a real byte sink.
+#[cfg(unix)]
+#[test]
+fn a7119_stale_empty_must_not_send_ctrl_u_to_foreground_job() {
+    use crate::governance::{self, SeatState};
+    let f = fx("limit-restart");
+    let out = f.dir.join("foreground.bin");
+    let cmd = format!("exec /bin/sh -c 'set -m; stty raw -echo; /bin/cat > \"$1\"; :' sh '{}'", out.display());
+    let s = f.daemon.create_surface(None, Some(cmd), None, Some("worker-9".into()), 24, 80).unwrap();
+    f.daemon.surfaces.lock().unwrap().insert(s.id, s.clone());
+    *s.agent_meta.lock().unwrap() = Some(("claude".into(), "claude".into()));
+    let pid = std::process::id();
+    let peer = e_modal_peer(&f, "cso", pid);
+    *peer.surface.role.lock().unwrap() = Some("cso".into());
+    crate::agent_queue_tests::recorder_file_ready(&out);
+    let shell = unsafe { libc::getpgid(s.pid as libc::pid_t) };
+    assert!(shell > 0);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !s.foreground_pgid_now().is_some_and(|fg| fg != shell) {
+        assert!(std::time::Instant::now() < deadline, "cat did not take the foreground");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    tick_flags(&s, false, Some(SeatState::Empty));
+    limit_frame(&s, "❯ Adjust monthly spend limit: …");
+    let before = gen(&s);
+    let r = rpc(&f, Some(pid), "surface.send_key",
+        json!({"surface_id":s.id,"key":"C-u","authoritative":true}));
+    assert_eq!(r["error"]["code"], cys::ERR_COMPOSER_KEY_DENIED, "{r}");
+    assert_eq!(gen(&s), before);
+    assert!(std::fs::read(&out).unwrap().is_empty());
+    assert!(matches!(governance::draft_gate(&f.daemon, &s, governance::DirectSendKind::Text),
+        Some(governance::DraftGateDenied::LimitForm)));
 }

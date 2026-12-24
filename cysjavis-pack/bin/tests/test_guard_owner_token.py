@@ -41,8 +41,7 @@
      장부 쓰기를 막고, 장부를 쓰지 않는 호출(작업 사본 · 무관한 Write · 무관한 리다이렉트 · 무관한 복합 명령 · 래퍼 ·
      치환 · `cd /tmp && ` 257번 뒤 mkdir · ls · cat · cp · grep · 장부 읽기 · Read)은 결코 막지 않는다(치명 4). jq 가
      있으면 장부를 적은 명령은 G0 의 글자만 쓴 읽기 명령(cd · pushd 아님) 하나에 2>/dev/null · >/dev/null · 2>&1 만
-     붙었을 때 통과한다(파이프 · 파일 대상 · 두 명령은 강등된 형태의 대가로 막힌다). jq 가 없으면 필드를 읽지 못해
-     아무것도 막지 않는다(같은 정도).
+     붙었을 때 통과한다(파이프 · 파일 대상 · 두 명령은 강등된 형태의 대가로 막힌다). jq도 없으면 보호 이름이 드러난 쓰기만 거부한다.
  16  문법(RULINGS IT1–IT5 · IU1 · IU2): 장부의 자리(작업 사본 밖)를 적은 셸 명령 — 뿌리의 철자가 글에 있거나, 낱말이
      호출의 cwd 나 명령의 cd · pushd 를 차례로 따라간 자리(빠짐없이, 상한 없이)에서 장부 아래로 풀리면 — 은 날 글
      그대로 판정한다: G0 금지 글자(따옴표 안도: $ 는 정확한 $HOME · ${HOME} 만, 백쿼트 ( ) { } < ! # 역슬래시, 탭 · 새 줄
@@ -105,6 +104,10 @@ def put(path, line):
 
 args = " ".join(sys.argv[1:])
 put(os.environ.get("STUB_LOG"), "%s|NO_AUTOSTART=%s" % (args, os.environ.get("CYS_NO_AUTOSTART", "")))
+if args.startswith("script-gate "):
+    put(os.environ.get("STUB_LOG"), "stdin=%r" % sys.stdin.read())
+    print(os.environ.get("STUB_SCRIPT_LINE", "pass"))
+    sys.exit(int(os.environ.get("STUB_SCRIPT_RC", "0")))
 if "repair rule-doc-allowed" not in args:
     sys.exit(1)
 ev = os.environ.get("STUB_EVIDENCE")
@@ -593,8 +596,7 @@ def main():
 
         # 14 — RULINGS IJ4 (T4e round 3): the degraded backstop protects the ledger exactly as far as it protects the rule
         #      documents. With jq (no interpreter · a crashing interpreter): a WRITING tool's path and the coarse shell form are
-        #      refused, a Read never is; without jq the released backstop reads no field and protects nothing — the rule
-        #      documents included (GAPS G22). In every mode it never refuses a call that does not name the ledger (fatal 4).
+        #      refused, a Read never is; without either parser a named protected write must still be refused. In every mode it never refuses a call that does not name the ledger (fatal 4).
         crash = os.path.join(root, "bin-crash", "python-crash")
         os.makedirs(os.path.dirname(crash))
         with open(crash, "w") as f:
@@ -668,9 +670,9 @@ def main():
         for label, ti in (("규칙 문서 Write", {"file_path": soul, "content": "x"}),
                           ("장부 Write", {"file_path": tok_path, "content": "{}"})):
             p, _ = run(ti, tool="Write", rc=0, extra=extra)
-            if p.returncode != 0:
+            if p.returncode != 2:
                 bad.append("%s rc=%d %r" % (label, p.returncode, p.stderr[-160:]))
-        check("14 %s: 출시된 백스톱은 필드를 읽지 못해 규칙 문서도 장부도 지키지 않는다(같은 정도 — GAPS G22)" % mode,
+        check("14 %s: 규칙 문서와 승인 기록 쓰기 거부" % mode,
               not bad, "; ".join(bad))
 
         # 15 — RULINGS IJ (T4e round 3): reviewer1's sequences of round 2, each refused with the ledger sentence
@@ -879,6 +881,28 @@ def main():
                 if not (p.returncode == 2 and "수리 장부" in p.stderr and "백스톱" in p.stderr):
                     bad.append("%s rc=%d %r" % (label, p.returncode, p.stderr[-120:]))
             check("16 %s(jq 있음) 강등된 형태는 G0 의 글자와 cd · pushd 를 막는다(IT3)" % mode, not bad, "; ".join(bad))
+
+        # 17 — 0.15.6, CEO A5977 / A5978: a script named on the command line and ssh are judged in Rust (`cys script-gate`)
+        ask, line = "sh x.sh 'a b'", "x.sh 은 바깥으로 보내는 일이라 멈췄습니다"
+        p, calls = run({"command": ask}, tool="Bash", cwd=home, extra={"STUB_SCRIPT_LINE": line, "STUB_SCRIPT_RC": "1"})
+        check("17a Rust 가 막으면 그 한 줄로 막힌다", p.returncode == 2 and line in p.stderr, repr((p.returncode, p.stderr[-200:])))
+        p, calls = run({"command": ask}, tool="Bash", cwd=home)
+        check("17b 통과면 실행된다 · 명령은 글자 그대로 stdin 으로 한 번 간다",
+              p.returncode == 0 and calls == ["script-gate --cwd %s|NO_AUTOSTART=1" % home, "stdin=%r" % ask], repr((p.returncode, calls)))
+        for what, rc, said in (("옛 cys", "2", ""), ("빈 답", "1", ""), ("모르는 답", "97", "x")):
+            p, calls = run({"command": ask}, tool="Bash", cwd=home, extra={"STUB_SCRIPT_LINE": said, "STUB_SCRIPT_RC": rc})
+            check("17c 답이 없으면(%s) 종전대로 실행된다" % what, p.returncode == 0, repr((p.returncode, p.stderr[-200:])))
+        p, calls = run({"command": "ls -la | grep -c show; cat notes.txt"}, tool="Bash", cwd=home)
+        check("17d 셸 스크립트도 ssh 도 아닌 명령은 묻지 않는다", p.returncode == 0 and not calls, repr((p.returncode, calls)))
+        for ask_ssh in ("ssh web@h.example.com 'touch x'", "cd /tmp && /usr/bin/ssh h.example uptime", "./publish.command", "echo put x | sftp -b - h.example",
+                        "npm publish", "cargo publish", "twine upload dist/a", "gh gist create a"):
+            p, calls = run({"command": ask_ssh}, tool="Bash", cwd=home, extra={"STUB_SCRIPT_LINE": line, "STUB_SCRIPT_RC": "1"})
+            check("17f 직접 친 ssh·sftp·게시 명령과 .command 파일도 Rust 에 묻는다: %s" % ask_ssh, p.returncode == 2 and line in p.stderr and len(calls) == 2, repr((p.returncode, calls)))
+        for own in ("scp a.txt web@h.example.com:b", "rsync -a a/ web@h.example.com:b/", "gh release create v1 a.zip"):
+            p, calls = run({"command": own}, tool="Bash", cwd=home)
+            check("17g 이 셋은 훅이 스스로 막는다: %s" % own, p.returncode == 2, repr((p.returncode, p.stderr[:120])))
+        p, calls = run({"command": ask}, tool="Bash", cwd=home, active=True)
+        check("17e자율주행 중에는 종전대로 sh 자체가 막힌다(묻지 않는다)", p.returncode == 2 and not calls, repr((p.returncode, calls)))
 
         # 10 — RULINGS FZ2: every stub this test started is gone at its end
         left = [pid for pid in stub_pids if not gone_soon(pid)]

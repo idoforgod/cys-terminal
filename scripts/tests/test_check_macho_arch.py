@@ -36,6 +36,7 @@ fact.
     python3 scripts/tests/test_check_macho_arch.py
 """
 import contextlib
+import errno
 import gzip
 import importlib.util
 import io
@@ -48,6 +49,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -229,6 +231,122 @@ class Gate(unittest.TestCase):
 
     def one(self, data, target="x86_64-apple-darwin", name="f"):
         return self.gate("--target", target, self.put(name, data))
+
+    def test_release_sidecar_modes_are_checked_in_app_and_archive(self):
+        app = self.app()
+        for name in ("cys", "cysd"):
+            with self.subTest(sidecar=name):
+                path = os.path.join(app, "Contents", "MacOS", name)
+                os.chmod(path, 0o644)
+                tar = os.path.join(self.tmp, "release.app.tar.gz")
+                with ustar_archive(tar) as archive:
+                    archive.add(app, arcname="cys.app")
+                for artifact in (app, tar):
+                    original_rc, original_out = self.gate("--target", "x86_64", artifact)
+                    self.assertEqual(original_rc, 0, original_out)
+                    rc, out = self.gate("--target", "x86_64", "--require-sidecar-modes", artifact)
+                    self.assertEqual(rc, 1, out)
+                    self.assertIn("Contents/MacOS/" + name + ": mode 0644", out)
+                    rc, out = self.gate("--sidecar-modes-only", artifact)
+                    self.assertEqual(rc, 1, out)
+                    self.assertIn("Contents/MacOS/" + name + ": mode 0644", out)
+                os.chmod(path, 0o755)
+        with ustar_archive(tar) as archive:
+            archive.add(app, arcname="cys.app")
+        for artifact in (app, tar):
+            rc, out = self.gate("--target", "x86_64", "--require-sidecar-modes", artifact)
+            self.assertEqual(rc, 0, out)
+            rc, out = self.gate("--sidecar-modes-only", artifact)
+            self.assertEqual(rc, 0, out)
+
+    def test_updater_requires_owner_search_on_explicit_archive_directories(self):
+        app = self.app()  # Both sidecars remain 0755 in every case.
+        tar = os.path.join(self.tmp, "release.app.tar.gz")
+        for directory, mode, expected in (("cys.app", 0o644, 1),
+                                          ("cys.app/Contents/Resources", 0o655, 1),
+                                          ("cys.app", 0o700, 0)):
+            with self.subTest(directory=directory, mode=oct(mode)):
+                def set_mode(member):
+                    if member.name == directory:
+                        member.mode = mode
+                    return member
+
+                with ustar_archive(tar) as archive:
+                    archive.add(app, arcname="cys.app", filter=set_mode)
+                for flags in (("--sidecar-modes-only",), ("--target", "x86_64", "--require-sidecar-modes")):
+                    rc, output = self.gate(*flags, tar)
+                    self.assertEqual(rc, expected, output)
+                    if expected:
+                        self.assertIn(f"{directory}: directory mode {mode:04o}", output)
+
+    def test_release_sidecar_must_be_a_regular_file_at_exact_location(self):
+        app = self.app()
+        path = os.path.join(app, "Contents", "MacOS", "cys")
+        os.unlink(path)
+        rc, out = self.gate("--sidecar-modes-only", app)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("Contents/MacOS/cys: missing", out)
+        os.symlink("cysd", path)
+        rc, out = self.gate("--sidecar-modes-only", app)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("Contents/MacOS/cys: expected a regular file", out)
+
+    def test_release_sidecar_archive_rejects_ambiguous_member(self):
+        app = self.app()
+        for duplicate in ("cys.app/Contents/MacOS/cysd", "cys.app/Contents/MacOS/CYSD"):
+            with self.subTest(duplicate=duplicate):
+                tar = os.path.join(self.tmp, "ambiguous.app.tar.gz")
+                with ustar_archive(tar) as archive:
+                    archive.add(app, arcname="cys.app")
+                    archive.add(os.path.join(app, "Contents", "MacOS", "cysd"), arcname=duplicate)
+                rc, out = self.gate("--sidecar-modes-only", tar)
+                self.assertIn(rc, (1, 2), out)
+                self.assertRegex(out, r"(?i)Contents/MacOS/cysd.*(?:more than once|ambiguous)")
+
+    def test_dmg_sidecar_modes_and_mount_cleanup(self):
+        gate = load_gate()
+        cases = (
+            ("good", 0, "mode 0755", ["attach", "detach"], True),
+            ("mode", 1, "Contents/MacOS/cysd: mode 0644", ["attach", "detach"], True),
+            ("symlink", 1, "expected a directory in the image", ["attach", "detach"], True),
+            ("attach", 2, "hdiutil attach failed (exit 9)", ["attach"], True),
+            ("detach", 2, "hdiutil detach failed (exit 9)", ["attach", "detach"], False),
+        )
+        for scenario, want, diagnostic, operations, removes_mount in cases:
+            with self.subTest(scenario=scenario):
+                image = self.put(scenario + ".dmg", b"fixture image")
+                mount = os.path.join(self.tmp, scenario)
+                support = os.path.join(mount, ".support")
+                if scenario == "symlink":
+                    os.mkdir(mount)
+                    os.symlink(self.tmp, support)
+                elif scenario == "attach":
+                    os.mkdir(mount)
+                else:
+                    for name in ("cys", "cysd"):
+                        mode = 0o644 if scenario == "mode" and name == "cysd" else 0o755
+                        self.put(f"{scenario}/.support/cys.app/Contents/MacOS/{name}", b"mode fixture", mode)
+
+                def hdiutil(argv, **_):
+                    failed = scenario == argv[1]
+                    return subprocess.CompletedProcess(argv, 9 if failed else 0, "",
+                                                       "fixture hdiutil error" if failed else "")
+
+                busy = OSError(errno.EBUSY, "fixture mount still busy") if scenario == "detach" else None
+                out = []
+                with mock.patch.object(gate.tempfile, "mkdtemp", return_value=mount), \
+                     mock.patch.object(gate.subprocess, "run", side_effect=hdiutil) as run, \
+                     mock.patch.object(gate.os, "rmdir", side_effect=busy) as rmdir:
+                    rc = gate.check_sidecar_modes_only(image, out)
+                    self.assertEqual(rc, want, out)
+                    self.assertIn(diagnostic, "\\n".join(out))
+                    self.assertEqual([call.args[0][1] for call in run.call_args_list], operations)
+                    self.assertIn("-readonly", run.call_args_list[0].args[0])
+                    if removes_mount:
+                        rmdir.assert_called_once_with(mount)
+                    else:
+                        rmdir.assert_not_called()
+                        self.assertNotIn("fixture mount still busy", "\\n".join(out))
 
     # -- the owner's case and its green control --
     def test_intel_app_with_x86_64_python_passes_and_prints_entry_points(self):

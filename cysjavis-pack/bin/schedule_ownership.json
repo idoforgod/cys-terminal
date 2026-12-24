@@ -1,0 +1,4 @@
+{
+  "owner_only": ["owner-progress-gate-5min", "fleet-adoption-cost-digest", "fleet-digest", "learn-ttl-audit", "content-channel-health-watch"],
+  "c16_exempt_prefix": "pack-dept-"
+}

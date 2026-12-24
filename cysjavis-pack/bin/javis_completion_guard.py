@@ -152,7 +152,8 @@ _SELF_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SELF_DIR not in sys.path:
     sys.path.append(_SELF_DIR)
 
-ROOT = os.environ.get("JAVIS_ROOT") or os.getcwd()  # javis_task ROOT 관례와 동일
+from javis_task import task_root as _task_root  # ONE root with javis_task (claims are read where they are written)
+ROOT = _task_root()
 TASKS_DIR = os.path.join(ROOT, "_round", "tasks")
 BUDGET_DIR = os.path.join(ROOT, "_round", "verify-budget")
 

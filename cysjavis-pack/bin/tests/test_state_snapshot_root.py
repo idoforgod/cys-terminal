@@ -267,6 +267,9 @@ try:
                 f.write("{}\n")
         with open(os.path.join(h, ".cys", "depts.json"), "w", encoding="utf-8") as f:
             json.dump({"depts": {}}, f)
+        os.makedirs(os.path.join(p, "memory"))              # a shipped pack holds memory/MEMORY.md (0156-ROSTER)
+        with open(os.path.join(p, "memory", "MEMORY.md"), "w", encoding="utf-8") as f:
+            f.write("# index\n")
         if round_exists:
             os.makedirs(rd)
             with open(os.path.join(rd, "SESSION_STATE.md"), "w", encoding="utf-8") as f:
@@ -934,6 +937,8 @@ try:
         d1 = os.path.join(c, "pack-dept-dept-1")
         _w(os.path.join(d1, "round", "SESSION_STATE.md"), "# dept-1 card\n")
         _w(os.path.join(d1, "round", "WORKER_TODO.md"), "- [ ] w\n")
+        for pk in (os.path.join(c, "pack"), d1):            # a shipped pack holds memory/MEMORY.md (0156-ROSTER)
+            _w(os.path.join(pk, "memory", "MEMORY.md"), "# index\n")
         for b in ("topology.json", "schedule_state.json", "event.seq"):
             _w(os.path.join(h, ".local", "state", "cys", b), "{}\n")
         dj = os.path.join(c, "depts.json")
@@ -1069,6 +1074,120 @@ try:
             k8, _d8 = ss.do_gc(gen_root=wgr, dry_run=True, home=wh, depts_json=os.path.join(wh, ".cys", "depts.json"))
         check("R8 ★GC fail-closed(%s): 레지스트리 밖 레인 세대 3건 모두 보관(상한 48 유지)" % label,
               all(n in k8 for n in x9), "kept %r" % [n for n in x9 if n in k8])
+
+    # ── S. 0156-ROSTER (B-257): the packs' own memory (<pack>/memory/*.md) belongs to a generation, and a store that is gone is named.
+    h, d1, dj = clean_fleet("roster404", good)
+    base_mem, d1_mem = os.path.join(h, ".cys", "pack", "memory"), os.path.join(d1, "memory")
+    _w(os.path.join(base_mem, "feedback_a.md"), "what the base lane learned\n")
+    _w(os.path.join(d1_mem, "feedback_b.md"), "what dept-1 learned\n")
+    _w(os.path.join(d1_mem, "index.db"), "not text\n")
+    want = [os.path.join(base_mem, "MEMORY.md"), os.path.join(base_mem, "feedback_a.md"),
+            os.path.join(d1_mem, "MEMORY.md"), os.path.join(d1_mem, "feedback_b.md")]
+    tail3, man = job_run(h)
+    srcs = [e["source"] for e in man.get("files", [])]
+    check("S1 ★B-257 the memory of every lane's pack is in the generation, whoever fired it",
+          all(p in srcs for p in want), "missing from it: %r" % [p for p in want if p not in srcs])
+    g, _m = newest_manifest(h)
+    stored = {}
+    for e in man.get("files", []):
+        with open(os.path.join(h, ".cys", "state-generations", os.path.basename(str(g)), e["stored_as"]), encoding="utf-8") as f:
+            stored[e["source"]] = f.read()
+    same = []
+    for p in want:
+        with open(p, encoding="utf-8") as f:
+            same.append(stored.get(p) == f.read())
+    check("S2 ★B-257 each stored copy is the text of its own store (MEMORY.md of two packs side by side)", all(same), repr(same))
+    check("S3 control: only the .md files of the store, and a whole fleet reports nothing missing",
+          os.path.join(d1_mem, "index.db") not in srcs and man.get("missing") == [] and "INCOMPLETE" not in tail3,
+          "missing=%r tail3=%r" % (man.get("missing"), tail3[-300:]))
+    h, d1, dj = clean_fleet("roster404-gone", good)
+    shutil.rmtree(os.path.join(d1, "memory"))
+    tail3, man = job_run(h)
+    check("S4 ★B-257 a memory store that is gone is named: manifest missing, INCOMPLETE, and the count the daemon reads",
+          [m for m in man.get("missing", []) if m.startswith(os.path.join(d1, "memory"))] != []
+          and "INCOMPLETE" in tail3 and "누락 1건" in tail3, "missing=%r tail3=%r" % (man.get("missing"), tail3[-300:]))
+
+    # Part 4: the seats' own memory. A department's account folder stands in ~/.cys/claude*, not in ~/.claude*.
+    h, d1, dj = clean_fleet("roster404-seats", good)
+    dept = os.path.join(h, ".cys", "claude-default-dept-1")
+    seat, basemem = os.path.join(dept, "projects", "-w", "memory"), os.path.join(h, ".cys", "claude", "projects", "-w", "memory")
+    login1 = os.path.join(h, ".claude-1", "projects", "-w", "memory")
+    for p in (os.path.join(seat, "MEMORY.md"), os.path.join(seat, "feedback_s.md"), os.path.join(basemem, "b.md"),
+              os.path.join(login1, "one.md")):
+        _w(p, "learned: %s\n" % os.path.basename(p))
+    os.makedirs(os.path.join(h, ".claude-2", "projects", "-w"))
+    os.symlink(login1, os.path.join(h, ".claude-2", "projects", "-w", "memory"))      # one store, two logins
+    os.makedirs(os.path.join(dept, "projects", "-v"))
+    os.symlink(login1, os.path.join(dept, "projects", "-v", "memory"))                # and a department's folder on top
+    os.makedirs(os.path.join(h, ".claude-mirror", "projects", "-m"))
+    os.symlink(os.path.join(d1, "memory"), os.path.join(h, ".claude-mirror", "projects", "-m", "memory"))   # a login that shows the pack's store
+    beside = [os.path.join(dept, ".credentials.json"), os.path.join(dept, "settings.json"), os.path.join(dept, "CLAUDE.md"),
+              os.path.join(dept, "projects", "-w", "talk.jsonl"), os.path.join(dept, "projects", "-w", "beside.md"),
+              os.path.join(seat, "token.json")]
+    for p in beside:
+        _w(p, "not for a generation\n")
+    tail3, man = job_run(h)
+    srcs = [e["source"] for e in man.get("files", [])]
+    want = [os.path.join(seat, "MEMORY.md"), os.path.join(seat, "feedback_s.md"), os.path.join(basemem, "b.md")]
+    check("S7 ★part 4: the memory of a department's seats (~/.cys/claude*/projects/*/memory) is in the generation",
+          all(p in srcs for p in want), "missing from it: %r" % [p for p in want if p not in srcs])
+    ones = [p for p in srcs if os.path.basename(p) == "one.md"]
+    check("S8 ★part 4: one file reached by the names of three account folders is taken once, by its first name",
+          ones == [os.path.join(login1, "one.md")], repr(ones))
+    packs = os.path.join(d1, "memory", "MEMORY.md")
+    ones = [p for p in srcs if os.path.realpath(p) == os.path.realpath(packs)]
+    check("S8b ★part 4: a pack's store that a login folder shows by a link is taken once, by the pack's name", ones == [packs], repr(ones))
+    check("S9 control: nothing beside memory/ is taken - no credentials, settings, talk - and nothing is reported missing",
+          [p for p in srcs if p in beside or "credentials" in p] == [] and man.get("missing") == [], "missing=%r" % man.get("missing"))
+
+    # One memory file that goes, cannot be read or has no local content must cost that file, never the generation (a store is
+    # written while a snapshot runs; the same generation carries topology.json, from which the seats come back).
+    def one_bad(tag, spoil, store="memory"):
+        d = tempfile.mkdtemp(prefix="snap-s5-%s-" % tag, dir=root)
+        top, bad, okf = os.path.join(d, "topology.json"), os.path.join(d, store, "bad.md"), os.path.join(d, store, "ok.md")
+        for p in (top, bad, okf):
+            _w(p, "{}\n")
+        opened, sha0, stat0 = [], ss._sha256, os.stat
+
+        def sha(p):
+            opened.append(p)
+            if spoil == "gone" and p == top:
+                os.unlink(bad)
+            if spoil == "unreadable" and p == bad or spoil == "state" and p == top:
+                raise PermissionError(13, "Permission denied", p)
+            return sha0(p)
+
+        def fstat(p, *a, **k):
+            st = stat0(p, *a, **k)
+            if spoil == "dataless" and p == bad:
+                import types
+                return types.SimpleNamespace(st_mode=st.st_mode, st_size=st.st_size, st_mtime=st.st_mtime, st_flags=0x40000000)
+            return st
+
+        out = io.StringIO()
+        ss._sha256, os.stat = sha, fstat
+        try:
+            with contextlib.redirect_stdout(out):
+                name = ss.do_snapshot(sources=[top, bad, okf], gen_root=os.path.join(d, "gens"))
+            with open(os.path.join(d, "gens", name, "manifest.json"), encoding="utf-8") as f:
+                m = json.load(f)
+            return [e["source"] for e in m["files"]] == [top, okf], m["missing"] == [bad], bad in opened, out.getvalue()
+        except OSError as exc:
+            return False, False, bad in opened, "%s: %s" % (type(exc).__name__, exc)
+        finally:
+            ss._sha256, os.stat = sha0, stat0
+
+    for tag, says in (("gone", "it was deleted while the copy ran"), ("unreadable", "it may not be read"),
+                      ("dataless", "its content is not on this machine")):
+        kept, named, opened, said = one_bad(tag, tag)
+        check("S5 ★(%s) a memory file costs itself, not the generation: %s" % (tag, says),
+              kept and named and "누락 1건" in said and "INCOMPLETE" in said and not (tag == "dataless" and opened),
+              "others kept %s · named %s · opened %s · %s" % (kept, named, opened, said.strip()[-200:]))
+        kept, named, opened, said = one_bad(tag, tag, os.path.join(".cys", "claude-default-dept-1", "projects", "-w", "memory"))
+        check("S5b (%s) the same in the account folder of a department" % tag,
+              kept and named and not (tag == "dataless" and opened), "others kept %s · named %s · opened %s" % (kept, named, opened))
+    kept, named, opened, said = one_bad("state", "state")
+    check("S6 control: a state file that cannot be read still stops the generation as before", said.startswith("PermissionError"), said)
 finally:
     shutil.rmtree(root, ignore_errors=True)
 

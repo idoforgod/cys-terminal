@@ -606,6 +606,9 @@ pub fn detect(prompt: &str) -> Verdict {
 /// ★후보가 여럿이면 **하나라도 억제되지 않은 선언**이 있으면 FIRE 한다(단조성):
 /// "'너는 마스터다'가 무슨 뜻? 아무튼 너는 마스터다." 는 발화가 정답이다.
 pub fn detect_with_window(prompt: &str, window_chars: usize) -> Verdict {
+    if prompt.trim_start_matches(is_py_space).starts_with("■ RULES ") {
+        return Verdict::NoDeclaration; // 0156-GUARDMARK: the start text we type ourselves says "You are the master"; the owner did not
+    }
     let (f, _truncated) = Flat::new(prompt, window_chars);
     // 후보 전량을 시작 오프셋 순으로(python `_matches`).
     let mut cands: Vec<(usize, usize, String, Lang)> = Vec::new();
@@ -691,8 +694,8 @@ mod tests {
         let fire = c["fire"].as_array().expect("fire 배열 부재");
         let skip = c["skip"].as_array().expect("skip 배열 부재");
         // 규모 핀 — python self-test 가 출력하는 수와 같아야 한다(코퍼스가 조용히 줄면 잡힌다).
-        assert_eq!(fire.len(), 53, "FIRE 코퍼스 규모가 바뀌었다");
-        assert_eq!(skip.len(), 49, "SKIP 코퍼스 규모가 바뀌었다");
+        assert_eq!(fire.len(), 54, "FIRE 코퍼스 규모가 바뀌었다");
+        assert_eq!(skip.len(), 51, "SKIP 코퍼스 규모가 바뀌었다");
 
         let mut fails: Vec<String> = Vec::new();
         for it in fire {

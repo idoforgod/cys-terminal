@@ -533,6 +533,76 @@ cys_lane_has_redirect_line() {
   return 1
 }
 
+# A7293: the --settings file of the Claude process that runs this hook = its first ancestor that is not a shell, whatever its name.
+# The search stops there: a helper without --settings never gets the settings of the seat above it. ps gives the call as ONE line, so the
+# option counts only where nothing but the three known options stands before it (a prompt may contain the same words). Any doubt = empty:
+# also a second --settings (Claude takes one of them, not always the first), a path that is not absolute (the hook may stand in another
+# folder), and a call of over 8192 characters (it is read word by word, and a hook that runs out of time brings no text at all).
+cys_own_settings() {
+  _cys_os_p="${PPID:-}"; _cys_os_n=0; CYS_OWN_SETTINGS=""
+  while [ "$_cys_os_n" -lt 6 ]; do
+    case "$_cys_os_p" in ''|*[!0-9]*|0|1) return 0 ;; esac
+    _cys_os_c="$(ps -o comm= -p "$_cys_os_p" 2>&1)" || return 0
+    _cys_os_c="${_cys_os_c##*/}"; _cys_os_c="${_cys_os_c#-}"
+    case "$_cys_os_c" in
+      sh|bash|zsh|dash|ksh|ash|busybox) ;;
+      *) break ;;
+    esac
+    _cys_os_p="$(ps -o ppid= -p "$_cys_os_p" 2>&1)" || return 0
+    _cys_os_p="${_cys_os_p##* }"; _cys_os_n=$((_cys_os_n + 1))
+  done
+  [ "$_cys_os_n" -lt 6 ] || return 0
+  _cys_os_a="$(ps -ww -o args= -p "$_cys_os_p" 2>&1)" || return 0
+  [ "${#_cys_os_a}" -le 8192 ] || return 0
+  case "$_cys_os_a" in *" "*) _cys_os_a="${_cys_os_a#* }" ;; *) return 0 ;; esac
+  while :; do
+    case "$_cys_os_a" in
+      "--settings "*)
+        _cys_os_a="${_cys_os_a#--settings }"
+        case "$_cys_os_a" in *" --settings"*) return 0 ;; /*) ;; *) return 0 ;; esac
+        CYS_OWN_SETTINGS="${_cys_os_a%% --*}"; _cys_os_c="$_cys_os_a"
+        while [ "$_cys_os_c" != "$CYS_OWN_SETTINGS" ]; do      # a longer piece of the call is a file too = two readings = no answer
+          [ -e "$_cys_os_c" ] && { CYS_OWN_SETTINGS=""; return 0; }
+          case "$_cys_os_c" in *" "*) _cys_os_c="${_cys_os_c% *}" ;; *) break ;; esac
+        done
+        return 0 ;;
+      "--dangerously-skip-permissions "*) _cys_os_a="${_cys_os_a#* }" ;;
+      "--setting-sources "?*" "*|"--model "?*" "*) _cys_os_a="${_cys_os_a#* }"; _cys_os_a="${_cys_os_a#* }" ;;
+      *) return 0 ;;
+    esac
+  done
+}
+
+# cys_own_settings_cover <base hook> <lane hook> [<lane hook, as written>]: 0 = for EVERY event and matcher under which the base hook is
+# registered (in that file too), the seat's own --settings file has the lane hook under the same event with the same matcher and
+# condition, or none, in a row that Claude simply runs and waits for (no other key than the five known ones).
+# Only for the hooks that bring a start text. A guard, and every hook that a later release adds, is always handed over: twice does it no
+# harm, not at all would.
+# Only the one form "sh <path>" counts, on both sides. A line that names the hook file in any other form, a base line with a shell variable
+# or wildcard, no jq, no file, any doubt = 1 (hand over, as before).
+cys_own_settings_cover() {
+  _cys_oc_b="${1:-}"; _cys_oc_t="${2:-}"; _cys_oc_u="${3:-}"; _cys_oc_cfg="${CLAUDE_CONFIG_DIR:-${HOME:-}/.claude}"
+  case "${_cys_oc_b##*/}" in session-start.sh|inject-context.sh|inject-work-map.sh|restore-card.sh|rules-[1-4].sh) ;; *) return 1 ;; esac
+  command -v jq >/dev/null 2>&1 || return 1
+  cys_own_settings
+  [ -n "$CYS_OWN_SETTINGS" ] && [ -f "$CYS_OWN_SETTINGS" ] && [ -r "$CYS_OWN_SETTINGS" ] || return 1
+  [ -n "$_cys_oc_t" ] || return 1
+  case "$_cys_oc_b$_cys_oc_t$_cys_oc_u" in *[!A-Za-z0-9._/-]*) return 1 ;; esac      # the shell would split or change such a path in "sh <path>"
+  set --
+  for _cys_oc_f in "$_cys_oc_cfg/settings.json" "$_cys_oc_cfg/settings.local.json" ".claude/settings.json" ".claude/settings.local.json"; do
+    [ -f "$_cys_oc_f" ] && [ -r "$_cys_oc_f" ] && set -- "$@" "$_cys_oc_f"
+  done
+  [ "$#" -gt 0 ] || return 1
+  jq -n -e --arg b "$_cys_oc_b" --arg t "$_cys_oc_t" --arg u "$_cys_oc_u" --slurpfile own "$CYS_OWN_SETTINGS" '
+    def rows: (.hooks//{})|to_entries[]|.key as $e|.value[]|(.matcher//"") as $m|.hooks[]?|[$e,(if $m=="*" then "" else $m end),(.command//""),(.if//""),
+      (.type=="command" and (keys-["command","if","statusMessage","timeout","type"])==[])];
+    ($b|split("/")|last) as $n | [inputs|rows] as $A | [$A[]|select(.[2]|contains($n))] as $B | [$own[]|rows] as $L
+    | ($B|length)>0 and all($A[]; .[2]|test("[$`*?\\[]")|not)
+    and all($B[],($L[]|select(.[2]|contains($b))); . as $r | .[2]=="sh "+$b and any($L[]; .[4] and .[0]==$r[0] and (.[1]=="" or .[1]==$r[1]) and (.[3]=="" or .[3]==$r[3])
+      and (.[2]=="sh "+$t or ($u != "" and .[2]=="sh "+$u))))' "$@" </dev/null >/dev/null 2>&1 || return 1
+  return 0
+}
+
 cys_lane_guard() {
   _cys_lg_redirected="${CYS_LANE_REDIRECTED:-}"           # 래치는 이 프로세스에서 소비한다(자손 상속 없음)
   unset CYS_LANE_REDIRECTED 2>/dev/null || CYS_LANE_REDIRECTED=""
@@ -588,7 +658,8 @@ cys_lane_guard() {
     echo "[cys-hook] 타 레인 팩 훅 조기 종료(hook=$_cys_lg_root lane=$_cys_lg_lane)" >&2
     exit 0
   fi
-  if cys_lane_registered "$_cys_lg_target" "${CYS_PACK_DIR%/}/$_cys_lg_rel/$_cys_lg_name"; then
+  if cys_lane_registered "$_cys_lg_target" "${CYS_PACK_DIR%/}/$_cys_lg_rel/$_cys_lg_name" \
+     || cys_own_settings_cover "$_cys_lg_d/$_cys_lg_name" "$_cys_lg_target" "${CYS_PACK_DIR%/}/$_cys_lg_rel/$_cys_lg_name"; then
     echo "[cys-hook] 레인 훅 등록 확인 — 위임 생략(hook=$_cys_lg_root lane=$_cys_lg_lane)" >&2
     exit 0
   fi
@@ -1137,25 +1208,49 @@ cys_start_gate_note() {      # stdout: 착수 게이트 1줄(개행 없음) — 
 # OR the live MASTER_DIRECTIVE.md holds the generator's separator (LF or CRLF spelling). Bound to
 # bin/tests/fixtures/ceo-promoted-cases.json by test_rules_13c_hooks.py. rc 0 promoted · 1 not · 2 not measured (the entry
 # exists but is not a readable regular file) - both hooks print CORE on 2: twice, never zero. No process but awk.
+cys_ceo_sep() {              # $1 = a master's sheet · stdout: the number of the last line of the last separator · rc 0 there · 1 not there · 2 not measured
+  { [ -f "$1" ] && [ -r "$1" ]; } || return 2
+  LC_ALL=C awk -v h='# [본문 — 표준 MASTER 운영 계약 전문]' '
+    { r1 = r2; r2 = r3; r3 = r4; r4 = r5; r5 = $0
+      if (NR >= 5 && r2 == "---" && r3 == "" && r4 == h && r5 == "") f = NR
+      if (NR >= 5 && r1 ~ /\r$/ && r2 == "---\r" && r3 == "\r" && r4 == (h "\r") && r5 == "\r") f = NR }
+    END { if (f) print f; exit (f ? 0 : 1) }' "$1" </dev/null
+}
+
 cys_ceo_promoted() {         # $1 = pack dir
   _ccp_md="${1%/}/directives/MASTER_DIRECTIVE.md"
   if [ -e "$_ccp_md.pre-ceo" ] || [ -L "$_ccp_md.pre-ceo" ]; then return 0; fi
   [ -e "$_ccp_md" ] || [ -L "$_ccp_md" ] || return 1
-  { [ -f "$_ccp_md" ] && [ -r "$_ccp_md" ]; } || return 2
-  LC_ALL=C awk -v h='# [본문 — 표준 MASTER 운영 계약 전문]' '
-    { r1 = r2; r2 = r3; r3 = r4; r4 = r5; r5 = $0
-      if (NR >= 5 && r2 == "---" && r3 == "" && r4 == h && r5 == "") { f = 1; exit }
-      if (NR >= 5 && r1 ~ /\r$/ && r2 == "---\r" && r3 == "\r" && r4 == (h "\r") && r5 == "\r") { f = 1; exit } }
-    END { exit (f ? 0 : 1) }' "$_ccp_md" </dev/null
+  cys_ceo_sep "$_ccp_md" >/dev/null
   case $? in 0) return 0 ;; 1) return 1 ;; esac
   return 2
+}
+
+# 0156-DEPTRULES: the folder from which the seats of a pack read their rules when the program gives no answer. The choice of `root_in`
+# (src/living_rules.rs) with the switches off: a department's own folder only when all eight files are there and not empty, else head
+# office's beside it, one whole set, never a mix. One table for both: bin/tests/fixtures/rules-root-cases.json. Builtins only.
+cys_rules_root() {           # $1 = pack dir · sets CYS_RULES_ROOT
+  CYS_RULES_ROOT="$1"; _crr_p="${1%[/\\]}"; _crr_b="${_crr_p%[/\\]*}/pack"
+  case "${_crr_p##*[/\\]}" in pack-dept-?*) ;; *) return 0 ;; esac
+  _cys_rules_count "$_crr_p"; [ "$_crr_n" = 8 ] && return 0
+  _crr_own="$_crr_some"; _cys_rules_count "$_crr_b"
+  if [ "$_crr_n" = 8 ] || [ "$_crr_some:$_crr_own" = "1:" ]; then CYS_RULES_ROOT="$_crr_b"; fi
+}
+_cys_rules_count() {         # $1 = folder · _crr_n = how many of the eight are there and not empty · _crr_some = 1 when one exists at all
+  _crr_n=0; _crr_some=""
+  for _crr_f in soul directives/ABSOLUTE_RULES directives/RSI_LEARNING_DIRECTIVE directives/CSO_DIRECTIVE directives/MASTER_DIRECTIVE \
+      directives/OVERSEER_DIRECTIVE directives/REVIEWER_DIRECTIVE directives/WORKER_DIRECTIVE; do
+    if [ -e "$1/$_crr_f.md" ] || [ -L "$1/$_crr_f.md" ]; then _crr_some=1; fi
+    if [ -f "$1/$_crr_f.md" ] && [ -s "$1/$_crr_f.md" ]; then _crr_n=$((_crr_n + 1)); fi
+  done
 }
 
 # The CONDITIONAL pointer (read the file only if this conversation does not already hold it) is a fallback, never a delivery:
 # session-start's preview line, its custom-role line, inject-context.sh when the CLI's paste carries the text, the CEO's
 # `[RESUME]`. Builtins only (printf).
 cys_core_pointer_line() {    # $1 = pack dir [$2 = variable name] · stdout (or the variable): ONE line, no newline at the end
-  _ccpl="■ ABSOLUTE_RULES.md: if this conversation does not already hold the owner's absolute rules (first line \"# ABSOLUTE RULES (CORE) ...\"), read ${1%/}/directives/ABSOLUTE_RULES.md whole now with the Read tool; if it does, do not read it again."
+  cys_rules_root "${1%/}"
+  _ccpl="■ ABSOLUTE_RULES.md: if this conversation does not already hold the owner's absolute rules (first line \"# ABSOLUTE RULES (CORE) ...\"), read ${CYS_RULES_ROOT}/directives/ABSOLUTE_RULES.md whole now with the Read tool; if it does, do not read it again."
   if [ -n "${2:-}" ]; then printf -v "$2" '%s' "$_ccpl"; else printf '%s' "$_ccpl"; fi
 }
 
@@ -1165,9 +1260,37 @@ cys_master_detail_line() {   # $1 = pack dir · stdout: ONE line, no newline at 
   printf '%s' "■ MASTER_13B_DETAIL.md: the master's 0.15.2 working rules (morning report, task graph, hand-over, context store, restore card, sending, owner-order close) are in ${1%/}/directives/MASTER_13B_DETAIL.md - read it whole if this conversation does not already hold it; they bind as if written in MASTER_DIRECTIVE.md."
 }
 
+# 0156-LATESTART: with the rules on this file is longer than the cap, and the program joins the user's own lines right behind the last
+# line of our text, without a heading (install, src/living_rules/activation.rs). That line is held to the shipped file by h20 in
+# src/living_rules/hook_tests.rs. His lines come first, up to 4,600 characters: about 5,100 stand beside the block in inject-context.sh, and
+# Claude Code shows of an output over 10,000 only a short preview. Then ours from the top while the block stays under 3,700, no longer than
+# the cut below gives (3,806 of this file): a longer one makes inject-context.sh drop the soul headings (measured). Whole lines only.
+_cys_core_his_first() {      # $1 = file · rc 0: _ccr_t = these lines, _ccr_c = 1 when not all of his fit · rc 1 (our last line
+                             # not there or twice, or nothing behind it): _ccr_t as it was · builtins only
+  _chf_m='내가 답해야 할 목록을 줄 때는 항목마다 겹치지 않는 번호를 붙여. 그래야 내가 "1. 응 2. 빼 3. 무슨 말이야"처럼 답할 수 있어.'
+  _chf_n=0; _chf_u=0; _chf_t=""; _ccr_c=""
+  while IFS= read -r _ccr_l || [ -n "$_ccr_l" ]; do
+    _ccr_l="${_ccr_l%$'\r'}"
+    if [ "$_ccr_l" = "$_chf_m" ]; then _chf_n=$((_chf_n + 1)); continue; fi
+    [ "$_chf_n" = 1 ] || continue
+    if [ $((_chf_u + ${#_ccr_l} + 1)) -gt 4600 ]; then _ccr_c=1; continue; fi
+    _chf_t="${_chf_t}${_ccr_l}"$'\n'; _chf_u=$((_chf_u + ${#_ccr_l} + 1))
+  done < "$1"
+  [ "$_chf_n" = 1 ] || return 1
+  case "${_chf_t}${_ccr_c}" in *[![:space:]]*) ;; *) return 1 ;; esac
+  while IFS= read -r _ccr_l; do
+    _ccr_l="${_ccr_l%$'\r'}"; _chf_u=$((_chf_u + ${#_ccr_l} + 1))
+    [ "$_chf_u" -gt 3700 ] && break
+    _chf_t="${_chf_t}${_ccr_l}"$'\n'
+    [ "$_ccr_l" = "$_chf_m" ] && break
+  done < "$1"
+  _ccr_t="$_chf_t"
+}
+
 cys_core_rules_block() {     # $1 = pack dir [$2 = variable name] · stdout (or the variable): the CORE block (header line +
                              # file, CR removed) or ONE loud line · builtins only (the degraded inject path runs no child)
-  _ccr="${1%/}/directives/ABSOLUTE_RULES.md"; _ccr_t=""
+  cys_rules_root "${1%/}"; _ccr="${CYS_RULES_ROOT}/directives/ABSOLUTE_RULES.md"; _ccr_t=""
+  _ccr_d=directives; [ "$CYS_RULES_ROOT" = "${1%/}" ] || _ccr_d="${CYS_RULES_ROOT}/directives"
   # `-f` is false for a FIFO, a device, a folder or a link to one: nothing is opened that could block (P2, FIX 1).
   # Line by line, CR cut per line, stop past 8,192 characters: no `${text//pattern/}` over the whole text - bash 3.2 (the
   # macOS /bin/bash) takes ~37 s of CPU for that on 7.5K characters, past the inject phase deadline (measured).
@@ -1178,10 +1301,12 @@ cys_core_rules_block() {     # $1 = pack dir [$2 = variable name] · stdout (or 
     done < "$_ccr"
   fi
   if case "$_ccr_t" in *[![:space:]]*) true ;; *) false ;; esac; then
-    _ccr_o="■ ABSOLUTE_RULES.md (the owner's absolute rules - every role; his own words: directives/ABSOLUTE_RULES_FULL.md, read by path)"$'\n'
-    if [ "${#_ccr_t}" -gt 8192 ]; then
+    _ccr_o="■ ABSOLUTE_RULES.md (the owner's absolute rules - every role; his own words: ${_ccr_d}/ABSOLUTE_RULES_FULL.md, read by path)"$'\n'
+    if [ "${#_ccr_t}" -gt 8192 ] && _cys_core_his_first "$_ccr"; then
+      _ccr_o="${_ccr_o}${_ccr_t}⚠ ABSOLUTE_RULES.md is too long to be shown whole: first the lines behind our last one (the user's own, added at the end)${_ccr_c:+ - NOT ALL of them fit here -}, then the file from its top as far as it fits; a line of his between ours may be missing here; read the whole file: ${_ccr_d}/ABSOLUTE_RULES.md"
+    elif [ "${#_ccr_t}" -gt 8192 ]; then
       printf -v _ccr_t '%.8192s' "$_ccr_t"   # a builtin, no slice syntax (the prelude parses under POSIX sh: G-PRELUDE)
-      _ccr_o="${_ccr_o}${_ccr_t}"$'\n'"⚠ ABSOLUTE_RULES.md is longer than 8,192 characters - only the first 8,192 are shown; read the whole file: directives/ABSOLUTE_RULES.md"
+      _ccr_o="${_ccr_o}${_ccr_t}"$'\n'"⚠ ABSOLUTE_RULES.md is longer than 8,192 characters - only the first 8,192 are shown; read the whole file: ${_ccr_d}/ABSOLUTE_RULES.md"
     else
       _ccr_o="${_ccr_o}${_ccr_t%$'\n'}"
     fi

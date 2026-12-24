@@ -574,6 +574,11 @@ pub(crate) mod clear_guard {
         pub redelivered: bool,
     }
 
+    /// How a fire ends at [`ClearGuard::settle_emergency`]: a cycle end (marker off, Cycling bound)
+    /// or a policy withdrawal (the floor withdrew its offer, a new emergency replaces it).
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub(super) enum Settle { End { at: f64, confirmed: bool }, Retire }
+
     /// 보류 — `until` 에 그 축의 **가장 최근 관측**을 다시 판정한다(보류해 둔 값이 아니다 · RR2-ROLE-1).
     #[derive(Clone, Copy, Debug, PartialEq)]
     struct Held {
@@ -593,6 +598,15 @@ pub(crate) mod clear_guard {
 
     #[derive(Clone, Debug, Default)]
     pub struct ClearGuard {
+        pub(crate) floor_veto: bool,
+        pub(super) emergency_fire: Option<(u64, std::sync::Arc<crate::state::FirstCall>)>,
+        emergency_end: Option<(u64,u64,f64,bool)>,
+        /// (seq, generation): a policy withdrawal parked behind that fire's in-flight first call.
+        /// Readers already see the fire resolved; the exact attempt settles at its terminal.
+        emergency_retire: Option<(u64,u64)>,
+        pub(super) emergency_executor:Option<(u64,u32,u64)>,
+        emergency_quiesce_epoch:Option<u64>,
+        pub(super) expired_executor:Option<(u64,u32,u64)>,
         pub phase: Phase,
         /// 축별 잰 수준(R) · 그 창의 종류.
         pub level: [Option<(Lv, Kind)>; 2],
@@ -681,8 +695,113 @@ pub(crate) mod clear_guard {
 
         /// 집행자 단일 비행: 발화 `seq` 뒤에 사이클이 이미 끝났나(그 경보로 도는 사이클은 막 복원된 좌석을 다시 비운다).
         /// 더 새 발화가 있다는 것만으로는 건너뛰지 않는다 — 느린 집행자가 매번 새 발화에 밀려 한 번도 집행하지 못한다.
+        /// (row 37 FIX S1) The ONE place that disposes of a fire: cycle end (marker off, Cycling bound,
+        /// deferred terminal) and policy withdrawal (floor relief or eligibility, a new emergency, a failed
+        /// offer flush). An emergency attempt whose first native call is in flight keeps its fire, latch and
+        /// executor attached until a definitive zero or a possible effect; a withdrawal is then parked
+        /// (`emergency_retire`) and readers see the fire resolved at once ([`Self::stale`], the wire).
+        pub(super) fn settle_emergency(&mut self, how: Settle) {
+            use crate::state::EmergencyResolution;
+            let bound = self.emergency_fire.as_ref()
+                .filter(|(seq,_)| self.fire.is_some_and(|f| f.seq==*seq) && *seq>self.resolved_through)
+                .map(|(seq,latch)| (*seq,latch.resolution()));
+            match (bound,how) {
+                (Some((seq,EmergencyResolution::InFlight(generation))),Settle::End{at,confirmed})=>{
+                    self.emergency_end=Some((seq,generation,at,confirmed));
+                    if self.emergency_retire.is_none() {self.restore_emergency(at);}
+                    else if matches!(self.phase,Phase::Cycling{..}) {self.phase=Phase::Free;}
+                    return;
+                }
+                (Some((seq,EmergencyResolution::InFlight(generation))),Settle::Retire)=>{
+                    self.emergency_retire=Some((seq,generation));
+                    if matches!(self.phase,Phase::Awaiting{..}) {self.phase=Phase::Free;}
+                    self.held=None;
+                    return;
+                }
+                // A proved zero keeps the fire claimable for the same seat's one clear.
+                (Some((_,EmergencyResolution::Zero)),Settle::End{at,..}) if self.emergency_retire.is_none()=>{
+                    self.emergency_end=None;
+                    self.restore_emergency(at);
+                    return;
+                }
+                (Some((_,EmergencyResolution::Zero)),Settle::End{at,..})=>self.restore_emergency(at),
+                _=>{}
+            }
+            // Dispose. An unbound attempt that is still OPEN is fenced to ZERO here.
+            if let Some((_,latch))=self.emergency_fire.take() {let _=latch.resolution();}
+            self.emergency_end=None; self.emergency_executor=None; self.emergency_quiesce_epoch=None;
+            let retire=self.emergency_retire.take().is_some() || how==Settle::Retire;
+            if let Settle::End{at,confirmed}=how {
+                if let Some(f) = self.fire.as_mut() {
+                    if !f.evaluated {
+                        f.cleared = true;
+                        f.tentative_until = None;
+                    }
+                }
+                self.resolved_through = self.seq;
+                // 끝난 사이클은 집행자가 응답했다는 증거다 — 앞선 효과 없음(무응답·압축)의 보류는 여기서 끝난다(RNC4-1). 남겨 두면
+                // 무응답이 쌓인 좌석이 clear 직후에도 '마지막 발화 + 백오프(k)'까지 막혀 자동 압축을 끈 좌석이 차단점을 넘는다(②).
+                // strikes 는 다음 발화가 정한다(이 사이클 뒤 압축이면 +1 · 아니면 0) · 사이클 뒤 압축의 보류는 이 뒤에 걸린다. 다음
+                // 발화는 여전히 최소 간격(600초)과 이 사이클 뒤 잰 수준 위 성장에 묶인다(I1·I3).
+                self.hold_until = self.hold_until.min(at);
+                self.scopes = Default::default();
+                self.held = None;
+                // ★(R3V3-1 ③) 자기보고 축 발화의 사이클이 끝났다 — 그 축의 사이클 뒤 첫 자기보고를 발화 값과 대조한다(report).
+                self.sr_probe = self.fire.filter(|f| f.axis == Axis::SelfReport && !f.evaluated).and_then(|f| match f.notice {
+                    Verdict::Fire { pct, window, .. } => Some((f.seq, pct, window)),
+                    _ => None,
+                });
+                // (발행 전용) 24시간 사이클 기록.
+                self.cycle_log.push_back((at, confirmed));
+                while self.cycle_log.front().is_some_and(|(t, _)| at - *t > 86_400.0) || self.cycle_log.len() > 1024 {
+                    self.cycle_log.pop_front();
+                }
+                self.phase = Phase::Measuring {
+                    anchor: at,
+                    secs: CTX_GUARD_MEASURE_SECS,
+                    kind: Kind::AfterCycle,
+                    peak: [None; 2],
+                    hi: [None; 2],
+                    first: [None; 2],
+                    peak_scope: [0; 2],
+                    confirmed,
+                };
+            }
+            if retire {
+                if let Some(f)=self.fire.take() {self.resolved_through=self.resolved_through.max(f.seq);}
+                if matches!(self.phase,Phase::Awaiting{..}) {self.phase=Phase::Free;}
+                self.held=None;
+            }
+        }
+        /// An emergency fire is attached (offered, or its first call has no terminal yet).
+        pub(super) fn emergency_attached(&self) -> bool {
+            self.emergency_fire.is_some()
+        }
+        /// A new floor emergency. `None` while the prior emergency attempt has no terminal: no new
+        /// pressure episode re-arms the shared latch, and no second offer is made over it.
+        pub(super) fn floor_emergency(&mut self,r:&Rep<'_>,ceiling:u8,latch:&std::sync::Arc<crate::state::FirstCall>)->Option<Verdict> {
+            self.settle_emergency(Settle::Retire);
+            if self.emergency_fire.is_some() || !latch.reset() {return None;}
+            self.seq+=1;
+            let notice=Verdict::Fire{pct:r.pct,bar:ceiling,level:self.level[r.axis as usize].map(|(lv,_)|rebase(lv,r.window)),
+                strikes:self.strikes,seq:self.seq,after_compaction:false,axis:r.axis,base:r.base,window:r.window,observed_age:0.0};
+            self.fire=Some(FireRec{seq:self.seq,at:r.now,axis:r.axis,cleared:false,evaluated:false,
+                tentative_until:None,scope:scope_id(r.scope),notice,redelivered:false});
+            self.emergency_fire=Some((self.seq,latch.clone()));
+            self.last_fire=Some(r.now);self.phase=Phase::Awaiting{at:r.now,deadline:r.now+CTX_GUARD_CLEAR_WAIT_SECS};
+            Some(notice)
+        }
+
+        /// Resolved for readers: a parked withdrawal counts as resolved at once.
+        pub(super) fn resolved_view(&self) -> u64 {
+            self.emergency_retire.map_or(self.resolved_through, |(seq,_)| self.resolved_through.max(seq))
+        }
         pub fn stale(&self, seq: u64) -> bool {
-            seq <= self.resolved_through
+            seq <= self.resolved_view()
+        }
+        /// The fire the wire may show: a fire withdrawn behind an in-flight first call is hidden.
+        pub(super) fn shown_fire(&self) -> Option<FireRec> {
+            self.fire.filter(|f| self.emergency_retire.is_none_or(|(seq,_)| seq!=f.seq))
         }
 
         fn strike(&mut self, at: f64, why: Why, drop: Option<(u8, u8)>, fire: (u64, f64), axis: Axis) -> Note {
@@ -714,41 +833,39 @@ pub(crate) mod clear_guard {
         }
 
         /// 사이클 끝(표지 끔 — clear 실효 확인·모름 · 또는 Cycling 상한). `confirmed` = clear 실효 확인(feed 문구 전용).
-        fn cycle_end(&mut self, at: f64, confirmed: bool) {
-            if let Some(f) = self.fire.as_mut() {
-                if !f.evaluated {
-                    f.cleared = true;
-                    f.tentative_until = None;
+        pub(super) fn settle_deferred(&mut self) {
+            if let Some((seq,generation,at,confirmed))=self.emergency_end {
+                let state=self.emergency_fire.as_ref().filter(|(current,_)| *current==seq)
+                    .and_then(|(_,latch)| latch.completed_effect(generation));
+                match state {
+                    Some(true)=>self.settle_emergency(Settle::End{at,confirmed}),
+                    None=>self.emergency_end=None,
+                    Some(false)=>{}
                 }
             }
-            self.resolved_through = self.seq;
-            // 끝난 사이클은 집행자가 응답했다는 증거다 — 앞선 효과 없음(무응답·압축)의 보류는 여기서 끝난다(RNC4-1). 남겨 두면
-            // 무응답이 쌓인 좌석이 clear 직후에도 '마지막 발화 + 백오프(k)'까지 막혀 자동 압축을 끈 좌석이 차단점을 넘는다(②).
-            // strikes 는 다음 발화가 정한다(이 사이클 뒤 압축이면 +1 · 아니면 0) · 사이클 뒤 압축의 보류는 이 뒤에 걸린다. 다음
-            // 발화는 여전히 최소 간격(600초)과 이 사이클 뒤 잰 수준 위 성장에 묶인다(I1·I3).
-            self.hold_until = self.hold_until.min(at);
-            self.scopes = Default::default();
-            self.held = None;
-            // ★(R3V3-1 ③) 자기보고 축 발화의 사이클이 끝났다 — 그 축의 사이클 뒤 첫 자기보고를 발화 값과 대조한다(report).
-            self.sr_probe = self.fire.filter(|f| f.axis == Axis::SelfReport && !f.evaluated).and_then(|f| match f.notice {
-                Verdict::Fire { pct, window, .. } => Some((f.seq, pct, window)),
-                _ => None,
-            });
-            // (발행 전용) 24시간 사이클 기록.
-            self.cycle_log.push_back((at, confirmed));
-            while self.cycle_log.front().is_some_and(|(t, _)| at - *t > 86_400.0) || self.cycle_log.len() > 1024 {
-                self.cycle_log.pop_front();
+            // A withdrawal parked behind the first call settles at its terminal.
+            if let Some((seq,generation))=self.emergency_retire {
+                let held=self.emergency_fire.as_ref().filter(|(current,_)| *current==seq)
+                    .and_then(|(_,latch)| latch.completed_effect(generation))==Some(false);
+                if !held {self.settle_emergency(Settle::Retire);}
             }
-            self.phase = Phase::Measuring {
-                anchor: at,
-                secs: CTX_GUARD_MEASURE_SECS,
-                kind: Kind::AfterCycle,
-                peak: [None; 2],
-                hi: [None; 2],
-                first: [None; 2],
-                peak_scope: [0; 2],
-                confirmed,
-            };
+        }
+        pub(crate) fn orphan_off(&mut self,now:f64,frozen:bool,quiesce_epoch:Option<u64>)->Out {
+            if self.emergency_fire.is_some() && self.emergency_quiesce_epoch.is_some() && self.emergency_quiesce_epoch!=quiesce_epoch {return Out::default();}
+            if let Some(owner)=self.emergency_executor.take() { self.expired_executor=Some(owner); }
+            self.cycle_off(Outcome::Unknown,now,frozen)
+        }
+        pub(crate) fn remember_emergency_owner(&mut self, owner:Option<(u32,u64)>, quiesce_epoch:Option<u64>) {
+            if let (Some((seq,_)),Some((pid,stamp)))=(&self.emergency_fire,owner) {
+                self.emergency_executor=Some((*seq,pid,stamp));
+                self.emergency_quiesce_epoch=quiesce_epoch;
+            }
+        }
+        pub(crate) fn accepts_emergency_off(&self, owner:Option<(u32,u64)>)->bool {
+            self.emergency_executor.is_none_or(|(_,pid,stamp)| owner==Some((pid,stamp)))
+        }
+        fn restore_emergency(&mut self, now:f64) {
+            self.phase = Phase::Awaiting { at:self.fire.unwrap().at, deadline:now+CTX_GUARD_CLEAR_WAIT_SECS };
         }
 
         /// 창을 닫는다 — 축별 R = 창 안 확인된 관측의 최고치 · 그 축의 다음 관측(최고치를 낸 범위 · 창이 비었으면 아무 범위)을
@@ -785,9 +902,11 @@ pub(crate) mod clear_guard {
 
         /// 시한 처리 — 보고 없이도 부른다(수집기 틱). 한 번에 여러 시한이 지났으면 차례로 모두 처리한다.
         fn expire(&mut self, now: f64, frozen: bool, notes: &mut Vec<Note>) {
+            self.settle_deferred();
             for _ in 0..4 {
                 match self.phase {
                     Phase::Awaiting { at, deadline } => {
+                        if self.emergency_fire.as_ref().is_some_and(|(seq,_)|self.fire.is_some_and(|f| f.seq==*seq)) {return;}
                         if frozen {
                             // 배달 동결 중에는 사이클이 올 수 없다 — 시한을 멈춘다(재개 뒤 온전한 시한).
                             self.phase = Phase::Awaiting { at, deadline: deadline.max(now + CTX_GUARD_CLEAR_WAIT_SECS) };
@@ -817,7 +936,8 @@ pub(crate) mod clear_guard {
                             return;
                         }
                         // 끔이 끝내 오지 않았다 — 결과를 모르는 사이클 끝(종전과 같다).
-                        self.cycle_end(since + CTX_GUARD_CYCLING_MAX_SECS, false);
+                        if let Some(owner)=self.emergency_executor.take() { self.expired_executor=Some(owner); }
+                        self.settle_emergency(Settle::End { at: since + CTX_GUARD_CYCLING_MAX_SECS, confirmed: false });
                     }
                     Phase::Measuring { anchor, secs, kind, peak, first, peak_scope, confirmed, .. } => {
                         if now < anchor + secs {
@@ -860,11 +980,13 @@ pub(crate) mod clear_guard {
             let mut notes = vec![];
             self.expire(now, frozen, &mut notes);
             if matches!(self.phase, Phase::Cycling { .. }) {
-                if outcome == Outcome::NotCleared {
+                if self.emergency_fire.is_some() {
+                    self.settle_emergency(Settle::End { at: now, confirmed: outcome == Outcome::Cleared });
+                } else if outcome == Outcome::NotCleared {
                     self.phase = std::mem::take(&mut self.before_cycle);
                     self.expire(now, frozen, &mut notes);
                 } else {
-                    self.cycle_end(now, outcome == Outcome::Cleared);
+                    self.settle_emergency(Settle::End { at: now, confirmed: outcome == Outcome::Cleared });
                 }
             }
             Out { notes, verdict: None }
@@ -1106,6 +1228,7 @@ pub(crate) mod clear_guard {
             notes: &mut Vec<Note>,
         ) -> Verdict {
             debug_assert!(self.phase == Phase::Free);
+            if self.floor_veto || self.emergency_fire.is_some() { return Verdict::Quiet; }
             let bar = self.bar(axis, base, window);
             if pct < bar {
                 // 보류는 그대로 둔다 — 만료 때 그 축의 가장 최근 관측(바로 이 막대 아래 값 · 또는 그 뒤 관측)을 다시 판정한다.
@@ -1230,6 +1353,1762 @@ pub(crate) mod clear_guard {
     }
 }
 
+/// A floor is evidence about one reinjection on one seat. It never substitutes
+/// for the existing live meter. Only the evidence and its episode survive restart.
+pub(crate) mod floor {
+    use super::{clear_guard, ctx_guard_now, now_epoch};
+    use crate::state::{Daemon, InjectGuard, Surface};
+    use serde::{Deserialize, Serialize};
+    use serde_json::{json, Value};
+    use sha2::{Digest, Sha256};
+    use std::io::{BufRead, BufReader, Read};
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex, Weak};
+
+    const FLOOR_LIFE: f64 = 86_400.0;
+    const CAPTURE: f64 = 600.0;
+    const NATIVE_FRESH: f64 = 60.0;
+    const MAX_PREFIX: u64 = 4 * 1024 * 1024;
+    pub const HIGH: &str = "context.clear_floor_at_or_above_threshold";
+    pub const EMERGENCY: &str = "context.clear_floor_emergency";
+    pub const NO_EFFECT: &str = "context.clear_floor_emergency_no_effect";
+
+    fn hash(s: &str) -> String {
+        format!("{:x}", Sha256::digest(s.as_bytes()))
+    }
+    fn id(v: &Value, key: &str) -> Option<String> {
+        v[key]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 1024)
+            .map(str::to_owned)
+    }
+    fn digest(v: &str) -> bool {
+        v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit())
+    }
+
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    struct Evidence {
+        version: u8,
+        binding: String,
+        generation: String,
+        startup: String,
+        role: String,
+        session: String,
+        request: String,
+        injection: String,
+        cycle: String,
+        model: Option<String>,
+        agent_version: Option<String>,
+        effective_window: Option<u64>,
+        source: String,
+        pct: f64,
+        tokens: Option<u64>,
+        observed_at: f64,
+        episode: Option<String>,
+        emergency: bool,
+        spent: bool,
+        #[serde(default)]
+        expired: bool,
+        #[serde(default)]
+        pressure_seq: u64,
+        escalate: bool,
+    }
+    impl Evidence {
+        fn valid(&self) -> bool {
+            self.version == 1
+                && digest(&self.binding)
+                && digest(&self.generation)
+                && digest(&self.startup)
+                && digest(&self.session)
+                && digest(&self.request)
+                && digest(&self.injection)
+                && digest(&self.cycle)
+                && self.pct.is_finite()
+                && (0.0..=100.0).contains(&self.pct)
+                && self.observed_at.is_finite()
+                && self.observed_at > 0.0
+                && self.effective_window != Some(0)
+                && matches!(self.source.as_str(), "statusline" | "transcript_fallback")
+        }
+        fn high(&self, line: u8) -> bool {
+            if let (Some(n), Some(w)) = (self.tokens, self.effective_window) {
+                return 100 * u128::from(n) >= u128::from(line) * u128::from(w);
+            }
+            self.pct >= f64::from(line)
+        }
+        fn ceiling(&self) -> u8 {
+            90.min(clear_guard::stop_cap(self.effective_window))
+        }
+    }
+
+    #[derive(Clone)]
+    struct Sample {
+        file: String,
+        request: Option<String>,
+        model: Option<String>,
+        version: Option<String>,
+        pct: f64,
+        tokens: Option<u64>,
+        window: Option<u64>,
+        at: f64,
+        received: f64,
+        first_marked: bool,
+    }
+    #[derive(Default)]
+    struct Cycle {
+        owner: Option<u32>,
+        old: String,
+        fire: Option<String>,
+        nonce: String,
+        begun: f64,
+        proof: Option<Proof>,
+        first: Option<Sample>,
+        delivered: std::collections::VecDeque<(String, f64)>,
+    }
+    #[derive(Clone)]
+    struct Proof {
+        file: String,
+        cycle: String,
+        injection: String,
+        at: f64,
+        queued: Option<String>,
+        submitted: f64,
+    }
+    struct RolloutPressure {
+        session: String,
+        display_stamp: f64,
+        tokens: u64,
+        window: u64,
+        time: PressureTime,
+    }
+    #[derive(Clone, Copy)]
+    struct PressureTime {
+        observed_wall: f64,
+        deadline_mono: f64,
+    }
+    impl PressureTime {
+        fn fresh(self, mono: f64, wall: f64) -> bool {
+            mono < self.deadline_mono && (0.0..NATIVE_FRESH).contains(&(wall - self.observed_wall))
+        }
+
+        fn from_sample(previous: Option<Self>, at: f64, mono: f64, wall: f64) -> Option<Self> {
+            if let Some(old) = previous {
+                if at < old.observed_wall {
+                    return None;
+                }
+                if at == old.observed_wall {
+                    return old.fresh(mono, wall).then_some(old);
+                }
+            }
+            let age = wall - at;
+            (0.0..NATIVE_FRESH).contains(&age).then_some(Self {
+                observed_wall: at,
+                deadline_mono: mono + NATIVE_FRESH - age,
+            })
+        }
+    }
+    #[derive(Clone, PartialEq)]
+    struct SpendOwner {
+        generation: u64,
+        fire: u64,
+        binding: String,
+        cycle: String,
+        pressure: u64,
+    }
+    impl SpendOwner {
+        fn matches(&self, i: &Inner) -> bool {
+            i.writer_generation == self.generation
+                && i.record.as_ref().is_some_and(|r| {
+                    r.binding == self.binding
+                        && r.cycle == self.cycle
+                        && r.pressure_seq == self.pressure
+                })
+        }
+    }
+
+    #[derive(Default)]
+    struct Inner {
+        key: String,
+        record: Option<Evidence>,
+        cycle: Option<Cycle>,
+        accepted_receipt: Option<(u32, String, String)>,
+        native_file: Option<String>,
+        awaiting_rebind: bool,
+        trusted_meter: Option<(f64, f64, Option<u64>, PressureTime)>,
+        native_basis: Option<(String, String, u64, f64)>,
+        rollout: Option<RolloutPressure>,
+        last_input_check: Option<std::time::Instant>,
+        anchor: Option<(f64, f64)>,
+        high: bool,
+        line: u8,
+        offer: Option<u64>,
+        owner: Option<(u32, u64)>,
+        writer_owner: Option<u32>,
+        writer_generation: u64,
+        /// Measured relief behind the in-flight first call of this generation (row 37 FIX2 R4):
+        /// the spend is released only once that attempt has its terminal.
+        relief: Option<u64>,
+        /// The offer this floor withdrew by invalidation: its emergency fire still settles as a
+        /// withdrawal (row 37 FIX S1), at the next refresh or report.
+        withdrawal: Option<u64>,
+        latest: Option<PressureTime>,
+        last_sample: Option<PressureTime>,
+        writers: Vec<Weak<InjectGuard>>,
+        revision: u64,
+        saved: u64,
+    }
+    #[derive(Default)]
+    pub(crate) struct State {
+        pub(crate) first_call: Arc<crate::state::FirstCall>,
+        #[cfg(test)]
+        pub(crate) after_spend_sync: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        inner: Mutex<Inner>,
+        // Only floor-store users take this lock. No guard, roster, job or writer
+        // mutex is held across disk I/O. A serial flush always takes the newest revision.
+        disk: Mutex<()>,
+    }
+    fn binding(d: &Daemon, s: &Surface) -> Option<(String, String)> {
+        let role = s.role.lock().ok()?.clone()?;
+        let agent = s.agent_meta.lock().ok()?.clone()?;
+        Some((
+            hash(&json!([d.socket_path, role, agent.0]).to_string()),
+            role,
+        ))
+    }
+
+    // Partition generations inside the seat's one record, so repeated profile
+    // or working-directory changes cannot accumulate an archive on disk.
+    fn generation(s: &Surface) -> Option<String> {
+        let profile = s.claude_config_dir.lock().ok()?.clone();
+        let agent = s.agent_meta.lock().ok()?.clone()?;
+        let slot = s.claude_slot.get().map(|slot| slot.scope());
+        Some(hash(&json!([agent, s.cwd, profile, slot]).to_string()))
+    }
+    // The receipt pins the exact delivered text. Also observe the generation of
+    // the files used by compose_directive, including in-place changes to skill
+    // headers. A changed file invalidates evidence without reading prompt bodies
+    // into the daemon. A line-only override is re-evaluated against the old floor.
+    // Cap the complete fingerprint read per check. A pack exceeding the limit
+    // keeps the existing clear policy until it has comparable evidence.
+    fn startup_stamp(role: &str) -> Option<String> {
+        let pack = cys::pack::pack_dir();
+        let local = cys::pack::local_dir();
+        let directive = cys::pack::role_directive_path(role)
+            .unwrap_or_else(|| pack.join("directives/WORKER_DIRECTIVE.md"));
+        let overlay = format!("{}.local.md", directive.file_stem()?.to_str()?);
+        let mut files = vec![
+            directive,
+            local.join("directives").join(overlay),
+            pack.join("soul.md"),
+            pack.join("memory/MEMORY.md"),
+            pack.join("directives/ABSOLUTE_RULES.md"),
+        ];
+        if role == "master" || role.starts_with("worker") {
+            files.push(pack.join("directives/RSI_LEARNING_DIRECTIVE.md"));
+        }
+        if role.starts_with("mgrloop-") {
+            files.push(pack.join("resources/mgrloop_brief.md"));
+        }
+        for dir in [pack.join("skills"), local.join("skills")] {
+            let entries = match std::fs::read_dir(dir) {
+                Ok(entries) => entries,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return None,
+            };
+            for entry in entries {
+                if files.len() >= 4096 {
+                    return None;
+                }
+                files.push(entry.ok()?.path().join("SKILL.md"));
+            }
+        }
+        files.sort_unstable();
+        let mut sha = Sha256::new();
+        let mut remaining = 8 * 1024 * 1024u64;
+        for file in files {
+            let name = file.to_str()?.as_bytes();
+            sha.update(name.len().to_le_bytes());
+            sha.update(name);
+            let input = match open_regular(&file) {
+                Ok(input) => input,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    sha.update([0]);
+                    continue;
+                }
+                Err(_) => return None,
+            };
+            sha.update([1]);
+            let skill = file.file_name().is_some_and(|n| n == "SKILL.md");
+            let cap = if skill {
+                remaining.min(65_536)
+            } else {
+                remaining
+            };
+            let mut bytes = Vec::new();
+            if skill {
+                // Only the first ten lines are consumed by compose_directive.
+                let mut lines = BufReader::new(input.take(cap + 1));
+                for _ in 0..10 {
+                    if lines.read_until(b'\n', &mut bytes).ok()? == 0 {
+                        break;
+                    }
+                }
+            } else {
+                input.take(cap + 1).read_to_end(&mut bytes).ok()?;
+            }
+            if bytes.len() as u64 > cap {
+                return None;
+            }
+            remaining -= bytes.len() as u64;
+            sha.update(bytes.len().to_le_bytes());
+            sha.update(&bytes);
+        }
+        let mut ov = cys::overrides::load_overrides(
+            role,
+            std::env::var("CYS_OVERRIDE_EXPERT").as_deref() == Ok("1"),
+        );
+        ov.params.remove("context_clear_pct");
+        sha.update(cys::overrides::render_block(&ov).as_bytes());
+        Some(format!("{:x}", sha.finalize()))
+    }
+
+    fn open_regular(path: &Path) -> std::io::Result<std::fs::File> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NONBLOCK);
+        }
+        let file = opts.open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "expected a regular file",
+            ));
+        }
+        Ok(file)
+    }
+
+    fn pinned_rollout_id(file: &Path) -> Option<String> {
+        let input = open_regular(file).ok()?;
+        let mut first = String::new();
+        BufReader::new(input.take(65_537))
+            .read_line(&mut first)
+            .ok()?;
+        if first.len() > 65_536 {
+            return None;
+        }
+        let row: Value = serde_json::from_str(&first).ok()?;
+        (row["type"] == "session_meta").then(|| id(&row["payload"], "id"))?
+    }
+
+    fn path(d: &Daemon, k: &str) -> PathBuf {
+        crate::state::state_dir(&d.socket_path)
+            .join("context-floors/v1")
+            .join(format!("{k}.json"))
+    }
+    fn registered(s: &Surface) -> Option<String> {
+        s.registered_transcript.lock().ok()?.clone()
+    }
+    fn invalidate(i: &mut Inner) {
+        if let Some(seq) = i.offer {
+            i.withdrawal = Some(seq);
+        }
+        i.high = false;
+        i.offer = None;
+        i.owner = None;
+        i.latest = None;
+        for w in i.writers.drain(..).filter_map(|w| w.upgrade()) {
+            w.abort_if_pending();
+        }
+    }
+    fn fresh(i: &Inner, mono: f64, wall: f64) -> bool {
+        i.record
+            .as_ref()
+            .is_some_and(|r| !r.expired && (0.0..FLOOR_LIFE).contains(&(wall - r.observed_at)))
+            && i.anchor
+                .is_some_and(|(at, age)| (0.0..FLOOR_LIFE).contains(&(age + mono - at)))
+    }
+
+    impl State {
+        fn load(&self, d: &Daemon, key: &str, session: &str, mono: f64) {
+            if self.inner.lock().unwrap().key == key {
+                return;
+            }
+            let _disk = self.disk.lock().unwrap();
+            if self.inner.lock().unwrap().key == key {
+                return;
+            }
+            let record = open_regular(&path(d, key))
+                .ok()
+                .and_then(|file| {
+                    if file.metadata().ok()?.len() > 16_384 {
+                        return None;
+                    }
+                    serde_json::from_reader::<_, Evidence>(file).ok()
+                })
+                .filter(|r| r.valid() && r.binding == key && r.session == hash(session));
+            let wall = now_epoch();
+            let mut i = self.inner.lock().unwrap();
+            invalidate(&mut i);
+            let withdrawal = i.withdrawal;
+            *i = Inner {
+                key: key.to_owned(),
+                anchor: record.as_ref().map(|r| (mono, wall - r.observed_at)),
+                awaiting_rebind: record.is_some(),
+                record,
+                withdrawal,
+                ..Inner::default()
+            };
+        }
+        /// Settles an offer withdrawn by invalidation as a withdrawal of its exact fire. Inner,
+        /// then guard; no storage. A cycle on that fire ends first (its clear changes the
+        /// session); a fire already resolved, disposed or replaced is left alone.
+        fn settle_withdrawal(&self, s: &Surface) {
+            let mut i = self.inner.lock().unwrap();
+            let Some(seq) = i.withdrawal else {
+                return;
+            };
+            let mut g = s.ctx_loop_guard.lock().unwrap();
+            let current = g.fire.is_some_and(|f| f.seq == seq);
+            if current && matches!(g.phase, clear_guard::Phase::Cycling { .. }) {
+                return;
+            }
+            i.withdrawal = None;
+            if current && !g.stale(seq) {
+                g.settle_emergency(clear_guard::Settle::Retire);
+            }
+        }
+        /// Measured relief (row 37 FIX2 R4) releases the spend at once when no first native call
+        /// is in flight. Behind an in-flight call it waits for that attempt's terminal and the
+        /// spend stays, also through a restart. The caller has aborted pending writers.
+        fn relieve(&self, i: &mut Inner) -> bool {
+            if let Some(generation) = self.first_call.in_flight() {
+                i.relief = Some(generation);
+                return false;
+            }
+            let Some(v) = i.record.as_mut() else {
+                return false;
+            };
+            v.emergency = false;
+            v.spent = false;
+            v.escalate = false;
+            true
+        }
+        /// Applies a relief kept behind an in-flight first call once that call has its terminal.
+        fn settle_relief(&self, d: &Daemon) {
+            let mut i = self.inner.lock().unwrap();
+            let Some(generation) = i.relief else {
+                return;
+            };
+            if self.first_call.in_flight() == Some(generation) {
+                return;
+            }
+            i.relief = None;
+            if !self.relieve(&mut i) {
+                return;
+            }
+            i.revision += 1;
+            drop(i);
+            self.flush(d);
+        }
+        fn recheck_inputs(&self, d: &Daemon, force: bool) {
+            let (key, cycle, role, expected) = {
+                let mut i = self.inner.lock().unwrap();
+                if !force
+                    && i.last_input_check
+                        .is_some_and(|at| at.elapsed().as_secs() < 5)
+                {
+                    return;
+                }
+                let Some(r) = i.record.as_ref().filter(|r| !r.expired) else {
+                    return;
+                };
+                let descriptor = (
+                    r.binding.clone(),
+                    r.cycle.clone(),
+                    r.role.clone(),
+                    r.startup.clone(),
+                );
+                i.last_input_check = Some(std::time::Instant::now());
+                descriptor
+            };
+            if startup_stamp(&role).as_ref() == Some(&expected) {
+                return;
+            }
+            let mut i = self.inner.lock().unwrap();
+            let Some(r) = i
+                .record
+                .as_mut()
+                .filter(|r| r.binding == key && r.cycle == cycle && !r.expired)
+            else {
+                return;
+            };
+            r.expired = true;
+            i.revision += 1;
+            drop(i);
+            self.flush(d);
+        }
+
+        // Once either clock expires a measurement a later clock reading cannot
+        // resurrect it. Keep the episode key so a fresh capture can deduplicate.
+        fn expire(&self, d: &Daemon, mono: f64) {
+            let mut i = self.inner.lock().unwrap();
+            if i.record.as_ref().is_none_or(|r| r.expired) || fresh(&i, mono, now_epoch()) {
+                return;
+            }
+            i.record.as_mut().unwrap().expired = true;
+            i.revision += 1;
+            drop(i);
+            self.flush(d);
+        }
+
+        fn flush(&self, d: &Daemon) -> bool {
+            let _disk = self.disk.lock().unwrap();
+            self.flush_locked(d)
+        }
+        fn flush_locked(&self, d: &Daemon) -> bool {
+            let (key, record, rev) = {
+                let i = self.inner.lock().unwrap();
+                if i.revision == i.saved {
+                    return true;
+                }
+                (i.key.clone(), i.record.clone(), i.revision)
+            };
+            let file = path(d, &key);
+            let result = if let Some(record) = record {
+                file.parent()
+                    .is_some_and(|dir| std::fs::create_dir_all(dir).is_ok())
+                    && cys::atomic_write_json(&file, &record).is_ok()
+            } else {
+                // A null record invalidates earlier evidence across restart.
+                !file.exists() || cys::atomic_write_json(&file, &Value::Null).is_ok()
+            };
+            if result {
+                let mut i = self.inner.lock().unwrap();
+                if i.key == key {
+                    i.saved = rev;
+                }
+            }
+            result
+        }
+        pub fn begin(
+            &self,
+            d: &Daemon,
+            s: &Surface,
+            pid: Option<u32>,
+            fire: Option<String>,
+        ) -> Option<String> {
+            let old = registered(s).or_else(|| self.inner.lock().ok()?.native_file.clone());
+            if let (Some((key, _)), Some(file)) = (binding(d, s), old.as_ref()) {
+                self.load(d, &key, file, ctx_guard_now(d));
+            }
+            let nonce = crate::channels::random_token_hex().ok()?;
+            let mut i = self.inner.lock().unwrap();
+            i.accepted_receipt = None;
+            i.cycle = Some(Cycle {
+                owner: Some(pid?),
+                old: old.filter(|p| !p.is_empty())?,
+                fire,
+                nonce: nonce.clone(),
+                begun: now_epoch(),
+                ..Cycle::default()
+            });
+            Some(nonce)
+        }
+        #[cfg(test)]
+        pub(crate) fn fixture_cycle_age(&self, seconds: f64) {
+            self.inner
+                .lock()
+                .unwrap()
+                .cycle
+                .as_mut()
+                .expect("fixture claimed cycle")
+                .begun = now_epoch() - seconds;
+        }
+        pub fn finish(
+            &self,
+            d: &Daemon,
+            s: &Surface,
+            pid: Option<u32>,
+            params: &Value,
+        ) -> Result<bool, ()> {
+            let proof = &params["floor_reinjection"];
+            let current = registered(s).or_else(|| self.inner.lock().ok()?.native_file.clone());
+            let rollout_swap = params["outcome"] == "unknown"
+                && proof["pinned_rollout_swap"] == true
+                && s.agent_meta
+                    .lock()
+                    .ok()
+                    .and_then(|v| v.clone())
+                    .is_some_and(|v| v.0 == "codex")
+                && registered(s).as_ref().is_some_and(|file| {
+                    let pinned_id = s.agent_session_id.lock().ok().and_then(|id| id.clone());
+                    pinned_id.is_some() && pinned_rollout_id(Path::new(file)) == pinned_id
+                });
+            let mut i = self.inner.lock().unwrap();
+            let signature = hash(&json!([params["outcome"], proof]).to_string());
+            if let Some((owner, nonce, accepted)) = &i.accepted_receipt {
+                if Some(*owner) == pid {
+                    return if proof["cycle_nonce"].as_str() == Some(nonce) && *accepted == signature
+                    {
+                        Ok(false)
+                    } else {
+                        Err(())
+                    };
+                }
+            }
+            let Some(c) = &mut i.cycle else {
+                return Ok(true);
+            };
+            let Some(owner) = pid.filter(|p| c.owner == Some(*p)) else {
+                return Ok(true);
+            };
+            let checked = (|| {
+                let file = id(proof, "new_session_file")?;
+                let old = id(proof, "old_session_file")?;
+                let injection = id(proof, "resume_sha256")?;
+                let nonce = id(proof, "cycle_nonce")?;
+                let at = proof["confirmed_at"].as_f64()?;
+                let submitted = proof["submitted_at"].as_f64().unwrap_or(at);
+                if nonce != c.nonce
+                    || submitted < c.begun
+                    || submitted > at
+                    || (params["outcome"] != "cleared" && !rollout_swap)
+                    || c.fire != id(proof, "fire_id")
+                    || old != c.old
+                    || Path::new(&old).file_stem() == Path::new(&file).file_stem()
+                    || current.as_deref() != Some(&file)
+                    || !digest(&injection)
+                    || !(0.0..=CAPTURE + 1.0).contains(&(now_epoch() - at))
+                {
+                    return None;
+                }
+                let queued = match proof["delivery"].as_str()? {
+                    "confirmed" => None,
+                    "queued" => Some(id(proof, "queue_entry_id")?),
+                    _ => return None,
+                };
+                Some(Proof {
+                    file,
+                    cycle: hash(&nonce),
+                    injection,
+                    at,
+                    submitted,
+                    queued,
+                })
+            })();
+            if let Some(checked) = checked {
+                let nonce = c.nonce.clone();
+                c.proof = Some(checked);
+                i.accepted_receipt = Some((owner, nonce, signature));
+            } else {
+                i.cycle = None;
+            }
+            drop(i);
+            self.capture(d, s);
+            Ok(true)
+        }
+        /// 0156-FLOORDIP: the last reading at the ceiling grows older, on the daemon's clock and on the wall.
+        #[cfg(test)]
+        pub(crate) fn fixture_age_reading(&self, mono: f64, wall: f64) {
+            let mut i = self.inner.lock().unwrap();
+            let at = i.latest.as_mut().expect("a reading at the ceiling");
+            at.deadline_mono -= mono;
+            at.observed_wall -= wall;
+        }
+        /// The same on both clocks; a clear that went has left no reading.
+        #[cfg(test)]
+        pub(crate) fn fixture_age_reading_if_any(&self, secs: f64) {
+            if self.inner.lock().unwrap().latest.is_some() {
+                self.fixture_age_reading(secs, secs);
+            }
+        }
+        #[cfg(test)]
+        pub(crate) fn fixture_trusted_meter(&self, stamp: f64, pct: f64, mono: f64) {
+            self.inner.lock().unwrap().trusted_meter = Some((
+                stamp,
+                pct,
+                None,
+                PressureTime {
+                    observed_wall: stamp,
+                    deadline_mono: mono + NATIVE_FRESH,
+                },
+            ));
+        }
+
+        pub(super) fn rollout(
+            &self,
+            d: &Daemon,
+            s: &Surface,
+            meter: &super::ObservedUsage,
+            sample: Option<(u64, u64, f64)>,
+        ) {
+            if meter.source != "rollout"
+                || registered(s).as_deref() != Some(meter.session_file.as_str())
+            {
+                return;
+            }
+            let Some((key, _)) = binding(d, s) else {
+                return;
+            };
+            let mono = ctx_guard_now(d);
+            self.load(d, &key, &meter.session_file, mono);
+            let mut i = self.inner.lock().unwrap();
+            i.rollout = sample.and_then(|(tokens, window, at)| {
+                let time = PressureTime::from_sample(i.last_sample, at, mono, now_epoch())?;
+                Some(RolloutPressure {
+                    session: hash(&meter.session_file),
+                    display_stamp: meter.updated_at,
+                    tokens,
+                    window,
+                    time,
+                })
+            });
+            let changed_budget = i
+                .rollout
+                .as_ref()
+                .zip(i.record.as_ref())
+                .is_some_and(|(p, r)| {
+                    p.session == r.session
+                        && !r.expired
+                        && r.effective_window.is_some_and(|w| w != p.window)
+                });
+            if changed_budget {
+                i.record.as_mut().unwrap().expired = true;
+                i.revision += 1;
+                invalidate(&mut i);
+                drop(i);
+                self.flush(d);
+            }
+        }
+
+        pub fn native(&self, d: &Daemon, s: &Surface, p: &Value, stamp: f64) {
+            let Some(file) = id(p, "session_file") else {
+                return;
+            };
+            let Some((key, _)) = binding(d, s) else {
+                return;
+            };
+            if registered(s).is_some_and(|pin| pin != file) {
+                return;
+            }
+            let mono = ctx_guard_now(d);
+            self.load(d, &key, &file, mono);
+            let wall = now_epoch();
+            let at = p["observed_at"].as_f64().unwrap_or(wall);
+            if !(0.0..NATIVE_FRESH).contains(&(wall - at)) {
+                return;
+            }
+            let model = id(p, "model").map(|x| hash(&x));
+            let version = id(p, "agent_version").map(|x| hash(&x));
+            let window = p["effective_window"].as_u64().filter(|v| *v > 0);
+            let mut i = self.inner.lock().unwrap();
+            i.native_file = Some(file.clone());
+            if let Some(r) = &i.record {
+                let changed = (r.session != hash(&file) && i.cycle.is_none())
+                    || model
+                        .as_ref()
+                        .zip(r.model.as_ref())
+                        .is_some_and(|(a, b)| a != b)
+                    || version
+                        .as_ref()
+                        .zip(r.agent_version.as_ref())
+                        .is_some_and(|(a, b)| a != b)
+                    || (window.is_some()
+                        && r.effective_window.is_some()
+                        && r.effective_window != window)
+                    || id(p, "injection_digest").is_some_and(|v| v != r.injection);
+                if changed {
+                    invalidate(&mut i);
+                    i.record = None;
+                    i.relief = None;
+                    i.cycle = None;
+                    i.revision += 1;
+                }
+            }
+            if i.awaiting_rebind
+                && i.record.as_ref().is_some_and(|r| {
+                    r.session == hash(&file)
+                        && r.model.as_ref().is_none_or(|v| model.as_ref() == Some(v))
+                        && r.agent_version
+                            .as_ref()
+                            .is_none_or(|v| version.as_ref() == Some(v))
+                        && r.effective_window.is_none_or(|w| window == Some(w))
+                })
+            {
+                i.awaiting_rebind = false;
+            }
+            let Some(pct) = p["ctx_pct"]
+                .as_f64()
+                .filter(|n| n.is_finite() && (0.0..=100.0).contains(n))
+            else {
+                return;
+            };
+            let current_tokens = (p["ctx_tokens_source"] == "current_usage")
+                .then(|| p["ctx_tokens"].as_u64())
+                .flatten();
+            let comparable_tokens = current_tokens
+                .zip(window)
+                .filter(|(n, w)| *n <= *w && (100.0 * *n as f64 / *w as f64 - pct).abs() <= 0.5)
+                .map(|(n, _)| n);
+            i.trusted_meter = PressureTime::from_sample(i.last_sample, at, mono, wall)
+                .map(|time| (stamp, pct, comparable_tokens, time));
+            i.native_basis = current_tokens
+                .zip(window)
+                .filter(|(n, w)| {
+                    *n > 0 && *n <= *w && (100.0 * *n as f64 / *w as f64 - pct).abs() <= 0.5
+                })
+                .zip(model.clone())
+                .map(|((_, w), m)| (file.clone(), m, w, at));
+            if p["ctx_tokens_source"] == "current_usage"
+                && p["ctx_tokens"].as_u64().is_some_and(|n| n > 0)
+                && p["is_sidechain"] != true
+                && p["turn_index"].as_u64().unwrap_or(1) == 1
+                && (0.0..NATIVE_FRESH).contains(&(wall - at))
+            {
+                if let Some(c) = &mut i.cycle {
+                    if file != c.old && c.first.is_none() {
+                        c.first = Some(Sample {
+                            file,
+                            request: id(p, "request_id"),
+                            model,
+                            version,
+                            pct,
+                            tokens: p["ctx_tokens"].as_u64(),
+                            window,
+                            at,
+                            received: wall,
+                            first_marked: p["turn_index"] == 1
+                                && p["observed_at"].as_f64().is_some(),
+                        });
+                    }
+                }
+            }
+            drop(i);
+            self.capture(d, s);
+            self.flush(d);
+        }
+        // Only the ordinary queue settlement path supplies IDs here. W-id strings
+        // echoed in message bodies are not delivery receipts.
+        pub fn queue_delivered(&self, ids: &[String], at: f64) {
+            let mut i = self.inner.lock().unwrap();
+            let Some(c) = &mut i.cycle else { return };
+            for id in ids {
+                if id.len() > 256 {
+                    continue;
+                }
+                if c.delivered.len() == 64 {
+                    c.delivered.pop_front();
+                }
+                c.delivered.push_back((id.clone(), at));
+            }
+        }
+
+        pub fn capture(&self, d: &Daemon, s: &Surface) {
+            let wall = now_epoch();
+            let (p, first) = {
+                let mut i = self.inner.lock().unwrap();
+                let fallback_cycle = i
+                    .record
+                    .as_ref()
+                    .filter(|r| r.source == "transcript_fallback")
+                    .map(|r| r.cycle.clone());
+                let Some(c) = i.cycle.as_mut() else { return };
+                let Some(p) = c.proof.as_mut() else { return };
+                if let Some(entry) = p.queued.as_ref() {
+                    if entry == "?"
+                        || wall < p.submitted
+                        || wall - p.submitted > crate::state::queue_ttl_default_secs() as f64
+                    {
+                        i.cycle = None;
+                        return;
+                    }
+                    let Some((_, at)) = c
+                        .delivered
+                        .iter()
+                        .find(|(id, at)| id == entry && *at >= p.submitted)
+                    else {
+                        return;
+                    };
+                    p.at = *at;
+                    p.submitted = *at;
+                    p.queued = None;
+                }
+                if !(0.0..=CAPTURE + 1.0).contains(&(wall - p.at)) {
+                    i.cycle = None;
+                    return;
+                }
+                if c.first.is_none() && Some(&p.cycle) == fallback_cycle.as_ref() {
+                    return;
+                }
+                (p.clone(), c.first.clone())
+            };
+            if registered(s)
+                .or_else(|| self.inner.lock().ok()?.native_file.clone())
+                .as_deref()
+                != Some(&p.file)
+            {
+                return;
+            }
+            let Some((key, role)) = binding(d, s) else {
+                return;
+            };
+            let agent = s
+                .agent_meta
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|a| a.0.clone())
+                .unwrap_or_default();
+            let turn = first_turn(&p.file, &p.injection, &agent);
+            let matched = turn.as_ref().and_then(|t| t.request.clone());
+            let native = first.filter(|n| {
+                let first_identity = match (n.request.as_ref(), matched.as_ref()) {
+                    (Some(native), Some(transcript)) => native == transcript,
+                    _ if turn.is_some() => {
+                        turn.as_ref().is_some_and(|t| {
+                            t.tokens.is_some()
+                                && t.tokens == n.tokens
+                                && t.at.is_some_and(|at| (at - n.at).abs() < NATIVE_FRESH)
+                        }) || n.first_marked
+                    }
+                    _ => n.first_marked && n.request.is_some() && !Path::new(&p.file).exists(),
+                };
+                first_identity
+                    && n.file == p.file
+                    && n.at + 0.01 >= p.submitted
+                    && n.at - p.at <= CAPTURE
+                    && n.received - n.at < NATIVE_FRESH
+                    && n.request
+                        .as_ref()
+                        .zip(matched.as_ref())
+                        .is_none_or(|(a, b)| a == b)
+            });
+            let (pct, tokens, window, source, request, at, model, version) = if let Some(n) = native
+            {
+                // A bare statusline with neither an identified first turn nor a
+                // corroborating top-level transcript is not a first-turn witness.
+                if turn.is_none()
+                    && (!n.first_marked || n.request.is_none() || Path::new(&p.file).exists())
+                {
+                    return;
+                }
+                (
+                    n.pct,
+                    n.tokens,
+                    n.window,
+                    "statusline",
+                    n.request.or(matched),
+                    n.at,
+                    n.model,
+                    n.version,
+                )
+            } else {
+                let Some(t) = turn else { return };
+                let Some(tokens) = t.tokens else { return };
+                let corroborated = self.inner.lock().unwrap().native_basis.as_ref().and_then(
+                    |(file, model, w, at)| {
+                        (file == &p.file
+                            && t.model.as_ref().is_some_and(|m| hash(m) == *model)
+                            && (0.0..NATIVE_FRESH).contains(&(wall - at)))
+                        .then_some(*w)
+                    },
+                );
+                let Some(w) = t.window.or(corroborated) else {
+                    return;
+                };
+                let at = t.at.unwrap_or(p.at);
+                if at + 0.01 < p.submitted || at - p.at > CAPTURE || at > wall + 1.0 {
+                    return;
+                }
+                (
+                    100.0 * tokens as f64 / w as f64,
+                    Some(tokens),
+                    Some(w),
+                    "transcript_fallback",
+                    t.request,
+                    at,
+                    t.model.map(|x| hash(&x)),
+                    None,
+                )
+            };
+            if !(0.0..=100.0).contains(&pct)
+                || tokens
+                    .zip(window)
+                    .is_some_and(|(n, w)| (100.0 * n as f64 / w as f64 - pct).abs() > 0.5)
+            {
+                return;
+            }
+            let Some(generation) = generation(s) else {
+                return;
+            };
+            let Some(startup) = startup_stamp(&role) else {
+                return;
+            };
+            let mut i = self.inner.lock().unwrap();
+            if i.key != key
+                || !i
+                    .cycle
+                    .as_ref()
+                    .and_then(|c| c.proof.as_ref())
+                    .is_some_and(|x| x.cycle == p.cycle)
+            {
+                return;
+            }
+            if i.record.as_ref().is_some_and(|r| {
+                r.cycle == p.cycle && (r.source == "statusline" || source != "statusline")
+            }) {
+                return;
+            }
+            let prior = i.record.as_ref();
+            let at = prior
+                .filter(|r| r.cycle == p.cycle)
+                .map_or(at, |r| r.observed_at.min(at));
+            let record = Evidence {
+                version: 1,
+                binding: key,
+                generation,
+                startup,
+                role,
+                session: hash(&p.file),
+                request: hash(request.as_deref().unwrap_or(&p.cycle)),
+                injection: p.injection,
+                cycle: p.cycle,
+                model,
+                agent_version: version,
+                effective_window: window,
+                source: source.into(),
+                pct,
+                tokens,
+                observed_at: at,
+                episode: prior.and_then(|r| r.episode.clone()),
+                emergency: prior.is_some_and(|r| r.emergency),
+                spent: prior.is_some_and(|r| r.spent),
+                expired: false,
+                pressure_seq: prior.map_or(0, |r| r.pressure_seq),
+                escalate: prior.is_some_and(|r| r.escalate),
+            };
+            i.record = Some(record);
+            i.awaiting_rebind = false;
+            i.anchor = Some((ctx_guard_now(d), (wall - at).max(0.0)));
+            i.revision += 1;
+            if source == "statusline" {
+                i.cycle = None;
+            }
+            drop(i);
+            self.flush(d);
+        }
+    }
+
+    struct Turn {
+        request: Option<String>,
+        tokens: Option<u64>,
+        window: Option<u64>,
+        model: Option<String>,
+        at: Option<f64>,
+    }
+    fn first_turn(file: &str, resume: &str, agent: &str) -> Option<Turn> {
+        let path = Path::new(file);
+        if !path.is_absolute()
+            || path.extension()?.to_str()? != "jsonl"
+            || !std::fs::symlink_metadata(path).ok()?.is_file()
+        {
+            return None;
+        }
+        let input = open_regular(path).ok()?;
+        let mut seen = false;
+        for row in BufReader::new(input.take(MAX_PREFIX)).lines() {
+            let line = row.ok()?;
+            let v: Value = serde_json::from_str(&line).ok()?;
+            if v["isSidechain"] == true {
+                continue;
+            }
+            if v["sessionId"]
+                .as_str()
+                .is_some_and(|id| Some(id) != path.file_stem().and_then(|v| v.to_str()))
+            {
+                continue;
+            }
+            let msg = if v["type"] == "user" {
+                Some(&v["message"])
+            } else if v["type"] == "response_item" && v["payload"]["role"] == "user" {
+                Some(&v["payload"])
+            } else {
+                None
+            };
+            if let Some(msg) = msg {
+                if seen {
+                    return None;
+                }
+                let content = &msg["content"];
+                let matches = content.as_str().is_some_and(|text| hash(text) == resume)
+                    || content
+                        .as_array()
+                        .is_some_and(|parts| match parts.as_slice() {
+                            [part] => part["text"]
+                                .as_str()
+                                .is_some_and(|text| hash(text) == resume),
+                            _ => false,
+                        });
+                if !matches {
+                    return None;
+                }
+                seen = true;
+                continue;
+            }
+            if !seen {
+                continue;
+            }
+            let at = v["timestamp"]
+                .as_str()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|t| t.timestamp_millis() as f64 / 1000.0);
+            if agent == "claude" && v["type"] == "assistant" {
+                return Some(Turn {
+                    request: id(&v, "requestId").or_else(|| id(&v["message"], "id")),
+                    tokens: super::parse_claude_line(&line).map(|x| x.0),
+                    window: None,
+                    model: id(&v["message"], "model"),
+                    at,
+                });
+            }
+            if agent == "codex" && v["payload"]["info"]["last_token_usage"].is_object() {
+                let o = super::parse_codex_line(&line)?;
+                return Some(Turn {
+                    request: id(&v, "requestId"),
+                    tokens: o.ctx_tokens,
+                    window: o.ctx_window,
+                    model: None,
+                    at,
+                });
+            }
+        }
+        None
+    }
+
+    fn abort_writers(i: &mut Inner) {
+        i.writer_owner = None;
+        for w in i.writers.drain(..).filter_map(|w| w.upgrade()) {
+            w.abort_if_pending();
+        }
+    }
+
+    impl State {
+        // The guard remains the sole allocator of threshold sequences. Coordinate
+        // its pending state with the durable episode before publishing any fire.
+        pub fn observe(
+            &self,
+            d: &Daemon,
+            s: &Surface,
+            r: &clear_guard::Rep<'_>,
+            _role: &str,
+        ) -> Option<clear_guard::Out> {
+            self.settle_withdrawal(s);
+            self.settle_relief(d);
+            if self.inner.lock().unwrap().record.is_none() {
+                return None;
+            }
+            self.recheck_inputs(d, false);
+            self.expire(d, r.now);
+            let bound = binding(d, s);
+            let generation = generation(s);
+            let session = registered(s);
+            let meter = s
+                .observed_usage
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map(|u| (u.source.clone(), u.ctx_tokens, u.ctx_window, u.updated_at));
+            let mut i = self.inner.lock().unwrap();
+            let wall = now_epoch();
+            let comparable = i.record.as_ref().is_some_and(|v| {
+                bound.as_ref().is_some_and(|(key, _)| key == &v.binding)
+                    && generation.as_ref() == Some(&v.generation)
+                    && session
+                        .as_ref()
+                        .or(i.native_file.as_ref())
+                        .is_some_and(|f| hash(f) == v.session)
+            });
+            if i.awaiting_rebind
+                && comparable
+                && i.record.as_ref().is_some_and(|v| {
+                    v.source == "transcript_fallback"
+                        && v.model.is_none()
+                        && v.agent_version.is_none()
+                        && meter.as_ref().is_some_and(|(source, _, w, at)| {
+                            source == "rollout"
+                                && w.is_some()
+                                && *w == v.effective_window
+                                && i.rollout.as_ref().is_some_and(|r| {
+                                    r.session == v.session
+                                        && r.display_stamp == *at
+                                        && Some(r.window) == *w
+                                        && r.time.fresh(ctx_guard_now(d), wall)
+                                })
+                        })
+                })
+            {
+                i.awaiting_rebind = false;
+            }
+            if !comparable || i.awaiting_rebind || !fresh(&i, r.now, wall) {
+                if i.high {
+                    invalidate(&mut i);
+                }
+                return None;
+            }
+            let sample_wall = meter.as_ref().map(|m| m.3);
+            let mut observed_time = None;
+            let record = i.record.as_ref()?;
+            let live = match (r.axis, meter) {
+                (clear_guard::Axis::Measured, Some((source, _, _, stamp)))
+                    if source == "rollout" =>
+                {
+                    i.rollout
+                        .as_ref()
+                        .filter(|p| {
+                            p.display_stamp == stamp
+                                && p.session == record.session
+                                && Some(p.window) == record.effective_window
+                                && p.time.fresh(ctx_guard_now(d), wall)
+                        })
+                        .map(|p| {
+                            observed_time = Some(p.time);
+                            100.0 * p.tokens as f64 / p.window as f64
+                        })
+                }
+                (clear_guard::Axis::Measured, Some((source, tokens, _, at)))
+                    if source == "transcript" =>
+                {
+                    let basis = record.effective_window;
+                    match tokens.zip(basis) {
+                        Some((n, w)) if (0.0..NATIVE_FRESH).contains(&(wall - at)) => {
+                            Some(100.0 * n as f64 / w as f64)
+                        }
+                        _ => {
+                            if i.high {
+                                invalidate(&mut i);
+                            }
+                            return None;
+                        }
+                    }
+                }
+                (clear_guard::Axis::Measured, Some((source, _, _, at)))
+                    if source == "statusline" && (0.0..NATIVE_FRESH).contains(&(wall - at)) =>
+                {
+                    i.trusted_meter
+                        .filter(|(stamp, _, _, time)| {
+                            *stamp == at && time.fresh(ctx_guard_now(d), wall)
+                        })
+                        .map(|(_, pct, current, time)| {
+                            observed_time = Some(time);
+                            current
+                                .zip(record.effective_window)
+                                .map_or(pct, |(n, w)| 100.0 * n as f64 / w as f64)
+                        })
+                }
+                _ => None,
+            };
+            let above = record.high(r.base);
+            let mono = ctx_guard_now(d);
+            let live = live.and_then(|pct| {
+                let time = observed_time.or_else(|| {
+                    PressureTime::from_sample(i.last_sample, sample_wall?, mono, wall)
+                })?;
+                i.last_sample = Some(time);
+                Some((pct, time))
+            });
+            i.line = r.base;
+            if !above {
+                if i.high {
+                    invalidate(&mut i);
+                }
+                let v = i.record.as_mut()?;
+                let closed = v.episode.take().is_some();
+                let relieved = v.emergency
+                    && live.is_some_and(|(pct, _)| {
+                        pct <= f64::from(v.ceiling().saturating_sub(super::CTX_GUARD_GROWTH))
+                    })
+                    && self.relieve(&mut i);
+                if closed || relieved {
+                    i.revision += 1;
+                    drop(i);
+                    self.flush(d);
+                }
+                return None;
+            }
+            let mut g = s.ctx_loop_guard.lock().unwrap();
+            if !i.high {
+                i.high = true;
+                abort_writers(&mut i);
+                g.settle_emergency(clear_guard::Settle::Retire);
+            }
+            let mut dirty = false;
+            if i.record.as_ref()?.episode.is_none() {
+                let v = i.record.as_mut()?;
+                v.episode = Some(hash(&format!(
+                    "{}:{}:{}",
+                    v.binding,
+                    v.cycle,
+                    wall.to_bits()
+                )));
+                dirty = true;
+            }
+            // Preserve measuring/compaction bookkeeping; decide cannot issue an
+            // ordinary fire while the independent floor decision is in force.
+            g.floor_veto = true;
+            let mut out = if i.offer.is_some() {
+                clear_guard::Out::default()
+            } else {
+                g.report(r)
+            };
+            out.notes.clear();
+            out.verdict = None;
+            if let Some((live, time)) = live {
+                let e = i.record.as_ref()?.ceiling();
+                i.latest = Some(time);
+                if live < f64::from(e) {
+                    if i.offer.take().is_some() {
+                        // Nothing was cleared: `spent` stays as it is, and at the ceiling the clear is offered again.
+                        g.settle_emergency(clear_guard::Settle::Retire);
+                        dirty = true;
+                    }
+                    i.owner = None;
+                    abort_writers(&mut i);
+                    if live <= f64::from(e.saturating_sub(super::CTX_GUARD_GROWTH))
+                        && i.record.as_ref()?.emergency
+                        && self.relieve(&mut i)
+                    {
+                        dirty = true;
+                    }
+                } else if !r.frozen
+                    && !matches!(g.phase, clear_guard::Phase::Cycling { .. })
+                    && !g.emergency_attached()
+                    && i.offer.is_none()
+                    && !i.record.as_ref()?.spent
+                    && !i.record.as_ref()?.escalate
+                {
+                    let v = i.record.as_mut()?;
+                    if !v.emergency {
+                        v.pressure_seq = v.pressure_seq.saturating_add(1).max(wall.to_bits());
+                        v.emergency = true;
+                        dirty = true;
+                    }
+                    if v.high(e) || v.spent {
+                        v.escalate = true;
+                    } else {
+                        let current = clear_guard::Rep {
+                            pct: live.round().clamp(0.0, 100.0) as u8,
+                            window: v.effective_window,
+                            ..*r
+                        };
+                        if let Some(fire) = g.floor_emergency(&current, e, &self.first_call) {
+                            i.offer = Some(g.seq);
+                            out.verdict = Some(fire);
+                        }
+                    }
+                }
+            }
+            if dirty {
+                i.revision += 1;
+            }
+            let r_line = r.base;
+            let mut notice = if dirty { i.record.clone() } else { None };
+            drop(g);
+            drop(i);
+            if dirty && !self.flush(d) && out.fired().is_some() {
+                let mut i = self.inner.lock().unwrap();
+                i.offer = None;
+                if let Some(v) = &mut i.record {
+                    v.escalate = true;
+                }
+                i.revision += 1;
+                s.ctx_loop_guard.lock().unwrap().settle_emergency(clear_guard::Settle::Retire);
+                out.verdict = None;
+                notice = i.record.clone();
+            }
+            if let Some(r) = notice {
+                Self::project_notice(d, s, &r, r_line);
+            }
+            Some(out)
+        }
+
+        fn project_notice(d: &Daemon, s: &Surface, r: &Evidence, line: u8) {
+            let Some(episode) = &r.episode else { return };
+            let head = if matches!(r.role.as_str(), "master" | "ceo") {
+                "cso"
+            } else {
+                "master"
+            };
+            let sid = d
+                .roles
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(head)
+                .copied();
+            let (kind, seq) = if r.emergency {
+                (EMERGENCY, r.pressure_seq)
+            } else {
+                (HIGH, 0)
+            };
+            let notice_origin = if r.emergency { &r.binding } else { episode };
+            let key = format!("{notice_origin}-{seq}-{kind}");
+            let title = format!("{} surface:{}: {kind}", r.role, s.id);
+            let body=format!("floor={:.2}% line={line}% ceiling={}% source={} episode={episode} recipient={head}",r.pct,r.ceiling(),r.source);
+            d.floor_notice(&key, kind, &title, &body, sid);
+        }
+
+        /// Recheck at admission, including changes between the fire and a detached
+        /// start. No disk operation runs under the guard, job or writer lock.
+        pub fn refresh(&self, d: &Daemon, s: &Surface, mono: f64) {
+            self.refresh_at(d, s, mono, true);
+        }
+        pub(super) fn refresh_at(&self, d: &Daemon, s: &Surface, mono: f64, admission: bool) {
+            self.settle_withdrawal(s);
+            self.settle_relief(d);
+            // Rollout-only seats do not send usage.report. Restore their durable
+            // evidence only from their registered transcript, including after restart.
+            if let (Some(file), Some((key, _))) = (registered(s), binding(d, s)) {
+                self.load(d, &key, &file, mono);
+            }
+            self.settle_withdrawal(s);
+            if self.inner.lock().unwrap().record.is_none() {
+                return;
+            }
+            self.recheck_inputs(d, admission);
+            self.expire(d, mono);
+            let bound = binding(d, s);
+            let generation = generation(s);
+            let pinned = registered(s);
+            let role = bound.as_ref().map(|pair| pair.1.as_str()).unwrap_or("");
+            let line = crate::handlers::pick_context_threshold(
+                cys::overrides::context_clear_pct(role),
+                crate::handlers::context_threshold_pct(),
+            );
+            let mut i = self.inner.lock().unwrap();
+            let Some(r) = i.record.as_ref() else {
+                return;
+            };
+            let comparable = bound.as_ref().is_some_and(|(key, _)| key == &r.binding)
+                && generation.as_ref() == Some(&r.generation)
+                && pinned
+                    .as_ref()
+                    .or(i.native_file.as_ref())
+                    .is_some_and(|file| hash(file) == r.session);
+            let valid = comparable && !i.awaiting_rebind && fresh(&i, mono, now_epoch());
+            let high = valid && r.high(line);
+            i.line = line;
+            let mut dirty = false;
+            if i.high != high {
+                let mut g = s.ctx_loop_guard.lock().unwrap();
+                if high || i.offer.is_some() {
+                    g.settle_emergency(clear_guard::Settle::Retire);
+                }
+                invalidate(&mut i);
+                i.high = high;
+                g.floor_veto = high;
+            }
+            let r = i.record.as_mut().unwrap();
+            if high && r.episode.is_none() {
+                r.episode = Some(hash(&format!(
+                    "{}:{}:{}",
+                    r.binding,
+                    r.cycle,
+                    now_epoch().to_bits()
+                )));
+                dirty = true;
+            } else if valid && !high && r.episode.take().is_some() {
+                // A policy edit is not a pressure sample. Only measured relief rearms.
+                dirty = true;
+            }
+            if dirty {
+                i.revision += 1;
+            }
+            let note = dirty.then(|| i.record.clone()).flatten();
+            drop(i);
+            if dirty {
+                self.flush(d);
+            }
+            if high {
+                if let Some(r) = note {
+                    Self::project_notice(d, s, &r, line);
+                }
+            }
+        }
+
+        /// 0156-FLOORDIP: an offer stands until a reading takes it back: a seat that rests sends none. How old the last one
+        /// may be is asked where the bytes are written (`writer`, `spend`), after the turn for the save.
+        pub fn visible_offer(&self, mono: f64) -> Option<Option<u64>> {
+            let i = self.inner.lock().unwrap();
+            (i.high && fresh(&i, mono, now_epoch())).then(|| {
+                i.offer.filter(|_| {
+                    i.record.as_ref().is_some_and(|r| !r.spent)
+                })
+            })
+        }
+
+        pub fn active(&self, mono: f64) -> bool {
+            let i = self.inner.lock().unwrap();
+            i.high && fresh(&i, mono, now_epoch())
+        }
+        pub fn allows(&self, seq: Option<u64>, mono: f64) -> bool {
+            let i = self.inner.lock().unwrap();
+            if !i.high || !fresh(&i, mono, now_epoch()) {
+                return true;
+            }
+            seq.is_some()
+                && i.offer == seq
+                && i.record.as_ref().is_some_and(|v| !v.spent)
+        }
+        pub fn claim(&self, d: &Daemon, seq: Option<u64>, pid: Option<u32>) -> bool {
+            let mut i = self.inner.lock().unwrap();
+            if !i.high || !fresh(&i, ctx_guard_now(d), now_epoch()) {
+                return true;
+            }
+            let Some(pair) = pid.zip(seq) else {
+                return false;
+            };
+            if i.owner == Some(pair) {
+                return i.writer_owner.is_none()
+                    && i.offer == seq
+                    && i.record.as_ref().is_some_and(|r| !r.spent && !r.escalate);
+            }
+            if i.offer != seq
+                || i.writer_owner.is_some()
+                || i.owner.is_some()
+                || i.record.as_ref().is_none_or(|v| v.spent || v.escalate)
+            {
+                return false;
+            }
+            i.owner = Some(pair);
+            true
+        }
+
+        fn store_record(d: &Daemon, r: &Evidence) -> bool {
+            let file = path(d, &r.binding);
+            cys::atomic_write_json(&file, r)
+                .and_then(|_| {
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&file)?
+                        .sync_all()
+                })
+                .is_ok()
+        }
+        fn spend(&self, d: &Daemon, pid: u32, owner: &SpendOwner) -> bool {
+            let _disk = self.disk.lock().unwrap();
+            let eligible = |i: &Inner| {
+                owner.matches(i)
+                    && i.high
+                    && fresh(i, ctx_guard_now(d), now_epoch())
+                    && self.first_call.still_open(owner.generation)
+                    && i.offer == Some(owner.fire)
+                    && i.writer_owner == Some(pid)
+                    && i.latest
+                        .is_some_and(|at| at.fresh(ctx_guard_now(d), now_epoch()))
+            };
+            let mut i = self.inner.lock().unwrap();
+            if !eligible(&i) || i.record.as_ref().is_none_or(|r| r.spent || r.escalate) {
+                return false;
+            }
+            let r = i.record.as_mut().unwrap();
+            r.spent = true;
+            let image = r.clone();
+            i.revision += 1;
+            let rev = i.revision;
+            drop(i);
+            let stored = Self::store_record(d, &image);
+            #[cfg(test)]
+            if let Some(hook) = self.after_spend_sync.lock().unwrap().take() {
+                hook();
+            }
+            let mut i = self.inner.lock().unwrap();
+            if !owner.matches(&i) {
+                return false;
+            }
+            if stored && i.revision == rev {
+                i.saved = rev;
+            }
+            if !stored {
+                i.record.as_mut().unwrap().escalate = true;
+                i.revision += 1;
+            }
+            stored && i.record.as_ref().is_some_and(|r| r.spent) && eligible(&i)
+        }
+        /// The writer's zero terminal for its exact attempt (row 37 FIX2). Before native entry
+        /// nothing was written: the reservation is released in memory and no storage runs (a
+        /// stored spend stays on disk until the next flush, the conservative side of a restart).
+        /// After native entry the spend stays (R2) and the lane CSO is told once per episode that
+        /// the clear had no effect (R3), unless measured relief already waits for this attempt.
+        fn zero(&self, d: &Daemon, owner: &SpendOwner, entered: bool) {
+            let mut i = self.inner.lock().unwrap();
+            if !owner.matches(&i) {
+                return;
+            }
+            i.writer_owner = None;
+            let relief = i.relief.is_some();
+            let Some(r) = i.record.as_mut().filter(|r| r.spent) else {
+                return;
+            };
+            if !entered {
+                r.spent = false;
+                i.revision += 1;
+                return;
+            }
+            let r = r.clone();
+            drop(i);
+            if !relief {
+                Self::no_effect_notice(d, self, &r);
+            }
+        }
+        /// R3 (head ruling 6be156580e48019a): one supervision notice per pressure episode to the
+        /// lane CSO, on the existing floor notice route (keyed, so a repeat is dropped). The floor
+        /// keeps its veto; the notice names the paths that end it.
+        fn no_effect_notice(d: &Daemon, state: &Self, r: &Evidence) {
+            let sid = d
+                .surfaces
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .values()
+                .find(|s| std::ptr::eq(Arc::as_ptr(&s.clear_floor), state))
+                .map(|s| s.id);
+            let cso = d
+                .roles
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get("cso")
+                .copied();
+            let key = format!("{}-{}-{NO_EFFECT}", r.binding, r.pressure_seq);
+            let surface = sid.map_or_else(|| "<id>".to_owned(), |id| id.to_string());
+            let title = format!("{} surface:{surface}: {NO_EFFECT}", r.role);
+            let body = format!(
+                "the emergency clear had no effect (a definitive zero after native entry); the permit stays spent. The daemon will not clear this seat again until measured relief, floor expiry (24 h), a startup-input change or a rebind; the seat's own CLI auto-compaction is the backstop. To restore a clear path now, rebind: save the seat's card, end its agent, then `cys node-recover --surface {surface} --role {}` (a fresh session in the same surface). floor={:.2}% ceiling={}% source={} episode={} recipient=cso",
+                r.role,
+                r.pct,
+                r.ceiling(),
+                r.source,
+                r.episode.as_deref().unwrap_or("-")
+            );
+            d.floor_notice(&key, NO_EFFECT, &title, &body, cso);
+        }
+        pub fn release(&self, pid: Option<u32>) {
+            let mut i = self.inner.lock().unwrap();
+            if pid.is_some()
+                && (i.owner.is_some_and(|(holder, _)| Some(holder) == pid) || i.writer_owner == pid)
+            {
+                i.owner = None;
+                abort_writers(&mut i);
+            }
+        }
+        pub fn writer(
+            self: &Arc<Self>,
+            d: &Arc<Daemon>,
+            pid: Option<u32>,
+            guard: &Arc<InjectGuard>,
+        ) -> bool {
+            let mut i = self.inner.lock().unwrap();
+            if i.high && fresh(&i, ctx_guard_now(d), now_epoch()) {
+                if !i
+                    .owner
+                    .is_some_and(|(owner, seq)| Some(owner) == pid && Some(seq) == i.offer)
+                    || !i
+                        .latest
+                        .is_some_and(|at| at.fresh(ctx_guard_now(d), now_epoch()))
+                {
+                    return false;
+                }
+                let until = d.started_instant
+                    + std::time::Duration::from_secs_f64(i.latest.unwrap().deadline_mono);
+                if guard.cycle_reading_deadline.set(until).is_err() {
+                    return false;
+                }
+                if i.writer_owner.is_some()
+                    || i.record.as_ref().is_none_or(|r| r.spent || r.escalate)
+                {
+                    return false;
+                }
+                let (holder, seq) = i.owner.unwrap();
+                let Some(generation) = self.first_call.arm() else {
+                    return false;
+                };
+                let record = i.record.as_ref().unwrap();
+                let owner = SpendOwner {
+                    generation,
+                    fire: seq,
+                    binding: record.binding.clone(),
+                    cycle: record.cycle.clone(),
+                    pressure: record.pressure_seq,
+                };
+                let state = Arc::downgrade(self);
+                let daemon = Arc::downgrade(d);
+                let (rs, rd, ret) = (state.clone(), daemon.clone(), owner.clone());
+                let tx = crate::state::EmergencyWrite {
+                    latch: self.first_call.clone(),
+                    generation,
+                    prepare: Box::new(move || {
+                        state
+                            .upgrade()
+                            .zip(daemon.upgrade())
+                            .is_some_and(|(s, d)| s.spend(&d, holder, &owner))
+                    }),
+                    zero: Box::new(move |entered| {
+                        if let Some((s, d)) = rs.upgrade().zip(rd.upgrade()) {
+                            s.zero(&d, &ret, entered);
+                        }
+                    }),
+                };
+                if guard.cycle_spend.set(tx).is_err() {
+                    self.first_call.revoke(generation);
+                    return false;
+                }
+                i.writer_generation = generation;
+                i.writer_owner = pid;
+            }
+            i.writers.retain(|w| w.strong_count() > 0);
+            i.writers.push(Arc::downgrade(guard));
+            true
+        }
+        pub fn wire(&self, mono: f64) -> Value {
+            let i = self.inner.lock().unwrap();
+            let Some(r) = &i.record else {
+                return Value::Null;
+            };
+            let valid = !i.awaiting_rebind && fresh(&i, mono, now_epoch());
+            let (decision, reason) = if !valid {
+                (
+                    "legacy",
+                    if i.awaiting_rebind {
+                        "awaiting_identity"
+                    } else {
+                        "expired_or_input_changed"
+                    },
+                )
+            } else if !i.high {
+                ("legacy", "below_threshold_or_incomparable")
+            } else if r.escalate || r.spent {
+                ("supervised", "no_remaining_permit")
+            } else if i.offer.is_some() {
+                ("emergency", "verified_pressure")
+            } else {
+                ("hold", "floor_at_or_above_threshold")
+            };
+            json!({"decision":decision,"reason":reason,
+                "basis":if r.tokens.is_some() && r.effective_window.is_some() {"effective_window"} else {"native_percentage"},
+                "pct":r.pct,"source":r.source,"effective_window":r.effective_window,
+                "age_secs":(now_epoch()-r.observed_at).max(0.0),"line":i.line,"fresh":valid,
+                "episode_id":r.episode,"notice":r.episode.as_ref().map(|_|HIGH),
+                "emergency_notice":r.emergency.then_some(EMERGENCY),"spent":r.spent,
+                "recipient":if matches!(r.role.as_str(),"master"|"ceo") {"cso"} else {"master"}, "needs_supervision":r.escalate})
+        }
+    }
+}
+
 /// 낙폭 판정 범위 = 관측의 세션 파일 **줄기**(세션 id) — 심링크·`/private` 표기 차이는 같은 범위다. 빈 경로는 "" 범위(자기보고와
 /// 이름이 같아도 축이 달라 섞이지 않는다). 범위는 수준·막대·발화에 쓰이지 않는다(세션 키는 가드 입력이 아니다).
 pub(crate) fn ctx_guard_scope(session_file: &str) -> String {
@@ -1262,7 +3141,23 @@ pub(crate) fn ctx_guard_tick(daemon: &Daemon, s: &Surface) {
 /// 것이므로 미해결 발화를 한 번 재배달한다(RR2-ROLE-2 · [`ctx_guard_claim_ended`]).
 pub(crate) fn ctx_guard_tick_at(daemon: &Daemon, s: &Surface, now: f64) {
     let frozen = daemon.paused.load(Ordering::Relaxed);
-    let out = s.ctx_loop_guard.lock().unwrap_or_else(|e| e.into_inner()).tick(now, frozen);
+    s.clear_floor.capture(daemon,s);
+    s.clear_floor.refresh_at(daemon,s,now,false);
+    let held=s.clear_floor.active(now);
+    let again;
+    let out = {
+        let mut g=s.ctx_loop_guard.lock().unwrap_or_else(|e|e.into_inner());
+        g.floor_veto=held;
+        g.settle_deferred();
+        // 0156-FLOORDIP: the alert of an emergency never runs out. One that nobody could serve is told again when an ordinary one would
+        // have run out, once each time.
+        again = matches!(g.phase, clear_guard::Phase::Awaiting { deadline, .. } if now >= deadline) && g.emergency_attached() && !frozen;
+        if let (true, clear_guard::Phase::Awaiting { at, .. }) = (again, g.phase) {
+            g.phase = clear_guard::Phase::Awaiting { at, deadline: now + CTX_GUARD_CLEAR_WAIT_SECS };
+            g.fire.iter_mut().for_each(|f| f.redelivered = false);
+        }
+        if held && matches!(g.phase,clear_guard::Phase::Awaiting{..}) {clear_guard::Out::default()} else {g.tick(now,frozen)}
+    };
     if out.verdict.is_some() || !out.notes.is_empty() {
         crate::handlers::publish_ctx_guard(daemon, s, out, "held-retry", None);
     }
@@ -1270,13 +3165,15 @@ pub(crate) fn ctx_guard_tick_at(daemon: &Daemon, s: &Surface, now: f64) {
     // 찍혔다 · 게이트 수정 1회차 R1R3-1 — 벽시계는 절전만큼 뛰어 산 집행자의 점유를 버렸다).
     let swept = {
         let mut c = s.cycle_claim.lock().unwrap_or_else(|e| e.into_inner());
-        let dead = c.as_ref().is_some_and(|c| c.expired(ctx_guard_now(daemon)));
+        let dead = c.as_ref().is_some_and(|c| c.expired(ctx_guard_now(daemon)) || emergency_executor_expired(daemon,s,c));
         if dead {
-            *c = None;
+            if let Some(expired) = c.take() {
+                s.clear_floor.release(expired.pid);
+            }
         }
         dead
     };
-    if swept {
+    if swept || again {
         ctx_guard_claim_ended(daemon, s);
     }
 }
@@ -1284,9 +3181,17 @@ pub(crate) fn ctx_guard_tick_at(daemon: &Daemon, s: &Surface, now: f64) {
 /// ★(RR2-ROLE-2) 단일 비행 점유가 끝났다(점유자가 풀었다 · 죽었다) — 그 시도가 사이클을 끝내지 못했으면(가드가 아직 Awaiting ·
 /// 표지 켬 전 실패 또는 clear 안 됨 끔 뒤) 같은 통보를 한 번 재배달한다(`context.threshold` · 같은 fire_id · `redelivery`). rc 88 로
 /// 물러난 집행자는 턴 안에서 기다리지 않는다 — 이 재배달이 다음 판정의 계기다. 발행은 가드 락 밖.
+pub(crate) fn emergency_executor_expired(d:&Daemon,s:&Surface,c:&crate::state::CycleClaim)->bool {
+    let Some((pid,fire))=c.pid.zip(c.fire_id.as_deref()) else {return false};
+    let seq=crate::handlers::ctx_guard_fire_seq(d,s.id,fire);
+    s.ctx_loop_guard.lock().unwrap_or_else(|e|e.into_inner()).expired_executor
+        .is_some_and(|(old,owner,stamp)| Some(old)==seq && owner==pid && stamp==c.mono.to_bits())
+}
+
 pub(crate) fn ctx_guard_claim_ended(daemon: &Daemon, s: &Surface) {
     let now = ctx_guard_now(daemon);
     let frozen = daemon.paused.load(Ordering::Relaxed);
+    if s.clear_floor.visible_offer(now) == Some(None) { return; }
     let out = s.ctx_loop_guard.lock().unwrap_or_else(|e| e.into_inner()).redeliver(now, frozen);
     if out.verdict.is_some() || !out.notes.is_empty() {
         crate::handlers::publish_ctx_guard(daemon, s, out, "redelivery", None);
@@ -1311,6 +3216,8 @@ pub(crate) fn ctx_guard_wire(daemon: &Daemon, s: &Surface) -> Value {
             .filter(|c| !c.expired(ctx_guard_now(daemon)))
             .map(|c| json!({"holder_pid": c.pid, "since": c.since, "fire_id": c.fire_id}))
     };
+    let floor=s.clear_floor.wire(ctx_guard_now(daemon));
+    let offer=s.clear_floor.visible_offer(ctx_guard_now(daemon));
     let g = s.ctx_loop_guard.lock().unwrap_or_else(|e| e.into_inner());
     let now = ctx_guard_now(daemon);
     // ★(게이트 수정 1회차 R1R3-1) 발화 시각(단조 `at`)의 epoch 는 **지금에서 단조 경과를 뺀 값**이다. 종전 `started_at + at` 은 데몬 기동
@@ -1321,14 +3228,16 @@ pub(crate) fn ctx_guard_wire(daemon: &Daemon, s: &Surface) -> Value {
         _ => None,
     };
     let (clears_24h, confirmed_24h) = g.cycles_within(now, 86_400.0);
-    json!({
-        "phase": g.phase.as_str(),
-        "fire_id": g.fire.map(|f| crate::handlers::ctx_guard_fire_id(daemon, s.id, f.seq)),
-        "awaiting_since": awaiting_since,
+    let id=g.shown_fire().filter(|f|offer.is_none_or(|allowed|allowed==Some(f.seq))).map(|f|crate::handlers::ctx_guard_fire_id(daemon,s.id,f.seq));
+    let blocked=matches!(g.phase,Phase::Awaiting{..}) && id.is_none() && offer.is_some();
+    let mut wire=json!({
+        "phase":if blocked {"floor_held"}else{g.phase.as_str()},
+        "fire_id":id,
+        "awaiting_since":if blocked {None}else{awaiting_since},
         "level_pct": g.level[0].map(|((p, _), _)| p),
         "self_report_level_pct": g.level[1].map(|((p, _), _)| p),
         "strikes": g.strikes,
-        "resolved_through": g.resolved_through,
+        "resolved_through": g.resolved_view(),
         "claim": claim,
         "job": job,
         "edge_run": g.edge_run,
@@ -1343,7 +3252,9 @@ pub(crate) fn ctx_guard_wire(daemon: &Daemon, s: &Surface) -> Value {
         // ★(통합 minor 정리 · V42R-3) 위 회차·24시간 수가 세어진 시작 = 이 데몬 세대의 기동 시각(epoch) — 가드 상태는 휘발이라 재기동
         //   뒤 0 부터 센다(24시간 수는 min(24시간, 이 시각 뒤)치).
         "counts_since": daemon.started_at,
-    })
+    });
+    if !floor.is_null(){wire["floor"]=floor;}
+    wire
 }
 
 /// surface별 tail 진행 상태 (수집기 태스크 로컬 — 데몬 상태 오염 없음)
@@ -1474,7 +3385,12 @@ fn collect_for(
     let desired: Option<(PathBuf, bool, bool)> = if let Some(reg) = registered {
         Some((PathBuf::from(reg), false, true))
     } else {
-        let need_discovery = match tails.get(&s.id) {
+        // 0.15.6 S13: a start of Codex waits for its record, which Codex makes with the first message: look every 5 s for two minutes after a typing
+        let awaited = agent == "codex"
+            && !cfg!(windows)
+            && s.started_transcript.lock().unwrap().is_none()
+            && s.last_injected.lock().unwrap().is_some_and(|t| t.elapsed() < Duration::from_secs(120));
+        let need_discovery = awaited || match tails.get(&s.id) {
             None => true,
             Some(t) => needs_rediscovery(t.path.exists(), t.heuristic, now, t.last_discovery),
         };
@@ -1489,7 +3405,7 @@ fn collect_for(
             // (자원 거버넌스 — 트랜스크립트가 아직 없는 pane이 틱마다 비용 유발 금지).
             // 신생 pane(1분 미만)은 트랜스크립트 지연 생성이 흔해 5초로 단축(전수조사 C-9 —
             // 구 30초 고정은 세션 초반 최대 30초 미수집 창을 만들었다).
-            let backoff = if now - s.created_at < 60.0 { 5.0 } else { REDISCOVER_SECS };
+            let backoff = if awaited || now - s.created_at < 60.0 { 5.0 } else { REDISCOVER_SECS };
             let recently = attempts
                 .get(&s.id)
                 .map(|t| now - *t < backoff)
@@ -1514,6 +3430,11 @@ fn collect_for(
         clear_unbound(daemon, s);
         return;
     };
+
+    // 0.15.6 S13: what the registration is for Claude, the record it holds open is for Codex: there a start looks for the rules it typed
+    if pin_proof && agent == "codex" {
+        *s.started_transcript.lock().unwrap() = Some(path.display().to_string());
+    }
 
     // (4a) resume 핀: 발견한 transcript에서 session_id를 1회 stash (is_none 가드).
     // 한번 잡으면 고정 — mtime 흔들림·동일 cwd 동시세션의 오핀을 방어한다.
@@ -1581,6 +3502,12 @@ fn collect_for(
         }
         return;
     }
+    // Ghost g5 (head ruling D2 + amend): a user turn in the transcript of the seat's pinned session, written at or after the
+    //   human Return kept on this seat, retires that line (Claude and Codex alike). A missing or unreadable transcript gives no
+    //   lines and so no signal - the line waits for the stale reset (quiet + empty composer).
+    if let Some(turn_at) = lines.iter().filter_map(|l| user_turn_at(agent, l)).reduce(f64::max) {
+        retire_on_user_turn(daemon, s, agent, &state.path, turn_at);
+    }
     let prev = s.observed_usage.lock().unwrap().clone();
     // 서버 진실 컨텍스트 창 기억 — statusline이 살아있는 동안 준 ctx_window를 보관해
     // 폴백 시 200k 하드코딩 대신 사용(B-5). 한 번 잡히면 세션 내 고정.
@@ -1593,6 +3520,7 @@ fn collect_for(
     // CC v2 WS-A: 이 틱에 **신선 생산된** rate만 계정 귀속(claude transcript의 rate 이월분은
     // 제외 — 이월은 stale을 최신으로 둔갑시킨다. accounts.rs 모듈 헤더 계약).
     let mut codex_fresh_rate: Option<Vec<RateWindow>> = None;
+    let mut rollout_sample = None;
     for line in &lines {
         match agent {
             "claude" => {
@@ -1616,7 +3544,8 @@ fn collect_for(
                 }
             }
             "codex" => {
-                if let Some(obs) = parse_codex_line(line) {
+                if let Some((obs, current)) = codex_observation(line) {
+                    if current.is_some() { rollout_sample = current; }
                     if let Some(fresh) = obs.rate.as_ref() {
                         codex_fresh_rate = Some(fresh.clone());
                     }
@@ -1738,6 +3667,7 @@ fn collect_for(
         .as_ref()
         .map(|p| p.ctx_pct != new.ctx_pct || p.rate != new.rate)
         .unwrap_or(true);
+    if agent == "codex" { s.clear_floor.rollout(daemon, s, &new, rollout_sample); }
     *s.observed_usage.lock().unwrap() = Some(new.clone());
     if changed {
         daemon.bus.publish(
@@ -2085,7 +4015,8 @@ fn find_agent_descendant(surface_pid: u32, bin_base: &str) -> (Option<u32>, Opti
     sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
     let pid = crate::governance::collect_descendants(&sys, surface_pid)
         .into_iter()
-        .find(|(_, cmdline)| crate::governance::cmdline_matches_agent(cmdline, bin_base))
+        // the fence of a reviewer (`cys seat-fence … -- codex …`) names the program it started: the program itself is below it
+        .find(|(_, cmdline)| !cmdline.contains(" seat-fence ") && crate::governance::cmdline_matches_agent(cmdline, bin_base))
         .map(|(p, _)| p);
     let cwd = pid.and_then(|p| {
         sys.process(sysinfo::Pid::from_u32(p))
@@ -2349,6 +4280,47 @@ fn peer_view(
     (exclusive, paths, ids)
 }
 
+/// A5838: where the conversation file of a claude seat WITHOUT a registration can be. For the order intake only - nothing of
+/// it ever writes a resume pin.
+pub(crate) struct UnregisteredClaude {
+    dir: PathBuf,
+    since: f64,
+    held: (HashSet<PathBuf>, HashSet<String>),
+    /// The other live claude seats without a registration on the same login folder and working folder.
+    pub sharers: Vec<Arc<Surface>>,
+}
+
+impl UnregisteredClaude {
+    /// The conversation files there that no other seat holds.
+    pub(crate) fn files(&self) -> Vec<PathBuf> {
+        let all = std::fs::read_dir(&self.dir).into_iter().flatten().flatten().map(|f| f.path());
+        all.filter(|p| p.extension().is_some_and(|x| x == "jsonl") && !held_by_peer("claude", p, &self.held.0, &self.held.1)).collect()
+    }
+
+    /// Written by the Claude that runs in the window now, not by one before it.
+    pub(crate) fn written_since_start(&self, p: &Path) -> bool {
+        mtime_epoch(p) + BIND_SLACK_SECS >= self.since
+    }
+}
+
+pub(crate) fn unregistered_claude(s: &Arc<Surface>, all: &[Arc<Surface>]) -> Option<UnregisteredClaude> {
+    let login = |o: &Surface| o.claude_config_dir.lock().unwrap().clone().map(|p| std::fs::canonicalize(&p).unwrap_or_else(|_| PathBuf::from(p)));
+    let mine = login(s)?;
+    let bin = s.agent_meta.lock().unwrap().clone()?.1;
+    let (_, cwd, start) = find_agent_descendant(s.pid, bin.rsplit(['/', '\\']).next().unwrap_or(&bin));
+    let (_, paths, ids) = peer_view(s, "claude", all, &HashMap::new());
+    let sharers = all.iter().filter(|o| {
+        o.id != s.id && !o.exited.load(Ordering::Relaxed) && o.cwd == s.cwd && o.registered_transcript.lock().unwrap().is_none()
+            && o.agent_meta.lock().unwrap().as_ref().is_some_and(|(a, _)| a == "claude") && login(o).as_ref() == Some(&mine)
+    });
+    Some(UnregisteredClaude {
+        dir: mine.join("projects").join(claude_project_component(&cwd.unwrap_or_else(|| s.cwd.clone()))),
+        since: start.unwrap_or(s.created_at),
+        held: (paths, ids),
+        sharers: sharers.cloned().collect(),
+    })
+}
+
 fn read_subdirs_desc(p: &Path) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = std::fs::read_dir(p)
         .map(|rd| {
@@ -2376,6 +4348,51 @@ fn rollout_first_line_cwd(path: &Path) -> Option<String> {
 
 /// (4a) 트랜스크립트 경로에서 agent transcript session_id 추출. claude=파일명 stem, codex=첫줄 payload.id.
 /// gemini/agy는 세션파일 포맷 미확인이라 None → boot에서 --continue fallback(회귀 없음).
+/// Ghost g5: the wall time (epoch seconds) of a transcript line that records a user turn the provider consumed - Claude: a main
+/// thread `user` entry that is not a tool result or a meta line; Codex: an `event_msg` whose payload is a `user_message`.
+/// `None` for every other line and for a line without a readable RFC 3339 timestamp.
+pub(crate) fn user_turn_at(agent: &str, line: &str) -> Option<f64> {
+    let v: Value = serde_json::from_str(line).ok()?;
+    let turn = match agent {
+        "claude" => {
+            v["type"] == "user"
+                && v["isSidechain"].as_bool() != Some(true)
+                && v["isMeta"].as_bool() != Some(true)
+                && v.get("toolUseResult").is_none()
+                && !v["message"]["content"]
+                    .as_array()
+                    .is_some_and(|items| items.iter().any(|item| item["type"] == "tool_result"))
+        }
+        "codex" => v["type"] == "event_msg" && v["payload"]["type"] == "user_message",
+        _ => false,
+    };
+    if !turn {
+        return None;
+    }
+    let at = chrono::DateTime::parse_from_rfc3339(v["timestamp"].as_str()?).ok()?;
+    Some(at.timestamp_millis() as f64 / 1000.0)
+}
+
+/// Transcript stamps carry milliseconds; the recorded Return time carries more. A turn stamped in the same millisecond as the
+/// Return is not "before" it.
+const USER_TURN_STAMP_SLACK_SECS: f64 = 0.001;
+
+/// Ghost g5: retire the kept human Return of `s` for a user turn stamped `turn_at` in the transcript at `path` - only when that
+/// transcript is the seat's pinned session and the turn is not older than the Return (the rest is checked under the writer
+/// gate by [`crate::governance::retire_human_input_by_turn`]).
+fn retire_on_user_turn(daemon: &Arc<Daemon>, s: &Surface, agent: &str, path: &Path, turn_at: f64) {
+    let Some((bound_gen, return_at)) = *s.human_return.lock().unwrap_or_else(|e| e.into_inner()) else {
+        return;
+    };
+    if turn_at + USER_TURN_STAMP_SLACK_SECS < return_at {
+        return;
+    }
+    let Some(session) = extract_session_id(agent, path) else {
+        return;
+    };
+    crate::governance::retire_human_input_by_turn(daemon, s, &session, bound_gen, "transcript");
+}
+
 pub(crate) fn extract_session_id(agent: &str, path: &Path) -> Option<String> {
     match agent {
         "claude" => path.file_stem().and_then(|s| s.to_str()).map(String::from),
@@ -2433,14 +4450,14 @@ pub(crate) mod clear_repin_env_seam {
     }
 }
 
-/// ★R3-1 계통 판독 진입점 → (에이전트 개수, SessionStart 훅 기원) — 실제 판독은 `governance::caller_lineage`
+/// ★R3-1 계통 판독 진입점 → (에이전트 개수, `script` 훅 기원) — 실제 판독은 `governance::caller_lineage`
 /// (조건·None 의미는 그 doc).
-pub(crate) fn clear_lineage(root_pid: u32, caller_pid: u32, agent_bin: &str) -> Option<(usize, bool)> {
+pub(crate) fn clear_lineage(root_pid: u32, caller_pid: u32, agent_bin: &str, script: &str) -> Option<(usize, bool)> {
     #[cfg(test)]
     if let Some(v) = clear_lineage_seam::get() {
         return v.map(|d| (d, clear_lineage_seam::hook()));
     }
-    crate::governance::caller_lineage(root_pid, caller_pid, agent_bin)
+    crate::governance::caller_lineage(root_pid, caller_pid, agent_bin, script)
 }
 
 /// ★리뷰 F3(0.14.42): 이 등록이 **좌석 최상위 claude 의 SessionStart 훅이 아니라고 증명**되는가 — /clear 연속성 기준
@@ -2486,9 +4503,10 @@ pub(crate) fn clear_transcript_fresh(path: &Path, now: std::time::SystemTime) ->
 /// (S27b H2 5/5 · 치명 ② 방향). 교체는 **명시 신호**로만 한다: SessionStart 훅이 `source=clear` 로 보낸 등록 중
 /// **좌석 최상위 에이전트의 것으로 증명된 것**. mtime·휴리스틱으로는 바꾸지 않는다(가드의 존재 이유가 그대로 남는다).
 ///
-/// 받는 것은 `clear` 하나다. 뺀 것과 이유:
+/// 받는 것은 `clear` 와 (A5816 gap 3) `resume` 이다. 뺀 것과 이유:
 ///   · compact 는 세션 id 를 바꾸지 않는다(compact_boundary 앞뒤 sessionId 동일). 받아도 얻는 것이 없다.
-///   · resume 은 중첩 `claude -p --resume X` 가 startup 없이 바로 낸다 — 연속성(ⓐ)이 걸러 주지 못하는 모양이다.
+///   · (A5816 gap 3로 들인다) resume 은 중첩 `claude -p --resume X` 가 startup 없이 바로 낸다 — 연속성(ⓐ)은 그것을 못 거르지만
+///     계통(ⓑ)이 `nested_agent` 로 거른다. resume 에는 ⓐ·ⓒ 를 묻지 않는다(재개 대상은 옛 대화다).
 ///   · startup(수동 재시작)·codex 좌석은 따라가지 않는다(종전과 같음).
 ///
 /// ★clear 도 그 자체로는 좌석 최상위 신호가 **아니다**(2026-09-25 실측 · CC 2.1.282 · HOME 샌드박스):
@@ -2523,7 +4541,11 @@ pub(crate) fn clear_repin_verdict(
     transcript_fresh: impl FnOnce() -> bool,
     lineage: impl FnOnce() -> Option<(usize, bool)>,
 ) -> Result<String, &'static str> {
-    if source != Some("clear") {
+    // A5816 gap 3: `resume` is taken on the same seat binding and lineage proof (ⓑ) - the seat's own /resume moves its
+    //   conversation (s198: pin b47360b2, conversation 9ae1274a). A nested `claude -p --resume X` has two agents in its chain
+    //   (`nested_agent`). Continuity (ⓐ) and freshness (ⓒ) are /clear rules: a resume target is an old conversation.
+    let resume = source == Some("resume");
+    if source != Some("clear") && !resume {
         return Err("not_clear");
     }
     if agent != Some("claude") {
@@ -2545,7 +4567,7 @@ pub(crate) fn clear_repin_verdict(
         return Err("unchanged");
     }
     // ⓐ 연속성 — None 은 값이 아니다: 핀(Some) 과 직전 등록(None) 을 같다고 보지 않는다.
-    if let Some(cur) = current {
+    if let Some(cur) = current.filter(|_| !resume) {
         let prev = prev_registered.and_then(|p| extract_session_id("claude", p));
         if prev.as_deref() != Some(cur) {
             return Err("discontinuous");
@@ -2556,7 +4578,7 @@ pub(crate) fn clear_repin_verdict(
         return Err("held_by_other_seat");
     }
     // ⓒ 새 세션 — /clear 는 새 session id 를 만든다. 오래됐거나 큰 파일(옛 대화)이면 받지 않는다.
-    if !transcript_fresh() {
+    if !resume && !transcript_fresh() {
         return Err("not_fresh_session");
     }
     // ⓑ 계통 — 프로세스 표를 읽으므로 싼 조건을 모두 지난 뒤에만 부른다.
@@ -2566,6 +4588,70 @@ pub(crate) fn clear_repin_verdict(
         Some((0, _)) | None => Err("lineage_unverified"),
         Some(_) => Err("nested_agent"),
     }
+}
+
+/// A5877: a conversation the seat's statusline reports and the pin does not name.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PinDiffers {
+    pub sid: String,
+    /// when the first report of this id came (epoch seconds), and how many came since
+    pub since: f64,
+    pub reports: u32,
+    /// when the proofs were last asked for, and the refusal last written to the log
+    pub tried_at: f64,
+    pub said: &'static str,
+}
+
+/// A5877: one statusline report against the pin. `Some(since)` = the proofs are due now: the SAME other conversation in at least
+/// 3 reports over at least 60 s, then at most once a minute. The pin's own id forgets the difference, another id starts again.
+pub(crate) fn pin_differs_step(open: &mut Option<PinDiffers>, pin: Option<&str>, reported: &str, now: f64) -> Option<f64> {
+    if pin == Some(reported) {
+        *open = None;
+        return None;
+    }
+    if open.as_ref().is_none_or(|d| d.sid != reported) {
+        *open = Some(PinDiffers { sid: reported.to_string(), since: now, reports: 0, tried_at: 0.0, said: "" });
+    }
+    let d = open.as_mut()?;
+    d.reports += 1;
+    let due = d.reports >= 3 && now - d.since >= 60.0 && now - d.tried_at >= 60.0;
+    due.then(|| {
+        d.tried_at = now;
+        d.since
+    })
+}
+
+/// A5877: may the pin move to the conversation the statusline has reported since `since`? The seat only NAMES its file; the
+/// proofs are the daemon's own: no other seat holds the conversation, the file was written to since the first report, the
+/// caller's chain to the seat's shell has exactly one Claude with the status line's script below it, and the file lies in the
+/// project of that Claude's own working folder. Anything else keeps the pin, with one word why. The cheap proofs come first.
+pub(crate) fn report_repin_verdict(
+    transcript: &Path,
+    since: f64,
+    held_by_other_seat: impl FnOnce(&str) -> bool,
+    lineage: impl FnOnce() -> Option<(usize, bool)>,
+    top_cwd: impl FnOnce() -> Option<String>,
+) -> Result<String, &'static str> {
+    let up = transcript.components().any(|c| matches!(c, std::path::Component::ParentDir));
+    if !transcript.is_absolute() || up || transcript.extension().is_none_or(|e| e != "jsonl") {
+        return Err("bad_path");
+    }
+    let sid = extract_session_id("claude", transcript).filter(|s| is_plausible_session_id(s)).ok_or("bad_session_id")?;
+    if held_by_other_seat(&sid) {
+        return Err("held_by_other_seat");
+    }
+    if !transcript.is_file() || mtime_epoch(transcript) < since {
+        return Err("not_written");
+    }
+    match lineage() {
+        Some((1, true)) => {}
+        Some((1, false)) => return Err("not_statusline"),
+        Some((0, _)) | None => return Err("lineage_unverified"),
+        Some(_) => return Err("nested_agent"),
+    }
+    let project = transcript.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str());
+    let own = top_cwd().is_some_and(|c| project == Some(cys::claude_project_component(&c).as_str()));
+    own.then_some(sid).ok_or("other_project")
 }
 
 /// 세션 id 형태(1..=128자 · ASCII 영숫자·`-`·`_`). claude 는 UUID 다.
@@ -2600,7 +4686,7 @@ pub(crate) fn discover_session_id(s: &Arc<Surface>, agent: &str, bin: &str) -> O
     extract_session_id(agent, &path)
 }
 
-fn mtime_epoch(p: &Path) -> f64 {
+pub(crate) fn mtime_epoch(p: &Path) -> f64 {
     std::fs::metadata(p)
         .and_then(|m| m.modified())
         .ok()
@@ -2792,6 +4878,10 @@ pub struct CodexObs {
 /// codex rollout 라인 → 컨텍스트·rate limit 관측.
 /// 컨텍스트 점유 ≈ last_token_usage.total - reasoning (reasoning 토큰은 컨텍스트에 잔존 안 함).
 pub fn parse_codex_line(line: &str) -> Option<CodexObs> {
+    codex_observation(line).map(|(display, _)| display)
+}
+
+fn codex_observation(line: &str) -> Option<(CodexObs, Option<(u64,u64,f64)>)> {
     if !line.contains("token_count") {
         return None;
     }
@@ -2836,11 +4926,14 @@ pub fn parse_codex_line(line: &str) -> Option<CodexObs> {
     if ctx_tokens.is_none() && rate.is_none() {
         return None;
     }
-    Some(CodexObs {
-        ctx_tokens,
-        ctx_window,
-        rate,
-    })
+    let current = (|| {
+        let last = &info["last_token_usage"];
+        let tokens = last["total_tokens"].as_u64()?.checked_sub(last["reasoning_output_tokens"].as_u64()?)?;
+        let window = ctx_window.filter(|w| *w > 0 && tokens <= *w)?;
+        let at = chrono::DateTime::parse_from_rfc3339(v["timestamp"].as_str()?).ok()?.timestamp_millis() as f64 / 1000.0;
+        Some((tokens, window, at))
+    })();
+    Some((CodexObs {ctx_tokens, ctx_window, rate}, current))
 }
 
 /// rate limit 윈도우 분 → 사람이 읽는 라벨 (300→"5h", 10080→"7d")
@@ -6993,6 +9086,40 @@ mod u3_binding_tests {
         assert_eq!(s.agent_session_id.lock().unwrap().clone(), None, "a heuristic binding wrote the resume pin");
     }
 
+    /// 0.15.6 S13: the seat's row names the record its Codex holds open, so a start can look there for the rules it typed. A Codex that holds none
+    /// open has none.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a7372_the_record_of_codex_is_the_one_it_holds_open() {
+        let (d, dir) = (min_daemon("a7372"), tmp("a7372c"));
+        let program = dir.join("codex");
+        std::os::unix::fs::symlink("/bin/cat", &program).unwrap(); // the daemon knows a program by its name; a copy of cat would not run
+        let (record, other) = (dir.join("sessions/rollout-2026-12-23T00-00-00-01a2a207-c788-7232-a965-d841b1e00001.jsonl"), dir.join("sessions/notes.jsonl"));
+        for f in [&record, &other] {
+            write_at(f, "{}\n", now_epoch());
+        }
+        let seat = |file: &Path| {
+            let s = d.create_surface(None, Some(format!("'{}' 3< '{}'; true", program.display(), file.display())), None, Some("a7372".into()), 24, 80).expect("create surface");
+            *s.agent_meta.lock().unwrap() = Some(("codex".into(), "codex".into()));
+            d.surfaces.lock().unwrap().insert(s.id, s.clone());
+            s
+        };
+        let (with, without) = (seat(&record), seat(&other));
+        let look = |s: &Arc<Surface>| {
+            collect_for(&d, s, "codex", "codex", &mut HashMap::new(), &mut HashMap::new(), &[s.clone()]);
+            s.started_transcript.lock().unwrap().clone()
+        };
+        let end = std::time::Instant::now() + StdDuration::from_secs(20);
+        let mut found = None;
+        while found.is_none() && std::time::Instant::now() < end {
+            std::thread::sleep(StdDuration::from_millis(200));
+            found = look(&with);
+        }
+        assert_eq!(found.map(PathBuf::from), Some(record.canonicalize().unwrap()));
+        assert_eq!(look(&without), None, "a file that is no record");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// ★U3-MIN M3: the registered file (the agent's own report) writes the pin when it is empty — as at base.
     #[test]
     fn u3min_m3_a_registration_writes_the_empty_pin() {
@@ -7100,5 +9227,903 @@ mod u3_binding_tests {
         *s.observed_usage.lock().unwrap() = Some(snap("claude", "statusline", Some(60)));
         clear_unbound(&d, &s);
         assert_eq!(s.observed_usage.lock().unwrap().as_ref().map(|u| u.ctx_pct), Some(Some(60)), "a statusline report was cleared");
+    }
+}
+
+#[cfg(test)]
+mod row37_usage_boundaries {
+    use super::*;
+    use crate::handlers::Row37TestSeat as Seat;
+    use serde_json::{json, Value};
+
+    fn may_cycle_after_growth(s: &Seat, t: f64) -> bool {
+        s.grow(63, t + 1.0);
+        s.grow(78, t + 2.0);
+        s.fires() > 1
+    }
+
+    #[test]
+    fn row37_ordered_first_sample() {
+        let mut seen = Vec::new();
+        for (name, first, second, native_age, capture_age, expected) in [
+            ("first below, peak high", 220_000, 264_000, 0.0, 1.0, true),
+            ("first high, peak higher", 248_874, 264_000, 0.0, 1.0, false),
+            ("old session", 248_874, 0, 0.0, 1.0, true),
+            ("child session", 248_874, 0, 0.0, 1.0, true),
+            ("different request", 248_874, 0, 0.0, 1.0, true),
+            ("already on second turn", 248_874, 0, 0.0, 1.0, true),
+            ("native 59s", 248_874, 0, 59.0, 59.0, false),
+            ("native 60s", 248_874, 0, 60.0, 60.0, true),
+            ("capture 599s", 248_874, 0, 0.0, 599.0, false),
+            ("capture 601s", 248_874, 0, 0.0, 601.0, true),
+        ] {
+            let s = Seat::new("worker");
+            let t = s.capture(first, "confirmed", |seat, end| {
+                let wall = crate::state::now_epoch();
+                seat.target.clear_floor.fixture_cycle_age(capture_age + 1.0);
+                end["floor_reinjection"]["confirmed_at"] = json!(wall - capture_age);
+                // Keep only the resume and first request identity. No transcript
+                // token counts can supply a fallback in these native-source cases.
+                let row = json!({"type":"assistant","sessionId":"00000000-0000-4000-8000-000000000002",
+                    "requestId":"req-first","message":{"id":"msg-first","model":"fixture-haiku"}});
+                let input = std::fs::read_to_string(&seat.transcript).unwrap();
+                std::fs::write(&seat.transcript, format!("{}\n{}\n", input.lines().next().unwrap(), row)).unwrap();
+                let file = if name == "old session" { seat.transcript.with_file_name("00000000-0000-4000-8000-000000000001.jsonl") }
+                           else { seat.transcript.clone() };
+                seat.report_extra(first, &file, json!({"request_id":if name=="different request" {"req-other"} else {"req-first"},
+                    "is_sidechain":name=="child session","turn_index":if name=="already on second turn" {2} else {1},
+                    "observed_at":wall-native_age}));
+                if second != 0 {
+                    seat.report_extra(second, &file, json!({"request_id":"req-later","turn_index":2}));
+                }
+            }, |_| {});
+            seen.push((name, may_cycle_after_growth(&s, t), expected));
+        }
+        let wrong: Vec<_> = seen.iter().filter(|(_, got, want)| got != want).collect();
+        assert!(
+            wrong.is_empty(),
+            "ordered native capture mismatches: {wrong:?}; all {seen:?}"
+        );
+    }
+
+    #[test]
+    fn row37_transcript_basis() {
+        let mut got = Vec::new();
+        for (kind, window, expected) in [
+            ("claude", Some(400_000u64), false),
+            ("claude", Some(1_000_000), true),
+            ("claude", None, true),
+            ("codex last", Some(400_000), false),
+            ("codex total only", Some(400_000), true),
+            ("gemini quota", None, true),
+            ("self-report", None, true),
+        ] {
+            let s = Seat::new("worker");
+            let agent = match kind {
+                "codex last" | "codex total only" => "codex",
+                "gemini quota" => "gemini",
+                _ => "claude",
+            };
+            *s.target.agent_meta.lock().unwrap() = Some((agent.into(), agent.into()));
+            let t = s.capture(248_874, "confirmed", |seat,_| {
+                if agent == "claude" {
+                    if let Some(w) = window {
+                        seat.report_extra(248_874, &seat.transcript, json!({"request_id":"different-turn",
+                            "turn_index":2,"ctx_pct":100.0*248_874.0/w as f64,"effective_window":w}));
+                    }
+                }
+                if agent == "codex" {
+                    let mut info = json!({"model_context_window":window,
+                        "total_token_usage":{"total_tokens":260_874,"reasoning_output_tokens":12_000}});
+                    if kind == "codex last" { info["last_token_usage"] = info["total_token_usage"].clone(); }
+                    let event = json!({"type":"event_msg","payload":{"type":"token_count","info":info}});
+                    let prefix = std::fs::read_to_string(&seat.transcript).unwrap();
+                    std::fs::write(&seat.transcript, format!("{}\n{}\n", prefix.lines().next().unwrap(), event)).unwrap();
+                }
+            }, |seat| {
+                *seat.target.observed_usage.lock().unwrap() = None;
+                if agent == "gemini" {
+                    let req = cys::Request { id: 1.into(), method: "usage.report".into(),
+                        params: json!({"surface_id":seat.target.id,"reporter":"agy","rate":[{"label":"5h","used_pct":95.0}]}) };
+                    let crate::handlers::Reply::Single(r) = crate::handlers::dispatch(
+                        &seat.daemon, req, Some(seat.target.pid)
+                    ) else { panic!("expected a usage.report reply") };
+                    assert_eq!(r["ok"], true, "{r}");
+                } else if kind == "self-report" {
+                    crate::handlers::maybe_fire_context_threshold_at(&seat.daemon,&seat.target,63,"self-report",None,ctx_guard_now(&seat.daemon));
+                } else {
+                    collect_for(&seat.daemon,&seat.target,agent,agent,&mut HashMap::new(),&mut HashMap::new(),std::slice::from_ref(&seat.target));
+                }
+            });
+            // Ordinary later usage is eligible to trigger but cannot retroactively become the first sample.
+            if s.target.observed_usage.lock().unwrap().is_none() {
+                s.report_extra(
+                    220_000,
+                    &s.transcript,
+                    json!({"request_id":"req-later","turn_index":2,"effective_window":null}),
+                );
+            }
+            got.push((kind, window, may_cycle_after_growth(&s, t), expected));
+        }
+        let wrong: Vec<_> = got
+            .iter()
+            .filter(|(_, _, actual, want)| actual != want)
+            .collect();
+        assert!(
+            wrong.is_empty(),
+            "transcript basis mismatches: {wrong:?}; all {got:?}"
+        );
+    }
+    #[test]
+    fn row37_legacy_differential() {
+        let trace = |kind: &str, delivery: &str| {
+            let mut s = Seat::new("worker");
+            let tokens = if kind == "below" { 220_000 } else { 248_874 };
+            let mut t = s.first_turn(tokens, delivery);
+            match kind {
+                "expired" => t += 86_400.0,
+                "corrupt" | "binding" | "backward clock" => {
+                    if kind == "corrupt" || kind == "backward clock" {
+                        let dir = crate::state::state_dir(&s.daemon.socket_path)
+                            .join("context-floors/v1");
+                        if let Ok(files) = std::fs::read_dir(dir) {
+                            for f in files
+                                .flatten()
+                                .map(|f| f.path())
+                                .filter(|p| p.extension().is_some_and(|x| x == "json"))
+                            {
+                                if kind=="corrupt" {std::fs::write(f,b"{incomplete").unwrap();} else {
+    let mut record:Value=serde_json::from_slice(&std::fs::read(&f).unwrap()).unwrap();
+    record["observed_at"]=json!(crate::state::now_epoch()+86_401.0);
+    cys::atomic_write_json(&f,&record).unwrap();
+}
+                            }
+                        }
+                    }
+                    s.reopen("worker", kind != "binding");
+                    s.report_extra(
+                        220_000,
+                        &s.transcript,
+                        json!({"request_id":"req-later","turn_index":2}),
+                    );
+                    t = ctx_guard_now(&s.daemon) + 601.0;
+                }
+                "budget" | "model" | "payload" => {
+                    let mut update = json!({"request_id":"req-later","turn_index":2});
+                    match kind {
+                        "budget" => s.meter_window = 1_000_000,
+                        "model" => update["model"] = json!("different-model"),
+                        "payload" => {
+                            update["injection_digest"] =
+                                json!(crate::delivery::digest_text("different startup"))
+                        }
+                        _ => update["observed_at"] = json!(crate::state::now_epoch() - 86_401.0),
+                    }
+                    s.report_extra(55 * s.meter_window / 100, &s.transcript, update);
+                }
+                _ => {}
+            }
+            let baseline = s.fires();
+            s.grow(55, t + 1.0);
+            assert_eq!(s.fires(), baseline, "{kind}: low usage alone fired");
+            s.grow(78, t + 2.0);
+            let id = s.guard()["fire_id"].clone();
+            let claim = s.rpc(
+                "surface.cycle_claim",
+                json!({"surface_id":s.target.id,"fire_id":id}),
+            );
+            assert_eq!(
+                s.rpc(
+                    "surface.cycle_claim",
+                    json!({"surface_id":s.target.id,"release":true})
+                )["ok"],
+                true
+            );
+            let mut trace = Vec::new();
+            for delta in [3.0, 1_201.0, 1_203.0, 2_101.0, 2_104.0] {
+                ctx_guard_tick_at(&s.daemon, &s.target, t + delta);
+                let g = s.target.ctx_loop_guard.lock().unwrap();
+                let remaining = ((g.hold_until - (t + delta)).max(0.0)).round() as u64;
+                trace.push((
+                    g.phase.as_str().to_owned(),
+                    g.seq,
+                    g.resolved_through,
+                    g.strikes,
+                    remaining,
+                    s.fires() - baseline,
+                ));
+            }
+            (claim["result"]["claim"].clone(), trace)
+        };
+        let mut differences = Vec::new();
+        for kind in [
+            "missing",
+            "below",
+            "expired",
+            "corrupt",
+            "binding",
+            "budget",
+            "model",
+            "payload",
+            "backward clock",
+        ] {
+            let old = trace(kind, "unknown");
+            assert_eq!(
+                old.0, "claimed",
+                "old-rule control must actually admit an eligible clear: {kind}"
+            );
+            assert!(old.1[0].5 > 0, "{kind}: empty reference trace");
+            let check = trace(
+                kind,
+                if kind == "missing" {
+                    "refused"
+                } else {
+                    "confirmed"
+                },
+            );
+            if check != old {
+                differences.push((kind, old, check));
+            }
+        }
+        assert!(
+            differences.is_empty(),
+            "refusal, sequence, deadline or retry differs: {differences:?}"
+        );
+    }
+
+    #[test]
+    fn row37_restart_floor_and_permit() {
+        let mut s = Seat::new("worker");
+        let t = s.first_turn(248_874, "confirmed");
+        s.grow(62, t + 1.0);
+        s.grow(90, t + 2.0);
+        let id = s.guard()["fire_id"].clone();
+        let claim = s.rpc(
+            "surface.cycle_claim",
+            json!({"surface_id":s.target.id,"fire_id":id}),
+        );
+        assert_eq!(
+            claim["result"]["claim"], "claimed",
+            "emergency claim: {claim}"
+        );
+        assert!(s.commit_reserved());
+        assert_eq!(
+            s.rpc(
+                "surface.quiesce",
+                json!({"surface_id":s.target.id,"on":true,"bind_owner":true})
+            )["ok"],
+            true
+        );
+        assert_eq!(
+            s.rpc(
+                "surface.quiesce",
+                json!({"surface_id":s.target.id,"on":false,"outcome":"unknown"})
+            )["ok"],
+            true
+        );
+        assert_eq!(
+            s.rpc(
+                "surface.cycle_claim",
+                json!({"surface_id":s.target.id,"release":true})
+            )["ok"],
+            true
+        );
+        let episode = s.guard()["floor"]["episode_id"].clone();
+        *s.target.agent_session_id.lock().unwrap() = s
+            .transcript
+            .file_stem()
+            .and_then(|v| v.to_str())
+            .map(str::to_owned);
+        let dir = crate::state::state_dir(&s.daemon.socket_path).join("context-floors/v1");
+        let path = std::fs::read_dir(&dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|f| f.path())
+            .find(|p| p.extension().is_some_and(|e| e == "json"))
+            .expect("persisted spent permit");
+        let record: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for _ in 0..2 {
+            cys::atomic_write_json(&path, &record).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // Deny delete sharing while reading the real existing record.
+            let held = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(&path)
+                .unwrap();
+            assert!(cys::atomic_write_json(&path, &json!({"broken":true})).is_err());
+            assert_eq!(
+                serde_json::from_slice::<Value>(&std::fs::read(&path).unwrap()).unwrap(),
+                record
+            );
+            drop(held);
+        }
+        s.reopen("worker", true);
+        s.report_extra(
+            372_000,
+            &s.transcript,
+            json!({"request_id":"req-later","turn_index":2}),
+        );
+        assert!(!episode.is_null());
+        assert_eq!(s.guard()["floor"]["episode_id"], episode);
+        assert_eq!(s.fires(), 0, "a daemon restart reopened a spent permit");
+        s.reopen("worker", false);
+        s.report(304_000, &s.transcript);
+        assert_eq!(s.fires(), 1, "new binding inherited a veto");
+    }
+}
+
+#[cfg(test)]
+mod row37_fix1_rollout {
+    use super::*;
+    use crate::handlers::Row37TestSeat;
+    use std::io::Write;
+
+    #[test]
+    fn row37_fix1_m3_only_fresh_last_usage_authorizes_pressure() {
+        let mut outcomes = Vec::new();
+        for kind in ["total", "rate_after_old_high", "old_last", "fresh_last"] {
+            let s = Row37TestSeat::new("worker");
+            *s.target.agent_meta.lock().unwrap() = Some(("codex".into(), "codex".into()));
+            let window = 400_000;
+            let timestamp =
+                |age| (chrono::Utc::now() - chrono::Duration::seconds(age)).to_rfc3339();
+            let event = |field: &str, n: u64, age| {
+                json!({"type":"event_msg","timestamp":timestamp(age),
+                "payload":{"type":"token_count","info":{"model_context_window":window,(field):{"total_tokens":n,"reasoning_output_tokens":0}}}})
+            };
+            let mut tails = HashMap::new();
+            let mut attempts = HashMap::new();
+            let mut collect = || {
+                collect_for(
+                    &s.daemon,
+                    &s.target,
+                    "codex",
+                    "codex",
+                    &mut tails,
+                    &mut attempts,
+                    std::slice::from_ref(&s.target),
+                )
+            };
+            s.capture(248_874,"confirmed",|seat,_| {
+                let user=json!({"type":"response_item","payload":{"type":"message","role":"user",
+                    "content":[{"type":"input_text","text":"[RESUME] row37 isolated fixture"}]}});
+                std::fs::write(&seat.transcript,format!("{}\n{}\n",user,event("last_token_usage",248_874,0))).unwrap();
+            }, |_|{ *s.target.observed_usage.lock().unwrap()=None; collect(); });
+            assert_eq!(
+                s.guard()["floor"]["source"],
+                "transcript_fallback",
+                "valid floor: {kind}"
+            );
+            let append = |v: Value| {
+                writeln!(
+                    std::fs::OpenOptions::new()
+                        .append(true)
+                        .open(&s.transcript)
+                        .unwrap(),
+                    "{v}"
+                )
+                .unwrap();
+            };
+            let before = s.fires();
+            match kind {
+                "total" => append(event("total_token_usage", 372_000, 0)),
+                "old_last" => append(event("last_token_usage", 372_000, 120)),
+                "rate_after_old_high" => {
+                    append(event("last_token_usage", 372_000, 120));
+                    append(
+                        json!({"type":"event_msg","timestamp":timestamp(0),"payload":{"type":"token_count",
+                        "rate_limits":{"primary":{"used_percent":1.0,"window_minutes":300}}}}),
+                    );
+                }
+                _ => append(event("last_token_usage", 372_000, 0)),
+            }
+            collect();
+            outcomes.push((kind, s.fires() - before));
+            if kind == "fresh_last" {
+                let mut changed = event("last_token_usage", 372_000, 0);
+                changed["payload"]["info"]["model_context_window"] = json!(1_000_000);
+                append(changed);
+                collect();
+                assert_eq!(s.guard()["floor"]["fresh"], false, "a changed real rollout budget kept the old floor");
+            }
+        }
+        assert_eq!(
+            outcomes,
+            [
+                ("total", 0),
+                ("rate_after_old_high", 0),
+                ("old_last", 0),
+                ("fresh_last", 1)
+            ],
+            "display-only or stale rollout rows changed emergency authority"
+        );
+    }
+}
+
+/// Ghost g5 pair tests (head ruling HEAD-RULING-GHOST-PLAN-D1-D2-658-659 + D2 amend), three per seat kind - Claude and Codex
+/// (turn sources: the collector's user-turn reading of the pinned session transcript) and an "other" seat (gemini: today's
+/// Return reset, residue C-GHOST-1): (1) after the owner's Return and a consumed turn, a queued machine item is delivered
+/// without owner action; (2) before the turn is consumed, nothing types onto or erases the owner's draft; (3) with no turn
+/// signal the stale reset releases the queue after quiet + an empty composer. Real owner keys reach a raw recorder pane (its
+/// file is the oracle of every byte), the transcript lines are read by the real `collect_for`, the queue is the real tick.
+/// On Codex, (3) passes through the measured placeholder frame proof (head ruling on ASK-G5-CODEX-STALE 784e9003e51f5eca,
+/// option (i); macOS, as that proof), with a control: real typed text in the Codex composer keeps the queue held.
+#[cfg(all(test, unix))]
+mod ghost_g5_pair_tests {
+    use super::*;
+    use crate::agent_queue_tests::{d9_received, fx, recorder_file_ready, wait_until, Fx};
+    use std::io::Write;
+
+    const RULE: &str = "────────────────────────────────────────";
+
+    struct Seat {
+        s: Arc<Surface>,
+        rx: PathBuf,
+        transcript: PathBuf,
+        agent: &'static str,
+    }
+
+    fn seat(f: &Fx, agent: &'static str) -> Seat {
+        let rx = f.dir.join(format!("g5-rx-{agent}.bin"));
+        let cmd = format!("stty raw -echo; exec cat > '{}'", rx.display());
+        let s = f.daemon.create_surface(None, Some(cmd), None, Some("worker".into()), 24, 80).unwrap();
+        recorder_file_ready(&rx);
+        *s.agent_meta.lock().unwrap() = Some((agent.into(), agent.into()));
+        let session = format!("g5-{agent}-session");
+        let (transcript, first) = match agent {
+            "codex" => (
+                f.dir.join(format!("rollout-{session}.jsonl")),
+                json!({"timestamp": stamp(-60.0), "type": "session_meta", "payload": {"id": session}}),
+            ),
+            _ => (f.dir.join(format!("{session}.jsonl")), json!({"type": "summary", "summary": "fixture"})),
+        };
+        std::fs::write(&transcript, format!("{first}\n")).unwrap();
+        *s.registered_transcript.lock().unwrap() = Some(transcript.display().to_string());
+        *s.agent_session_id.lock().unwrap() = Some(session);
+        Seat { s, rx, transcript, agent }
+    }
+
+    /// RFC 3339 stamp `offset` seconds from now, milliseconds (as both providers write them).
+    fn stamp(offset: f64) -> String {
+        let at = chrono::Utc::now() + chrono::Duration::milliseconds((offset * 1000.0) as i64);
+        at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    }
+
+    fn owner(f: &Fx, s: &Surface, text: &str) {
+        let request = cys::Request {
+            id: json!(1),
+            method: "surface.send_text".into(),
+            params: json!({"surface_id": s.id, "text": text, "quiet": true, "human": true, "machine_origin": false,
+                "operator_token": f.daemon.operator_token.as_ref().expect("fixture owner")}),
+        };
+        match crate::handlers::dispatch(&f.daemon, request, None) {
+            crate::handlers::Reply::Single(r) => assert_eq!(r["ok"], true, "owner key refused: {r}"),
+            _ => panic!("unexpected stream"),
+        }
+    }
+
+    fn counts(s: &Surface) -> (u64, u64) {
+        (s.pending_input_bytes.load(Ordering::Acquire), s.pending_input.lock().unwrap().human)
+    }
+
+    /// The agent's idle frame with an empty composer (`draft` = text shown after the marker instead). Codex: the measured
+    /// boxed composer (full-width rules above and below, the placeholder dim, the cursor at column 2) - typed text replaces
+    /// the placeholder, undimmed, with the cursor after it.
+    fn paint(seat: &Seat, draft: &str) {
+        let codex_box = "─".repeat(80);
+        let screen = match seat.agent {
+            "claude" => format!("● 작업 로그 한 줄\n{RULE}\n❯ {draft}"),
+            "codex" if draft.is_empty() => format!(
+                "\x1b[1;1H• done\x1b[5;1H{codex_box}\x1b[6;1H› \x1b[2mAsk Codex to do anything\x1b[0m\x1b[7;1H{codex_box}\x1b[9;1H  gpt-6 medium · ~/x\x1b[6;3H"
+            ),
+            "codex" => format!(
+                "\x1b[1;1H• done\x1b[5;1H{codex_box}\x1b[6;1H› {draft}\x1b[7;1H{codex_box}\x1b[9;1H  gpt-6 medium · ~/x\x1b[6;{}H",
+                3 + draft.chars().count()
+            ),
+            _ => format!(
+                "\x1b[1;1H  ready.\x1b[2;1H{RULE}\x1b[3;1H>{}\x1b[4;1H{RULE}\x1b[5;1H? for shortcuts     Gemini 3.8 Flash\x1b[3;{}H",
+                if draft.is_empty() { String::new() } else { format!(" {draft}") },
+                if draft.is_empty() { 2 } else { 3 + draft.chars().count() }
+            ),
+        };
+        crate::governance::h_paint(&seat.s, &screen);
+        *seat.s.last_human_input.lock().unwrap() = None; // the typing guard is not what this measures
+    }
+
+    fn enqueue(f: &Fx, s: &Surface, text: &str) {
+        let e = f.daemon.next_queue_entry(text.into(), None, "test");
+        s.pending_queue.lock().unwrap().push_back(e);
+    }
+
+    fn queue_len(s: &Surface) -> usize {
+        s.pending_queue.lock().unwrap().len()
+    }
+
+    fn named(f: &Fx, s: &Surface, name: &str) -> Vec<Value> {
+        f.daemon.bus.tail(1000).into_iter().filter(|e| e["name"] == name && e["surface_id"] == json!(s.id)).collect()
+    }
+
+    /// One collector pass over the seat's registered transcript (a fresh tail reads the whole small file).
+    fn collect(f: &Fx, seat: &Seat) {
+        let (mut tails, mut attempts) = (HashMap::new(), HashMap::new());
+        collect_for(&f.daemon, &seat.s, seat.agent, seat.agent, &mut tails, &mut attempts, std::slice::from_ref(&seat.s));
+    }
+
+    fn append_user_turn(seat: &Seat, offset: f64) {
+        let line = match seat.agent {
+            "codex" => json!({"timestamp": stamp(offset), "type": "event_msg", "payload": {"type": "user_message", "message": "draft"}}),
+            _ => json!({"type": "user", "isSidechain": false, "timestamp": stamp(offset), "message": {"role": "user", "content": "draft"}}),
+        };
+        let mut f = std::fs::OpenOptions::new().append(true).open(&seat.transcript).unwrap();
+        writeln!(f, "{line}").unwrap();
+    }
+
+    fn deliver(f: &Fx, s: &Surface, item: &str, rx: &Path) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while queue_len(s) != 0 {
+            let why = s.queue_blocked.lock().unwrap().clone();
+            assert!(std::time::Instant::now() < deadline, "the queue did not deliver (blocked by {why:?})");
+            crate::governance::h_queue_tick(&f.daemon);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        wait_until("the queue item reached the pane", || {
+            String::from_utf8_lossy(&std::fs::read(rx).unwrap()).contains(item)
+        });
+    }
+
+    /// (2) then (1) on a turn-source seat: the owner's Return keeps the draft protected until the consumed turn of the pinned
+    /// session (an older turn line does not count), then the queue delivers by itself.
+    fn turn_retires_then_queue_delivers(agent: &'static str) {
+        let f = fx(&format!("g5-turn-{agent}"));
+        let _quiet = crate::governance::ReapEnvGuard::set(&[("CYS_QUEUE_QUIET_SECS", "0")]);
+        let seat = seat(&f, agent);
+        let s = &seat.s;
+        owner(&f, s, "draft");
+        owner(&f, s, "\r");
+        assert_eq!(counts(s), (6, 6), "{agent}: the owner's Return is kept as draft content until a turn is seen");
+        assert!(s.human_return.lock().unwrap().is_some(), "{agent}: the kept Return is recorded");
+        let item = format!("[Q] g5 {agent} delivered");
+        enqueue(&f, s, &item);
+        paint(&seat, ""); // the composer may well look empty - the count, not the screen, says the turn is unconsumed
+        for _ in 0..3 {
+            crate::governance::h_queue_tick(&f.daemon);
+        }
+        assert_eq!(queue_len(s), 1, "{agent} (2): the queue typed before the turn was consumed");
+        assert_eq!(d9_received(&seat.rx, 6), b"draft\r", "{agent} (2): only the owner's bytes reached the pane");
+        append_user_turn(&seat, -60.0);
+        collect(&f, &seat);
+        assert_eq!(counts(s), (6, 6), "{agent}: a turn older than the Return retired the draft");
+        append_user_turn(&seat, 0.0);
+        collect(&f, &seat);
+        assert_eq!(counts(s), (0, 0), "{agent} (1): the consumed turn of the pinned session did not retire the line");
+        let retired = named(&f, s, "surface.pending_input_retired");
+        assert_eq!(retired.len(), 1, "{retired:?}");
+        assert_eq!(retired[0]["payload"]["source"], "transcript");
+        deliver(&f, s, &item, &seat.rx);
+        assert!(std::fs::read(&seat.rx).unwrap().starts_with(b"draft\r"), "{agent} (1): the owner's bytes were erased");
+        assert_eq!(named(&f, s, "queue.delivered").len(), 1);
+    }
+
+    /// (3): no turn signal (an unchanged transcript) - the line stays protected until the stale reset sees quiet + an empty
+    /// composer for its persistence window; then the queue delivers. Gemini: the owner's draft without Return.
+    fn no_signal_stale_reset_releases(agent: &'static str) {
+        let f = fx(&format!("g5-stale-{agent}"));
+        let _quiet = crate::governance::ReapEnvGuard::set(&[("CYS_QUEUE_QUIET_SECS", "0")]);
+        let seat = seat(&f, agent);
+        let s = &seat.s;
+        owner(&f, s, "draft");
+        let sent: &[u8] = if agent == "gemini" { b"draft" } else { b"draft\r" };
+        if agent != "gemini" {
+            owner(&f, s, "\r");
+        }
+        assert_eq!(counts(s), (sent.len() as u64, sent.len() as u64));
+        let item = format!("[Q] g5 {agent} stale");
+        enqueue(&f, s, &item);
+        paint(&seat, "");
+        crate::governance::h_queue_tick(&f.daemon);
+        assert_eq!(queue_len(s), 1, "{agent} (3): delivered before the stale reset proved the composer empty");
+        collect(&f, &seat); // nothing new in the transcript: no signal
+        assert!(named(&f, s, "surface.pending_input_retired").is_empty(), "{agent}: retired without a turn");
+        deliver(&f, s, &item, &seat.rx);
+        let reset = named(&f, s, "queue.input_pending_reset");
+        assert_eq!(reset.len(), 1, "{agent} (3): the queue was released by something other than the stale reset: {reset:?}");
+        assert!(std::fs::read(&seat.rx).unwrap().starts_with(sent), "{agent} (3): the owner's bytes were erased");
+    }
+
+    /// Other seats: (2) before the owner's Return nothing types onto the draft; (1) the Return resets (C-GHOST-1) and the
+    /// queue delivers without any turn signal.
+    #[test]
+    fn ghost_g5_pair_other_seat_return_reset_then_queue_delivers() {
+        let f = fx("g5-turn-other");
+        let _quiet = crate::governance::ReapEnvGuard::set(&[("CYS_QUEUE_QUIET_SECS", "0")]);
+        let seat = seat(&f, "gemini");
+        let s = &seat.s;
+        owner(&f, s, "draft");
+        assert_eq!(counts(s), (5, 5));
+        let item = "[Q] g5 gemini delivered";
+        enqueue(&f, s, item);
+        paint(&seat, "draft");
+        for _ in 0..3 {
+            crate::governance::h_queue_tick(&f.daemon);
+        }
+        assert_eq!(queue_len(s), 1, "gemini (2): the queue typed onto the owner's draft");
+        owner(&f, s, "\r");
+        assert_eq!(counts(s), (0, 0), "gemini: the Return reset is kept on other seats (C-GHOST-1)");
+        assert!(s.human_return.lock().unwrap().is_none(), "gemini: no turn source, no kept Return");
+        paint(&seat, "");
+        deliver(&f, s, item, &seat.rx);
+        assert!(std::fs::read(&seat.rx).unwrap().starts_with(b"draft\r"));
+        assert_eq!(named(&f, s, "queue.delivered").len(), 1);
+    }
+
+    #[test]
+    fn ghost_g5_pair_claude_turn_retires_then_queue_delivers() {
+        turn_retires_then_queue_delivers("claude");
+    }
+
+    /// macOS only: Codex is a turn source only where its frame proof is measured (head ruling on ASK-G5-CODEX-WINDOWS
+    /// 5b68a28c2f226a1c, option (a)).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn ghost_g5_pair_codex_turn_retires_then_queue_delivers() {
+        turn_retires_then_queue_delivers("codex");
+    }
+
+    #[test]
+    fn ghost_g5_pair_claude_no_signal_stale_reset_releases() {
+        no_signal_stale_reset_releases("claude");
+    }
+
+    /// Settled: nothing admitted to the writer and nothing in flight.
+    fn settled(s: &Surface) {
+        wait_until("the owner's write settled", || s.pending_view().in_flight == 0 && s.write_tx.gate().pending() == 0);
+    }
+
+    /// Ghost FIX1 M1 (head ruling on the first review, 7c598592973bb6ed; codex major M1): retirement rests on the recorder's
+    /// own evidence - the human Return kept at this input generation. An unsubmitted draft (no Return) is never retired, even
+    /// for the pinned session at the current generation with an idle writer; after the owner's Return the same call retires.
+    #[test]
+    fn ghost_fix1_m1_retirement_needs_the_kept_human_return() {
+        let f = fx("g5-fix1-m1");
+        let seat = seat(&f, "claude");
+        let s = &seat.s;
+        let session = s.agent_session_id.lock().unwrap().clone().expect("premise: pinned session");
+        owner(&f, s, "draft");
+        settled(s);
+        assert_eq!(counts(s), (5, 5));
+        assert!(s.human_return.lock().unwrap().is_none(), "premise: no Return, nothing kept");
+        let gen = s.input_gen.load(Ordering::Acquire);
+        assert!(
+            !crate::governance::retire_human_input_by_turn(&f.daemon, s, &session, gen, "transcript"),
+            "an unsubmitted draft was retired without a kept human Return"
+        );
+        assert_eq!(counts(s), (5, 5), "the unsubmitted draft lost its protection");
+        owner(&f, s, "\r");
+        settled(s);
+        let kept = s.human_return.lock().unwrap().expect("the owner's Return is kept").0;
+        assert_eq!(kept, s.input_gen.load(Ordering::Acquire), "premise: the kept Return is of this generation");
+        assert!(crate::governance::retire_human_input_by_turn(&f.daemon, s, &session, kept, "transcript"));
+        assert_eq!(counts(s), (0, 0));
+        assert!(s.human_return.lock().unwrap().is_none(), "the retired Return record is cleared");
+    }
+
+    /// The measured Claude suggestion frame (cursor drawn reverse on the first cell, the rest dim) right after the marker, the
+    /// input before the cursor empty and the cursor at the input's start.
+    fn paint_suggestion(seat: &Seat) {
+        crate::governance::h_paint(
+            &seat.s,
+            &format!("● 작업 로그 한 줄\n{RULE}\n❯ \x1b[7mc\x1b[27m\x1b[2marry on please\x1b[22m\x1b[3;3H"),
+        );
+        *seat.s.last_human_input.lock().unwrap() = None; // the typing guard is not what this measures
+    }
+
+    /// Ghost FIX1 M3 (head ruling on the first review, 7c598592973bb6ed; codex major M3): the owner's Return is kept only
+    /// where the D1 composer verdict governs the seat - there the stale reset reads a rendered suggestion as an empty composer
+    /// and releases a kept Return. On one frame (nothing before the cursor, a dim suggestion after it, no turn signal):
+    /// - without D1 (the Windows platform half, set on the seat), the Return keeps today's reset and the actual non-D1 ready
+    ///   gate delivers. With the Return kept there, the non-D1 stale reset (both sides of the cursor blank) never armed and
+    ///   the queue had no exit without the owner (the major);
+    /// - with D1, the Return is kept and the D1 stale reset releases it on the same frame.
+    /// Control: a real typed draft without Return on the seat without D1 keeps the queue held past the stale window.
+    #[test]
+    fn ghost_fix1_m3_a_kept_return_needs_the_d1_composer_verdict() {
+        for d1 in [false, true] {
+            let f = fx(&format!("g5-fix1-m3-{d1}"));
+            let _quiet = crate::governance::ReapEnvGuard::set(&[("CYS_QUEUE_QUIET_SECS", "0")]);
+            let seat = seat(&f, "claude");
+            let s = &seat.s;
+            s.d1_platform.store(d1, Ordering::Relaxed);
+            assert_eq!(crate::governance::d1_governs(s), d1, "premise: the seat's D1 half");
+            owner(&f, s, "draft");
+            owner(&f, s, "\r");
+            settled(s);
+            let after_return = (counts(s), s.human_return.lock().unwrap().is_some());
+            let item = format!("[Q] fix1 m3 d1={d1}");
+            enqueue(&f, s, &item);
+            paint_suggestion(&seat);
+            deliver(&f, s, &item, &seat.rx);
+            assert!(std::fs::read(&seat.rx).unwrap().starts_with(b"draft\r"), "d1={d1}: the owner's bytes were erased");
+            let reset = named(&f, s, "queue.input_pending_reset");
+            if d1 {
+                assert_eq!(after_return, ((6, 6), true), "D1: the owner's Return is kept until a turn or the D1 stale reset");
+                assert_eq!(reset.len(), 1, "D1: released by something other than the D1 stale reset: {reset:?}");
+            } else {
+                assert_eq!(after_return, ((0, 0), false), "no D1: the owner's Return keeps today's reset (C-GHOST-1)");
+                assert!(reset.is_empty(), "no D1: the queue needed a reset - the Return was not reset: {reset:?}");
+            }
+        }
+
+        // Control: a real draft (typed, no Return) shown after the cursor on the seat without D1 keeps the queue held.
+        let f = fx("g5-fix1-m3-draft");
+        let _quiet = crate::governance::ReapEnvGuard::set(&[("CYS_QUEUE_QUIET_SECS", "0")]);
+        let seat = seat(&f, "claude");
+        let s = &seat.s;
+        s.d1_platform.store(false, Ordering::Relaxed);
+        owner(&f, s, "draft");
+        settled(s);
+        enqueue(&f, s, "[Q] fix1 m3 held");
+        let until = std::time::Instant::now() + Duration::from_millis(2500);
+        while std::time::Instant::now() < until {
+            crate::governance::h_paint(s, &format!("● 작업 로그 한 줄\n{RULE}\n❯ draft\x1b[3;3H"));
+            *s.last_human_input.lock().unwrap() = None;
+            crate::governance::h_queue_tick(&f.daemon);
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(queue_len(s), 1, "no D1: the queue typed onto a real draft");
+        assert_eq!(counts(s), (5, 5), "no D1: the real draft lost its protection");
+        assert!(named(&f, s, "queue.input_pending_reset").is_empty(), "no D1: a real draft was reset");
+        assert_eq!(d9_received(&seat.rx, 5), b"draft", "no D1: only the owner's bytes reached the pane");
+    }
+
+    /// macOS only: the measured Codex surface (and so its frame proof) is measured there (`measured_codex_surface`).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn ghost_g5_pair_codex_no_signal_stale_reset_releases() {
+        no_signal_stale_reset_releases("codex");
+    }
+
+    /// Control for the Codex frame proof: the owner's Return is kept and no turn signal comes, but real typed text sits in
+    /// the boxed Codex composer - a draft, and a draft spelled like the placeholder (undimmed, cursor after it). Past the
+    /// stale reset's persistence window the queue stays held, nothing is reset, and only the owner's bytes reached the pane.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn ghost_g5_pair_codex_typed_text_in_the_composer_keeps_the_queue_held() {
+        let f = fx("g5-held-codex");
+        let _quiet = crate::governance::ReapEnvGuard::set(&[("CYS_QUEUE_QUIET_SECS", "0")]);
+        let seat = seat(&f, "codex");
+        let s = &seat.s;
+        owner(&f, s, "draft");
+        owner(&f, s, "\r");
+        assert_eq!(counts(s), (6, 6));
+        enqueue(&f, s, "[Q] g5 codex held");
+        for shown in ["draft", "Ask Codex to do anything"] {
+            let until = std::time::Instant::now() + Duration::from_millis(2500);
+            while std::time::Instant::now() < until {
+                paint(&seat, shown);
+                crate::governance::h_queue_tick(&f.daemon);
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            assert_eq!(queue_len(s), 1, "codex: the queue typed onto the owner's text {shown:?}");
+            assert_eq!(counts(s), (6, 6), "codex: the count was reset under the owner's text {shown:?}");
+        }
+        assert!(named(&f, s, "queue.input_pending_reset").is_empty());
+        assert_eq!(d9_received(&seat.rx, 6), b"draft\r", "codex: only the owner's bytes reached the pane");
+    }
+
+    /// 0156-KEPTRETURN: Codex holds focus reports on (`ESC[?1004h`), the owner writes, presses Enter and looks elsewhere: the
+    /// terminal sends `reports` behind the kept Return. They type nothing.
+    #[cfg(target_os = "macos")]
+    fn codex_return_then_reports(name: &str, reports: &[&str]) -> (Fx, Seat) {
+        let f = fx(name);
+        let seat = seat(&f, "codex");
+        crate::state::test_pane_printed(&seat.s, b"\x1b[?1004h");
+        owner(&f, &seat.s, "draft");
+        owner(&f, &seat.s, "\r");
+        for report in reports {
+            owner(&f, &seat.s, report);
+        }
+        settled(&seat.s);
+        assert_eq!(counts(&seat.s), (6, 6), "premise: {reports:?} type nothing");
+        (f, seat)
+    }
+
+    #[cfg(target_os = "macos")]
+    const FOCUS_REPORTS: [&[&str]; 3] = [&["\x1b[O"], &["\x1b[O", "\x1b[I"], &["\x1b[O", "\x1b[I", "\x1b[O"]];
+
+    /// 0156-KEPTRETURN: a focus report behind the owner's Return does not end the Return: the consumed turn still retires the
+    /// line and the queue delivers. Before, every message to the seat was held for good.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn ghost_g5_kept_return_codex_focus_reports_then_the_turn_delivers() {
+        for (k, reports) in FOCUS_REPORTS.into_iter().enumerate() {
+            let (f, seat) = codex_return_then_reports(&format!("g5-focus-turn-{k}"), reports);
+            let _quiet = crate::governance::ReapEnvGuard::set(&[("CYS_QUEUE_QUIET_SECS", "0")]);
+            let s = &seat.s;
+            let item = format!("[Q] kept return {k} by the turn");
+            enqueue(&f, s, &item);
+            append_user_turn(&seat, -60.0);
+            collect(&f, &seat);
+            assert_eq!(counts(s), (6, 6), "{reports:?}: a turn older than the Return retired the draft");
+            append_user_turn(&seat, 0.0);
+            collect(&f, &seat);
+            assert_eq!(counts(s), (0, 0), "{reports:?} behind the Return: the consumed turn no longer retires the line");
+            paint(&seat, "");
+            deliver(&f, s, &item, &seat.rx);
+        }
+    }
+
+    /// 0156-KEPTRETURN: the same without a turn signal: the measured empty Codex composer releases the line.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn ghost_g5_kept_return_codex_focus_reports_then_the_empty_frame_delivers() {
+        for (k, reports) in FOCUS_REPORTS.into_iter().enumerate() {
+            let (f, seat) = codex_return_then_reports(&format!("g5-focus-frame-{k}"), reports);
+            let _quiet = crate::governance::ReapEnvGuard::set(&[("CYS_QUEUE_QUIET_SECS", "0")]);
+            let s = &seat.s;
+            let item = format!("[Q] kept return {k} by the frame");
+            enqueue(&f, s, &item);
+            paint(&seat, "");
+            deliver(&f, s, &item, &seat.rx);
+            assert!(named(&f, s, "surface.pending_input_retired").is_empty(), "{reports:?}: premise: no turn was seen");
+            assert_eq!(named(&f, s, "queue.input_pending_reset").len(), 1, "{reports:?}: released by something else");
+        }
+    }
+
+    /// 0156-KEPTRETURN control: what the owner typed stays his. No Return at all, a letter on either side of the report, and a
+    /// report nobody asked for (it counts as typing): neither the turn nor the empty frame releases the line, past the stale
+    /// reset's persistence window.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn ghost_g5_kept_return_codex_typed_text_around_a_focus_report_stays_held() {
+        let cases: [(&str, bool, &[&str], u64); 4] = [
+            ("no Return", true, &["draft", "\x1b[O"], 5),
+            ("a letter after the report", true, &["draft", "\r", "\x1b[O", "x"], 7),
+            ("a letter before the report", true, &["draft", "\r", "x", "\x1b[O"], 7),
+            ("focus reports are off", false, &["draft", "\r", "\x1b[O"], 9),
+        ];
+        for (k, (case, focus, keys, count)) in cases.into_iter().enumerate() {
+            let f = fx(&format!("g5-focus-held-{k}"));
+            let _quiet = crate::governance::ReapEnvGuard::set(&[("CYS_QUEUE_QUIET_SECS", "0")]);
+            let seat = seat(&f, "codex");
+            let s = &seat.s;
+            if focus {
+                crate::state::test_pane_printed(s, b"\x1b[?1004h");
+            }
+            for key in keys {
+                owner(&f, s, key);
+            }
+            settled(s);
+            assert_eq!(counts(s), (count, count), "{case}: premise");
+            let item = format!("[Q] kept return held {k}");
+            enqueue(&f, s, &item);
+            append_user_turn(&seat, 0.0);
+            collect(&f, &seat);
+            paint(&seat, "");
+            let until = std::time::Instant::now() + Duration::from_millis(2500);
+            while std::time::Instant::now() < until {
+                crate::governance::h_queue_tick(&f.daemon);
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            assert_eq!(queue_len(s), 1, "{case}: the queue typed onto the owner's text");
+            assert_eq!(counts(s), (count, count), "{case}: the owner's text lost its protection");
+            assert!(named(&f, s, "surface.pending_input_retired").is_empty(), "{case}: retired by the turn");
+            assert!(named(&f, s, "queue.input_pending_reset").is_empty(), "{case}: reset by the frame");
+            // The rig itself would have released it: the owner's Enter on the same frame does.
+            owner(&f, s, "\r");
+            settled(s);
+            paint(&seat, "");
+            deliver(&f, s, &item, &seat.rx);
+        }
+    }
+
+    #[test]
+    fn ghost_g5_pair_other_no_signal_stale_reset_releases() {
+        no_signal_stale_reset_releases("gemini");
     }
 }

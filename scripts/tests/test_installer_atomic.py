@@ -324,7 +324,7 @@ class PythonRunnableCheck(unittest.TestCase):
         import re
         with open(CORE, encoding="utf-8") as f:
             src = f.read()
-        i_sign = src.index('/usr/bin/codesign --verify --strict "$SRC"')
+        i_sign = src.index('/usr/bin/codesign --verify --deep --strict "$SRC"')
         i_teamid = src.index('[ "$SRC_TEAM" = "$EXPECTED_TEAM_ID" ]')
         i_spctl = src.index('/usr/sbin/spctl --assess --type execute "$SRC"')
         i_block = src.index("# >>> T11-PY-RUNNABLE")

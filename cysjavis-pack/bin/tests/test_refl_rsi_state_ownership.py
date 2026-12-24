@@ -400,6 +400,40 @@ try:
     check("8i 그 진행이 실제로 기록됐다",
           len(read_json(sp8)["rounds"]["T8"].get("progress") or []) == 1,
           json.dumps(read_json(sp8)["rounds"]["T8"])[:200])
+
+    # ── ⑨ 채택(5단계 keep)은 사람의 승인 뒤에만 — 저장(4단계)과 같은 규칙. 폐기 권고는 승인이 필요 없다 ─────────
+    import contextlib
+    import io
+    import javis_learn as L              # noqa: E402
+    os.environ["CYS_ROUND_DIR"] = os.path.join(_ROOT, "adopt")
+    pat = os.path.join(_ROOT, "pattern.json")
+    write_json(pat, {"domain": "adopt-test", "action": "a"})
+    real = {k: getattr(L, k) for k in ("_load_state", "_save_state", "_push_checkpoint", "_append_ledger", "_enforce_gate", "_run")}
+    saved9 = []
+    L._save_state = lambda s: saved9.append(json.loads(json.dumps(s)))
+    L._push_checkpoint = L._append_ledger = lambda *a, **k: None
+    L._enforce_gate = lambda *a, **k: (True, "")      # 봉쇄 관문은 통과했다고 둔다: 승인만 잰다
+    L._run = lambda *a, **k: (0, "dry-run", "")
+    try:
+        for tag, verdict, approved, want_rc, want_saved in (
+                ("9a 승인 없는 채택은 거부되고 아무것도 적히지 않는다", "improved", False, 2, 0),
+                ("9b 승인된 채택은 된다", "improved", True, 0, 1),
+                ("9c 폐기 권고는 승인 없이 된다", "regressed", False, 0, 1)):
+            del saved9[:]
+            L._load_state = lambda v=verdict: {"rounds": {"A1": {"round": "A1", "verdict": v}}}
+            so, se = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(so), contextlib.redirect_stderr(se):
+                rc9 = L.cmd_harness(argparse.Namespace(round="A1", pattern=pat, evolve=None, refs=None, state="provisional",
+                                                       fallback=False, gate_input=None, json=True, approved=approved))
+            check(tag, rc9 == want_rc and len(saved9) == want_saved, "rc=%r saved=%d %s" % (rc9, len(saved9), se.getvalue()[-200:]))
+            if want_rc:
+                check("9a2 거부는 다음에 할 일을 말한다", "--approved" in se.getvalue(), se.getvalue()[-200:])
+    finally:
+        for k, v in real.items():
+            setattr(L, k, v)
+    r9 = __import__("subprocess").run([sys.executable, "-I", "-B", os.path.join(BIN, "javis_learn.py"), "harness", "--help"],
+                                      capture_output=True, text=True, encoding="utf-8", env=dict(os.environ, PYTHONIOENCODING="utf-8"), timeout=60)
+    check("9d 명령이 --approved 를 받는다", "--approved" in r9.stdout, r9.stdout[-200:] + r9.stderr[-200:])
 finally:
     shutil.rmtree(_ROOT, ignore_errors=True)
 

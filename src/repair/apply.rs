@@ -1728,7 +1728,14 @@ pub type HookStepFn<'a> =
 /// department's own repair; any other repair is carried there by that department's daemon, and a
 /// department whose file differs keeps its bytes and shows the repair 충돌.
 pub fn reach_of_other_departments(class: Classification, id: &str) -> String {
-    if is_approval_class(class) {
+    reach_of_other_departments_on(class, id, super::platform::on_windows())
+}
+
+/// A5795: [`reach_of_other_departments`] per OS form (`windows` = what a Windows user can do today).
+pub fn reach_of_other_departments_on(class: Classification, id: &str, windows: bool) -> String {
+    if is_approval_class(class) && windows {
+        format!("기동 필수·보호장치 관련 수리는 다른 부서에 저절로 전해지지 않습니다 — 다른 부서에서는 그 부서 자신의 수리(cys repair begin … --resolves {id})로 준비해 두 리뷰어의 서명까지 받을 수 있습니다 — {}", super::platform::WINDOWS_REPAIR_TRUTH_KO)
+    } else if is_approval_class(class) {
         format!("기동 필수·보호장치 관련 수리는 다른 부서에 저절로 전해지지 않습니다 — 다른 부서에는 그 부서 자신의 수리(cys repair begin … --resolves {id})와 두 리뷰어의 서명, 그 부서에서의 주인 최종 승인으로만 들어갑니다")
     } else {
         "이 수리는 각 부서의 데몬이 그 부서에 전파합니다 — 파일이 다른 부서는 제 바이트를 그대로 두고 그 수리를 충돌로 보입니다".to_string()
@@ -2348,15 +2355,31 @@ pub fn revert_in(
             bound,
         });
     }
+    restore_planned(env, &rec, plan, has_hooks, &by_label, wal::new_op_id(env.now, "revert"), hooks, locked)
+}
+
+/// The restoring part of a revert, from its durable intent on: every error here comes after the
+/// revert began (row 9b: a started operation, read back by its receipt).
+#[allow(clippy::too_many_arguments)]
+fn restore_planned(
+    env: &OpEnv<'_>,
+    rec: &RepairRecord,
+    plan: Vec<OpSpec>,
+    has_hooks: bool,
+    by_label: &str,
+    op_tag: String,
+    hooks: &HookStepFn<'_>,
+    locked: &RepairLock<'_>,
+) -> Result<RevertReport, RepairError> {
+    let id = &rec.id;
     // every target's binding equals the generation now (checked above): the intent records it
     let bound = Bound::now(env.pack);
     // DR7: the repair-level intent is durable BEFORE the first restoring exchange
-    let op_tag = wal::new_op_id(env.now, "revert");
     let mut ri = RevertIntent {
         schema: super::REPAIR_SCHEMA,
         repair: id.clone(),
         lane_key: env.lane.clone(),
-        op_tag: op_tag.clone(),
+        op_tag,
         state: "reverting".into(),
         targets: plan
             .iter()
@@ -2364,7 +2387,7 @@ pub fn revert_in(
             .collect(),
         has_hooks,
         pack_generation: bound.known(),
-        by: by_label.clone(),
+        by: by_label.to_owned(),
         created_at: env.now,
         updated_at: env.now,
     };
@@ -2374,7 +2397,7 @@ pub fn revert_in(
         let r = run_op(env, spec)?;
         files.push((spec.rel.clone(), r.outcome));
     }
-    let report = finish_revert(env, &rec, plan.len(), files, has_hooks, hooks, &by_label, locked)?;
+    let report = finish_revert(env, rec, plan.len(), files, has_hooks, hooks, by_label, locked)?;
     ri.state = match &report.outcome {
         ApplyOutcome::Applied => "reverted",
         ApplyOutcome::Superseded(_) => "superseded",
@@ -2384,6 +2407,313 @@ pub fn revert_in(
     ri.updated_at = env.now;
     write_revert_intent(env.root, &ri)?;
     Ok(report)
+}
+
+/// Row 9b — what one bound revert in this lane would do, as measured. A preview names what was
+/// measured, never where to write: on confirmation the daemon measures again under both locks
+/// and builds every operation itself.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RevertPreview {
+    pub repair: String,
+    pub lane: String,
+    pub incarnation: String,
+    pub revision: String,
+    pub symptom: String,
+    pub targets: Vec<String>,
+    pub hooks: Vec<String>,
+    pub deposit_first: bool,
+}
+
+fn changed_revert() -> RepairError {
+    RepairError::Precondition("최근 수리 또는 적용 상태가 바뀌었거나 확인할 수 없습니다. 다시 확인하세요.".into())
+}
+
+/// Row 9b — the preview of the repair most recently applied in this lane (the predicate and the
+/// order of `revertible_here`, as the CLI's `latest`), or `None` when nothing is revertible.
+/// Every condition under which [`revert_held`] would take another path than restoring the
+/// recorded pre-image (a pending revert, a conflict, a moved generation, a missing pre-image) is a
+/// refusal here, so a bound revert changes nothing unless it restores. Reads only.
+fn checked_revert(env: &OpEnv<'_>, incarnation: &str, registrar: &RegistrarFn<'_>) -> Result<Option<(RevertPreview, BoundPlan)>, RepairError> {
+    let mut best: Option<(f64, RepairRecord, ledger::LaneRecord)> = None;
+    let mut tied = false;
+    for id in ledger::list_ids_checked_in(env.root)? {
+        let Some(row) = ledger::read_lane_in(env.root, &id, env.lane)? else {
+            continue;
+        };
+        let rec = ledger::read_record_in(env.root, &id)?.ok_or_else(changed_revert)?;
+        if rec.id != id || row.repair != id || row.lane != *env.lane {
+            return Err(changed_revert());
+        }
+        if !revertible_here(&rec, &row, env.lane) {
+            continue;
+        }
+        let at = row.probation.as_ref().map(|p| p.applied_at).unwrap_or(row.updated_at);
+        if !at.is_finite() {
+            return Err(changed_revert());
+        }
+        match &best {
+            Some((t, ..)) if *t == at => tied = true,
+            Some((t, ..)) if *t > at => {}
+            _ => {
+                best = Some((at, rec, row));
+                tied = false;
+            }
+        }
+    }
+    let Some((_, rec, row)) = best else {
+        return Ok(None);
+    };
+    if tied || incarnation.is_empty() {
+        return Err(changed_revert());
+    }
+    let id = &rec.id;
+    let deposit_first = env.form == ApplyForm::DepositFirst;
+    if deposit_first && is_approval_class(rec.classification) {
+        return Err(RepairError::PlatformPending(
+            "윈도우에서는 기동 필수·보호장치 관련 수리를 되돌리지 않습니다(먼저 넣는 꼴은 기동 필수가 아닌 파일만)",
+        ));
+    }
+    // DR7: an interrupted revert would be completed, an interrupted apply is not this preview's
+    let pending = read_revert_intent_checked_in(env.root, id, env.lane).map_err(RepairError::Corrupt)?;
+    let applying = read_intent_checked_in(env.root, id, env.lane).map_err(RepairError::Corrupt)?;
+    if pending.is_some_and(|r| r.state == "reverting") || applying.is_some_and(|a| a.state == "applying") {
+        return Err(changed_revert());
+    }
+    let mut named = Vec::new();
+    for f in ledger::hook_lines(&rec) {
+        let ledger::ChangeKind::HookUnregister { event, script } = &f.kind else {
+            return Err(changed_revert());
+        };
+        named.push((event.clone(), script.clone()));
+    }
+    // M1: the registrar's whole write plan, measured (none without a hook line). FIX2: this slow
+    // call runs FIRST; the generation, every file target and its parents are sampled after it, so
+    // nothing slow lies between the final sampling and the intent.
+    let plan = if named.is_empty() { None } else { Some(hook_plan(env.pack, &named, registrar, false)?) };
+    let current = Bound::now(env.pack).known().ok_or_else(changed_revert)?;
+    let row_bound = row.probation.as_ref().map(Bound::from_row).unwrap_or(Bound::Unknown);
+    let mut targets = Vec::new();
+    let mut measured = Vec::new();
+    let mut specs = Vec::new();
+    for (rel, canon) in &row.applied {
+        let expected = parse_canon(canon).ok_or_else(changed_revert)?;
+        let (pre, holder, slot) = pre_image_slot_for(env.root, &rec, env.lane, rel).map_err(|_| changed_revert())?;
+        let bound = put_back_bound(slot.as_deref(), &row_bound);
+        if bound.known().as_ref() != Some(&current)
+            || !TargetState::observe(&env.pack.join(rel)).map_err(|_| changed_revert())?.is(&expected)
+        {
+            return Err(changed_revert());
+        }
+        let spec = OpSpec {
+            id: id.clone(),
+            rel: rel.clone(),
+            kind: "revert".into(),
+            expected: Recorded::applied_in(&row, rel).map_err(|_| changed_revert())?,
+            incoming: pre.clone(),
+            source: Source::of_slot(holder),
+            bound,
+        };
+        // M2: the engine's own refusals of `run_op` (a linked or junctioned parent, another
+        // filesystem, a slot of another generation) are asked BEFORE any intent exists
+        super::types::parent_chain_link(env.pack, rel).map_err(|_| changed_revert())?;
+        let parent = env.pack.join(rel).parent().map(Path::to_path_buf).ok_or_else(changed_revert)?;
+        let vault_dir = vault::vault_dir_in(env.root, id);
+        if (parent.exists() && vault_dir.exists() && !matches!(same_filesystem(&vault_dir, &parent), Ok(true)))
+            || !Binding::of_spec(&spec).holds_now(env.pack)
+        {
+            return Err(changed_revert());
+        }
+        targets.push(rel.clone());
+        measured.push((rel.clone(), canon.clone(), pre.canon()));
+        specs.push(spec);
+    }
+    // An unfinished operation of this repair here is a pending recovery: refused.
+    if wal::list_checked_in(env.root, id).map_err(RepairError::Corrupt)?.iter().any(|o| o.lane_key == *env.lane && !o.finished) {
+        return Err(changed_revert());
+    }
+    let evidence = json_evidence(&("revert-v2", &rec, &row, &current, &measured, &plan, incarnation, deposit_first))?;
+    let preview = RevertPreview {
+        repair: id.as_str().to_owned(),
+        lane: env.lane.0.clone(),
+        incarnation: incarnation.to_owned(),
+        revision: crate::pack::sha256_hex(&evidence),
+        symptom: rec.symptom.clone(),
+        targets,
+        hooks: named.iter().map(|(e, s)| format!("{e}:{s}")).collect(),
+        deposit_first,
+    };
+    Ok(Some((preview, BoundPlan { rec, specs, hooks: plan })))
+}
+
+/// Row 9b — what a confirmed bound revert runs: the file operations checked with its preview and
+/// the hook write plan measured with it.
+struct BoundPlan {
+    rec: RepairRecord,
+    specs: Vec<OpSpec>,
+    hooks: Option<HookPlan>,
+}
+
+/// Row 9b M1 — the registrar's write plan, from its dry run: every hook it reports with every
+/// target and state (this repair's own hooks without their desired state, which their tombstones
+/// set), and the bytes of every reported settings file.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+struct HookPlan {
+    named: Vec<(String, String)>,
+    rows: Vec<(String, String, String, Vec<(PathBuf, String)>)>,
+    bytes: Vec<(PathBuf, Option<String>)>,
+}
+
+impl HookPlan {
+    fn is_named(&self, event: &str, script: &str) -> bool {
+        self.named.iter().any(|(e, s)| e == event && s == script)
+    }
+
+    /// The (hook, target) pairs the re-registration writes: this repair's hooks on every target
+    /// the registrar does not refuse and that is not registered yet.
+    fn writes(&self) -> Vec<(&str, &str, &Path)> {
+        self.rows
+            .iter()
+            .filter(|(e, s, ..)| self.is_named(e, s))
+            .flat_map(|(e, s, _, ts)| ts.iter().map(move |(p, st)| (e.as_str(), s.as_str(), p.as_path(), st)))
+            .filter(|(.., st)| !st.starts_with("refused") && *st != "registered")
+            .map(|(e, s, p, _)| (e, s, p))
+            .collect()
+    }
+}
+
+/// Row 9b M1 — measures the registrar's plan. Refused (nothing written) when its dry run is not a
+/// measurement, when any other hook is out of its desired state (the registrar would write it
+/// too), or — `restoring`, after this repair's tombstones are gone — when this repair's hooks are
+/// not to be registered.
+fn hook_plan(pack: &Path, named: &[(String, String)], registrar: &RegistrarFn<'_>, restoring: bool) -> Result<HookPlan, RepairError> {
+    let report = registrar(pack, true).and_then(|s| dry_run_measurement(&s, named)).map_err(|_| changed_revert())?;
+    let mut plan = HookPlan { named: named.to_vec(), rows: Vec::new(), bytes: Vec::new() };
+    for h in report.hooks {
+        let mine = plan.is_named(&h.event, &h.script);
+        let settled = |st: &String| st.starts_with("refused") || !matches!(h.desired.as_str(), "registered" | "unregistered") || *st == h.desired;
+        if (mine && restoring && h.desired != "registered") || (!mine && !h.targets.iter().all(|(_, st)| settled(st))) {
+            return Err(changed_revert());
+        }
+        plan.bytes.extend(h.targets.iter().map(|(p, _)| (p.clone(), None)));
+        plan.rows.push((h.event, h.script, if mine { String::new() } else { h.desired }, h.targets));
+    }
+    plan.bytes.sort();
+    plan.bytes.dedup();
+    for (path, state) in &mut plan.bytes {
+        *state = match super::durable::read_record_bytes(path) {
+            super::durable::RecordRead::Bytes(b) => Some(crate::pack::sha256_hex(&b)),
+            super::durable::RecordRead::NotFound => None,
+            super::durable::RecordRead::Unreadable(_) => return Err(changed_revert()),
+        };
+    }
+    Ok(plan)
+}
+
+/// Row 9b M1 — the registrar for a confirmed plan. Its writing run starts only when the plan
+/// measured now (this repair's tombstones removed) is the confirmed one; after it, every planned
+/// target must be registered, each of this repair's hooks registered somewhere, every other target
+/// in its measured state and every settings file the plan does not write byte-for-byte unchanged.
+/// Otherwise an `Err`: the hook step ends declined and the revert incomplete.
+fn planned_registrar<'a>(plan: &'a HookPlan, registrar: &'a RegistrarFn<'a>) -> impl Fn(&Path, bool) -> Result<String, RepairError> + 'a {
+    move |pack: &Path, dry: bool| {
+        if dry {
+            return registrar(pack, true);
+        }
+        let unconfirmed = || RepairError::CheckFailed("훅 등록 계획이 확인한 것과 달라 훅을 쓰지 않았습니다(되돌리기 미완료)".into());
+        if hook_plan(pack, &plan.named, registrar, true).map_err(|_| unconfirmed())? != *plan {
+            return Err(unconfirmed());
+        }
+        let out = registrar(pack, false)?;
+        let after = parse_reconcile(&out)?;
+        let writes = plan.writes();
+        let unverified = || RepairError::CheckFailed("확인한 훅 등록을 확인할 수 없습니다(되돌리기 미완료)".into());
+        for (event, script, _, targets) in &plan.rows {
+            let row = after.hooks.iter().find(|h| h.event == *event && h.script == *script).ok_or_else(unverified)?;
+            if row.targets.len() != targets.len() || row.targets.iter().zip(targets).any(|((a, _), (b, _))| a != b) {
+                return Err(unverified());
+            }
+            for ((path, was), (_, now)) in targets.iter().zip(&row.targets) {
+                let planned = writes.iter().any(|(e, s, p)| *e == event.as_str() && *s == script.as_str() && *p == path.as_path());
+                if (planned && now != "registered") || (!planned && now != was) {
+                    return Err(unverified());
+                }
+            }
+            if plan.is_named(event, script) && !row.targets.iter().any(|(_, st)| st == "registered") {
+                return Err(unverified());
+            }
+        }
+        for (path, was) in &plan.bytes {
+            if writes.iter().all(|(.., p)| *p != path.as_path()) {
+                let now = match super::durable::read_record_bytes(path) {
+                    super::durable::RecordRead::Bytes(b) => Some(crate::pack::sha256_hex(&b)),
+                    super::durable::RecordRead::NotFound => None,
+                    super::durable::RecordRead::Unreadable(_) => return Err(unverified()),
+                };
+                if now != *was {
+                    return Err(unverified());
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn json_evidence(v: &impl serde::Serialize) -> Result<Vec<u8>, RepairError> {
+    serde_json::to_vec(v).map_err(|_| changed_revert())
+}
+
+/// Row 9b — the app's preview (`repair.list {"revert_preview": true}`). Reads only; with a hook
+/// line it runs the lane registrar's dry run.
+pub fn revert_preview_in(env: &OpEnv<'_>, incarnation: &str, registrar: &RegistrarFn<'_>) -> Result<Option<RevertPreview>, RepairError> {
+    Ok(checked_revert(env, incarnation, registrar)?.map(|(p, _)| p))
+}
+
+/// Row 9b M3 — how a bound revert that was not refused ended.
+#[derive(Debug)]
+pub enum BoundRevert {
+    /// Ran to its end: the measured report.
+    Done(RevertReport),
+    /// Failed after it began (its intent may be durable, files may have changed): what changed
+    /// is read back from the operation's receipt.
+    Started(RepairError),
+}
+
+/// Row 9b — the app's bound revert. The caller holds the pack apply lock; this takes the repair's
+/// guard, measures again and, only when the measurement equals `expected` exactly, runs the
+/// operations checked by that measurement and the hook plan measured with it. `Err` is a refusal
+/// and changes nothing: no recovery, closure, cancellation or hook runs.
+pub fn revert_bound_in(
+    env: &OpEnv<'_>,
+    incarnation: &str,
+    expected: &RevertPreview,
+    operation: &str,
+    registrar: &RegistrarFn<'_>,
+    locked: &RepairLock<'_>,
+) -> Result<BoundRevert, RepairError> {
+    if operation.len() != 32 || !operation.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err(changed_revert());
+    }
+    let id = RepairId::parse(&expected.repair).map_err(|_| changed_revert())?;
+    let Some(_guard) = super::guard::RepairGuard::try_take(env.root, &id) else {
+        return Err(RepairError::Locked(format!("{}: {}", id.as_str(), super::guard::BUSY)));
+    };
+    let Some((now, plan)) = checked_revert(env, incarnation, registrar)? else {
+        return Err(changed_revert());
+    };
+    if now != *expected {
+        return Err(changed_revert());
+    }
+    let planned = plan.hooks.as_ref().map(|h| planned_registrar(h, registrar));
+    let hooks = |id: &RepairId, lane: &LaneKey, step: HookStep| match &planned {
+        Some(r) => hook_lines_step_in(env.root, env.pack, id, lane, step, r, env.now),
+        None => Ok(ReconcileReport { hooks: Vec::new() }),
+    };
+    let has_hooks = plan.hooks.is_some();
+    Ok(match restore_planned(env, &plan.rec, plan.specs, has_hooks, "사람", format!("revert-{operation}"), &hooks, locked) {
+        Ok(report) => BoundRevert::Done(report),
+        Err(e) => BoundRevert::Started(e),
+    })
 }
 
 /// The end of a revert (also its DR7 recovery): FILE tombstones of restored targets only, the hook
@@ -2446,6 +2776,20 @@ fn finish_revert(
             note.push_str(" · ");
         }
         note.push_str(&format!("훅 재등록 실패: {e}"));
+    }
+    // R7: a rule text that stands again as before the repair is in force again for the seats
+    let rules: Vec<&str> = files
+        .iter()
+        .filter(|(rel, o)| *o == ApplyOutcome::Applied && crate::living_rules::is_rule(rel))
+        .map(|(rel, _)| rel.as_str())
+        .collect();
+    if !rules.is_empty() {
+        if let Err(why) = crate::living_rules::own::take_back(env.pack, &rules, id.as_str()) {
+            if !note.is_empty() {
+                note.push_str(" · ");
+            }
+            note.push_str(&format!("되돌린 규칙이 아직 창들에 전달되지 않았습니다: {why}"));
+        }
     }
     let lane = env.lane.clone();
     let now = env.now;
@@ -4329,7 +4673,7 @@ pub fn run_bounded_exit(
         }
     }
     let timed_out = status.is_none();
-    let group_alive = leads && group_has_members(pid);
+    let group_alive = leads && group_has_members(pid, start + run_until);
     if status.is_none() || !pipe.eof || !errp.eof || group_alive || !problems.is_empty() {
         if leads {
             match kill_group_of(pid) {
@@ -4580,20 +4924,33 @@ impl OutPipe {
     }
 }
 
-/// Whether the process group `pgid` still has a member (unix; `false` elsewhere).
-fn group_has_members(pgid: u32) -> bool {
+/// Whether the process group `pgid` still has a member (unix; `false` elsewhere). macOS answers EPERM, not ESRCH, while only ended
+/// members are left that nobody has collected yet: then the group is asked again until it is gone. At `until` EPERM counts as a member.
+fn group_has_members(pgid: u32, until: std::time::Instant) -> bool {
     #[cfg(unix)]
     {
         let Ok(p) = i32::try_from(pgid) else {
             return false;
         };
-        // SAFETY: signal 0 only probes the group.
-        let rc = unsafe { libc::killpg(p, 0) };
-        rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        loop {
+            // SAFETY: signal 0 only probes the group.
+            let rc = unsafe { libc::killpg(p, 0) };
+            let refused = rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+            #[cfg(test)]
+            {
+                if let Some(then) = ON_GROUP_EPERM.with(|c| if refused { c.borrow_mut().take() } else { None }) {
+                    then();
+                }
+            }
+            if !refused || std::time::Instant::now() >= until {
+                return rc == 0 || refused;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
     #[cfg(not(unix))]
     {
-        let _ = pgid;
+        let _ = (pgid, until);
         false
     }
 }
@@ -4602,6 +4959,9 @@ fn group_has_members(pgid: u32) -> bool {
 thread_local! {
     /// Test-only (DR3): the next group kills fail with this errno (0 = off).
     pub(crate) static FAIL_GROUP_KILL: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+    /// Test-only: done once, right after a group has answered EPERM.
+    #[cfg(unix)]
+    pub(crate) static ON_GROUP_EPERM: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Whether `pid` leads its own process group (never the daemon's own group).

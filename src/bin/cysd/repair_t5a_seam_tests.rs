@@ -214,11 +214,21 @@ fn full_fold_variants_of_a_row_are_refused_naming_the_row() {
     }
 }
 
-/// Restores the process's working directory when dropped (the cysd suite runs one test at a time).
-struct CwdGuard(PathBuf);
+/// For a test that changes the process's working directory: one at a time, and it is put back when dropped. The only two of cysd are here.
+struct CwdGuard {
+    back: PathBuf,
+    _one: std::sync::MutexGuard<'static, ()>,
+}
+impl CwdGuard {
+    fn new() -> Self {
+        static CWD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _one = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        CwdGuard { back: std::env::current_dir().unwrap(), _one }
+    }
+}
 impl Drop for CwdGuard {
     fn drop(&mut self) {
-        let _ = std::env::set_current_dir(&self.0);
+        let _ = std::env::set_current_dir(&self.back);
     }
 }
 
@@ -236,9 +246,17 @@ fn scratch(tag: &str) -> PathBuf {
 /// after start, a general target still classifies General and a listed one stays listed.
 #[test]
 fn a_removed_working_directory_does_not_change_the_classification() {
-    let _back = CwdGuard(std::env::current_dir().unwrap());
+    let _back = CwdGuard::new();
     let gone = scratch("gone-cwd");
     std::env::set_current_dir(&gone).unwrap();
+    #[cfg(windows)]
+    {
+        // Windows pins the active CWD. Check the sharing violation, then
+        // leave it so we can remove it before exercising the classifier.
+        let err = std::fs::remove_dir(&gone).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(32), "{err}");
+        std::env::set_current_dir(gone.parent().unwrap()).unwrap();
+    }
     std::fs::remove_dir(&gone).unwrap();
     assert!(std::env::current_dir().is_err() || !gone.exists());
     let pack = pk();
@@ -260,7 +278,7 @@ fn a_removed_working_directory_does_not_change_the_classification() {
 /// row's basename stays General, the listed rels stay listed; a relative pack root is refused.
 #[test]
 fn a_working_directory_inside_a_pack_does_not_change_the_classification() {
-    let _back = CwdGuard(std::env::current_dir().unwrap());
+    let _back = CwdGuard::new();
     let pack = scratch("cwd-pack");
     std::fs::create_dir_all(pack.join("hooks")).unwrap();
     for f in ["guard.sh", "inject-context.sh"] {

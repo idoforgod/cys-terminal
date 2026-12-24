@@ -86,6 +86,7 @@ LEAF_FLOORS = {
     "LAUNCH_RESTORE_CAP_S": 20,        # restore 모드 캡
     "LAUNCH_TICK_MS": 2500,            # readiness 폴링 틱(벽시계 — 카운트 회계 금지)
     "LAUNCH_POST_MARKER_SETTLE_S": 2,  # marker 감지 후 TUI 입력 활성 여유
+    "LAUNCH_HOOKS_WAIT_S": 10,        # A6065: until Claude's start hooks have begun and ended
     "LAUNCH_ACK_WAIT_S": 8,            # B14 주입검증 ack 대기(짧게 — 미확인=상태화, 치명 아님)
     "LAUNCH_TRUST_SETTLE_S": 2,        # G35 폴더신뢰 Return 후 소멸 확인 여유
 
@@ -188,6 +189,7 @@ def launch_per_node_worst_s():
     """cys boot 가 한 role 에 지불하는 최악치 — readiness + 안착 + 주입 ack 검증 + RPC 여유."""
     return (launch_readiness_max_s()
             + _leaf("LAUNCH_POST_MARKER_SETTLE_S")
+            + _leaf("LAUNCH_HOOKS_WAIT_S")
             + _leaf("LAUNCH_ACK_WAIT_S")
             + _leaf("RPC_SLACK_S"))
 
@@ -198,7 +200,7 @@ def launch_per_node_worst_s():
 #   ≈ 184s 를 90s 에 SIGKILL · 뒤 4역할 유실 2/2회).
 #   ★항목별 Rust 앵커(한 항이라도 빠지면 과소계상 = 이 모듈이 없애려는 조기실패의 씨앗 — 계측 핀은
 #     tests/test_phoenix_r32_restore_budget.py ⑦ 이 cys.rs 소스와 대조한다):
-#     · 락 대기   : acquire_launch_lock 의 데드라인 = BUDGET_TICK_MS × 4 (역할마다 1회 · 좌석 내 경로도 1회)
+#     · 락 대기   : restore 의 launch_lock_within(RESTORE_LOCK_TICKS) = BUDGET_TICK_MS × 24 (역할마다 1회 · 좌석 내 경로도 1회)
 #     · readiness : budget_readiness_max(restore=true) = 캡 20s, 그리고 `while now < deadline { sleep(TICK) … }`
 #                   구조라 데드라인 직전에 들어간 마지막 틱이 **틱 1회만큼 넘친다**
 #     · 폴더신뢰  : Return 1발 뒤 BUDGET_TRUST_SETTLE_SECS (U-15 · 1발)
@@ -217,8 +219,9 @@ def _tick_s():
 
 
 def launch_lock_wait_max_s():
-    """acquire_launch_lock 유계 대기(cys.rs: `Instant::now() + from_millis(BUDGET_TICK_MS * 4)`)."""
-    return 4 * _tick_s()
+    """A restore's wait for another start's launch lock, both ways (A4578 S2 m0, HEAD 707): cys.rs
+    `launch_lock_within(RESTORE_LOCK_TICKS)`, RESTORE_LOCK_TICKS = 24 -> TICK x 24 = 60 s; still busy then = nothing started."""
+    return 24 * _tick_s()
 
 
 def restore_boot_once_worst_s():
@@ -226,6 +229,7 @@ def restore_boot_once_worst_s():
     return (launch_readiness_max_s(restore=True) + _tick_s()
             + _leaf("LAUNCH_TRUST_SETTLE_S")
             + _leaf("LAUNCH_POST_MARKER_SETTLE_S")
+            + _leaf("LAUNCH_HOOKS_WAIT_S")
             + _leaf("LAUNCH_ACK_WAIT_S") + _tick_s()
             + _leaf("RPC_SLACK_S"))
 
@@ -404,6 +408,7 @@ RUST_PARITY_CONSTS = {
     "BUDGET_RESTORE_CAP_SECS": ("LAUNCH_RESTORE_CAP_S", "cys", "u64"),
     "BUDGET_TICK_MS": ("LAUNCH_TICK_MS", "cys", "u64"),
     "BUDGET_POST_MARKER_SETTLE_SECS": ("LAUNCH_POST_MARKER_SETTLE_S", "cys", "u64"),
+    "BUDGET_HOOKS_WAIT_SECS": ("LAUNCH_HOOKS_WAIT_S", "cys", "u64"),
     "BUDGET_ACK_WAIT_SECS": ("LAUNCH_ACK_WAIT_S", "cys", "u64"),
     "BUDGET_TRUST_SETTLE_SECS": ("LAUNCH_TRUST_SETTLE_S", "cys", "u64"),
     "BUDGET_HEARTBEAT_INTERVAL_SECS": ("HEARTBEAT_INTERVAL_S", "cys", "u64"),

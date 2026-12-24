@@ -20,6 +20,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -36,6 +37,14 @@ import javis_preflight as pf  # noqa: E402
 import javis_dept_schedule as ds  # noqa: E402
 
 PASS, WARN, FAIL, FIXED = pf.PASS, pf.WARN, pf.FAIL, pf.FIXED
+PACK_RS = os.path.join(os.path.dirname(os.path.dirname(BIN)), "src", "pack.rs")
+
+
+def rust_guides():
+    """A5795: {key: the Mac words} of src/pack.rs `script_guide` — what `cys pack-ownership <rel> --guide <key>` says there."""
+    with open(PACK_RS, encoding="utf-8") as f:
+        src = f.read()
+    return {k: w for k, w in re.findall(r'^/// `([a-z-]+)`: [^\n]*\npub const GUIDE_\w+: &str = "([^"\\\n]*)";$', src, re.M)}
 
 
 class Rig(unittest.TestCase):
@@ -57,15 +66,17 @@ class Rig(unittest.TestCase):
             json.dump([{"rel": "hooks/session-start.sh", "lifeline": True},
                        {"rel": "hooks/role-bootstrap.sh", "lifeline": True}], f)
         self.set_tombs()
+        self.set_guides(rust_guides())
         stub = os.path.join(self.bin, "cys")
         with open(stub, "w", encoding="utf-8") as f:
             f.write("#!/bin/sh\n"
                     "printf '%%s\\n' \"cys $*\" >> %s\n"
                     "case \"$*\" in\n"
+                    "  'pack-ownership <파일> --guide '*' --json') /bin/cat \"%s/guide-$4.json\" || exit 2; exit 0 ;;\n"
                     "  'repair tombstones --json') /bin/cat %s; exit 0 ;;\n"
                     "  'repair boot-critical --list --json') /bin/cat %s; exit 0 ;;\n"
                     "  *) exit 97 ;;\n"
-                    "esac\n" % (shlex.quote(self.calls), shlex.quote(self.tombs), shlex.quote(self.life)))
+                    "esac\n" % (shlex.quote(self.calls), self.root, shlex.quote(self.tombs), shlex.quote(self.life)))
         os.chmod(stub, 0o755)
         env = mock.patch.dict(os.environ, {
             "HOME": os.path.join(self.root, "home"), "PATH": self.bin, "CYS_PACK_DIR": self.pack,
@@ -74,6 +85,15 @@ class Rig(unittest.TestCase):
         self.addCleanup(env.stop)
         pf._TOMB_CACHE.clear()
         self.addCleanup(pf._TOMB_CACHE.clear)
+
+    def set_guides(self, words):
+        """The sentences the stub `cys` hands out; {} = a `cys` that knows none (an older binary)."""
+        for n in os.listdir(self.root):
+            if n.startswith("guide-"):
+                os.remove(os.path.join(self.root, n))
+        for k, w in words.items():
+            with open(os.path.join(self.root, "guide-%s.json" % k), "w", encoding="utf-8") as f:
+                json.dump(w, f)
 
     def set_tombs(self, files=(), hooks=()):
         items = [{"rel": r, "kind": "file", "repair": rep} for r, rep in files]
@@ -411,6 +431,38 @@ class LedgerKinds(Rig):
         self.assertTrue(any("cys pack-adopt" in a for a in w[0]), "목록 = 되살리기 명령의 모의 판정")
         self.assertIn("legacy-user-list", self.delivered())
 
+    # A5795 (rule 0 · CEO A5840): what a protected repair can reach on this system is decided in Rust; the check prints
+    #   the sentence `cys pack-ownership <파일> --guide <열쇠>` returns, and without an answer it promises nothing.
+    def _protected_repair_texts(self):
+        """→ (C62 detail, the wake texts) with one vendor-first file, one copy without a record and one older copy."""
+        log = self._wake_rig()
+        for name in ("hooks/guard.sh", "hooks/guard.sh.user", "x.md.user"):
+            os.makedirs(os.path.dirname(os.path.join(self.pack, name)), exist_ok=True)
+            with open(os.path.join(self.pack, name), "w", encoding="utf-8") as f:
+                f.write("mine")
+        self.ledger({"hooks/b.sh": {"kind": "vendor-first", "side": "hooks/b.sh.user", "version": "0.15.0", "ts": 1},
+                     "x.md": {"kind": "healed", "side": "x.md.user", "version": "0.14.56", "ts": 1}})
+        _st, detail = self.run_check("c62_pack_heal_ledger", "C62")
+        return detail, "\n".join(a for w in self.wakes(log) for a in w)
+
+    def test_protected_repair_words_come_from_cys(self):
+        self.set_guides({k: "<<%s>>" % k for k in rust_guides()})
+        detail, wakes = self._protected_repair_texts()
+        for key, text in (("reapply-unrecorded", detail), ("reapply-vendor-first", detail), ("wake-parked", wakes), ("wake-legacy", wakes)):
+            self.assertIn("<<%s>>" % key, text, "a5795 B12 %s: not the words cys returned" % key)
+        self.assertNotIn("승인", detail + wakes, "a5795 B12: the script still carries its own words")
+
+    def test_protected_repair_words_without_an_answer_promise_nothing(self):
+        self.set_guides({})
+        detail, wakes = self._protected_repair_texts()
+        for text in (detail, wakes):
+            self.assertIn("기동 필수 파일의 길은 `cys pack-merge` 목록이 말한다", text, "a5795 B12: no neutral line")
+            self.assertNotIn("승인", text, "a5795 B12: promises without an answer")
+
+    def test_legacy_user_list_says_the_mac_words(self):
+        _detail, wakes = self._protected_repair_texts()
+        self.assertIn("(진짜 수정만 수리 흐름으로 다시 입힘 · 기동 필수는 승인 절차 · 판독 불가는 UTF-8 로 바꿔서 · 무조건 되살리기 금지)", wakes)
+
     def test_report_mode_enqueues_nothing(self):
         log = self._wake_rig()
         self.ledger({"bin/a.py": {"kind": "user-kept", "side": "bin/a.py.new", "version": "0.15.0", "ts": 1}})
@@ -546,7 +598,7 @@ class NoticeMarksRealQueue(Rig):
 
     def setUp(self):
         super().setUp()
-        self.ws = os.path.join(self.root, "ws")
+        self.ws = self.pack   # A4578 S2b: the notice queue is the lane's own pack (_wakeup_enqueue gives JAVIS_ROOT = pack_dir())
         os.makedirs(os.path.join(self.ws, "_round"), exist_ok=True)
         os.environ["JAVIS_ROOT"] = self.ws
         os.environ["JAVIS_WAKEUP_LIVENESS"] = "alive"
@@ -572,9 +624,20 @@ class NoticeMarksRealQueue(Rig):
                     out.append(json.load(f))
         return out
 
+    def _deliver_env(self):
+        """A4578 S2b r2 (HEAD-RULING-S2B-DRYRUN-712.md): a REAL drain --deliver through a stub `cys` (list = one master row, send = taken);
+        a dry run no longer removes or counts."""
+        d = os.path.join(self.ws, "stub-cys-bin")
+        if not os.path.isdir(d):
+            os.makedirs(d)
+            with open(os.path.join(d, "cys"), "w", encoding="utf-8") as f:
+                f.write('#!/bin/sh\ncase "$1" in list) printf "surface:1\\trole=master\\n" ;; send) echo "QUEUED (depth 1) durable=true" ;; esac\n')
+            os.chmod(os.path.join(d, "cys"), 0o755)
+        return dict(os.environ, PATH=d + os.pathsep + os.environ.get("PATH", ""))
+
     def drain(self):
-        r = subprocess.run([sys.executable, self.wakeup, "drain"], capture_output=True, text=True, timeout=60,
-                           env=dict(os.environ))
+        r = subprocess.run([sys.executable, self.wakeup, "drain", "--deliver"], capture_output=True, text=True, timeout=60,
+                           env=self._deliver_env())
         last = (r.stdout.strip().splitlines() or [""])[-1]
         return 0 if last == "nothing pending" else json.loads(last)["delivered"]
 
@@ -767,7 +830,7 @@ class NoticeMarksRealQueue(Rig):
 
     def _drain_count(self):
         n = len(self.queued())
-        subprocess.run([sys.executable, self.wakeup, "drain"], capture_output=True, text=True, timeout=60, env=dict(os.environ))
+        subprocess.run([sys.executable, self.wakeup, "drain", "--deliver"], capture_output=True, text=True, timeout=60, env=self._deliver_env())
         return n
 
     def test_gb1_ledger_unwritable_deliveries_stop_at_the_bound(self):

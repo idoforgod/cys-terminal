@@ -67,7 +67,7 @@ class Seat(object):
         if cys_name:
             _write_exec(os.path.join(self.bin, cys_name),
                         "#!/bin/sh\n"
-                        'printf "%%s %%s\\n" "$0" "$1" >> "%s"\n'
+                        'printf "%%s %%s\\n" "$0" "$*" >> "%s"\n'
                         'case "$1" in surface-role) %s ;; esac\nexit 0\n' % (self.log, cys_body))
         self.env_extra = env_extra or {}
 
@@ -107,15 +107,22 @@ try:
           r1.returncode == 0 and r2.returncode == 0, "%r/%r" % (r1.returncode, r2.returncode))
 
     # ── ⓐ 디스크 캐시: 성공 응답은 두 번째 호출에서 재조회 없이 그대로 쓰인다 ────────────────
+    # 0.15.6: the ROLE lookup is counted by its own words. Since R3 (living rules) a seat with a role is also asked for the rules at
+    # every start; 2d holds that call, and every other one, by itself.
+    lookup, rules = "/cys surface-role", "/cys rules part 0 --source startup"
     s = Seat(tmp, "cache", cys_body='printf "cso\\n"; exit 0')
     c1 = s.run()
-    n1 = len(s.calls())
+    n1 = sum(c.endswith(lookup) for c in s.calls())
+    rest1 = [c for c in s.calls() if not c.endswith(lookup)]
     c2 = s.run()
-    n2 = len(s.calls())
+    n2 = sum(c.endswith(lookup) for c in s.calls())
+    rest2 = [c for c in s.calls() if not c.endswith(lookup)]
     check("2a 첫 호출이 역할을 얻는다", INFO_MARK in c1.stdout and n1 == 1, repr(s.calls()))
     check("2b ★두 번째 호출은 캐시로 답한다(재조회 0)", n2 == 1, repr(s.calls()))
     check("2c 캐시로 답해도 판정은 같다(역할 좌석)", INFO_MARK in c2.stdout and WARN_MARK not in c2.stdout,
           c2.stdout[-200:])
+    check("2d `cys rules part 0` exactly once per start, and no other call beside the role lookup",
+          len(rest1) == 1 and len(rest2) == 2 and all(c.endswith(rules) for c in rest2), "%r, then %r" % (rest1, rest2))
 
     # ── ⓒ `CYS_BIN` 존중: 레인이 지정한 이름으로만 묻는다(`cys` 하드코딩 금지) ────────────────
     s = Seat(tmp, "cysbin", cys_name="mycys", cys_body='printf "worker-2\\n"; exit 0',

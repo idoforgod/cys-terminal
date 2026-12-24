@@ -1742,7 +1742,23 @@ fn scheduler_tick(daemon: &Arc<Daemon>) {
     if daemon.paused.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
-    let jobs = load_jobs_hot_reload(); // 핫 리로드: CLI가 schedule.json만 고치면 됨 · 이 틱이 유일한 데몬 writer 자리다
+    scheduler_tick_jobs(daemon, load_jobs_hot_reload()); // 핫 리로드: CLI가 schedule.json만 고치면 됨 · 이 틱이 유일한 데몬 writer 자리다
+}
+
+/// The tick with its job list given. Paused check is the caller's.
+fn scheduler_tick_jobs(daemon: &Arc<Daemon>, jobs: Vec<Job>) {
+    // CEO A6848 row 10: a job this daemon may not run is not looked at here, so no "already run" clock is written for it
+    // (a base beside this daemon reads the same state file). One line says so.
+    let (held, jobs): (Vec<Job>, Vec<Job>) = jobs.into_iter().partition(|j| base_only_blocked(j, &daemon.socket_path));
+    static SAID: std::sync::Once = std::sync::Once::new();
+    if !held.is_empty() {
+        SAID.call_once(|| {
+            let ids: Vec<&str> = held.iter().map(|j| j.id.as_str()).collect();
+            eprintln!("[cysd] schedule: not on the base socket, holding back {}", ids.join(", "));
+            daemon.bus.publish("schedule.skipped", "schedule", None,
+                json!({"job_ids": ids, "why": "base_only jobs held back: this daemon is not on the base socket (T9, B-056)"}));
+        });
+    }
     if jobs.is_empty() {
         return;
     }
@@ -2009,7 +2025,7 @@ pub fn run_now(daemon: &Arc<Daemon>, job_id: &str) -> Result<(), String> {
 /// 는 판별자로 부적격(GUI ensure_daemon 이 base cysd 를 env_remove 없이 스폰) — 판별은
 /// 데몬 자신의 socket_path(is_dept_socket) 하나다.
 fn base_only_blocked(job: &Job, socket_path: &std::path::Path) -> bool {
-    job.base_only && cys::is_dept_socket(socket_path)
+    job.base_only && !cys::is_base_socket(socket_path)
 }
 
 async fn fire(daemon: Arc<Daemon>, job: Job) {
@@ -2020,9 +2036,9 @@ async fn fire(daemon: Arc<Daemon>, job: Job) {
             "schedule.skipped",
             "schedule",
             None,
-            json!({"job_id": job.id, "why": "base_only job on dept socket — skip (T9/R3-P03-3)"}),
+            json!({"job_id": job.id, "why": "base_only job held back: this daemon is not on the base socket (T9, B-056)"}),
         );
-        record_job_result(&job.id, JobResultKind::Skipped, "base_only job on dept socket");
+        record_job_result(&job.id, JobResultKind::Skipped, "base_only job: not the base socket");
         return;
     }
     if matches!(job.action.as_str(), "push" | ACTION_PUSH_QUEUED)
@@ -2688,7 +2704,7 @@ fn draft_divert_reset(daemon: &Arc<Daemon>, sid: u64, job_id: &str) {
 /// 실패 방향: 입력줄이 변하거나 사람이 손대면 기록이 새로 시작된다(보류 쪽) · 폴백은 pre-H 동작(병합 제출)이지 새 거동이 아니다.
 fn draft_divert_step(daemon: &Arc<Daemon>, surface: &Arc<crate::state::Surface>, job: &Job) -> DraftStep {
     let gen = surface.input_gen.load(std::sync::atomic::Ordering::Acquire);
-    let human_bytes = surface.pending_input.lock().unwrap_or_else(|e| e.into_inner()).human;
+    let human_bytes = surface.pending_view().human_raw; // Ghost g3: settled + in flight (head ruling D1)
     let last_human = *surface.last_human_input.lock().unwrap_or_else(|e| e.into_inner());
     let periodic = job.every_minutes.is_some_and(|m| m > 0);
     let key = (daemon.socket_path.clone(), surface.id, job.id.clone());
@@ -3503,18 +3519,116 @@ pub fn gate_signals_from_stdout(stdout: &str) -> Vec<String> {
     out
 }
 
+/// S.06: the runs of command jobs that go now: number, job, begin, how often said. In memory only: a daemon that starts anew holds nobody back.
+static COMMAND_RUNS: std::sync::Mutex<Vec<(u64, String, std::time::Instant, u64)>> = std::sync::Mutex::new(Vec::new());
+
+/// One run of a command job; dropped when its process has ended.
+struct CommandRun(u64);
+
+impl CommandRun {
+    /// Err: the job's last run still goes, for so long already, and this turn is skipped. A one-shot (`at`) is never skipped: it has
+    /// left the file, its turn does not come again. The bool: this turn says it as an error ([`hold_is_told`]).
+    fn begin(job: &Job) -> Result<Self, (Duration, bool)> {
+        let mut runs = COMMAND_RUNS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((age, said)) = runs.iter_mut().rev().find(|r| r.1 == job.id).map(|r| (r.2.elapsed(), &mut r.3)) {
+            if job.at.is_none() && last_run_blocks(&job.id, age) {
+                return Err((age, hold_is_told(age, said)));
+            }
+        }
+        let no = runs.last().map_or(0, |r| r.0 + 1);
+        runs.push((no, job.id.clone(), std::time::Instant::now(), 0));
+        Ok(Self(no))
+    }
+}
+
+impl Drop for CommandRun {
+    fn drop(&mut self) {
+        COMMAND_RUNS.lock().unwrap_or_else(|e| e.into_inner()).retain(|r| r.0 != self.0);
+    }
+}
+
+/// A run that still goes holds the next turn back. A built-in job must come (the only repair of a dead department is one), so a run of
+/// it that hangs does so only until the daemon gives up on it at 600 s, less one tick: a job of every 10 minutes misses no turn.
+fn last_run_blocks(id: &str, age: Duration) -> bool {
+    age < Duration::from_secs(600 - TICK_SECS) || !builtin_jobs().iter().any(|j| j["id"] == id)
+}
+
+/// 0156-FLOORDIP: a job held back by a run of ten minutes and more is said: once, then at every full day of that run.
+fn hold_is_told(age: Duration, said: &mut u64) -> bool {
+    let due = if age.as_secs() < 600 { 0 } else { 1 + age.as_secs() / 86_400 };
+    std::mem::replace(said, due) < due
+}
+
+async fn read_all(pipe: Option<impl tokio::io::AsyncRead + Unpin>) -> std::io::Result<Vec<u8>> {
+    let mut all = Vec::new();
+    if let Some(mut pipe) = pipe {
+        tokio::io::AsyncReadExt::read_to_end(&mut pipe, &mut all).await?;
+    }
+    Ok(all)
+}
+
+/// The command line a job's shell is given, plus variables to set for it (A6935 item 4). `flag` is the shell's: "-c" or "/C".
+/// `cmd /C` (Windows with no POSIX shell) knows neither `VAR=value cmd` nor `${VAR:-default}`: the assignments become
+/// variables of the child and the pack path is written out. A POSIX shell gets the line as written.
+fn line_for_shell(flag: &str, command: &str, pack: &str, home: &str) -> (String, Vec<(String, String)>) {
+    let mut vars = Vec::new();
+    if flag != "/C" {
+        return (command.to_string(), vars);
+    }
+    let mut rest = command;
+    while let Some((name, tail)) = rest.split_once('=') {
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_uppercase() || b == b'_') {
+            break;
+        }
+        let Some((value, after)) = tail.split_once(' ') else { break };
+        if value == format!("\"${{{name}:-$HOME}}\"") {
+            if std::env::var_os(name).is_none() {
+                vars.push((name.to_string(), home.to_string()));
+            }
+        } else {
+            vars.push((name.to_string(), value.to_string()));
+        }
+        rest = after;
+    }
+    (rest.replace("${CYS_PACK_DIR:-$HOME/.cys/pack}", pack), vars)
+}
+
 async fn fire_command(daemon: &Arc<Daemon>, job: &Job) -> Result<String, String> {
     let command = job
         .command
         .as_deref()
         .ok_or("command job missing 'command'")?;
+    let run = match CommandRun::begin(job) {
+        Ok(run) => run,
+        Err((age, true)) => return Err(format!("the last run of this job, begun {} s ago, is still going: the job does not run again before that one has ended", age.as_secs())),
+        Err((age, false)) => return Ok(format!("skipped: the last run of this job, begun {} s ago, is still going", age.as_secs())),
+    };
     let (shell, flag) = command_shell();
     #[cfg(windows)]
     warn_shell_fallback(daemon, flag);
+    // A6935 item 4: the product's own commands only; a user's command reaches the shell as written.
+    let genuine = builtin_jobs().iter().any(|b| b["command"].as_str() == Some(command));
+    let (line, vars) = match genuine {
+        true => line_for_shell(flag, command, &cys::pack::pack_dir().to_string_lossy(), &cys::home_dir().to_string_lossy()),
+        false => (command.to_string(), Vec::new()),
+    };
     let mut c = tokio::process::Command::new(shell);
-    c.arg(flag).arg(command).hide_console();
+    c.arg(flag).arg(&line).envs(vars).hide_console();
     apply_spawn_env(&mut c); // run_text_command 와 동일 — 동봉 runtime PATH·HOME 주입
-    let out = tokio::time::timeout(Duration::from_secs(600), c.output())
+    let mut child = c.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+    let (stdout, stderr) = (read_all(child.stdout.take()), read_all(child.stderr.take()));
+    // The run lasts as long as its process: behind the deadline too, when nobody waits for it any more, and no longer when
+    // something it left behind keeps its output open.
+    let ended = tokio::spawn(async move {
+        let status = child.wait().await;
+        drop(run);
+        status
+    });
+    let output = async {
+        let (status, stdout, stderr) = tokio::join!(ended, stdout, stderr);
+        Ok::<_, std::io::Error>(std::process::Output { status: status??, stdout: stdout?, stderr: stderr? })
+    };
+    let out = tokio::time::timeout(Duration::from_secs(600), output)
         .await
         .map_err(|_| "command timed out (600s)".to_string())?
         .map_err(|e| e.to_string())?;
@@ -4019,7 +4133,8 @@ mod tests {
         bj.base_only = true;
         let mut nj = job(None, &[]);
         nj.base_only = false;
-        let base_sock = std::path::Path::new("/tmp/state/cys/cys.sock");
+        let base_path = cys::default_socket_path();
+        let base_sock = base_path.as_path();
         let dept_sock = std::path::Path::new("/tmp/state/cys-dept-dept-1/cys.sock");
         assert!(
             base_only_blocked(&bj, dept_sock),
@@ -4037,6 +4152,69 @@ mod tests {
         // Windows named pipe 부서 소켓도 동일 판정(is_dept_socket 은 경로 성분 기반).
         let pipe = std::path::Path::new(r"\\.\pipe\cys-dept-dept-2");
         assert!(base_only_blocked(&bj, pipe), "named pipe 부서 소켓 미판별");
+    }
+
+    // ── CEO A6848 row 10 (B-056): only the daemon on the base socket runs the base-only jobs ──
+    fn base_only_builtins() -> Vec<Job> {
+        let jobs: Vec<Job> = builtin_jobs().into_iter().filter(|v| v["base_only"] == true).map(|v| serde_json::from_value(v).unwrap()).collect();
+        assert_eq!(jobs.len(), 4, "the base-only built-ins");
+        jobs
+    }
+
+    #[test]
+    fn row10_a_stray_daemon_runs_no_base_only_job() {
+        let beside = cys::default_socket_path().with_file_name("other.sock");
+        for stray in [std::path::PathBuf::from("/tmp/x/cys.sock"), std::path::PathBuf::from("/tmp/state/cys-harness/cys.sock"), beside] {
+            for job in base_only_builtins() {
+                assert!(base_only_blocked(&job, &stray), "{} runs on {}", job.id, stray.display());
+            }
+        }
+    }
+
+    // codex rv-033711: a stray daemon beside the base must not write "already run" for the base's jobs
+    #[tokio::test]
+    async fn row10_a_stray_daemons_tick_leaves_the_base_jobs_unfired() {
+        let d = test_daemon();
+        scheduler_tick_jobs(&d, base_only_builtins());
+        let state = std::fs::read_to_string(state_path(&d)).unwrap_or_default();
+        for job in base_only_builtins() {
+            assert!(!state.contains(&job.id), "{} marked as fired by a stray daemon: {state}", job.id);
+        }
+    }
+
+    #[test]
+    fn row10_the_real_base_runs_all_four_also_after_a_restart() {
+        // the answer is read from the path alone: no daemon is asked, so a slow one or a socket not yet made changes nothing
+        let base = cys::default_socket_path();
+        let doubled = std::path::PathBuf::from(base.to_string_lossy().replacen("/cys.sock", "//cys.sock", 1));
+        for _start in 0..2 {
+            for job in base_only_builtins() {
+                assert!(!base_only_blocked(&job, &base), "{} silenced on the base socket", job.id);
+                assert!(!base_only_blocked(&job, &doubled), "{} silenced on another spelling of it", job.id);
+            }
+        }
+    }
+
+    // ── A6935 item 4: on Windows without a POSIX shell the runner is `cmd /C`, where `VAR=1 cmd` is no command ──
+    fn starts_with_assignment(line: &str) -> bool {
+        line.split_once('=').is_some_and(|(name, _)| !name.is_empty() && name.bytes().all(|b| b.is_ascii_uppercase() || b == b'_'))
+    }
+
+    #[test]
+    fn a6935_every_var_prefixed_builtin_is_a_line_cmd_can_run() {
+        let (pack, home) = (r"C:\Users\x\.cys\pack", r"C:\Users\x");
+        let mut seen = 0;
+        for job in builtin_jobs() {
+            let Some(command) = job["command"].as_str().filter(|c| starts_with_assignment(c)) else { continue };
+            seen += 1;
+            let (line, _) = line_for_shell("/C", command, pack, home);
+            println!("cmd /C {line}");
+            assert!(!starts_with_assignment(&line) && !line.contains("${"), "{}: {line}", job["id"]);
+            assert_eq!(line_for_shell("-c", command, pack, home), (command.to_string(), Vec::new()), "a POSIX shell gets it as written");
+        }
+        assert_eq!(seen, 3, "repair and the two cycle jobs");
+        let (line, vars) = line_for_shell("/C", "CYS_NO_AUTOSTART=1 cys repair tick", pack, home);
+        assert_eq!((line.as_str(), vars), ("cys repair tick", vec![("CYS_NO_AUTOSTART".to_string(), "1".to_string())]));
     }
 
     // ★T9: base_only 는 추가-전용 스키마(#[serde(default)]) — 구 파일(필드 부재)=false 로 로드,
@@ -4137,11 +4315,11 @@ mod tests {
     /// no state file, no quarantined copy beside it — and is the one writer of the seeded clocks. The test above checks
     /// interval_due alone; a tick that re-seeds every job each time (no periodic job ever due) stayed green. Source pin
     /// over scheduler_tick, the form the tree already uses for it (`job_result_ledger_is_memory_only_and_never_gates_firing`);
-    /// the needles are counted inside the tick's body only (this test's own text holds them too).
+    /// the needles are counted inside the body that holds them only (this test's own text holds them too).
     #[test]
     fn first_run_seeding_is_guarded_by_the_three_first_run_facts() {
         let src = include_str!("schedule.rs");
-        let t = src.find("\nfn scheduler_tick(").expect("scheduler_tick 소실");
+        let t = src.find("\nfn scheduler_tick_jobs(").expect("scheduler_tick_jobs 소실");
         let body = &src[t..t + 1 + src[t + 1..].find("\n}\n").expect("tick 끝")];
         let seed = body.find("let mut seeded: HashMap<String, i64> = HashMap::new();").expect("the seeding block");
         let guard = body[..seed].trim_end().rsplit('\n').next().unwrap().trim();
@@ -6093,12 +6271,191 @@ mod b2_job_results {
             !st_body.contains("job_result") && !st_body.contains("consecutive"),
             "영속 스키마에 결과 필드가 들어갔다(두 번째 writer 계급)"
         );
-        let t = src.find("\nfn scheduler_tick(").expect("scheduler_tick 소실");
-        let t_end = t + 1 + src[t + 1..].find("\n}\n").expect("tick 끝");
-        assert!(
-            !src[t..t_end].contains("job_result"),
-            "발화 판정이 결과 원장을 읽는다 — 드러내기 전용 계약 위반(발화 억제 금지)"
-        );
+        for f in ["\nfn scheduler_tick(", "\nfn scheduler_tick_jobs("] {
+            let t = src.find(f).expect("scheduler_tick 소실");
+            let t_end = t + 1 + src[t + 1..].find("\n}\n").expect("tick 끝");
+            assert!(
+                !src[t..t_end].contains("job_result"),
+                "발화 판정이 결과 원장을 읽는다 — 드러내기 전용 계약 위반(발화 억제 금지)"
+            );
+        }
+    }
+
+    // ───────── S.06: a command job is not started again while its own last run still goes ─────────
+
+    /// A built-in job comes back at its next turn behind the deadline, whatever hangs; any other waits for its own run.
+    #[test]
+    fn s06_0_a_hanging_run_starves_no_built_in_job() {
+        let secs = Duration::from_secs;
+        for job in builtin_jobs().iter().filter(|j| j["action"] == "command") {
+            let id = job["id"].as_str().unwrap();
+            assert!(last_run_blocks(id, secs(569)), "{id}: a second run beside one that may still be well");
+            assert!(!last_run_blocks(id, secs(570)), "{id}: starved by a run that hangs");
+        }
+        assert!(last_run_blocks("formation-heartbeat", secs(0)), "control: the list of built-in jobs was read");
+        assert!(last_run_blocks("a-job-of-the-owner", secs(86_400)));
+    }
+
+    /// A job in a folder of its own: every run writes one line into `runs`; the shell's `rest` decides how long it goes.
+    #[cfg(unix)]
+    fn s06_job(tag: &str, rest: &str) -> (Job, PathBuf) {
+        let id = b2_unique(tag);
+        let dir = std::env::temp_dir().join(&id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let job = b2_cmd_job(&id, &format!("cd '{}' && echo run >> runs && {rest}", dir.display()));
+        (job, dir)
+    }
+    /// Goes until the test makes the file `go`; ends by itself after some 20 s, so that a failed test leaves nothing behind.
+    #[cfg(unix)]
+    const S06_WAITS: &str = "n=0; while [ ! -e go ] && [ $n -lt 400 ]; do sleep 0.05; n=$((n+1)); done";
+    #[cfg(unix)]
+    fn s06_runs(dir: &std::path::Path) -> usize {
+        std::fs::read_to_string(dir.join("runs")).unwrap_or_default().lines().count()
+    }
+    /// One turn of the job, waited for as long as the test needs: a turn that is skipped is over at once.
+    #[cfg(unix)]
+    async fn s06_turn(daemon: &Arc<Daemon>, job: &Job, millis: u64) -> bool {
+        tokio::time::timeout(Duration::from_millis(millis), fire(Arc::clone(daemon), job.clone())).await.is_ok()
+    }
+    /// Turns until the job has run `wanted` times (at most 10 s).
+    #[cfg(unix)]
+    async fn s06_until(daemon: &Arc<Daemon>, job: &Job, dir: &std::path::Path, wanted: usize) -> usize {
+        for _ in 0..100 {
+            if s06_runs(dir) >= wanted {
+                break;
+            }
+            s06_turn(daemon, job, 100).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        s06_runs(dir)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn s06_1_a_job_whose_last_run_still_goes_is_not_started_again() {
+        let daemon = test_daemon();
+        let (job, dir) = s06_job("s06-1", S06_WAITS);
+        let first = tokio::spawn(fire(Arc::clone(&daemon), job.clone()));
+        for _ in 0..200 {
+            if s06_runs(&dir) == 1 { break; }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(s06_runs(&dir), 1, "control: the first run has begun");
+        let over = s06_turn(&daemon, &job, 1500).await;
+        let (runs, st) = (s06_runs(&dir), status(&daemon));
+        std::fs::write(dir.join("go"), "").unwrap();
+        first.await.unwrap();
+        assert_eq!(runs, 1, "the job was started a second time while its last run still went");
+        assert!(over, "a skipped turn is over at once");
+        let r = &st["job_results"][job.id.as_str()];
+        assert_eq!(r["last_result"], "skipped", "{r}");
+        assert_eq!(r["consecutive_failures"], 0, "a skipped turn is no failure: {r}");
+        assert!(r["last_detail"].as_str().unwrap().contains("still going"), "the reason: {r}");
+        let st = status(&daemon);
+        assert_eq!(st["job_results"][job.id.as_str()]["last_result"], "ok", "the run itself ended well: {st}");
+        assert_eq!(s06_until(&daemon, &job, &dir, 2).await, 2, "a run that has ended blocks nobody");
+    }
+
+    /// 0156-FLOORDIP F3: a job that hangs is held back and SAID: once from 600 s on, then at every full day of that run.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn floordip_a_job_held_by_a_run_that_hangs_is_told_once_and_then_daily() {
+        let daemon = test_daemon();
+        let (job, dir) = s06_job("floordip", S06_WAITS);
+        assert!(!s06_turn(&daemon, &job, 300).await, "control: the first run goes on");
+        for _ in 0..500 {
+            if s06_runs(&dir) == 1 { break; }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let older = |secs: u64| {
+            let mut runs = COMMAND_RUNS.lock().unwrap();
+            let begun = &mut runs.iter_mut().find(|r| r.1 == job.id).unwrap().2;
+            *begun = begun.checked_sub(Duration::from_secs(secs)).expect("a machine up for that long");
+        };
+        let told = || {
+            let all = daemon.bus.replay_after(0);
+            all.iter().filter(|e| e["name"] == "schedule.error" && e["payload"]["job_id"] == job.id.as_str()).count()
+        };
+        s06_turn(&daemon, &job, 1500).await;
+        let young = told();
+        older(601);
+        s06_turn(&daemon, &job, 1500).await;
+        let (first, st) = (told(), status(&daemon));
+        s06_turn(&daemon, &job, 1500).await;
+        let again = told();
+        let runs = s06_runs(&dir);
+        std::fs::write(dir.join("go"), "").unwrap();
+        assert_eq!((young, first, again), (0, 1, 1), "nothing before 600 s, then once");
+        let r = &st["job_results"][job.id.as_str()];
+        assert_eq!(r["last_result"], "error", "{r}");
+        assert!(r["last_detail"].as_str().unwrap().contains("still going"), "the reason: {r}");
+        assert_eq!(runs, 1, "the holding itself stays");
+        assert_eq!(s06_until(&daemon, &job, &dir, 2).await, 2, "a run that has ended blocks nobody");
+    }
+
+    /// The same by numbers: `told` is what the run has been told for already.
+    #[test]
+    fn floordip_a_hold_is_told_from_600_seconds_on_then_at_each_day_of_the_run() {
+        let mut told = 0;
+        let days: Vec<u64> = [30, 599, 600, 630, 86_399, 86_400, 86_430, 172_799, 172_800, 172_830]
+            .into_iter().filter(|s| hold_is_told(Duration::from_secs(*s), &mut told)).collect();
+        assert_eq!(days, [600, 86_400, 172_800]);
+        let mut late = 0;
+        assert!(hold_is_told(Duration::from_secs(400_000), &mut late), "first asked late: told");
+        assert!(!hold_is_told(Duration::from_secs(400_030), &mut late), "and once only");
+    }
+
+    /// At its deadline the daemon stops waiting for a run and does not end it: it still goes, so it still counts.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn s06_2_a_run_nobody_waits_for_any_more_still_counts() {
+        let daemon = test_daemon();
+        let (job, dir) = s06_job("s06-2", S06_WAITS);
+        assert!(!s06_turn(&daemon, &job, 300).await, "control: the first run goes on");
+        for _ in 0..500 {
+            if s06_runs(&dir) == 1 { break; }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let before = s06_runs(&dir);
+        s06_turn(&daemon, &job, 1500).await;
+        let after = s06_runs(&dir);
+        std::fs::write(dir.join("go"), "").unwrap();
+        assert_eq!((before, after), (1, 1), "the job was started a second time while its last run still went");
+        assert_eq!(s06_until(&daemon, &job, &dir, 2).await, 2, "a run that has ended blocks nobody");
+    }
+
+    /// The run is over when its process is: something it left behind may hold its output open for days.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn s06_3_the_open_output_of_an_ended_run_blocks_nobody() {
+        let daemon = test_daemon();
+        let (job, dir) = s06_job("s06-3", &format!("{{ ( {S06_WAITS} ) & }}"));
+        let first = tokio::spawn(fire(Arc::clone(&daemon), job.clone()));
+        // `first` has only been handed over: without this wait the next turn would begin the first run, and `first` would be skipped
+        for _ in 0..200 {
+            if s06_runs(&dir) == 1 { break; }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(s06_runs(&dir), 1, "control: the first run has begun");
+        let runs = s06_until(&daemon, &job, &dir, 2).await;
+        let waits = !first.is_finished();
+        std::fs::write(dir.join("go"), "").unwrap();
+        assert!(waits, "control: the first turn still waits for the open output");
+        assert!(runs >= 2, "an ended run blocked the next turn: {runs} runs");
+    }
+
+    /// A one-shot (`at`) has left the file when it fires: a skipped turn would be the loss of it.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn s06_4_a_one_shot_is_never_skipped() {
+        let daemon = test_daemon();
+        let (mut job, dir) = s06_job("s06-4", S06_WAITS);
+        job.at = Some(1);
+        s06_turn(&daemon, &job, 1000).await;
+        s06_turn(&daemon, &job, 1000).await;
+        let runs = s06_until(&daemon, &job, &dir, 2).await;
+        std::fs::write(dir.join("go"), "").unwrap();
+        assert!(runs >= 2, "a one-shot was lost: {runs} runs");
     }
 }
 
@@ -8746,7 +9103,8 @@ mod repair_job_schedule_tests {
         let body = &src[at..end];
         assert_eq!(body.matches("tokio::time::timeout(").count(), 1, "the command path has exactly one deadline");
         assert!(
-            body.contains("tokio::time::timeout(Duration::from_secs(600), c.output())"),
+            // S.06: `output` was `c.output()`; it is the same wait, taken apart so that the end of the process is seen behind the deadline too
+            body.contains("tokio::time::timeout(Duration::from_secs(600), output)"),
             "the scheduler's command deadline is no longer 600 s around the command's output"
         );
         assert!(body.contains(".map_err(|_| \"command timed out (600s)\".to_string())?"), "the deadline's report changed");
@@ -8894,21 +9252,20 @@ mod repair_job_schedule_tests {
     /// WS1 · RULINGS JX1 / JX2 / JX3 (c) — a department lane. The department seed (`javis_dept_schedule.py`) removes the
     /// owner-scope jobs ON PURPOSE, two built-ins without `base_only` among them. The tick never brings those back (they
     /// stay away until a restart, as at v0.14.56 — JX2), writes nothing to the seed's complete result, and when a writer
-    /// removed the repair job too it restores THAT job only. The seed's own list is read from the script: it holds the
+    /// removed the repair job too it restores THAT job only. The seed's own list is read from the generated ownership table: it holds the
     /// two ids and not the repair job (the repair job runs in a department — JX3 (c)).
     #[test]
     fn ws1_a_department_seeded_file_never_gets_the_owner_scope_jobs_back() {
-        let seed = include_str!("../../../cysjavis-pack/bin/javis_dept_schedule.py");
-        let a = seed.find("OWNER_SCOPE = frozenset({").expect("the seed's owner-scope list");
-        let scope = &seed[a..a + seed[a..].find("})").expect("its end")];
+        let policy: serde_json::Value = serde_json::from_str(include_str!("../../../cysjavis-pack/bin/schedule_ownership.json")).unwrap();
+        let scope: Vec<&str> = policy["owner_only"].as_array().unwrap().iter().map(|id| id.as_str().unwrap()).collect();
         let dropped: Vec<String> = builtin_jobs()
             .iter()
             .filter_map(|j| j["id"].as_str())
-            .filter(|id| scope.contains(&format!("\"{id}\"")))
+            .filter(|id| scope.contains(id))
             .map(str::to_string)
             .collect();
         assert_eq!(dropped, vec!["learn-ttl-audit".to_string(), "fleet-digest".to_string()], "the built-ins the seed removes on purpose");
-        assert!(!scope.contains(REPAIR_JOB_ID), "the seed keeps the repair job in a department");
+        assert!(!scope.contains(&REPAIR_JOB_ID), "the seed keeps the repair job in a department");
         // the seed's result in a department lane: the boot's set minus the owner-scope ids, with the seed's `_doc`
         let mut jobs = Vec::new();
         apply_builtin_jobs(&mut jobs);
@@ -9135,4 +9492,14 @@ mod repair_job_schedule_tests {
         assert_eq!(mine, vec![def()], "the job is back after the heal");
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+#[cfg(test)]
+pub(crate) fn limit_test_push(
+    daemon: &Arc<Daemon>, sid: u64, role: &str, fresh: bool,
+) -> Result<&'static str, String> {
+    let job: Job = serde_json::from_value(serde_json::json!({
+        "id":"limit-test", "every_minutes":5, "action":"push", "to":role, "text":"fixture", "fresh":fresh,
+    })).unwrap();
+    deliver_push(daemon, &job, sid, "fixture", None)
 }

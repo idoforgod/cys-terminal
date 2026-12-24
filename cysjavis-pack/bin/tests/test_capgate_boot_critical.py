@@ -19,6 +19,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -35,6 +36,12 @@ SH = shutil.which("bash") or shutil.which("sh")
 NEED_SH = unittest.skipIf(not SH or os.name == "nt", "bash·sh 부재 또는 Windows — 셸 종단 검체 실행 불가")
 
 REL = "hooks/inject-context.sh"
+
+
+def worker_way(rel=REL):
+    """A5795: the Mac words of src/pack.rs `GUIDE_GATE_WORKER` — `worker_way` in the answer of `cys repair boot-critical`."""
+    src = (PACK.parent / "src" / "pack.rs").read_text(encoding="utf-8")
+    return re.search(r'^pub const GUIDE_GATE_WORKER: &str = "([^"\\\n]*)";$', src, re.M).group(1).replace("<rel>", rel)
 
 
 def _clean_path():
@@ -133,8 +140,8 @@ class _Env(unittest.TestCase):
         p.chmod(0o755)
         return str(p)
 
-    def yes_json(self, rel=REL):
-        return "printf '%s'\n" % json.dumps({"decision": "yes", "rel": rel})
+    def yes_json(self, rel=REL, **more):
+        return "printf '%%s' '%s'\n" % json.dumps(dict({"decision": "yes", "rel": rel, "worker_way": worker_way(rel)}, **more))
 
     def calls_seen(self):
         return self.calls.read_text(encoding="utf-8").splitlines() if self.calls.exists() else []
@@ -211,6 +218,27 @@ class GateWithStub(_Env):
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertNotEqual(self.decision(r)[0], "deny", "역할 없는 세션이 거부됐다(AI4)")
         self.assertEqual(self.calls_seen(), [], "역할 없는 세션에 cys 를 띄웠다")
+
+    def test_the_workers_sentence_is_the_one_cys_returned(self):
+        """A5795 (rule 0 · CEO A5840) — 이 운영체제에서 워커가 할 수 있는 일은 본체(Rust)가 정하고, 관문은 받은 문장을
+        그대로 찍는다. 그 문장이 없는 옛 본체면 승인을 약속하지 않는 한 줄이다. `cys` 는 여전히 한 번만 뜬다."""
+        target = str(self.pack / REL)
+        head = ("[기동 필수 파일 — 직접 쓰기 보류] `%s` 은(는) 본체에 컴파일된 기동 필수 목록에 든 파일이다"
+                "(망가지면 제품이 켜지지 않거나, 훅이 하는 필수 기능이 꺼질 수 있다)." % REL)
+        tail = " (이 관문은 조언이다 — 고장 나면 열린다.)"
+        mac = (" 살아 있는 기동 필수 파일은 직접 고치지 않는다: `cys repair begin --files %s --trigger <계기>`(계기는 `owner-order` · "
+               "`grant` · `update` 중 하나 — 주인의 지시 · 자동 수리 권한 · 업데이트 충돌 중 해당하는 것)로 수리를 열고, begin 이 알려 주는 "
+               "작업 사본을 고친 뒤 예행 · 리뷰어1 검증 · 리뷰어2 감사 서명을 받아 `cys repair submit <R-번호>` 로 제출하라. 주인의 수정 최종 "
+               "승인 뒤 데몬이 적용한다." % REL)
+        neutral = (" 살아 있는 기동 필수 파일은 직접 고치지 않는다: `cys repair begin --files %s --trigger <계기>` 로 수리를 열고, begin 이 "
+                   "알려 주는 작업 사본을 고친다 — 그다음 할 일은 `cys repair status <R-번호>` 가 말한다." % REL)
+        for way, want in ((worker_way(), mac), (" [cys 의 문장] \"q\" $x", " [cys 의 문장] \"q\" $x"), (None, neutral), (7, neutral)):
+            self.calls.unlink() if self.calls.exists() else None
+            r, _ = self.run_hook("Write", {"file_path": target, "content": "x"}, CYS_BIN=self.fake("way", self.yes_json(worker_way=way)))
+            dec, reason = self.decision(r)
+            self.assertEqual(dec, "deny")
+            self.assertEqual(reason, head + want + tail, "a5795 B12 gate-worker: not the words cys returned")
+            self.assertEqual(len(self.calls_seen()), 1, "a5795 B12 gate-worker: more than one cys per call")
 
     def test_other_lanes_pack_is_named(self):
         """RULINGS AI5 — 다른 레인의 팩 파일이면 그 팩을 문면에 적는다."""

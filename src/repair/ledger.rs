@@ -712,6 +712,51 @@ pub fn lane_rows_in(root: &Path, id: &RepairId) -> (Vec<LaneRecord>, Vec<String>
     (rows, broken)
 }
 
+/// UPDATE4-1: the bytes every repair in force (시험 기간 · 사용 중) left in files, as `(rel, repair, sha256)`: its committed result
+/// and this lane's applied and merged results. The installer joins a start file with a new version only when the disk holds one of
+/// these exact states. A record or row that cannot be read is skipped and named in the second list (it hides no other repair).
+pub fn in_force_bytes_in(root: &Path, lane: &LaneKey) -> (Vec<(String, String, String)>, Vec<String>) {
+    let mut out = Vec::new();
+    let mut unread = Vec::new();
+    let ids = match list_ids_checked_in(root) {
+        Ok(ids) => ids,
+        Err(e) => {
+            unread.push(format!("{e:?}"));
+            return (out, unread);
+        }
+    };
+    for id in ids {
+        let rec = match read_record_in(root, &id) {
+            Ok(Some(r)) => r,
+            Ok(None) => continue,
+            Err(e) => {
+                unread.push(format!("{}: {e:?}", id.as_str()));
+                continue;
+            }
+        };
+        if !matches!(rec.state, RepairState::Probation | RepairState::InUse) {
+            continue;
+        }
+        let mut states = rec.committed.clone();
+        match read_lane_in(root, &id, lane) {
+            Ok(Some(row)) => {
+                states.extend(row.applied.iter().cloned());
+                if let Some(m) = &row.merge {
+                    states.extend(m.result.iter().cloned());
+                }
+            }
+            Ok(None) => {}
+            Err(e) => unread.push(format!("{} ({}): {e:?}", id.as_str(), lane.0)),
+        }
+        for (rel, canon) in states {
+            if let Some(TargetState::File { sha256, .. }) = super::apply::state_of_canon(&canon) {
+                out.push((rel, id.as_str().to_string(), sha256));
+            }
+        }
+    }
+    (out, unread)
+}
+
 /// Every `R-<n>` directory under the root, in numeric order (anything else is ignored).
 pub fn list_ids_in(root: &Path) -> Vec<RepairId> {
     let Ok(rd) = std::fs::read_dir(root) else {

@@ -221,6 +221,7 @@ pub struct Request {
     pub digest: String,
     pub created: Instant,
     cancelled: AtomicBool,
+    emergency_attempt: std::sync::OnceLock<(std::sync::Weak<crate::state::FirstCall>, u64)>,
     status: Mutex<Status>,
     /// In-process completion ended, including a caught callback panic. Not durable source settlement.
     settled: AtomicBool,
@@ -250,6 +251,7 @@ impl Request {
             digest,
             created: received_at,
             cancelled: AtomicBool::new(false),
+            emergency_attempt: Default::default(),
             status: Mutex::new(Status::AcceptedPending),
             settled: AtomicBool::new(false),
             #[cfg(test)]
@@ -265,6 +267,7 @@ impl Request {
     }
     /// Request cancellation: revokes LATER calls only; an issued call is never interrupted (S-a).
     pub fn cancel(&self) {
+        if let Some((latch,generation))=self.emergency_attempt.get(){if let Some(latch)=latch.upgrade(){latch.revoke(*generation);}}
         // Managed edit commit and cancellation have one linearization mutex.
         // No native mutex is held across a disk operation, proof or native call.
         if self.managed {
@@ -676,7 +679,15 @@ impl Request {
     }
     fn native_call(&self, envelope: Envelope, accepted: Accepted, write: bool) -> NativeCall<'_> {
         let mut state=self.native.lock().unwrap_or_else(|e| e.into_inner());
-        let p=&mut state.progress;
+        self.mark_native(&mut state.progress,envelope,accepted,write)
+    }
+    fn emergency_native(&self, guard:&crate::state::InjectGuard, env:Envelope, acc:Accepted)->Option<NativeCall<'_>> {
+        // Waiting for native bookkeeping would invalidate the final proof.
+        let mut state=self.native.try_lock().ok()?;
+        if self.is_cancelled() || !guard.emergency_enter(){return None;}
+        Some(self.mark_native(&mut state.progress,env,acc,true))
+    }
+    fn mark_native(&self,p:&mut NativeProgress,envelope:Envelope,accepted:Accepted,write:bool)->NativeCall<'_>{
         p.outstanding=true;
         p.envelope=envelope;
         p.run_accepted=accepted;
@@ -958,16 +969,28 @@ impl Run<'_> {
 
 /// Execute one job against `writer`. Never retries a whole body; never writes cleanup bytes.
 pub fn execute<W: Write>(writer: &mut W, job: &AgentJob, io: &mut WriterIo<'_>) -> Executed {
+    execute_with_limit(writer, job, io, &|| false)
+}
+
+pub(crate) fn execute_with_limit<W: Write>(writer: &mut W, job: &AgentJob, io: &mut WriterIo<'_>, limit_open: &dyn Fn() -> bool) -> Executed {
     let key=match job.request.begin_run(&job.plan,job.resume,job.attempt.as_ref()) {
         Ok(key)=>key,Err(progress)=>return Executed::unowned(progress,"native_progress_conflict"),
     };
     // Catch with THIS run's private identity; a fallback reading the current request can steal
     // another run's completion after a rejected/late execution.
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(||execute_started(writer,job,io,key.clone()))) {
-        Ok(executed)=>executed,Err(_)=>Executed::panicked(job,key),
+    if let Some(tx)=job.guard.as_ref().and_then(|g|g.cycle_spend.get()) {
+        let _=job.request.emergency_attempt.set((Arc::downgrade(&tx.latch),tx.generation));
     }
+    let result=match std::panic::catch_unwind(std::panic::AssertUnwindSafe(||execute_started(writer,job,io,key.clone(),limit_open))) {
+        Ok(executed)=>executed,Err(_)=>Executed::panicked(job,key),
+    };
+    if let (Some(guard),Some(done))=(&job.guard,&result.completed) {
+        if result.terminal.wrote_nothing() && done.native.proven_zero() {guard.emergency_zero(true);}
+        else {guard.emergency_effect();}
+    }
+    result
 }
-fn execute_started<W:Write>(writer:&mut W,job:&AgentJob,io:&mut WriterIo<'_>,key:Arc<()>)->Executed {
+fn execute_started<W:Write>(writer:&mut W,job:&AgentJob,io:&mut WriterIo<'_>,key:Arc<()>,limit_open:&dyn Fn()->bool)->Executed {
     let req=&job.request;let start=job.resume.unwrap_or_default();
     let mut run=Run { request:req,plan:&job.plan,key,journal:job.journal.clone(),env:start,acc:Accepted::default(),resumed:job.resume.is_some(),journaled:false,journal_uncertain:false };
     let calls=calls_for(&job.plan,&start);
@@ -1007,7 +1030,8 @@ fn execute_started<W:Write>(writer:&mut W,job:&AgentJob,io:&mut WriterIo<'_>,key
     let mut prev: Option<Phase> = None;
     for (phase, bytes) in calls {
         // Spacing that already exists in the transport is kept; every wait voids the proof.
-        if prev == Some(Phase::Clear) && job.plan.clear_settle_ms > 0 {
+        let after_clear = prev == Some(Phase::Clear);
+        if after_clear && job.plan.clear_settle_ms > 0 {
             (io.sleep)(Duration::from_millis(job.plan.clear_settle_ms));
             proven = false;
         }
@@ -1043,14 +1067,33 @@ fn execute_started<W:Write>(writer:&mut W,job:&AgentJob,io:&mut WriterIo<'_>,key
                     return run.done(run.stop(loss.reason(), exact), false);
                 }
             }
-            if first_byte {
-                (io.on_first_byte)();
-                first_byte = false;
+            // A7119: a limit choice may appear after admission or during the submit gap.
+            // Frame-bound controls have their own generation and spend-policy check.
+            if (first_byte || after_clear || phase == Phase::Submit) && req.origin != "modal-key" && limit_open() {
+                req.mark_lost();
+                return run.done(run.stop("limit_form".into(), off == 0), false);
             }
             proven = false;
-            let slice = &bytes[off..];
-            let native=req.native_call(run.env,run.acc,true);
-            match writer.write(slice) {
+            let slice=&bytes[off..];
+            let emergency=job.guard.as_ref().filter(|g|first_byte && g.cycle_spend.get().is_some());
+            let native=if let Some(g)=emergency {
+                if !g.emergency_prepare(||!req.is_cancelled() && job.proof.recheck_context(phase,&ProofContext{
+                    request:req,plan:&job.plan,envelope:run.env,accepted:run.acc,resumed:run.resumed,
+                    phase_offset:off,next_phase:Some(phase)}).is_ok()) {
+                    return run.done(run.stop(GUARD_ABORTED.into(),true),false);
+                }
+                let Some(call)=req.emergency_native(g,run.env,run.acc) else {
+                    return run.done(run.stop(GUARD_ABORTED.into(),true),false);
+                };
+                call
+            }else{
+                if first_byte {(io.on_first_byte)();}
+                req.native_call(run.env,run.acc,true)
+            };
+            let result=writer.write(slice);
+            if emergency.is_some() && result.as_ref().is_ok_and(|n|*n>0){(io.on_first_byte)();}
+            first_byte=false;
+            match result {
                 Ok(0) => {
                     run.acc.calls+=1; native.complete(0,run.env,run.acc);
                     return run.done(run.stop("transport:write_zero".into(), false), true);
@@ -1075,6 +1118,7 @@ fn execute_started<W:Write>(writer:&mut W,job:&AgentJob,io:&mut WriterIo<'_>,key
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
                     run.acc.calls+=1; native.complete(0,run.env,run.acc);
+                    if emergency.is_some(){return run.done(run.stop(GUARD_ABORTED.into(),true),false);}
                 },
                 Err(e) => {
                     // Write::write's Err contract accepts no bytes; native panics use the RAII unknown path.

@@ -32,7 +32,7 @@ MARK_SIZE = dict((s, ("{{cys:SIZE:%s}}" % s).encode()) for s in SUFFIXES)
 MARK_ANY = re.compile(rb"\{\{cys:[^}]*\}\}")
 GRAMMAR = {"VER": re.compile(rb"[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}"), "SIZE": re.compile(rb"[0-9]{1,6}")}
 GRAMMAR_BYTES = {"VER": b"0123456789.", "SIZE": b"0123456789"}
-NAME_RE = re.compile(r"^\./assets/[A-Za-z0-9._-]+\.js$")
+NAME_RE = re.compile(r"^\./(?:assets|js)/[A-Za-z0-9._-]+\.js\Z")
 MIDDOT = b" \xc2\xb7 "
 DEFENDER_MARKER = b'data-cys-release-marker="windows-defender-guidance-v2"'   # verify-release-remote.py:66 (same bytes)
 # index.html owner-rule counts the verifier asserts only AFTER publication (verify-release-remote.py:78-83 @9da2418d);
@@ -41,6 +41,17 @@ INDEX_REQUIRED = ((b"dl-hero__macnote", 0), (b"dl-hero__winnote", 1), (b"App Tra
 REPIN_PAGE = ("python3 scripts/download_page_check.py --pin-page <reviewed-page.html> --profile %s --version %s "
               "--sizes-from <asset-dir> --out <new-skeleton>")
 REPIN_JS = "python3 scripts/download_page_check.py --pin-js --page <reviewed-page.html> --assets <dir>  (changed: %s %s)"
+# Profiles whose skeleton is COMPOSED, never pinned from a page (row 30, CEO A5810, head 712). The downloads page
+# carries release text that names the version as fixed text, so "every occurrence of the version is a slot"
+# (_skeleton_from) cannot find its slots - 28 occurrences for 12 slots on the reviewed 0.15.5 page - and a page whose
+# count happened to match would pin release text as slots. --pin-page refuses these profiles before it reads the page;
+# the gate's re-pin hints name the route.
+KIT_ROUTE = {
+    "downloads": ("compose the downloads skeleton from its reviewed template and the approved release block with "
+                  "the D5 skeleton kit (prepare_skeleton.py --block <approved block>; kept with the release evidence, "
+                  "not in this repository), have it reviewed, pass its folder to scripts/homepage-kit/kit.py "
+                  "--skeletons, and set PROFILES['downloads/index.html'].skeleton_sha256 in the reviewed commit"),
+}
 CTX = 48
 
 # name, rel (public path under the docroot = homepage-switch.py PAGES_ORDER key), skeleton_name (file uploaded beside
@@ -49,24 +60,17 @@ CTX = 48
 Profile = collections.namedtuple("Profile", "name rel skeleton_name skeleton_sha256 ver_slots size_suffixes js_pins "
                                             "advisory required")
 
-JS_PINS = {                    # the index page's whole module closure, crawled 2026-10-29 00:22:46 KST (live/closure.json)
-    "./assets/main-e5a35f84.js": "55a5c84f43182d61d68bf8bae6bfa725bcd915f158a94a20bc42ef75b21e3a70",
-    "./assets/site-data-yksQaPPU.js": "3f43b5255249fb5f834adf2a8d195305dd41f9d8f2fdad210a59edf08a1524d9",
-    "./assets/i18n-e5a35f84.js": "4d208bb2e62c81b9827becf14cc0f1daa8c9c3f21cdb8ecfd80e8ef17704f3a0",
-    "./assets/atlas-scene-core-CGx_Hj8_.js": "711247fe57b49529d8e9c2a0b6210bd9738b8157853bd4a7d98c1c0bb0bc25d5",
-    "./assets/search-core-e5a35f84.js": "dc7be38372fc9b796c32e7a30230255eee13414d5c6dc73d1cfa12a0484756f0",
-    "./assets/share-core-DrF7S8Yr.js": "1688f2687c09255672ecde1f8aa10919da3680ac1165cb73e9acea5e35b00689",
-    "./assets/reading-core-zBtetisa.js": "36896b7f7c186c1ecc05b8dcda568de9ad30be0063e41528857d252f21b528a3",
-    "./assets/i18n-core-7d3fbee3.js": "7d3fbee31b926fffea79bc06f4a588960474cf93c0573b68905d2896c4e47994",
+JS_PINS = {                    # reviewed v2 index closure, captured at the 0.15.5 publication
+    "./js/home.js": "2116e8874e51b8fd9d483998a8eac817b3fb324156993a392621de3ff488757f",
 }
 
 PROFILES = {                    # the ONLY place a slot count, a skeleton pin or a JS pin is written (D-2, D-3)
     "index.html": Profile("index", "index.html", "index.skeleton",
-                          "68c7b582a1bdefc1b6cf8bc1c8c7ec3843acda50882d0ec0f6713c65a1635e6c",   # rig/skeleton-index-20261029.tpl
+                          "16f06149b4d48209c66caf816f89e510464edad56ef5a5b5414129c4fcbcb845",   # reviewed v2 index
                           9, SUFFIXES, JS_PINS, "index-parser", INDEX_REQUIRED),
     "downloads/index.html": Profile("downloads", "downloads/index.html", "downloads-index.skeleton",
-                                    "1ed35f22695a9a0660536556127b03669cfe717b606cd5565a85967a98b4575c",
-                                    # rig/skeleton-downloads-20261029.tpl
+                                    "b67998478e77b8d48dea47a1de1d3bfa0e48c1a818ae03355c024ee330f2084d",
+                                    # the reviewed 0.15.5 D5 AFTER downloads page
                                     12, (), {}, "downloads-lint", ((DEFENDER_MARKER, 1),)),
 }
 
@@ -201,6 +205,11 @@ def _advisory_codes(advisory, page):
     return out
 
 
+def _repin(profile, ver):
+    """The re-pin route a gate message names: the kit route for a composed skeleton (KIT_ROUTE), else --pin-page."""
+    return KIT_ROUTE.get(profile.name) or REPIN_PAGE % (profile.name, ver)
+
+
 def check_publish(page, tpl, profile, ver, sizes_bytes, fetch, advisory=None):
     """The gate for a page that is about to be (or has been) published. -> list of (code, detail); empty = pass.
     The advisory layer runs last and can only add entries (it never sees the list built before it)."""
@@ -216,7 +225,7 @@ def check_publish(page, tpl, profile, ver, sizes_bytes, fetch, advisory=None):
         return [("PAGE-DIFF", "%s: first differing byte at offset %d; page[%d:]=%r ; expected[%d:]=%r ; re-pin (our "
                  "reviewed commit, never the owner): %s" % (profile.rel, off, max(0, off - CTX), _ctx(page, off),
                                                             max(0, off - CTX), _ctx(want, off),
-                                                            REPIN_PAGE % (profile.name, ver)))]
+                                                            _repin(profile, ver)))]
     errs = check_js(profile.js_pins, fetch)
     if advisory is not None:
         errs = errs + _advisory_codes(advisory, page)
@@ -228,7 +237,7 @@ def check_js(js_pins, fetch):
     errs = []
     for name in sorted(js_pins):
         if not NAME_RE.match(name):
-            errs.append(("SCRIPT-NAME", "pinned name %r is not ./assets/<file>.js" % name))
+            errs.append(("SCRIPT-NAME", "pinned name %r is not a file under ./assets/ or ./js/" % name))
             continue
         b = fetch(name) if fetch is not None else None
         if b is None:
@@ -250,7 +259,7 @@ def check_input(page, tpl, profile):
         off, msg = err
         return None, [("LIVE-DRIFT", "%s: %s at offset %d: %r ; the live page is not the pinned skeleton - review the "
                        "change, then re-pin: %s" % (profile.rel, msg, off, _ctx(page, off),
-                                                    REPIN_PAGE % (profile.name, "<old>")))]
+                                                    _repin(profile, "<old>")))]
     return vals, []
 
 
@@ -288,11 +297,14 @@ def pin_from(page, ver, sizes_mib, profile, advisory):
     return t
 
 
-def make_advisory(profile, tpl, ver, sizes_bytes, fetch, js_pins=None):
-    """Mac only. Loads the advisory module (NOT uploaded to the server) lazily, by explicit path beside this file, and
-    returns the one-contract adapter: page_bytes -> [(code, detail), ...]."""
+def make_advisory(profile, tpl, ver, sizes_bytes, fetch, js_pins=None, *, fetch_versioned=None):
+    """Return the advisory adapter. HTTP callers supply a fetch for the reviewed versioned request.
+
+    Local pinning and rendering use pinned files, which have no HTTP query component.
+    """
     return _advisory_module().adapter(profile, tpl, ver, sizes_bytes, fetch,
-                                      profile.js_pins if js_pins is None else js_pins)
+                                      profile.js_pins if js_pins is None else js_pins,
+                                      fetch_versioned=fetch_versioned)
 
 
 def main(argv):
@@ -331,6 +343,11 @@ def main(argv):
         sys.stderr.write("--pin-page needs exactly one of --old-skeleton (re-pin: the diff is printed) or --first-pin\n")
         return 2
     prof = [p for p in PROFILES.values() if p.name == a.profile][0]
+    if prof.name in KIT_ROUTE:                               # before the page is read (row 30): never pinned from a page
+        sys.stderr.write("REFUSED (no pin written): --pin-page does not pin the %s page - its release text names the "
+                         "version as fixed text, so its slots cannot be found from a page. Instead: %s\n"
+                         % (prof.name, KIT_ROUTE[prof.name]))
+        return 1
     page = open(a.pin_page, "rb").read()
     sizes_bytes = {}
     for s in prof.size_suffixes:

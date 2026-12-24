@@ -22,6 +22,7 @@
 #   depts.json 에서 빠진 부서 레인은 최신 1세대만(최종 상태 보관 · 이력 미보관). compute_gc 참조.
 #   ★B317-R1: 부모(d478d97f) 판정을 바닥으로 합집합 — 이 판은 부모가 보관하던 세대를 지우지 않는다(위 예외만).
 # B-317: 적재 = 전 레인 round(카드·노드 TODO·법 묶음) + 레인별 정본 카드(capture_lanes) · DB/WAL/SHM/.bak 제외.
+# 0156-ROSTER(B-257): 각 레인 팩의 장기기억(<pack>/memory/*.md)도 적재한다 — 0건이면 누락으로 적는다.
 # D-07: TODO glob 0건도 필수 누락으로 기록하고, autopilot.json 선택부재는 별도 계수한다.
 # D-07: dry-run 은 디렉터리 생성·임시 세대 청소 없이 보관 대상만 표시한다.
 # D-07: .tmp-* 는 살아 있는 pid 를 보호하고, 죽은 pid 는 60초·pid 불명은 3600초 후 청소한다.
@@ -35,6 +36,7 @@
 #   javis_state_snapshot.py self-test              # 원자성/중단내성 실증(격리 임시폴더)
 
 import argparse
+import collections
 import errno
 import fnmatch
 import glob as _glob
@@ -344,10 +346,20 @@ def default_sources(home=HOME, state_root=None, depts_json=None, windows=None, l
         for p in sorted(_glob.glob(os.path.join(proj_round, LAW_CORPUS_GLOB))):
             if not _capture_excluded(p):
                 _add_src(p)
+        # ★0156-ROSTER(B-257): 팩의 장기기억(javis_memory 의 저장소)이 어느 세대에도 없었고 누락으로도 뜨지 않았다. 출하 팩은
+        #   memory/MEMORY.md 를 갖고 있으므로 0건은 TODO 와 같이 패턴을 남겨 누락으로 뜬다. 팩 꼴이 아닌 `_round` 레인은 제외.
+        if os.path.basename(proj_round) == "round":
+            mem = os.path.join(os.path.dirname(proj_round), "memory")
+            for p in sorted(_glob.glob(os.path.join(_glob.escape(mem), "*.md"))) or [os.path.join(mem, "*.md")]:
+                _add_src(p)
         if card:
             _add_src(card)   # 부서 레인은 round 카드와 같은 경로(중복 제거) · 본부는 `~/_round/SESSION_STATE.md`
-    srcs.extend(sorted(_glob.glob(os.path.join(
-        home, ".claude*", "projects", "*", "memory", "*.md"))))
+    # ★0156-ROSTER(4부): 부서 좌석의 계정 폴더는 ~/.cys/claude* 다 — 그 좌석 기억도 담는다. 링크로 두 이름이 된 파일은 한 번만(먼저 담긴 이름).
+    real = {os.path.realpath(p): None for p in srcs}
+    for acct in (os.path.join(home, ".claude*"), os.path.join(home, ".cys", "claude*")):
+        for p in sorted(_glob.glob(os.path.join(acct, "projects", "*", "memory", "*.md"))):
+            real.setdefault(os.path.realpath(p), p)
+    srcs.extend(filter(None, real.values()))
     return srcs
 
 # GC 파라미터
@@ -548,14 +560,26 @@ def do_snapshot(sources=None, gen_root=GEN_ROOT, dry_run=False, crash_hook=None,
     }
     if cards:
         manifest["canonical_cards"] = dict(cards)
+    names = collections.Counter(os.path.basename(x) for x in set(present))
     try:
         for src in present:
-            digest = _sha256(src)
-            st = os.stat(src)
+            # ★0156-ROSTER: 기억 파일은 많고 도는 중에도 지워진다 — 하나를 못 열면 그 파일만 누락으로 적고 세대는 살린다
+            #   (같은 세대에 topology.json 이 있다). 본문이 이 기계에 없는 파일(macOS SF_DATALESS)은 열지 않는다.
+            is_memory = os.path.basename(os.path.dirname(src)) == "memory"
+            try:
+                st = os.stat(src)
+                if is_memory and getattr(st, "st_flags", 0) & 0x40000000:
+                    raise OSError(errno.EDEADLK, "dataless", src)
+                digest = _sha256(src)
+            except OSError:
+                if not is_memory:
+                    raise
+                manifest["missing"].append(src)
+                continue
             base = os.path.basename(src)
             # 소스명 충돌 방지: 경로 해시 접두
             dest_name = base
-            if any(os.path.basename(x) == base for x in present if x != src):
+            if names[base] > 1:
                 tag = hashlib.sha256(src.encode()).hexdigest()[:8]
                 dest_name = f"{tag}__{base}"
             dest = os.path.join(tmp_dir, dest_name)
@@ -571,6 +595,10 @@ def do_snapshot(sources=None, gen_root=GEN_ROOT, dry_run=False, crash_hook=None,
                 "src_mtime": st.st_mtime,
             })
 
+        lost = len(manifest["missing"]) - n_missing
+        if lost:
+            n_missing += lost
+            incomplete = (incomplete or " — INCOMPLETE") + " · 열지 못한 기억 파일 %d건" % lost
         mpath = os.path.join(tmp_dir, "manifest.json")
         with open(mpath, "w", encoding="utf-8") as mf:  # ★(0.14.48 · A) 기본 인코딩에 맡기지 않는다 — 읽는 쪽과 모드가 달라도 같은 바이트
             json.dump(manifest, mf, indent=2, ensure_ascii=False)
@@ -621,7 +649,7 @@ def do_snapshot(sources=None, gen_root=GEN_ROOT, dry_run=False, crash_hook=None,
 
     gen_name = os.path.basename(final_dir)
     print("[snapshot] 세대 생성: %s  (파일 %d건, 누락 %d건, 선택부재 %d건)%s" %
-          (gen_name, len(present), n_missing, len(optional_absent), incomplete))
+          (gen_name, len(manifest["files"]), n_missing, len(optional_absent), incomplete))
 
     # 3) GC
     kept, deleted = do_gc(gen_root=gen_root, dry_run=False)

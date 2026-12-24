@@ -288,7 +288,7 @@ def case4_snapshot_runbook():
         check("④ runbook=MANUAL_RESTORE.ps1 존재", rb.endswith("MANUAL_RESTORE.ps1") and os.path.exists(rb), rb)
         body = open(rb, encoding="utf-8-sig").read() if os.path.exists(rb) else ""
         selfcontained = ("cys daemon install" in body and "schtasks /Query /TN" in body
-                         and "cys list" in body and "cys ping" in body
+                         and "cys daemon start" in body and "cys ping" in body
                          and all(("--role %s" % r) in body for r in roster)
                          and "javis_phoenix" not in body and "launchctl" not in body)
         check("④ runbook 자기완결(schtasks+cys만·집행/launchctl 미호출)", selfcontained)

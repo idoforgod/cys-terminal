@@ -19,8 +19,14 @@ timing 절차 2)이 본다 — 기계 floor는 타이밍, 비전은 시각, 둘�
   edit_decisions.json = {"schema_version":1, "render_runtime":"...", "fps":<레이트>, "tracks":[
     {"kind":"avatar|broll|graphic|caption|audio|music", "elements":[
       {"id":"g1", "in_ticks":<틱>, "out_ticks":<틱>, "intended_ticks"?:<틱>,
-       "mode"?:"fullscreen|left-card|rounded-crop-pip", "transition"?:"cut|dissolve|slide",
-       "source"?:"..."}]}]}
+       "mode"?:"fullscreen|left-card|rounded-crop-pip|split-demo", "transition"?:"cut|dissolve|slide",
+       "source"?:"...", "windows"?:{"left":{x,y,w,h,source},"right":{x,y,w,h,source}}}]}]}
+    split-demo(좌우 나란히 데모): element.mode="split-demo" 이면 windows.left·windows.right 둘 다 필요 —
+      각 창 {x,y,w,h(픽셀·정수·w,h>0), source|clip(비어있지 않은 문자열: 그 창에 넣을 클립)}.
+      두 창은 프레임 안(0<=x, x+w<=frame.width, y+h<=frame.height)이고 겹침 면적이 0이어야 하며(모서리 접촉 허용)
+      나란히 배치: left 창이 right 창보다 완전히 왼쪽(left.x+left.w <= right.x)이고 두 창이 같은 가로 띠를 공유(세로 구간이 겹침) —
+      x 구간이 겹치는 상하 배치·대각선 배치는 거부. 프레임은 최상위 "frame":{"width":W,"height":H}, 없으면 1920x1080.
+      windows 는 mode=split-demo 에서만 허용. 기존 fullscreen·left-card·rounded-crop-pip 검증은 그대로.
     intended_ticks=의도 진입 큐(틱)·in_ticks=실제 진입(틱). 둘 다 있는 element만 타이밍 대상.
   호환(W0-1 flat): 최상위 "elements"|"graphics" + 초 단위 "intended"/"in"/"start"도 읽는다(틱 우선).
   fps 우선순위: --fps > --probe <비디오>(ffprobe) > IR "fps". 셋 다 없으면 exit 2.
@@ -76,14 +82,16 @@ OUT_KEYS = ("out", "end")
 
 # ── 정전 IR 스키마(edit_decisions.schema.json) 하드롤 검증 어휘 (jsonschema 미사용·house style) ──
 SCHEMA_VERSION = 1
-TOP_KEYS = ("schema_version", "render_runtime", "fps", "ticks_per_second", "tracks")
+TOP_KEYS = ("schema_version", "render_runtime", "fps", "ticks_per_second", "frame", "tracks")
 TOP_REQUIRED = ("schema_version", "render_runtime", "fps", "tracks")
 TRACK_KEYS = ("kind", "elements")
 TRACK_REQUIRED = ("kind", "elements")
 TRACK_KINDS = ("avatar", "broll", "graphic", "caption", "audio", "music")
-EL_KEYS = ("id", "in_ticks", "out_ticks", "intended_ticks", "mode", "transition", "source")
+EL_KEYS = ("id", "in_ticks", "out_ticks", "intended_ticks", "mode", "transition", "source", "windows")
 EL_REQUIRED = ("id", "in_ticks", "out_ticks")
-EL_MODES = ("fullscreen", "left-card", "rounded-crop-pip")
+EL_MODES = ("fullscreen", "left-card", "rounded-crop-pip", "split-demo")
+DEFAULT_FRAME = (1920, 1080)  # split-demo 의 프레임 기본값(최상위 "frame" 이 없을 때)
+WIN_KEYS = ("x", "y", "w", "h", "source", "clip")
 EL_TRANSITIONS = ("cut", "dissolve", "slide")
 
 
@@ -428,7 +436,56 @@ def cmd_boundaries(args):
 
 
 # ── validate: 정전 IR(edit_decisions.json) 하드롤 구조 검증 ──
-def _validate_element(el, where):
+def _int(v):
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _validate_windows(el, where, frame):
+    """split-demo 창 검증: 양쪽 창·오른쪽 클립·프레임 안·겹침 0·left 가 왼쪽. mode≠split-demo 면 windows 거부."""
+    errs = []
+    ws = el.get("windows")
+    if el.get("mode") != "split-demo":
+        return ["%s windows 는 mode=split-demo 에서만 허용(mode=%r)" % (where, el.get("mode"))] if "windows" in el else []
+    if not isinstance(ws, dict):
+        return ["%s split-demo 는 windows {left,right} 객체 필요" % where]
+    for k in ws:
+        if k not in ("left", "right"):
+            errs.append("%s.windows 미지 키 %r — left|right" % (where, k))
+    rects = {}
+    for side in ("left", "right"):
+        w = ws.get(side)
+        ww = "%s.windows.%s" % (where, side)
+        if not isinstance(w, dict):
+            errs.append("%s split-demo %s 창 누락" % (where, side))
+            continue
+        for k in w:
+            if k not in WIN_KEYS:
+                errs.append("%s 미지 키 %r — %s" % (ww, k, "|".join(WIN_KEYS)))
+        clip = w.get("source", w.get("clip"))
+        if not (isinstance(clip, str) and clip.strip()):
+            errs.append("%s 클립(source|clip) 누락 — split-demo %s 창에 넣을 클립이 없다" % (ww, side))
+        bad = [k for k in ("x", "y", "w", "h") if not _int(w.get(k))]
+        if bad:
+            errs.append("%s %s 정수 필요" % (ww, "·".join(bad)))
+            continue
+        if w["x"] < 0 or w["y"] < 0 or w["w"] <= 0 or w["h"] <= 0:
+            errs.append("%s x,y>=0 · w,h>0 필요(%r)" % (ww, (w["x"], w["y"], w["w"], w["h"])))
+            continue
+        if w["x"] + w["w"] > frame[0] or w["y"] + w["h"] > frame[1]:
+            errs.append("%s 프레임 %dx%d 밖(x+w=%d, y+h=%d)" % (ww, frame[0], frame[1], w["x"] + w["w"], w["y"] + w["h"]))
+        rects[side] = (w["x"], w["y"], w["x"] + w["w"], w["y"] + w["h"])
+    if len(rects) == 2:
+        a, b = rects["left"], rects["right"]
+        if a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]:
+            errs.append("%s split-demo 두 창이 겹침(left %r · right %r)" % (where, a, b))
+        if a[2] > b[0]:  # 나란히(side-by-side): left 가 끝난 뒤(또는 맞닿은 곳)에서 right 가 시작해야 한다 — x 구간이 겹치면 상하 배치다
+            errs.append("%s 좌우 나란히 아님: left 창은 right 창보다 완전히 왼쪽이어야 함(left x=%d..%d, right x=%d..%d — 가로 %d px 겹침)" % (where, a[0], a[2], b[0], b[2], a[2] - b[0]))
+        if not (a[1] < b[3] and b[1] < a[3]):  # 같은 가로 띠(행)를 공유해야 한다 — 대각선 배치는 나란히가 아니다
+            errs.append("%s 좌우 나란히 아님: 두 창이 같은 가로 띠를 공유하지 않음(left y=%d..%d, right y=%d..%d)" % (where, a[1], a[3], b[1], b[3]))
+    return errs
+
+
+def _validate_element(el, where, frame=DEFAULT_FRAME):
     errs = []
     if not isinstance(el, dict):
         return ["%s 객체 아님" % where]
@@ -455,6 +512,7 @@ def _validate_element(el, where):
         errs.append("%s transition 무효(%r) — %s" % (where, el.get("transition"), "|".join(EL_TRANSITIONS)))
     if "source" in el and not isinstance(el.get("source"), str):
         errs.append("%s source 는 문자열" % where)
+    errs += _validate_windows(el, where, frame)
     return errs
 
 
@@ -479,6 +537,14 @@ def validate_ir(obj):
         rate = normalize_rate(obj.get("fps"))
         if rate is None or ticks_per_frame(rate[0], rate[1]) is None:
             errs.append("fps 표현 불가(%r) — 표준 레이트 아님(120000 격자·추측 반올림 거부)" % obj.get("fps"))
+    frame = DEFAULT_FRAME
+    if "frame" in obj:
+        fr = obj.get("frame")
+        if (isinstance(fr, dict) and set(fr) == {"width", "height"} and _int(fr["width"]) and _int(fr["height"])
+                and fr["width"] > 0 and fr["height"] > 0):
+            frame = (fr["width"], fr["height"])
+        else:
+            errs.append("frame 은 {width,height} 양의 정수(%r)" % (fr,))
     if "tracks" in obj:
         tracks = obj.get("tracks")
         if not isinstance(tracks, list) or not tracks:
@@ -503,7 +569,7 @@ def validate_ir(obj):
                         errs.append("%s.elements 배열 아님" % w)
                     else:
                         for j, el in enumerate(els):
-                            errs += _validate_element(el, "%s.elements[%d]" % (w, j))
+                            errs += _validate_element(el, "%s.elements[%d]" % (w, j), frame)
     return errs
 
 
@@ -715,6 +781,54 @@ def self_test():
     vir("ir-good-full", ir(tracks=[{"kind": "graphic", "elements": [
         {"id": "g1", "in_ticks": 0, "out_ticks": 8008, "intended_ticks": 0,
          "mode": "left-card", "transition": "slide", "source": "gfx/g1.html"}]}]), True)
+
+    # ── split-demo + 기존 모드 무회귀 ──
+    def sd(win=None, mode="split-demo", **top):
+        el = {"id": "s1", "in_ticks": 0, "out_ticks": 8000, "mode": mode}
+        if win is not None:
+            el["windows"] = win
+        return ir(tracks=[{"kind": "broll", "elements": [el]}], **top)
+    L_ = {"x": 0, "y": 0, "w": 960, "h": 1080, "source": "clips/left.mp4"}
+    R_ = {"x": 960, "y": 0, "w": 960, "h": 1080, "source": "clips/right.mp4"}
+    vir("sd-valid", sd({"left": L_, "right": R_}), True)
+    vir("sd-valid-clip-alias", sd({"left": L_, "right": {"x": 960, "y": 0, "w": 960, "h": 1080, "clip": "clips/r.mp4"}}), True)
+    vir("sd-valid-custom-frame", sd({"left": L_, "right": R_}, frame={"width": 1920, "height": 1080}), True)
+    vir("sd-overlap", sd({"left": L_, "right": dict(R_, x=900)}), False, "겹침")
+    vir("sd-touching-ok", sd({"left": L_, "right": R_}), True)
+    vir("sd-out-of-frame", sd({"left": L_, "right": dict(R_, x=1200)}), False, "프레임")
+    vir("sd-out-of-frame-small", sd({"left": L_, "right": R_}, frame={"width": 1280, "height": 720}), False, "프레임")
+    vir("sd-missing-right-clip", sd({"left": L_, "right": {k: v for k, v in R_.items() if k != "source"}}), False, "클립")
+    vir("sd-missing-right-window", sd({"left": L_}), False, "right 창 누락")
+    vir("sd-no-windows", sd(None), False, "windows")
+    vir("sd-left-is-right", sd({"left": R_, "right": L_}), False, "왼쪽")
+    # 1920x1080 에서 left=(0,0,960,540) right=(1,540,960,540) — 면적 겹침 0 이지만 상하 배치(가로 959 px 겹침)
+    vir("sd-stacked-959px-overlap", sd({"left": {"x": 0, "y": 0, "w": 960, "h": 540, "source": "l.mp4"}, "right": {"x": 1, "y": 540, "w": 960, "h": 540, "source": "r.mp4"}}), False, "좌우 나란히 아님")
+    vir("sd-stacked-exact-column", sd({"left": {"x": 0, "y": 0, "w": 960, "h": 540, "source": "l.mp4"}, "right": {"x": 0, "y": 540, "w": 960, "h": 540, "source": "r.mp4"}}), False, "좌우 나란히 아님")
+    vir("sd-diagonal-no-shared-row", sd({"left": {"x": 0, "y": 0, "w": 960, "h": 540, "source": "l.mp4"}, "right": {"x": 960, "y": 540, "w": 960, "h": 540, "source": "r.mp4"}}), False, "같은 가로 띠")
+    vir("sd-same-row-offset-ok", sd({"left": {"x": 0, "y": 270, "w": 900, "h": 540, "source": "l.mp4"}, "right": {"x": 1000, "y": 100, "w": 900, "h": 540, "source": "r.mp4"}}), True)
+    vir("sd-one-px-short-gap-ok", sd({"left": {"x": 0, "y": 0, "w": 959, "h": 1080, "source": "l.mp4"}, "right": {"x": 960, "y": 0, "w": 960, "h": 1080, "source": "r.mp4"}}), True)
+    vir("sd-one-px-x-overlap", sd({"left": {"x": 0, "y": 0, "w": 961, "h": 1080, "source": "l.mp4"}, "right": {"x": 960, "y": 0, "w": 960, "h": 1080, "source": "r.mp4"}}), False, "좌우 나란히 아님")
+    vir("sd-bad-window-int", sd({"left": dict(L_, w=9.5), "right": R_}), False, "정수")
+    vir("sd-zero-size", sd({"left": dict(L_, w=0), "right": R_}), False, "w,h>0")
+    vir("sd-bad-frame", sd({"left": L_, "right": R_}, frame={"width": 0, "height": 1080}), False, "frame")
+    vir("sd-windows-on-left-card", sd({"left": L_, "right": R_}, mode="left-card"), False, "split-demo 에서만")
+    vir("fullscreen-still-ok", sd(None, mode="fullscreen"), True)
+    vir("left-card-still-ok", sd(None, mode="left-card"), True)
+    vir("pip-still-ok", sd(None, mode="rounded-crop-pip"), True)
+    # 스키마 파일과 이 검증기는 같은 어휘를 말한다 — 한쪽만 바뀌면 여기서 드러난다
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "schemas", "edit_decisions.schema.json"), encoding="utf-8") as f:
+        sch = json.load(f)
+    s_el, s_win = sch["$defs"]["element"], sch["$defs"].get("window", {})
+    for what, in_schema, in_code in (
+            ("top keys", sch["properties"], TOP_KEYS), ("top required", sch["required"], TOP_REQUIRED),
+            ("element keys", s_el["properties"], EL_KEYS), ("element required", s_el["required"], EL_REQUIRED),
+            ("modes", s_el["properties"]["mode"]["enum"], EL_MODES),
+            ("transitions", s_el["properties"]["transition"]["enum"], EL_TRANSITIONS),
+            ("window keys", s_win.get("properties", ()), globals().get("WIN_KEYS", ("windows",)))):
+        if set(in_schema) != set(in_code):
+            failures.append("schema %s: file %s != checker %s" % (what, sorted(in_schema), sorted(in_code)))
+    if not any(c.get("then") == {"required": ["windows"]} for c in s_el.get("allOf", [])):
+        failures.append("schema: split-demo does not require windows")
 
     # ── 정전 IR(tracks·정수 틱) cmd_check 라운드트립 ──
     with tempfile.TemporaryDirectory(prefix="check-timeline-ir-") as td2:

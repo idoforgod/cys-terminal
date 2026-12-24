@@ -136,6 +136,8 @@ fn parse_redact_flag(params: &Value) -> Result<bool, &'static str> {
 /// feed.push 자동 request_id의 프로세스 내 유일성 보장 카운터
 static FEED_REQ_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+const LIMIT_RECOVERY: &str = "To continue, open this window in the app and press the key there, then start the app again if the key is still refused.";
+
 /// PTY 쓰기 채널 send 결과 → RPC 응답 (성공 시 None)
 fn try_write(
     surface: &crate::state::Surface,
@@ -153,6 +155,278 @@ fn try_write(
             Some(err_response(id, "write_failed", "surface writer closed"))
         }
     }
+}
+
+/// Ghost g3: [`try_write`] for a counted plain write (same error answers).
+fn try_write_counted(
+    surface: &crate::state::Surface,
+    req: crate::state::WriteReq,
+    counted: crate::writer_gate::CountedWrite,
+    id: &Value,
+) -> Option<Value> {
+    try_write_input(surface, req, Some(counted), crate::writer_gate::InputSource::Machine, id)
+}
+
+fn try_write_input(
+    surface: &crate::state::Surface, req: crate::state::WriteReq,
+    counted: Option<crate::writer_gate::CountedWrite>, source: crate::writer_gate::InputSource, id: &Value,
+) -> Option<Value> {
+    match surface.write_tx.try_send_input(req, counted, source) {
+        Ok(()) => None,
+        Err(std::sync::mpsc::TrySendError::Full(_)) => Some(err_response(
+            id,
+            "write_stalled",
+            "surface input channel full (pane not consuming input)",
+        )),
+        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+            Some(err_response(id, "write_failed", "surface writer closed"))
+        }
+    }
+}
+
+/// Ghost g3 (frozen design: "count committed text/edit effects, not successful RPC scheduling"; rev1: "a failed write adds
+/// nothing; partial or outcome-unknown writes keep the measurable accepted part and a visible unresolved remainder"). The
+/// accounting of one plain `surface.send_text` body: its in-flight share now (call inside `input_gate`), and the settlement
+/// the writer runs after the native write - under `input_gate`, the accepted prefix of the WRITTEN bytes goes through the
+/// ordinary step (★설계 C D5′: count by the bytes actually written), a machine body is owner-marked as before (A2 D0 ·
+/// R3SH-1), and only then is the in-flight share released; a partial or unknown remainder is made visible as
+/// `surface.write_partial` (the Agent arm's event: kind, accepted and unresolved bytes, never replayed). Nothing is charged
+/// for a request that is refused or discarded unwritten. (No seat-row key: the org.status row key set is pinned whole.)
+/// First step of the answer's wait for a counted write's settlement (`surface.send_text`, [`await_counted_settlement`]): all an
+/// owner's keystroke waits, and only when the writer was idle. A machine body waits on for the settlement itself.
+const COUNTED_SETTLE_WAIT_MS: u64 = 200;
+
+/// Ghost step 14 (head ruling 76a309afc91b8189): the hang guard of a machine body's wait for its settlement - only for a pane
+/// that stops reading its input, never a correctness premise (see [`await_counted_settlement`]). The idle-shell write's bounds
+/// (`state::IDLE_SHELL_REACH_MS` + `state::IDLE_SHELL_WRITE_MS`).
+const COUNTED_SETTLE_HANG_MS: u64 = 4_000;
+
+/// Ghost step 14 (head ruling 76a309afc91b8189: no decision may rest on a timing bound): the `surface.send_text` answer's wait
+/// for its counted write's settlement. A machine body waits for the settlement EVENT, so its owner mark (A2 D0) is committed
+/// when its sender reads the answer, however late a loaded writer settles it (INT step 14: queued behind a Return's 150 ms
+/// minimum gap, the old 200 ms bound left 50 ms). [`COUNTED_SETTLE_HANG_MS`] only guards against a pane that stops reading its
+/// input: past it the answer goes out with the line unsettled, and every reader keeps treating it so - counted in flight
+/// (`Surface::pending_view`), owner unknown (`Surface::pending_input_owner`: no return ticket made or kept, not machine
+/// residue) - never as machine-free. An owner's keystroke waits at most [`COUNTED_SETTLE_WAIT_MS`] and only on an idle writer:
+/// behind other work it answers unsettled at once (Ghost g3), so no reader can rest on that wait.
+fn await_counted_settlement(settled: &std::sync::mpsc::Receiver<()>, machine: bool, _pid: u32) {
+    // wallclock: guard - a write to a pane that reads its input settles in microseconds; a keystroke's answer decides nothing.
+    match settled.recv_timeout(std::time::Duration::from_millis(COUNTED_SETTLE_WAIT_MS)) {
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) if machine => {}
+        _ => return,
+    }
+    #[cfg(test)]
+    if !settle_checkpoint(_pid) {
+        return;
+    }
+    // wallclock: guard - the hang guard of a pane that stops reading its input; on expiry the line stays unsettled.
+    let _ = settled.recv_timeout(std::time::Duration::from_millis(COUNTED_SETTLE_HANG_MS - COUNTED_SETTLE_WAIT_MS));
+}
+
+fn counted_send(
+    daemon: &Arc<Daemon>,
+    surface: &Arc<crate::state::Surface>,
+    req: &crate::state::WriteReq,
+    origin: crate::governance::InputOrigin,
+    owner: Option<crate::governance::InputOwner>,
+    text: &str,
+) -> (crate::writer_gate::CountedWrite, std::sync::mpsc::Receiver<()>) {
+    use crate::governance::InputOrigin;
+    use crate::state::CountedReceipt as R;
+    let written = match req {
+        crate::state::WriteReq::Data(b) | crate::state::WriteReq::Program(b) => b.clone(),
+        _ => Vec::new(),
+    };
+    // A forwarded terminal reply that this pane's query record admits whole is charged nothing by the settlement (Ghost g2),
+    //   so it puts nothing in flight either: queued behind a submit CR's min gap it must not read as a human draft. The
+    //   settlement still admits it for real and charges whatever it then decides.
+    // Ghost FIX1 M2 (head ruling 7c598592973bb6ed; codex major M2): only where the parser's paste context proves the whole
+    //   write non-editing through its settlement - no envelope open or half-read in the settled state, and no write ahead of
+    //   it in flight that can still leave one open before this write settles. Inside an envelope the settlement charges
+    //   reply-shaped bytes as pasted human text, so they keep their whole share.
+    // Ghost FIX2 (head ruling 6bd32dfb127109e3; codex FIX1 read, major): a complete write ahead - plain text, or a body fenced
+    //   whole - cannot open an envelope and does not reserve the reply. Reserving behind it sent a plain shell's paired Return
+    //   into a queue that never submits the body.
+    let outside_paste = !surface.paste_may_open_in_flight() && {
+        let st = surface.pending_input.lock().unwrap_or_else(|e| e.into_inner());
+        !st.in_paste && st.tail.is_empty()
+    };
+    let asked_reply = origin == InputOrigin::Human
+        && cys::mousereport::is_pure_terminal_autoreply(text)
+        && outside_paste
+        && surface.terminal_queries.lock().unwrap_or_else(|e| e.into_inner()).would_admit(text, std::time::Instant::now());
+    let share = if asked_reply { 0 } else { written.len() as u64 };
+    let token = surface.begin_input_in_flight(
+        share,
+        origin == InputOrigin::Human,
+        crate::governance::write_can_leave_paste_open(&written),
+    );
+    let (d, s, text) = (daemon.clone(), surface.clone(), text.to_string());
+    let (done, settled) = std::sync::mpsc::sync_channel(1);
+    let settle = Box::new(move |receipt: R, token: crate::state::InFlightToken| {
+        let accepted = receipt.accepted(written.len());
+        let unresolved = match receipt {
+            R::Partial { .. } | R::Unknown { .. } => (written.len() - accepted) as u64,
+            R::Written | R::Refused => 0,
+        };
+        {
+            let _gate = s.input_gate.lock().unwrap_or_else(|e| e.into_inner());
+            let next = s.apply_written_input(&written[..accepted], origin);
+            if origin == InputOrigin::Machine && accepted > 0 && next.count > 0 {
+                if let Some(o) = owner {
+                    s.mark_pending_input_owner(o);
+                    if receipt == R::Written {
+                        s.inject_track.note_body(&text, Some(o));
+                    }
+                }
+            }
+            drop(token);
+        }
+        if let R::Partial { .. } | R::Unknown { .. } = receipt {
+            let kind = if matches!(receipt, R::Partial { .. }) { "partial" } else { "unknown" };
+            d.bus.publish(
+                "surface.write_partial",
+                "surface",
+                Some(s.id),
+                json!({"surface_ref": cys::surface_ref(s.id), "kind": kind, "accepted_bytes": accepted,
+                       "unresolved_bytes": unresolved,
+                       "note": "Only the accepted prefix is counted; the remainder is unresolved. Never replay automatically."}),
+            );
+        }
+        let _ = done.try_send(());
+    });
+    // Ghost step 14 test seam: a stalled settlement holds here, on the writer thread, before the charge.
+    #[cfg(test)]
+    let settle: Box<dyn FnOnce(R, crate::state::InFlightToken) + Send> = match take_settle_stall(surface.pid) {
+        Some(stall) => Box::new(move |receipt: R, token: crate::state::InFlightToken| {
+            stall.hold();
+            settle(receipt, token)
+        }),
+        None => settle,
+    };
+    (crate::writer_gate::CountedWrite { token, settle, at_turn: false }, settled)
+}
+
+/// Ghost step 14 (head ruling 76a309afc91b8189) test seam: holds the next counted settlement of one pane on its writer thread,
+/// so a `surface.send_text` answer meets a settlement that comes later than [`COUNTED_SETTLE_WAIT_MS`] without a sleep race.
+/// Keyed by the pane's OS pid (unique across the parallel test daemons; surface ids are not), like the idle-shell seams in
+/// state.rs. Dropping the handle releases the settlement and leaves the registry, so a failing test never leaves a writer held.
+#[cfg(test)]
+pub(crate) struct SettleStall {
+    pid: u32,
+    armed: std::sync::atomic::AtomicBool,
+    released: std::sync::Mutex<bool>,
+    cv: std::sync::Condvar,
+    late: std::sync::atomic::AtomicBool,
+    unobserved: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(test)]
+static SETTLE_STALLS: std::sync::Mutex<Vec<Arc<SettleStall>>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(crate) struct SettleStallHandle(Arc<SettleStall>);
+
+/// Hold the next counted settlement of the pane whose shell is `pid` until the handle is dropped (or the answer's checkpoint
+/// releases it).
+#[cfg(test)]
+pub(crate) fn stall_counted_settlement(pid: u32) -> SettleStallHandle {
+    let stall = Arc::new(SettleStall {
+        pid,
+        armed: true.into(),
+        released: std::sync::Mutex::new(false),
+        cv: std::sync::Condvar::new(),
+        late: false.into(),
+        unobserved: false.into(),
+    });
+    SETTLE_STALLS.lock().unwrap_or_else(|e| e.into_inner()).push(stall.clone());
+    SettleStallHandle(stall)
+}
+
+#[cfg(test)]
+impl SettleStall {
+    fn registered(pid: u32) -> Option<Arc<SettleStall>> {
+        SETTLE_STALLS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|s| s.pid == pid).cloned()
+    }
+
+    fn release(&self) {
+        *self.released.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.cv.notify_all();
+    }
+
+    fn hold(&self) {
+        let mut released = self.released.lock().unwrap_or_else(|e| e.into_inner());
+        while !*released {
+            released = self.cv.wait(released).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+#[cfg(test)]
+impl SettleStallHandle {
+    /// The answer found the settlement unobserved past [`COUNTED_SETTLE_WAIT_MS`] (its checkpoint ran).
+    pub(crate) fn late(&self) -> bool {
+        self.0.late.load(Ordering::Acquire)
+    }
+
+    /// At that point the answer goes out with the settlement still held: the hang guard's expiry, without its wall-clock wait.
+    pub(crate) fn unobserved(self) -> Self {
+        self.0.unobserved.store(true, Ordering::Release);
+        self
+    }
+}
+
+#[cfg(test)]
+impl Drop for SettleStallHandle {
+    fn drop(&mut self) {
+        SETTLE_STALLS.lock().unwrap_or_else(|e| e.into_inner()).retain(|s| !Arc::ptr_eq(s, &self.0));
+        self.0.release();
+    }
+}
+
+/// Writer side: the stall the next counted settlement of this pane holds on (taken once).
+#[cfg(test)]
+fn take_settle_stall(pid: u32) -> Option<Arc<SettleStall>> {
+    SettleStall::registered(pid).filter(|s| s.armed.swap(false, Ordering::AcqRel))
+}
+
+/// Answer side ([`await_counted_settlement`]): the settlement was not observed within [`COUNTED_SETTLE_WAIT_MS`]. Releases a
+/// held settlement and goes on waiting (`true`), or answers now (`false`, [`SettleStallHandle::unobserved`]).
+#[cfg(test)]
+fn settle_checkpoint(pid: u32) -> bool {
+    let Some(stall) = SettleStall::registered(pid) else {
+        return true;
+    };
+    stall.late.store(true, Ordering::Release);
+    if stall.unobserved.load(Ordering::Acquire) {
+        return false;
+    }
+    stall.release();
+    true
+}
+
+/// Ghost FIX2 B (head ruling ca46d032daab97a9): the count effect of a key handed while counted writes are in flight. A counted
+/// write is charged by its settlement on the writer, after the native write - later than a key applied at hand-off, so the key's
+/// effect would land before the body it follows. The writer applies it at the key's own turn instead
+/// ([`crate::writer_gate::CountedWrite::at_turn`]): the same step on the same bytes as at hand-off, under `input_gate`. Until
+/// then its bytes are in flight like any counted request. Call inside `input_gate`.
+/// Ghost FIX2 B2 (head 659 ruling on W-GHOST-B2-ASK-GUARD-658.md): the step lands only if nothing outside the writer chain
+/// touched the line since the hand-off ([`crate::state::Surface::only_writer_chain_since`]) - the 0.15.3 idle-shell rule: an
+/// older key never resets a newer owner draft, while the body ahead settled by the writer (B's case) still lets it land.
+fn key_at_turn(surface: &Arc<crate::state::Surface>, key_bytes: &[u8]) -> crate::writer_gate::CountedWrite {
+    let bytes = key_bytes.to_vec();
+    let paste = crate::governance::write_can_leave_paste_open(&bytes);
+    let token = surface.begin_input_in_flight(bytes.len() as u64, false, paste);
+    let handed = surface.writer_chain_mark();
+    let s = surface.clone();
+    let settle = Box::new(move |_nothing_written_yet: crate::state::CountedReceipt, token: crate::state::InFlightToken| {
+        let _gate = s.input_gate.lock().unwrap_or_else(|e| e.into_inner());
+        if s.only_writer_chain_since(handed) {
+            s.charge_in_writer_chain(|| s.apply_pending_input(&bytes, crate::governance::InputOrigin::Machine));
+        }
+        drop(token);
+    });
+    crate::writer_gate::CountedWrite { token, settle, at_turn: true }
 }
 
 /// Resolve target surface from params: "surface_id" accepts 31, "31", "surface:31".
@@ -464,6 +738,164 @@ fn live_cwds_legacy(pids: &[u32]) -> std::collections::HashMap<u32, String> {
         .collect()
 }
 
+/// ★리뷰 F2/F3: does another seat, living or ended, hold the conversation `cand` (its pin or its registered file)?
+fn session_held_elsewhere(daemon: &Daemon, sid: u64, cand: &str) -> bool {
+    daemon.surfaces.lock().unwrap().values().any(|o| {
+        o.id != sid
+            && (o.agent_session_id.lock().unwrap().as_deref() == Some(cand)
+                || o.registered_transcript.lock().unwrap().as_deref().is_some_and(|p| {
+                    std::path::Path::new(p).file_stem().and_then(|s| s.to_str()) == Some(cand)
+                }))
+    })
+}
+
+/// ★R3-1: a seat's pin moves to a proven conversation - compare-and-swap (a pin that moved meanwhile is not overwritten: false,
+/// nothing written), the display record, the conversation epoch, the save (a seat with a role) and the event with old and new pin.
+fn swap_session_pin(daemon: &Arc<Daemon>, surface: Arc<crate::state::Surface>, current: &Option<String>, new_sid: String, source: Option<&str>) -> bool {
+    {
+        let mut pin = surface.agent_session_id.lock().unwrap();
+        if *pin != *current {
+            return false;
+        }
+        // F-01 (U4-4): a successful repin is a new session — invalidate the display
+        //   record; a raced/rejected compare claims nothing.
+        let _display_write = crate::activity::IdentityWrite::begin(&surface);
+        *pin = Some(new_sid.clone());
+    }
+    // ★(0.14.52 · S-a C7b) `/clear` started a new conversation: a partial write held for the old one
+    //   never resumes into it (S4-1 "same conversation epoch"). The statusline's correction: only the record was wrong.
+    if source != Some("statusline") {
+        surface.bump_conversation_epoch();
+    }
+    // 역할 좌석만 topology 에 실린다 — 가드는 별도 문장(role 락을 쥔 채 persist 하면 자기 교착).
+    let has_role = surface.role.lock().unwrap().is_some();
+    if has_role {
+        crate::governance::persist_topology(daemon);
+    }
+    daemon.bus.publish(
+        "usage.session_repinned",
+        "usage",
+        Some(surface.id),
+        json!({"from": current, "to": new_sid, "source": source,
+               "persisted": has_role, "surface_ref": cys::surface_ref(surface.id)}),
+    );
+    true
+}
+
+/// A5816 gap 2 + row j + gap 5: the witness of a transcript proven from the seat's own top Claude (process `top`), with that
+/// Claude's own profile words as `args` when it has any (flags and paths only); saved when it changed.
+fn note_launch_witness(daemon: &Arc<Daemon>, surface: &Arc<crate::state::Surface>, transcript: &std::path::Path, top: Option<u32>) {
+    let cwd = top.and_then(|p| live_cwds(&[p]).remove(&p));
+    let mut new = crate::governance::launch_witness_of(transcript, cwd.as_deref(), crate::state::now_epoch());
+    if let (Some(w), Some(words)) = (new.as_mut(), top.and_then(crate::governance::own_profile_of)) {
+        w["args"] = json!(words);
+    }
+    let changed = new.is_some() && {
+        let mut cur = surface.launch_witness.lock().unwrap();
+        let same = cur.as_ref().zip(new.as_ref()).is_some_and(|(c, n)| {
+            ["folder", "session_id", "cwd", "args"].iter().all(|k| c[*k] == n[*k])
+        });
+        if !same {
+            *cur = new;
+        }
+        !same
+    };
+    let has_role = surface.role.lock().unwrap().is_some();
+    if changed && has_role {
+        crate::governance::persist_topology(daemon);
+    }
+}
+
+/// A5877 (CEO, 12-20): a Claude seat whose status line keeps reporting another conversation than its pin gets the pin put right
+/// - the same swap, save and event as /clear - once every proof holds (usage::pin_differs_step, usage::report_repin_verdict).
+/// A refusal is logged once per conversation and reason. A healthy seat costs one comparison.
+fn self_correct_pin(daemon: &Arc<Daemon>, surface: &Arc<crate::state::Surface>, caller_pid: u32, session_file: &str) {
+    let path = std::path::Path::new(session_file);
+    let Some(said) = crate::usage::extract_session_id("claude", path).filter(|s| crate::usage::is_plausible_session_id(s)) else { return };
+    let pin = surface.agent_session_id.lock().unwrap().clone();
+    let since = crate::usage::pin_differs_step(&mut surface.pin_differs.lock().unwrap(), pin.as_deref(), &said, crate::state::now_epoch());
+    let Some(since) = since else { return };
+    let bin = surface.agent_meta.lock().unwrap().as_ref().map(|(_, b)| b.rsplit(['/', '\\']).next().unwrap_or(b).to_string()).unwrap_or_default();
+    let top = || crate::governance::caller_top_agent_pid(surface.pid, caller_pid, &bin);
+    let verdict = crate::usage::report_repin_verdict(
+        path,
+        since,
+        |cand| session_held_elsewhere(daemon, surface.id, cand),
+        || crate::usage::clear_lineage(surface.pid, caller_pid, &bin, crate::governance::STATUSLINE_SCRIPT),
+        || top().and_then(|p| live_cwds(&[p]).remove(&p)),
+    );
+    match verdict {
+        Ok(new_sid) => {
+            if swap_session_pin(daemon, surface.clone(), &pin, new_sid, Some("statusline")) {
+                // the seat's registered file and the base of its next /clear follow the pin
+                *surface.registered_transcript.lock().unwrap() = Some(session_file.to_string());
+                *surface.repin_anchor.lock().unwrap() = Some(session_file.to_string());
+                *surface.pin_differs.lock().unwrap() = None;
+                note_launch_witness(daemon, surface, path, top());
+            }
+        }
+        Err(reason) => {
+            let first = surface.pin_differs.lock().unwrap().as_mut().is_some_and(|d| std::mem::replace(&mut d.said, reason) != reason);
+            if first {
+                daemon.bus.publish(
+                    "usage.session_repin_skipped",
+                    "usage",
+                    Some(surface.id),
+                    json!({"reason": reason, "pin": pin, "source": "statusline", "transcript": session_file,
+                           "surface_ref": cys::surface_ref(surface.id)}),
+                );
+            }
+        }
+    }
+}
+
+/// A7135 C: the conversation an agy seat's own status line names becomes its pin (topology `session_id`): asked from inside the seat, below
+/// exactly one agy and the pack's status line script, with the conversation's file there and no other record that names it (cys::agy_own) - else
+/// refused, both records stay, one line in the log; when they only could not be read, it is looked at again, at most once a minute. Reports count
+/// in the order their processes began: an older one never replaces a newer one.
+fn note_agy_conversation(daemon: &Arc<Daemon>, surface: &Arc<crate::state::Surface>, caller_pid: u32, said: &str) {
+    let Ok(born) = cys::process_observation::observe(caller_pid).map(|p| (p.identity.birth_seconds, p.identity.birth_microseconds)) else { return };
+    let mut last = surface.agy_report.lock().unwrap(); // held to the end: one report of a seat at a time
+    if born < last.0 {
+        return;
+    }
+    last.0 = born;
+    let (pin, now) = (surface.agent_session_id.lock().unwrap().clone(), crate::state::now_epoch());
+    let refused_before = last.1.clone().filter(|(id, _)| id == said).map(|(_, again)| again);
+    if pin.as_deref() == Some(said) || refused_before.is_some_and(|again| now < again) || !cys::agy_own::is_there(&cys::home_dir(), said) {
+        return;
+    }
+    let bin = surface.agent_meta.lock().unwrap().as_ref().map(|(_, b)| b.rsplit(['/', '\\']).next().unwrap_or(b).to_string()).unwrap_or_default();
+    let script = if cfg!(windows) { cys::agy_statusline::SCRIPT_CMD } else { cys::agy_statusline::SCRIPT };
+    if crate::usage::clear_lineage(surface.pid, caller_pid, &bin, script) != Some((1, true)) {
+        return;
+    }
+    let role = surface.role.lock().unwrap().clone();
+    let saved = crate::governance::load_topology(daemon);
+    let named = |e: &Value| e["role"].as_str() != role.as_deref() && cys::agy_own::names(e, said);
+    let other = if session_held_elsewhere(daemon, surface.id, said) || saved.as_array().is_some_and(|rows| rows.iter().any(named)) {
+        Ok(Some("another record of this lane names it".to_string()))
+    } else if saved.is_null() {
+        Err("the records of this lane cannot be read".to_string())
+    } else {
+        cys::agy_own::elsewhere(said, cys::agy_own::other_records(&daemon.socket_path))
+    };
+    // named elsewhere: for good; not to be read now: looked at again
+    if let Some((why, again)) = other.map_or_else(|why| Some((why, now + 60.0)), |named| named.map(|why| (why, f64::INFINITY))) {
+        if refused_before.is_none() || again.is_infinite() {
+            eprintln!("[cysd] agy conversation {said} refused for {} ({}): {why}", role.as_deref().unwrap_or("-"), cys::surface_ref(surface.id));
+        }
+        last.1 = Some((said.to_string(), again));
+        return;
+    }
+    if *surface.role.lock().unwrap() != role {
+        return; // the seat took another role while the records were read: the next report counts
+    }
+    // the first pin of a seat starts no new conversation in it; a moved one does
+    let source = if pin.is_some() { "agy" } else { "statusline" };
+    swap_session_pin(daemon, surface.clone(), &pin, said.to_string(), Some(source));
+}
+
 /// 단순 글롭 매칭: '*'만 와일드카드, 나머지는 리터럴 (역할 패턴용 — reviewer-*)
 pub fn glob_match(pattern: &str, value: &str) -> bool {
     let mut re = String::from("^");
@@ -509,7 +941,7 @@ fn migrate_seat_queue(
     //   승계만 그 규약 밖이었다. 지금은 같은 헬퍼를 쓴다: 인계를 **취소**하고, 취소에 실패한
     //   (=이미 쓰기로 확정된) 항목만 구 좌석에 남긴다. 대기 항목은 종전대로 전부 이관된다.
     let drained: Vec<crate::state::QueueEntry> =
-        governance::drain_active_except_inflight(prev);
+        governance::drain_departing_active(prev);
     if drained.is_empty() {
         return; // 이관 0건 — 이벤트도 없다(발행은 사실의 파생)
     }
@@ -525,6 +957,16 @@ fn migrate_seat_queue(
         Some(next.id),
         crate::state::queue_migrated_payload(prev.id, next.id, role, &drained),
     );
+}
+
+#[cfg(test)]
+pub(crate) fn test_migrate_seat_queue(
+    daemon: &Arc<Daemon>,
+    prev: &Arc<crate::state::Surface>,
+    next: &Arc<crate::state::Surface>,
+    role: &str,
+) {
+    migrate_seat_queue(daemon, prev, next, role);
 }
 
 /// ★SEAT 승계 고지 — **무음 승계 금지**.
@@ -2428,6 +2870,11 @@ fn draft_gate_denied_response(
         _ => cys::MSG_TYPING_GUARD,
     };
     let mut message = format!("{base} [{}:{}]", cys::DRAFT_GATE_TAG, why.as_str());
+    if why == DraftGateDenied::LimitForm {
+        message.push(' ');
+        message.push_str(LIMIT_RECOVERY);
+        message.push_str(" A head may dismiss the limit form with a frame-bound Escape.");
+    }
     if let Some(ms) = settle_hint {
         message.push_str(&cys::send_settle_suffix(ms));
     }
@@ -2586,7 +3033,7 @@ fn submit_settle_proof(
                 .then_some(SEND_SETTLE_RETRY_MIN_MS)
         }),
         // ★(수정 2회차 FV1-1) pause 중 정착 재시도 거부는 증명하지 않는다(재시도가 pause 를 뚫는다).
-        DraftGateDenied::HumanDraft { .. } | DraftGateDenied::Modal | DraftGateDenied::Paused => None,
+        DraftGateDenied::HumanDraft { .. } | DraftGateDenied::Modal | DraftGateDenied::LimitForm | DraftGateDenied::Paused => None,
         // ★(0.14.56 · P1 D3) cycle clear only (ClearFirst) - never a Text settle refusal; no proof.
         DraftGateDenied::OwnPasteSettling => None,
     }
@@ -2636,11 +3083,7 @@ fn submit_settle_obs_now(surface: &crate::state::Surface) -> crate::state::Submi
 /// ★(S21-SETTLE) D-12 거부에 붙일 정착 증명(IO 래퍼) — 게이트를 놓은 뒤 부른다(pending_input·inject_track leaf 락).
 fn submit_settle_proof_now(surface: &crate::state::Surface, why: DraftGateDenied) -> Option<u64> {
     let obs = submit_settle_obs_now(surface);
-    let (pending, human) = {
-        let st = surface.pending_input.lock().unwrap_or_else(|e| e.into_inner());
-        let p = surface.pending_input_bytes.load(Ordering::Relaxed);
-        (p, st.human.min(p))
-    };
+    let crate::state::PendingView { count: pending, human, .. } = surface.pending_view(); // Ghost g3: settled + in flight (head ruling D1)
     let machine_body_fresh = pending > 0
         && human == 0
         && surface.pending_input_owner().is_some()
@@ -3285,13 +3728,18 @@ fn send_frame_bound_modal_key(
     expected: u64,
     queued: bool,
 ) -> Value {
-    if queued || !modal_frame_matches(&governance::observe_composer_export(surface), expected) {
+    let escape = bytes.as_slice() == b"\x1b";
+    let allowed = move |frame: &Value| {
+        modal_frame_matches(frame, expected) && (escape || frame["text"].as_str().is_some_and(|text|
+            cys::readiness::claude_limit_form(text) != Some(cys::readiness::ClaudeLimitForm::Spend)))
+    };
+    if queued || !allowed(&governance::observe_composer_export(surface)) {
         return err_response(id, cys::ERR_COMPOSER_KEY_DENIED,
             "no matching published modal frame; nothing was typed. Read with cys read-screen --composer, then send one key with --expect-output-gen. A frame-bound key cannot be persisted with --queued");
     }
     let weak = Arc::downgrade(surface);
     let safety: crate::state::SafetyProbe = Arc::new(move || {
-        weak.upgrade().is_none_or(|s| !modal_frame_matches(&governance::observe_composer_export(&s), expected))
+        weak.upgrade().is_none_or(|s| !allowed(&governance::observe_composer_export(&s)))
     });
     let guard = Arc::new(crate::state::InjectGuard::new(Some(expected), surface.output_gen.clone(), false, Some(safety)));
     let rid = crate::agent_write::new_request_id((daemon.started_at * 1000.0) as u64);
@@ -3318,8 +3766,12 @@ fn send_frame_bound_modal_key(
                         _ => 0,
                     };
                     if accepted > 0 {
+                        let held = s.queue_hold.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+                            .is_some_and(|h| h.kind == crate::state::QueueHoldKind::PartialExact && h.resume.is_some());
                         let _input = s.input_gate.lock().unwrap();
-                        if s.input_gen.load(Ordering::Acquire) == input_gen {
+                        // Row 78: with a Return withheld under it (a record, or a queue hold that can still resume), this key
+                        //   answered the window; the box keeps its count.
+                        if s.input_gen.load(Ordering::Acquire) == input_gen && !held && s.inject_track.withheld().is_none() {
                             let n = usize::try_from(accepted).unwrap_or(usize::MAX).min(planned.len());
                             s.apply_pending_input(&planned[..n], governance::InputOrigin::Machine);
                         }
@@ -3624,6 +4076,25 @@ fn observe_submit_surface_with(
         chain.push(current);
     }
     None
+}
+
+fn is_fresh_quarantine_head(daemon: &Daemon, caller_pid: Option<u32>) -> bool {
+    let Some(pid) = caller_pid else { return false; };
+    let identity = || cys::process_observation::observe(pid).ok()
+        .and_then(|observed| submit_parent_incarnation(&observed.identity));
+    let Some(accepted_peer) = identity() else { return false; };
+    let Some(surface) = observe_submit_surface(daemon, Some(pid)) else { return false; };
+
+    // Match the role-claim lock order. No role, surface or transition cache
+    // can extend authority past a stale native peer or a lost lane binding.
+    let surfaces = daemon.surfaces.lock().unwrap_or_else(|p| p.into_inner());
+    let roles = daemon.roles.lock().unwrap_or_else(|p| p.into_inner());
+    let role = surface.role.lock().unwrap_or_else(|p| p.into_inner());
+    surfaces.get(&surface.id).is_some_and(|live| Arc::ptr_eq(live, &surface))
+        && roles.get("master") == Some(&surface.id)
+        && role.as_deref() == Some("master")
+        && owned_submit_root_live(&surface)
+        && identity().as_ref() == Some(&accepted_peer)
 }
 
 /// Dormant sampler: dispatch-time PID sample, compatibility grade; not bound to the accepted transport.
@@ -4105,6 +4576,7 @@ fn hold_direct_body(
     caller_pid: Option<u32>,
     params: &Value,
     received_at: std::time::Instant,
+    note: Value,
 ) -> Value {
     let sid = surface.id;
     let Some(caller) = submit_caller_key(daemon, verified_from, caller_pid, params) else {
@@ -4119,7 +4591,7 @@ fn hold_direct_body(
     sweep_held_submits_on(daemon, surface, now);
     let request_id = crate::agent_write::new_request_id((daemon.started_at * 1000.0) as u64);
     let epoch = surface.agent_epoch.load(Ordering::Acquire);
-    let body = crate::submit_assoc::HeldBody::new(
+    let mut body = crate::submit_assoc::HeldBody::new(
         request_id.clone(),
         caller,
         epoch,
@@ -4127,6 +4599,7 @@ fn hold_direct_body(
         text.to_string(),
         fence == DirectFence::Fenced,
     );
+    body.receipt = note;
     let held = surface.submit_assoc.lock().unwrap_or_else(|e| e.into_inner()).hold(body);
     let mut superseded: Option<String> = None;
     match held {
@@ -4184,6 +4657,8 @@ struct DirectSettle {
     handed_at: std::time::Instant,
     /// `surface.input_injected` payload (None = quiet caller).
     input_event: Option<Value>,
+    /// The receipt of this message, written when the writer reports it written whole (receipts::draft).
+    receipt: Value,
     /// ★(0.14.56 · P1 D6 · design r2 §7) Held bodies this job took out of the association table at hand-off - every held
     ///   body for a clear-first write, its own body for a bound write - settled by the terminal (`settle_reserved`).
     reserved_held: ReservedHeld,
@@ -4261,6 +4736,9 @@ impl DirectSettle {
         *s.last_injected.lock().unwrap() = Some(std::time::Instant::now());
         if let Some(p) = self.input_event {
             daemon.bus.publish("surface.input_injected", "surface", Some(self.sid), p);
+        }
+        if matches!(t, T::WrittenBody { .. } | T::WrittenSubmitted { .. }) {
+            crate::receipts::delivered(&daemon, &s, self.receipt);
         }
         if let T::PartialExact { envelope, reason, .. } | T::PartialUnknown { envelope, reason, .. } = t {
             if !reason.ends_with(SUBMIT_WITHHELD) {
@@ -4378,6 +4856,10 @@ fn enqueue_bound_body(
     verified_from: Option<u64>,
     params: &Value,
 ) -> Value {
+    if let Some(why) = daemon.queue_quarantine_refusal() {
+        restore_held_body(daemon, surface, body);
+        return err_response(id, "queue_quarantine", &why);
+    }
     let sid = surface.id;
     let entry_from = verified_from
         .map(cys::surface_ref)
@@ -4385,16 +4867,24 @@ fn enqueue_bound_body(
     let pushed = {
         let mut q = surface.pending_queue.lock().unwrap();
         if q.len() >= 100 {
-            None
-        } else {
-            let entry = daemon.next_queue_entry(body.text.clone(), entry_from, "send");
+            Err("pending queue cap (100) reached")
+        } else if let Some(mut entry) = daemon.try_next_surface_queue_entry(surface, body.text.clone(), entry_from, "send", None) {
+            entry.receipt = body.receipt.clone();
             q.push_back(entry.clone());
-            Some((entry, q.len()))
+            Ok((entry, q.len()))
+        } else {
+            Err("queue ID sequence exhausted")
         }
     };
-    let Some((entry, depth)) = pushed else {
-        restore_held_body(daemon, surface, body);
-        return err_response(id, "queue_full", "pending queue cap (100) reached");
+    let (entry, depth) = match pushed {
+        Ok(pushed) => pushed,
+        Err(reason) => {
+            restore_held_body(daemon, surface, body);
+            return match daemon.queue_quarantine_refusal() {
+                Some(why) => err_response(id, "queue_quarantine", &why),
+                None => err_response(id, "queue_full", reason),
+            };
+        }
     };
     daemon.bus.publish(
         "queue.enqueued",
@@ -4429,6 +4919,11 @@ fn bind_held_and_write(
     let restore = |b: crate::submit_assoc::HeldBody| restore_held_body(daemon, surface, b);
     let authoritative = params.get("authoritative").and_then(|v| v.as_bool()).unwrap_or(false);
     let exempt = authoritative && authoritative_caller_ok(daemon, verified_from, caller_pid);
+    if governance::seat_limit_form(surface) {
+        restore(body);
+        return draft_gate_denied_response(daemon, surface, id, DirectSendKind::Text,
+            DraftGateDenied::LimitForm, verified_from, None, None);
+    }
     if !exempt {
         let guard = typing_guard_secs();
         if guard > 0
@@ -4494,6 +4989,7 @@ fn bind_held_and_write(
             };
             json!({"bytes": body.text.len(), "from": from, "from_verified": from_verified, "request_id": body.request_id})
         }),
+        receipt: crate::receipts::draft(&body.receipt, &body.text, &body.request_id),
         reserved_held: ReservedHeld::default(),
     };
     let reserved = settle.reserved_held.clone();
@@ -4502,8 +4998,7 @@ fn bind_held_and_write(
     {
         let _gate = surface.input_gate.lock().unwrap();
         if let Some(kind) = gate_kind {
-            let pending = surface.pending_input_bytes.load(Ordering::Relaxed);
-            let human = surface.pending_input.lock().unwrap_or_else(|e| e.into_inner()).human;
+            let crate::state::PendingView { count: pending, human, .. } = surface.pending_view(); // Ghost g3: settled + in flight (head ruling D1)
             if let Some(why) = governance::draft_gate_verdict(kind, pending, human.min(pending), None, false, false) {
                 drop(_gate);
                 restore(body);
@@ -4647,6 +5142,117 @@ pub(crate) fn caller_in_restore_root(
     false
 }
 
+/// A6644: may this caller recover the agent of `surface`? Asked before anything is typed; None = yes. The right is the one that
+/// frees a head from the typing guard (`authoritative_caller_ok`), for the registered agent only, and never for a seat whose
+/// agent may be alive. A caller without a seat (this daemon's own recovery, the app, a plain terminal) passes as it does in
+/// `surface.set_meta`, unless it runs under the daemon of another department: a head recovers seats of its own department only.
+/// `boot` = the step inside `cys boot`, which the head office also runs for a department that it sets up; it stays as it was.
+fn recover_refusal(daemon: &Daemon, surface: &crate::state::Surface, agent: &str, caller_pid: Option<u32>, boot: bool) -> Option<String> {
+    use crate::governance::SeatState;
+    let sid = surface.id;
+    let registered = surface.agent_meta.lock().unwrap().as_ref().map(|(name, _)| name.clone());
+    if registered.as_deref() != Some(agent) {
+        let registered = registered.as_deref().unwrap_or("no agent");
+        return Some(format!("surface {sid} is registered for {registered}, not for {agent}"));
+    }
+    let caller = caller_pid.and_then(|p| resolve_caller_surface(daemon, p));
+    let other = match caller {
+        Some(cs) if cs != sid => {
+            if !authoritative_caller_ok(daemon, Some(cs), caller_pid) {
+                return Some(format!("surface {cs} is not a head of this department and may not recover surface {sid}"));
+            }
+            true
+        }
+        Some(_) => false,
+        None if !boot && caller_pid.is_some_and(of_another_department) => {
+            return Some(format!("the caller belongs to another department and may not recover surface {sid}"));
+        }
+        None => false,
+    };
+    let (seen, ended) = (surface.agent_seen.load(Ordering::Relaxed), surface.agent_exit_notified.load(Ordering::Relaxed));
+    match agent_alive_tri(true, seen, ended) {
+        Some(true) => Some(format!("the agent {agent} of surface {sid} is alive")),
+        // ended, but a person uses the window by now: C-u, the start line and Return would go into that program. Typed in the
+        // window itself, this very command is the one in front.
+        Some(false) if caller != Some(sid) && crate::governance::another_program_in_front(surface) => Some(format!(
+            "the agent {agent} has ended, but another program runs in the window of surface {sid}: end that program there, then recover the seat again"
+        )),
+        // never seen: a head may only take a seat that is known to be an empty shell
+        None if other && SeatState::from_u8(surface.seat_cache.load(Ordering::Relaxed)) != SeatState::Empty => {
+            Some(format!("surface {sid} is not known to be empty, its agent may be starting"))
+        }
+        _ => None,
+    }
+}
+
+/// 0156-DEADSHELL (A57): is this seat a plain shell that its agent left, or that never had one? `org.status` says so (`bare_shell`)
+/// and the formation heartbeat brings the role back in a NEW pane; this one is not typed into. Never: a pane opened with a command of
+/// its own (that program is the root, has no child and reads "empty" while it runs), less than 10 minutes without output (so no young
+/// seat), a person's keys within the hour or an unsent line of theirs, an agent not known to have ended (`seat_takeover_recheck`),
+/// a running restore (phoenix fills the seats one after the other).
+fn bare_shell(daemon: &Daemon, s: &crate::state::Surface) -> bool {
+    use crate::governance::{seat_takeover_recheck, SeatState};
+    use crate::reclaim::{probe_restore_lock, LeaseState};
+    SeatState::from_u8(s.seat_cache.load(Ordering::Relaxed)) == SeatState::Empty
+        && seat_takeover_recheck(s).is_none()
+        && s.cmd == crate::state::default_shell()
+        && s.last_output.lock().unwrap().elapsed().as_secs() >= 600
+        && s.last_human_input.lock().unwrap().is_none_or(|t| t.elapsed().as_secs() >= 3600)
+        && s.pending_input.lock().unwrap_or_else(|e| e.into_inner()).human == 0
+        && probe_restore_lock(&crate::state::state_dir(&daemon.socket_path), "restore.run.lock") == LeaseState::Free
+}
+
+/// A6644: does this very caller hold the permission of `surface.recover_begin`, for the agent that is registered?
+fn holds_recover_permit(surface: &crate::state::Surface, agent: &str, caller_pid: Option<u32>) -> bool {
+    let Some(pid) = caller_pid else { return false };
+    let permit = *surface.recover_permit.lock().unwrap();
+    permit == Some((pid, crate::state::peer_start_time(pid)))
+        && surface.agent_meta.lock().unwrap().as_ref().is_some_and(|(name, _)| name == agent)
+}
+
+/// A6644: does `caller` run under the daemon of another department? A process that has cut itself loose from its window is not
+/// recognised and passes like a plain terminal.
+fn of_another_department(caller: u32) -> bool {
+    #[cfg(test)]
+    if let Some(said) = OF_ANOTHER_DEPARTMENT.with(|c| c.get()) {
+        return said;
+    }
+    let mut sys = sysinfo::System::new();
+    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+    under_another_daemon(caller, std::process::id(), |pid| {
+        let parent = sys.process(sysinfo::Pid::from_u32(pid))?.parent()?;
+        Some((parent.as_u32(), sys.process(parent)?.name().to_string_lossy().into_owned()))
+    })
+}
+
+/// The nearest daemon above `caller` decides. No = it is this one (`own`), or it stands above this one too: then this is a
+/// scratch daemon that was started in the caller's own seat. `above` gives the parent of a process and its name.
+fn under_another_daemon(caller: u32, own: u32, mut above: impl FnMut(u32) -> Option<(u32, String)>) -> bool {
+    let mut nearest = |mut cur: u32| -> Option<u32> {
+        for _ in 0..32 {
+            let (pid, name) = above(cur)?;
+            if pid == own || name == "cysd" || name == "cysd.exe" {
+                return Some(pid);
+            }
+            if pid <= 1 || pid == cur {
+                return None;
+            }
+            cur = pid;
+        }
+        None
+    };
+    match nearest(caller) {
+        Some(daemon) if daemon != own => nearest(own) != Some(daemon),
+        _ => false,
+    }
+}
+
+/// A6644 tests: what the look at the processes above a caller says.
+#[cfg(test)]
+thread_local! {
+    static OF_ANOTHER_DEPARTMENT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// authoritative(타이핑 가드 면제) 권한 가드 — defense-in-depth (agy R1 지적1 · codex R2 강화 · T6 확장).
 /// 두 경로만 면제한다: (a) 발신 surface role∈{master,cso} — 권위 노드의 직접 주입(불변). (b) auto-restore
 /// 가 스폰한 phoenix restore 프로세스(restore_roots)의 **살아있는 자손**, 복원이 도는 동안만 — 콜드부트
@@ -4785,11 +5391,14 @@ pub(crate) fn maybe_fire_context_threshold_at(
     };
     let frozen = daemon.paused.load(Ordering::Relaxed);
     // poison 은 관용한다 — 이 함수는 ②의 유일한 트리거라 부수 상태의 패닉이 발화를 막으면 안 된다.
-    let out = surface
-        .ctx_loop_guard
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .report(&Rep { pct, window, axis, scope: &scope, base, now: now_mono, frozen });
+    let rep=Rep {pct,window,axis,scope:&scope,base,now:now_mono,frozen};
+    let out=if let Some(out)=surface.clear_floor.observe(daemon,surface,&rep,role.as_deref().unwrap_or("")) {
+        out
+    } else {
+        let mut guard=surface.ctx_loop_guard.lock().unwrap_or_else(|e|e.into_inner());
+        guard.floor_veto=false;
+        guard.report(&rep)
+    };
     publish_ctx_guard(daemon, surface, out, source, agent);
 }
 
@@ -5223,6 +5832,7 @@ pub(crate) fn publish_ctx_guard(
     let Some(Verdict::Fire { pct, bar, level, strikes, seq, after_compaction, axis, base, window, observed_age }) = out.fired() else {
         return;
     };
+    if !surface.clear_floor.allows(Some(seq),now) {return;}
     let fire_id = ctx_guard_fire_id(daemon, sid, seq);
     let mut payload = json!({
         "role": role,
@@ -5241,6 +5851,7 @@ pub(crate) fn publish_ctx_guard(
         "observed_age_secs": observed_age.round() as u64,
         // ★(RR2-ROLE-2) 재배달 — 같은 통보(같은 fire_id)를 집행 시도가 사이클을 끝내지 못한 뒤 한 번 더 알린다(새 발화 아님).
         "redelivery": source == "redelivery",
+        "emergency": surface.clear_floor.active(now),
         "action": format!(
             "cys cycle-agent --fire {fire_id}; echo \"rc=$?\" (저장→검증→clear→복원) 집행 대상 — MASTER_DIRECTIVE §컨텍스트 사이클 · rc 87 = \
              그 통보 뒤 사이클이 이미 끝남(재집행 금지) · rc 88 = 다른 집행자의 사이클이 진행 중(송신 0건 · 기다리거나 다시 \
@@ -5848,6 +6459,8 @@ pub(crate) const AUTH_GATE_PRESCRIPTION: &str =
 
 /// 거부 응답의 오류 코드(계약 — 소비부가 문자열로 분기한다).
 pub(crate) const AUTH_GATE_ERROR_CODE: &str = "profile_auth_denied";
+/// A4578 S1-R1 R1: the refusal code of a create of a held role (the CLI maps it to `cys::EXIT_HELD_LOGIN_FOLDER`).
+pub(crate) const B2_HELD_ERROR_CODE: &str = "held_login_folder";
 
 /// CLI 가 `surface.create` 에 실어 보내는 인증 전제 verdict — `profile_gate::report_json` 의
 /// 필드에 **신선도 2필드**(`config_mtime`·`observed_at`)를 더한 형태.
@@ -6069,6 +6682,28 @@ pub(crate) fn auth_gate_message(
 ///
 /// 호출 자리는 `surface.create` 의 ④ active-limit **뒤**, `create_surface_with_env` **앞**
 /// (이 파일 상단 절의 '게이트의 자리' 참조). 여기서만 호출된다.
+/// A4578 M1-c (head ruling 3 M1, one effective folder): the claude folder this create launches and records.
+/// A restore's recorded value wins; else the seat spec's raw `CLAUDE_CONFIG_DIR` (`claude_config_dir_spec`, sent
+/// by the CLI) is expanded ONCE here, in the seat's environment - the caller's env overlay first (the pane gets
+/// it last), then this daemon's own env - so the folder the CLI types is the folder recorded. None = neither
+/// (an old CLI, or not a claude seat): the daemon's own default, as before.
+fn a4578_launch_config_dir(params: &Value) -> Option<String> {
+    if let Some(v) = param_str(params, "claude_config_dir") {
+        return Some(v);
+    }
+    let spec = param_str(params, "claude_config_dir_spec")?;
+    let overlay = params.get("env").and_then(|e| e.as_object());
+    let get = |k: &str| -> Option<String> {
+        // A4578 S1-R1 R11 (G3): the overlay's CLAUDE_CONFIG_DIR is the CLI's expansion of this very template - never an input.
+        match overlay.filter(|_| k != "CLAUDE_CONFIG_DIR").and_then(|m| m.get(k)) {
+            Some(v) => v.as_str().map(String::from),
+            None => std::env::var(k).ok(),
+        }
+    };
+    let home = get("HOME").filter(|h| !h.is_empty()).unwrap_or_else(|| cys::home_dir().to_string_lossy().into_owned());
+    Some(cys::expand_env_template(&spec, &get, &home))
+}
+
 fn surface_create_auth_gate(
     daemon: &Arc<Daemon>,
     id: &Value,
@@ -6107,8 +6742,8 @@ fn surface_create_auth_gate(
         return None;
     }
     // 여기서부터가 유일한 IO 경로다 — **거부를 주장하는 verdict 가 실제로 왔을 때만** 진입한다.
-    let cfg_dir =
-        param_str(params, "claude_config_dir").unwrap_or_else(cys::resolve_claude_config_dir);
+    // A4578 M1-i: the folder the seat will use (recorded, else the expanded spec, else the default).
+    let cfg_dir = a4578_launch_config_dir(params).unwrap_or_else(cys::resolve_claude_config_dir);
     let now = crate::state::now_epoch();
     let observed = config_json_mtime_memo(&cfg_dir, now);
     match auth_gate_decide(&supplied, &cfg_dir, observed, now) {
@@ -6295,6 +6930,24 @@ pub fn dispatch(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>) -> 
     dispatch_received(daemon, req, caller_pid, received)
 }
 
+/// CEO A5990 A: a request that shows the app's token comes from the app, or it is refused before any command sees it. One place for every command.
+pub(crate) fn app_only_refusal(daemon: &Daemon, req: &Request, caller_pid: Option<u32>, peer: Option<cys::app_only::Peer>) -> Option<Reply> {
+    use cys::app_only;
+    if cfg!(test) || !app_only::shown(&req.params) {
+        return None; // a test of the daemon speaks to itself; the rule has its own tests and a rig with a real daemon
+    }
+    let what = app_only::is_the_app(caller_pid, peer).err()?;
+    let allowed = app_only::any_app();
+    let by = window_role(daemon, caller_pid.and_then(|p| resolve_caller_surface(daemon, p)));
+    app_only::note(&cys::pack::pack_dir(), caller_pid.unwrap_or(0), &req.method, if allowed { "allowed" } else { "refused" }, &by, &what);
+    (!allowed).then(|| Reply::Single(err_response(&req.id, app_only::CODE, &app_only::refusal(&what, &crate::state::state_dir(&daemon.socket_path)))))
+}
+
+/// The role of the window a call comes from, for a record.
+fn window_role(daemon: &Daemon, from: Option<u64>) -> String {
+    from.and_then(|sid| daemon.get_surface(sid)).and_then(|s| s.role.lock().unwrap().clone()).unwrap_or_else(|| "outside".into())
+}
+
 pub(crate) fn dispatch_received(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, received: ReceivedRpc) -> Reply {
     let request_id = req.id.clone();
     let at = received.at;
@@ -6334,9 +6987,90 @@ fn idle_shell_failure(id: &Value, r: crate::state::IdleShellResult) -> Value {
     }
 }
 
+/// CEO A5982 a: what a reviewer's window may ask (`cys::reviewer_fence`). The window is known by the kernel's pid of the caller; a window whose first role was a
+/// reviewer's stays one until it closes, because another window can take the role over while its program runs on. A refusal is counted by name.
+fn reviewer_fence_refusal(daemon: &Daemon, method: &str, params: &Value, caller_pid: Option<u32>) -> Option<String> {
+    use cys::{refusing_checks as checks, reviewer_fence as fence};
+    if fence::open(method) {
+        return None;
+    }
+    let me = resolve_caller_surface(daemon, caller_pid?)?;
+    let role = daemon.get_surface(me)?.role.lock().unwrap().clone();
+    if !role.as_deref().is_some_and(fence::is_reviewer) && !crate::repair::first_role_was_reviewer(daemon, me) {
+        return None;
+    }
+    let seat = resolve_surface_id(params).and_then(|sid| daemon.get_surface(sid)).map(|s| {
+        let typed = s.pending_view();
+        let held = s.submit_assoc.lock().unwrap_or_else(|e| e.into_inner()).records().any(|b| b.caller == crate::submit_assoc::CallerKey::Surface(me));
+        fence::Seat {
+            id: s.id,
+            role: s.role.lock().unwrap().clone(),
+            agent: crate::alert_route::seat_is_agent_backed(&s) || s.seat_agent_cache.load(Ordering::Relaxed),
+            own_text: held || s.peek_return_ticket(crate::state::PairKey::Verified(me)).is_some() || (typed.count > 0 && typed.human == 0),
+        }
+    });
+    let question = param_str(params, "request_id").and_then(|r| {
+        let items = daemon.feed_items.lock().unwrap();
+        items.iter().find(|i| i.request_id == r).map(|i| fence::Question { kind: i.kind.clone(), by: i.publisher_surface })
+    });
+    let no = fence::judge(me, method, params, seat, question).err()?;
+    let by = role.unwrap_or_else(|| "reviewer (former)".into());
+    let counted = checks::count(&cys::pack::pack_dir(), checks::REVIEWER_FENCE, &no.name, "refused", &by, no.text.lines().next().unwrap_or_default());
+    daemon.bus.publish("acl.denied", "system", Some(me),
+        json!({"reason": fence::CODE, "path": no.name, "from_role": by, "from_surface": me, "caller_pid": caller_pid, "counted": counted.is_ok()}));
+    Some(no.text)
+}
+
+/// CEO A6043: a text (or a key) that the prompt of `to` would run as a shell command. Not asked for the owner's own typing and for a window that is only a shell.
+fn shell_sign_refusal(daemon: &Daemon, id: &Value, method: &str, to: &crate::state::Surface, params: &Value, from: Option<u64>) -> Reply {
+    use cys::{refusing_checks as checks, shell_sign};
+    let by = window_role(daemon, from);
+    let role = to.role.lock().unwrap().clone().unwrap_or_default();
+    let counted = checks::count(&cys::pack::pack_dir(), checks::SHELL_SIGN, method, "refused", &by, &format!("for {} {role}", cys::surface_ref(to.id)));
+    daemon.bus.publish("acl.denied", "system", from,
+        json!({"reason": shell_sign::CODE, "path": method, "from_role": by, "from_surface": from, "to_surface": to.id, "counted": counted.is_ok(), "caller": params.get("from")}));
+    Reply::Single(err_response(id, shell_sign::CODE, shell_sign::REFUSAL))
+}
+
+/// The owner types it himself, in the app or at a terminal of his own; a window cannot say that of itself.
+fn typed_by_the_owner(daemon: &Daemon, params: &Value, from: Option<u64>) -> bool {
+    caller_is_owner(daemon, params, from) || (from.is_none() && params.get("human").and_then(Value::as_bool).unwrap_or(false))
+}
+
+/// The window runs an agent program, or is the seat of one: its prompt is not a shell's.
+fn has_an_agents_prompt(s: &Arc<crate::state::Surface>) -> bool {
+    s.role.lock().unwrap().is_some() || crate::alert_route::seat_is_agent_backed(s) || s.seat_agent_cache.load(Ordering::Relaxed)
+}
+
 fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, received: &ReceivedRpc) -> Reply {
     let id = req.id.clone();
     let params = req.params;
+    if let Some(text) = reviewer_fence_refusal(daemon, &req.method, &params, caller_pid) {
+        return Reply::Single(err_response(&id, cys::reviewer_fence::CODE, &text));
+    }
+    if req.method == "claude_slot.bootstrap" {
+        let caller = caller_pid.and_then(|pid| resolve_caller_surface(daemon, pid));
+        return Reply::Single(match crate::claude_slot::bootstrap(daemon, &params, caller_pid, caller) {
+            Ok(receipt) => ok_response(&id, receipt),
+            Err(crate::claude_slot::Refusal(code, message)) => err_response(&id, code, message),
+        });
+    }
+    if req.method == "claude_slot.prepare" {
+        let caller = caller_pid.and_then(|pid| resolve_caller_surface(daemon, pid));
+        let lane_head = caller.is_some_and(|sid| {
+            daemon.roles.lock().ok().is_some_and(|roles| roles.get("master") == Some(&sid))
+        });
+        // This token key is scoped to slot admission and grants no generic RPC privilege.
+        let local_operator = caller.is_none()
+            && daemon_token_matches(daemon, &params, "slot_operator_token");
+        let operator = caller.filter(|_| lane_head).map(crate::claude_slot::Operator::LaneHead)
+            .or_else(|| local_operator.then_some(crate::claude_slot::Operator::Local));
+        let result = crate::claude_slot::prepare(daemon, &params, caller_pid, operator);
+        return Reply::Single(match result {
+            Ok(plan) => ok_response(&id, plan),
+            Err(crate::claude_slot::Refusal(code, message)) => err_response(&id, code, message),
+        });
+    }
     // C0 채널 계층: channel.* RPC는 channels 모듈이 전담(단일 위임 — dispatch match 비대화 방지).
     if let Some(sub) = req.method.strip_prefix("channel.") {
         return crate::channels::handle(daemon, sub, &params, &id, caller_pid);
@@ -6367,6 +7101,16 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
     }
     match req.method.as_str() {
         "system.ping" => Reply::Single(ok_response(&id, json!("pong"))),
+
+        // A4578 S7 C: a daemon on Windows has no console and gets no signal, so `cys-dept rotate` asks it: the same patient stop as a SIGTERM elsewhere
+        #[cfg(windows)]
+        "daemon.stop" => {
+            if !crate::governance::stop_request_allowed(daemon, caller_pid) {
+                return Reply::Single(err_response(&id, "forbidden", "a daemon is stopped from the app, not from a seat"));
+            }
+            crate::begin_stop(Arc::clone(daemon), "request", crate::STOP_END, || std::process::exit(0));
+            Reply::Single(ok_response(&id, json!({"stopping": true})))
+        }
 
         // ─── ★(U-22) 훅 결정 프런트도어 — **인메모리 즉답 전용** ──────────────────────────
         //
@@ -6802,6 +7546,8 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     "latest_seq": daemon.bus.latest_seq(),
                     "surface_count": daemon.surfaces.lock().unwrap().len(),
                     "caller": caller,
+                    "start_notice": crate::lane_start::start_notice(), // A4578 A5 A4 place ruling
+                    "lane_notes": crate::lane_watch::lane_notes(), // A4578 A5 P3 ruling Q2 b
                 }),
             ))
         }
@@ -6811,6 +7557,13 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             //   소유권을 잃은 러너가 좌석을 하나 만들고 나서야 거절당한다(좀비 셸).
             if let Some(reply) = lease_gate(daemon, &params, &id, "surface.create") {
                 return reply;
+            }
+            if crate::claude_slot::is_governed_create(&params) {
+                let caller = caller_pid.and_then(|pid| resolve_caller_surface(daemon, pid));
+                return Reply::Single(match crate::claude_slot::create_governed(daemon, &params, caller_pid, caller) {
+                    Ok(receipt) => ok_response(&id, receipt),
+                    Err(crate::claude_slot::Refusal(code, message)) => err_response(&id, code, message),
+                });
             }
             let rows = match param_dim(&params, "rows", DEFAULT_ROWS, MAX_ROWS) {
                 Ok(v) => v,
@@ -6838,6 +7591,16 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                             "role '{r}' is reserved (daemon-derived identity grade — not claimable)"
                         ),
                     ));
+                }
+            }
+            // A4578 S1-R1 R1 (ADD1 X1): a held role (its login folder is unknown) is refused on every create, before any PTY,
+            //   unless the call resolves the hold (only `cys launch-agent --resolve-hold --config-dir` sends it).
+            // D6 (head S1-R2 final): resolving needs a nonblank claude_config_dir; without one the hold stays.
+            let resolve_hold = params.get("resolve_hold").and_then(|v| v.as_bool()) == Some(true)
+                && param_str(&params, "claude_config_dir").is_some_and(|f| !f.trim().is_empty());
+            if let Some(role) = param_str(&params, "role").filter(|_| !resolve_hold) {
+                if let Some(text) = crate::governance::b2_held_refusal(daemon, &role) {
+                    return Reply::Single(err_response(&id, B2_HELD_ERROR_CODE, &text));
                 }
             }
             // ★SEAT: 승계 대상(구 좌석)을 생성 성공 후 마무리(role 해제·큐 이관)하기 위해 상위 스코프에 둔다.
@@ -6908,7 +7671,15 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             }
             // ── 워커 기동 게이트 ② (cmux beginCreate 보상 트랜잭션 흡수) ──
             // (1) idempotency: 같은 key 재시도면 기존 surface 재반환(추가 spawn 0).
-            let idem_key = param_str(&params, "idempotency_key");
+            // A4578 S1-R1 R6: "launch folder" only when this call carried the folder (restore, --config-dir) or the seat spec; a
+            //   fallback to the daemon default (an older CLI, a non-claude seat) is a record, not the folder the CLI typed.
+            let launch_folder_carried =
+                param_str(&params, "claude_config_dir").is_some() || param_str(&params, "claude_config_dir_spec").is_some();
+            // A4578 S1-R1 R8: the reuse key holds the effective folder (the value this create records): another folder is a new seat.
+            let idem_key = param_str(&params, "idempotency_key").map(|k| {
+                let folder = a4578_launch_config_dir(&params).unwrap_or_else(cys::resolve_claude_config_dir);
+                format!("{k}\u{1f}{folder}")
+            });
             if let Some(ref key) = idem_key {
                 // ★락 규약: create_idem 가드를 surfaces 락보다 먼저 닫는다(lock-ordering 오염 회피).
                 //   조회·lazy GC만 별도 스코프로 감싸 sid만 들고 나오고, surfaces 락은 그 다음에 잡는다.
@@ -6924,20 +7695,23 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                         let surfaces = daemon.surfaces.lock().unwrap();
                         surfaces.get(&sid).and_then(|s| {
                             if !s.exited.load(Ordering::Relaxed) {
-                                Some(s.pid)
+                                Some((s.pid, s.claude_config_dir.lock().unwrap().clone()))
                             } else {
                                 None
                             }
                         })
                     };
-                    if let Some(pid) = reuse {
+                    if let Some((pid, cfg)) = reuse {
                         // Reuse preserves the original lifetime creator and TTL
                         // transfer proof; a different caller cannot acquire close
                         // authority by presenting someone else's idempotency key.
+                        // A4578 M1-h: the reuse reply carries the recorded folder too, so a
+                        // retried launch types the daemon's value, never its own env's.
                         return Reply::Single(ok_response(
                             &id,
                             json!({"surface_id": sid, "surface_ref": surface_ref(sid),
-                                   "pid": pid, "idempotent_reuse": true}),
+                                   "pid": pid, "claude_config_dir": cfg, "config_dir_is_launch_folder": launch_folder_carried,
+                                   "idempotent_reuse": true}),
                         ));
                     }
                 }
@@ -6991,7 +7765,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             // ★(P1 이중 방어 1층) 호출자 env 의 CYS_SEAT_TOKEN 키는 **버린다** — 좌석 토큰은
             //   데몬만 발급한다(create_surface_with_env 가 호출자 env **이후** 마지막에 주입 = 2층).
             //   이 필터가 없으면 위조 토큰 주입 봉쇄가 주입 순서 하나에만 기댄다.
-            let env_pairs: Vec<(String, String)> = params
+            let mut env_pairs: Vec<(String, String)> = params
                 .get("env")
                 .and_then(|e| e.as_object())
                 .map(|m| {
@@ -7003,7 +7777,22 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 .unwrap_or_default();
             // (W1) restore가 원 계정 dir을 넘기면 재해소 대신 그대로 고정한다(데몬 env 변동 시 오염 방지).
             // 부재 시 데몬이 자기 env로 결정론 해소해 기록한다(신규 기동). 응답에 기록값을 되돌려준다.
-            let cfg_override = param_str(&params, "claude_config_dir");
+            // A4578 M1-c/d: the spec is expanded once (a4578_launch_config_dir). A value equal to the daemon's own
+            // default takes today's path (None: same record, same trust rule); any other value is pinned like a
+            // restore's (recorded, trust stays false until observed).
+            let launch_cfg = a4578_launch_config_dir(&params);
+            let cfg_override = match (param_str(&params, "claude_config_dir"), launch_cfg.clone()) {
+                (Some(v), _) => Some(v),
+                (None, Some(v)) if v == cys::resolve_claude_config_dir() => None,
+                (None, v) => v,
+            };
+            // A4578 M1-e: Windows types no env, so the pane env carries the folder (after the caller's overlay).
+            if cfg!(windows) {
+                if let Some(v) = &launch_cfg {
+                    env_pairs.retain(|(k, _)| k != "CLAUDE_CONFIG_DIR");
+                    env_pairs.push(("CLAUDE_CONFIG_DIR".to_string(), v.clone()));
+                }
+            }
             match daemon.create_surface_with_env(
                 param_str(&params, "cwd"),
                 param_str(&params, "cmd"),
@@ -7075,12 +7864,18 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                             .unwrap()
                             .insert(key, (s.id, crate::state::now_epoch()));
                     }
+                    // A4578 S1-R1 R1: the owner chose this seat's folder - the role is no longer held in this daemon life.
+                    if resolve_hold {
+                        crate::governance::b2_release_role(daemon, &role_for_announce);
+                    }
                     Reply::Single(ok_response(
                         &id,
                         json!({"surface_id": s.id, "surface_ref": surface_ref(s.id), "pid": s.pid,
                                // (W1) 데몬이 기록한 권위 config_dir 반환 — 호출자(launch/restore)가
                                // resume 사전검증 게이트·restore 인라인 오버라이드의 결정론 소스로 쓴다.
-                               "claude_config_dir": s.claude_config_dir.lock().unwrap().clone()}),
+                               "claude_config_dir": s.claude_config_dir.lock().unwrap().clone(),
+                               // A4578 M1 + S1-R1 R6: the record is the launch folder only when this call carried it.
+                               "config_dir_is_launch_folder": launch_folder_carried}),
                     ))
                 }
                 Err(e) => surface_create_error(&daemon.bus, &id, &e),
@@ -7162,6 +7957,10 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                         )
                         .as_str(),
                         "env_injected": s.env_injected, // RC-3 잔여(T2.1): node-recover 안전판정용
+                        "injected_config_dir": s.injected_config_dir, // A4578 S1-R1 R10 (G1): node-recover's Windows folder check
+                        "launch_witness": s.launch_witness.lock().unwrap().clone(), // A5816: node-recover's target and own words
+                        "pinned_session": s.agent_session_id.lock().unwrap().clone(), // 0156-LOGINPAIR: node-recover's target without a witness
+                        "started_transcript": s.started_transcript.lock().unwrap().clone(), // A6065: launch-agent looks there for the rules it typed
                         // ★(0.14.31 · WP-4 R2 · codex blocking) **생성자 좌석** — 이 좌석을 만든
                         // `surface.create` 의 호출자가 어느 pane 이었나(데몬이 발신 pid 로 도출해
                         // `create_owner` 원장에 기록한 값 · 호출자가 신고할 수 없다 · TTL 120s
@@ -7179,6 +7978,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                             })
                             .map(|(creator, _)| *creator),
                         "claude_config_dir": s.claude_config_dir.lock().unwrap().clone(), // (W1) node-recover resume 게이트용
+                        "order_list_gap": crate::receipts::gap(s), // A5838 R2: the pane title shows it
                         "agent": agent,
                         "agent_alive": agent_alive,
                         // ★(W2 · B6) 각성 래치 — **단방향** 신호다. null 은 NOT-awake 가 아니라
@@ -7298,6 +8098,18 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 Ok(v) => v,
                 Err(e) => return Reply::Single(err_response(&id, "acl_denied", &e)),
             };
+            // A5838 R2: who sent it and the owner order it states, for its receipt. A wrong order is refused before anything is typed.
+            let person = human && operator_token_ok(daemon, &params);
+            let note = match crate::receipts::note(daemon, &params, verified_from, caller_pid, person) {
+                Ok(n) => n,
+                Err(e) => return Reply::Single(err_response(&id, "invalid_params", &e)),
+            };
+            let whole = ["queued", "clear_first"].into_iter().any(|k| params.get(k).and_then(Value::as_bool).unwrap_or(false));
+            if (if whole { cys::shell_sign::runs(&text) } else { cys::shell_sign::runs_typed(&text) })
+                && !idle_shell_only && has_an_agents_prompt(&surface) && !typed_by_the_owner(daemon, &params, verified_from)
+            {
+                return shell_sign_refusal(daemon, &id, &req.method, &surface, &params, verified_from);
+            }
             // ★A9(v4 수리 · D4 DoD "데몬측 예외 1건"): GUI 는 mac 에서 비-휠 마우스 보고를
             // 앱에 forward 하는데 그 경로가 send_input(human=true)라 보고가 사람 타이핑으로
             // 위장된다 — 오너가 pane 을 스크롤해 읽는 동안 --queued 배달이 무기 연기되고
@@ -7319,7 +8131,10 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             //   자동 응답은 정의상 사람 입력이 아니므로 가드를 찍지 않는다. 판정 SOT 는 그대로
             //   cys::mousereport 하나이고(단일 정의처), 새 술어는 is_pure_mouse_report 의
             //   **상위 집합**이라 A9 면제는 축소되지 않는다(lib 상위집합 핀이 고정).
-            if human && !cys::mousereport::is_pure_terminal_autoreply(&text) {
+            let beside = human
+                && !params.get("machine_origin").and_then(Value::as_bool).unwrap_or(false)
+                && governance::beside_the_box(&surface, text.as_bytes());
+            if human && !beside && !cys::mousereport::is_pure_terminal_autoreply(&text) {
                 *surface.last_human_input.lock().unwrap() = Some(std::time::Instant::now());
             }
             // T3-13 권위 전달(clear_first): 잔존 미제출 텍스트를 Ctrl-U로 지운 깨끗한 라인에
@@ -7470,6 +8285,9 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             }
             // followup 모드: 대상이 조용해질 때 배달자(watchdog 틱)가 순서대로 주입
             if queued_param || converted {
+                if let Some(why) = daemon.queue_quarantine_refusal() {
+                    return Reply::Single(err_response(&id, "queue_quarantine", &why));
+                }
                 // ★S1-QUIET (owner rule ①, RULING-S1-QUIET-01): a CLASSED machine line for a head / CEO seat (role master) that
                 //   needs no ruling goes to the lane's seat-line ledger INSTEAD of the queue - nothing is enqueued, so it adds no
                 //   wait and never holds a queue head. No class, an unknown / corrupt class, an up class, another seat, or a
@@ -7517,8 +8335,15 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                         };
                         return Reply::Single(err_response(&id, "queue_full", msg));
                     }
-                    let mut entry = daemon.next_queue_entry(text.clone(), entry_from, "send");
+                    let Some(mut entry) = daemon.try_next_surface_queue_entry(&surface, text.clone(), entry_from, "send", None) else {
+                        let reply = match daemon.queue_quarantine_refusal() {
+                            Some(why) => err_response(&id, "queue_quarantine", &why),
+                            None => err_response(&id, "queue_full", "queue ID sequence exhausted"),
+                        };
+                        return Reply::Single(reply);
+                    };
                     entry.authoritative = authoritative;
+                    entry.receipt = note.clone();
                     // Head placement (§2): behind the pinned prefix and earlier authoritative jobs; every other send keeps the tail.
                     let at = if authoritative {
                         governance::authoritative_insert_pos(&q, &pinned, &surface.inject_reservation_ids())
@@ -7606,6 +8431,18 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             let exempt = authoritative && authoritative_caller_ok(daemon, verified_from, caller_pid);
+            let submit_param = params.get("submit").and_then(|v| v.as_bool()).unwrap_or(false);
+            // A7119: a pane cannot exempt itself by labelling its bytes human.
+            let owner_input = human && !machine_origin && verified_from.is_none() && person;
+            use crate::writer_gate::InputSource;
+            let source = if owner_input { InputSource::Owner }
+                else if verified_from.is_none() && human && !machine_origin && !clear_first && !submit_param
+                    && cys::mousereport::is_pure_terminal_autoreply(&text) { InputSource::TerminalReply }
+                else { InputSource::Machine };
+            if source == InputSource::Machine && governance::seat_limit_form(&surface) {
+                return Reply::Single(draft_gate_denied_response(daemon, &surface, &id,
+                    DirectSendKind::Text, DraftGateDenied::LimitForm, verified_from, None, None));
+            }
             if idle_shell_only {
                 // FIX2 F2: an early refusal only - the binding proof runs in the pane writer right before the write.
                 if let Err(why) = governance::idle_shell_write_proof(&surface) {
@@ -7756,6 +8593,8 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 // 가능성이 크다(원리적으로 차단 불가 = OUT OF SCOPE). 차단하지 않는 이유: dev 가
                 // pane 안에서 GUI 를 띄우는 정상 시나리오를 죽이면 온보딩이 깨진다. 대신 **흔적을
                 // 남긴다** — 막을 수 없는 것을 보이게 하는 것이 이 이벤트의 목적이다.
+                let by = window_role(daemon, verified_from);
+                cys::app_only::note(&cys::pack::pack_dir(), caller_pid.unwrap_or(0), "delivery.operator_token_from_pane", "allowed", &by, &cys::surface_ref(sid));
                 daemon.bus.publish(
                     "delivery.operator_token_from_pane",
                     "system",
@@ -7815,6 +8654,8 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             //   agent, the shell itself in the foreground) runs on the writer thread immediately before the native write;
             //   the answer below waits for what the writer actually did. `None` for every other send (unchanged path).
             let mut idle_gen_at_handoff = 0u64;
+            // Ghost g3: the counted body's settlement signal and whether it is a machine body (see below).
+            let mut counted_settled: Option<(std::sync::mpsc::Receiver<()>, bool)> = None;
             let (mut idle_job, idle_ticket) = if idle_shell_only {
                 let weak = Arc::downgrade(&surface);
                 let proof: crate::state::IdleShellProof = Box::new(move || match weak.upgrade() {
@@ -7840,24 +8681,36 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             //   or an untokened legacy body held untyped (S3-5/S4-3). Shell seats, human keys and GUI insertion keep
             //   the path below byte for byte (C5B-PLAN).
             let agent_seat = surface.agent_meta.lock().unwrap().is_some();
-            let submit_param = params.get("submit").and_then(|v| v.as_bool()).unwrap_or(false);
             let written = direct_fence_bytes(&text, fence).into_owned();
+            let floor_reset=cycle_clear || (clear_first && !human_verified && governance::floor_reset_command(&surface,&text,caller_pid));
             let agent_intent =
-                direct_agent_intent(agent_seat, human, machine_origin, clear_first, submit_param, &written);
+                direct_agent_intent(agent_seat, human && !floor_reset, machine_origin, clear_first, submit_param, &written);
             if idle_shell_only && agent_intent.is_some() {
                 return Reply::Single(err_response(&id, ERR_NOT_IDLE_SHELL, "zero bytes written: an agent runs in this pane"));
             }
             if agent_intent == Some(DirectAgentIntent::Held) {
                 return Reply::Single(hold_direct_body(
-                    daemon, &surface, &id, &text, fence, verified_from, caller_pid, &params, received.at,
+                    daemon, &surface, &id, &text, fence, verified_from, caller_pid, &params, received.at, note,
                 ));
             }
             let quiet = params.get("quiet").and_then(|v| v.as_bool()).unwrap_or(false);
             // ★(0.14.56 · P1 D5) The cycle clear's writer-side guard (`None` for every other direct job).
             let cycle_guard =
                 cycle_fence.map(|(out_gen, in_gen, admitted)| governance::cycle_clear_guard(daemon, &surface, out_gen, in_gen, admitted));
+            let cycle_guard = if floor_reset {
+                surface.clear_floor.refresh(daemon,&surface,crate::usage::ctx_guard_now(daemon));
+                let guard=if surface.clear_floor.active(crate::usage::ctx_guard_now(daemon)) {
+                    governance::emergency_cycle_guard(daemon,&surface,cycle_fence)
+                } else {cycle_guard.unwrap_or_else(|| Arc::new(crate::state::InjectGuard::new(
+                    None,surface.output_gen.clone(),false,None)))};
+                if !surface.clear_floor.writer(daemon,caller_pid,&guard) {
+                    return Reply::Single(err_response(&id,"context_floor_held","zero bytes written: this cycle is no longer authorized"));
+                }
+                Some(guard)
+            } else {cycle_guard};
             #[cfg(test)]
             { if surface.inject_track.win_diag.enabled() { if let Some(g) = &cycle_guard { g.win_diag.enable(); } } }
+            let mut first_call_handoff = crate::state::EmergencyHandoff::new(cycle_guard.as_ref());
             let mut direct_job = match agent_intent {
                 Some(intent) => {
                     let Ok(written) = String::from_utf8(written) else {
@@ -7912,6 +8765,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                             json!({"bytes": text.len(), "from": from, "from_verified": from_verified,
                                    "request_id": request.id})
                         }),
+                        receipt: crate::receipts::draft(&note, &text, &request.id),
                         reserved_held: ReservedHeld::default(),
                     };
                     Some((request, plan, proof, daemon.agent_journal(), settle))
@@ -7946,8 +8800,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             //   그 임계영역에 파일 IO 를 넣으면 배달 경로에 디스크 지연이 들어온다. 같은 유령
             //   행은 바로 아래 `try_write` 실패 경로에도 base 부터 존재했다(신규 노출 아님).
             if let Some(kind) = gate_kind {
-                let pending = surface.pending_input_bytes.load(Ordering::Relaxed);
-                let human = surface.pending_input.lock().unwrap_or_else(|e| e.into_inner()).human;
+                let crate::state::PendingView { count: pending, human, .. } = surface.pending_view(); // Ghost g3: settled + in flight (head ruling D1)
                 if let Some(why) = governance::draft_gate_verdict(
                     kind, pending, human.min(pending), None, false, false,
                 ) {
@@ -7980,6 +8833,9 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     }
                 }
             }
+            // Human input can be admitted while the seat writer is syncing its
+            // spend. Revoke before enqueue, even if accounting runs afterwards.
+            if human_verified && !machine_origin {surface.clear_floor.first_call.invalidate();}
             if let Some((request, plan, proof, journal, settle)) = direct_job.take() {
                 // ★(0.14.56 · P1 D6 · design r2 §7, r1 §7 step 1) A clear-first write erases the line every held body would
                 //   have been typed into under the old two-step, so it reserves them all at hand-off: out of the table now (a
@@ -8006,8 +8862,32 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 }
                 // FIX3 R-B: the input generation at hand-off, read inside the same `input_gate` hold.
                 idle_gen_at_handoff = surface.input_gen.load(Ordering::Acquire);
-            } else if let Some(err) = try_write(&surface, write_req, &id) {
-                return Reply::Single(err);
+            } else if clear_first {
+                if let Some(err) = try_write(&surface, write_req, &id) {
+                    return Reply::Single(err);
+                }
+            } else if beside {
+                if let Some(err) = try_write_input(&surface, write_req, None, source, &id) {
+                    return Reply::Single(err);
+                }
+            } else {
+                // Ghost g3 (frozen design: count committed effects, not RPC scheduling): the plain body is charged by the
+                //   writer after the native write - exactly the accepted prefix - and until then it is in flight
+                //   (`Surface::pending_view`), taken here inside `input_gate` before the request is offered.
+                let origin = if human && !machine_origin {
+                    crate::governance::InputOrigin::Human
+                } else {
+                    crate::governance::InputOrigin::Machine
+                };
+                let writer_idle = surface.write_tx.gate().pending() == 0;
+                let (counted, settled) = counted_send(daemon, &surface, &write_req, origin, owner_if_residue, &text);
+                if let Some(err) = try_write_input(&surface, write_req, Some(counted), source, &id) {
+                    return Reply::Single(err);
+                }
+                // A machine sender reads the committed counters and owner mark in its answer (A2 D0) even behind
+                //   earlier work; an owner's keystroke waits only on an idle writer.
+                let machine = origin == crate::governance::InputOrigin::Machine;
+                counted_settled = (writer_idle || machine).then_some((settled, machine));
             }
             // ★B1(0.14.30): 미제출 입력 계수 — 큐 배달의 '입력줄 점유' 1차 축(화면 무의존).
             //   clear_first 주입은 Ctrl-U 선정리 + 본문 + CR 을 원자로 보내 **줄을 비우고 제출**
@@ -8015,36 +8895,23 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             //   제출 CR 이 별도 send_key 로 오기 전까지 그 줄은 점유 상태다.
             // ★(0.14.52 · S-a C5b) An agent job's counters are applied by its settlement, after the terminal.
             // FIX2 F2: an idle-shell line's counters are applied after the writer's answer (below), never for zero bytes.
+            first_call_handoff.handed();
             if agent_handle.is_none() && idle_ticket.is_none() {
                 // ★(0.14.31 · WP-5) 세대 동반 쓰기 — stale 리셋(governance)이 세대로 ABA 를 가른다.
                 if clear_first {
                     surface.clear_pending_input();
-                } else {
-                    // human 은 자기신고(타이핑 가드 :4224 와 같은 신뢰 등급) —
-                    // 출처 표식은 게이트 방향(fail-closed)으로만 쓰인다.
-                    let origin = if human && !machine_origin {
-                        crate::governance::InputOrigin::Human
-                    } else {
-                        crate::governance::InputOrigin::Machine
-                    };
-                    // ★(설계 C D5′) 계수는 실제로 쓴 바이트로(봉투 안 LF 는 제출 아님 · Raw 는 원문 그대로).
-                    let next = surface.apply_pending_input(&direct_fence_bytes(&text, fence), origin);
-                    // ★(0.14.42 · A2 D0) 기계 본문의 소유자 각인 — 결과 count>0 일 때만.
-                    //   pending_input leaf 만 잡는다(게이트 안 락 계약 그대로). 이후 변이는 세대를 올려
-                    //   각인을 자동 무효화한다(Surface::pending_input_owner).
-                    //   ★(리뷰 RR1-F1-XSOCK · RV1-CS-F1-CLAIMED) 검증 발신자만이 아니라 좌석 밖 CLI 기계 send(교차 소켓
-                    //   자기신고 · 익명)도 각인한다 — 등급 규칙은 `residue_owner`(GUI·사람 자기신고·오너 토큰은 제외).
-                    if origin == crate::governance::InputOrigin::Machine && next.count > 0 {
-                        if let Some(o) = owner_if_residue {
-                            surface.mark_pending_input_owner(o);
-                            // ★(R3SH-1) 세대와 무관하게 남는 기계 본문 기록 — 뒤따른 Return 이 TUI 에 삼켜져 잔여가 남아도
-                            //   H0 가 그것을 기계 소유로 입증한다(state::MachineBody doc). 귀속 등급이 있을 때만(GUI 삽입 제외).
-                            surface.inject_track.note_body(&text, Some(o));
-                        }
-                    }
                 }
+                // Ghost g3: the plain body's counters (and the machine owner mark) are applied by `counted_send`'s settlement on
+                //   the writer, after the native write - not here at admission.
             }
             drop(_gate); // 여기까지가 임계영역 — 이후 이벤트·에코창 갱신은 게이트 밖이다.
+            // Ghost g3: the answer waits (outside the gate the settlement takes) until the counters hold what was written - a
+            //   caller reads committed counts. An owner's keystroke behind other work does not wait: FIFO order is unchanged and
+            //   the owner's typing is never held by a busy writer. Ghost step 14: a machine body waits for the settlement event,
+            //   not for a bound (`await_counted_settlement`).
+            if let Some((settled, machine)) = counted_settled {
+                await_counted_settlement(&settled, machine, surface.pid);
+            }
             // FIX2 F2: the ACTUAL outcome. Only `Written` goes on to the success answer; the wait is bounded twice
             //   (IDLE_SHELL_REACH_MS + IDLE_SHELL_WRITE_MS) and a dead writer answers at once.
             if let Some(ticket) = idle_ticket {
@@ -8199,6 +9066,9 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 Ok(v) => v,
                 Err(e) => return Reply::Single(err_response(&id, "acl_denied", &e)),
             };
+            if bytes.as_slice() == b"!" && has_an_agents_prompt(&surface) && !typed_by_the_owner(daemon, &params, verified_from) {
+                return shell_sign_refusal(daemon, &id, "surface.send_key", &surface, &params, verified_from);
+            }
             // Explicit frame binding owns this key operation on every seat. It precedes
             // both pair-ticket absorption and held-body association (N3).
             if params.get("expect_output_gen").is_some() {
@@ -8208,6 +9078,12 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 };
                 return Reply::Single(send_frame_bound_modal_key(daemon, &surface, &id, &key, bytes, expected,
                     params.get("queued").and_then(Value::as_bool).unwrap_or(false)));
+            }
+            // Before pair absorption, queueing or association, including aliases and meta keys.
+            let owner_key = caller_is_owner(daemon, &params, verified_from);
+            if !owner_key && governance::seat_limit_form(&surface) {
+                return Reply::Single(err_response(&id, cys::ERR_COMPOSER_KEY_DENIED,
+                    &format!("{LIMIT_RECOVERY} Read with cys read-screen --composer, then send one key with --expect-output-gen.")));
             }
             if bytes.as_slice() != b"\r"
                 && governance::d9_scope(daemon, &surface, caller_is_owner(daemon, &params, verified_from))
@@ -8317,13 +9193,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             let mut absorb: Option<(AbsorbVerdict, Option<std::time::Instant>)> = None;
             if pair_return {
                 let ticket = caller_key.and_then(|x| surface.peek_return_ticket(x));
-                let pending = surface.pending_input_bytes.load(Ordering::Relaxed);
-                let human = surface
-                    .pending_input
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .human
-                    .min(pending);
+                let crate::state::PendingView { count: pending, human, .. } = surface.pending_view(); // Ghost g3: settled + in flight (head ruling D1)
                 let ticket_age = ticket.as_ref().map(|t| t.issued.elapsed());
                 let verdict = return_absorb_verdict(
                     absorb_ttl,
@@ -8401,6 +9271,9 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             // — codex가 "unexpected argument '--queued'"에 부딪혀 Return 배달 불가).
             // Return/Enter 한정: 다른 키는 텍스트 큐(String)에 실을 수 없다.
             if queued_param {
+                if let Some(why) = daemon.queue_quarantine_refusal() {
+                    return Reply::Single(err_response(&id, "queue_quarantine", &why));
+                }
                 if !matches!(key.as_str(), "Return" | "Enter") {
                     return Reply::Single(err_response(
                         &id,
@@ -8422,7 +9295,13 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                             "pending queue cap (100) reached",
                         ));
                     }
-                    let entry = daemon.next_queue_entry(String::new(), entry_from, "send-key");
+                    let Some(entry) = daemon.try_next_surface_queue_entry(&surface, String::new(), entry_from, "send-key", None) else {
+                        let reply = match daemon.queue_quarantine_refusal() {
+                            Some(why) => err_response(&id, "queue_quarantine", &why),
+                            None => err_response(&id, "queue_full", "queue ID sequence exhausted"),
+                        };
+                        return Reply::Single(reply);
+                    };
                     q.push_back(entry.clone());
                     (entry, q.len())
                 };
@@ -8461,6 +9340,10 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             // 디렉티브 주입 후 보내는 제출 Return이 사람-입력 잔향에 막히지 않게 한다.
             let authoritative = authoritative_param;
             let exempt = authoritative && authoritative_caller_ok(daemon, verified_from, caller_pid);
+            if exempt && bytes.iter().any(|b| matches!(b, b'\r' | b'\n')) && governance::seat_limit_form(&surface) {
+                return Reply::Single(draft_gate_denied_response(daemon, &surface, &id,
+                    DirectSendKind::SubmitKey, DraftGateDenied::LimitForm, verified_from, None, None));
+            }
             if !exempt {
                 let guard = typing_guard_secs();
                 if guard > 0 {
@@ -8539,6 +9422,8 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             } else {
                 None
             };
+            // Row 78: never for a Return the probe above can withhold - that one stays counted at its hand-off.
+            let beside = gate_kind != Some(DirectSendKind::SubmitKey) && governance::beside_the_box(&surface, &key_bytes);
             // ★(0.14.42 · A2) 게이트 안 흡수 재확인 대상 — 1차가 PassThrough(기계 본문 위)였던 요청만.
             let mut absorb_recheck = match absorb {
                 Some((AbsorbVerdict::PassThrough, Some(at))) => caller_key.map(|x| (x, at)),
@@ -8567,13 +9452,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 //   ★검체 없음 고지: 1차와 **같은 순수 함수**라 결정론 검체로 구별되지 않는다(아래 D-12
                 //   2차 검사와 같은 형식 — 경합 시임 없이는 고정 불가). 지워도 스위트는 초록이다.
                 if let Some((x, at)) = absorb_recheck {
-                    let pending = surface.pending_input_bytes.load(Ordering::Relaxed);
-                    let human = surface
-                        .pending_input
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .human
-                        .min(pending);
+                    let crate::state::PendingView { count: pending, human, .. } = surface.pending_view(); // Ghost g3: settled + in flight (head ruling D1)
                     let age2 = at.elapsed();
                     let v2 = return_absorb_verdict(
                         absorb_ttl,
@@ -8609,8 +9488,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 //   1차와 같은 순수 함수라 결정론 검체로 구별되지 않고, 무력화해도 0 FAILED 다.
                 //   지우면 스위트가 초록인 채로 계수 축 직렬화가 사라진다(리팩터 체크리스트).
                 if let Some(kind) = gate_kind {
-                    let pending = surface.pending_input_bytes.load(Ordering::Relaxed);
-                    let human = surface.pending_input.lock().unwrap_or_else(|e| e.into_inner()).human;
+                    let crate::state::PendingView { count: pending, human, .. } = surface.pending_view(); // Ghost g3: settled + in flight (head ruling D1)
                     if let Some(why) = governance::draft_gate_verdict(
                         kind, pending, human.min(pending), None, false, false,
                     ) {
@@ -8621,13 +9499,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     }
                 }
                 if caller_key.is_some() {
-                    let pending = surface.pending_input_bytes.load(Ordering::Relaxed);
-                    let human = surface
-                        .pending_input
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .human
-                        .min(pending);
+                    let crate::state::PendingView { count: pending, human, .. } = surface.pending_view(); // Ghost g3: settled + in flight (head ruling D1)
                     settle_snapshot = Some((pending, human, surface.pending_owner()));
                 }
                 let mut req = write_req.take().expect("write_req 는 쓰기 직전 1회만 꺼낸다");
@@ -8636,8 +9508,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 //   사람 바이트 0) → 그 본문의 제출 → 건다 · 없고 이미 창이 보임 → 승인·선택지 조작 → 걸지 않는다(종전 ·
                 //   막으면 워커 hang) · 없고 창 없음 → 건다. 탐침 생성은 약한 참조·시각뿐(락 0).
                 if let (Some(ctx), crate::state::WriteReq::SubmitAfterGap { withhold, .. }) = (&cr_guard_ctx, &mut req) {
-                    let pending = surface.pending_input_bytes.load(Ordering::Relaxed);
-                    let human = surface.pending_input.lock().unwrap_or_else(|e| e.into_inner()).human;
+                    let crate::state::PendingView { count: pending, human_raw: human, .. } = surface.pending_view(); // Ghost g3: settled + in flight (head ruling D1)
                     let machine_body = pending > 0 && human == 0 && surface.pending_input_owner().is_some();
                     if let Some(armed_by) = governance::submit_cr_guard_armed(machine_body, ctx.dialog_at_handoff) {
                         *withhold = Some(governance::submit_cr_withhold_probe(
@@ -8656,7 +9527,19 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 if submit_cr {
                     surface.inject_track.submit_handed();
                 }
-                if let Some(err) = try_write(&surface, req, &id) {
+                // Ghost FIX2 B (head ruling ca46d032daab97a9): with a counted write in flight, the key's count effect waits for
+                //   its turn in the writer (`key_at_turn`), so it lands after the charge of the body it follows.
+                let at_turn = (!beside && surface.counted_writes_in_flight()).then(|| key_at_turn(&surface, &key_bytes));
+                let deferred = at_turn.is_some();
+                let refused = if owner_key {
+                    try_write_input(&surface, req, at_turn, crate::writer_gate::InputSource::Owner, &id)
+                } else {
+                    match at_turn {
+                        Some(counted) => try_write_counted(&surface, req, counted, &id),
+                        None => try_write(&surface, req, &id),
+                    }
+                };
+                if let Some(err) = refused {
                     if submit_cr {
                         surface.inject_track.submit_hand_failed();
                     }
@@ -8665,7 +9548,9 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 // ★B1(0.14.30): 키도 같은 전이 규칙을 탄다 — Return/Enter(CR)는 제출, Ctrl-U·Ctrl-C 는
                 //   취소라 계수가 0 으로 돌아가고, 그 밖의 키는 누적된다(화살표 등 ESC 시퀀스가 몇
                 //   바이트 더해지는 것은 '비어 있지 않다' 는 판정만 강화하므로 안전한 방향이다).
-                surface.apply_pending_input(&key_bytes, crate::governance::InputOrigin::Machine);
+                if !deferred && !beside {
+                    surface.apply_pending_input(&key_bytes, crate::governance::InputOrigin::Machine);
+                }
                 break;
             }
             // ★(0.14.42 · A2 D4) 쓰기 뒤 표 정산(게이트 밖 · 표 락 단독 leaf). 효과: ① 비제출 키(Down·
@@ -8843,6 +9728,30 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     json!({"surface_id": sid, "rows": rows, "cols": cols}),
                 )),
                 Err(e) => Reply::Single(err_response(&id, "resize_failed", &e)),
+            }
+        }
+
+        // Ghost owner action "Reset pending-input record" (design rev1 recovery row 2). Owner only: the caller is not a pane and
+        // carries the owner or operator token (`caller_is_owner`). Only the app's bridge attaches the token; the CLI never does,
+        // and an agent seat resolves to its pane. The shown frame is validated in `governance::reset_pending_input_by_owner`.
+        "surface.reset_pending_input" => {
+            let from_sid = caller_pid.and_then(|p| resolve_caller_surface(daemon, p));
+            if !caller_is_owner(daemon, &params, from_sid) {
+                return Reply::Single(err_response(
+                    &id,
+                    "forbidden",
+                    "Reset pending-input record is an owner action of the app",
+                ));
+            }
+            let Some(sid) = resolve_surface_id(&params) else {
+                return Reply::Single(err_response(&id, "invalid_params", "missing surface_id"));
+            };
+            let Some(surface) = daemon.get_surface(sid) else {
+                return Reply::Single(err_response(&id, "not_found", &format!("surface {sid} not found")));
+            };
+            match crate::governance::reset_pending_input_by_owner(daemon, &surface, &params) {
+                Ok(v) => Reply::Single(ok_response(&id, v)),
+                Err((code, why)) => Reply::Single(err_response(&id, code, &why)),
             }
         }
 
@@ -9630,6 +10539,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     },
                     sid,
                 );
+                let agy = surface.agent_meta.lock().unwrap().as_ref().is_some_and(|(a, _)| a == "gemini");
                 let mut srole = surface.role.lock().unwrap();
                 if let Some(old) = srole.clone() {
                     if roles.get(&old) == Some(&sid) {
@@ -9639,6 +10549,9 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 roles.insert(final_role.clone(), sid);
                 // 「스스로 해결」(0.15.0 RULINGS AD1 · T3): 좌석이 처음 선 역할 가족을 기억한다(수리 명령만 본다 · 메모리만).
                 crate::repair::note_role_claim(daemon, sid, srole.as_deref(), &final_role);
+                if agy && srole.as_ref() != Some(&final_role) {
+                    *surface.agent_session_id.lock().unwrap() = None; // A7135 C: the conversation stays with the record of the old role
+                }
                 *srole = Some(final_role.clone());
                 // T4-4/T6-P3: 역할 전이와 동기로 능력 집합 재도출(reviewer-*=read/search,
                 // full=worker/master/cso, 그 외 deny-by-default). cysd-매개 변형 게이트의 키 갱신.
@@ -10403,6 +11316,14 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 .zip(daemon.operator_token.as_deref())
                 .map(|(t, d)| !d.is_empty() && t == d)
                 .unwrap_or(false);
+            // CEO A5990: the app is in no window. Whoever shows its token from inside one has read the file, and gets nothing for it.
+            if operator_ok && caller_sid.is_some() {
+                return Reply::Single(err_response(&id, "token_from_a_window", "앱의 확인값은 창 안에서 쓸 수 없습니다. 승인은 앱의 승인 화면에서 주인님이 합니다."));
+            }
+            // Row 82: whether his Claude login may be used is answered by him alone, with yes or no in the app.
+            if let Some((code, why)) = crate::renewal_look::refuses(daemon, &request_id, &decision, operator_ok) {
+                return Reply::Single(err_response(&id, code, &why));
+            }
             // ★0.14.42 R7(설계 §11): 대화 승인 **1회용 생성 토큰** — `allow` 전용 · 데몬이 검증한다.
             //   `team_token` 인자가 실려 왔을 때만 토큰 경로를 시도한다(없으면 아래 종전 판정 그대로 =
             //   owner_gui_required). 검증 실패는 뭉뚱그리지 않고 P3 사유 코드를 그대로 돌려준다(무안내
@@ -10811,38 +11732,42 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 let source = crate::state::AckSource::parse(
                     ack.get("source").and_then(Value::as_str),
                 );
-                let armed = surface.boot_nonce.lock().ok().and_then(|g| g.clone());
-                match armed {
-                    None => {
-                        // arm 전 — 봉인. 조용하지 않게 남긴다(사전 ACK 시도는 그 자체가 신호다).
-                        daemon.bus.publish(
-                            "boot_supervisor.ack_ignored_before_arm",
-                            "boot_supervisor",
-                            Some(sid),
-                            json!({"surface_id": sid, "source": source.as_str(),
-                                   "note": "arm 이전에 도착한 ack — 기록하지 않는다(사전 ACK 봉인 · §2-8)"}),
-                        );
-                    }
-                    Some(n) => {
-                        let hash = crate::boot_supervisor::nonce_hash(submitted);
-                        if let Ok(mut g) = surface.boot_ack.lock() {
-                            *g = Some(crate::state::BootAck {
-                                at: crate::state::now_epoch(),
-                                source: source.clone(),
-                                intent: n.intent.clone(),
-                                nonce_hash: hash.clone(),
-                                generation: n.generation,
-                            });
+                if !crate::claude_slot::record_directive_ack(
+                    daemon, &surface, caller_pid, submitted, &source,
+                ) {
+                    let armed = surface.boot_nonce.lock().ok().and_then(|g| g.clone());
+                    match armed {
+                        None => {
+                            // arm 전 — 봉인. 조용하지 않게 남긴다(사전 ACK 시도는 그 자체가 신호다).
+                            daemon.bus.publish(
+                                "boot_supervisor.ack_ignored_before_arm",
+                                "boot_supervisor",
+                                Some(sid),
+                                json!({"surface_id": sid, "source": source.as_str(),
+                                       "note": "arm 이전에 도착한 ack — 기록하지 않는다(사전 ACK 봉인 · §2-8)"}),
+                            );
                         }
-                        daemon.bus.publish(
-                            "boot_supervisor.ack_recorded",
-                            "boot_supervisor",
-                            Some(sid),
-                            json!({"surface_id": sid, "intent": n.intent,
-                                   "source": source.as_str(), "listed": source.is_listed(),
-                                   "matched": hash == n.hash,
-                                   "note": "source 는 출처 표기이며 판정 축이 아니다(A19-2) — 판정은 intent 일치 ∧ 해시 일치(T1-6)"}),
-                        );
+                        Some(n) => {
+                            let hash = crate::boot_supervisor::nonce_hash(submitted);
+                            if let Ok(mut g) = surface.boot_ack.lock() {
+                                *g = Some(crate::state::BootAck {
+                                    at: crate::state::now_epoch(),
+                                    source: source.clone(),
+                                    intent: n.intent.clone(),
+                                    nonce_hash: hash.clone(),
+                                    generation: n.generation,
+                                });
+                            }
+                            daemon.bus.publish(
+                                "boot_supervisor.ack_recorded",
+                                "boot_supervisor",
+                                Some(sid),
+                                json!({"surface_id": sid, "intent": n.intent,
+                                       "source": source.as_str(), "listed": source.is_listed(),
+                                       "matched": hash == n.hash,
+                                       "note": "source 는 출처 표기이며 판정 축이 아니다(A19-2) — 판정은 intent 일치 ∧ 해시 일치(T1-6)"}),
+                            );
+                        }
                     }
                 }
             }
@@ -10887,6 +11812,8 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             // `is_none()` 가드가 래치의 1회성을 보장한다 — 재보고가 시각을 갱신하면 '첫 각성 시각'
             // 이라는 의미가 사라지고 부패하는 신호(age)로 퇴화한다.
             // 새로 세워졌을 때만 topology 영속을 트리거한다(쓰기 폭증 방지 · 이후 보고는 no-op).
+            // A4578 S1 1d: the seat answered - messages held since its fresh start may be delivered now.
+            surface.await_first_answer.store(0, Ordering::Relaxed);
             let role_for_latch = role.clone();
             let latched_now = {
                 let mut latch = surface.awakened_at.lock().unwrap();
@@ -11231,6 +12158,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 &mut *surface.registered_transcript.lock().unwrap(),
                 Some(path.clone()),
             );
+            *surface.started_transcript.lock().unwrap() = Some(path.clone());
             daemon.bus.publish(
                 "usage.session_registered",
                 "usage",
@@ -11260,10 +12188,11 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             let lineage_memo: std::cell::OnceCell<Option<(usize, bool)>> = std::cell::OnceCell::new();
             let lineage = || {
                 *lineage_memo.get_or_init(|| {
-                    caller_pid.and_then(|cp| crate::usage::clear_lineage(root_pid, cp, &agent_bin))
+                    caller_pid.and_then(|cp| crate::usage::clear_lineage(root_pid, cp, &agent_bin, crate::governance::SESSION_START_HOOK_SCRIPT))
                 })
             };
-            if source.as_deref() == Some("clear") && repin_on {
+            // A5816 gap 3: `source=resume` (the seat's own /resume) re-pins too, on the same proof (verdict doc).
+            if matches!(source.as_deref(), Some("clear" | "resume")) && repin_on {
                 let current = surface.agent_session_id.lock().unwrap().clone();
                 let prev_stem = prev_anchor
                     .as_deref()
@@ -11271,16 +12200,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 // 락 순서: surfaces → 좌석 필드(persist_topology 와 같다). 이 좌석의 락은 쥐고 있지 않다(위 값은 복사본).
                 // ★리뷰 F2/F3: 끝난(exited) 좌석이 쥔 세션도 그 좌석의 것이다 — /clear 가 만드는 새 세션 id 는 어느 좌석의
                 //   것과도 같을 수 없으므로 정상 경로에서는 늘 거짓이고, 막는 것은 남의(끝난 좌석의) 대화를 가져오는 경로뿐이다.
-                let held_by_other = |cand: &str| {
-                    daemon.surfaces.lock().unwrap().values().any(|o| {
-                        o.id != sid
-                            && (o.agent_session_id.lock().unwrap().as_deref() == Some(cand)
-                                || o.registered_transcript.lock().unwrap().as_deref().is_some_and(|p| {
-                                    std::path::Path::new(p).file_stem().and_then(|s| s.to_str())
-                                        == Some(cand)
-                                }))
-                    })
-                };
+                let held_by_other = |cand: &str| session_held_elsewhere(daemon, sid, cand);
                 let fresh = || crate::usage::clear_transcript_fresh(&pb, std::time::SystemTime::now());
                 match crate::usage::clear_repin_verdict(
                     source.as_deref(),
@@ -11294,36 +12214,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     lineage,
                 ) {
                     Ok(new_sid) => {
-                        // 판정 뒤 교체는 비교-교체 — 그 사이 핀이 움직였으면(수집기 첫 핀·다른 등록) 덮지 않는다.
-                        let swapped = {
-                            let mut pin = surface.agent_session_id.lock().unwrap();
-                            if *pin == current {
-                                // F-01 (U4-4): a successful repin is a new session — invalidate the display
-                                //   record; a raced/rejected compare (else arm) claims nothing.
-                                let _display_write = crate::activity::IdentityWrite::begin(&surface);
-                                *pin = Some(new_sid.clone());
-                                true
-                            } else {
-                                false
-                            }
-                        };
-                        if swapped {
-                            // ★(0.14.52 · S-a C7b) `/clear` started a new conversation: a partial write held for the old one
-                            //   never resumes into it (S4-1 "same conversation epoch").
-                            surface.bump_conversation_epoch();
-                            // 역할 좌석만 topology 에 실린다 — 가드는 별도 문장(role 락을 쥔 채 persist 하면 자기 교착).
-                            let has_role = surface.role.lock().unwrap().is_some();
-                            if has_role {
-                                crate::governance::persist_topology(daemon);
-                            }
-                            daemon.bus.publish(
-                                "usage.session_repinned",
-                                "usage",
-                                Some(sid),
-                                json!({"from": current, "to": new_sid, "source": "clear",
-                                       "persisted": has_role, "surface_ref": cys::surface_ref(sid)}),
-                            );
-                        } else {
+                        if !swap_session_pin(daemon, surface.clone(), &current, new_sid, source.as_deref()) {
                             daemon.bus.publish(
                                 "usage.session_repin_skipped",
                                 "usage",
@@ -11346,6 +12237,13 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             // ★리뷰 F3: 연속성 기준 갱신 — 좌석 최상위 훅이 아니라고 증명된 등록(이 좌석 자손 발신 · claude 좌석 ·
             //   킬스위치 켜짐일 때만 판독)은 기준을 옮기지 않는다. 그 밖(판독 불가·익명·비 claude·꺼짐)은 종전처럼 옮긴다.
             //   사용량 귀속(`registered_transcript`)은 위에서 종전대로 이미 덮었다 — 이 줄은 재핀 판정 기준만 다룬다.
+            // A5816 gap 2 + row j: a register proven from the seat's own top Claude leaves the witness - folder and session id
+            //   off the path, the top process's working folder read from the process (never from text). Persisted on change.
+            //   The kill switch CYS_CLEAR_REPIN=0 turns it off with the re-pin (the register path of 0.14.41: no lineage read).
+            if repin_on && agent.as_deref() == Some("claude") && caller_sid == Some(sid) && lineage() == Some((1, true)) {
+                let top = caller_pid.and_then(|cp| crate::governance::caller_top_agent_pid(root_pid, cp, &agent_bin));
+                note_launch_witness(daemon, &surface, &pb, top);
+            }
             let not_top = repin_on
                 && agent.as_deref() == Some("claude")
                 && caller_sid == Some(sid)
@@ -11419,6 +12317,20 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     &format!("agy statusline report on a non-agy seat (agent {agent})"),
                 ));
             }
+            if agy_report {
+                if let (Some(pid), Some(said), true) = (caller_pid, param_str(&params, "conversation"), caller_sid == Some(sid)) {
+                    note_agy_conversation(daemon, &surface, pid, &said);
+                }
+                if rate.is_empty() {
+                    return Reply::Single(ok_response(&id, json!({"surface_id": sid}))); // no quota in it: the badge stays as it is
+                }
+            }
+            // A5877: only a report from inside this very seat (by the socket's process id) may start the pin's correction
+            if let (Some(pid), Some(file), true) = (caller_pid, param_str(&params, "session_file"), caller_sid == Some(sid) && agent == "claude") {
+                if crate::usage::clear_repin_enabled() {
+                    self_correct_pin(daemon, &surface, pid, &file);
+                }
+            }
             // agy 는 상태가 바뀔 때마다 상태줄을 부른다 — 같은 값의 반복은 usage.updated 를 내지 않는다(이벤트 폭주
             // 금지 · agy-rpc 경로의 update_agy_usage 와 같은 규칙). claude 보고는 종전 그대로 매번 발행한다.
             let agy_unchanged = agy_report
@@ -11456,6 +12368,9 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     }
                 };
             }
+            // Keep unowned compatibility telemetry visible. Its timestamp also
+            // identifies it to later ticks so they cannot spend a floor permit with it.
+            let observation_time = crate::state::now_epoch();
             *surface.observed_usage.lock().unwrap() = Some(crate::usage::ObservedUsage {
                 agent: agent.clone(),
                 ctx_tokens,
@@ -11464,7 +12379,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 rate: rate.clone(),
                 source: "statusline".into(),
                 session_file: param_str(&params, "session_file").unwrap_or_default(),
-                updated_at: crate::state::now_epoch(),
+                updated_at: observation_time,
                 rate_observed_at: report_now,
                 rate_account,
             });
@@ -11495,7 +12410,14 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             );
             // 공유 에지 게이트로 context.threshold 발화 — Phase 1과 동일 함수(이중발화 차단)
             if let Some(pct) = ctx_pct {
-                maybe_fire_context_threshold(daemon, &surface, pct, "statusline", Some(&agent));
+                if caller_sid==Some(sid) {
+                    surface.clear_floor.native(daemon, &surface, &params, observation_time);
+                }
+                // Unattributed telemetry retains legacy display and firing. It cannot
+                // offer or rearm an emergency on a seat with a known high floor.
+                if caller_sid==Some(sid) || !surface.clear_floor.active(crate::usage::ctx_guard_now(daemon)) {
+                    maybe_fire_context_threshold(daemon, &surface, pct, "statusline", Some(&agent));
+                }
             }
             Reply::Single(ok_response(&id, json!({"surface_id": sid})))
         }
@@ -11646,6 +12568,9 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     interrupted: params.get("is_interrupt").and_then(|v| v.as_bool()).unwrap_or(false),
                 },
             );
+            // Ghost FIX1 M1 (head ruling 7c598592973bb6ed; codex major M1): a seat's own report (event, session and generation
+            //   all caller-supplied) is read-only for human input provenance - it retires nothing. Only the recorder's own
+            //   evidence does: the usage collector's transcript turn after the kept human Return (`usage::retire_on_user_turn`).
             Reply::Single(ok_response(&id, json!({"surface_id": sid})))
         }
 
@@ -11870,6 +12795,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                         "parser_panics": s.parser_panics.load(Ordering::Relaxed),
                         "last_parser_panic": *s.last_parser_panic.lock().unwrap(),
                     });
+                    row["order_list_gap"] = crate::receipts::gap(s); // A5838 R2: as in surface.list; outside, the json! is at its limit
                     // ADD-SMALL3 K3: the seat that created this one (role as at creation) · null = none. Set after the literal:
                     // one more key inside it exceeds the `json!` recursion limit.
                     row["created_by"] = s.created_by.get().map_or(Value::Null, |c| {
@@ -11882,6 +12808,12 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     row["display_activity"] = display_activity;
                     row["turn_running"] = turn_running;
                     row["turn_source"] = turn_source;
+                    if let Some(slot) = s.claude_slot.get() {
+                        row["claude_slot"] = slot.status_wire();
+                    }
+                    if bare_shell(daemon, s) {
+                        row["bare_shell"] = json!(true);
+                    }
                     row
                 })
                 .collect();
@@ -12023,9 +12955,9 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     .collect();
                 json!({"threshold": threshold, "publishers": publishers})
             };
-            Reply::Single(ok_response(
-                &id,
-                json!({
+            // A4578 S1-R1 H1: the seats held for this daemon life, with the notice text (`cys status` prints it).
+            let held_seats = crate::governance::b2_held_seats(daemon);
+            let mut status = json!({
                     "paused": paused,
                     "pause_info": pause_info.map(|p| json!(p)),
                     "daemon": {"version": env!("CARGO_PKG_VERSION"),
@@ -12035,6 +12967,9 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                                "latest_seq": daemon.bus.latest_seq(),
                                // ★W1 identity(3중 대조): 폴백 cys 가 이 데몬과 같은 빌드인지 python 이 교차대조.
                                "build_id": cys::pack::build_id(),
+                               // ★A4578 S0 (S9 ruling F4): the socket of THIS daemon, the same string identify gives - a formation
+                               //   reads roster and lane in one answer (javis_formation _from_lane reads `daemon.socket_path`).
+                               "socket_path": daemon.socket_path.to_string_lossy(),
                                "embedded_pack_hash": cys::pack::embedded_pack_hash(),
                                "protocol_version": cys::pack::PHOENIX_PROTOCOL_VERSION,
                                // (W4) 데몬 전체 파서 패닉 격리 누적 — health 신호.
@@ -12061,6 +12996,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                         std::env::var(crate::boot_supervisor::ENV_BOOT_V2).ok().as_deref(),
                     ),
                     "surfaces": list,
+                    "held_seats": held_seats,
                     "feed": {"pending": pending, "oldest_pending_age_secs": oldest_age},
                     "back_pressure": back_pressure,
                     "health_recent": health_recent,
@@ -12071,8 +13007,17 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     "cycle_jobs": crate::cycle_jobs::status_json(daemon),
                     // F-01 (0.14.52) display activity observer counters — diagnostics/measurement only.
                     "display_activity_observer": crate::activity::stats_wire(daemon),
-                }),
-            ))
+                });
+            if let Some(error) = &daemon.endpoint_lock_error {
+                match error.strip_prefix(crate::state::ENDPOINT_LOCK_UNAVAILABLE) {
+                    Some(error) => status["endpoint_lock"] = json!({"state": "unavailable", "error": error}),
+                    None => status["queue_quarantine"] = json!({"state": "held", "line": daemon.queue_quarantine_refusal()}),
+                }
+            }
+            if let Some(notice) = daemon.queue_quarantine.as_ref().and_then(|runtime| runtime.status()) {
+                status["queue_quarantine"] = notice;
+            }
+            Reply::Single(ok_response(&id, status))
         }
 
         // ─── T6 Control Center: 실시간 플릿/사용량/시스템 대시보드 (네이티브 단일 RPC) ───
@@ -12372,6 +13317,25 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             Reply::Single(ok_response(&id, json!({ "session_id": sid, "starred": starred })))
         }
 
+        // A6644: `cys node-recover` asks here before it types anything into the seat. Everything that would make the registration
+        // fail at its end is said now, so no agent is started and left without its role text. Yes = this process may register the
+        // agent once more, also if the watchdog sees the new agent before the registration comes.
+        "surface.recover_begin" => {
+            let Some(sid) = resolve_surface_id(&params) else {
+                return Reply::Single(err_response(&id, "invalid_params", "missing surface_id"));
+            };
+            let Some(surface) = daemon.get_surface(sid) else {
+                return Reply::Single(err_response(&id, "not_found", &format!("surface {sid} not found")));
+            };
+            let agent = param_str(&params, "agent").unwrap_or_default();
+            let boot = params["boot"].as_bool() == Some(true);
+            if let Some(why) = recover_refusal(daemon, &surface, &agent, caller_pid, boot) {
+                return Reply::Single(err_response(&id, "recover_denied", &why));
+            }
+            *surface.recover_permit.lock().unwrap() = caller_pid.map(|p| (p, crate::state::peer_start_time(p)));
+            Reply::Single(ok_response(&id, json!({"surface_id": sid, "agent": agent})))
+        }
+
         // ─── T2-5 에이전트 메타 등록 (launch-agent가 호출 — 사망 감지·status 보드의 기반) ───
         "surface.set_meta" => {
             let Some(sid) = resolve_surface_id(&params) else {
@@ -12397,12 +13361,14 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             // 커널 peer pid로만 확정한다(client 자기신고 surface_id 불신). 정당 경로는 그대로 통과:
             // ① 자기 메타 갱신(cs == sid) ② 오케스트레이터가 갓 만든 자식 surface 초기화
             //   (대상 agent_meta == None — 아직 미등록) ③ 데몬이 spawn한 node-recover(발신 pane
-            //   없음 = caller_sid None — 이미 메타가 있는 surface에 동일 에이전트 재등록).
+            //   없음 = caller_sid None — 이미 메타가 있는 surface에 동일 에이전트 재등록)
+            // ④ A6644: a head's node-recover that `surface.recover_begin` has let through before it typed anything.
             // 차단 대상은 오직 '발신 pane이 자기 소유 아닌, 이미 살아있는 타 노드의 메타를 덮어쓰는'
             // 단일 케이스다.
             let caller_sid = caller_pid.and_then(|p| resolve_caller_surface(daemon, p));
             if let Some(cs) = caller_sid {
-                if cs != sid && surface.agent_meta.lock().unwrap().is_some() {
+                let registered = surface.agent_meta.lock().unwrap().is_some();
+                if cs != sid && registered && !holds_recover_permit(&surface, &agent, caller_pid) {
                     daemon.bus.publish(
                         "meta.set_denied",
                         "system",
@@ -12422,7 +13388,16 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             // F-01 (U4-4): accepted registration (identical pair included) invalidates the display
             //   record; a rejected one (above) does not. Atomics only — no lock, no wait, no PTY write.
             let display_write = crate::activity::IdentityWrite::begin(&surface);
+            *surface.recover_permit.lock().unwrap() = None;
             *surface.agent_meta.lock().unwrap() = Some((agent.clone(), agent_bin));
+            *surface.started_transcript.lock().unwrap() = None; // A6065: a new start
+            // A4578 S1 1d: the launcher says whether the old conversation was found (key absent = unchanged).
+            if let Some(note) = params.get("resume_note") {
+                let note = note.as_str().map(String::from);
+                let since = if note.is_some() { crate::state::now_epoch() as u64 } else { 0 };
+                surface.await_first_answer.store(since, Ordering::Relaxed);
+                *surface.resume_note.lock().unwrap() = note;
+            }
             surface.agent_seen.store(false, Ordering::Relaxed);
             surface.agent_exit_notified.store(false, Ordering::Relaxed);
             surface.bump_agent_epoch(); // ★(0.14.52 · S-a C5b) a new agent incarnation
@@ -12458,6 +13433,25 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 return Reply::Single(err_response(&id, "acl_denied", &e));
             }
             let on = params.get("on").and_then(|v| v.as_bool()).unwrap_or(true);
+            let claim=surface.cycle_claim.lock().unwrap_or_else(|e|e.into_inner()).clone();
+            let held=claim.as_ref().filter(|c| caller_pid.is_some() && c.pid==caller_pid
+                && !c.expired(crate::usage::ctx_guard_now(daemon)));
+            let mut floor_nonce=None;
+            let mut bound_epoch=None;
+            if let Some(claim)=held {
+                if on && params["bind_owner"]==true {
+                    floor_nonce=surface.clear_floor.begin(daemon,&surface,caller_pid,claim.fire_id.clone());
+                } else if !on && surface.quiesce_owner.lock().unwrap_or_else(|e|e.into_inner()).as_ref()
+                    .is_some_and(|(pid,_,_)| Some(*pid)==caller_pid) {
+                    match surface.clear_floor.finish(daemon, &surface, caller_pid, &params) {
+                        Ok(true) => {}
+                        Ok(false) => return Reply::Single(ok_response(&id, json!({"surface_id":sid,"quiescing":false}))),
+                        Err(()) => return Reply::Single(err_response(&id, "floor_receipt_conflict",
+                            "a different completion was already accepted for this cycle")),
+                    }
+                }
+            }
+
             {
                 let mut cur = surface.agent_status.lock().unwrap();
                 // context_pct·task는 보존하고 state만 전환한다.
@@ -12471,6 +13465,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     //   Display-only atomics — the operational status, cycle guard and events are unchanged.
                     crate::activity::invalidate_identity(&surface);
                     let at = crate::state::now_epoch();
+                    bound_epoch=Some(at.to_bits());
                     *cur = Some(crate::state::AgentStatus {
                         state: "quiescing".into(),
                         context_pct,
@@ -12506,8 +13501,12 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             let frozen = daemon.paused.load(Ordering::Relaxed);
             let out = {
                 let mut g = surface.ctx_loop_guard.lock().unwrap_or_else(|e| e.into_inner());
+                let owner=held.and_then(|c|c.pid.map(|pid|(pid,c.mono.to_bits())));
                 if on {
+                    g.remember_emergency_owner(owner,bound_epoch);
                     g.cycle_on(guard_now, frozen)
+                } else if !g.accepts_emergency_off(owner) {
+                    crate::usage::clear_guard::Out::default()
                 } else {
                     g.cycle_off(
                         crate::usage::clear_guard::Outcome::parse(params.get("outcome").and_then(|v| v.as_str())),
@@ -12528,7 +13527,9 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                        "outcome": (!on).then(|| crate::usage::clear_guard::Outcome::parse(
                            params.get("outcome").and_then(|v| v.as_str())).as_str())}),
             );
-            Reply::Single(ok_response(&id, json!({"surface_id": sid, "quiescing": on})))
+            let mut result=json!({"surface_id":sid,"quiescing":on});
+            if let Some(nonce)=floor_nonce {result["floor_cycle_nonce"]=json!(nonce);}
+            Reply::Single(ok_response(&id,result))
         }
 
         // ─── ★(0.14.42 · clear 가드 v3) 사이클 단일 비행 — `cys cycle-agent` 0단계(저장 지시 전)의 점유 질의 ───
@@ -12552,6 +13553,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             // 표시 시각은 벽시계 · 상한 판정은 데몬 단조 초(게이트 수정 1회차 R1R3-1·R4W-1).
             let now = crate::state::now_epoch();
             let mono = crate::usage::ctx_guard_now(daemon);
+            surface.clear_floor.refresh(daemon,&surface,mono);
             let mut claim = surface.cycle_claim.lock().unwrap_or_else(|e| e.into_inner());
             if release {
                 let mine = claim.as_ref().is_some_and(|c| c.pid.is_none() || c.pid == caller_pid);
@@ -12562,6 +13564,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 // ★(RR2-ROLE-2) 시도가 끝났다 — 사이클을 끝내지 못했으면(가드가 아직 Awaiting) 같은 통보를 한 번 재배달한다(rc 88 로
                 //   물러난 집행자가 턴 안에서 기다리지 않아도 다시 받는다 · 끝난 사이클 뒤면 무동작). 점유 락을 놓은 뒤(가드 락은 말단).
                 if mine {
+                    surface.clear_floor.release(caller_pid);
                     crate::usage::ctx_guard_claim_ended(daemon, &surface);
                 }
                 let verdict = if mine { "released" } else { "not_holder" };
@@ -12569,8 +13572,10 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             }
             // 죽은 점유는 버린다 — 여기서는 재배달하지 않는다(지금 묻는 집행자가 곧 그 통보를 집행하거나 stale 로 건너뛴다 · 아무도
             // 묻지 않으면 수집기 틱이 버리고 재배달한다).
-            if claim.as_ref().is_some_and(|c| c.expired(mono)) {
-                *claim = None;
+            if claim.as_ref().is_some_and(|c| c.expired(mono) || crate::usage::emergency_executor_expired(daemon,&surface,c)) {
+                if let Some(expired) = claim.take() {
+                    surface.clear_floor.release(expired.pid);
+                }
             }
             if let Some(c) = claim.as_ref().filter(|c| c.pid.is_none() || c.pid != caller_pid) {
                 return Reply::Single(ok_response(
@@ -12586,8 +13591,24 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             if stale {
                 return Reply::Single(ok_response(&id, json!({"surface_id": sid, "claim": "stale", "fire_id": fire_id})));
             }
-            *claim = Some(crate::state::CycleClaim { pid: caller_pid, since: now, mono, fire_id: fire_id.clone() });
-            Reply::Single(ok_response(&id, json!({"surface_id": sid, "claim": "claimed", "fire_id": fire_id})))
+            let seq=fire_id.as_deref().and_then(|f|ctx_guard_fire_seq(daemon,sid,f));
+            let floor_emergency = surface.clear_floor.active(mono);
+            if floor_emergency {
+                drop(claim);
+                if !surface.clear_floor.claim(daemon,seq,caller_pid) {
+                    return Reply::Single(ok_response(&id,json!({"surface_id":sid,"claim":"stale","reason":"context_floor","fire_id":fire_id})));
+                }
+                claim=surface.cycle_claim.lock().unwrap_or_else(|e|e.into_inner());
+                if claim.as_ref().is_some_and(|c|!c.expired(mono) && c.pid!=caller_pid) {
+                    return Reply::Single(ok_response(&id,json!({"surface_id":sid,"claim":"busy"})));
+                }
+            }
+            if !floor_emergency || !claim.as_ref().is_some_and(|c|c.pid==caller_pid && c.fire_id==fire_id){
+                *claim = Some(crate::state::CycleClaim { pid: caller_pid, since: now, mono, fire_id: fire_id.clone() });
+            }
+            let mut result = json!({"surface_id": sid, "claim": "claimed", "fire_id": fire_id});
+            if floor_emergency { result["floor_emergency"] = json!(true); }
+            Reply::Single(ok_response(&id, result))
         }
 
         // ─── ★(0.14.42 · clear 가드 수정 6회차 V42R-1) 좌석 주입 잠금 — `{surface_id, release?}` → `lock`: "locked" | "busy" | "released" |
@@ -12656,6 +13677,10 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             let fire_id = param_str(&params, "fire_id").map(|f| f.trim().to_string()).filter(|f| !f.is_empty());
             let fire_seq = fire_id.as_deref().and_then(|f| ctx_guard_fire_seq(daemon, sid, f));
             // 통보 판정·여유(가드 락 — 말단 · 잠깐).
+            surface.clear_floor.refresh(daemon,&surface,crate::usage::ctx_guard_now(daemon));
+            if !surface.clear_floor.allows(fire_seq,crate::usage::ctx_guard_now(daemon)) {
+                return Reply::Single(ok_response(&id,json!({"surface_id":sid,"detach":"stale","reason":"context_floor","fire_id":fire_id})));
+            }
             let (stale, notice) = {
                 let g = surface.ctx_loop_guard.lock().unwrap_or_else(|e| e.into_inner());
                 (fire_seq.is_some_and(|q| g.stale(q)), fire_seq.and_then(|q| g.fire_notice(q)))
@@ -12701,6 +13726,8 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     .unwrap_or_default(),
                 resume_text: param_str(&params, "resume_text").map(String::from),
                 headroom,
+                // `allows` above has let through only the alert that stands
+                emergency: fire_seq.is_some() && surface.clear_floor.active(crate::usage::ctx_guard_now(daemon)),
             };
             let (a, started, position) = crate::cycle_jobs::submit(daemon, spec);
             use crate::cycle_jobs::Admit;
@@ -12856,6 +13883,15 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
         }
         "queue.list" => {
             let filter_sid = resolve_surface_id(&params);
+            if params.get("handed_over").and_then(Value::as_bool).unwrap_or(false) {
+                let mut snapshot: Vec<_> = daemon.surfaces.lock().unwrap().values().cloned().collect();
+                snapshot.sort_by_key(|s| s.id);
+                let entries: Vec<_> = snapshot.iter()
+                    .filter(|s| filter_sid.is_none_or(|id| id == s.id))
+                    .flat_map(|s| crate::codex_channel::history(s))
+                    .collect();
+                return Reply::Single(ok_response(&id, json!({"entries": entries})));
+            }
             // ★(0153 SEND-HELD) the held-body view: waiting bodies and the kept record (`held:true` in the reply tells a
             //   new CLI that this daemon answered it).
             if params.get("held").and_then(Value::as_bool).unwrap_or(false) {
@@ -12939,6 +13975,12 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                         "remedy_code": remedy_code, "remedy": remedy,
                         "draft_visible": draft_visible, "ghost_after_cursor": ghost_after_cursor,
                     });
+                    if let Some(reason) = crate::codex_channel::off_for(s, &e.id) {
+                        row["codex_channel"] = json!(reason);
+                    }
+                    if let Some(slot) = s.claude_slot.get() {
+                        row["claude_slot"] = slot.status_wire();
+                    }
                     if full {
                         row["text"] = json!(e.text);
                     }
@@ -13053,12 +14095,37 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             Reply::Single(ok_response(&id, json!({"entries": out})))
         }
 
+        "queue.quarantine_ack" => {
+            let notice = params["notice_id"].as_str();
+            let revision = params["revision"].as_u64();
+            let (Some(notice), Some(revision)) = (notice, revision) else {
+                return Reply::Single(err_response(&id, "invalid_params", "notice_id and revision are required"));
+            };
+            let Some(runtime) = daemon.queue_quarantine.as_ref() else {
+                return Reply::Single(err_response(&id, "not_found", "no queue quarantine notice for this lane"));
+            };
+            match runtime.acknowledge(notice, revision, || is_fresh_quarantine_head(daemon, caller_pid)) {
+                Ok(()) => Reply::Single(ok_response(&id, json!({"acknowledged": true, "id": notice, "revision": revision}))),
+                Err(error) => {
+                    let code = if error.kind() == std::io::ErrorKind::PermissionDenied {
+                        "acl_denied"
+                    } else {
+                        "quarantine_ack_refused"
+                    };
+                    Reply::Single(err_response(&id, code, &error.to_string()))
+                }
+            }
+        }
+
         // ─── ★(0.14.31 · WP-5 M) 운영자 조준 조작 — queue.revive / queue.drop ───
         // ACL(queue.clear 관례): 익명 발신(데몬 내부·pane 밖 CLI · caller_pid None 또는 pane 미해석)
         // 통과 · 자기 surface 통과 · 타 surface 는 권위 role(master/cso) 만. 활성 항목 drop 은 살아있는
         // 타 surface 에서 **exited 일 때만**(살아있는 타 노드 큐 인멸 금지 — queue.clear 위협모델 동형).
         // 만료 항목 revive/drop 은 권위 role 이면 대상 생사 무관(만료 항목은 이미 활성 큐 밖이다).
         "queue.revive" | "queue.drop" => {
+            if let Some(why) = daemon.queue_quarantine_refusal() {
+                return Reply::Single(err_response(&id, "queue_quarantine", &why));
+            }
             let method = req.method.as_str();
             let is_revive = method == "queue.revive";
             let Some(entry_id) = param_str(&params, "entry_id") else {
@@ -13270,6 +14337,9 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
         }
 
         "queue.clear" => {
+            if let Some(why) = daemon.queue_quarantine_refusal() {
+                return Reply::Single(err_response(&id, "queue_quarantine", &why));
+            }
             let Some(sid) = resolve_surface_id(&params) else {
                 return Reply::Single(err_response(&id, "invalid_params", "missing surface_id"));
             };
@@ -13326,12 +14396,11 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             //  '누가 죽은 좌석의 큐를 비웠는지'가 남아 포렌식 가치 소실을 명시 행위로 기록한다.)
             // ★(0.14.31 · 리뷰 R2 · codex blocking) 인계 중 항목은 남긴다 — 그것을 여기서 비우면
             //   "폐기 통지 후 실제 주입" 이 된다(운영자가 비웠다고 믿는 문장이 pane 에 들어간다).
-            let dropped: Vec<crate::state::QueueEntry> =
-                crate::governance::drain_active_except_inflight(&surface);
+            // ★(0.14.31 · 리뷰 R2 · claude minor) 원장 묘비 먼저 · A6935 item 2: the text first, or nothing is cleared.
+            let Some(dropped) = crate::governance::clear_active_saved(daemon, &surface) else {
+                return Reply::Single(err_response(&id, "ledger_failed", "queue.clear: the text could not be saved, so nothing was cleared"));
+            };
             if !dropped.is_empty() {
-                // ★(0.14.31 · 리뷰 R2 · claude minor) 원장 묘비 먼저(최선 노력 · 배치) — 운영자가
-                //   명시로 비운 것이라 항목을 보존하지는 않지만, 원장에 흔적 없이 사라지지도 않는다.
-                crate::governance::record_active_drain(daemon, sid, &dropped, "cleared");
                 daemon.bus.publish(
                     "queue.dropped",
                     "queue",
@@ -13354,6 +14423,9 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
         // ④typing_guard ⑤queue_paused ⑥output quiet 하한[성찰 BLOCKER] — ③~⑥과 조준·
         // 배달은 governance::force_deliver_entry(단일 헬퍼 deliver_head_locked 공유)가 집행.
         "queue.deliver" => {
+            if let Some(why) = daemon.queue_quarantine_refusal() {
+                return Reply::Single(err_response(&id, "queue_quarantine", &why));
+            }
             // 게이트 ① T4-15 kill-switch: pause 중 강제 배달도 동결(fail-closed — 자율주행
             // denylist 의미론 불변: watchdog 배달 동결과 짝, 운영자 경로도 재개방하지 않는다).
             if daemon.paused.load(Ordering::Relaxed) {
@@ -13408,6 +14480,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
         // ─── T2-6 토폴로지: 영속 스냅샷 + 현재 라이브 역할 (cys restore의 데이터 소스) ───
         "system.topology" => {
             let saved = crate::governance::load_topology(daemon);
+            let looks = daemon.seat_looks.load(Ordering::Acquire); // A7135 C: read before the rows, so they are never older than it says
             let live: Vec<Value> = daemon
                 .surfaces
                 .lock()
@@ -13425,6 +14498,9 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                                "seat": crate::governance::SeatState::from_u8(
                                    s.seat_cache.load(Ordering::Relaxed)).as_str(),
                                "env_injected": s.env_injected,
+                               "injected_config_dir": s.injected_config_dir, // A4578 M1-l (Windows reconnect)
+                               // A4578 S1 1d: a seat that started fresh because its old conversation was not found.
+                               "resume_note": s.resume_note.lock().unwrap().clone(),
                                // ★(0.14.31 · WP-4) 재결합 판정 3축 노출 — `surface.list` 가 이미
                                // 같은 이름·같은 의미로 내는 값들이다(판정 이원화 금지). 소비자는
                                // `cys reclaim-role --auto` 의 근거를 이 표에서 눈으로 대조할 수 있다.
@@ -13432,7 +14508,10 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                                "cwd": s.cwd,
                                "claude_config_dir": s.claude_config_dir.lock().unwrap().clone(),
                                "created_at": s.created_at,
-                               "agent": s.agent_meta.lock().unwrap().as_ref().map(|(n, _)| n.clone())})
+                               "agent": s.agent_meta.lock().unwrap().as_ref().map(|(n, _)| n.clone()),
+                               // A7135 C: which conversation the window names, and whether its agent was seen to end (cys::agy_own)
+                               "session_id": s.agent_session_id.lock().unwrap().clone(),
+                               "agent_ended": s.agent_exit_notified.load(Ordering::Relaxed)})
                     })
                 })
                 .collect();
@@ -13444,9 +14523,10 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 v.sort();
                 v
             };
+            let unread = saved.is_null(); // A7135 B: not the same as "no seat on record"
             Reply::Single(ok_response(
                 &id,
-                json!({"saved": saved, "live": live, "tombstones": tombstones}),
+                json!({"saved": if unread { json!([]) } else { saved }, "saved_unreadable": unread, "live": live, "seat_looks": looks, "tombstones": tombstones}),
             ))
         }
 
@@ -13568,7 +14648,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 // 시크릿 부재(파일·env·생성 모두 실패) = fail-closed(미서명 취급).
                 return Reply::Single(ok_response(
                     &id,
-                    json!({"approved": false, "ttl_enforced": require_ttl}),
+                    json!({"approved": false, "ttl_enforced": require_ttl, "reason": crate::approval::no_key_line()}),
                 ));
             };
             // ★(0.14.31 · R2 · codex major) 읽기-변경-쓰기를 **한 트랜잭션**으로 묶는다. 종전엔
@@ -13803,7 +14883,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 return Reply::Single(err_response(
                     &id,
                     "secret_unavailable",
-                    "signing secret unavailable",
+                    &crate::approval::no_key_line(),
                 ));
             };
             // ★(0.14.31 · CONTRACTS B-3) `--ttl <secs>` — 서명 시각 기준 만료를 레코드에 박는다.
@@ -14023,8 +15103,56 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// RED-A5-P3-A4 (N; HEAD-RULING-A4578-A4-NOTICE-PLACE-684.md 1): the line of a start in place is a STATE of the
+    /// department: system.identify answers it as `start_notice` for the daemon's life; a daemon run as its service (lane
+    /// or base: the gate said Listen) answers null. f3e6d245: no such field (the line reaches the log only).
+    #[test]
+    fn a4578_a5_p3_a4_identify_answers_the_start_notice_and_null_as_the_service() {
+        let _g = ACL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (daemon, dir, _pack_env) = daemon_with_acl("p3-a4", r#"{"default":"allow"}"#);
+        let ask = |n: i64| match dispatch(&daemon, Request { id: json!(n), method: "system.identify".into(),
+                                                               params: json!({"caller": null}) }, None) {
+            Reply::Single(r) => r["result"].clone(),
+            _ => panic!("single"),
+        };
+        crate::lane_start::note_start(&crate::lane_start::LaneGate::Listen);
+        let r = ask(1);
+        assert!(r.get("start_notice").is_some_and(Value::is_null), "as its service: null: {r}");
+        let line = "lane dept-9 runs without its own macOS service (bootstrap failed); external disks and protected folders may be refused";
+        crate::lane_start::note_start(&crate::lane_start::LaneGate::ListenWithNotice(line.to_string()));
+        assert_eq!(ask(2)["start_notice"], json!(line), "in place: the line");
+        assert_eq!(ask(3)["start_notice"], json!(line), "kept for the daemon's life");
+        crate::lane_start::note_start(&crate::lane_start::LaneGate::Listen);
+        assert!(ask(4)["start_notice"].is_null(), "the base as its service: null");
+        crate::state::test_stop_daemon(&daemon);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// RED-A5-P3-Q2b (N; HEAD-RULING-A4578-A5-P3-684.md Q2 b): system.identify answers `lane_notes`, the holds of the base
+    /// watcher's last look by lane ({} before a look and in a lane), shown by S7 where start_notice is. 1cc01451: no field.
+    #[test]
+    fn a4578_a5_p3_q2_identify_answers_the_lane_notes() {
+        let _g = ACL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (daemon, dir, _pack_env) = daemon_with_acl("p3-q2", r#"{"default":"allow"}"#);
+        let ask = |n: i64| match dispatch(&daemon, Request { id: json!(n), method: "system.identify".into(),
+                                                               params: json!({"caller": null}) }, None) {
+            Reply::Single(r) => r["result"].clone(),
+            _ => panic!("single"),
+        };
+        crate::lane_watch::set_lane_notes(Default::default());
+        assert_eq!(ask(1)["lane_notes"], json!({}), "no hold: an empty object");
+        let line = "lane dept-9 crashed 3 times in 30 min; restart it from the app";
+        crate::lane_watch::set_lane_notes([("dept-9".to_string(), line.to_string())].into());
+        assert_eq!(ask(2)["lane_notes"], json!({"dept-9": line}));
+        crate::lane_watch::set_lane_notes(Default::default());
+        assert_eq!(ask(3)["lane_notes"], json!({}), "built anew at each look");
+        crate::state::test_stop_daemon(&daemon);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
 
     include!("caller_matrix_tests.rs");
+    include!("claude_slot_admission_tests.rs");
     include!("checked_submit_sender_tests.rs");
     include!("wp13_rename_gate_tests.rs");
     include!("checked_submit_sender_dormancy_tests.rs");
@@ -14972,16 +16100,18 @@ mod tests {
     /// 커널 peer pid 기반 ACL을 우회하는 신호로 쓰여선 안 된다 — 이 분기점을 박제한다.
     #[test]
     fn send_text_human_flag_does_not_bypass_acl() {
+        // 13(b): the sender is a worker (worker-9), not a reviewer - since CEO A5982 a a reviewer's window is fenced before the ACL
+        // (reviewer_fence_tests pin that); this test is about the ACL alone, so its sender is one the fence does not stop.
         let _g = ACL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let acl = r#"{
             "default": "allow",
             "rules": [
-                { "from": "reviewer-*", "to": "worker*", "allow": false }
+                { "from": "worker-9", "to": "worker*", "allow": false }
             ]
         }"#;
         let (daemon, dir, _pack_env) = daemon_with_acl("human-bypass", acl);
 
-        // 대상: worker 역할 surface (reviewer가 주입하려는 stdin)
+        // 대상: worker 역할 surface (sender가 주입하려는 stdin)
         let worker = daemon
             .create_surface(None, Some("sleep 30".into()), None, Some("worker-1".into()), 24, 80)
             .expect("create worker surface");
@@ -14991,32 +16121,32 @@ mod tests {
             .unwrap()
             .insert(worker.id, worker.clone());
 
-        // 발신: reviewer 역할 surface. caller_cache에 synthetic pid→reviewer sid를 심어
-        // 프로세스 트리 워크 없이 발신자 신원이 reviewer로 해석되게 한다 (커널 경로 대역).
-        let reviewer = daemon
-            .create_surface(None, Some("sleep 30".into()), None, Some("reviewer-gemini".into()), 24, 80)
-            .expect("create reviewer surface");
+        // 발신: sender 역할 surface. caller_cache에 synthetic pid→sender sid를 심어
+        // 프로세스 트리 워크 없이 발신자 신원이 sender로 해석되게 한다 (커널 경로 대역).
+        let sender = daemon
+            .create_surface(None, Some("sleep 30".into()), None, Some("worker-9".into()), 24, 80)
+            .expect("create sender surface");
         daemon
             .surfaces
             .lock()
             .unwrap()
-            .insert(reviewer.id, reviewer.clone());
-        let reviewer_pid = 999_001_u32;
+            .insert(sender.id, sender.clone());
+        let sender_pid = 999_001_u32;
         daemon
             .caller_cache
             .lock()
             .unwrap()
             .insert(
-                reviewer_pid,
+                sender_pid,
                 crate::state::CallerCacheEntry::new(
-                    Some(reviewer.id),
+                    Some(sender.id),
                     crate::state::now_epoch(),
                     None,
                     daemon.caller_gen.load(Ordering::Relaxed),
                 ),
             );
 
-        // reviewer가 human:true로 worker stdin 주입 시도 → ACL deny가 떠야 한다.
+        // sender가 human:true로 worker stdin 주입 시도 → ACL deny가 떠야 한다.
         let req = Request {
             id: json!(1),
             method: "surface.send_text".into(),
@@ -15026,26 +16156,26 @@ mod tests {
                 "human": true
             }),
         };
-        let reply = dispatch(&daemon, req, Some(reviewer_pid));
+        let reply = dispatch(&daemon, req, Some(sender_pid));
         let Reply::Single(resp) = reply else {
             panic!("expected single reply");
         };
         assert_eq!(
             resp["ok"], json!(false),
-            "human:true가 reviewer→worker ACL을 우회했다 (응답: {resp})"
+            "human:true가 worker-9→worker ACL을 우회했다 (응답: {resp})"
         );
         assert_eq!(
             resp["error"]["code"], json!("acl_denied"),
             "ACL deny가 아닌 다른 경로로 통과/거부됐다 (응답: {resp})"
         );
 
-        // 대조군: 동일 reviewer가 human 없이 보내도 같은 deny (비대칭이 아님을 박제)
+        // 대조군: 동일 sender가 human 없이 보내도 같은 deny (비대칭이 아님을 박제)
         let req2 = Request {
             id: json!(2),
             method: "surface.send_text".into(),
             params: json!({ "surface_id": worker.id, "text": "x\n" }),
         };
-        let Reply::Single(resp2) = dispatch(&daemon, req2, Some(reviewer_pid)) else {
+        let Reply::Single(resp2) = dispatch(&daemon, req2, Some(sender_pid)) else {
             panic!("expected single reply");
         };
         assert_eq!(resp2["error"]["code"], json!("acl_denied"));
@@ -15293,12 +16423,14 @@ mod tests {
     /// 종전대로 글롭 매칭된다는 것.
     #[test]
     fn non_owner_acl_verdict_and_payload_are_byte_identical() {
+        // 13(b): the sender is a worker (worker-9), not a reviewer - since CEO A5982 a a reviewer's window is fenced before the ACL
+        // (reviewer_fence_tests pin that); this test is about the ACL alone, so its sender is one the fence does not stop.
         let _g = ACL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let acl = r#"{
             "default": "allow",
             "rules": [
                 { "from": "external", "to": "worker*", "allow": false },
-                { "from": "reviewer-*", "to": "worker*", "allow": false }
+                { "from": "worker-9", "to": "worker*", "allow": false }
             ]
         }"#;
         let (daemon, dir, _pack_env) = daemon_with_acl("non-owner-identical", acl);
@@ -15327,26 +16459,26 @@ mod tests {
                     daemon.caller_gen.load(Ordering::Relaxed),
                 ),
             );
-        // pane 에 귀속된 발신자(리뷰어) — ⓒ 용. **이 데몬의** pane 이므로 토큰을 제대로 들고
-        // 있어도 승격되지 않는다(reviewer-*→worker* deny 유지). ★이것이 참칭 전반을 막는다는
+        // pane 에 귀속된 발신자(워커) — ⓒ 용. **이 데몬의** pane 이므로 토큰을 제대로 들고
+        // 있어도 승격되지 않는다(worker-9→worker* deny 유지). ★이것이 참칭 전반을 막는다는
         // 뜻은 아니다 — 타 데몬 노드는 from_sid=None 이라 이 경로에 오지 않는다(F1).
-        let reviewer = daemon
-            .create_surface(None, Some("sleep 30".into()), None, Some("reviewer-gemini".into()), 24, 80)
-            .expect("create reviewer surface");
+        let sender = daemon
+            .create_surface(None, Some("sleep 30".into()), None, Some("worker-9".into()), 24, 80)
+            .expect("create sender surface");
         daemon
             .surfaces
             .lock()
             .unwrap()
-            .insert(reviewer.id, reviewer.clone());
-        let reviewer_pid = 999_105_u32;
+            .insert(sender.id, sender.clone());
+        let sender_pid = 999_105_u32;
         daemon
             .caller_cache
             .lock()
             .unwrap()
             .insert(
-                reviewer_pid,
+                sender_pid,
                 crate::state::CallerCacheEntry::new(
-                    Some(reviewer.id),
+                    Some(sender.id),
                     crate::state::now_epoch(),
                     None,
                     daemon.caller_gen.load(Ordering::Relaxed),
@@ -15371,12 +16503,12 @@ mod tests {
                 "external",
             ),
             (
-                "ⓒ유효 토큰이지만 pane(리뷰어) 귀속 → 승격 금지",
-                reviewer_pid,
+                "ⓒ유효 토큰이지만 pane(워커) 귀속 → 승격 금지",
+                sender_pid,
                 json!({ "surface_id": worker.id, "text": "c\n", "human": true,
                         "operator_token": tok, "owner_token": tok }),
-                "acl denied: reviewer-gemini → worker-1 (pack/acl.json)",
-                "reviewer-gemini",
+                "acl denied: worker-9 → worker-1 (pack/acl.json)",
+                "worker-9",
             ),
         ];
         for (n, (label, pid, params, expect_msg, expect_from)) in cases.into_iter().enumerate() {
@@ -16391,6 +17523,8 @@ mod tests {
                 expired_at: Some(now - 3_600.0),
                 revived_at: None,
                 expired_notified: true,
+                claude_slot: None,
+                receipt: Value::Null,
                 expired_event_sent: true,
                 authoritative: false,
             };
@@ -17762,11 +18896,13 @@ mod tests {
     /// 수정: last_human_input 기록을 check_send_acl 통과 *이후*로 옮긴다. 이 분기점을 박제한다.
     #[test]
     fn send_text_denied_human_flag_does_not_touch_typing_guard() {
+        // 13(b): the sender is a worker (worker-9), not a reviewer - since CEO A5982 a a reviewer's window is fenced before the ACL
+        // (reviewer_fence_tests pin that); this test is about the ACL alone, so its sender is one the fence does not stop.
         let _g = ACL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let acl = r#"{
             "default": "allow",
             "rules": [
-                { "from": "reviewer-*", "to": "worker*", "allow": false }
+                { "from": "worker-9", "to": "worker*", "allow": false }
             ]
         }"#;
         let (daemon, dir, _pack_env) = daemon_with_acl("denied-guard", acl);
@@ -17786,37 +18922,37 @@ mod tests {
             "사전조건 위반: worker last_human_input이 처음부터 Some"
         );
 
-        // 발신: ACL로 차단된 reviewer pane
-        let reviewer = daemon
-            .create_surface(None, Some("sleep 30".into()), None, Some("reviewer-gemini".into()), 24, 80)
-            .expect("create reviewer surface");
+        // 발신: ACL로 차단된 sender pane
+        let sender = daemon
+            .create_surface(None, Some("sleep 30".into()), None, Some("worker-9".into()), 24, 80)
+            .expect("create sender surface");
         daemon
             .surfaces
             .lock()
             .unwrap()
-            .insert(reviewer.id, reviewer.clone());
-        let reviewer_pid = 999_003_u32;
+            .insert(sender.id, sender.clone());
+        let sender_pid = 999_003_u32;
         daemon
             .caller_cache
             .lock()
             .unwrap()
             .insert(
-                reviewer_pid,
+                sender_pid,
                 crate::state::CallerCacheEntry::new(
-                    Some(reviewer.id),
+                    Some(sender.id),
                     crate::state::now_epoch(),
                     None,
                     daemon.caller_gen.load(Ordering::Relaxed),
                 ),
             );
 
-        // reviewer가 human:true로 worker stdin 주입 시도 → ACL deny가 떠야 한다.
+        // sender가 human:true로 worker stdin 주입 시도 → ACL deny가 떠야 한다.
         let req = Request {
             id: json!(1),
             method: "surface.send_text".into(),
             params: json!({ "surface_id": worker.id, "text": "x\n", "human": true }),
         };
-        let Reply::Single(resp) = dispatch(&daemon, req, Some(reviewer_pid)) else {
+        let Reply::Single(resp) = dispatch(&daemon, req, Some(sender_pid)) else {
             panic!("expected single reply");
         };
         assert_eq!(
@@ -17981,6 +19117,8 @@ mod tests {
             "\u{1b}[<64;10;20M",                     // 마우스 보고(A9 면제 — 상위집합 확인)
         ] {
             *master.last_human_input.lock().unwrap() = None;
+            // Ghost g2: the master's program asked for each of these replies (one of every query, focus and mouse modes on).
+            crate::state::test_pane_printed(&master, crate::state::TEST_EVERY_QUERY);
             send_human(auto);
             assert!(
                 master.last_human_input.lock().unwrap().is_none(),
@@ -18005,6 +19143,383 @@ mod tests {
         assert_eq!(
             resp["error"]["code"], json!(cys::ERR_TYPING_GUARD),
             "사람 타이핑 중 비-권위 Return 은 종전대로 거부돼야 한다 (응답: {resp})"
+        );
+
+        crate::state::test_stop_daemon(&daemon);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Ghost g3 + g2: a terminal reply the pane asked for, queued behind other work, puts nothing in flight - it never reads as
+    /// a human draft while the writer is busy. This is the race of `terminal_autoreply_does_not_block_node_submit_return`
+    /// (measured: the GUI's reply waited behind the previous submit CR's min gap, counted as human bytes in flight, and the
+    /// node's next Return was refused `human_draft`), made deterministic by an earlier write the writer sleeps on. Controls:
+    /// the same reply unasked, and a typed key, are human bytes in flight. Mutant: charge the asked reply's length in flight.
+    #[test]
+    fn ghost_g3_asked_reply_behind_a_busy_writer_is_not_a_human_draft() {
+        let _g = ACL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (daemon, dir, _pack_env) =
+            daemon_with_acl("asked-reply-flight", r#"{ "default": "allow", "rules": [] }"#);
+        let s = daemon
+            .create_surface(None, Some("sleep 30".into()), None, Some("master".into()), 24, 80)
+            .expect("create surface");
+        daemon.surfaces.lock().unwrap().insert(s.id, s.clone());
+        let gui_pid = 999_420_u32;
+        bind_caller(&daemon, gui_pid, s.id);
+        let send_human = |text: &str| {
+            let req = Request {
+                id: json!(1),
+                method: "surface.send_text".into(),
+                params: json!({ "surface_id": s.id, "text": text, "quiet": true, "human": true }),
+            };
+            let Reply::Single(resp) = dispatch(&daemon, req, Some(gui_pid)) else {
+                panic!("expected single reply");
+            };
+            assert_eq!(resp["ok"], json!(true), "premise: the send itself succeeds ({resp})");
+        };
+        let busy = || {
+            s.write_tx
+                .send(crate::state::WriteReq::DataAfter { bytes: Vec::new(), delay_ms: 1500 })
+                .expect("premise: the writer takes the earlier write");
+        };
+        let settle = || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while s.pending_view().in_flight != 0 || s.write_tx.gate().pending() != 0 { // wallclock: guard the writer always drains; the 60 s only end a wait for one that hangs
+                assert!(std::time::Instant::now() < deadline, "premise: the writer drains ({:?})", s.pending_view());
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+
+        // Asked: the pane's program switched focus reports on.
+        crate::state::test_pane_printed(&s, b"\x1b[?1004h");
+        busy();
+        send_human("\x1b[O");
+        let v = s.pending_view();
+        assert_eq!((v.human, v.in_flight), (0, 0), "an asked reply behind a busy writer read as a human draft: {v:?}");
+        settle();
+        assert_eq!(s.pending_view().count, 0, "the settlement admitted the asked reply and charged nothing");
+
+        // Control 1: the same bytes unasked (focus reports off) are typed text - human bytes in flight.
+        crate::state::test_pane_printed(&s, b"\x1b[?1004l");
+        busy();
+        send_human("\x1b[O");
+        let v = s.pending_view();
+        assert_eq!((v.human, v.in_flight), (3, 3), "an unasked reply-shaped key must stay human input in flight: {v:?}");
+        settle();
+        s.clear_pending_input();
+
+        // Control 2: a typed key behind the busy writer is a human byte in flight.
+        busy();
+        send_human("a");
+        let v = s.pending_view();
+        assert_eq!((v.human, v.in_flight), (1, 1), "a typed key must stay human input in flight: {v:?}");
+        settle();
+
+        crate::state::test_stop_daemon(&daemon);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Ghost FIX1 M2 (head ruling on the first review, 7c598592973bb6ed; codex major M2): reply-shaped bytes inside an open
+    /// paste envelope are pasted text - the settlement charges them as literal human input - so they keep their whole human
+    /// share in flight even when the pane asked for that reply. The envelope is open at admission in two ways: (a) its
+    /// opening already settled (an envelope recorded with zero text bytes); (b) its opening is still in flight ahead of the
+    /// reply. A concurrent machine admission (a node's Return) must see the human draft. Premise: no zero-share chunk can
+    /// itself carry a paste marker.
+    #[test]
+    fn ghost_fix1_m2_reply_shaped_text_inside_a_paste_envelope_stays_human_in_flight() {
+        let _g = ACL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (daemon, dir, _pack_env) =
+            daemon_with_acl("asked-reply-paste", r#"{ "default": "allow", "rules": [] }"#);
+        let s = daemon
+            .create_surface(None, Some("sleep 30".into()), None, Some("master".into()), 24, 80)
+            .expect("create surface");
+        daemon.surfaces.lock().unwrap().insert(s.id, s.clone());
+        let gui_pid = 999_430_u32;
+        bind_caller(&daemon, gui_pid, s.id);
+        let worker = daemon
+            .create_surface(None, Some("sleep 30".into()), None, Some("worker-1".into()), 24, 80)
+            .expect("create worker surface");
+        daemon.surfaces.lock().unwrap().insert(worker.id, worker.clone());
+        let worker_pid = 999_431_u32;
+        bind_caller(&daemon, worker_pid, worker.id);
+        let send_human = |text: &str| {
+            let req = Request {
+                id: json!(1),
+                method: "surface.send_text".into(),
+                params: json!({ "surface_id": s.id, "text": text, "quiet": true, "human": true }),
+            };
+            let Reply::Single(resp) = dispatch(&daemon, req, Some(gui_pid)) else {
+                panic!("expected single reply");
+            };
+            assert_eq!(resp["ok"], json!(true), "premise: the send itself succeeds ({resp})");
+        };
+        // A node's submit Return - not authoritative, so the draft gate applies.
+        let submit_return = || {
+            *s.last_human_input.lock().unwrap() = None; // the typing guard is not what this measures
+            let req = Request {
+                id: json!(2),
+                method: "surface.send_key".into(),
+                params: json!({ "surface_id": s.id, "key": "Return" }),
+            };
+            let Reply::Single(resp) = dispatch(&daemon, req, Some(worker_pid)) else {
+                panic!("expected single reply");
+            };
+            resp
+        };
+        let busy = || {
+            s.write_tx
+                .send(crate::state::WriteReq::DataAfter { bytes: Vec::new(), delay_ms: 1500 })
+                .expect("premise: the writer takes the earlier write");
+        };
+        let settle = || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while s.pending_view().in_flight != 0 || s.write_tx.gate().pending() != 0 { // wallclock: guard the writer always drains; the 60 s only end a wait for one that hangs
+                assert!(std::time::Instant::now() < deadline, "premise: the writer drains ({:?})", s.pending_view());
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        for marked in ["\x1b[O\x1b[200~", "\x1b[200~\x1b[O", "\x1b[O\x1b[201~"] {
+            assert!(!cys::mousereport::is_pure_terminal_autoreply(marked), "premise: {marked:?} is not a pure reply");
+        }
+        // The pane asked: focus reports on, so `ESC [ O` alone would be an admitted reply.
+        crate::state::test_pane_printed(&s, b"\x1b[?1004h");
+
+        // (a) The opening settled: an open envelope with zero text bytes.
+        send_human("\x1b[200~");
+        settle();
+        {
+            let st = s.pending_input.lock().unwrap();
+            assert!(st.in_paste && st.count == 0, "premise: an open envelope with zero text bytes ({st:?})");
+        }
+        busy();
+        send_human("\x1b[O");
+        let v = s.pending_view();
+        assert_eq!((v.human, v.in_flight), (3, 3), "(a) pasted reply-shaped text behind a busy writer had no human share: {v:?}");
+        let r = submit_return();
+        assert_ne!(r["ok"], json!(true), "(a) a node's Return was admitted over pasted text in flight: {r}");
+        assert!(r.to_string().contains("human_draft"), "(a) refused for another reason: {r}");
+        settle();
+        assert_eq!(s.pending_view().count, 3, "(a) premise: the settlement charges the pasted bytes as literal text");
+        send_human("\x1b[201~");
+        settle();
+        s.clear_pending_input();
+
+        // (b) The opening is still in flight ahead of the reply-shaped text.
+        busy();
+        send_human("\x1b[200~");
+        send_human("\x1b[O");
+        let v = s.pending_view();
+        assert_eq!((v.human, v.in_flight), (9, 9), "(b) reply-shaped text behind an opening in flight had no human share: {v:?}");
+        settle();
+        assert_eq!(s.pending_view().count, 3, "(b) premise: the settlement charges the pasted bytes as literal text");
+
+        crate::state::test_stop_daemon(&daemon);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Ghost FIX2 (head ruling 6bd32dfb127109e3 on the codex FIX1 read cf66e43356ac407e, major): on a plain shell (no
+    /// composer marker), a node's complete body is counted and in flight (its settlement held), the pane's program asked for
+    /// focus reports, and the GUI forwards the genuine `ESC [ O`. A complete body cannot leave a paste envelope open, so the
+    /// reply is no human draft: the node's paired Return is admitted and submits the body - with no owner action. Replayed as
+    /// the CLI does (`cys send-key Return`, then on a typing-guard refusal the same key `queued` with `pair_return`, then the
+    /// queue tick): a refused Return lands in the ordinary queue, whose markerless gate holds on any pending count, and the
+    /// body is never submitted. Two bodies: plain text, and the same text fenced whole (open and close in one write).
+    /// Ghost FIX2 B (head ruling ca46d032daab97a9): the Return is handed while the body is still in flight (Ghost step 14: a
+    /// machine send waits for its settlement, so it is held past the answer - the hang guard's expiry). The pane gets body,
+    /// reply, CR in that order, so the line the Return leaves is empty (count 0), and the node's next queued message is
+    /// delivered with no owner action. Before B the Return reset the count at hand-off, the body's settlement charged it
+    /// afterwards (count 10), and the markerless queue held the next message on `input_pending` - with no stale reset on a
+    /// seat without a marker.
+    #[test]
+    fn ghost_fix2_a_complete_machine_body_ahead_of_an_asked_reply_is_submitted_by_its_paired_return() {
+        let _g = ACL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = crate::governance::ReapEnvGuard::set(&[("CYS_QUEUE_QUIET_SECS", "0"), ("CYS_QUEUE_MIN_INTERVAL_SECS", "0")]);
+        let (daemon, dir, _pack_env) =
+            daemon_with_acl("asked-reply-shell", r#"{ "default": "allow", "rules": [] }"#);
+        let s = daemon
+            .create_surface(None, Some("sleep 30".into()), None, None, 24, 80)
+            .expect("create shell surface");
+        daemon.surfaces.lock().unwrap().insert(s.id, s.clone());
+        let gui_pid = 999_440_u32;
+        bind_caller(&daemon, gui_pid, s.id);
+        let node = daemon
+            .create_surface(None, Some("sleep 30".into()), None, Some("worker-1".into()), 24, 80)
+            .expect("create node surface");
+        daemon.surfaces.lock().unwrap().insert(node.id, node.clone());
+        let node_pid = 999_441_u32;
+        bind_caller(&daemon, node_pid, node.id);
+        let call = |pid: u32, method: &str, params: Value| {
+            let req = Request { id: json!(1), method: method.into(), params };
+            let Reply::Single(resp) = dispatch(&daemon, req, Some(pid)) else {
+                panic!("expected single reply");
+            };
+            resp
+        };
+        let settle = || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while s.pending_view().in_flight != 0 || s.write_tx.gate().pending() != 0 {
+                assert!(std::time::Instant::now() < deadline, "premise: the writer drains ({:?})", s.pending_view());
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        assert!(s.agent_meta.lock().unwrap().is_none(), "premise: a plain shell - no agent, so no composer marker");
+        // The pane asked: focus reports on, so `ESC [ O` is a reply the pane solicited.
+        crate::state::test_pane_printed(&s, b"\x1b[?1004h");
+
+        for (i, body) in ["echo ghost", "\x1b[200~echo ghost\x1b[201~"].into_iter().enumerate() {
+            *s.last_human_input.lock().unwrap() = None;
+            let stall = super::stall_counted_settlement(s.pid).unobserved();
+            let sent = call(node_pid, "surface.send_text", json!({ "surface_id": s.id, "text": body, "quiet": true }));
+            assert_eq!(sent["ok"], json!(true), "premise: the node's body is admitted ({sent})");
+            let reply = call(gui_pid, "surface.send_text", json!({ "surface_id": s.id, "text": "\x1b[O", "quiet": true, "human": true }));
+            assert_eq!(reply["ok"], json!(true), "premise: the GUI's reply is admitted ({reply})");
+            assert!(s.pending_view().in_flight >= body.len() as u64, "premise: the body is still in flight ({:?})", s.pending_view());
+
+            // `cys send-key Return` from the node (send_key_request_params: not queued, pair_return).
+            let first = call(node_pid, "surface.send_key", json!({ "surface_id": s.id, "key": "Return", "queued": false, "pair_return": true }));
+            let direct = first["ok"] == json!(true);
+            if !direct {
+                let code = first["error"]["code"].as_str().unwrap_or_default().to_string();
+                assert_eq!(code, cys::ERR_TYPING_GUARD, "{body:?}: refused for a reason the CLI does not fall back on: {first}");
+                // The CLI's fallback: the same key, queued, with pair_return.
+                let retry = call(node_pid, "surface.send_key", json!({ "surface_id": s.id, "key": "Return", "queued": true, "pair_return": true }));
+                assert_eq!(retry["ok"], json!(true), "{body:?}: the CLI's queued fallback was refused ({retry})");
+            }
+            drop(stall);
+            settle();
+            // The line the node's Return left: the body was written before the Return, so it is empty.
+            let after_return = s.pending_view().count;
+            // The node's next message, queued: on an empty line the queue delivers it with no owner action.
+            let next = call(
+                node_pid,
+                "surface.send_text",
+                json!({ "surface_id": s.id, "text": format!("[W] ghost next {i}"), "queued": true, "quiet": true }),
+            );
+            assert_eq!(next["ok"], json!(true), "premise: the node's next message is queued ({next})");
+            let until = std::time::Instant::now() + std::time::Duration::from_millis(6000);
+            while std::time::Instant::now() < until && !s.pending_queue.lock().unwrap().is_empty() {
+                crate::governance::h_queue_tick(&daemon);
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            settle();
+            let blocked = s.queue_blocked.lock().unwrap().clone();
+            assert_eq!(
+                (after_return, s.pending_view().count, s.pending_queue.lock().unwrap().len()),
+                (0, 0, 0),
+                "{body:?}: (count after the node's Return, count after the queue, queued) - the body was not submitted by its \
+                 own Return or the next message was held (direct={direct}, first={first}, queue blocked by {blocked:?})"
+            );
+            assert!(direct, "{body:?}: the paired Return was refused behind a complete body ({first})");
+        }
+
+        crate::state::test_stop_daemon(&daemon);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Ghost FIX2 B (head ruling ca46d032daab97a9): a key handed while a counted write is in flight applies its count effect at
+    /// its own turn in the writer, whatever then happens to its bytes - the effect it had at hand-off before B, now after the
+    /// charge of the body ahead. A Return the writer withholds (a question window came up between hand-off and write) still
+    /// leaves the line counted as submitted, which is what that CR's resubmit checks (`expect: None` = count 0). Until its turn
+    /// the key's byte is in flight. Mutant: run the key's settlement only when its bytes are written (count stays 3).
+    #[test]
+    fn ghost_fix2b_a_handed_key_lands_at_its_turn_even_when_its_cr_is_withheld() {
+        let _g = ACL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (daemon, dir, _pack_env) = daemon_with_acl("key-at-turn", r#"{ "default": "allow", "rules": [] }"#);
+        let s = daemon
+            .create_surface(None, Some("sleep 30".into()), None, None, 24, 80)
+            .expect("create shell surface");
+        daemon.surfaces.lock().unwrap().insert(s.id, s.clone());
+        let node = daemon
+            .create_surface(None, Some("sleep 30".into()), None, Some("worker-1".into()), 24, 80)
+            .expect("create node surface");
+        daemon.surfaces.lock().unwrap().insert(node.id, node.clone());
+        let node_pid = 999_450_u32;
+        bind_caller(&daemon, node_pid, node.id);
+
+        let stall = super::stall_counted_settlement(s.pid).unobserved();
+        let req = Request {
+            id: json!(1),
+            method: "surface.send_text".into(),
+            params: json!({ "surface_id": s.id, "text": "abc", "quiet": true }),
+        };
+        let Reply::Single(sent) = dispatch(&daemon, req, Some(node_pid)) else {
+            panic!("expected single reply");
+        };
+        assert_eq!(sent["ok"], json!(true), "premise: the node's body is admitted ({sent})");
+        assert!(s.counted_writes_in_flight(), "premise: the body is still in flight ({:?})", s.pending_view());
+        {
+            let _gate = s.input_gate.lock().unwrap_or_else(|e| e.into_inner());
+            let withhold: crate::state::SafetyProbe = std::sync::Arc::new(|| true);
+            let cr = crate::state::WriteReq::SubmitAfterGap { bytes: b"\r".to_vec(), min_gap_ms: 0, withhold: Some(withhold) };
+            assert!(s.write_tx.try_send_counted(cr, super::key_at_turn(&s, b"\r")).is_ok(), "premise: the writer takes the CR");
+            assert_eq!(s.pending_view().count, 4, "the body and the key's byte are in flight until their turns");
+        }
+        drop(stall);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while s.counted_writes_in_flight() || s.write_tx.gate().pending() != 0 {
+            assert!(std::time::Instant::now() < deadline, "premise: the writer drains ({:?})", s.pending_view());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let v = s.pending_view();
+        assert_eq!((v.count, v.in_flight), (0, 0), "the withheld Return's effect did not land at its turn after the body: {v:?}");
+
+        crate::state::test_stop_daemon(&daemon);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Ghost FIX2 B2 (head ruling on W-GHOST-B2-ASK-GUARD-658.md): a deferred key applies its count effect at its turn only if
+    /// nothing outside the writer chain touched the line since its hand-off - the 0.15.3 idle-shell rule (a Return handed
+    /// earlier never resets a newer owner draft), with the writer chain's own charges (the body ahead, settled between
+    /// hand-off and turn) let through, so B's case still lands. Here a node's body is in flight (its settlement held past its
+    /// answer), a CR is handed behind it, and then the owner's draft is charged outside the writer. At the CR's turn the line
+    /// holds the owner's draft and the body: the count stays (6 with 3 human). B's case is
+    /// `ghost_fix2_a_complete_machine_body_*` (0, 0, 0).
+    #[test]
+    fn ghost_fix2b2_an_owner_draft_charged_after_a_deferred_key_keeps_its_count() {
+        let _g = ACL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (daemon, dir, _pack_env) = daemon_with_acl("key-at-turn-draft", r#"{ "default": "allow", "rules": [] }"#);
+        let s = daemon
+            .create_surface(None, Some("sleep 30".into()), None, None, 24, 80)
+            .expect("create shell surface");
+        daemon.surfaces.lock().unwrap().insert(s.id, s.clone());
+        let node = daemon
+            .create_surface(None, Some("sleep 30".into()), None, Some("worker-1".into()), 24, 80)
+            .expect("create node surface");
+        daemon.surfaces.lock().unwrap().insert(node.id, node.clone());
+        let node_pid = 999_451_u32;
+        bind_caller(&daemon, node_pid, node.id);
+
+        let stall = super::stall_counted_settlement(s.pid).unobserved();
+        let req = Request {
+            id: json!(1),
+            method: "surface.send_text".into(),
+            params: json!({ "surface_id": s.id, "text": "abc", "quiet": true }),
+        };
+        let Reply::Single(sent) = dispatch(&daemon, req, Some(node_pid)) else {
+            panic!("expected single reply");
+        };
+        assert_eq!(sent["ok"], json!(true), "premise: the node's body is admitted ({sent})");
+        assert!(s.counted_writes_in_flight(), "premise: the body is still in flight ({:?})", s.pending_view());
+        {
+            let _gate = s.input_gate.lock().unwrap_or_else(|e| e.into_inner());
+            let cr = crate::state::WriteReq::SubmitAfterGap { bytes: b"\r".to_vec(), min_gap_ms: 0, withhold: None };
+            assert!(s.write_tx.try_send_counted(cr, super::key_at_turn(&s, b"\r")).is_ok(), "premise: the writer takes the CR");
+        }
+        {
+            let _gate = s.input_gate.lock().unwrap_or_else(|e| e.into_inner());
+            s.apply_pending_input(b"xyz", crate::governance::InputOrigin::Human);
+        }
+        assert!(s.counted_writes_in_flight(), "premise: the owner's draft was charged before the body settled ({:?})", s.pending_view());
+        drop(stall);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while s.counted_writes_in_flight() || s.write_tx.gate().pending() != 0 {
+            assert!(std::time::Instant::now() < deadline, "premise: the writer drains ({:?})", s.pending_view());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let v = s.pending_view();
+        assert_eq!(
+            (v.count, v.human, v.in_flight),
+            (6, 3, 0),
+            "the deferred Return reset a line the owner typed on after its hand-off: {v:?}"
         );
 
         crate::state::test_stop_daemon(&daemon);
@@ -18132,6 +19647,7 @@ mod tests {
         let (daemon, dir, _pack_env) = daemon_with_acl("v7-d01", r#"{ "default": "allow", "rules": [] }"#);
         let pid = 999_480_u32;
         let m = v7_pane(&daemon, "master", pid);
+        crate::state::test_pane_printed(&m, b"\x1b[?1004h"); // Ghost g2: the receiver negotiated focus reports
         let mut pending = 0;
         for _ in 0..10 {
             v7_send_human(&daemon, m.id, pid, "\u{1b}[I");
@@ -18508,10 +20024,12 @@ mod tests {
         // ⓖ human
         let (_, got) = send(&big, json!({"human": true}));
         eqb!(got, big.as_bytes(), "사람 경로는 원문");
-        // ⓗ '!' 접두
+        // ⓗ '!' 접두 - CEO A6043 (51257cf6f): the daemon delivers no text that starts with ! (the prompt would run it as a shell
+        //   command); reviewer_fence_tests::no_seat_sends_a_text_that_the_other_window_runs pins the rule, this step only follows it.
         let bang = format!("!{}", &big[1..]);
-        let (_, got) = send(&bang, json!({}));
-        eqb!(got, bang.as_bytes(), "bash 모드 접두는 원문");
+        let (r, got) = send(&bang, json!({}));
+        assert_eq!(r["error"]["code"], json!(cys::shell_sign::CODE), "bash 모드 접두는 거절(A6043): {r}");
+        eqb!(got, b"", "bash 모드 접두는 한 글자도 가지 않는다");
         // ⓘ codex 어댑터
         *t.agent_meta.lock().unwrap() = Some(("codex".into(), "codex".into()));
         let (_, got) = send(&big, json!({}));
@@ -18591,6 +20109,7 @@ mod tests {
         let pid = 999_514;
         let target = v7_pane(&daemon, "worker-1", pid);
         let _sender = v7_pane(&daemon, "worker-2", pid + 1);
+        crate::state::test_pane_printed(&target, b"\x1b[?1004h"); // Ghost g2: the receiver negotiated focus reports
         for _ in 0..10 {
             v7_send_human(&daemon, target.id, pid, "\u{1b}[I");
             v7_send_human(&daemon, target.id, pid, "\u{1b}[O");
@@ -19682,9 +21201,12 @@ mod tests {
         let karm = &prod[prod.find("\"surface.send_key\" =>").expect("send_key arm")..];
         let karm = &karm[..karm.find("\"surface.read_text\" =>").expect("다음 arm")];
         let handed = karm.find("surface.inject_track.submit_handed();").expect("제출 CR 인계 표식");
-        let tw = karm.find("if let Some(err) = try_write(&surface, req, &id)").expect("send_key 쓰기");
-        assert!(handed < tw, "표식은 인계 직전");
-        assert!(karm[tw..].contains("surface.inject_track.submit_hand_failed();"), "인계 실패 되돌림");
+        // Ghost FIX2 B: the write is a match on the deferred key (`key_at_turn`) - both arms hand the request. Re-anchored to
+        //   the two arms; the invariants are unchanged (marker before the hand-off, rollback after it).
+        let twc = karm.find("Some(counted) => try_write_counted(&surface, req, counted, &id),").expect("send_key 계수 쓰기");
+        let tw = karm.find("None => try_write(&surface, req, &id),").expect("send_key 쓰기");
+        assert!(handed < twc && handed < tw, "표식은 인계 직전");
+        assert!(karm[twc.max(tw)..].contains("surface.inject_track.submit_hand_failed();"), "인계 실패 되돌림");
     }
 
     #[test]
@@ -21033,12 +22555,14 @@ mod tests {
     /// 수정이 정상 경로를 막지 않았음을 박제 (UI=external·허용 발신 회귀 방지).
     #[test]
     fn send_text_allowed_path_still_passes() {
+        // 13(b): the sender is a worker (worker-9), not a reviewer - since CEO A5982 a a reviewer's window is fenced before the ACL
+        // (reviewer_fence_tests pin that); this test is about the ACL alone, so its sender is one the fence does not stop.
         let _g = ACL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let acl = r#"{
             "default": "allow",
             "rules": [
-                { "from": "reviewer-*", "to": "worker*", "allow": false },
-                { "from": "reviewer-*", "to": "master", "allow": true }
+                { "from": "worker-9", "to": "worker*", "allow": false },
+                { "from": "worker-9", "to": "master", "allow": true }
             ]
         }"#;
         let (daemon, dir, _pack_env) = daemon_with_acl("allow-path", acl);
@@ -21051,23 +22575,23 @@ mod tests {
             .lock()
             .unwrap()
             .insert(master.id, master.clone());
-        let reviewer = daemon
-            .create_surface(None, Some("sleep 30".into()), None, Some("reviewer-codex".into()), 24, 80)
-            .expect("create reviewer surface");
+        let sender = daemon
+            .create_surface(None, Some("sleep 30".into()), None, Some("worker-9".into()), 24, 80)
+            .expect("create sender surface");
         daemon
             .surfaces
             .lock()
             .unwrap()
-            .insert(reviewer.id, reviewer.clone());
-        let reviewer_pid = 999_002_u32;
+            .insert(sender.id, sender.clone());
+        let sender_pid = 999_002_u32;
         daemon
             .caller_cache
             .lock()
             .unwrap()
             .insert(
-                reviewer_pid,
+                sender_pid,
                 crate::state::CallerCacheEntry::new(
-                    Some(reviewer.id),
+                    Some(sender.id),
                     crate::state::now_epoch(),
                     None,
                     daemon.caller_gen.load(Ordering::Relaxed),
@@ -21079,12 +22603,12 @@ mod tests {
             method: "surface.send_text".into(),
             params: json!({ "surface_id": master.id, "text": "hi\n", "human": true }),
         };
-        let Reply::Single(resp) = dispatch(&daemon, req, Some(reviewer_pid)) else {
+        let Reply::Single(resp) = dispatch(&daemon, req, Some(sender_pid)) else {
             panic!("expected single reply");
         };
         assert_eq!(
             resp["ok"], json!(true),
-            "허용된 reviewer→master 발신이 막혔다 (응답: {resp})"
+            "허용된 worker-9→master 발신이 막혔다 (응답: {resp})"
         );
 
         crate::state::test_stop_daemon(&daemon);
@@ -23895,14 +25419,15 @@ mod tests {
         assert_eq!(persisted, vec![json!(false)]);
     }
 
-    /// clear 가 아닌 등록(부재·startup·resume·compact·모르는 값)은 핀을 건드리지 않는다 — 중첩 `claude -p` 의
-    /// startup/resume/compact 보고가 좌석 핀을 빼앗지 못한다(종전 동작 보존).
+    /// clear 가 아닌 등록(부재·startup·compact·모르는 값)은 핀을 건드리지 않는다 — 중첩 `claude -p` 의
+    /// startup/compact 보고가 좌석 핀을 빼앗지 못한다(종전 동작 보존). A5816 gap 3: resume from the seat's proven top
+    /// Claude re-pins now (a5816_g3_resume_from_the_top_repins_and_persists; not from the top: a5816_g3_resume_not_from_the_top_keeps_the_pin).
     #[test]
     fn r3_1_non_clear_sources_keep_pin() {
         let daemon = isolated_daemon();
         let own = r3_1_seat(&daemon, "worker-1", R3_A, 994_201);
         let b = r3_1_path(R3_B);
-        for src in [None, Some("startup"), Some("resume"), Some("compact"), Some("CLEAR"), Some("")] {
+        for src in [None, Some("startup"), Some("compact"), Some("CLEAR"), Some("")] {
             let resp = usage_register_src(&daemon, own, &b, src, Some(994_201));
             assert_eq!(resp["ok"], json!(true), "{src:?}: {resp}");
             assert_eq!(r3_1_pin(&daemon, own).as_deref(), Some(R3_A), "{src:?} 가 핀을 바꿨다");
@@ -24288,6 +25813,327 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A5816 gap 2 (RED, N): the seat's own top Claude registering its transcript leaves the WITNESS - the folder and the
+    /// session id read off the path, never transcript text - in memory and in topology.json as the additive key
+    /// `launch_witness`. The record `claude_config_dir` keeps its meaning (head 684's 1g ruling) and no old key is lost.
+    #[test]
+    fn a5816_g2_top_register_records_the_witness_and_persists_it() {
+        let daemon = isolated_daemon();
+        let own = r3_1_seat(&daemon, "worker-1", R3_A, 994_901);
+        let folder = os_abs("/Users/x/.claude-7");
+        let path = os_abs(&format!("/Users/x/.claude-7/projects/-p/{R3_A}.jsonl"));
+        let resp = usage_register_src(&daemon, own, &path, Some("startup"), Some(994_901));
+        assert_eq!(resp["ok"], json!(true), "{resp}");
+        let w = daemon.surfaces.lock().unwrap()[&own].launch_witness.lock().unwrap().clone().expect("witness in memory");
+        assert_eq!((w["folder"].as_str(), w["session_id"].as_str()), (Some(folder.as_str()), Some(R3_A)), "{w}");
+        let dir = crate::state::state_dir(&daemon.socket_path);
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("topology.json")).expect("persisted")).expect("json");
+        let e = v["entries"].as_array().and_then(|a| a.iter().find(|e| e["role"] == json!("worker-1")).cloned()).expect("entry");
+        assert_eq!(e["launch_witness"], w, "{e}");
+        assert_ne!(e["claude_config_dir"].as_str(), Some(folder.as_str()), "the record changed meaning: {e}");
+        for key in ["holder", "role", "agent", "agent_bin", "cwd", "title", "session_id", "claude_config_dir", "pack_reinject", "awakened_at"] {
+            assert!(e.get(key).is_some(), "key {key} lost: {e}");
+        }
+    }
+
+    /// A5816 gap 2 (RED, C): a register NOT proven to come from the seat's top Claude leaves no witness - a nested helper (two
+    /// agents in the chain), the tool shell's direct call (one agent, outside the hook), an unreadable chain (Windows), or a
+    /// caller outside the seat.
+    #[test]
+    fn a5816_g2_register_not_from_the_top_leaves_no_witness() {
+        let daemon = isolated_daemon();
+        let path = os_abs(&format!("/Users/x/.claude-7/projects/-p/{R3_B}.jsonl"));
+        let cases = [(Some(2), true, true), (Some(1), false, true), (None, true, true), (Some(1), true, false)];
+        for (i, (depth, hook, bound)) in cases.into_iter().enumerate() {
+            let pid = 994_911 + i as u32;
+            let own = r3_1_seat(&daemon, &format!("worker-{}", i + 1), R3_A, pid);
+            crate::usage::clear_lineage_seam::set(Some(depth));
+            crate::usage::clear_lineage_seam::set_hook(Some(hook));
+            let resp = usage_register_src(&daemon, own, &path, Some("startup"), bound.then_some(pid));
+            crate::usage::clear_lineage_seam::set_hook(None);
+            assert_eq!(resp["ok"], json!(true), "case {i}: {resp}");
+            assert!(daemon.surfaces.lock().unwrap()[&own].launch_witness.lock().unwrap().is_none(), "case {i} left a witness");
+        }
+    }
+
+    /// A5816 gap 3 (RED, D; s198: pin b47360b2, conversation 9ae1274a). `/resume <other id>` in the seat's own top Claude
+    /// re-pins and persists, as /clear does - also to an old, full conversation (a resume target is never fresh) and without
+    /// the clear continuity rule. At 8914abf9 a resume register never re-pins.
+    #[test]
+    fn a5816_g3_resume_from_the_top_repins_and_persists() {
+        let daemon = isolated_daemon();
+        let own = r3_1_seat(&daemon, "worker-1", R3_A, 994_921);
+        *daemon.surfaces.lock().unwrap()[&own].repin_anchor.lock().unwrap() = Some(r3_1_path("33333333-3333-4333-8333-333333333333"));
+        let dir = std::env::temp_dir().join(format!("cys-a5816-g3-{}", std::process::id())).join("projects").join("-p");
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = dir.join(format!("{R3_B}.jsonl"));
+        std::fs::write(&old, "{\"type\":\"summary\"}\n".repeat(20_000)).unwrap(); // ~380 KiB: an old, full conversation
+        let mut rx = daemon.bus.subscribe();
+        let resp = usage_register_src(&daemon, own, old.to_str().unwrap(), Some("resume"), Some(994_921));
+        assert_eq!(resp["ok"], json!(true), "{resp}");
+        assert_eq!(r3_1_pin(&daemon, own).as_deref(), Some(R3_B), "the pin stayed on the conversation the seat left");
+        assert_eq!(r3_1_topology_pin(&daemon, "worker-1").as_deref(), Some(R3_B), "topology.json keeps the old pin");
+        let mut sources = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            if e["name"] == json!("usage.session_repinned") {
+                sources.push(e["payload"]["source"].clone());
+            }
+        }
+        assert_eq!(sources, vec![json!("resume")]);
+    }
+
+    /// A5816 gap 3 (RED, C): a resume register NOT proven from the top keeps the pin - a nested `claude -p --resume X` (two
+    /// agents: the reason resume was excluded before), the tool shell's direct call, an unreadable chain, a caller outside.
+    #[test]
+    fn a5816_g3_resume_not_from_the_top_keeps_the_pin() {
+        let daemon = isolated_daemon();
+        let cases = [(Some(2), true, true), (Some(1), false, true), (None, true, true), (Some(1), true, false)];
+        for (i, (depth, hook, bound)) in cases.into_iter().enumerate() {
+            let pid = 994_931 + i as u32;
+            let own = r3_1_seat(&daemon, &format!("worker-{}", i + 1), R3_A, pid);
+            crate::usage::clear_lineage_seam::set(Some(depth));
+            crate::usage::clear_lineage_seam::set_hook(Some(hook));
+            let _ = usage_register_src(&daemon, own, &r3_1_path(R3_B), Some("resume"), bound.then_some(pid));
+            crate::usage::clear_lineage_seam::set_hook(None);
+            assert_eq!(r3_1_pin(&daemon, own).as_deref(), Some(R3_A), "case {i} moved the pin");
+        }
+    }
+
+    /// A5816 row j (RED, N; head 712: the third witness field). With the real process chain (no seam), as
+    /// r3_1_real_lineage_without_seam: the seat's top `claude` works in another folder than the pane (`cd` before it starts).
+    /// The witness keeps that working folder, read from the top agent PROCESS (never from text), beside folder + session id.
+    #[cfg(unix)]
+    #[test]
+    fn a5816_j_register_reads_the_top_claudes_working_folder_from_the_process() {
+        let dir = std::env::temp_dir().join(format!("cys-a5816-j-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("hooks")).unwrap();
+        std::fs::create_dir_all(dir.join("round")).unwrap();
+        let d = dir.to_str().unwrap().to_string();
+        let wd = std::fs::canonicalize(dir.join("round")).unwrap().to_string_lossy().into_owned();
+        let w = |name: &str, body: String| std::fs::write(dir.join(name), body).unwrap();
+        w("claude", "\"$@\"\nexit 0\n".to_string());
+        w("hooks/session-start.sh", "sleep 30\nexit 0\n".to_string());
+        w("top_hook.sh", format!("cd '{wd}' && /bin/sh '{d}/claude' /bin/sh '{d}/hooks/session-start.sh'\nexit 0\n"));
+        let daemon = isolated_daemon();
+        crate::usage::clear_repin_env_seam::set(Some(None));
+        crate::usage::clear_lineage_seam::set(None);
+        crate::usage::clear_lineage_seam::set_hook(None);
+        let s = daemon
+            .create_surface(None, Some(format!("/bin/sh '{d}/top_hook.sh'")), None, Some("worker-1".to_string()), 24, 80)
+            .expect("create surface");
+        daemon.surfaces.lock().unwrap().insert(s.id, s.clone());
+        let mut caller = None;
+        for _ in 0..200 {
+            let mut sys = sysinfo::System::new();
+            sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+            let mut stack = vec![s.pid];
+            let mut seen = std::collections::HashSet::new();
+            while let Some(p) = stack.pop() {
+                if !seen.insert(p) {
+                    continue;
+                }
+                for (cp, pr) in sys.processes() {
+                    if pr.parent().map(|x| x.as_u32()) == Some(p) {
+                        if pr.name().to_string_lossy() == "sleep" {
+                            caller = Some(cp.as_u32());
+                        }
+                        stack.push(cp.as_u32());
+                    }
+                }
+            }
+            if caller.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let caller = caller.expect("the hook's sleep");
+        *s.agent_meta.lock().unwrap() = Some(("claude".into(), format!("{d}/claude")));
+        *s.agent_session_id.lock().unwrap() = Some(R3_A.into());
+        bind_caller(&daemon, caller, s.id);
+        let t = format!("{d}/acct/projects/{}/{R3_B}.jsonl", cys::claude_project_component(&wd));
+        let resp = usage_register_src(&daemon, s.id, &t, Some("startup"), Some(caller));
+        unsafe {
+            libc::kill(-(s.pid as i32), libc::SIGKILL);
+        }
+        let got = s.launch_witness.lock().unwrap().clone();
+        crate::state::test_stop_daemon(&daemon);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(resp["ok"], json!(true), "{resp}");
+        let got = got.expect("no witness from the real top chain");
+        let acct = format!("{d}/acct");
+        assert_eq!((got["folder"].as_str(), got["session_id"].as_str()), (Some(acct.as_str()), Some(R3_B)), "{got}");
+        assert_eq!(got["cwd"].as_str(), Some(wd.as_str()), "the top Claude's working folder: {got}");
+    }
+
+    /// Piece 2 rig: a seat whose pane runs `<d>/top.sh` for real - the seat's shell, a `claude` (a script of that name) and below it
+    /// `<d>/hooks/<script>`, whose `sleep` stands for the calling `cys`. `words` are the options of that `claude`. Returns the seat,
+    /// the caller's pid and the `claude`'s working folder. No seam: the chain, the options and the folder are read from processes.
+    #[cfg(unix)]
+    fn p2_real_seat(daemon: &Arc<Daemon>, dir: &std::path::Path, script: &str, words: &str) -> (Arc<crate::state::Surface>, u32, String) {
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir.join("hooks")).unwrap();
+        std::fs::create_dir_all(dir.join("round")).unwrap();
+        let d = dir.to_str().unwrap().to_string();
+        let wd = std::fs::canonicalize(dir.join("round")).unwrap().to_string_lossy().into_owned();
+        let w = |name: &str, body: String| std::fs::write(dir.join(name), body).unwrap();
+        w("claude", "while [ \"$1\" != run ]; do shift; done\nshift\n\"$@\"\nexit 0\n".to_string());
+        w(&format!("hooks/{script}"), "sleep 30\nexit 0\n".to_string());
+        w("top.sh", format!("cd '{wd}' && /bin/sh '{d}/claude' {words} run /bin/sh '{d}/hooks/{script}'\nexit 0\n"));
+        crate::usage::clear_repin_env_seam::set(Some(None));
+        crate::usage::clear_lineage_seam::set(None);
+        crate::usage::clear_lineage_seam::set_hook(None);
+        let s = daemon.create_surface(None, Some(format!("/bin/sh '{d}/top.sh'")), None, Some("worker-1".to_string()), 24, 80).expect("seat");
+        daemon.surfaces.lock().unwrap().insert(s.id, s.clone());
+        let mut caller = None;
+        for _ in 0..200 {
+            let mut sys = sysinfo::System::new();
+            sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+            let (mut stack, mut seen) = (vec![s.pid], std::collections::HashSet::new());
+            while let Some(p) = stack.pop() {
+                for (cp, pr) in sys.processes().iter().filter(|(_, pr)| pr.parent().map(|x| x.as_u32()) == Some(p)) {
+                    if pr.name().to_string_lossy() == "sleep" {
+                        caller = Some(cp.as_u32());
+                    }
+                    if seen.insert(cp.as_u32()) {
+                        stack.push(cp.as_u32());
+                    }
+                }
+            }
+            if caller.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let caller = caller.expect("the script's sleep");
+        *s.agent_meta.lock().unwrap() = Some(("claude".into(), format!("{d}/claude")));
+        *s.agent_session_id.lock().unwrap() = Some(R3_A.into());
+        bind_caller(daemon, caller, s.id);
+        (s, caller, wd)
+    }
+
+    /// A5816 gap 5 (RED): the register proven from the seat's own top Claude also keeps that Claude's own profile words, read from
+    /// its process - in memory, in topology.json and in the `surface.list` row `cys node-recover` reads (which had no witness at all).
+    #[cfg(unix)]
+    #[test]
+    fn a5816_g5_register_keeps_the_top_claudes_own_profile_words() {
+        let dir = std::env::temp_dir().join(format!("cys-a5816-g5-{}", std::process::id()));
+        let d = dir.to_str().unwrap().to_string();
+        let daemon = isolated_daemon();
+        let words = format!("--mcp-config '{d}/m.json' --model x --setting-sources project --settings '{d}/my set.json'");
+        let (s, caller, wd) = p2_real_seat(&daemon, &dir, "session-start.sh", &words);
+        let t = format!("{d}/acct/projects/{}/{R3_B}.jsonl", cys::claude_project_component(&wd));
+        let resp = usage_register_src(&daemon, s.id, &t, Some("startup"), Some(caller));
+        unsafe {
+            libc::kill(-(s.pid as i32), libc::SIGKILL);
+        }
+        let got = s.launch_witness.lock().unwrap().clone().expect("witness");
+        let top: Value = serde_json::from_str(&std::fs::read_to_string(crate::state::state_dir(&daemon.socket_path).join("topology.json")).expect("saved")).expect("json");
+        let req = Request { id: json!(1), method: "surface.list".into(), params: json!({}) };
+        let Reply::Single(list) = dispatch(&daemon, req, None) else { panic!("single reply") };
+        crate::state::test_stop_daemon(&daemon);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(resp["ok"], json!(true), "{resp}");
+        assert_eq!(got["args"], json!(["--mcp-config", format!("{d}/m.json"), "--setting-sources", "project", "--settings", format!("{d}/my set.json")]), "{got}");
+        assert_eq!(top["entries"][0]["launch_witness"], got, "topology.json");
+        assert_eq!(list["result"]["surfaces"][0]["launch_witness"], got, "the row node-recover reads");
+    }
+
+    /// A5877 (RED; CEO 12-20: "should 0.15.6 itself set the pin right"). A seat whose pin names a conversation it no longer writes:
+    /// its statusline reports the real one. Two reports change nothing; the third, 60 s after the first, moves the pin, saves it,
+    /// says so with old and new, writes the witness - and the next /clear is taken as the continuation again.
+    #[cfg(unix)]
+    #[test]
+    fn a5877_the_statusline_puts_a_wrong_pin_right_after_sixty_seconds() {
+        let dir = std::env::temp_dir().join(format!("cys-a5877-ok-{}", std::process::id()));
+        let d = dir.to_str().unwrap().to_string();
+        let daemon = isolated_daemon();
+        let (s, caller, wd) = p2_real_seat(&daemon, &dir, "cys-statusline.sh", "");
+        *s.registered_transcript.lock().unwrap() = Some(r3_1_path(R3_A));
+        let t = std::path::PathBuf::from(format!("{d}/acct/projects/{}/{R3_B}.jsonl", cys::claude_project_component(&wd)));
+        std::fs::create_dir_all(t.parent().unwrap()).unwrap();
+        std::fs::write(&t, "{}\n").unwrap();
+        let t = t.to_str().unwrap().to_string();
+        let mut rx = daemon.bus.subscribe();
+        let talk = s.conversation_epoch.load(Ordering::Acquire);
+        let report = |file: &str| usage_report(&daemon, s.id, json!({"ctx_pct": 10, "session_file": file}), Some(caller));
+        let mut pins = Vec::new();
+        for i in 0..3 {
+            assert_eq!(report(&t)["ok"], json!(true));
+            pins.push(r3_1_pin(&daemon, s.id));
+            if let Some(o) = s.pin_differs.lock().unwrap().as_mut().filter(|_| i == 0) {
+                o.since -= 61.0; // the first report came 61 s ago
+            }
+        }
+        let first = r3_1_repin_events(&mut rx);
+        let _ = report(&t);
+        let then = r3_1_repin_events(&mut rx);
+        unsafe {
+            libc::kill(-(s.pid as i32), libc::SIGKILL);
+        }
+        let (saved, anchor, left) = (r3_1_topology_pin(&daemon, "worker-1"), s.repin_anchor.lock().unwrap().clone(), s.pin_differs.lock().unwrap().clone());
+        let wit = s.launch_witness.lock().unwrap().clone();
+        crate::state::test_stop_daemon(&daemon);
+        let _ = std::fs::remove_dir_all(&dir);
+        let (a, b) = (Some(R3_A.to_string()), Some(R3_B.to_string()));
+        assert_eq!(pins, [a.clone(), a, b.clone()], "the pin moves with the third report");
+        // only the record was wrong: a new epoch would strand a half-typed delivery (30 s to resume) and block the seat's queue
+        assert_eq!(s.conversation_epoch.load(Ordering::Acquire), talk, "still the same conversation");
+        assert_eq!((saved, anchor, left), (b, Some(t), None), "saved, the base of the next /clear, nothing left open");
+        assert_eq!(first, [("usage.session_repinned".to_string(), None)]);
+        assert!(then.is_empty(), "a healthy report says nothing: {then:?}");
+        assert_eq!(wit.expect("witness")["folder"], json!(format!("{d}/acct")));
+    }
+
+    /// A5877 (RED + control). The pin stays when a proof fails, and the log says it once per conversation, not per report: a nested
+    /// Claude, a conversation another seat holds. A caller outside the seat, another agent's seat and the kill switch open nothing.
+    #[test]
+    fn a5877_a_failed_proof_keeps_the_pin_and_is_said_once() {
+        let daemon = isolated_daemon();
+        let dir = std::env::temp_dir().join(format!("cys-a5877-no-{}", std::process::id())).join("projects").join("-p");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(format!("{R3_B}.jsonl"));
+        std::fs::write(&file, "{}\n").unwrap();
+        let file = file.to_str().unwrap().to_string();
+        let seat = |role: &str, pid: u32| { let id = r3_1_seat(&daemon, role, R3_A, pid); daemon.surfaces.lock().unwrap()[&id].clone() };
+        let due = |s: &Arc<crate::state::Surface>| if let Some(o) = s.pin_differs.lock().unwrap().as_mut() { (o.since, o.reports, o.tried_at) = (o.since - 61.0, 9, 0.0) };
+        let report = |s: &Arc<crate::state::Surface>, pid: Option<u32>| { let _ = usage_report(&daemon, s.id, json!({"ctx_pct": 10, "session_file": file}), pid); };
+        let mut got = Vec::new();
+        for (i, (chain, other)) in [(Some(2), false), (Some(1), true)].into_iter().enumerate() {
+            let pid = 994_951 + i as u32;
+            let s = seat(&format!("worker-{}", i + 1), pid);
+            crate::usage::clear_lineage_seam::set(Some(chain));
+            let holder = other.then(|| seat("worker-9", 994_959));
+            if let Some(h) = &holder {
+                *h.agent_session_id.lock().unwrap() = Some(R3_B.into());
+                h.exited.store(true, Ordering::SeqCst); // an ended seat's conversation is still that seat's
+            }
+            let mut rx = daemon.bus.subscribe();
+            for _ in 0..4 {
+                report(&s, Some(pid));
+                due(&s);
+            }
+            got.push((r3_1_pin(&daemon, s.id), r3_1_repin_events(&mut rx)));
+        }
+        let skipped = |why: &str| (Some(R3_A.to_string()), vec![("usage.session_repin_skipped".to_string(), Some(why.to_string()))]);
+        // nothing is opened for a caller outside the seat, another agent's seat, or with the kill switch
+        let mut opened = Vec::new();
+        let (anon, codex, off) = (seat("worker-5", 994_961), seat("worker-6", 994_962), seat("worker-7", 994_963));
+        *codex.agent_meta.lock().unwrap() = Some(("codex".into(), "codex".into()));
+        report(&anon, None);
+        report(&codex, Some(994_962));
+        crate::usage::clear_repin_env_seam::set(Some(Some("0".into())));
+        report(&off, Some(994_963));
+        crate::usage::clear_repin_env_seam::set(Some(None));
+        crate::usage::clear_lineage_seam::set(None);
+        for s in [&anon, &codex, &off] {
+            opened.push(s.pin_differs.lock().unwrap().is_some());
+        }
+        crate::state::test_stop_daemon(&daemon);
+        assert_eq!(opened, [false; 3]);
+        assert_eq!(got, [skipped("nested_agent"), skipped("held_by_other_seat")]);
+    }
+
     /// ★R3-1c(0.14.42 · 현행 라이브 결함): 동시 `persist_topology` 는 같은 임시 파일(`.topology.json.tmp`)을 나눠
     /// 써서 **찢어진 JSON** 을 원자 교체로 올릴 수 있다(짧은 스냅샷이 긴 스냅샷 위에 덮여 꼬리가 남는다). 찢어지면
     /// `load_topology` 가 격리 후 빈 배열로 폴백해 복원 대상 전원·묘비가 사라진다. 동시 persist 는 오늘도 난다
@@ -24482,6 +26328,14 @@ mod tests {
         assert_eq!(derive_node_state(&sb(&[]), 999), "idle", "빈 스크롤백+장시간 무출력");
     }
 
+    pub(crate) mod row37_floor {
+        include!("row37_floor_tests.rs");
+    }
+
+    mod a6644_recover {
+        include!("a6644_recover_tests.rs");
+    }
+
     fn threshold_events(daemon: &Arc<Daemon>, sid: u64) -> Vec<Value> {
         daemon
             .bus
@@ -24622,6 +26476,94 @@ mod tests {
         usage_report(&daemon, seat, json!({"rate": rate, "reporter": "agy"}), Some(pid));
         assert_eq!(usage_updated_count(&daemon, seat), 1, "같은 값의 반복이 이벤트를 또 냈다");
         assert!(threshold_events(&daemon, seat).is_empty());
+    }
+
+    /// A7135 C: a report that names a conversation but has no quota (yet) leaves the badge as it is; a conversation without its file is not recorded.
+    #[test]
+    fn a7135_c_an_agy_report_without_quota_keeps_the_badge_and_without_the_file_records_nothing() {
+        let daemon = claim_daemon();
+        let seat = make_surface(&daemon, Some("agy-1"));
+        set_agent(&daemon, seat, "gemini", "agy");
+        let pid = std::process::id(); // a living process: its start time is read
+        bind_caller(&daemon, pid, seat);
+        crate::usage::clear_lineage_seam::set(Some(Some(1)));
+        usage_report(&daemon, seat, json!({"rate": [{"label": "5h", "used_pct": 12.0}], "reporter": "agy"}), Some(pid));
+        let r = usage_report(&daemon, seat, json!({"rate": [], "reporter": "agy", "conversation": "a7135e2e-9999-4999-8999-999999999999"}), Some(pid));
+        crate::usage::clear_lineage_seam::set(None);
+        assert_eq!(r["ok"], json!(true), "{r}");
+        let s = daemon.surfaces.lock().unwrap()[&seat].clone();
+        assert_eq!(s.observed_usage.lock().unwrap().as_ref().map(|u| u.rate.len()), Some(1), "the badge lost its quota");
+        assert_eq!(*s.agent_session_id.lock().unwrap(), None, "a conversation without its file was recorded");
+    }
+
+    /// A7135 C: an agy seat that takes another role leaves its conversation with the old one. A Claude seat keeps its own, as before.
+    #[test]
+    fn a7135_c_an_agy_seat_that_changes_its_role_loses_its_conversation() {
+        for (agent, bin, left) in [("gemini", "agy", None), ("claude", "claude", Some("s-1"))] {
+            let daemon = claim_daemon();
+            let seat = make_surface(&daemon, Some("reviewer-1"));
+            set_agent(&daemon, seat, agent, bin);
+            let s = daemon.surfaces.lock().unwrap()[&seat].clone();
+            *s.agent_session_id.lock().unwrap() = Some("s-1".into());
+            let pid = 994_341_u32;
+            bind_caller(&daemon, pid, seat);
+            let ask = Request { id: json!(1), method: "system.claim_role".into(), params: json!({"surface_id": seat, "role": "reviewer-2"}) };
+            let Reply::Single(r) = dispatch(&daemon, ask, Some(pid)) else { panic!("expected single reply") };
+            assert_eq!((&r["ok"], s.role.lock().unwrap().as_deref()), (&json!(true), Some("reviewer-2")), "CONTROL {agent}: {r}");
+            assert_eq!(s.agent_session_id.lock().unwrap().as_deref(), left, "{agent}");
+        }
+    }
+
+    /// A7135 C: the seat takes another role while the daemon looks for other owners of the conversation that its agy named: the report is dropped.
+    /// CONTROL: with the role it had, the conversation is recorded. In a process of its own, because the conversation's file lies in the home folder.
+    #[cfg(unix)]
+    #[test]
+    fn a7135_c_a_report_that_began_under_another_role_is_dropped() {
+        const ID: &str = "a7135e2e-4444-4444-8444-444444444444";
+        if std::env::var_os("A7135_ROLE_CHILD").is_none() {
+            let home = std::env::temp_dir().join(format!("a7135-role-{}", std::process::id()));
+            let there = home.join(".gemini/antigravity-cli/conversations");
+            std::fs::create_dir_all(&there).unwrap();
+            std::fs::write(there.join(format!("{ID}.db")), "").unwrap();
+            for (at, doc) in [(".cys/depts.json", json!({"depts": {}})), (".local/state/cys/topology.json", json!({"entries": []}))] {
+                std::fs::create_dir_all(home.join(at).parent().unwrap()).unwrap();
+                std::fs::write(home.join(at), doc.to_string()).unwrap();
+            }
+            let o = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["handlers::tests::a7135_c_a_report_that_began_under_another_role_is_dropped", "--exact", "--nocapture", "--test-threads=1"])
+                .envs([("HOME", home.as_os_str()), ("A7135_ROLE_CHILD", std::ffi::OsStr::new("1"))])
+                .env_remove("CYS_DEPTS_JSON")
+                .env_remove("XDG_STATE_HOME")
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&home);
+            let said = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+            assert!(o.status.success() && said.contains("1 passed"), "{said}");
+            return;
+        }
+        for (role, kept) in [("reviewer-1", Some(ID)), ("reviewer-3", None)] {
+            let daemon = claim_daemon();
+            let (seat, other) = (make_surface(&daemon, Some("reviewer-1")), make_surface(&daemon, Some("reviewer-2")));
+            set_agent(&daemon, seat, "gemini", "agy");
+            let at = |sid: u64| daemon.surfaces.lock().unwrap()[&sid].clone();
+            let (s, o) = (at(seat), at(other));
+            let held = o.agent_session_id.lock().unwrap(); // the search for other owners stands still here
+            let (d, mine) = (daemon.clone(), s.clone());
+            let report = std::thread::spawn(move || {
+                crate::usage::clear_lineage_seam::set(Some(Some(1)));
+                note_agy_conversation(&d, &mine, std::process::id(), ID);
+            });
+            let (mut stands, end) = (0, std::time::Instant::now() + std::time::Duration::from_secs(30));
+            while stands < 20 {
+                assert!(std::time::Instant::now() < end, "NOT MEASURED: the report never came to the search for other owners");
+                stands = if daemon.surfaces.try_lock().is_err() { stands + 1 } else { 0 };
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            *s.role.lock().unwrap() = Some(role.into());
+            drop(held);
+            report.join().unwrap();
+            assert_eq!(s.agent_session_id.lock().unwrap().as_deref(), kept, "the role is {role} now");
+        }
     }
 
     /// RC2-b ②: agy 상태줄 보고는 agy 좌석에서만 — claude 좌석이 reporter "agy" 를 달고 오면 거절(배지·계정 무변경).
@@ -25127,7 +27069,27 @@ mod tests {
             assert!(!tick.contains(outside), "틱이 가드 밖 값({outside})을 읽는다");
         }
         assert!(tick.contains("ctx_guard_tick_at(daemon, s, ctx_guard_now(daemon))"), "운영 틱이 현재 시각의 본체를 부르지 않는다");
-        assert!(tick.contains(".tick(now, frozen)"), "틱이 가드의 tick 하나를 부르지 않는다");
+        // ★(0.15.6 · INT bin reds 2b) d7744250 (Row 37 floor) put the guard's one tick behind the floor veto: while the floor
+        //   holds and the guard is Awaiting, that tick is skipped (a veto only - the floor never fires). Pin the whole shape, so
+        //   a veto widened to another phase or a second guard tick goes red.
+        assert_eq!(tick.matches(".tick(").count(), 1, "틱이 가드의 tick 하나를 부르지 않는다");
+        assert!(
+            tick.contains("if held && matches!(g.phase,clear_guard::Phase::Awaiting{..}) {clear_guard::Out::default()} else {g.tick(now,frozen)}"),
+            "틱이 가드의 tick 하나를 부르지 않는다(바닥 거부는 Awaiting 에서만)"
+        );
+        // ★(0.15.6 · INT bin reds 2b, head 659 ruling) The floor is a veto only: it can stop a retry, never start one. The tick
+        //   slice touches the floor at exactly these five places, `held` reaches only the guard's veto flag and the skipped tick,
+        //   and the guard reads `floor_veto` once, as a Quiet return.
+        let floor_uses = ["s.clear_floor.capture(daemon,s);", "s.clear_floor.refresh_at(daemon,s,now,false);",
+            "let held=s.clear_floor.active(now);", "s.clear_floor.release(expired.pid);",
+            "if s.clear_floor.visible_offer(now) == Some(None) { return; }"];
+        assert_eq!(tick.matches("clear_floor").count(), floor_uses.len(), "틱이 바닥을 다른 자리에서 읽는다");
+        for u in floor_uses { assert_eq!(tick.matches(u).count(), 1, "틱의 바닥 사용 형태가 바뀌었다: {u}"); }
+        assert!(tick.contains("g.floor_veto=held;"), "바닥 값이 가드의 거부 표지로 가지 않는다");
+        assert_eq!(tick.matches("held").count() - tick.matches("\"held-retry\"").count(), 3, "바닥 값(held)이 거부 밖으로 샌다");
+        assert_eq!(usage_src.matches("self.floor_veto").count(), 1, "가드가 바닥 거부를 다른 자리에서 읽는다");
+        assert!(usage_src.contains("if self.floor_veto || self.emergency_fire.is_some() { return Verdict::Quiet; }"),
+            "가드의 바닥 거부가 조용함(Quiet) 반환이 아니다");
         let _pack = crate::governance::HOutsidePack::new(); // 팩 격리(ACL 경합 없음) — 좌석 전에
         let daemon = isolated_daemon(); // 상태 폴더 격리(동결·영속 공유 없음)
         let node = make_surface(&daemon, Some("worker-cg-t"));
@@ -25968,7 +27930,7 @@ mod tests {
             for t in (0..crate::cycle_jobs::MAX_RUNNING as u64).map(|k| 9001 + k) {
                 let spec = crate::cycle_jobs::Spec {
                     target: t, target_role: None, requester: cso, fire: None, verifier: None, verifier_sid: None, timeout: 120,
-                    save_files: vec![], resume_text: None, priority: false, headroom: 1,
+                    save_files: vec![], resume_text: None, priority: false, headroom: 1, emergency: false,
                 };
                 assert!(matches!(j.submit(spec, 0.0), crate::cycle_jobs::Admit::Accepted { .. }));
             }
@@ -26029,7 +27991,7 @@ mod tests {
         let master_pid = daemon.get_surface(master).unwrap().pid;
         let placeholder = |t: u64, role: &str, priority: bool| Spec {
             target: t, target_role: Some(role.into()), requester: master, fire: None, verifier: None, verifier_sid: None,
-            timeout: 120, save_files: vec![], resume_text: None, priority, headroom: 18,
+            timeout: 120, save_files: vec![], resume_text: None, priority, headroom: 18, emergency: false,
         };
         {
             let mut j = daemon.cycle_jobs.lock().unwrap();
@@ -26361,11 +28323,29 @@ mod tests {
             quiesce.contains("g.cycle_off(\n                        crate::usage::clear_guard::Outcome::parse(params.get(\"outcome\")"),
             "surface.quiesce 끔이 집행자의 결과(outcome)를 가드에 넘기지 않는다"
         );
+        // ★(0.15.6 · INT bin reds 2b) 8e9315b9 made release_quiescing a pure delegation to release_quiescing_observed (the
+        //   owner-bound release), and 4a759c73 sends its marker end through the guard's orphan_off, which ends in
+        //   cycle_off(Outcome::Unknown); its one early return skips only a marker owned by another emergency generation.
+        //   Pin all three links.
         let rel = &governance_src[governance_src.find("pub(crate) fn release_quiescing(").expect("release_quiescing")..];
         let rel = &rel[..rel.find("\n}\n").unwrap()];
+        assert!(rel.ends_with("{\n    release_quiescing_observed(daemon,s,reason,None)"), "release_quiescing 은 순수 위임");
+        let obs = &governance_src[governance_src.find("fn release_quiescing_observed(").expect("release_quiescing_observed")..];
+        let obs = &obs[..obs.find("\n}\n").unwrap()];
+        let released = &obs[obs.find("    if released {").expect("해제 분기")..];
         assert!(
-            rel.contains(".cycle_off(\n            crate::usage::clear_guard::Outcome::Unknown,"),
+            obs.matches(".orphan_off(").count() == 1
+                && released.contains(".orphan_off(\n            crate::usage::ctx_guard_now(daemon),\n            daemon.paused.load(Ordering::Relaxed),"),
             "release_quiescing 이 표지 끝(결과 모름)을 가드에 넘기지 않는다"
+        );
+        let orphan = &usage_src[usage_src.find("pub(crate) fn orphan_off(").expect("orphan_off")..];
+        let orphan = &orphan[..orphan.find("\n        }\n").expect("orphan_off 끝")];
+        assert!(
+            orphan.ends_with("\n            self.cycle_off(Outcome::Unknown,now,frozen)")
+                && orphan.matches("cycle_off(").count() == 1
+                && orphan.matches("return").count() == 1
+                && orphan.contains("if self.emergency_fire.is_some() && self.emergency_quiesce_epoch.is_some() && self.emergency_quiesce_epoch!=quiesce_epoch {return Out::default();}"),
+            "orphan_off 가 표지 끝을 결과 모름으로 가드에 넘기지 않는다(세대가 다른 비상 표지만 건너뛴다)"
         );
         let tick = &usage_src[usage_src.find("fn collect_tick(").expect("collect_tick")..];
         assert!(tick.contains("ctx_guard_tick(daemon, s)"), "수집기 틱이 가드 틱을 부르지 않는다");
@@ -27497,11 +29477,13 @@ mod tests {
     /// 페이싱을 교란할 수 없다(설계 risks 명시 완화책의 실행 경로 핀).
     #[test]
     fn queue_deliver_denied_by_send_acl() {
+        // 13(b): the sender is a worker (worker-9), not a reviewer - since CEO A5982 a a reviewer's window is fenced before the ACL
+        // (reviewer_fence_tests pin that); this test is about the ACL alone, so its sender is one the fence does not stop.
         let _g = ACL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let acl = r#"{
             "default": "allow",
             "rules": [
-                { "from": "reviewer-*", "to": "worker*", "allow": false }
+                { "from": "worker-9", "to": "worker*", "allow": false }
             ]
         }"#;
         let (daemon, dir, _pack_env) = daemon_with_acl("w2e-deliver-acl", acl);
@@ -27509,20 +29491,20 @@ mod tests {
             .create_surface(None, Some("sleep 30".into()), None, Some("worker-1".into()), 24, 80)
             .expect("create worker surface");
         daemon.surfaces.lock().unwrap().insert(worker.id, worker.clone());
-        let reviewer = daemon
-            .create_surface(None, Some("sleep 30".into()), None, Some("reviewer-gemini".into()), 24, 80)
-            .expect("create reviewer surface");
-        daemon.surfaces.lock().unwrap().insert(reviewer.id, reviewer.clone());
-        let reviewer_pid = 995_101_u32;
-        bind_caller(&daemon, reviewer_pid, reviewer.id);
+        let sender = daemon
+            .create_surface(None, Some("sleep 30".into()), None, Some("worker-9".into()), 24, 80)
+            .expect("create sender surface");
+        daemon.surfaces.lock().unwrap().insert(sender.id, sender.clone());
+        let sender_pid = 995_101_u32;
+        bind_caller(&daemon, sender_pid, sender.id);
         let e = daemon.next_queue_entry("워커 페이싱 보호 대상".into(), None, "test");
         worker.pending_queue.lock().unwrap().push_back(e);
 
         let resp =
-            queue_deliver_rpc(&daemon, json!({"surface_id": worker.id}), Some(reviewer_pid));
+            queue_deliver_rpc(&daemon, json!({"surface_id": worker.id}), Some(sender_pid));
         assert_eq!(
             resp["ok"], json!(false),
-            "reviewer→worker deny 인데 강제 배달이 통과했다 (응답: {resp})"
+            "worker-9→worker deny 인데 강제 배달이 통과했다 (응답: {resp})"
         );
         assert_eq!( resp["error"]["code"], json!("acl_denied"));
         assert_eq!(worker.pending_queue.lock().unwrap().len(), 1, "거부 시 배달 0건");
@@ -28558,6 +30540,90 @@ mod tests {
                    "빈 좌석 사실이 보류 표식에 가려졌다 — 진짜 결손이 부활되지 않는다(자가치유 마비)");
     }
 
+    /// 0156-DEADSHELL (A57): `org.status` says `bare_shell` for a role seat that is only a plain shell left alone, and for no other.
+    /// Not on Windows: an instant one hour back may lie before the start of a fresh machine; the rule has no part of its own there.
+    #[cfg(not(windows))]
+    #[test]
+    fn deadshell_status_names_only_a_plain_shell_left_alone() {
+        use crate::governance::SeatState;
+        use std::time::{Duration, Instant};
+        let daemon = isolated_daemon();
+        let open = |cmd: Option<String>, role: &str| {
+            let s = daemon.create_surface(None, cmd, None, Some(role.into()), 24, 80).expect("create surface");
+            daemon.surfaces.lock().unwrap().insert(s.id, s.clone());
+            s
+        };
+        let back = |secs: u64| Instant::now().checked_sub(Duration::from_secs(secs)).expect("an instant back");
+        let says = |s: &crate::state::Surface| {
+            let req = Request { id: json!(1), method: "org.status".into(), params: json!({}) };
+            let Reply::Single(resp) = dispatch(&daemon, req, None) else { panic!("expected single reply") };
+            surface_entry(&resp, "surfaces", s.id)["bare_shell"].clone()
+        };
+        // `silent` seconds without output on an empty seat. The login shell prints its prompt at a moment of its own: ask until yes.
+        let stand = |s: &crate::state::Surface, silent: u64| {
+            s.seat_cache.store(SeatState::Empty as u8, Ordering::Relaxed);
+            *s.last_output.lock().unwrap() = back(silent);
+        };
+        let left = |s: &crate::state::Surface| {
+            let until = Instant::now() + Duration::from_secs(20);
+            loop {
+                stand(s, 601);
+                if says(s) == json!(true) {
+                    return true;
+                }
+                if Instant::now() > until {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        };
+        let shell = open(None, "master");
+        assert!(left(&shell), "a head seat that is only a silent shell is not named: the heartbeat counts it as living");
+
+        // a young seat, one that just printed, one with a program in it, one that could not be looked at
+        for silent in [0, 590] {
+            stand(&shell, silent);
+            assert_eq!(says(&shell), Value::Null, "silent for {silent} s only");
+        }
+        for seat in [SeatState::Occupied, SeatState::Unknown] {
+            stand(&shell, 601);
+            shell.seat_cache.store(seat as u8, Ordering::Relaxed);
+            assert_eq!(says(&shell), Value::Null, "{seat:?}");
+        }
+        assert!(left(&shell), "control: the same seat is named again");
+
+        // a person's shell: keys within the hour, or a line that stands there unsent
+        *shell.last_human_input.lock().unwrap() = Some(back(3590));
+        stand(&shell, 601);
+        assert_eq!(says(&shell), Value::Null, "a person typed here within the hour");
+        *shell.last_human_input.lock().unwrap() = Some(back(3601));
+        assert!(left(&shell), "control: an hour later it is named again");
+        shell.pending_input.lock().unwrap().human = 1;
+        stand(&shell, 601);
+        assert_eq!(says(&shell), Value::Null, "a person's unsent line stands here");
+        shell.pending_input.lock().unwrap().human = 0;
+
+        // phoenix fills the seats one after the other after a restart: as long as it runs, none of them is left
+        let dir = crate::state::state_dir(&daemon.socket_path);
+        let restore = crate::reclaim::hold_named_lock_for_child(&dir, "restore.run.lock").expect("the lock of a running restore");
+        stand(&shell, 601);
+        assert_eq!(says(&shell), Value::Null, "a restore is running");
+        drop(restore);
+        assert!(left(&shell), "control: the restore is over");
+
+        // an agent that is registered and not known to have ended is not dead; one that has ended is
+        *shell.agent_meta.lock().unwrap() = Some(("claude".into(), "claude".into()));
+        stand(&shell, 601);
+        assert_eq!(says(&shell), Value::Null, "the agent may be starting");
+        shell.agent_exit_notified.store(true, Ordering::Relaxed);
+        assert!(left(&shell), "the registered agent has ended and only its shell is left");
+
+        // a pane with a program of its own: that program is its root and has no child, so the seat reads "empty" while it runs
+        let own = open(Some("sleep 30".into()), "cso");
+        stand(&own, 601);
+        assert_eq!(says(&own), Value::Null, "a pane that was opened with its own command");
+    }
+
     /// ★(0.14.31 · F-1 · 리뷰 R1b) `org.status` 행의 `registered_session_id` — SessionStart 훅이 등록한 transcript
     /// 경로의 stem 이 **좌석 단위**로 노출되고, 등록 전엔 null 이며, 재등록(같은 좌석 재기동)은 최신값으로
     /// 덮어쓴다(topology `session_id` 의 1회 stash 와 다른 부호). phoenix F-1 fresh 검증의 유일한 세션 소유 증거다.
@@ -28594,6 +30660,28 @@ mod tests {
                 Some(path.replace("11111111-2222-3333-4444-555555555555", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"));
         }
         assert_eq!(status_row(3)["registered_session_id"], json!("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"));
+    }
+
+    /// A6065: the seat's row names the conversation registered since ITS Claude was started; a new start in the same pane empties it, so an old
+    /// registration never passes for "the start hooks have begun".
+    #[test]
+    fn a6065_the_row_names_the_conversation_of_this_start_only() {
+        let daemon = isolated_daemon();
+        let sid = make_surface(&daemon, Some("worker"));
+        let ask = |method: &str, params: Value| -> Value {
+            let Reply::Single(r) = dispatch(&daemon, Request { id: json!(1), method: method.into(), params }, None) else { panic!("one reply") };
+            assert_eq!(r["ok"], true, "{method}: {r}");
+            r
+        };
+        let row = || surface_entry(&ask("surface.list", json!({})), "surfaces", sid)["started_transcript"].clone();
+        let start = json!({"surface_id": sid, "agent": "claude", "agent_bin": "claude"});
+        let file = std::env::temp_dir().join("projects").join("p").join("a6065e2e-0000-4000-8000-000000000001.jsonl");
+        assert!(row().is_null(), "nothing registered yet");
+        ask("surface.set_meta", start.clone());
+        ask("usage.register", json!({"surface_id": sid, "transcript": file, "source": "startup"}));
+        assert_eq!(row(), json!(file));
+        ask("surface.set_meta", start);
+        assert!(row().is_null(), "a new start keeps the old registration");
     }
 
     /// 발견(AB-BA 데드락 — 락 순서 역전): surface.create의 master/cso 특권역할 게이트가
@@ -28687,8 +30775,10 @@ mod tests {
         let Reply::Single(resp) = dispatch(&daemon, req, Some(reviewer_pid)) else {
             panic!("expected single reply");
         };
+        // 13(b): since CEO A5982 a the reviewer fence refuses ledger.register first (not on its open list); the window is still
+        // refused, only by the earlier answer. A worker's full caps stay the ACL's (the tests beside this one).
         assert_eq!(
-            resp["error"]["code"], json!("acl_denied"),
+            resp["error"]["code"], json!(cys::reviewer_fence::CODE),
             "reviewer surface의 scoped write-shell 등록이 차단되지 않았다 (응답: {resp})"
         );
         // 차단됐으니 원장에 들어가지 않았어야 한다.
@@ -31036,7 +33126,7 @@ mod tests {
         let daemon = isolated_daemon();
         let (dir, mtime) = auth_profile_fixture("idem");
         let key = "u18-idem-1";
-        let first = create_surface_rpc_idem(&daemon, None, key, Some(993_003_u32));
+        let first = create_rpc(&daemon, json!({"cmd": "sleep 30", "idempotency_key": key, "claude_config_dir": dir.to_string_lossy()}));
         assert_eq!(first["ok"], json!(true), "선행 생성 실패 (응답: {first})");
         let sid = first.pointer("/result/surface_id").and_then(|v| v.as_u64()).expect("surface_id");
 
@@ -32998,6 +35088,8 @@ mod tests {
     /// 결합 판정에는 쓰이지 않는다 — 데몬이 그 이름의 **현재 보유자**를 조회할 뿐이다.)
     #[test]
     fn env_role_state_reports_who_actually_holds_the_role() {
+        // 13(b): the contested role is a worker's (worker-8), not a reviewer's - since CEO A5982 a a reviewer's window may not ask
+        // role.reclaim_auto (reviewer_fence_tests pin that); this test is about the env_role_state answer alone.
         let _env = rc_env_lock();
         // ★이 검체는 실 PTY 좌석 2개를 띄운다. 러너에 여유 PTY 가 없으면 잴 것이 없다 —
         //   자원 고갈을 결함으로 신고하지 않고 사유를 남기고 물러난다(0.14.32 · aarch64 ENXIO).
@@ -33009,7 +35101,7 @@ mod tests {
             return;
         }
         let daemon = isolated_daemon();
-        let holder = reclaim_seat(&daemon, "reviewer-codex", RC_CWD, None, false);
+        let holder = reclaim_seat(&daemon, "worker-8", RC_CWD, None, false);
         let pid = 970_122_u32;
         let me = reclaim_caller(&daemon, RC_CWD, pid);
 
@@ -33021,22 +35113,22 @@ mod tests {
             );
             r["result"]["env_role_state"].as_str().unwrap_or("?").to_string()
         };
-        assert_eq!(ask("reviewer-codex"), "other_live", "다른 산 좌석이 쥔 역할을 못 봤다");
+        assert_eq!(ask("worker-8"), "other_live", "다른 산 좌석이 쥔 역할을 못 봤다");
         assert_eq!(ask("worker-9"), "vacant", "주인 없는 역할을 other 로 봤다");
         assert_eq!(ask(""), "unknown", "신고 없음을 판정으로 접었다");
 
         // 그 좌석이 죽으면 `other_exited` — 강등 사유가 아니다(부활·재결합 소관).
         daemon.get_surface(holder).unwrap().exited.store(true, Ordering::Relaxed);
-        assert_eq!(ask("reviewer-codex"), "other_exited");
+        assert_eq!(ask("worker-8"), "other_exited");
 
         // 내가 그 역할이면 `self` — 절대 강등하지 않는다.
-        daemon.roles.lock().unwrap().insert("reviewer-codex".into(), me);
-        *daemon.get_surface(me).unwrap().role.lock().unwrap() = Some("reviewer-codex".into());
-        assert_eq!(ask("reviewer-codex"), "self");
+        daemon.roles.lock().unwrap().insert("worker-8".into(), me);
+        *daemon.get_surface(me).unwrap().role.lock().unwrap() = Some("worker-8".into());
+        assert_eq!(ask("worker-8"), "self");
 
         // 호출 좌석을 해석하지 못하면 `unknown`(모르는 것을 판정으로 접지 않는다).
         let anon = reclaim_rpc(&daemon, None, json!({"config": RC_CFG, "cwd": RC_CWD,
-                                                    "env_role": "reviewer-codex"}));
+                                                    "env_role": "worker-8"}));
         assert_eq!(anon["result"]["env_role_state"], json!("unknown"), "{anon}");
     }
 
@@ -34340,6 +36432,45 @@ mod tests {
             let _ = std::fs::remove_dir_all(&home);
         }
     }
+
+    /// RED-S1-R8-1 (D; ruling R8, codex M3). The same idempotency key with another folder is a new seat on that folder; the same
+    /// folder is reused as today (control). 88e6e022 keys on the caller's string only (H:6932-6941).
+    #[test]
+    fn a4578_s1_r8_create_reuse_key_contains_the_effective_folder() {
+        let daemon = isolated_daemon();
+        let base = std::env::temp_dir().join(format!("cys-a4578-r8-{}", std::process::id()));
+        let (a, b) = (base.join("acct-a"), base.join("acct-b"));
+        let mk = |f: &std::path::Path| create_rpc(&daemon, json!({"cmd": "sleep 30", "idempotency_key": "a4578-r8",
+                                                                 "claude_config_dir": f.to_string_lossy()}));
+        let sid = |r: &Value| r.pointer("/result/surface_id").and_then(|v| v.as_u64());
+        let r1 = mk(&a);
+        assert_eq!(r1["ok"], json!(true), "{r1}");
+        let r2 = mk(&b);
+        assert_ne!(sid(&r2), sid(&r1), "another folder reused the first seat: {r2}");
+        assert_eq!(r2.pointer("/result/claude_config_dir"), Some(&json!(b.to_string_lossy())), "{r2}");
+        assert_ne!(r2.pointer("/result/idempotent_reuse"), Some(&json!(true)), "{r2}");
+        let r3 = mk(&a);
+        assert_eq!(sid(&r3), sid(&r1), "control: the same folder is reused as today: {r3}");
+        assert_eq!(r3.pointer("/result/idempotent_reuse"), Some(&json!(true)), "{r3}");
+        crate::state::test_stop_daemon(&daemon);
+    }
+
+    /// RED-S1-R11-1 (D; gemini G3). Expanding claude_config_dir_spec never reads the overlay's CLAUDE_CONFIG_DIR; other overlay keys
+    /// and a restore's recorded value still decide (controls).
+    #[test]
+    fn a4578_s1_r11_overlay_folder_is_not_an_input_to_its_own_template() {
+        let fallback = "/Users/x/.cys/claude-r11-fallback";
+        let stale = "/Users/x/.cys/claude-cli-stale";
+        let got = a4578_launch_config_dir(&json!({"claude_config_dir_spec": format!("${{CLAUDE_CONFIG_DIR:-{fallback}}}"),
+                                                  "env": {"CLAUDE_CONFIG_DIR": stale}}));
+        let want = std::env::var("CLAUDE_CONFIG_DIR").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| fallback.to_string());
+        assert_eq!(got.as_deref(), Some(want.as_str()), "the CLI's own expansion was pinned");
+        let lane = a4578_launch_config_dir(&json!({"claude_config_dir_spec": format!("${{CYS_ACCOUNT_DIR:-{fallback}}}"),
+                                                   "env": {"CYS_ACCOUNT_DIR": "/Users/x/.cys/claude-default-dept-7"}}));
+        assert_eq!(lane.as_deref(), Some("/Users/x/.cys/claude-default-dept-7"), "control: other overlay keys are read");
+        let rec = a4578_launch_config_dir(&json!({"claude_config_dir": "/Users/x/rec", "env": {"CLAUDE_CONFIG_DIR": stale}}));
+        assert_eq!(rec.as_deref(), Some("/Users/x/rec"), "control: a restore's recorded value wins (H:6078-6080)");
+    }
 }
 
 #[cfg(test)]
@@ -34893,3 +37024,6 @@ mod p1_cycle_tests {
         assert_eq!(q, vec![resume], "the [RESUME] is still queued for the tick");
     }
 }
+
+#[cfg(test)]
+pub(crate) use tests::row37_floor::Seat as Row37TestSeat;

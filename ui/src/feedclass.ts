@@ -30,6 +30,7 @@
 //   KIND 와 대조하는 그 상수) — 여기·main.ts 에 사본 리터럴을 두면 kind 가 바뀔 때 여러 파일을
 //   같이 고쳐야 한다(샷건 서저리). import 로 단일화.
 import { TEAM_CREATE_KIND } from "./teamproposal";
+import { USAGE_ASK_KIND } from "./usageask";
 
 // [0.15.4 · item 3] "owner-need" 분류 신설 근거:
 //   대표(master 자리)가 "오너의 결정이 필요하다"고 올린 기록(kind=owner-need)의 일반 Allow/Deny 는 아무것도 승인하지 않는다 —
@@ -39,7 +40,7 @@ import { TEAM_CREATE_KIND } from "./teamproposal";
 //   kind 리터럴의 정본은 데몬 쪽 `cys::owner_need::KIND` 이고 ownerneed.test.ts 가 이 파일과 그 소스를 대조한다.
 export const OWNER_NEED_KIND = "owner-need";
 
-export type PendingFeedClass = "cycle-verify" | "daemon-detected" | "team-create" | "owner-need" | "repair-approval" | "standard";
+export type PendingFeedClass = "cycle-verify" | "daemon-detected" | "team-create" | "owner-need" | "repair-approval" | "usage-ask" | "standard";
 
 /** 데몬이 만든 owner-need 본문(`{"v":1,"role","line"}`)을 읽는다. 읽을 수 없으면 null — 그때 화면은 제목을 그대로 보인다(기록은 사라지지 않는다). */
 export function parseOwnerNeedBody(body: unknown): { role: string; line: string } | null {
@@ -69,7 +70,8 @@ export function classifyPendingFeed(i: {
   if (i.kind === TEAM_CREATE_KIND) return "team-create";
   if (i.kind === OWNER_NEED_KIND) return "owner-need";
   if (i.kind === REPAIR_APPROVAL_KIND) return "repair-approval";
-  if (i.kind === "approval" && (i.daemon_issued ?? i.request_id.startsWith("daemon-")))
+  if (i.kind === USAGE_ASK_KIND) return "usage-ask"; // row 82: his own yes or no, never a general Allow
+  if ((i.kind === "approval" || i.kind === "permission-notice") && (i.daemon_issued ?? i.request_id.startsWith("daemon-")))
     return "daemon-detected";
   return "standard";
 }
@@ -153,6 +155,7 @@ export function isEndedSeatRequest(i: FeedFacts): boolean {
     (i.status ?? "pending") === "pending" &&
     !daemonIssuedOf(i) &&
     !isNoticeFeedKind(i.kind) &&
+    i.kind !== USAGE_ASK_KIND &&
     i.waiter === false &&
     i.publisher_alive === false &&
     !isOwnerCardKind(i.kind)

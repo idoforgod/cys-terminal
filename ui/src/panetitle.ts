@@ -53,12 +53,22 @@ export const paneTitle = (
   return `${surfaceTag(sid)}${base}${dup}`;
 };
 
+/** A5838 R2: surface.list `order_list_gap` - why what is typed at this seat reaches no order list ("" = it does). */
+const orderListGap = (row: Record<string, unknown>): string => (typeof row.order_list_gap === "string" ? row.order_list_gap : "");
+
+/** The pane title's suffix for such a seat (ASCII, like ` [exited]`); "" for anything else. */
+export function orderListSuffix(value: unknown): string {
+  const row = value && typeof value === "object" ? (value as Record<string, unknown>) : {};
+  return orderListGap(row) ? " [no order list]" : "";
+}
+
 /** Labels describe their evidence; missing observations never inherit launch metadata. */
 export function paneDetails(value: unknown): string {
   const row = value && typeof value === "object" ? value as Record<string, unknown> : {};
   const text = (v: unknown) => typeof v === "string" && v ? v : "확인 불가";
   const lines = [`이름: ${text(row.title)}`, `시작 경로: ${text(row.cwd)}`, `관측된 셸 경로: ${text(row.effective_cwd)}`];
   const account = row.account && typeof row.account === "object" ? row.account as Record<string, unknown> : {};
+  if (orderListGap(row)) lines.push(`지시 목록: 여기에 친 말은 지시 목록에 오르지 않습니다 — ${orderListGap(row)}`);
   if (account.state === "mismatch") {
     lines.push("계정: 확인되지 않음 (관측 경로와 기록 경로 불일치)",
       `관측 프로필 경로 (계정 신원 아님): ${text(account.profile)}`,

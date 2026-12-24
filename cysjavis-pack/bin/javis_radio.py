@@ -146,8 +146,13 @@ FORBIDDEN_FLAGS = ("--socket", "--port", "--addr", "--bind")
 
 
 def ROOT():
-    """작업 루트 — 개인경로 하드코딩 금지. env 우선, 없으면 CWD(호출 시점 재계산)."""
-    return os.environ.get("JAVIS_ROOT") or os.getcwd()
+    """작업 루트 — 개인경로 하드코딩 금지. javis_task.task_root() 와 하나(호출 시점 재계산 ·
+    JAVIS_ROOT > 부서 팩 > 홈 · cwd 를 따르지 않는다)."""
+    _d = os.path.dirname(os.path.abspath(__file__))
+    if _d not in sys.path:
+        sys.path.append(_d)
+    from javis_task import task_root
+    return task_root()
 
 
 # ── 경로 ─────────────────────────────────────────────────────────────────────

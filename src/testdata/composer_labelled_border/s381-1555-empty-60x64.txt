@@ -1,0 +1,64 @@
+
+  가가가가 가가 xxxxxx-xxxxxxxx가 0가 가가 가가가
+  가가가가가가. 가가가 가가가 가가가 가가, 가가가 가가
+  가가가가가가가가.
+
+  ■ 가가가 가가 (가가가가가가가가·가가가가가)
+  - 가가 가가: 가가 가가가 가가가가 가 가가가 가가 가가 가가
+    가가가 가가
+  - 가가가 가가:
+    - 가가가가 가가가 가가 가가 가가가 가가 (xx0xx0x00xx):
+      가가가 가가가가 가 가가 가가 가가가가 가가가가.
+    - 가가가 가가가가 가가 가가가 가가가 (x0xx0xxx0x0): 가가
+      가가가 가가가 가가 가가가 가가가 가가 0가가
+      가가가가가.
+    - 가가 가가가 가가 가가가 가가가가 (x00x0x0xx00):
+      가가가가 가가가 가가 가가가 가가가가가가.
+  - 가가 가가 가가: x0x0x000xx0, x000000x0x0, xxx0x0x0x00,
+    x0000000000, x0xxx00xxxx, x0xx00x00x0, xx0000x0000 (가가
+    가가 가가가 가가 가가가 가가)
+  - 가가가가 가가 가가가 가가가 가가가 가가가가.
+
+✻ xxxxxxx xxx 0x 00x · xxxx 가가 0:00
+
+❯ [xxxx-00 xxxx -> xxx] xxxx 00:00 xxxxx xx xxxxx xxxx xx   
+  00:00 xxxx: xxxxxx-0 x000 xxxxx 00:00 xxx xx ~/.xxxxxx-0  
+  (xxxx: xxxxxx ~/.xxxxxx-0, xxxxxxxxxxxx 0000x000).        
+  xxxxxx-0/-0/-0 (x000-000) xx-xxxxxxx xxx xxx ~/.xxxxxx-0: 
+  xxxx_xxxx xxxxxxx xxxx 0 xxxxxx xxxx: (0) ~/.xxxxxx-0     
+  xxxxxx xxxxxxx xxxxx xxx x0000/xxxx xxx x xxxxxx xxxxx (x 
+  xxxxx-xxxxx xxxxxx xxxxx xxxx), (0) 'xx xxxx xx ?, xxx    
+  xxxx xxxxxx ?' (xx xxxxx xx xxxxx xxxxxxxxxxxxx; xxxx     
+  xxxx xx --xxxxx). xxxx xxxx xx xxxxxx xxx xxx xx xxxx     
+  xxxxx. xxx xxxxx; xx xxxxxx xx xxx xxxx. xx xxxx xxxx: x  
+  xxxxxx xxxxxxx xxx xxxxx xxxxxxxx xxx x0000/xxxx xx       
+  ~/.xxxxxx-0 xxxx, xxx x xxx --xxxxx xxxxxx-xxxx-0-0 xx    
+  xxxxx xxxxx - xx xxxx xxxx xxxx (xx xxxxxxxx).            
+
+⏺ 가 가가가 00:00가 가가 가가가, 가가 00:00가 가가가가가
+  가가 가가 가가 가가 가가가가가. 가가가 가가 가가가가
+  가가가가가.
+
+  - 가가가가가가가 (xxxx-00) xxxxxx-0: 00:00가 xxx0@
+    가가가가 가가가가가가.
+  - xxxxxx-0·0·0: 가가 가가가 가가 가가가 가가, xxxxxxxx@
+    가가가가 xxxx 0.0가가 가 가가가 가가가가가 가가가
+    가가가가가. 가가가가 가가가 가가가가 가가 가가가 가가
+    가가가 가가 가가, 가가 가가가 가가 가가가 가가가 가 가가
+    가가가 가가 0.0가가 가가가가 가가가 가가 가가가가가.
+    가가 가가 가가 가가가 가가 가가가 가가가가. 가가가
+    가가가가가가 가가 가가가가 가가가가가.
+
+  가 가가가가 0가가 가 가가 가가가 가가 가가 가가가가 가가
+  가가 가가가가가. 가가가 가가 가가가 가 가가가가 가 가가가
+  가 가가가가. 가가 가가가 가가 가가 가가 가가가가가가가가.
+
+✻ xxxxxxx xxx 0x · xxxx 가가 0:00
+
+ [xxxxxx-0 -> xxx] x0000 xxxxxxx: xxx0@ xxx xxxx xx 00:00… ─
+❯ 
+────────────────────────────────────────────────────────────
+  Opus 5.6 · CTX 89% · 7d 55%
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 7 age…
+                                     3% until auto-compact
+                                                       /rc

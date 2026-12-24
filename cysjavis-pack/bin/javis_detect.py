@@ -560,7 +560,7 @@ def detect(prompt, window_chars=WINDOW_CHARS):
     spec = {"window_chars": window_chars, "filler_max": FILLER_MAX,
             "term_gap_max": TERM_GAP_MAX, "quotative_gap_max": QUOTATIVE_GAP_MAX,
             "truncated": len(text) > len(raw)}
-    cands = _matches(flat)
+    cands = [] if text.lstrip().startswith("■ RULES ") else _matches(flat)   # 0156-GUARDMARK: 우리가 입력하는 시작 글은 주인의 선언이 아니다
     if not cands:
         return dict(spec, fire=False, verdict="no_declaration",
                     reason="감지창(%d자) 내 마스터 선언 없음" % window_chars,

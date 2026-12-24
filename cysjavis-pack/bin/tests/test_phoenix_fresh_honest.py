@@ -20,17 +20,17 @@ def check(name, cond):
 
 
 def captured_path(entry):
-    """Rust format 문자열을 정규화 없이 관측하고 exists 패치를 반드시 복원한다."""
+    """Rust format 문자열을 정규화 없이 관측하고 isfile 패치를 반드시 복원한다(A4578 S1 R4: Path::is_file)."""
     paths = []
-    original = m.os.path.exists
-    def exists(path):
+    original = m.os.path.isfile
+    def isfile(path):
         paths.append(path)
         return False
     try:
-        m.os.path.exists = exists
+        m.os.path.isfile = isfile
         result = m.fresh_expected(entry)
     finally:
-        m.os.path.exists = original
+        m.os.path.isfile = original
     return result, paths
 
 
@@ -79,7 +79,7 @@ def main():
             check("munge " + name, m._claude_project_component(cwd) == expected)
 
         # B: run_restore skips agentless entries; resolve_resume_suffix trims only
-        # the blank-ID test, uses Path::exists, and preserves empty config/cwd.
+        # the blank-ID test, uses Path::is_file (A4578 S1 R4), and preserves empty config/cwd.
         check("agent missing", m.fresh_expected({}) == (False, ""))
         for agent in ("gemini", "codex"):
             check(agent + " empty sid", m.fresh_expected({"agent": agent, "session_id": ""}) == (False, ""))
@@ -94,7 +94,8 @@ def main():
         check("claude existing session file", m.fresh_expected(entry) == (False, ""))
         os.remove(path)
         os.mkdir(path)
-        check("claude session directory exists", m.fresh_expected(entry) == (False, ""))
+        # A4578 S1 R4 (head ruling S1-R1): a folder at the transcript name is no conversation - fresh, like the CLI
+        check("claude session directory is no transcript", m.fresh_expected(entry) == (True, "no_session_file"))
         os.rmdir(path)
         if os.name != "nt":
             result, paths = captured_path(dict(entry, session_id=" sid "))
@@ -115,7 +116,7 @@ def main():
             check("default config env unset", m._default_claude_config_dir() == default)
             os.environ["CYS_ACCOUNT_DIR"] = ""
             check("default config env empty", m._default_claude_config_dir() == default)
-            # 순수 문자열 비교(exists 패치 · Rust format 그대로) — 플랫폼 무관이라 nt 가드를 두지 않는다.
+            # 순수 문자열 비교(isfile 패치 · Rust format 그대로) — 플랫폼 무관이라 nt 가드를 두지 않는다.
             result, paths = captured_path(dict(entry, claude_config_dir=""))
             check("empty cfg keeps empty prefix", result == (True, "no_session_file")
                   and paths == ["/projects/-tmp-a-b-c/sid.jsonl"])

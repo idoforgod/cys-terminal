@@ -333,6 +333,15 @@ pub fn gate_or_modal_present(screen: &str, gates: &[first_run_gates::Gate], mark
     modal_present(screen, markers)
 }
 
+/// 0.15.6 S13: does Codex still set itself up? Its first picture already shows the input line and `? for shortcuts`, but its question about an
+/// update comes 2 to 9 s later (11 starts, codex-cli 0.179.0) and takes with it what was typed until then. When it is done, a row with the model
+/// stands between the two. A window too thin for the whole row shows its beginning.
+pub fn codex_still_sets_up(screen: &str) -> bool {
+    let rows: Vec<&str> = screen.lines().map(str::trim).filter(|r| !r.is_empty()).collect();
+    let below = rows.iter().rposition(|r| r.starts_with('›')).and_then(|i| rows.get(i + 1));
+    below.is_some_and(|r| r.starts_with("? for") && "? for shortcuts".starts_with(r))
+}
+
 /// ★UNIT-C FIX2: the modal half of [`gate_or_modal_present`] alone (same code, split out so a caller can pair it with
 /// [`gate_in_foreground`] instead of the whole-frame gate match).
 pub fn modal_present(screen: &str, markers: &[String]) -> bool {
@@ -1295,8 +1304,58 @@ pub fn modal_signature_with_marker(screen: &str, marker: Option<&str>) -> Option
     if footer_ends.len() == MODAL_FOOTER.len() {
         sig.note("confirm-cancel-footer", footer_ends.into_iter().max().unwrap_or(0));
     }
+    if screen.rsplit_once('❯').is_some_and(|(_, tail)|
+        first_run_gates::flatten(tail).ends_with("entertoconfirm·esctocancel"))
+    {
+        sig.note("confirm-cancel-footer", flat.len());
+    }
 
+    if claude_limit_form(screen).is_some() {
+        sig.note("claude-limit", flat.len());
+    }
     (!sig.kinds.is_empty()).then_some(sig)
+}
+
+/// A7119. Both menus use the same heading. The spend form has an unnumbered
+/// selector, unlike a normal permission panel. Match the rows together, even
+/// across hard wraps. No amounts, account identifiers or title assumptions.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ClaudeLimitForm {
+    Spend,
+    Rate,
+}
+
+pub fn claude_limit_form(screen: &str) -> Option<ClaudeLimitForm> {
+    if !screen.contains('❯') {
+        return None;
+    }
+    let flat = first_run_gates::flatten(screen);
+    let (heading, panel) = match flat.rsplit_once("Whatdoyouwanttodo?") {
+        Some((_, tail)) => (true, tail),
+        None => (false, flat.as_str()),
+    };
+    let (before, selected) = panel.rsplit_once('❯')?;
+    // The last selector must belong to the form itself. A later composer
+    // (including a draft) leaves the old menu in history.
+    let spend = selected.starts_with("Adjustmonthlyspendlimit")
+        || selected.starts_with("Waitforlimittoreset")
+            && (before.contains("Adjustmonthlyspendlimit") || panel.contains("deletetoremovelimit")
+                || panel.contains("toraisethelimit") || panel.contains("deletetoremoveit"));
+    if heading && before.contains("usagecreditbalance:")
+        && (spend || "Adjustmonthlyspendlimit:".starts_with(selected) && !selected.is_empty())
+        || spend && (panel.contains("entertoconfirm") || panel.contains("deletetoremovelimit"))
+    {
+        return Some(ClaudeLimitForm::Spend);
+    }
+    if (heading || panel.contains("entertoconfirm"))
+        && ["1.Stopandwaitforlimittoreset", "2.Waithere,thencontinueautomatically",
+            "3.Switchtousagecredits", "3.Askyouradminformoreusage"]
+            .iter().any(|label| selected.starts_with(label)
+                || selected.len() >= 6 && label.starts_with(selected))
+    {
+        return Some(ClaudeLimitForm::Rate);
+    }
+    None
 }
 
 /// ★(0.14.31 · WP-5 · CONTRACTS B-1 "판정 분리 금지") 큐 배달 게이트(`cysd::governance`)가 **공유**하는
@@ -1363,7 +1422,7 @@ fn modal_left_behind(sig: &ModalSignature, screen: &str, marker: Option<&str>) -
 
 /// 한 줄이 **괘선**(입력 상자 테두리)인가 — 박스 문자(U+2500..=U+259F)가 [`PROMPT_TRAILER_RULE_MIN_RUN`]
 /// 이상 **연달아** 있고, 그 밖의 비공백 문자가 없다(문장 속 `─` 한두 개는 괘선이 아니다).
-fn is_rule_line(line: &str) -> bool {
+pub fn is_rule_line(line: &str) -> bool {
     let (mut run, mut best) = (0usize, 0usize);
     for c in line.chars() {
         if ('\u{2500}'..='\u{259F}').contains(&c) {
@@ -1395,17 +1454,18 @@ fn is_rule_line(line: &str) -> bool {
 /// empty is typed over - F1b):
 ///  ⓐ it starts at column 0 with at least [`PROMPT_TRAILER_RULE_MIN_RUN`] box characters - a draft row never starts at
 ///    column 0: claude draws every continuation row, pasted or soft-wrapped, two columns in (measured: fixtures c6, c10);
+///    ★A6605: a title that fills the box leaves fewer, down to none (measured: s381, 60 columns: ` [title…] ─`). Such a row
+///    is the border only in the exact drawn form: ONE closing box character and exactly one space on each side of the title -
+///    so a row two columns in is still refused;
 ///  ⓑ then one space, a label, one space and a run of box characters to the end; the label holds no box character, no `❯`
-///    and not the adapter's `marker`;
+///    and not the adapter's `marker` (a title that holds one keeps reading as a draft);
 ///  ⓒ its display width equals `width` - the closing bottom border's - so it spans the box as the CLI draws it. A character
-///    whose width [`cell_width`] cannot count makes the line NOT a border (fail toward Draft).
+///    whose width [`cell_width`] does not know (an arrow, a check mark, an emoji, a Thai letter) takes 0 to 2 cells: the line is
+///    the border when `width` lies between the least and the greatest width it can have (LONGTITLE-2 P3).
 fn is_labelled_top_border(line: &str, marker: &str, width: usize) -> bool {
     let line = line.trim_end();
     let is_box = |c: char| ('\u{2500}'..='\u{259F}').contains(&c);
     let lead = line.chars().take_while(|c| is_box(*c)).count();
-    if lead < PROMPT_TRAILER_RULE_MIN_RUN {
-        return false; // ⓐ - a leading space also lands here (lead 0)
-    }
     let rest: Vec<char> = line.chars().skip(lead).collect();
     let trail = rest.iter().rev().take_while(|c| is_box(**c)).count();
     if trail == 0 {
@@ -1415,6 +1475,9 @@ fn is_labelled_top_border(line: &str, marker: &str, width: usize) -> bool {
     let Some(label) = mid.strip_prefix(' ').and_then(|m| m.strip_suffix(' ')) else {
         return false; // ⓑ - the label is set off by one space on each side
     };
+    if lead < PROMPT_TRAILER_RULE_MIN_RUN && (trail != 1 || label.starts_with(char::is_whitespace) || label.ends_with(char::is_whitespace)) {
+        return false; // ⓐ - a short run at the start: only the exact drawn form
+    }
     if label.trim().is_empty()
         || label.chars().any(is_box)
         || label.contains('❯')
@@ -1422,12 +1485,24 @@ fn is_labelled_top_border(line: &str, marker: &str, width: usize) -> bool {
     {
         return false; // ⓑ
     }
-    cell_width(line) == Some(width) // ⓒ
+    let (least, most) = line.chars().fold((0, 0), |(a, b), c| match cell_width(c.encode_utf8(&mut [0; 4])) {
+        Some(n) => (a + n, b + n),
+        None => (a, b + 2),
+    });
+    (least..=most).contains(&width) // ⓒ
+}
+
+/// The two adjacent borders around an empty Claude input row (A6946).
+pub fn claude_composer_borders(top: &str, bottom: &str) -> bool {
+    let bottom = bottom.trim_end();
+    is_rule_line(bottom) && !bottom.starts_with(char::is_whitespace)
+        && ((!top.starts_with(char::is_whitespace) && is_rule_line(top))
+            || is_labelled_top_border(top, "❯", bottom.chars().count()))
 }
 
 /// Display width of `s` in terminal cells, or `None` when a character's width is not certain here: 1 for ASCII, Latin,
 /// Greek, Cyrillic letters, general punctuation and box drawing; 2 for Hangul and CJK; anything else (emoji, combining
-/// marks, format characters) is unknown (the caller then fails toward Draft).
+/// marks, format characters) is unknown.
 fn cell_width(s: &str) -> Option<usize> {
     s.chars().try_fold(0usize, |n, c| {
         let w = match c as u32 {
@@ -2274,6 +2349,7 @@ mod tests {
         ("feature-announce-fullscreen", fixtures::FEATURE_FULLSCREEN),
         ("codex-signin-method", fixtures::CODEX_SIGNIN_METHOD),
         ("codex-browser-signin", fixtures::CODEX_BROWSER_SIGNIN),
+        ("codex-update-question", fixtures::CODEX_UPDATE_QUESTION),
     ];
 
     /// 실측 **정상**(온보딩 완료) 화면 — Windows 실기 캡처 전사(PROBE_RESULTS_WINDOWS.md WIN-2).
@@ -2343,6 +2419,8 @@ mod tests {
         for (want, screen) in [
             ("codex-signin-method", fixtures::CODEX_SIGNIN_METHOD),
             ("codex-browser-signin", fixtures::CODEX_BROWSER_SIGNIN),
+            ("codex-update-question", fixtures::CODEX_UPDATE_QUESTION),
+            ("codex-update-question", fixtures::CODEX_UPDATE_QUESTION_LOW),
         ] {
             for delta in [screen, ""] {
                 for fallback in [true, false] {
@@ -2444,6 +2522,20 @@ mod tests {
         assert!(matches!(judge(&fix2_codex_obs(fixtures::CODEX_SIGNIN_METHOD, &gates)), Verdict::GateHeld { .. }));
         // no marker declared -> fail-closed: the captured text still holds
         assert!(gate_in_foreground(&gates, &screen, &[], true).is_some());
+    }
+
+    /// 0.15.6 S13: the cursor of the live update question is Codex's own `›`. With both declared markers it stays a window in every recorded size,
+    /// and once it lies above a ready input line it is history.
+    #[test]
+    fn the_codex_update_question_is_live_until_a_ready_input_line_stands_below_it() {
+        let gates = first_run_gates::builtin();
+        let of = |screen: &str| gate_in_foreground(&gates, screen, &["? for shortcuts", "›"], true).map(|g| g.id.clone());
+        for live in [fixtures::CODEX_UPDATE_QUESTION, fixtures::CODEX_UPDATE_QUESTION_LOW, fixtures::CODEX_UPDATE_QUESTION_THIN] {
+            assert_eq!(of(live).as_deref(), Some("codex-update-question"), "{live}");
+            assert!(matches!(judge(&fix2_codex_obs(live, &gates)), Verdict::GateHeld { human_only: true, .. }), "{live}");
+        }
+        let answered = format!("{}{}", fixtures::CODEX_UPDATE_QUESTION, "\n› Ask Codex to do anything\n\n  ? for shortcuts\n");
+        assert_eq!(of(&answered), None, "answered: only its text is left above the input line");
     }
 
     /// UNIT-C FIX2 scope (head 610, 2026-12-03 05:05): the fragment and history rules live only on a codex seat and
@@ -5808,8 +5900,9 @@ mod tests {
         assert!(!is_labelled_top_border(&format!(" {}", &top[3..]), "❯", w), "not at column 0");
         assert!(!is_labelled_top_border(top.trim_end_matches('\u{2500}').trim_end(), "❯", w - 2), "no closing box character");
         assert!(!is_labelled_top_border(&"\u{2500}".repeat(w), "❯", w), "a plain rule is is_rule_line's, not a labelled border");
-        assert!(!is_labelled_top_border(&format!("{} \u{1f600}x \u{2500}", "\u{2500}".repeat(w - 6)), "❯", w),
-                "a width it cannot count is not a border");
+        // LONGTITLE-2 P3 turned this one round: it takes 0 to 2 cells, and with 2 the line is as wide as the box
+        assert!(is_labelled_top_border(&format!("{} \u{1f600}x \u{2500}", "\u{2500}".repeat(w - 6)), "❯", w),
+                "an emoji in the title");
         assert!(!is_labelled_top_border(&format!("{} a\u{2500}b \u{2500}", "\u{2500}".repeat(w - 6)), "❯", w),
                 "a box character inside the label");
         assert!(!is_labelled_top_border(&format!("\u{2500}\u{2500} x {}", "\u{2500}".repeat(w - 5)), "❯", w),
@@ -6116,6 +6209,199 @@ mod tests {
         }
     }
 
+    // ----- A6605 (owner order 2026-12-21; round/tickets-0156/TICKET-A6605-LONGTITLE-722.md): a session title that fills the TOP border -----
+    /// Two real screens (`cys read-screen --composer`) with their SHAPE kept and their TEXT masked: the CEO seat s381, idle, 60
+    /// columns, verdict `draft` (original sha16 934836775acb2967, not in this repository), and the control seat s133 with a plain
+    /// border, verdict `empty` (original 73d3b93f0a6241dd). The masking step, on every row above the kept ones (s381 rows 1-58,
+    /// the title in the border included; s133 rows 1-61): wide letter -> `가`, any other letter -> `x`, digit -> `0`. Spaces,
+    /// punctuation, box characters and symbols stay; the box around the marker row and the footer are kept whole. Every row keeps
+    /// its cell widths, and the readers say the same of the original and of the masked screen.
+    const LT_S381: &str = include_str!("testdata/composer_labelled_border/s381-1555-empty-60x64.txt");
+    const LT_S133: &str = include_str!("testdata/composer_labelled_border/s133-empty-60-plain-border.txt");
+
+    /// The saved s381 screen with the row above its composer row replaced by `border` and the composer row by `rows`.
+    fn lt_screen(border: &[&str], rows: &[&str]) -> String {
+        let lines: Vec<&str> = LT_S381.lines().collect();
+        let li = qb_marker_row(&lines);
+        let mut v: Vec<&str> = lines[..li - 1].to_vec();
+        v.extend_from_slice(border);
+        v.extend_from_slice(rows);
+        v.extend_from_slice(&lines[li + 1..]);
+        v.join("\n")
+    }
+
+    /// The width of the s381 box (its closing border).
+    fn lt_width() -> usize {
+        lb_borders(LT_S381).1.trim_end().chars().count()
+    }
+
+    /// SYNTHETIC top border, `width` cells wide: `lead` box characters, one space, a cut title, one space, `tail` box characters.
+    fn lt_border(lead: usize, width: usize, tail: usize) -> String {
+        let n = width - lead - tail - 3;
+        let title: String = "a-session-title-that-fills-the-border-".chars().cycle().take(n).collect();
+        format!("{} {title}\u{2026} {}", "\u{2500}".repeat(lead), "\u{2500}".repeat(tail))
+    }
+
+    /// The three readers of the composer region on one screen.
+    fn lt_reads(s: &str) -> [bool; 3] {
+        [composer_edit_region_empty(s, "❯", None), composer_layout_static_ok(s, "❯", None, None), waiting_prompt_with_harmless_trailer(s, "❯")]
+    }
+
+    /// Control: what the three readers say of the idle s381 screen under a PLAIN top border of the same width.
+    fn lt_idle() -> [bool; 3] {
+        let plain = lt_reads(&lt_screen(&[&"\u{2500}".repeat(lt_width())], &["❯\u{a0}"]));
+        assert!(plain[0], "control: the plain box reads empty");
+        plain
+    }
+
+    /// The bar, on the real screen: the title fills the width, so the top border is one space, the title, one space, one box
+    /// character. An earlier prompt echo is on screen, so the walk that misses the border ends there and calls the box a draft.
+    #[test]
+    fn a6605_idle_composer_under_a_title_that_fills_the_border_is_empty() {
+        let (top, bottom) = lb_borders(LT_S381);
+        assert!(top.starts_with(" [") && top.ends_with(" \u{2500}") && cell_width(&top) == Some(lt_width()), "the specimen: {top:?}");
+        assert!(is_rule_line(&bottom), "the specimen's closing border: {bottom:?}");
+        assert!(composer_edit_region_empty(LT_S381, "❯", None), "s381 idle, title fills the border: read as a draft");
+        assert_eq!(lt_reads(LT_S381), lt_idle(), "s381: the title changes a reading of the box");
+    }
+
+    /// No saved screen with a lead of 1-7 was found (2026-12-21), so these rows are SYNTHETIC: a slightly shorter title leaves 0-7
+    /// box characters at the start, still fewer than [`PROMPT_TRAILER_RULE_MIN_RUN`].
+    #[test]
+    fn a6605_synthetic_leads_0_to_7_of_a_titled_border_read_empty() {
+        let (w, idle) = (lt_width(), lt_idle());
+        let wrong: Vec<usize> = (0..PROMPT_TRAILER_RULE_MIN_RUN)
+            .filter(|lead| lt_reads(&lt_screen(&[&lt_border(*lead, w, 1)], &["❯\u{a0}"])) != idle)
+            .collect();
+        assert!(wrong.is_empty(), "an idle composer read as a draft at leads {wrong:?}");
+    }
+
+    /// Green before and after: a plain border (s133), the failing screen cut to its last 20 rows (no echo left), leads of 8 and more.
+    #[test]
+    fn a6605_controls_read_empty_before_and_after() {
+        assert!(composer_edit_region_empty(LT_S133, "❯", None), "s133, plain border");
+        let short = qb_last_rows(LT_S381, 20);
+        assert_eq!(short.matches('❯').count(), 1, "no echo in the last 20 rows");
+        assert!(composer_edit_region_empty(&short, "❯", None), "s381, last 20 rows");
+        for (lead, tail) in [(8, 1), (9, 1), (20, 1), (8, 3)] {
+            assert_eq!(lt_reads(&lt_screen(&[&lt_border(lead, lt_width(), tail)], &["❯\u{a0}"])), lt_idle(), "lead {lead}, tail {tail}");
+        }
+    }
+
+    /// The costly direction, green before and after: a real unsent draft is never read empty. Each draft stands under the real s381
+    /// border and under a lead of 3; a look-alike line inside a draft is drawn two columns in, as Claude draws every further row.
+    #[test]
+    fn a6605_a_real_draft_stays_a_draft() {
+        let w = lt_width();
+        let (top, _) = lb_borders(LT_S381);
+        let three = lt_border(3, w, 1);
+        let two_in = format!("  {}", lt_border(0, w - 1, 1).trim_start()); // two spaces, box width
+        let two_in_3 = format!("  {}", lt_border(3, w - 2, 1)); // two columns in, three box characters, box width
+        assert_eq!((cell_width(&two_in), cell_width(&two_in_3)), (Some(w), Some(w)));
+        let drafts: [(&str, Vec<&str>); 7] = [
+            ("a typed line", vec!["❯\u{a0}a typed but unsent line"]),
+            ("an empty first row, text on the second", vec!["❯\u{a0}", "  second row of the draft"]),
+            ("an empty first row, a pasted look-alike", vec!["❯\u{a0}", two_in.as_str()]),
+            ("a pasted look-alike, then a pasted prompt row", vec!["❯\u{a0}pasted first line", two_in.as_str(), "  ❯"]),
+            ("the same with three box characters", vec!["❯\u{a0}pasted first line", two_in_3.as_str(), "  ❯\u{a0}"]),
+            ("a look-alike first row, then a pasted prompt row", vec!["❯\u{a0}[x] a title \u{2500}", "  ❯"]),
+            ("a typed line that is itself a look-alike", vec!["❯\u{a0}\u{2500} a title \u{2500}"]),
+        ];
+        for border in [top.as_str(), three.as_str()] {
+            for (name, rows) in &drafts {
+                assert_eq!(lt_reads(&lt_screen(&[border], rows)), [false; 3], "{name}: a real draft read as empty");
+            }
+        }
+    }
+
+    /// Rows directly above the composer row that are NOT the measured border keep today's reading (draft), green before and after.
+    #[test]
+    fn a6605_other_rows_above_the_composer_change_nothing() {
+        let w = lt_width();
+        let zero = lt_border(0, w, 1);
+        let three = lt_border(3, w, 1);
+        let rows: [(&str, Vec<String>); 14] = [
+            ("two spaces at the start", vec![format!("  {}", lt_border(0, w - 1, 1).trim_start())]),
+            ("one space, then box characters", vec![format!(" {}", lt_border(3, w - 1, 1))]),
+            ("no space at the start", vec![format!("x{}", &zero[1..])]),
+            ("one cell too narrow", vec![lt_border(0, w - 1, 1)]),
+            ("one cell too wide", vec![lt_border(0, w + 1, 1)]),
+            ("lead 3, one cell too narrow", vec![lt_border(3, w - 1, 1)]),
+            ("two closing box characters", vec![lt_border(0, w, 2)]),
+            ("lead 3, two closing box characters", vec![lt_border(3, w, 2)]),
+            ("lead 3, two spaces after it", vec![three.replacen("\u{2500} a-", "\u{2500}  -", 1)]),
+            ("two spaces before the closing box character", vec![zero.replacen("\u{2026} ", "  ", 1)]),
+            ("no closing box character", vec![zero.replacen('\u{2500}', "x", 1)]),
+            ("a box character inside the title", vec![zero.replacen("title", "ti\u{2500}le", 1)]),
+            // KNOWN LIMIT (head 722, addendum 1): a title that holds the prompt marker keeps reading as a draft.
+            ("the prompt marker inside the title", vec![zero.replacen("title", "ti❯le", 1)]),
+            ("the border is not directly above the composer row", vec![zero.clone(), "  a row between".to_string()]),
+        ];
+        for (name, above) in &rows {
+            let above: Vec<&str> = above.iter().map(String::as_str).collect();
+            assert_eq!(lt_reads(&lt_screen(&above, &["❯\u{a0}"])), [false; 3], "{name}: the row above {above:?}");
+        }
+        assert!(!is_labelled_top_border(&zero.replacen("title", "ti›le", 1), "›", w), "the adapter's own marker inside the title");
+    }
+
+    /// LONGTITLE-2 P3: titles with a character whose width is not certain here: (title, its width as claude draws it, the cells
+    /// that are certain, the characters that are not).
+    const LT_SIGNS: [(&str, usize, usize, usize); 6] = [
+        ("a \u{2192} b", 5, 4, 1),                           // an arrow
+        ("\u{2713} xxxx", 6, 5, 1),                          // a check mark
+        ("\u{2705} xxxx", 7, 5, 1),                          // the check mark that is an emoji
+        ("\u{1f600} xxxx", 7, 5, 1),                         // one emoji
+        ("\u{1f469}\u{200d}\u{1f4bb} xxxx", 7, 5, 3),        // a joined emoji: two and the joiner
+        ("\u{e07}\u{e32}\u{e19}\u{e43}\u{e2b}\u{e21}\u{e48}", 6, 0, 7), // a Thai word, its last sign stands above a letter
+    ];
+
+    /// A top border with `lead` box characters in front of the title.
+    fn lt_signed(lead: usize, title: &str) -> String {
+        format!("{} {title} \u{2500}", "\u{2500}".repeat(lead))
+    }
+
+    #[test]
+    fn longtitle2_a_title_with_a_character_of_unknown_width_is_a_border() {
+        let w = lt_width();
+        let bottom = "\u{2500}".repeat(w);
+        for (title, cells, sure, unsure) in LT_SIGNS {
+            let fills = format!(" {title}{} \u{2500}", "x".repeat(w - 3 - cells));
+            let mut tops = vec![lt_signed(w - 3 - cells, title), fills];
+            // the least and the greatest width that it can have
+            tops.extend([lt_signed(w - 3 - sure, title), lt_signed(w - 3 - sure - 2 * unsure, title)]);
+            for top in &tops {
+                assert!(claude_composer_borders(top, &bottom), "{top:?}");
+                assert_eq!(lt_reads(&lt_screen(&[top], &["❯\u{a0}"])), lt_idle(), "{top:?}");
+            }
+        }
+    }
+
+    /// Controls, the same before and after: a line that cannot be as wide as the box, and a box that somebody quotes.
+    #[test]
+    fn longtitle2_a_border_of_another_width_and_a_quoted_box_are_none() {
+        let w = lt_width();
+        let bottom = "\u{2500}".repeat(w);
+        for (title, cells, sure, unsure) in LT_SIGNS {
+            let top = lt_signed(w - 3 - cells, title);
+            let quoted = format!("  {}", lt_signed(w - 5 - cells, title)); // claude draws every row of a draft two columns in
+            for (what, line) in [
+                ("too short", lt_signed(w - 4 - sure - 2 * unsure, title)),
+                ("too long", lt_signed(w - 2 - sure, title)),
+                ("quoted", quoted.clone()),
+                ("quoted, one column in, with a box line", format!(" {}", lt_signed(w - 4 - cells, title))),
+                ("no closing box character", format!("{}x", lt_signed(w - 4 - cells, title))),
+                ("a box character in the title", lt_signed(w - 4 - cells, &format!("\u{2500}{title}"))),
+                ("the prompt marker in the title", lt_signed(w - 4 - cells, &format!("❯{title}"))),
+            ] {
+                assert!(!claude_composer_borders(&line, &bottom), "{what}: {line:?}");
+                assert_eq!(lt_reads(&lt_screen(&[&line], &["❯\u{a0}"])), [false; 3], "{what}: {line:?}");
+            }
+            for rows in [vec!["❯\u{a0}pasted first line", quoted.as_str(), "  ❯"], vec!["❯\u{a0}", "  second row"], vec!["❯\u{a0}typed"]] {
+                assert_eq!(lt_reads(&lt_screen(&[&top], &rows)), [false; 3], "a draft read as empty: {rows:?} under {top:?}");
+            }
+        }
+    }
+
     // S1-QUEUEBLOCK FIX 1 (ADDENDUM-1, reviewer-codex r1 QB-M1). RECORDED screens: reviewer-codex's own fixtures of the
     // repository-supported borderless layout (`fixtures::LIVE_TUI_AT_PROMPT`: status rows ABOVE the prompt, nothing below),
     // copied byte for byte from ~/.cys/state/reviewer-codex/s1-queueblock-check/r1-regression-o4qoexyo/screens/ (sha256/16:
@@ -6245,4 +6531,43 @@ mod tests {
         // the declared placeholder alone keeps refusing the clipped frame (unchanged readiness rule)
         assert!(!composer_layout_static_ok(live, "›", ph, Some(true)));
     }
+}
+
+/// 0.15.6 S13, all from the recordings of 12-23 (round/_evidence/A7372/s13-401/frames) but the row of an older Codex.
+#[test]
+fn a7372_codex_sets_itself_up_until_its_model_row_stands() {
+    use first_run_gates::fixtures as f;
+    let folder = f::CODEX_SETS_UP.replace("loading", "~/work");
+    let (half, old_row) = (f::CODEX_UPDATE_QUESTION.split_once("1.").unwrap().0, format!("{}  ? for shortcuts\n", f::CODEX_UPDATE_QUESTION_LOW));
+    for (what, screen) in [
+        ("its first picture", f::CODEX_SETS_UP),
+        ("the folder is known", folder.as_str()),
+        ("a thin window cuts the row", "  >_ OpenAI Codex\n\n› Ask Codex to do any\n\n  ? for shortcu\n"),
+    ] {
+        assert!(codex_still_sets_up(screen), "{what}");
+    }
+    for (what, screen) in [
+        ("set up", f::CODEX_SET_UP),
+        ("set up, with the box about a new version", f::CODEX_UPDATE_BOX),
+        ("the question", f::CODEX_UPDATE_QUESTION),
+        ("the question in a low window", f::CODEX_UPDATE_QUESTION_LOW),
+        ("the question in a low window, the old row not yet wiped", old_row.as_str()),
+        ("the question half drawn", half),
+        ("a text in the input line", "› [Pasted Content 148973 chars]\n\n  gpt-5 default · ~/work\n"),
+        ("at work", "  2372. rule line 2372\n› Ask Codex to do anything\n\n  gpt-5 default · ~/work · WORKER RULES\n  ← for agents · ? for shortcuts\n"),
+        ("an older Codex", "› Ask Codex to do anything\n\n  GPT-6.1-Sol default · ~/work\n  ? for shortcuts\n"),
+        ("another program", f::LIVE_TUI_AT_PROMPT),
+        ("nothing", ""),
+    ] {
+        assert!(!codex_still_sets_up(screen), "{what}");
+    }
+}
+
+#[test]
+fn a7119_lowercase_footer_only_below_a_foreground_selector() {
+    let menu = "❯ A new choice\n enter to\n confirm · esc\n to cancel";
+    assert!(modal_foreground(menu, Some("❯")).is_some());
+    let quoted = format!("{menu}\n────────────\n❯ \n────────────");
+    assert!(modal_foreground(&quoted, Some("❯")).is_none());
+    assert!(modal_foreground("enter to confirm · esc to cancel", Some("❯")).is_none());
 }

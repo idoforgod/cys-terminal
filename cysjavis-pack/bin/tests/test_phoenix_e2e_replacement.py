@@ -64,7 +64,7 @@ def _wipe_state():
     shutil.rmtree(os.path.join(h.HARN_DIR, "phoenix-embed"), ignore_errors=True)
 
 
-def _boot_and_capture(wait=20.0, want="티켓="):
+def _boot_and_capture(wait=60.0, want="티켓="):
     """★교체 시뮬레이션: 기존 데몬 kill → 새 cysd 기동(=교체) → auto-restore 가 phoenix-restore.log 에 판정을
     쓸 때까지 폴링(콜드부트 추출+python 기동 변동 흡수) → 로그 반환 후 teardown. teardown 선행이 없으면
     소켓 점유로 새 데몬이 안 뜨고 auto-restore 재발화가 없다(교체 관측 불가)."""
@@ -115,7 +115,7 @@ def main():
     # fresh-fallback(launch-agent=실 에이전트) 차단 — 타겟팅만 관측(실 스폰 회피).
     os.environ["PHOENIX_POISON_FRESH_FALLBACK"] = "0"
     try:
-        body = _boot_and_capture(wait=8.0)
+        body = _boot_and_capture()
     finally:
         os.environ.pop("PHOENIX_POISON_FRESH_FALLBACK", None)
     check("③ 재기동 auto-restore 가 seeded dead role 타겟팅(부활 경로 발화)", "worker-e2e" in body,

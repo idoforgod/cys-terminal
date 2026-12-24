@@ -60,6 +60,8 @@ else
 fi
 
 INPUT="$(cat)"
+# Embedded from scripts/absolute_rule_policy.rs. Never inherit the caller's pattern.
+export GUARD_ABSOLUTE_RULE_NAME='^absolute_rules[^/]*[.]md[. ]*(:.*)?$'
 
 # G22: 인터프리터 후보에 python·py 추가 — Windows에는 `python3` 명령이 없고 python/py만 있는
 # 경우가 흔하다. 후보 **순서 = 우선순위**이고 절대경로 후보(homebrew·/usr/bin)는 PATH 빈곤 환경
@@ -164,7 +166,12 @@ PROTECTED_NAMES = ("soul.md", "claude.md", "vibecoding_constitution.md",
 
 def protected(name):
     n = basename(name).lower()
-    return n in PROTECTED_NAMES or n.endswith("_directive.md")
+    path = _ledger_abs(name, _ledger_cwd)
+    return n in PROTECTED_NAMES or n.endswith("_directive.md") or any(
+        os.path.isfile(path) and os.path.isfile(doc) and os.path.samefile(path, doc)
+        for doc in os.environ.get("GUARD_RULE_LINKS", "").splitlines()) or any(
+        re.fullmatch(os.environ["GUARD_ABSOLUTE_RULE_NAME"], basename(p).lower())
+        for p in (name, path))
 
 # 잔여3(R3): STRICT Write/Edit 가 건드리면 안 되는 guard 인프라(디렉터리 전체)
 def guard_infra(fp):
@@ -947,6 +954,22 @@ def loose_deny(n, n_slash=""):
             return "헌법파일 쓰기/덮어쓰기 차단(soul·CLAUDE·*_DIRECTIVE) — 규칙 문서는 오너 지시로만 고친다"
     return None
 
+# ================= 스크립트 안의 바깥 일 (0.15.6 · CEO A5977 · A5978) =================
+SCRIPT_WORD = re.compile(r"\b(?:ba|z|da|k|s)?sh\b|\bsource\b|(?:^|[\s;&|(])\.\s|\.command\b|\bsftp\b|\bpublish\b|\btwine\b|\bgh\s.*\bcreate\b")
+
+def script_deny(command, cwd):
+    """What a script named on the command line sends outside, `ssh` with a remote command, `sftp` and publishing words: judged in Rust (src/script_gate.rs).
+    No answer (no cys, an old one, too late) = the script was not read: it runs, as before this rule."""
+    if not SCRIPT_WORD.search(command):
+        return None
+    import subprocess
+    try:
+        p = subprocess.run(["cys", "script-gate", "--cwd", cwd or os.getcwd()], input=command.encode("utf-8", "replace"),
+                           capture_output=True, timeout=5.0, env=dict(os.environ, CYS_NO_AUTOSTART="1"))
+        return p.stdout.decode("utf-8", "replace").strip() or None if p.returncode == 1 else None
+    except Exception:
+        return None
+
 # ================= 수리 장부 (RULINGS HP1 · ID1 · T4e) =================
 # ★0.15.0 「스스로 해결」: 수리 장부는 데몬이 `cys repair …` 동사로만 쓴다. 좌석이 파일 도구나 이 가드가 알아보는 셸 쓰기
 #   형태(리다이렉트 · tee/cp/dd/mv/install/ln/truncate/patch/편집기 · sed -i · rm/rmdir/chmod/chown)로 장부 아래를 쓰면
@@ -1420,6 +1443,8 @@ if tool == "Bash" and command:
         r = strict_deny(command)
         if r: out_deny("[STRICT] " + r)
     else:
+        r = script_deny(command, _ledger_cwd)
+        if r: out_deny(r)
         r = loose_deny(norm_loose(command), norm_loose_slash(command))
         if r:
             # P1-2 HMAC 서명 우회: master가 서명한 명령 접두는 LOOSE deny를 우회한다.
@@ -1438,6 +1463,8 @@ if tool == "Bash" and command:
                 sys.exit(0)  # 서명됨 → LOOSE deny 우회 허용
             out_deny("[LOOSE] " + r)
 
+if tool in WRITE_TOOLS and _nb and protected(_nb):
+    file_path = _nb
 if tool in WRITE_TOOLS and file_path:
     if protected(file_path):
         # ★오너 인가 루트(제품 기본 절차): 오너 직접명령('헌법에 넣어라'·'절대규칙에 기록')→
@@ -1470,7 +1497,9 @@ GUARD_ACTIVE=0; [ -e "$ACTIVE_FILE" ] && GUARD_ACTIVE=1
 GUARD_CONST_AUTH=0; GUARD_CONST_SCOPE=""
 CONST_TOKEN="$SCRIPT_DIR/CONSTITUTION_EDIT_AUTHORIZED"
 if [ "$GUARD_ACTIVE" != "1" ] && [ -f "$CONST_TOKEN" ] && [ ! -L "$CONST_TOKEN" ]; then
-  _cnow=$(date +%s); _cmt=$(stat -f %m "$CONST_TOKEN" 2>/dev/null || stat -c %Y "$CONST_TOKEN" 2>/dev/null || echo 0)
+  _cnow=$(date +%s); _cmt=$(stat -f %m "$CONST_TOKEN" 2>/dev/null)
+  case "$_cmt" in ""|*[!0-9]*) _cmt=$(stat -c %Y "$CONST_TOKEN" 2>/dev/null) ;; esac
+  case "$_cmt" in ""|*[!0-9]*) _cmt=0 ;; esac
   if [ $(( _cnow - _cmt )) -le 1800 ]; then
     GUARD_CONST_AUTH=1; GUARD_CONST_SCOPE="$(cat "$CONST_TOKEN" 2>/dev/null)"
   fi
@@ -1539,7 +1568,7 @@ EOF_LEDGER_CMD
 ledger_backstop() {
   # RULINGS IJ4 / IN6: the degraded backstop protects the ledger exactly as far as it protects the rule documents — with
   #   jq: a WRITING tool's path (a Read is never refused) and, AFTER the early return for a command that does not name the
-  #   ledger, the one-simple-reader form (IN6 / IT3); without jq every field is empty and nothing is protected (GAPS G22).
+  #   ledger, the one-simple-reader form (IN6 / IT3); without jq use the raw protected-name check below.
   local tool="$1" fp="$2" nb="$3" cmd="$4" sps sp p lp s c seg named="" first
   [ -n "$GUARD_LEDGER_ROOTS" ] || return 0
   sps="$(ledger_backstop_spellings)"
@@ -1580,16 +1609,125 @@ EOF_LEDGER_SPS
   return 0
 }
 
+# Use the same rule on the spelling and every link destination. Never evaluate
+# a command or a path from the request. A loop or unreadable link is not safe.
+absolute_rule_target() {
+  local p="${1//\\//}" dir next name depth=0
+  [ -n "$p" ] || return 1
+  case "$p" in /*|?:/*) ;; *) p="${2:-$PWD}/$p" ;; esac
+  while :; do
+    name="$(printf '%s' "${p##*/}" | LC_ALL=C tr 'A-Z' 'a-z')"
+    [[ "$name" =~ $GUARD_ABSOLUTE_RULE_NAME ]] && return 0
+    [ -L "$p" ] || return 1
+    depth=$((depth + 1))
+    [ "$depth" -le 40 ] || return 0
+    next="$(readlink "$p")" || return 0
+    dir="${p%/*}"
+    case "$next" in /*|?:/*) p=$next ;; *) p="$dir/$next" ;; esac
+  done
+}
+
+# A hard link has a different name and no readlink target. Compare identities
+# against the actual pack files, including the shared pack from a department.
+absolute_alias() {
+  local p="$1" cwd="$2" root doc name
+  [ -n "$p" ] || return 1
+  case "$p" in /*|?:/*) ;; *) p="${cwd:-$PWD}/$p" ;; esac
+  [ -f "$p" ] || return 1
+  for root in "$ROUND_DIR" "${ROUND_DIR%/*}/pack"; do
+    for doc in "$root"/directives/[Aa][Bb][Ss][Oo][Ll][Uu][Tt][Ee]_[Rr][Uu][Ll][Ee][Ss]*.[Mm][Dd]; do
+      [ -f "$doc" ] && [ "$p" -ef "$doc" ] || continue
+      name="$(printf '%s' "${p##*/}" | LC_ALL=C tr 'A-Z' 'a-z')"
+      [[ "$name" =~ $GUARD_ABSOLUTE_RULE_NAME ]] || return 0
+    done
+  done
+  return 1
+}
+
+absolute_shell_targets() {
+  local cmd="$1" cwd="$2" mode="$3" token line
+  local -a words
+  if [[ "$cmd" == *'>'* || "$cmd" =~ (^|[[:space:];|])(tee|cp|mv|dd|install|ln|truncate|patch|sed)([[:space:]]|$) ]]; then
+    line="${cmd//>/ }"
+    line="${line//\"/}"
+    line="${line//\'/}"
+    line="${line//$'\n'/ }"
+    read -r -a words <<< "$line"
+    for token in "${words[@]}"; do
+      absolute_alias "$token" "$cwd" && emit_deny "Protected rule file"
+      if [ "$mode" = backstop ]; then
+        absolute_rule_target "$token" "$cwd" && emit_deny "Protected rule file"
+      fi
+    done
+  fi
+}
+
+# Without either JSON reader, never infer consent. Only protected names are
+# blocked. An opaque hard-link name cannot be identified from raw text alone.
+guard_raw_names() {
+  local slash=/ raw="$INPUT" low hex ch key reader token
+  local escape='\\u00([0-7][0-9a-fA-F])'
+  # Decode only the fixed-width ASCII escapes used to spell protected paths.
+  # No payload bytes are evaluated as shell syntax.
+  while [[ "$raw" =~ $escape ]]; do
+    key="${BASH_REMATCH[0]}"; hex="${BASH_REMATCH[1]}"
+    printf -v ch '%b' "\\x$hex"
+    raw="${raw//"$key"/$ch}"
+  done
+  shopt -s nocasematch
+  low="${raw//\\//}"
+  while [[ "$low" == *'//'* ]]; do low="${low//\/\//$slash}"; done
+  while [[ "$low" == *'/./'* ]]; do low="${low//\/\.\//$slash}"; done
+  local write='"tool_name"[[:space:]]*:[[:space:]]*"(write|edit|multiedit|notebookedit)"'
+  local readonly='"tool_name"[[:space:]]*:[[:space:]]*"read"'
+  local bash='"tool_name"[[:space:]]*:[[:space:]]*"bash"'
+  if ! [[ "$low" =~ $write ]]; then
+    if [[ "$low" =~ $bash ]]; then
+      reader='"command"[[:space:]]*:[[:space:]]*"([^"\\]*)"[[:space:]]*[,}]'
+      if [[ "$raw" =~ $reader ]]; then
+        token="${BASH_REMATCH[1]}"
+        ledger_backstop_one_reader "$token" && return 0
+      fi
+    elif [[ "$low" =~ $readonly ]]; then
+      return 0
+    fi
+  fi
+  local names='(soul[.]md|claude[.]md|_directive[.]md|absolute_rules|vibecoding_constitution[.]md|vibecoding_enforcement[.]md|route_contract[.]md|constitution_edit_authorized|owner-tokens/)'
+  if [[ "$low" =~ $names ]]; then emit_deny "Protected rules or approval records require verification"; fi
+  if [[ "$low" == *local/repairs/* ]]; then
+    # Only a write wholly inside one staging directory is exempt.
+    local clean="$low" stage='local/repairs/r-[0-9]+/staging/'
+    while [[ "$clean" =~ $stage ]]; do
+      key="${BASH_REMATCH[0]}"
+      clean="${clean//"$key"/staging/}"
+    done
+    if [[ "$clean" == *local/repairs/* || "$clean" == *staging/*'/../'* || "$clean" == *'staging/..'* ]]; then
+      emit_deny "Protected rules or approval records require verification"
+    fi
+  fi
+}
+
 run_loose_backstop() {
   printf '%s\n' "AUTOPILOT GUARD: python3 미가용 → bash 백스톱(LOOSE degraded) 모드" >&2
+  if ! command -v jq >/dev/null 2>&1; then
+    guard_raw_names
+    exit 0
+  fi
   local cmd fp low tool nb
   cmd="$(printf '%s' "$INPUT" | jq -r '.tool_input.command // ""' 2>/dev/null)"
   fp="$(printf '%s' "$INPUT" | jq -r '.tool_input.file_path // ""' 2>/dev/null)"
-  # ★RULINGS IJ4: the ledger rule reads the tool's name and the notebook path the same way (jq) — without jq every field
-  #   is empty and the backstop protects nothing, the rule documents included (GAPS G22)
   tool="$(printf '%s' "$INPUT" | jq -r '.tool_name // ""' 2>/dev/null)"
   nb="$(printf '%s' "$INPUT" | jq -r '.tool_input.notebook_path // ""' 2>/dev/null)"
   ledger_backstop "$tool" "$fp" "$nb" "$cmd"
+  local cwd token
+  cwd="$(printf '%s' "$INPUT" | jq -r '.cwd // ""' 2>/dev/null)"
+  case "$tool" in
+    Write|Edit|MultiEdit|NotebookEdit)
+      for token in "$fp" "$nb"; do
+        { absolute_rule_target "$token" "$cwd" || absolute_alias "$token" "$cwd"; } && emit_deny "Protected rule file"
+      done ;;
+    Bash) absolute_shell_targets "$cmd" "$cwd" backstop ;;
+  esac
   low="$(printf '%s' "$cmd" | tr 'A-Z' 'a-z' | tr -s ' \t' ' ')"
   case "$low" in
     *"git push"*|*"git remote set-url"*|*"git remote remove"*|*"gh release create"*|*"gh pr create"*|*"scp "*)
@@ -1624,6 +1762,32 @@ fi
 #   라이브러리만 import 하고 PYTHON* 변수에 기대지 않는다. 고장 방식(RULINGS FO2): 플래그를 더하는 것 말고는
 #   바꾸지 않는다 — 네 플래그는 이 판정기가 돌 수 있는 모든 Python 3 가 받고(`-I` 는 3.4+), 시작하지 못하는
 #   인터프리터는 종전처럼 아래 '파서 크래시' 갈래(STRICT deny · LOOSE 백스톱)로 간다.
+# The parser already has the decoded paths. Supply the same protected files
+# for identity comparison if jq cannot pre-check aliases.
+GUARD_RULE_LINKS=""
+if ! command -v jq >/dev/null 2>&1; then
+  for _aroot in "$ROUND_DIR" "${ROUND_DIR%/*}/pack"; do
+    for _adoc in "$_aroot"/directives/[Aa][Bb][Ss][Oo][Ll][Uu][Tt][Ee]_[Rr][Uu][Ll][Ee][Ss]*.[Mm][Dd]; do
+      [ ! -f "$_adoc" ] || GUARD_RULE_LINKS+="$_adoc"$'\n'
+    done
+  done
+fi
+export GUARD_RULE_LINKS
+# Only named writes need a hard-link check. Read tools keep their existing route.
+if [[ "$INPUT" == *file_path* || "$INPUT" == *notebook_path* || "$INPUT" == *command* ]] && command -v jq >/dev/null 2>&1; then
+  case "$(printf '%s' "$INPUT" | jq -r '.tool_name // ""')" in
+    Bash)
+      _acmd="$(printf '%s' "$INPUT" | jq -r '.tool_input.command // ""')"
+      _acwd="$(printf '%s' "$INPUT" | jq -r '.cwd // ""')"
+      absolute_shell_targets "$_acmd" "$_acwd" parser ;;
+    Write|Edit|MultiEdit|NotebookEdit)
+      _acwd="$(printf '%s' "$INPUT" | jq -r '.cwd // ""')"
+      for _akey in file_path notebook_path; do
+        _apath="$(printf '%s' "$INPUT" | jq -r --arg k "$_akey" '.tool_input[$k] // ""')"
+        absolute_alias "$_apath" "$_acwd" && emit_deny "Protected rule file"
+      done ;;
+  esac
+fi
 GUARD_PYFILE="$(mktemp "${TMPDIR:-/tmp}/.guard_pysrc.XXXXXX" 2>/dev/null || printf '%s' '')"
 if [ -n "$GUARD_PYFILE" ] && printf '%s' "$PYSRC" > "$GUARD_PYFILE" 2>/dev/null; then
   PYOUT="$(printf '%s' "$INPUT" | GUARD_PAUSED="$GUARD_PAUSED" GUARD_ACTIVE="$GUARD_ACTIVE" GUARD_CONST_AUTH="$GUARD_CONST_AUTH" GUARD_CONST_SCOPE="$GUARD_CONST_SCOPE" GUARD_PREFLIGHT="$PREFLIGHT" GUARD_LEDGER_ROOTS="$GUARD_LEDGER_ROOTS" "$PYBIN" -I -S -B -X utf8 "$(cys_native_path "$GUARD_PYFILE")" 2>/tmp/.guard_py_err.$$)"

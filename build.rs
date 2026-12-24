@@ -36,16 +36,22 @@ fn main() {
     // ★W1 identity(3중 대조 field 1): 빌드 식별자 = git HEAD 짧은 SHA. 같은 빌드의 cys·cysd 는 동일 SHA →
     // 폴백 cys 가 데몬과 같은 빌드인지 교차대조하는 anti-shadowing 근거(embedded pack hash·protocol version 과 함께).
     // build.rs 는 이미 git 에 하드 의존(위 ls-files)하므로 추가 의존 없음. 실패 시 "unknown"(대조에서 불일치로 안전측).
-    println!("cargo:rerun-if-changed=.git/HEAD");
-    let build_id = Command::new("git")
-        .args(["rev-parse", "--short=12", "HEAD"])
-        .current_dir(&manifest_dir)
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "unknown".to_string());
+    // 지켜볼 자리는 git 에게 묻는다: 연결된 작업 폴더의 `.git` 은 파일이고, 같은 가지의 새 커밋은 HEAD 를 건드리지 않는다.
+    // 묶인(packed) 가지의 새 커밋은 HEAD 도 packed-refs 도 건드리지 않고 logs/HEAD 에만 남는다. 없는 파일을 지켜보면
+    // 매번 다시 빌드하므로 있는 것만 지켜본다.
+    let git = |args: &[&str]| {
+        let o = Command::new("git").args(args).current_dir(&manifest_dir).output().ok()?;
+        let said = String::from_utf8_lossy(&o.stdout).trim().to_string();
+        (o.status.success() && !said.is_empty()).then_some(said)
+    };
+    let branch = git(&["symbolic-ref", "-q", "HEAD"]);
+    for name in ["HEAD", "logs/HEAD", "packed-refs"].into_iter().chain(branch.as_deref()) {
+        let at = git(&["rev-parse", "--git-path", name]);
+        if let Some(at) = at.filter(|p| Path::new(&manifest_dir).join(p).exists()) {
+            println!("cargo:rerun-if-changed={at}");
+        }
+    }
+    let build_id = git(&["rev-parse", "--short=12", "HEAD"]).unwrap_or_else(|| "unknown".to_string());
     println!("cargo:rustc-env=CYS_BUILD_ID={build_id}");
 
     // 추적 파일 → cysjavis-pack/ 접두 제거한 rel. 제외규칙(기존 walk와 동형): 경로 컴포넌트가

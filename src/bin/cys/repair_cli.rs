@@ -836,6 +836,14 @@ fn status_notice_lines(out: &mut dyn Write, v: &Value) -> std::io::Result<()> {
     }
 }
 
+/// A5795: the next steps after a re-applied copy is merged, per OS form.
+fn merged_next_line(id: &str, windows: bool) -> String {
+    if windows {
+        return format!("합친 뒤: cys repair record {id} → 검증·감사 서명 → cys repair commit {id}(일반) — {}", cys::repair::platform::WINDOWS_REPAIR_TRUTH_KO);
+    }
+    format!("합친 뒤: cys repair record {id} → 검증·감사 서명 → cys repair submit {id}(기동 필수·보호장치 — 주인 최종 승인) 또는 cys repair commit {id}(일반)")
+}
+
 fn t6_print(cmd: &RepairCmd, out: &mut dyn Write, v: &Value) -> i32 {
     let r = match cmd {
         RepairCmd::Sweep { json: true, .. } => writeln!(out, "{v}"),
@@ -872,10 +880,7 @@ fn t6_print(cmd: &RepairCmd, out: &mut dyn Write, v: &Value) -> i32 {
                 });
             }
             r.and_then(|_| {
-                writeln!(
-                    out,
-                    "합친 뒤: cys repair record {id} → 검증·감사 서명 → cys repair submit {id}(기동 필수·보호장치 — 주인 최종 승인) 또는 cys repair commit {id}(일반)"
-                )
+                writeln!(out, "{}", merged_next_line(&id, cfg!(windows)))
             })
         }
         RepairCmd::Sweep { .. } => {
@@ -1299,6 +1304,14 @@ mod auth_helper {
         (16..=64).contains(&nonce.len()) && nonce.chars().all(|c| c.is_ascii_hexdigit())
     }
 
+    /// A5795: what the helper says where this release has no approval, per OS form.
+    pub(crate) fn pending_line(windows: bool) -> String {
+        if windows {
+            return format!("auth-helper: {}", cys::repair::platform::WINDOWS_REPAIR_TRUTH_KO);
+        }
+        "auth-helper: 이 운영체제에서는 이 릴리스에서 최종 승인을 받지 않습니다(대기)".to_string()
+    }
+
     /// RULINGS JW1 (HL3 (ii)) — the helper's answer on its standard output: ONE success record bound
     /// to the request (its id and its one-time nonce), printed ONLY when the system's approval call
     /// returned success (`code` 0); nothing otherwise. A record that cannot be written is no
@@ -1331,7 +1344,7 @@ mod auth_helper {
             }
         };
         if !cfg!(target_os = "macos") {
-            let _ = writeln!(err, "auth-helper: 이 운영체제에서는 1차 출시에서 최종 승인을 받지 않습니다(대기)");
+            let _ = writeln!(err, "{}", pending_line(cfg!(windows)));
             return cys::repair::types::EXIT_REPAIR_PLATFORM_PENDING;
         }
         answer(evaluate(reason), request, nonce, out)
@@ -1583,7 +1596,8 @@ mod tests {
 
     /// The clap names are the 23 contract names; the 18 daemon-backed ones (`-`→`_`) plus the two
     /// `ask` modes and `grant status` (RULINGS CI6 (b)) are daemon sub-verbs and the remaining daemon
-    /// sub-verbs are the app-only three; every name has a class in `VERB_CLASSES` (J1).
+    /// sub-verbs are the app-only four (row 9b adds `revert_bound`, classed by the daemon alone);
+    /// every CLI name has a class in `VERB_CLASSES` (J1).
     #[test]
     fn verb_names_are_contract() {
         let root = <super::super::Cli as clap::CommandFactory>::command();
@@ -1611,7 +1625,7 @@ mod tests {
         }
 
         let subverbs = daemon_subverbs();
-        assert_eq!(subverbs.len(), 26, "daemon REPAIR_SUBVERBS: {subverbs:?}");
+        assert_eq!(subverbs.len(), 29, "daemon REPAIR_SUBVERBS: {subverbs:?}");
         let mut backed: Vec<String> = CLI_NAMES
             .iter()
             .filter(|n| !LOCAL.contains(n))
@@ -1621,6 +1635,8 @@ mod tests {
         backed.push("grant_ask".to_string());
         backed.push("owner_token_ask".to_string());
         backed.push("grant_status".to_string());
+        backed.push("rules_approve".to_string()); // `cys rules approve`
+        backed.push("rules_off".to_string()); // `cys rules off` below an agent
         for b in &backed {
             assert!(
                 subverbs.contains(b),
@@ -1635,7 +1651,7 @@ mod tests {
         app_only.sort_unstable();
         assert_eq!(
             app_only,
-            vec!["approval_list", "approval_reject", "approval_start"]
+            vec!["approval_list", "approval_reject", "approval_start", "revert_bound"]
         );
 
         for n in CLI_NAMES {
@@ -2911,4 +2927,47 @@ mod tests {
         assert_eq!(String::from_utf8(out).unwrap(), "R-3: 제출 rq-00ff — 받았습니다\n");
     }
 
+    // ───────────────────────────── A5795 — what a Windows user reads ─────────────────────────────
+
+    /// The same list as `cys::repair::platform`'s own tests (a library's test items are not visible here).
+    fn a5795_assert_says_the_facts(site: &str, text: &str) {
+        for f in ["일반 수리는 그대로 됩니다", "준비하고 검토까지 할 수 있지만", "최종 승인은 아직 윈도우에서 받을 수 없습니다", "잃는 것은 없습니다", "cys pack-heal"] {
+            assert!(text.contains(f), "a5795 {site}: missing {f} - text: {text}");
+        }
+        for l in ["P12", "M10", "1차 출시"] {
+            assert!(!text.contains(l), "a5795 {site}: internal label {l} - text: {text}");
+        }
+    }
+
+    #[test]
+    fn a5795_b2_merged_next_line_mac_bytes() {
+        assert_eq!(
+            merged_next_line("R-3", false),
+            "합친 뒤: cys repair record R-3 → 검증·감사 서명 → cys repair submit R-3(기동 필수·보호장치 — 주인 최종 승인) 또는 cys repair commit R-3(일반)"
+        );
+        // `reapply` ends with the host's form
+        let mut out = Vec::new();
+        t6_print(&parse(&["reapply", "R-1"]).unwrap(), &mut out, &serde_json::json!({"repair": "R-3"}));
+        let said = String::from_utf8(out).unwrap();
+        assert!(said.ends_with(&format!("{}\n", merged_next_line("R-3", cfg!(windows)))), "{said}");
+    }
+
+    #[test]
+    fn a5795_b2_merged_next_line_windows() {
+        let t = merged_next_line("R-3", true);
+        a5795_assert_says_the_facts("B2", &t);
+        assert!(t.contains("cys repair record R-3") && t.contains("cys repair commit R-3(일반)"), "{t}");
+        assert!(!t.contains("cys repair submit"), "submit is refused on Windows: {t}");
+    }
+
+    #[test]
+    fn a5795_b7_auth_helper_line() {
+        let t = auth_helper::pending_line(true);
+        a5795_assert_says_the_facts("B7 auth-helper", &t);
+        assert!(t.starts_with("auth-helper: "), "{t}");
+        assert_eq!(
+            auth_helper::pending_line(false),
+            "auth-helper: 이 운영체제에서는 이 릴리스에서 최종 승인을 받지 않습니다(대기)"
+        );
+    }
 }

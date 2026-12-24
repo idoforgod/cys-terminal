@@ -18,6 +18,9 @@ Unicode true
 ; ★ 2026-08-29: 이게 없어서 MUI 가 생성하는 .onUserAbort 와의 중복 정의를
 ; 로컬에서 못 잡았고 CI(run 33246693830)까지 갔다. 그 공백을 여기서 메운다.
 !include MUI2.nsh
+; A4578 A5 P5: the hook's PREUNINSTALL asks $UpdateMode with LogicLib, as the template does (installer.nsi:74; LogicLib is its include too).
+; Merge 0.15.6: Var UpdateMode is declared once, below with the template symbols (row 6); FileFunc is row 6's ${GetOptions}.
+!include LogicLib.nsh
 !include FileFunc.nsh
 
 ; ── hook include — MUST stay ahead of the template defines below (template parity) ──

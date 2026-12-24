@@ -132,9 +132,10 @@ echo "cys $*" >> "@CALLS@"
 exit 0
 '''
 # 목 cysd: 스폰 사실을 남기고 소켓 파일을 만든다(STUB_CYSD_MODE=dead 면 소켓 없이 즉시 종료 = 스폰 뒤 대기 실패 재현).
+#   A4578 A5 P2 C5: dead 모드의 종료 코드 = STUB_CYSD_RC(기본 0 = 종전) · STUB_CYSD_SAY 가 있으면 그 줄을 stderr(= cysd.log)에 먼저 쓴다.
 CYSD_STUB = r'''#!/bin/sh
 echo "cysd spawn $CYS_SOCKET" >> "@CALLS@"
-[ "${STUB_CYSD_MODE:-up}" = dead ] && exit 0
+[ "${STUB_CYSD_MODE:-up}" = dead ] && { [ -z "${STUB_CYSD_SAY:-}" ] || echo "$STUB_CYSD_SAY" >&2; exit "${STUB_CYSD_RC:-0}"; }
 mkdir -p "$(dirname "$CYS_SOCKET")"
 touch "$CYS_SOCKET"
 exit 0
@@ -183,6 +184,9 @@ class Sandbox(object):
             env.pop(k, None)
         env.update({"HOME": self.home, "CYS_DEPTS_JSON": self.reg, "CYS_DEPT_NO_MASTER": "1",
                     "PATH": bindir + os.pathsep + env.get("PATH", "")})
+        # A4578 A5 P2 (P2 ruling Q3): the flows here keep the old 12 s budget as an explicit knob, so their ping counts keep
+        #   their meaning; the default B(N) (180 s and up) is tested in test_a4578_a5_cys_dept.py. A test pops it for the default.
+        env["CYS_DEPT_READY_SECS"] = "12"
         env.update(env_extra)
         self.env = env
 
@@ -264,14 +268,17 @@ def bash_eval(script, env_extra=None, unset=()):
 class DeptReadySecs(unittest.TestCase):
     # (환경변수 값 — None=미설정, 기대 초). 앞 11행은 GP 티켓이 지정한 핀이다 — 0.14.43 성찰(R1F-PK · S4 m2)에서 상한이 600 → 180 으로 내려가 그중 '600 → 600' 행만
     #   '180 → 180' 으로 바뀌었다(범위 밖은 종전처럼 12 로 읽는다 — 상한으로 접지 않는다). 종전 유효 값(600·599·300 …)은 아래에서 12 로 못박는다.
-    CASES = [(None, "12"), ("12", "12"), ("60", "60"), ("180", "180"), ("181", "12"), ("11", "12"), ("0", "12"),
-             ("-5", "12"), ("abc", "12"), ("30.5", "12"), ("", "12"),
-             # m2 — 상한 경계(179·180·181)와 종전 유효였던 값(600·599·300·182 …): 이제 상한 초과 → 12
-             ("179", "179"), ("182", "12"), ("300", "12"), ("599", "12"), ("600", "12"), ("601", "12"),
+    # A4578 A5 P2 (addendum 1 3.4, repair A70): valid = an integer 12..86400 (leading zeros decimal); anything else reads as
+    #   the default B(N) = min(180 x max(1, N), 900) - 180 here, where no registry is given (the named fallback). Every row
+    #   of the old table stays with its new value; the 180 cap rows (181, 182, 300, 599, 600, 601, 0181, 0601, 00600) are
+    #   now valid values, the old 12 default reads 180.
+    CASES = [(None, "180"), ("12", "12"), ("60", "60"), ("180", "180"), ("181", "181"), ("11", "180"), ("0", "180"),
+             ("-5", "180"), ("abc", "180"), ("30.5", "180"), ("", "180"),
+             ("179", "179"), ("182", "182"), ("300", "300"), ("599", "599"), ("600", "600"), ("601", "601"),
              # 경계·형식 — 선행 0 은 10진(08·09 가 8진 오류로 죽지 않는다) · 공백/부호/지수/긴 숫자는 무효
-             ("13", "13"), ("012", "12"), ("08", "12"), ("09", "12"), ("060", "60"), ("00180", "180"), ("0181", "12"),
-             ("0601", "12"), ("00600", "12"), ("99999999999999999999", "12"), (" 60", "12"), ("60 ", "12"), ("1e2", "12"),
-             ("+60", "12"), ("6 0", "12")]
+             ("13", "13"), ("012", "12"), ("08", "180"), ("09", "180"), ("060", "60"), ("00180", "180"), ("0181", "181"),
+             ("0601", "601"), ("00600", "600"), ("99999999999999999999", "180"), (" 60", "180"), ("60 ", "180"), ("1e2", "180"),
+             ("+60", "180"), ("6 0", "180"), ("86400", "86400"), ("86401", "180")]
 
     @classmethod
     def setUpClass(cls):
@@ -314,17 +321,18 @@ class ReadyBudget(unittest.TestCase):
         self.assertIsNotNone(m, "출력 형식: %r" % out)
         return int(m.group(1)), int(m.group(2))
 
-    def test_ready_wait_default_is_120_like_ready(self):
-        self.assertEqual(self.count("ready_wait sock"), (1, 120), "기본에서 ready_wait 는 ready 와 같은 120회여야 한다(기본 무변경)")
+    def test_ready_wait_default_is_bn_and_ready_stays_120(self):
+        # A4578 A5 P2: the default is B(N) (180 s here, no registry) = 1800 tries; the check before the spawn stays 120.
+        self.assertEqual(self.count("ready_wait sock"), (1, 1800), "기본에서 ready_wait 는 B(N) = 180초 = 1800회여야 한다")
         self.assertEqual(self.count("ready sock"), (1, 120))
 
     def test_ready_wait_follows_knob(self):
-        for secs, want in (("12", 120), ("13", 130), ("60", 600), ("180", 1800)):
+        for secs, want in (("12", 120), ("13", 130), ("60", 600), ("180", 1800), ("181", 1810), ("600", 6000), ("601", 6010)):
             with self.subTest(CYS_DEPT_READY_SECS=secs):
                 self.assertEqual(self.count("ready_wait sock", secs), (1, want))
-        for bad in ("11", "181", "600", "601", "abc", "", "30.5", "-5"):   # 무효 값(상한 180 초과 포함)은 12 로 → 120회
+        for bad in ("11", "abc", "", "30.5", "-5"):   # 무효 값은 기본 B(N)(여기 180초) → 1800회 (A4578 A5 P2: 181·600·601 은 이제 유효)
             with self.subTest(CYS_DEPT_READY_SECS=bad):
-                self.assertEqual(self.count("ready_wait sock", bad), (1, 120))
+                self.assertEqual(self.count("ready_wait sock", bad), (1, 1800))
 
     def test_ready_precheck_is_env_independent(self):
         for secs in (None, "13", "60", "180", "600", "abc"):
@@ -336,7 +344,8 @@ class ReadyBudget(unittest.TestCase):
             with self.subTest(k=k):
                 self.assertEqual(self.count("ready_wait sock", "13", ok_at=k), (0, k))
         self.assertEqual(self.count("ready_wait sock", "13", ok_at=131), (1, 130), "예산(130) 밖의 성공은 닿지 못한다")
-        self.assertEqual(self.count("ready_wait sock", None, ok_at=121), (1, 120), "기본 예산(120) 밖의 성공은 닿지 못한다")
+        self.assertEqual(self.count("ready_wait sock", None, ok_at=121), (0, 121), "기본 B(N)(1800회)는 121번째 성공에 닿는다")
+        self.assertEqual(self.count("ready_wait sock", None, ok_at=1801), (1, 1800), "기본 예산(1800) 밖의 성공은 닿지 못한다")
         for k in (1, 7, 120):
             with self.subTest(ready_k=k):
                 self.assertEqual(self.count("ready sock", "60", ok_at=k), (0, k))
@@ -379,11 +388,16 @@ class ReadyWallClock(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn(count, (179, 180), "노브 180·1초/핑: 기한(180초)에서 끊겨야 한다(횟수 상한은 1800)")
 
-    def test_knobs_13_to_28_are_never_shorter_than_the_default(self):
+    def test_knobs_13_to_28_are_never_shorter_than_knob_12(self):
         # 윈도우 11 러너 모양(4번째 핑마다 +1초): 첫 120회가 이미 30초 — 기한(13~28초)은 121번째 시점에 지나 있다. 시계를 처음부터 봤다면(순수 기한판) 노브 13~28 은 13~28초(약 52~112회)에서 끝나
         #   기본(120회)보다 **짧아진다**(비단조 — "느려서 올렸는데 더 빨리 포기"). 첫 120회는 시계를 보지 않으므로 어느 값도 기본보다 짧지 않다.
-        base = self.run_wait(None, every=4, step=1)
-        self.assertEqual(base[:2], (1, 120), "노브 미설정 = 기본 120회")
+        # A4578 A5 P2: the floor is knob 12 (the old default, the smallest valid value); the default is now B(N) = 180 s here,
+        #   cut by the clock (4 tries a second: about 720 tries, +-1 s).
+        base = self.run_wait("12", every=4, step=1)
+        self.assertEqual(base[:2], (1, 120), "노브 12 = 120회")
+        rc, count, _el = self.run_wait(None, every=4, step=1)
+        self.assertEqual(rc, 1)
+        self.assertTrue(716 <= count <= 720, "노브 미설정 = 기본 B(N) 180초에서 시계로 끊긴다: %d" % count)
         for knob in range(13, 29):
             with self.subTest(CYS_DEPT_READY_SECS=knob):
                 rc, count, _el = self.run_wait(str(knob), every=4, step=1)
@@ -406,11 +420,13 @@ class ReadyWallClock(unittest.TestCase):
             with self.subTest(CYS_DEPT_READY_SECS=knob):
                 self.assertEqual(self.run_wait(knob, every=5000, step=1)[:2], (1, want))
 
-    def test_default_path_never_reads_the_clock(self):
-        # 노브 미설정·12 이하·무효: 반복이 120회를 넘지 않아 시계 판정이 아예 없다 — 시계가 폭주(핑마다 1000초)해도 120회를 다 채운다(기본 경로 = 종전과 같은 횟수).
-        for knob in (None, "12", "11", "abc", "181", "", "600"):
+    def test_the_first_120_tries_never_read_the_clock(self):
+        # 시계가 폭주(핑마다 1000초)해도 첫 120회는 시계를 보지 않는다: 노브 12 는 120회를 다 채우고 끝, 그 밖의 값(기본 B(N) 포함 —
+        #   A4578 A5 P2: 미설정·무효 = 180초, 181·600 = 유효)은 121번째 첫 판정에서 끊긴다.
+        self.assertEqual(self.run_wait("12", every=1, step=1000)[:2], (1, 120))
+        for knob in (None, "11", "abc", "181", "", "600"):
             with self.subTest(CYS_DEPT_READY_SECS=knob):
-                self.assertEqual(self.run_wait(knob, every=1, step=1000)[:2], (1, 120))
+                self.assertEqual(self.run_wait(knob, every=1, step=1000)[:2], (1, 121))
         # 사전 검사 `ready` 는 노브·시계와 무관한 120회 고정이다.
         for knob in (None, "60", "180"):
             with self.subTest(precheck=knob):
@@ -447,8 +463,9 @@ class ReadyKnobWarn(unittest.TestCase):
         env = {} if knob is None else {"CYS_DEPT_READY_SECS": knob}
         return bash_eval(script, env)
 
-    WARN = ["300", "abc", "181", "0", "11", "-5", "30.5", " 60", "60 ", "1e2", "0x20", "+60", "99999999999999999999", "0181", "600"]
-    QUIET = [None, "", "12", "13", "60", "179", "180", "012", "060", "00012", "00180"]
+    # A4578 A5 P2: 300, 181, 0181 and 600 are valid now (12..86400) and moved from WARN to QUIET; 86401 is the new over-range row.
+    WARN = ["abc", "0", "11", "-5", "30.5", " 60", "60 ", "1e2", "0x20", "+60", "99999999999999999999", "86401"]
+    QUIET = [None, "", "12", "13", "60", "179", "180", "012", "060", "00012", "00180", "300", "181", "0181", "600", "86400"]
 
     def test_invalid_nonempty_value_warns_exactly_once_on_stderr(self):
         for val in self.WARN:
@@ -458,7 +475,7 @@ class ReadyKnobWarn(unittest.TestCase):
                 lines = err.splitlines()
                 self.assertEqual(len(lines), 1, "경고는 정확히 1줄이어야 한다: %r" % err)
                 self.assertTrue(lines[0].startswith("[cys-dept] WARN: CYS_DEPT_READY_SECS='%s' " % val), lines[0])
-                self.assertIn("12", lines[0])
+                self.assertIn("기본 대기 예산 180초", lines[0])   # A4578 A5 P2: an invalid value reads as the default B(N) (180 s here)
 
     def test_unset_empty_and_valid_values_are_silent(self):
         for val in self.QUIET:
@@ -466,7 +483,7 @@ class ReadyKnobWarn(unittest.TestCase):
                 self.assertEqual(self.warn(val), (0, "done\n", ""), "기본 경로·유효 값에서 경고가 났다")
 
     def test_warns_once_per_process_even_if_called_again(self):
-        rc, out, err = self.warn("300", calls=3)
+        rc, out, err = self.warn("abc", calls=3)   # A4578 A5 P2: 300 is valid now
         self.assertEqual(len(err.splitlines()), 1, "같은 프로세스에서 경고가 되풀이됐다: %r" % err)
 
     def test_value_is_folded_to_one_short_line(self):
@@ -482,18 +499,21 @@ class ReadyKnobWarn(unittest.TestCase):
         # 경고를 순수 해석 함수 안에 넣으면(여러 번 불린다) 한 실행에서 되풀이되고, ready_wait 안에 넣으면 기존 횟수 핀의 `err == ""` 가 깨진다 — 둘 다 여기서 못박는다.
         src = _read(DEPT)
         fns = "".join(func_text(src, n) for n in ("ready", "ready_wait", "dept_ready_secs"))
-        rc, out, err = bash_eval("set -u\n" + fns + "sleep(){ :; }\ncys_probe(){ return 1; }\nCYS=cys_probe\ndept_ready_secs; ready_wait sock; echo rc=$?\n", {"CYS_DEPT_READY_SECS": "300"})
-        self.assertEqual((rc, out, err), (0, "12\nrc=1\n", ""))
+        rc, out, err = bash_eval("set -u\n" + fns + "sleep(){ :; }\ncys_probe(){ return 1; }\nCYS=cys_probe\ndept_ready_secs; ready_wait sock; echo rc=$?\n", {"CYS_DEPT_READY_SECS": "abc"})
+        self.assertEqual((rc, out, err), (0, "180\nrc=1\n", ""))   # A4578 A5 P2: an invalid knob (300 is valid now) reads as B(N) = 180
 
 
 class KnobWarnFlow(unittest.TestCase):
     """A(R2F-PK): 호출 지점 세 곳(launch·allocate·create)이 스폰 뒤 대기 직전에 경고를 낸다 — 실흐름에서 무효 노브는 정확히 1줄(stderr · stdout 오염 없음 · 흐름 무변경), 기본·유효 값은 0줄,
     스폰이 없는 재사용 갈래(사전 검사가 이미 켜진 데몬을 찾음)에서는 기다리지 않으므로 경고도 없다."""
 
-    WARN_RE = re.compile(r"^\[cys-dept\] WARN: CYS_DEPT_READY_SECS='300' ")
+    # A4578 A5 P2: the invalid example is 86401 (300 is valid now); knob None = unset (the sandbox's explicit 12 is popped).
+    WARN_RE = re.compile(r"^\[cys-dept\] WARN: CYS_DEPT_READY_SECS='86401' ")
 
     def flow(self, args, knob, **kw):
         sb = Sandbox(STUB_PING_OK_FROM=kw.pop("ok_from", UP_AT_PING), **({"CYS_DEPT_READY_SECS": knob} if knob is not None else {}))
+        if knob is None:
+            sb.env.pop("CYS_DEPT_READY_SECS", None)
         self.addCleanup(sb.cleanup)
         if args[0] == "create":
             sb.seed_catalog("k1", "m1")
@@ -506,7 +526,7 @@ class KnobWarnFlow(unittest.TestCase):
     def test_invalid_knob_warns_once_in_each_waiting_verb(self):
         for args in (("allocate",), ("create", "k1"), ("launch", "a")):
             with self.subTest(args[0]):
-                sb, (rc, out, err) = self.flow(args, "300")
+                sb, (rc, out, err) = self.flow(args, "86401")
                 self.assertEqual(rc, 0, out + err[-800:])
                 w = self.warns(err)
                 self.assertEqual(len(w), 1, "무효 노브 경고가 정확히 1줄이어야 한다:\n" + err[-1200:])
@@ -523,21 +543,21 @@ class KnobWarnFlow(unittest.TestCase):
                 self.assertEqual(self.warns(err), [], "기본·유효 노브에서 경고가 났다")
 
     def test_no_wait_means_no_warning(self):
-        sb, (rc, out, err) = self.flow(("allocate",), "300", ok_from="2")   # 사전 검사가 이미 켜진 데몬을 찾는다 → 스폰도 대기도 없다
+        sb, (rc, out, err) = self.flow(("allocate",), "86401", ok_from="2")   # 사전 검사가 이미 켜진 데몬을 찾는다 → 스폰도 대기도 없다
         self.assertEqual(rc, 0, err[-800:])
         self.assertEqual(self.warns(err), [], "기다리지 않았는데 노브 경고가 났다(경고는 스폰 뒤 대기 직전의 것이다)")
 
-    def test_invalid_knob_failure_flow_keeps_budget_12_and_warns_before_the_failure_line(self):
-        sb = Sandbox(STUB_CYSD_MODE="dead", CYS_DEPT_READY_SECS="300")
+    def test_invalid_knob_failure_flow_uses_the_default_budget_and_warns_before_the_failure_line(self):
+        sb = Sandbox(STUB_CYSD_MODE="dead", CYS_DEPT_READY_SECS="86401")
         self.addCleanup(sb.cleanup)
-        rc, out, err = sb.run("allocate")
+        rc, out, err = sb.run("allocate", timeout=900)   # A4578 A5 P2: the default budget is B(N) = 180 s (1800 pings), not 12 s
         self.assertEqual(rc, 1)
         self.assertEqual(len(self.warns(err)), 1)
         lines = err.splitlines()
         wi = next(i for i, l in enumerate(lines) if "CYS_DEPT_READY_SECS=" in l and "WARN" in l)
         fi = next(i for i, l in enumerate(lines) if "데몬 기동 실패" in l)
         self.assertLess(wi, fi, "경고가 실패 줄보다 앞에 있어야 한다(실패 문구 앞 300자에 사유가 보이도록 짧게 앞에)")
-        self.assertIn("대기 예산 12초", lines[fi], "무효 노브(300)는 12 로 읽혀 예산 12초로 적힌다")
+        self.assertIn("대기 예산 180초", lines[fi], "무효 노브(86401)는 기본 B(N)(부서 1개 = 180초)로 읽혀 그렇게 적힌다")
         self.assertLess(len(lines[wi]), 130, "경고 줄이 길어 실패 사유를 300자 밖으로 밀어낸다")
 
 
@@ -546,16 +566,23 @@ class ReadyFailNote(unittest.TestCase):
     안내 예시는 **현재 값 기준**: 60 미만 = 종전 그대로 `=60` · 60 이상 = 그 두 배(상한 180) · 이미 상한 = 늘릴 수 없다(이미 60 이상으로 올린 사용자에게 '=60 처럼 늘릴 수 있다'고 안내하지 않는다)."""
 
     TAIL_LOW = "느린 디스크라면 CYS_DEPT_READY_SECS=60 처럼 대기 예산을 늘릴 수 있다"
+    # A4578 A5 P2: the cap is 86400 (was 180); the default B(N) is 180 here (no registry); 300 and 181 are valid now.
     CASES = [
-        (None, "12", TAIL_LOW), ("12", "12", TAIL_LOW), ("13", "13", TAIL_LOW), ("30", "30", TAIL_LOW), ("59", "59", TAIL_LOW),
-        ("60", "60", "CYS_DEPT_READY_SECS=120 처럼 더 늘릴 수 있다 · 상한 180초"),
-        ("89", "89", "CYS_DEPT_READY_SECS=178 처럼 더 늘릴 수 있다 · 상한 180초"),
-        ("90", "90", "CYS_DEPT_READY_SECS=180 처럼 더 늘릴 수 있다 · 상한 180초"),
-        ("100", "100", "CYS_DEPT_READY_SECS=180 처럼 더 늘릴 수 있다 · 상한 180초"),
-        ("179", "179", "CYS_DEPT_READY_SECS=180 처럼 더 늘릴 수 있다 · 상한 180초"),
-        ("180", "180", "대기 예산이 이미 상한(180초)이다 — 더 늘릴 수 없으니 로그를 확인하라"),
-        # 무효 값(범위 밖·비정수)은 12 로 읽힌다 → 예산 12 · 종전 안내
-        ("300", "12", TAIL_LOW), ("181", "12", TAIL_LOW), ("abc", "12", TAIL_LOW), ("11", "12", TAIL_LOW),
+        (None, "180", "CYS_DEPT_READY_SECS=360 처럼 더 늘릴 수 있다 · 상한 86400초"),
+        ("12", "12", TAIL_LOW), ("13", "13", TAIL_LOW), ("30", "30", TAIL_LOW), ("59", "59", TAIL_LOW),
+        ("60", "60", "CYS_DEPT_READY_SECS=120 처럼 더 늘릴 수 있다 · 상한 86400초"),
+        ("89", "89", "CYS_DEPT_READY_SECS=178 처럼 더 늘릴 수 있다 · 상한 86400초"),
+        ("90", "90", "CYS_DEPT_READY_SECS=180 처럼 더 늘릴 수 있다 · 상한 86400초"),
+        ("100", "100", "CYS_DEPT_READY_SECS=200 처럼 더 늘릴 수 있다 · 상한 86400초"),
+        ("179", "179", "CYS_DEPT_READY_SECS=358 처럼 더 늘릴 수 있다 · 상한 86400초"),
+        ("180", "180", "CYS_DEPT_READY_SECS=360 처럼 더 늘릴 수 있다 · 상한 86400초"),
+        ("43201", "43201", "CYS_DEPT_READY_SECS=86400 처럼 더 늘릴 수 있다 · 상한 86400초"),
+        ("86400", "86400", "대기 예산이 이미 상한(86400초)이다 — 더 늘릴 수 없으니 로그를 확인하라"),
+        ("300", "300", "CYS_DEPT_READY_SECS=600 처럼 더 늘릴 수 있다 · 상한 86400초"),
+        ("181", "181", "CYS_DEPT_READY_SECS=362 처럼 더 늘릴 수 있다 · 상한 86400초"),
+        # 무효 값(범위 밖·비정수)은 기본 B(N)(여기 180초)로 읽힌다
+        ("abc", "180", "CYS_DEPT_READY_SECS=360 처럼 더 늘릴 수 있다 · 상한 86400초"),
+        ("11", "180", "CYS_DEPT_READY_SECS=360 처럼 더 늘릴 수 있다 · 상한 86400초"),
     ]
 
     @classmethod
@@ -582,7 +609,8 @@ class ReadyFailNote(unittest.TestCase):
                 self.assertNotIn("CYS_DEPT_READY_SECS=60 ", self.note(knob), "이미 60 이상으로 올린 사용자에게 '=60 처럼 늘릴 수 있다'고 안내했다")
 
     def test_elapsed_comes_from_the_wait_not_from_the_knob(self):
-        self.assertIn("대기 예산 12초 · 실제 약 28초", self.note(None, "28"))
+        self.assertIn("대기 예산 12초 · 실제 약 28초", self.note("12", "28"))
+        self.assertIn("대기 예산 180초 · 실제 약 28초", self.note(None, "28"))   # A4578 A5 P2: the default is B(N), 180 s here
         self.assertIn("대기 예산 180초 · 실제 약 211초", self.note("180", "211"))
         self.assertIn("실제 약 ?초", self.note(None, None), "대기가 시작되지 않았다면 경과는 모른다고 적는다(지어내지 않는다)")
 
@@ -603,11 +631,12 @@ class ReserveGraceUnit(unittest.TestCase):
     #   13→30 · 14→31 · 15→32 · 60→77 · 100→117 · 180→197.
     CASES = [
         # ── 노브 기본: 종전 `${CYS_DEPT_RESERVE_GRACE:-25}` 그대로 — 명시한 낮은 값도 올리지 않는다(종전 보존 핀)
-        (None, None, "25"), ("10", None, "10"), ("0", None, "0"), ("10", "12", "10"), ("0", "12", "0"), ("40", "12", "40"),
-        ("25", "12", "25"), ("26", "12", "26"), ("08", None, "08"), ("10", "abc", "10"), ("10", "601", "10"), ("10", "11", "10"),
-        (None, "abc", "25"), (None, "601", "25"),
-        # ── m2: 상한(180)을 넘어 12 로 접힌 노브도 기본 경로다 — 종전에 유효했던 600·300·181 도 유예는 인라인 식 그대로
-        (None, "181", "25"), ("10", "181", "10"), ("10", "600", "10"), (None, "300", "25"), ("2.5", "600", "2.5"),
+        # A4578 A5 P2 (P2 ruling Q2, the coupling stays): only knob 12 keeps the inline value now. Unset or invalid = the
+        #   default B(N) (180 s here) -> max(grace or 25, 197); 181, 300, 600 and 601 are valid knobs -> knob + 17.
+        (None, None, "197"), ("10", None, "197"), ("0", None, "197"), ("10", "12", "10"), ("0", "12", "0"), ("40", "12", "40"),
+        ("25", "12", "25"), ("26", "12", "26"), ("08", None, "197"), ("10", "abc", "197"), ("10", "601", "618"), ("10", "11", "197"),
+        (None, "abc", "197"), (None, "601", "618"),
+        (None, "181", "198"), ("10", "181", "198"), ("10", "600", "617"), (None, "300", "317"), ("2.5", "600", "2.5"),
         # ── 노브를 12 보다 크게 올린 경우: max(설정값 또는 25, 노브 + 17)  (R2F-PK — 종전 `노브 + 노브/5 + 17` 아님)
         (None, "60", "77"), ("10", "60", "77"), ("100", "60", "100"), ("73", "60", "77"), ("74", "60", "77"), ("30", "60", "77"),
         ("08", "60", "77"), (None, "13", "30"), ("25", "13", "30"), ("30", "13", "30"), ("31", "13", "31"), ("32", "13", "32"),
@@ -623,7 +652,9 @@ class ReserveGraceUnit(unittest.TestCase):
         ("-n", None, "-n"), ("-e", "60", "-e")]
     # m1: 노브를 올렸는데(>12) RESERVE_GRACE 가 정수가 아닌 조합 — 결합이 말없이 풀리지 않게 stderr 경고 정확히 1줄(stdout 값은 그대로). 이 밖의 모든 행은 stderr 가 비어 있다
     #   (기본 경로 무경고 · 정수 유예 무경고).
-    WARN_ROWS = {("2.5", "60"), ("30.5", "60"), ("abc", "60"), ("-5", "60"), ("-e", "60"), (" 30", "60"), ("30.5", "180")}
+    #   A4578 A5 P2: the default B(N) is above 12 too, so the unset-knob rows with a non-integer grace and 600 warn as well.
+    WARN_ROWS = {("2.5", "60"), ("30.5", "60"), ("abc", "60"), ("-5", "60"), ("-e", "60"), (" 30", "60"), ("30.5", "180"),
+                 ("2.5", "600"), ("2.5", None), ("-n", None)}
 
     @classmethod
     def setUpClass(cls):
@@ -644,32 +675,40 @@ class ReserveGraceUnit(unittest.TestCase):
                     lines = err.splitlines()
                     self.assertEqual(len(lines), 1, "경고는 정확히 1줄이어야 한다: %r" % err)
                     self.assertTrue(lines[0].startswith("[cys-dept] WARN: "), lines[0])
-                    for needle in ("CYS_DEPT_RESERVE_GRACE", "CYS_DEPT_READY_SECS=%s" % ready, "'%s'" % grace):
+                    budget = ready if ready is not None and ready.isdigit() and 12 <= int(ready) <= 86400 else "180"
+                    for needle in ("CYS_DEPT_RESERVE_GRACE", "대기 예산이 %s초" % budget, "'%s'" % grace):
                         self.assertIn(needle, lines[0], "경고에 %r 가 있어야 원인을 알 수 있다" % needle)
                 else:
                     self.assertEqual(err, "", "경고가 없어야 하는 조합에서 stderr 가 비지 않았다(기본 경로 무경고): %r/%r → %r" % (grace, ready, err))
 
     def test_warn_rows_are_exactly_the_non_integer_graces_under_a_raised_knob(self):
         # 표의 WARN_ROWS 가 정의(노브 > 12 이고 유예가 정수 아님)와 일치하는지 — 정의를 구현과 따로 한 번 더 적어 표가 구현을 베끼지 않았음을 확인한다.
-        def raised(r):
-            return r is not None and r.isdigit() and len(r) <= 3 and 12 < int(r) <= 180
+        def raised(r):   # A4578 A5 P2: a valid knob above 12, or no valid knob at all (the default B(N), 180 s here)
+            valid = r is not None and r.isdigit() and 12 <= int(r) <= 86400
+            return int(r) > 12 if valid else True
         want = {(g, r) for g, r, _ in self.CASES if raised(r) and g is not None and not g.isdigit()}
         self.assertEqual(want, self.WARN_ROWS)
 
-    def test_default_knob_value_equals_the_old_inline_expression(self):
-        """노브가 12 이하(미설정·명시 12·무효 값)이면 어떤 RESERVE_GRACE 값이든(빈 값·낮은 값·선행 0·비정수·옵션 꼴 포함) 종전 인라인 식
-        `${CYS_DEPT_RESERVE_GRACE:-25}` 와 같은 값이다 — '기본에서 종전과 같다'를 명시 설정까지 지킨다(master 결정)."""
+    def test_knob_12_keeps_the_old_inline_expression_and_no_knob_reads_as_180(self):
+        """노브 12(명시 · 선행 0 포함)이면 어떤 RESERVE_GRACE 값이든(빈 값·낮은 값·선행 0·비정수·옵션 꼴 포함) 종전 인라인 식
+        `${CYS_DEPT_RESERVE_GRACE:-25}` 와 같은 값이다(master 결정). A4578 A5 P2: 미설정·무효 노브는 이제 기본 B(N)(여기 180초)라
+        명시 180 과 같은 값이다(결합 유지 · P2 판정 Q2) — 종전 표의 미설정·무효 행은 이 둘째 동치로 옮겼다."""
         import shlex
         graces = ["", "0", "10", "24", "25", "26", "40", "08", "0025", "2.5", "abc", "-5", " 30", "-n", "-e", "99999999999999999999"]
         loop = ('bad=""\nfor g in %s; do\n  export CYS_DEPT_RESERVE_GRACE="$g"\n'
                 '  a="$(dept_reserve_grace)"; b="${CYS_DEPT_RESERVE_GRACE:-25}"\n  [ "$a" = "$b" ] || bad="$bad [$g]:new=[$a]:old=[$b]"\ndone\n'
                 'unset CYS_DEPT_RESERVE_GRACE\na="$(dept_reserve_grace)"; b="${CYS_DEPT_RESERVE_GRACE:-25}"\n'
                 '[ "$a" = "$b" ] || bad="$bad [unset]:new=[$a]:old=[$b]"\nprintf "bad=<%%s>\\n" "$bad"\n') % " ".join(shlex.quote(g) for g in graces)
-        for ready in (None, "12", "11", "abc", "", "601", "0", "-5", "30.5", "181", "300", "600"):   # 181·300·600 = 상한(180) 초과 → 12 → 기본 경로(R1F-PK · m2)
+        for ready in ("12", "012"):
+            with self.subTest(READY_SECS=ready):
+                rc, out, err = bash_eval("set -u\n" + self.fns + loop, {"CYS_DEPT_READY_SECS": ready})
+                self.assertEqual((rc, out, err), (0, "bad=<>\n", ""), "노브 12 인데 종전 인라인 식과 값이 갈렸다: %r %r" % (out, err))
+        same = loop.replace('b="${CYS_DEPT_RESERVE_GRACE:-25}"', 'b="$(CYS_DEPT_READY_SECS=180 dept_reserve_grace 2>/dev/null)"')
+        for ready in (None, "11", "abc", "", "0", "-5", "30.5", "99999999999999999999"):
             with self.subTest(READY_SECS=ready):
                 env = {} if ready is None else {"CYS_DEPT_READY_SECS": ready}
-                rc, out, err = bash_eval("set -u\n" + self.fns + loop, env)
-                self.assertEqual((rc, out, err), (0, "bad=<>\n", ""), "노브 기본인데 종전 인라인 식과 값이 갈렸다: %r %r" % (out, err))
+                rc, out, err = bash_eval("set -u\n" + self.fns + same, env)
+                self.assertEqual((rc, out), (0, "bad=<>\n"), "미설정·무효 노브가 기본 B(N)(180)과 다른 유예를 냈다: %r %r" % (out, err))
 
 
 class ReserveGraceBehavior(unittest.TestCase):
@@ -778,20 +817,25 @@ class ReserveGraceBehavior(unittest.TestCase):
         self.assertEqual(last_line(out), "dept-1")
         self.assertNotIn("WARN", out, "경고가 stdout 으로 샜다(부서 이름 계약 오염)")
 
-    def test_no_grace_warning_on_default_knob_or_integer_grace(self):
-        # 기본 경로(노브 미설정·무효·12 이하)와 정수 유예에서는 경고가 없다 — 비정수 유예여도 노브가 기본이면 종전 동작 그대로(경고 없음).
-        for tag, env in (("기본 노브 + 비정수 유예", {"CYS_DEPT_RESERVE_GRACE": "30.5"}),
-                         ("상한 초과(181 → 12) + 비정수 유예", {"CYS_DEPT_READY_SECS": "181", "CYS_DEPT_RESERVE_GRACE": "30.5"}),
-                         ("노브 올림 + 정수 유예", {"CYS_DEPT_READY_SECS": "60", "CYS_DEPT_RESERVE_GRACE": "30"}),
-                         ("노브 올림 + 유예 미설정", {"CYS_DEPT_READY_SECS": "60"})):
+    def test_no_grace_warning_at_knob_12_or_integer_grace_and_one_when_the_default_couples(self):
+        # 노브 12(샌드박스의 명시 값 = 종전 기본)와 정수 유예에서는 경고가 없다 — 비정수 유예여도 노브 12 면 종전 동작 그대로(경고 없음).
+        #   A4578 A5 P2: 미설정·범위 밖 노브는 이제 기본 B(N)(부서 1개 = 180초 > 12)이라 결합이 걸린다 — 비정수 유예면 경고 정확히 1줄
+        #   (종전 '기본 노브 + 비정수 유예'와 '상한 초과(181 → 12) + 비정수 유예'는 아래 둘째 표로 옮겼다 · 181 은 이제 유효 값).
+        for tag, env, warns in (("노브 12 + 비정수 유예", {"CYS_DEPT_RESERVE_GRACE": "30.5"}, 0),
+                                ("노브 올림 + 정수 유예", {"CYS_DEPT_READY_SECS": "60", "CYS_DEPT_RESERVE_GRACE": "30"}, 0),
+                                ("노브 올림 + 유예 미설정", {"CYS_DEPT_READY_SECS": "60"}, 0),
+                                ("노브 미설정(기본 B(N)) + 비정수 유예", {"CYS_DEPT_READY_SECS": None, "CYS_DEPT_RESERVE_GRACE": "30.5"}, 1),
+                                ("범위 밖(86401 → 기본 B(N)) + 비정수 유예", {"CYS_DEPT_READY_SECS": "86401", "CYS_DEPT_RESERVE_GRACE": "30.5"}, 1)):
             with self.subTest(tag):
-                sb = Sandbox(**env)
+                sb = Sandbox(**{k: v for k, v in env.items() if v is not None})
+                if env.get("CYS_DEPT_READY_SECS", "") is None:
+                    sb.env.pop("CYS_DEPT_READY_SECS", None)
                 try:
                     sb.seed_catalog("k1", "m1")
                     sb.seed_entry("dept-1", "m1", age=5)   # 모든 조합의 유예(25·30.5·77)보다 20초 이상 안쪽
                     rc, out, err = sb.run("create", "k1")
                     self.assertEqual(rc, 0, err[-800:])
-                    self.assertEqual(self.grace_warns(err), [], "경고가 없어야 하는 조합에서 경고가 났다:\n" + err[-800:])
+                    self.assertEqual(len(self.grace_warns(err)), warns, "유예 경고 줄 수가 결합 규칙과 다르다:\n" + err[-800:])
                     self.assertIn("생성자 부팅중(dept-1)", err)
                 finally:
                     sb.cleanup()
@@ -1033,7 +1077,7 @@ class WaitFailure(unittest.TestCase):
         err_hits = [l for l in b["err"].splitlines() if l.startswith(pre)]
         self.assertEqual(err_hits, out_hits, "launch 실패 꼬리가 stderr 에 stdout 줄과 같은 꼴로 정확히 1줄 있어야 한다:\nerr=%s" % b["err"][-800:])
         self.assertNotIn("@stage", b["out"] + b["err"], "launch 는 무변경 동사 — 표지를 내면 안 된다")
-        self.assertEqual(b["reg"], {}, "launch 실패 뒤 등재 회수(종전 동작)")
+        self.assertIn("a", b["reg"], "A4578 A5 B1: a failed launch keeps the row (was: reg_remove)")
 
 
 class SlowDaemonKnob(unittest.TestCase):
@@ -1383,7 +1427,9 @@ class RegistryWritersKeepUnknownKeys(unittest.TestCase):
 
 class ReapBootGrace(unittest.TestCase):
     """reap 의 '죽은 등록'(소켓 무응답 = 즉시 등재 삭제) 갈래에 부팅 유예(R2F-PK · S4 m3): `reserved_at` 이 max(CYS_DEPT_REAP_GRACE(60), 예약 유예) 안이면 건너뛴다 — 부팅 중인 팀의 등재는 소켓이 아직 없어도
-    죽은 등록이 아니다. `reserved_at` 이 없는(옛) 등재는 종전 그대로 지운다. `--dry` 출력에 그 사유가 보인다."""
+    죽은 등록이 아니다. `reserved_at` 이 없는(옛) 등재는 종전 그대로 지운다. `--dry` 출력에 그 사유가 보인다.
+    A4578 A5 P3 (ruling 5 B1): reap looks only at rows whose owner intent is `deleted`, so every row here has that record; the subject
+    stays the grace time. Control: dept-4 of the mixed list has no record and stays."""
 
     def new_sb(self, **kw):
         sb = Sandbox(**kw)
@@ -1398,6 +1444,11 @@ class ReapBootGrace(unittest.TestCase):
                 e["reserved_at"] = time.time() - age
             depts[name] = e
         sb.write_reg(depts)
+        self.owner_deleted(sb, entries)
+
+    def owner_deleted(self, sb, names):
+        with open(os.path.join(sb.home, ".cys", "lane-intent.json"), "w", encoding="utf-8") as f:
+            json.dump({"version": 1, "lanes": {n: {"intent": "deleted", "generation": 2} for n in names if n != "dept-4"}}, f)
 
     SKIP_RE = re.compile(r"SKIP %s \(부팅 중 — 소켓은 아직 무응답이지만 예약 \d+초 전 ≤ 유예 %s초 · 죽은 등록으로 지우지 않는다\)")
 
@@ -1438,17 +1489,19 @@ class ReapBootGrace(unittest.TestCase):
     def test_garbage_reserved_at_is_treated_as_old(self):
         sb = self.new_sb()
         sb.write_reg({"dept-1": {"socket": sb.sock("dept-1"), "pack_dir": "p", "role": "dept-master", "reserved_at": "abc"}})
+        self.owner_deleted(sb, ["dept-1"])
         rc, out, err = sb.run("reap")
         self.assertEqual(rc, 0, err[-600:])
         self.assertEqual(sb.read_reg(), {}, "읽을 수 없는 reserved_at 은 '없음'(옛 등재)으로 접혀 종전대로 지워져야 한다")
 
     def test_only_the_booting_entry_is_spared_in_a_mixed_registry(self):
         sb = self.new_sb()
-        self.put(sb, {"dept-1": 10, "dept-2": 500, "dept-3": None})
+        self.put(sb, {"dept-1": 10, "dept-2": 500, "dept-3": None, "dept-4": 500})
         rc, out, err = sb.run("reap")
         self.assertEqual(rc, 0, err[-600:])
-        self.assertEqual(sorted(sb.read_reg()), ["dept-1"])
-        self.assertIn("DEAD=2 IDLE=0 SKIP=1", out)
+        self.assertEqual(sorted(sb.read_reg()), ["dept-1", "dept-4"])
+        self.assertIn("DEAD=2 IDLE=0 SKIP=2", out)
+        self.assertIn("SKIP dept-4 (no owner delete)", err, "CONTROL: the row without the owner's delete")
 
     def test_grace_is_the_max_of_reap_grace_and_the_reservation_grace(self):
         # 노브 180 → 예약 유예 197 > reap 유예 60: 나이 150 은 부팅 유예 안이다. 노브 기본이면 같은 나이가 죽은 등록이다.
@@ -1533,7 +1586,7 @@ class Census(unittest.TestCase):
     def test_precheck_sites_are_ready_and_postspawn_sites_are_ready_wait(self):
         pre = [l for l in self.code if re.search(r'\bif ready "\$sock"', l)]
         self.assertEqual(len(pre), 3, "사전 검사 3곳(launch·allocate·create)은 `ready` 여야 한다: %r" % pre)
-        post = [l for l in self.code if re.search(r'\bready_wait "\$sock" \|\|', l)]
+        post = [l for l in self.code if re.search(r'\bready_wait "\$sock"( "\$[!_a-z]+")? \|\|', l)]   # A4578 A5 P2 C5: + the pid of the cysd
         self.assertEqual(len(post), 3, "스폰 뒤 대기 3곳은 `ready_wait` 여야 한다: %r" % post)
         stale = [l for l in self.code if re.search(r'(^|[^_\w])ready "\$sock" \|\|', l)]
         self.assertEqual(stale, [], "스폰 뒤 대기에 노브를 안 타는 `ready` 가 남았다: %r" % stale)
@@ -1544,17 +1597,18 @@ class Census(unittest.TestCase):
             self.assertIn("sock_len_diag", l, "K2-07 census(test_dept_name_guard)와 같은 줄 배선")
 
     def test_failure_lines_keep_prefix_and_per_line_streams(self):
-        post = [l for l in self.code if re.search(r'\bready_wait "\$sock" \|\|', l)]
+        post = [l for l in self.code if re.search(r'\bready_wait "\$sock"( "\$[!_a-z]+")? \|\|', l)]   # A4578 A5 P2 C5: + the pid of the cysd
         self.assertEqual(len(post), 3)
         # 파일 순서 = launch(stdout) · allocate(stderr) · create(stderr) — 스트림은 각 줄 종전 그대로
         self.assertIn('echo "[cys-dept] ERROR: $name 데몬 기동 실패$(ready_fail_note "$name")"; sock_len_diag "$sock"; exit 1; }', post[0])
         self.assertIn('echo "[cys-dept] ERROR: $name 데몬 기동 실패$(ready_fail_note "$name")" >&2; sock_len_diag "$sock"; exit 1; }', post[1])
         self.assertIn('echo "[cys-dept] ERROR: $name 데몬 기동 실패$(ready_fail_note "$name")" >&2; sock_len_diag "$sock"; exit 1; }', post[2])
-        self.assertIn('reg_remove "$name" || exit $?; echo', post[0])
-        self.assertIn('reg_remove "$name" || exit $?; echo', post[1])
-        self.assertIn('then reg_remove "$name" || exit $?; fi; echo', post[2])
+        self.assertNotIn('reg_remove', post[0], "A4578 A5 B1: a failed launch keeps the row")
+        self.assertIn('echo "[cys-dept] lane $name did not answer in $(dept_ready_secs) s" >&2;', post[0])
+        self.assertNotIn('reg_remove', post[1] + post[2], "A4578 A5 P5 F-3: the EXIT trap is the one owner of the clean-up (rollback first, then the row)")
         # R2F-PK(S4 m7): launch 줄만 같은 꼬리를 stderr 에도 한 줄 더 낸다(stdout 줄·순서·위 핀은 그대로 — 복사본은 `reg_remove` **앞**에 있다). allocate·create 는 이미 stderr 라 복사본이 없다.
-        self.assertIn('_lf="$(ready_fail_note "$name")"; echo "[cys-dept] ERROR: $name 데몬 기동 실패${_lf}" >&2; reg_remove', post[0])
+        # A4578 A5 P2 C5: the launch line says "did not answer" only when its cysd did not end at once (_READY_DIED)
+        self.assertIn('_lf="$(ready_fail_note "$name")"; echo "[cys-dept] ERROR: $name 데몬 기동 실패${_lf}" >&2; [ -n "${_READY_DIED:-}" ] || echo "[cys-dept] lane', post[0])
         self.assertNotIn("_lf", post[1] + post[2], "allocate·create 의 실패 줄은 이미 stderr 다 — 복사본을 더하면 같은 줄이 두 번 난다")
 
     def test_ready_definition_unchanged(self):
@@ -1642,7 +1696,7 @@ class Census(unittest.TestCase):
         self.assertEqual(len(calls), 3, "경고 호출 지점은 launch·allocate·create 세 곳이어야 한다: %r" % [self.code[i] for i in calls])
         for i in calls:
             nxt = next(l for l in self.code[i + 1:] if l.strip())
-            self.assertRegex(nxt, r'\bready_wait "\$sock" \|\|', "경고는 스폰 뒤 대기(ready_wait) 직전이어야 한다: %r" % nxt)
+            self.assertRegex(nxt, r'\bready_wait "\$sock"( "\$[!_a-z]+")? \|\|', "경고는 스폰 뒤 대기(ready_wait) 직전이어야 한다: %r" % nxt)
         rw = "\n".join(l for l in func_text(self.src, "ready_wait").splitlines() if not l.lstrip().startswith("#"))
         self.assertNotIn("dept_ready_knob_warn", rw, "ready_wait 가 경고 함수에 기대면 기존 횟수 핀이 그 함수를 떼어 오지 않아 깨진다")
         self.assertNotIn(">&2", rw, "ready_wait 는 무소음이어야 한다")

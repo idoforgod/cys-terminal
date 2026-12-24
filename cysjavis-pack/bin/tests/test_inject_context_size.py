@@ -99,7 +99,7 @@ class Seat(object):
         self.tmp = tempfile.mkdtemp(prefix="isz-", dir=ROOT)
         self.top = self.tmp
         if deep:   # a long install path: every printed path grows by ~120 characters
-            self.tmp = os.path.join(self.tmp, "a-very-long-install-folder-" + "x" * 96)
+            self.tmp = os.path.join(self.tmp, *(["a-very-long-install-folder-" + "x" * 96] * int(deep)))
             os.makedirs(self.tmp)
         self.kind, self.role = kind, role
         self.pack = os.path.join(self.tmp, "pack-dept-t5" if kind == "dept" else "pack")
@@ -248,11 +248,31 @@ class StillOverAfterEveryCutIsLoud(unittest.TestCase):
             "pointer" if f["snap_ptr"] else "whole", "dropped" if f["l0_dropped"] else "-", f["loud"]))
         self.assertEqual(r.returncode, 0)
         self.assertEqual((f["core_text"], f["core_whole"]), (1, 1))
-        self.assertTrue(r.stdout.startswith(CORE_HEAD))
+        # past 10,000 characters the line naming the files to read comes first (A6999); CORE stays the first block after it
+        body = r.stdout.split("\n", 1)[1] if len(r.stdout) > 10000 else r.stdout
+        self.assertTrue(body.startswith(CORE_HEAD))
         self.assertTrue(f["loud"] and f["snap_ptr"] and f["l0_dropped"] and f["read_on"], "every allowed cut, then the loud line")
         self.assertEqual(sum(1 for l in r.stdout.split("\n") if l.startswith(LOUD)), 1)
         self.assertIn(BOTH_FILES, r.stdout)
         self.assertTrue(any(l.startswith("▶ ") for l in r.stdout.split("\n")))
+
+
+    def test_over_the_hook_cap_the_first_line_names_the_files_to_read_whole(self):
+        """A6999: past 10,000 characters only the beginning reaches the model, so the beginning must say what to read."""
+        for degraded in (False, True):
+            s = Seat("dept", "master", deep=2)
+            self.addCleanup(s.cleanup)
+            core = os.path.join(s.pack, "directives", "ABSOLUTE_RULES.md")
+            with open(core, "w", encoding="utf-8") as fh:
+                fh.write("# ABSOLUTE RULES (CORE) fixture\n" + "- a rule line of the fixture that fills the block\n" * 180)
+            r = s.run("startup", degraded=degraded)
+            with self.subTest(degraded=degraded):
+                self.assertEqual(r.returncode, 0, r.stderr[-400:])
+                self.assertGreater(len(r.stdout), 10000, "the fixture must pass the cap")
+                first = r.stdout.split("\n", 1)[0]
+                self.assertLess(len(first), 1500)
+                for want in ("10,000", core, os.path.join(s.pack, "soul.md"), s.state):
+                    self.assertIn(want, first)
 
 
 RSI_HEAD = "■ RSI 자산 — 최근 lesson 헤드"

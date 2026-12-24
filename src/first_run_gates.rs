@@ -446,6 +446,25 @@ const DEFS: &[Def] = &[
         // and injects the directive into a sign-in screen (false READY that never ends).
         absence_cost: AbsenceCost::Fatal,
     },
+    // ── ⑨ Codex asks whether to update itself (0.15.6 S13 · codex-cli 0.179.0, recorded 2026-12-23 in seven window sizes) ──
+    Def {
+        id: "codex-update-question",
+        title: "Codex asks about an update (waiting for the user)",
+        needles: &["Update available ·"],
+        // Both stand in every recorded size; the choices 2 and 3 are cut off in a low window.
+        widget: &["1. Update now (runs", "esc skip"],
+        confirm_echo: &[],
+        passability: Passability::HumanOnly,
+        // Recorded: `› 1. Update now` has the focus.
+        default_index: Some(1),
+        action: None,
+        human_reason: Some(
+            "Codex asks whether to update itself. The user answers in that pane: 2 (Skip) or 3 (Skip until next version) goes on at once; \
+             a machine Return picks `Update now`, runs the installer and ends this Codex.",
+        ),
+        // Absence: the rules are typed into the question and are lost, and their Return starts an update nobody asked for (both measured).
+        absence_cost: AbsenceCost::Fatal,
+    },
 ];
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -564,6 +583,12 @@ pub const NEEDLE_EXEMPTIONS: &[(&str, &str, &str)] = &[
         "Instruction line of the Codex browser sign-in wait (recorded, codex-cli 0.172.0). Drawn only \
          while that wait is open; it disappears when the sign-in finishes or is cancelled.",
     ),
+    (
+        "codex-update-question",
+        "Update available ·",
+        "Title line of the Codex update question (recorded, codex-cli 0.179.0; the same words on seats with 0.171.0 to 0.178.0). Drawn only while the \
+         question waits. The box that merely tells of an update writes `Update available!` and has no `·`.",
+    ),
 ];
 
 /// ★관문 ↔ 오탐 대조군 **커버리지 표** (2026-08-24 · 적대 리뷰어 권고 채택).
@@ -594,6 +619,7 @@ pub const GATE_CONTROL_COVERAGE: &[(&str, &str)] = &[
     ("feature-announce-fullscreen", "audit-log-line"),
     ("codex-signin-method", "doc-mentioning-codex-signin"),
     ("codex-browser-signin", "log-mentioning-codex-oauth-url"),
+    ("codex-update-question", "doc-mentioning-codex-update"),
 ];
 
 /// 이 문자열이 보편 토큰 단독인가(규칙 ⓒ의 판정 핵).
@@ -720,7 +746,7 @@ pub fn identify<'a>(gates: &'a [Gate], screen: &str) -> Option<&'a Gate> {
     gates.iter().find(|g| g.matches(screen))
 }
 
-/// Id prefix of the codex gates (⑦ ⑧). [`crate::readiness::gate_in_foreground`] applies its history rule only to these.
+/// Id prefix of the codex gates (⑦ ⑧ ⑨). [`crate::readiness::gate_in_foreground`] applies its history rule only to these.
 pub const CODEX_GATE_ID_PREFIX: &str = "codex-";
 
 /// The one gate whose fragments [`identify_signin_fragment`] looks at: the codex sign-in selector (⑦).
@@ -2343,6 +2369,96 @@ pub mod fixtures {
         choose Sign in with Device Code.\n\
         \x20 Press esc to cancel\n";
 
+    /// Codex asks at its start whether to update itself. Recorded 2026-12-23, codex-cli 0.179.0, macOS, window 140 x 40, no key sent, scratch home
+    /// without a login (round/_evidence/A7372/s13-401/frames; the newer version there is made up, the words are Codex's). About 4 s before it a screen
+    /// stands that looks ready. What is typed until then is lost, and a Return on the question itself starts the update.
+    pub const CODEX_UPDATE_QUESTION: &str = r#"
+  Update available · 0.179.0 → 9.9.9
+  Release notes: https://github.com/openai/codex/releases/latest
+
+› 1. Update now (runs `sh -c 's=$(curl -fsSL https://chatgpt.com/codex/install.sh) && CODEX_NON_INTERACTIVE=1 eval "$s"'`)
+  2. Skip
+  3. Skip until next version
+
+  enter continue · esc skip
+"#;
+
+    /// The same in a window of 60 x 6: the choices 2 and 3 are cut off.
+    pub const CODEX_UPDATE_QUESTION_LOW: &str = r#"
+  Update available · 0.179.0 → 9.9.9
+  Release notes:
+› 1. Update now (runs `sh -c 's=$(curl -fsSL https://
+  enter continue · esc skip
+"#;
+
+    /// The same in a window 24 columns wide: every line folded, the footer too.
+    pub const CODEX_UPDATE_QUESTION_THIN: &str = r#"
+  Update available ·
+  0.179.0 → 9.9.9
+  Release notes:
+  https://github.com/o
+  penai/codex/releases
+  /latest
+
+› 1. Update now (runs
+     `sh -c 's=$(curl
+     -fsSL https://
+     chatgpt.com/codex/
+     install.sh) &&
+     CODEX_NON_INTERACTI
+     VE=1 eval "$s"'`)
+  2. Skip
+  3. Skip until next
+     version
+
+  enter continue · esc
+  skip
+"#;
+
+    /// Codex while it still sets itself up, and after it (recorded in the same run; the picture between the two shows the folder instead of `loading`).
+    pub const CODEX_SETS_UP: &str = r#"
+  >_ OpenAI Codex (v0.179.0)
+     loading
+
+› Ask Codex to do anything
+
+  ? for shortcuts
+"#;
+    pub const CODEX_SET_UP: &str = r#"
+  >_ OpenAI Codex (v0.179.0)
+     ~/work
+
+› Ask Codex to do anything
+
+  gpt-5 default · ~/work
+  ← for agents · ? for shortcuts
+"#;
+
+    /// Not a window: a Codex that cannot update itself only says so in a box; its input line is open (recorded in the same run).
+    pub const CODEX_UPDATE_BOX: &str = r#"
+╭───────────────────────────────────────────────────────────────╮
+│ ✨_ Update available! 0.179.0 -> 9.9.9                         │
+│ See https://github.com/openai/codex for installation options. │
+│                                                               │
+│ See full release notes:                                       │
+│ https://github.com/openai/codex/releases/latest               │
+╰───────────────────────────────────────────────────────────────╯
+
+  >_ OpenAI Codex (v0.179.0)
+     ~/work
+
+› Ask Codex to do anything
+
+  gpt-5 default · ~/work
+  ← for agents · ? for shortcuts
+"#;
+
+    /// Control for `codex-update-question`: its widget words in a note, nothing waits here.
+    pub const DOC_MENTIONING_CODEX_UPDATE: &str = "user@mac ~ % cat notes/codex.md\n\
+        \x20 Codex may ask at its start: 1. Update now (runs the installer), 2. Skip, 3. Skip until next version.\n\
+        \x20 Below it: enter continue · esc skip\n\
+        user@mac ~ %\n";
+
     /// Control: a signed-in Codex pane at its prompt. CONSTRUCTED (not a recording): the repo's existing
     /// codex control shape (`Codex` + `›`) plus the adapter's ready marker `? for shortcuts`.
     pub const CODEX_SIGNED_IN: &str = "user@mac ~ % codex --no-daemon\n\
@@ -2657,6 +2773,8 @@ pub mod fixtures {
         ("doc-mentioning-oauth-url", DOC_MENTIONING_OAUTH_URL),
         ("doc-mentioning-codex-signin", DOC_MENTIONING_CODEX_SIGNIN),
         ("log-mentioning-codex-oauth-url", LOG_MENTIONING_CODEX_OAUTH_URL),
+        ("codex-update-box", CODEX_UPDATE_BOX),
+        ("doc-mentioning-codex-update", DOC_MENTIONING_CODEX_UPDATE),
     ];
 
     /// ★코퍼스 **밖**의 첫기동 벤더 모달(실측) — [`NON_GATE_SCREENS`] 와 **다른 표**다.
@@ -2726,7 +2844,7 @@ mod tests {
     #[test]
     fn corpus_shape_is_well_formed() {
         let gs = builtin();
-        assert_eq!(gs.len(), 8, "실측 관문은 8종이다(테마·로그인·OAuth·폴더신뢰·면책·신기능 + codex 로그인 2종 · 0.15.3)");
+        assert_eq!(gs.len(), 9, "실측 관문은 9종이다(테마·로그인·OAuth·폴더신뢰·면책·신기능 + codex 로그인 2종 · 0.15.3 + codex 업데이트 질문 · 0.15.6)");
         let mut ids: Vec<&str> = gs.iter().map(|g| g.id.as_str()).collect();
         ids.sort_unstable();
         let n = ids.len();
@@ -2780,6 +2898,18 @@ mod tests {
             gs.iter().filter(|g| g.absence_is_fatal()).count() >= 5,
             "킬체인 관문이 5건 미만 — 부재의 비용 판정기가 고장났거나 코퍼스 서사가 바뀌었다"
         );
+    }
+
+    /// 0.15.6 S13: 5 of 20 Codex seats started without their rules because nobody knew this question. It is known in every window size it was recorded
+    /// in, only the user answers it, and neither the box that only tells of an update nor a note about it is taken for it.
+    #[test]
+    fn the_codex_update_question_is_known_in_every_recorded_size() {
+        let gs = builtin();
+        for (size, screen) in [("140x40", fixtures::CODEX_UPDATE_QUESTION), ("60x6", fixtures::CODEX_UPDATE_QUESTION_LOW), ("24x40", fixtures::CODEX_UPDATE_QUESTION_THIN)] {
+            let g = identify(&gs, screen).unwrap_or_else(|| panic!("{size}: not known - the rules would be typed into it"));
+            assert_eq!((g.id.as_str(), g.passability), ("codex-update-question", Passability::HumanOnly), "{size}");
+        }
+        assert!(identify(&gs, fixtures::CODEX_UPDATE_BOX).is_none() && identify(&gs, fixtures::DOC_MENTIONING_CODEX_UPDATE).is_none());
     }
 
     /// ★2026-07-29 킬체인의 형태를 **구조적으로** 금지한다.
@@ -3162,7 +3292,7 @@ mod tests {
             .iter()
             .find(|g| g.id == "theme")
             .expect("자기규칙 위반을 이유로 관문이 코퍼스에서 사라졌다(P4-10 결함 ②의 형태)");
-        assert_eq!(r.gates.len(), 8, "집행이 코퍼스의 관문 수를 바꿨다");
+        assert_eq!(r.gates.len(), 9, "집행이 코퍼스의 관문 수를 바꿨다");
         assert_eq!(
             theme.widget,
             builtin().iter().find(|b| b.id == "theme").unwrap().widget,
@@ -3206,6 +3336,7 @@ mod tests {
         ("feature-announce-fullscreen", fixtures::FEATURE_FULLSCREEN),
         ("codex-signin-method", fixtures::CODEX_SIGNIN_METHOD),
         ("codex-browser-signin", fixtures::CODEX_BROWSER_SIGNIN),
+        ("codex-update-question", fixtures::CODEX_UPDATE_QUESTION),
     ];
 
     /// ★★P4-10 성질 ① **사용자 주권** — 디스크 선언이 임베드·코드 정본에 덮이지 않는다.
@@ -4615,7 +4746,7 @@ mod tests {
     fn absent_or_malformed_envelope_keeps_the_builtin_corpus() {
         for env in [None, Some(&Value::Null), Some(&json!("nope")), Some(&json!([]))] {
             let r = resolve_with(env, true);
-            assert_eq!(r.gates.len(), 8, "봉투 이상이 코퍼스를 지웠다");
+            assert_eq!(r.gates.len(), 9, "봉투 이상이 코퍼스를 지웠다");
         }
     }
 
@@ -4633,7 +4764,7 @@ mod tests {
         });
         let r = resolve_with(Some(&env), true);
         assert!(matches!(r.source, Source::Merged { overridden: 1, added: 1 }));
-        assert_eq!(r.gates.len(), 9, "8 builtin (UNIT-C: 6 claude + 2 codex) + 1 added");
+        assert_eq!(r.gates.len(), 10, "9 builtin (6 claude + 3 codex) + 1 added");
         let theme = r.gates.iter().find(|g| g.id == "theme").unwrap();
         assert_eq!(theme.needles, vec!["Pick your colours".to_string()]);
         assert_eq!(theme.origin, Origin::Overridden);
@@ -4744,7 +4875,7 @@ mod tests {
         // ★빈 코퍼스는 '관문 없음'이 아니라 '눈을 감음' — 코드 정본으로 되돌린다.
         let blind = json!({"source": "replace", "gates": []});
         let r = resolve_with(Some(&blind), true);
-        assert_eq!(r.gates.len(), 8, "빈 코퍼스를 그대로 받으면 허위 ready 가 열린다");
+        assert_eq!(r.gates.len(), 9, "빈 코퍼스를 그대로 받으면 허위 ready 가 열린다");
         assert!(r.notes.iter().any(|n| n.contains("맹목")));
     }
 
@@ -4835,7 +4966,7 @@ mod tests {
         let env = json!({"source": "replace", "gates": [{"id": "x", "needles": ["y"]}]});
         let r = resolve_with(Some(&env), false);
         assert_eq!(r.source, Source::OverrideDisabled);
-        assert_eq!(r.gates.len(), 8);
+        assert_eq!(r.gates.len(), 9);
     }
 
     // ── S-1 사본 정합(Rust 측 절반) ────────────────────────────────────────

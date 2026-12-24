@@ -378,20 +378,36 @@ def fetch_bytes(url):
     return r.stdout if r.returncode == 0 else None
 
 
-def fetch_js(name):
-    """A pinned JS name only (./assets/<file>.js) - never a name read from a page."""
-    if not re.match(r"^\./assets/[A-Za-z0-9._-]+\.js$", name):
+def fetch_js(name, dpc=None):
+    """Read a pinned script using the shared local asset-name policy."""
+    dpc = load_page_check() if dpc is None else dpc
+    if not dpc.NAME_RE.fullmatch(name):
         return None
     return fetch_bytes(SITE + name[1:])
 
 
-def load_page_check():
+def fetch_versioned_js(request, dpc):
+    """Measure the exact versioned request admitted by the advisory."""
+    if not dpc._advisory_module().V2_HOME_SRC.fullmatch(request):
+        return None
+    verifier = load_release_script("verify-release-remote")
+    try:
+        return verifier.get_bytes(SITE + "/" + request)
+    except verifier.PageResponseError:
+        return None
+
+
+def load_release_script(name):
     import importlib.util
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "download_page_check.py")
-    spec = importlib.util.spec_from_file_location("download_page_check", path)
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), name + ".py")
+    spec = importlib.util.spec_from_file_location(name, path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
+
+
+def load_page_check():
+    return load_release_script("download_page_check")
 
 
 def skeleton_dir_arg(argv):
@@ -423,7 +439,7 @@ def load_skeletons(skeleton_dir, dpc, profiles=None):
     return out, bad
 
 
-def build_pages(live_pages, ver, sizes_bytes, skeletons, fetch_js, dpc, profiles=None):
+def build_pages(live_pages, ver, sizes_bytes, skeletons, fetch_js, dpc, profiles=None, *, fetch_versioned=None):
     """-> ({rel: new page bytes}, refusals, macnote report). Nothing may be uploaded unless refusals == []."""
     profiles = profiles or dpc.PROFILES
     out, refusals, macrep = {}, [], None
@@ -445,7 +461,7 @@ def build_pages(live_pages, ver, sizes_bytes, skeletons, fetch_js, dpc, profiles
             continue
         sizes_mib = dict((s, dpc.mib(sizes_bytes["cys_%s%s" % (ver, s)])) for s in prof.size_suffixes)
         new = dpc.render(tpl, ver, sizes_mib)
-        adv = dpc.make_advisory(prof, tpl, ver, sizes_bytes, fetch_js)
+        adv = dpc.make_advisory(prof, tpl, ver, sizes_bytes, fetch_js, fetch_versioned=fetch_versioned)
         refusals += ["%s %s: %s" % (rel, c, d[:300]) for c, d in
                      dpc.check_publish(new, tpl, prof, ver, sizes_bytes, fetch_js, adv)]
         out[rel] = new
@@ -500,7 +516,10 @@ def main(argv):
     sizes = {f: os.path.getsize(os.path.join(assets, f)) for f in four}
     for f in four:
         print("  %-32s %12d B = %d MB(MiB 버림)" % (f, sizes[f], mib(sizes[f])))
-    new_pages, refusals, macrep = build_pages(live_pages, ver, sizes, skeletons, fetch_js, dpc)
+    new_pages, refusals, macrep = build_pages(
+        live_pages, ver, sizes, skeletons, lambda name: fetch_js(name, dpc), dpc,
+        fetch_versioned=lambda request: fetch_versioned_js(request, dpc),
+    )
     if macrep is not None:
         print_macnote_report(macrep)
     if refusals:

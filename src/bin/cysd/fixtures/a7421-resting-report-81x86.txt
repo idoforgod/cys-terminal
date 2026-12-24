@@ -1,0 +1,83 @@
+     … +0 xxxxx (xxxx+x xx xxxxxx)
+
+⏺ 가가 가가가 가가 가가가가가가. 가가가 가가가 가가가가.
+
+  - xxxxxx-0000000000-00(xxxxxxx 00, 가 가가)가 가가 가가 가가가 가가가가.
+  - 가가 가가 가가가 xxxxxx-0000000000-00(xxxxxxx 00, xxxxxx-0) 가가가가가. 가가
+    가가가 가가 가가가가. 가가가 "1. Yes"가 가가가 가가 가가가가가 가가, 가가가
+    가가가 가가 가가가가가.
+  - 가 가가 가가가가 가가가가가 가가가가.
+
+  가 가가 가가 가가가 xxxxxx-0 가가 가가 가가, 가가 가가 /xxxx가 가가가 가가 x00
+  가가가 가가 가가가가. 가가 가가가가가 가가 가가가 가가 가가가가가가가. 가가
+  가가가 가가 가 가가가 가가 xxx가가 가가가가가가.
+
+✻ xxxxxxxx xxx 00x · xxxx 가가 0:00
+
+❯ [가가가가] xxxxxx xxxxxxx:00가 가가 가가가가 가가 — xxxx-xxxxxx가가 가가 가
+  가가 가가가가: Do you want to proceed?' xxxxx xx
+
+⏺ xxxx(xxx xxxx-xxxxxx --xxxxxxx 00 0>/xxx/xxxx > /xxx/x00x.xxx; xxxx "xxx=$(xxxx
+      -x -x '1\. Yes' /xxx/x00x.xxx)"; xxxx -x -x "Do you want to proceed|xxxxx
+      xxxx xxxxxx…)
+  ⎿  xxx=0
+     00:  'Do you want to proceed?' xxxxx xx
+     ----
+     … +00 xxxxx (xxxx+x xx xxxxxx)
+
+⏺ 가가 가가가 가가 가가가가가 가가가가. 가가가가 가가가가가.
+
+  - xxxxxxx 00(xxxxxx-0) 가가가 "1. Yes"가 가가가가. "Do you want to
+    proceed?"가가 가가가 xxxxxx-0가 가가가 가가 가가 가가가 가가, 가가 가가가 가
+    가가가가 가가 가가가가가.
+  - 가가가 가가 가가가 xxxxxx-0000000000-00 가가가가가. 가가가 가가가 가가
+    가가가가가 가가가가.
+
+  가가가 가가가가가. 가 가가 가가가 xxxxxx-0 가가 "가가 가가"가 가가 가가가, 가가
+  가가 /xxxx가 가가가 가가가가. 가가가 x00 가가가 가가 가가가가.
+
+  가가가 가가 가가가가가 가가가 가가가가가 가가가가 가가 가가가 가가 가 가가가가
+  가가가 가가 가가가가가. 가 가가가 가가 가가가가 가가가가가, 가가 가가가
+  가가가가 가가가 xxx가 가가 가가 가가가 가가가가가. 가 가가 xxxxxx-0 가가가
+  x0(가가가 가가가 가가)가 가가가가 가가가가.
+
+✻ xxxxxxxx xxx 00x · xxxx 가가 0:00
+
+❯ [xxx -> xxxx] x0000. 가가가가 가가 (00:00, xx xx): xxx xxxxx xxxxxxx xxxx
+  xxxxx xx xxxxxxxxxxx; xxxx xxx xxxxxxx. xx "xx xxxx xxxxx xxxxxxx" (x0000 xx
+  xxxx-0) xx xxxxxx; xxxxx xx xxxxxx xxx xxxxx xxxx xxxx. xxx xxxxx: xxxxxxxx
+  x0000/xxxxx_xxx.xxx, xxxxxx xxxx xx xxxxx, ~/.xxxxxx-0. xxx xxx xxx xx xxxxx
+  xxxx xxxx-00, xxxxx xxxxxxxxxx xx xxx xxxxxx. xxxxx xxx xxxxx xx x xxxx xxx
+  xxxxxxxxxx.
+
+⏺ xxxx(xx /xxxxx/xxx/.xxx/xxxx-xxxx-xxxx-0 &&
+      x=xxxxx/_xxxxxxxx/x0000/xxxx-x0000.xxx && xxxxx -x xxxxx/_xxxxxxxx/x0000 &&
+      xxxxxx '%x\x' "[xxxx-0 xxxx -> xxx | x0000] x…)
+  ⎿  xxx_xx=0
+  ⎿  xxxxx xxx xxx xxxxx xx /xxxxx/xxx/.xxx/xxxx/xxxxx/_xxxxxxxx/x0000/xxxx
+
+⏺ xxx x0000가 가가가, 가가 가가 가가가가가.
+
+  - 가가가 가가 가가가 가가가가가 가가가가가, 가가 가가 가 가 가가가 가가가가
+    가가가가가.
+  - 가가 가가 가가가 가가 가가가 가가 가가 가가가가 가가가 가 가가가가. 가가,
+    가가 가가 xxxxxx-0, xxxxx, xxxxxx가 가가가가가.
+  - 가가가 가가가 가가가 가 가가가가가, 가가가 x0000/xxxxx_xxx.xxx가 가가 가 가가
+    가가가 가가 가가가가가가가. 가가가 가 가가 가가가 가가가.
+
+  가가 xxxxx/_xxxxxxxx/x0000/xxxx-x0000.xxx가 가가가가가.
+
+  가가 가가 가가 가가가가가가.
+  - xxxxxx-0 가가: 가가 가가 가가 가가 가가(xxxxxx-0000000000-00)가 가가 가가
+    가가가 가가 가가가가. 가가가 가가 가가가가가 가가가가.
+  - x0: 가가가 x0000 가가 가가 가 가 가가가 가가가.
+  - x0000 xxxx 가가: 가가가 가가 가가가가.
+  - x: 00-00 00:00 가가가가가.
+
+✻ xxxxxxx xxx 00x · xxxx 가가 0:00
+
+─────────────────────────────────────────────────────────────────────────────────
+❯ 
+─────────────────────────────────────────────────────────────────────────────────
+  Haiku 0.0 · CTX 00% · 0d 00%                                              /rc
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 0 agents

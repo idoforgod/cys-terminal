@@ -33,6 +33,8 @@ LIB = PACK / "hooks" / "_lib.sh"
 DEPT = PACK / "bin" / "cys-dept"
 STUB = '''#!/bin/sh
 printf '%s\\t%s\\n' "${CYS_NO_AUTOSTART-unset}" "$*" >> "$STUB_LOG"
+# A4578 A5 P5: `cys lane-intent` is local (no daemon), so STUB_RC (= the daemon's state) never fails it.
+if [ "${1-}" = lane-intent ]; then exit 0; fi
 if [ -n "${STUB_SLEEP-}" ]; then sleep "$STUB_SLEEP"; fi
 printf '%s\\n' "${STUB_OUT-}"
 exit "${STUB_RC:-0}"

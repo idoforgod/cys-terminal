@@ -17,6 +17,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -37,12 +38,18 @@ GATE_HELD = {"lane": "x", "verdict": "held",
              "conflict_summary": None, "lane_conflicts": []}
 
 
-def make_stub(d, gate_reply, gate_rc, status_reply=None, log=None):
-    """A fake `cys` that answers `repair gate` and `repair status` and records its argv."""
+def rust_merge_ticket():
+    """A5795: the Mac words of src/pack.rs `GUIDE_MERGE_TICKET` (`cys pack-ownership <rel> --guide merge-ticket`)."""
+    with open(os.path.join(os.path.dirname(os.path.dirname(BIN)), "src", "pack.rs"), encoding="utf-8") as f:
+        return re.search(r'^pub const GUIDE_MERGE_TICKET: &str = "([^"\\\n]*)";$', f.read(), re.M).group(1)
+
+
+def make_stub(d, gate_reply, gate_rc, status_reply=None, log=None, guide=None):
+    """A fake `cys` that answers `repair gate`, `repair status` and (with `guide`) the merge ticket's sentence, and records its argv."""
     os.makedirs(d, exist_ok=True)
     payload = os.path.join(d, "replies.json")
     with open(payload, "w", encoding="utf-8") as f:
-        json.dump({"gate": gate_reply, "gate_rc": gate_rc, "status": status_reply, "log": log}, f)
+        json.dump({"gate": gate_reply, "gate_rc": gate_rc, "status": status_reply, "log": log, "guide": guide}, f)
     script = os.path.join(d, "cys_stub.py")
     with open(script, "w", encoding="utf-8") as f:
         f.write(
@@ -55,6 +62,8 @@ def make_stub(d, gate_reply, gate_rc, status_reply=None, log=None):
             "    print(json.dumps(r['gate'])); sys.exit(r['gate_rc'])\n"
             "if a[:2] == ['repair', 'status'] and r['status'] is not None:\n"
             "    print(json.dumps(r['status'])); sys.exit(0)\n"
+            "if a[:1] == ['pack-ownership'] and a[2:] == ['--guide', 'merge-ticket', '--json'] and r['guide'] is not None:\n"
+            "    print(json.dumps(r['guide'])); sys.exit(0)\n"
             "sys.exit(3)\n" % payload)
     if os.name == "nt":
         with open(os.path.join(d, "cys.cmd"), "w", encoding="utf-8") as f:
@@ -139,7 +148,7 @@ class TicketGate(unittest.TestCase):
         self.assertEqual(out, orch.build_task_ticket("T", "S", "C", "worker", rules=rules, prereq_block=prereq,
                                                     probes=orch._split_csv(None)) + "\n")
         self.assertIn("작업 배정 관문: 열림", err)
-        self.assertEqual(self.calls()[0][:4], ["repair", "gate", "--lane", "base"])
+        self.assertEqual(next(c for c in self.calls() if c[0] == "repair")[:4], ["repair", "gate", "--lane", "base"])
 
     # T-1 · I1: HELD → an ordinary ticket is refused, the cause said, nothing on stdout
     def test_held_gate_refuses_an_ordinary_ticket_and_says_why(self):
@@ -155,7 +164,7 @@ class TicketGate(unittest.TestCase):
         with path_with(self.stub(GATE_HELD, 95)):
             rc, out, err = run_tp(repair="R-3")
         self.assertEqual(rc, 0, err)
-        self.assertIn("[작업 위임", out)
+        self.assertRegex(out, r"^\[Task delegation [0-9a-f]{8} — includes the four absolute-emphasis rules · work management anchor\]\n")
         self.assertIn("수리 티켓이라 낸다", err)
 
     # T-4 · I1 (5): the local read cannot run → ordinary tickets held, saying why; a repair ticket goes out
@@ -177,7 +186,7 @@ class TicketGate(unittest.TestCase):
             self.assertEqual(out, "", name)
             self.assertIn("확인할 수 없어", err, name)
             self.assertEqual(rc2, 0, name)
-            self.assertIn("[작업 위임", out2, name)
+            self.assertRegex(out2, r"^\[Task delegation [0-9a-f]{8} — includes the four absolute-emphasis rules · work management anchor\]\n", name)
 
     # T-5 · Q4: HQ building a ticket for a department asks THAT department's gate
     def test_a_ticket_for_a_department_asks_the_departments_gate(self):
@@ -190,7 +199,7 @@ class TicketGate(unittest.TestCase):
         with path_with(self.stub(GATE_OPEN, 0)):
             rc, _, err = run_tp(surface="dept-a/surface:5")
         self.assertEqual(rc, 0, err)
-        self.assertEqual(self.calls()[0][:4], ["repair", "gate", "--lane", want])
+        self.assertEqual(next(c for c in self.calls() if c[0] == "repair")[:4], ["repair", "gate", "--lane", want])
         # a department the registry does not know → not resolvable → held (never "open by default")
         with path_with(self.stub(GATE_OPEN, 0)):
             rc, out, err = run_tp(surface="dept-zz/surface:5")
@@ -257,6 +266,20 @@ class TicketGate(unittest.TestCase):
         with path_with(self.stub(GATE_HELD, 95, None)):
             rc, out, err = run_tp(merge="R-7")
         self.assertEqual((rc, out), (2, ""), "a record that cannot be read gives no ticket")
+
+    # A5795 (rule 0 · CEO A5840): step 3 of a protected repair's ticket is the sentence `cys` returns for this system;
+    #   without an answer (an older binary) it names no approval and points to the repair's own status
+    def test_merge_ticket_step_3_comes_from_cys(self):
+        status = {"repair": "R-7", "trigger": "update", "classification": "boot_critical",
+                  "files": [{"rel": "hooks/guard.sh", "kind": "edit"}]}
+        mac = "  3) 리뷰어1·리뷰어2 서명 뒤: cys repair submit <새 수리 번호>  (주인의 최종 승인은 이 부서의 승인 탭)"
+        for guide, want in ((rust_merge_ticket(), mac), ("<<merge-ticket>>", "  3) <<merge-ticket>>"),
+                            (None, "  3) 리뷰어1·리뷰어2 서명을 받는다 — 그다음 할 일은 cys repair status <새 수리 번호> 가 말한다")):
+            d = make_stub(os.path.join(self.tmp, "bin"), GATE_HELD, 95, status, self.log, guide)
+            with path_with(d):
+                rc, out, err = run_tp(merge="R-7")
+            self.assertEqual(rc, 0, err)
+            self.assertIn(want, out.splitlines(), "a5795 B12 merge-ticket: not the words cys returned")
 
     # RULINGS IK2: the merge ticket prints the department row's reason (the worker learns that R's bytes never
     # arrived, or that its check failed) — the row of the lane the ticket is FOR, nothing of another lane
@@ -416,7 +439,7 @@ class TicketGate(unittest.TestCase):
                     self.assertEqual(v["lane"], key)
                     rc, out, err = run_tp(surface="sales/surface:5")
                 self.assertEqual(rc, 0, err)
-                self.assertIn("[작업 위임", out)
+                self.assertRegex(out, r"^\[Task delegation [0-9a-f]{8} — includes the four absolute-emphasis rules · work management anchor\]\n")
         finally:
             for k, v in saved.items():
                 if v is None:

@@ -1630,9 +1630,14 @@ class DeadlockRootShadowTest(unittest.TestCase):
 
 # ── 「스스로 해결」(0.15.0 · 설계 §4-4 · §6-4 (3)(7) · RULINGS G4, S2 · track T3) — 열린 결함 한 줄 ──────────
 #   접수는 장부의 한 줄이고 마스터 큐로 가지 않는다. 5분 보고 관문은 이 부서의 열린 집합이 **바뀔 때만**
-#   한 줄("열린 결함 N건 — 워커에게 맡길 것")을 master 에게 넣는다(RULINGS AD5 — N = 이 부서의 서로 다른
+#   열린 결함 접수 기록의 분류 안내를 master 에게 넣는다(RULINGS AD5 — N = 이 부서의 서로 다른
 #   열린 서명 · 마지막 배달 키는 게이트 상태에). `cys` 부재·실패·shadow 는 아무것도 보내지 않는다.
 #   라이브 무접촉: 시험 대역 러너 + 임시 폴더의 가짜 `cys` + 임시 JAVIS_ROOT.
+# v0.15.5 key for the two signatures sorted and joined with a newline: aa, bb.
+OPEN_DEFECT_0155_KEY = "repair-open-defects-80c0d5c7137871ba"
+OPEN_DEFECT_TRIAGE_TWO = "이 레인의 열린 결함 접수 기록 2건 확인 — 분류 필요"
+
+
 def _defect_gate(state_dir, runner, source):
     clk = Clock(1_000_000.0)
     return G.Gate(state_dir, runner, cycle_minutes=5, now_epoch_fn=clk.now_epoch,
@@ -1660,10 +1665,11 @@ class OpenDefectLine(unittest.TestCase):
         self.assertEqual(len(wakes), 1, r.enqueues)
         to, task, body, idem, severity = wakes[0]
         self.assertEqual(to, "master")
-        self.assertEqual(body, "열린 결함 2건 — 워커에게 맡길 것")
-        self.assertTrue(idem.startswith("repair-open-defects-"))
-        self.assertEqual(severity, G.SEV_INFO)
+        self.assertEqual(task, "repair-open-defects")
+        self.assertEqual(idem, OPEN_DEFECT_0155_KEY)
+        self.assertEqual(severity, "info")
         self.assertIn("master", r.drains)
+        self.assertEqual(body, OPEN_DEFECT_TRIAGE_TWO)
 
     def test_same_open_set_same_key_new_defect_new_key(self):
         """Rewritten for RULINGS AD5 (the line is sent when the open set CHANGES, not per tick): the
@@ -1686,6 +1692,25 @@ class OpenDefectLine(unittest.TestCase):
         r2 = self.run_once(lambda: (True, "base", ["aa", "bb"]))
         self.assertEqual(_defect_wakes(r2), [], r2.enqueues)
         self.assertEqual(sum(len(_defect_wakes(r)) for r in (r1, r2)), 1)
+
+    def test_pre_upgrade_keys_stay_quiet_and_untouched(self):
+        gate_dir = os.path.join(self.tmp, "gate")
+        os.makedirs(gate_dir)
+        state_path = os.path.join(gate_dir, G.OPEN_DEFECT_STATE_FILE)
+        legacy = {"key": OPEN_DEFECT_0155_KEY, "count": 2, "at": 7}
+        delivered = dict(legacy, attempts=1, budget=3, delivered=True)
+        for record in (delivered, legacy):
+            with self.subTest(delivered=record.get("delivered")):
+                original = json.dumps(record, indent=2).encode("utf-8") + b"\n"
+                with open(state_path, "wb") as state:
+                    state.write(original)
+                runner = FakeRunner(report_ok=False, err="collector absent")
+                gate = _defect_gate(gate_dir, runner, lambda: (True, "base", ["bb", "aa"]))
+                self.assertEqual(gate._open_defect_line(shadow=False), 0)
+                self.assertEqual(runner.enqueues, [])
+                self.assertEqual(runner.drains, [])
+                with open(state_path, "rb") as state:
+                    self.assertEqual(state.read(), original)
 
     def test_set_closing_then_reopening_is_a_change_and_failures_keep_the_memory(self):
         self.assertEqual(len(_defect_wakes(self.run_once(lambda: (True, "base", ["aa"])))), 1)
@@ -2146,7 +2171,11 @@ class CollectOpenDefects(unittest.TestCase):
         envlog = os.path.join(d, "env.log")
         p = os.path.join(d, "cys")
         with open(p, "w", encoding="utf-8") as f:
-            f.write("#!/bin/sh\nprintf '%%s\\n' \"$CYS_NO_AUTOSTART\" > '%s'\ncat <<'JSON'\n%s\nJSON\nexit %d\n" % (envlog, body, rc))
+            f.write(
+                "#!/bin/sh\nprintf '%%s\\n' \"$CYS_NO_AUTOSTART\" > '%s'\n"
+                "printf '%%s\\n' \"$@\" > '%s'\ncat <<'JSON'\n%s\nJSON\nexit %d\n"
+                % (envlog, envlog + ".argv", body, rc)
+            )
         os.chmod(p, 0o755)
         return p, envlog
 
@@ -2171,6 +2200,61 @@ class CollectOpenDefects(unittest.TestCase):
         self.assertEqual(G.collect_open_defects(cys2), (True, "dept-1", ["s3", "s4"]))
         with open(envlog, encoding="utf-8") as f:
             self.assertEqual(f.read().strip(), "1", "CYS_NO_AUTOSTART=1 must be passed")
+
+    def mixed_intake_wake(self):
+        doc = {
+            "lane": "base",
+            "open_defects": 99,
+            "defects": [
+                {"signature": "aa", "open": True, "lanes": ["base"], "reporters": ["detector"],
+                 "first_line": "queued send failed"},
+                {"signature": "bb", "open": True, "lanes": ["dept-1", "base"]},
+                {"signature": "aa", "open": True, "lanes": ["base"]},
+                {"signature": "cc", "open": False, "lanes": ["base"], "joined": "R-1"},
+                {"signature": "dd", "open": False, "lanes": ["base"], "closed": {"reason": "closed"}},
+                {"signature": "ee", "open": False, "lanes": ["base"], "merged_into": "bb"},
+                {"signature": "ff", "open": True, "lanes": ["dept-1"]},
+            ],
+        }
+        cys, envlog = self.fake_cys(json.dumps(doc))
+        with tempfile.TemporaryDirectory(prefix="gate-mixed-intake-") as state_dir:
+            runner = FakeRunner(report_ok=False, err="collector absent")
+            observed = []
+
+            def collect():
+                result = G.collect_open_defects(cys)
+                observed.append(result)
+                return result
+
+            gate = _defect_gate(state_dir, runner, collect)
+            enqueued = gate._open_defect_line(shadow=False)
+            state_path = os.path.join(state_dir, G.OPEN_DEFECT_STATE_FILE)
+            with open(state_path, encoding="utf-8") as state:
+                remembered = json.load(state)
+        return observed, runner, enqueued, envlog, remembered
+
+    @unittest.skipIf(os.name == "nt", "shell fake")
+    def test_mixed_intake_preserves_the_master_wake_contract(self):
+        observed, runner, enqueued, envlog, remembered = self.mixed_intake_wake()
+        self.assertEqual(observed, [(True, "base", ["aa", "bb"])])
+        self.assertEqual(enqueued, 1)
+        self.assertEqual(len(runner.enqueues), 1)
+        to, task, _, idem, severity = runner.enqueues[0]
+        self.assertEqual((to, task, idem, severity),
+                         ("master", "repair-open-defects", OPEN_DEFECT_0155_KEY, "info"))
+        self.assertEqual(runner.drains, ["master"])
+        self.assertEqual((remembered["key"], remembered["count"], remembered["attempts"],
+                          remembered["budget"], remembered["delivered"]),
+                         (OPEN_DEFECT_0155_KEY, 2, 1, 3, True))
+        with open(envlog, encoding="utf-8") as f:
+            self.assertEqual(f.read().splitlines(), ["1"])
+        with open(envlog + ".argv", encoding="utf-8") as f:
+            self.assertEqual(f.read().splitlines(), ["repair", "list", "--json"])
+
+    @unittest.skipIf(os.name == "nt", "shell fake")
+    def test_mixed_intake_notice_asks_for_triage(self):
+        _, runner, _, _, _ = self.mixed_intake_wake()
+        self.assertEqual([wake[2] for wake in runner.enqueues], [OPEN_DEFECT_TRIAGE_TWO])
 
     @unittest.skipIf(os.name == "nt", "shell fake")
     def test_failures_send_nothing(self):
@@ -2203,8 +2287,8 @@ class OpenDefectLineFollowsThePause(unittest.TestCase):
         self.assertEqual(self.run_once(lambda: "held"), [], "still held — nothing remembered")
         sent = self.run_once(lambda: "send")
         self.assertEqual(len(sent), 1, "the first tick after the pause sends the line")
-        self.assertEqual(sent[0][2], "열린 결함 2건 — 워커에게 맡길 것", "the text is unchanged")
         self.assertEqual(self.run_once(lambda: "send"), [], "and only when the set changes, as before")
+        self.assertEqual(sent[0][2], OPEN_DEFECT_TRIAGE_TWO)
 
     def test_grant_off_sends_as_today(self):
         self.assertEqual(len(self.run_once(lambda: "send")), 1)

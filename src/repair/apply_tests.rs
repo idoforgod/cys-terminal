@@ -1959,6 +1959,61 @@ fn a_live_descendant_after_a_successful_exit_is_killed_and_reported() {
     assert!(pid_gone(pid), "the descendant (pid {pid}) was killed");
 }
 
+/// OWNED-GROUP-EPERM: macOS answers EPERM for a group whose only member left has ended and was not collected yet. A check
+/// that passed is good then: the group is asked again. The member here is real, a child of this test put into the group of the
+/// runner's child; it is collected right after the first EPERM. Never collected, it is reported as before.
+#[cfg(target_os = "macos")]
+#[test]
+fn an_ended_uncollected_member_of_the_group_does_not_fail_a_passed_check() {
+    use std::os::unix::process::CommandExt as _;
+    let collect = |pid: libc::pid_t| {
+        // SAFETY: this test's own ended child, by its exact pid.
+        assert_eq!(unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) }, pid);
+    };
+    for collected in [true, false] {
+        let r = rig(if collected { "groupeperm" } else { "groupheld" });
+        let (named, ready) = (r.base.join("group"), r.base.join("ready"));
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.arg("-c").arg(format!(
+            "echo $$ > '{0}.new'; mv '{0}.new' '{0}'; while [ ! -e '{1}' ]; do sleep 0.01; done; echo passed",
+            named.display(),
+            ready.display()
+        ));
+        // a group of its own in this test's session, so that this test may put a member into it
+        cmd.process_group(0);
+        cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
+        let member = std::thread::spawn(move || {
+            let group: i32 = loop {
+                match std::fs::read_to_string(&named) {
+                    Ok(t) => break t.trim().parse().expect("the runner's child wrote its pid"),
+                    Err(_) => std::thread::yield_now(),
+                }
+            };
+            let ended = std::process::Command::new("/usr/bin/true").process_group(group).spawn().expect("a member of the group");
+            let pid = ended.id();
+            // SAFETY: `info` is a plain out-value; WNOWAIT looks at the ended child and leaves it uncollected.
+            let seen = unsafe {
+                let mut info: libc::siginfo_t = std::mem::zeroed();
+                libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOWAIT)
+            };
+            assert_eq!(seen, 0, "the member has ended");
+            std::fs::write(&ready, b"").unwrap();
+            pid as libc::pid_t
+        });
+        if collected {
+            ON_GROUP_EPERM.with(|c| *c.borrow_mut() = Some(Box::new(move || collect(member.join().unwrap()))));
+            let res = run_bounded(cmd, Duration::from_secs(60));
+            assert!(ON_GROUP_EPERM.with(|c| c.borrow_mut().take()).is_none(), "the group never answered EPERM: {res:?}");
+            assert_eq!(res.expect("the check passed and nothing is left").trim(), "passed");
+        } else {
+            let res = run_bounded(cmd, Duration::from_secs(4));
+            collect(member.join().unwrap());
+            let msg = format!("{res:?}");
+            assert!(matches!(res, Err(RepairError::CheckFailed(_))) && msg.contains("멈추지 못했습니다"), "{msg}");
+        }
+    }
+}
+
 /// DR3: a child that ignores SIGTERM (and would take long to end) is stopped and the call returns
 /// within its deadline; a kill that FAILS is reported truthfully, the call still returns.
 #[cfg(unix)]
@@ -3061,6 +3116,10 @@ const READ_DEFAULT_CENSUS: &[(&str, &str, &str, usize, &str)] = &[
     ("apply.rs", "after_seal_move_in", "conservative", 1, "as step4"),
     ("apply.rs", "apply_candidate_in_until", "not-a-read", 1, "a lookup in the record already read"),
     ("apply.rs", "begun_in_another_generation", "evidence", 1, "an unreadable generation → another generation: not revertible (FI1)"),
+    // row 9b (702fc59a..a9ff0349) added `checked_revert` without these rows; listed in INT red pins
+    ("apply.rs", "checked_revert", "not-a-read", 1, "the ordering time: the probation's applied_at, else the row's updated_at — fields of the row read with ? before"),
+    ("apply.rs", "checked_revert", "evidence", 1, "a row without probation → Unknown binding (as revert_in)"),
+    ("apply.rs", "checked_revert", "conservative", 2, "M2's early mirror of run_op step 0: a missing or unreadable parent or vault folder only skips this early refusal; run_op step 0 (create_dir_all + same_filesystem → Declined / Err) still decides before the live file is moved"),
     ("apply.rs", "drop", "not-a-read", 5, "apply_candidate_in's tail: lookups in values already read"),
     ("apply.rs", "drop", "conservative", 3, "the approved copy not built / the reference not measured → F9 Unknown later / no failure attributed"),
     ("apply.rs", "dry_run_measurement", "reported", 1, "no rows → the step declines"),
@@ -3107,10 +3166,10 @@ const READ_DEFAULT_CENSUS: &[(&str, &str, &str, usize, &str)] = &[
     ("boot_critical.rs", "pack_roots", "outside", 2, "another track's file, not changed by T6"),
     ("boot_critical.rs", "physical_form", "outside", 3, "another track's file, not changed by T6"),
     ("boot_critical.rs", "run_query", "outside", 2, "another track's file, not changed by T6"),
-    ("boot_critical_derive.rs", "awakening_hooks", "outside", 2, "another track's file, not changed by T6"),
     ("boot_critical_derive.rs", "bindings_impl", "outside", 6, "another track's file, not changed by T6"),
     ("boot_critical_derive.rs", "by_construction_census", "outside", 5, "another track's file, not changed by T6"),
     ("boot_critical_derive.rs", "derive", "outside", 10, "another track's file, not changed by T6"),
+    ("boot_critical_derive.rs", "derive", "reported", 1, "0156-PARTHOOKS: a `RULE_PART_HOOKS` that cannot be read goes into `errs`, and `derive` ends in an Err naming it"),
     ("boot_critical_derive.rs", "file_kind_check", "outside", 1, "another track's file, not changed by T6"),
     ("boot_critical_derive.rs", "has_err_trap", "outside", 1, "another track's file, not changed by T6"),
     ("boot_critical_derive.rs", "has_errexit", "outside", 1, "another track's file, not changed by T6"),
@@ -3120,6 +3179,7 @@ const READ_DEFAULT_CENSUS: &[(&str, &str, &str, usize, &str)] = &[
     ("boot_critical_derive.rs", "preflight_census", "outside", 1, "another track's file, not changed by T6"),
     ("boot_critical_derive.rs", "protection_closure", "outside", 1, "another track's file, not changed by T6"),
     ("boot_critical_derive.rs", "py_def_body", "outside", 1, "another track's file, not changed by T6"),
+    ("boot_critical_derive.rs", "rust_hooks", "not-a-read", 2, "`awakening_hooks` until 0156-PARTHOOKS: the end of an entry and of its timeout in text already read; a missing field, an unreadable timeout or a wrong number of entries is an Err"),
     ("boot_critical_derive.rs", "shell_commands", "outside", 1, "another track's file, not changed by T6"),
     ("boot_critical_derive.rs", "value", "outside", 1, "another track's file, not changed by T6"),
     ("durable.rs", "full_flush_file", "not-a-read", 2, "an errno"),
@@ -4188,10 +4248,10 @@ fn the_sentence_about_other_departments_is_true_for_each_class() {
     let approval_form = "기동 필수·보호장치 관련 수리는 다른 부서에 저절로 전해지지 않습니다 — 다른 부서에는 그 부서 자신의 수리(cys repair begin … --resolves R-7)와 두 리뷰어의 서명, 그 부서에서의 주인 최종 승인으로만 들어갑니다";
     let carried_form = "이 수리는 각 부서의 데몬이 그 부서에 전파합니다 — 파일이 다른 부서는 제 바이트를 그대로 두고 그 수리를 충돌로 보입니다";
     for c in [Classification::BootCritical, Classification::ProtectionRelated] {
-        assert_eq!(reach_of_other_departments(c, "R-7"), approval_form, "{c:?}");
+        assert_eq!(reach_of_other_departments_on(c, "R-7", false), approval_form, "{c:?}");
     }
     for c in [Classification::General, Classification::RuleDocument, Classification::DaemonSource] {
-        assert_eq!(reach_of_other_departments(c, "R-7"), carried_form, "{c:?}");
+        assert_eq!(reach_of_other_departments_on(c, "R-7", false), carried_form, "{c:?}");
     }
     // the approved apply asked in another department
     let r = rig("il2apply");
@@ -4209,7 +4269,7 @@ fn the_sentence_about_other_departments_is_true_for_each_class() {
     ledger::write_record_in(&r.root, &rec).unwrap();
     let env = r.env(&NoFaults, ApplyForm::Exchange);
     let e = format!("{:?}", apply_candidate_in(&env, &id, &[CandidateFile { rel: "hooks/g.sh".into(), staged: staging, mode: 0o644 }], &|_, _, _| Ok(()), &pass_check, &pass_ref, &no_repair_lock).expect_err("another department"));
-    assert!(e.contains(approval_form), "{e}");
+    assert!(e.contains(&reach_of_other_departments(Classification::BootCritical, "R-7")), "{e}");
     assert!(!e.contains("다른 부서는 전파"), "{e}");
 }
 
@@ -4237,4 +4297,34 @@ fn an_approved_copy_of_an_older_generation_is_not_the_approved_copy() {
         !matches!(resolve_approved_copy_in(&r.root, &r.pack, &r.lane, rel), ApprovedCopy::Approved { .. }),
         "an older generation's approved copy resolves as Approved — M10 would put it back"
     );
+}
+
+// ───────────────────────────── A5795 — another department, per OS ─────────────────────────────
+
+#[test]
+fn a5795_b5_other_departments_mac_bytes() {
+    for c in [Classification::BootCritical, Classification::ProtectionRelated] {
+        assert_eq!(
+            reach_of_other_departments_on(c, "R-7", false),
+            "기동 필수·보호장치 관련 수리는 다른 부서에 저절로 전해지지 않습니다 — 다른 부서에는 그 부서 자신의 수리(cys repair begin … --resolves R-7)와 두 리뷰어의 서명, 그 부서에서의 주인 최종 승인으로만 들어갑니다",
+            "{c:?}"
+        );
+    }
+    assert_eq!(
+        reach_of_other_departments(Classification::BootCritical, "R-7"),
+        reach_of_other_departments_on(Classification::BootCritical, "R-7", cfg!(windows))
+    );
+}
+
+#[test]
+fn a5795_b5_other_departments_windows() {
+    for c in [Classification::BootCritical, Classification::ProtectionRelated] {
+        let t = reach_of_other_departments_on(c, "R-7", true);
+        crate::repair::platform::a5795_assert_says_the_facts("B5", &t);
+        assert!(t.contains("cys repair begin … --resolves R-7"), "{t}");
+        assert!(!t.contains("주인 최종 승인으로만"), "{t}");
+    }
+    for c in [Classification::General, Classification::RuleDocument, Classification::DaemonSource] {
+        assert_eq!(reach_of_other_departments_on(c, "R-7", true), reach_of_other_departments_on(c, "R-7", false), "{c:?}");
+    }
 }

@@ -31,6 +31,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import phoenix_plan_rig as rig  # noqa: E402
@@ -384,6 +385,12 @@ def harness_mode():
                         out[os.path.relpath(q, h.HARN_DIR)] = hashlib.sha256(open(q, "rb").read()).hexdigest()
             return out
 
+        # The daemon fills "seat" only at its own tick (every 5 s; before it "unknown", and "occupied" while the shell still
+        # starts). Look first when the new seat has settled, or that tick, falling into the plan run, reads as an effect of
+        # the plan. The comparison below is unchanged.
+        end = time.monotonic() + 60
+        while time.monotonic() < end and not all(row[3] == "empty" for row in norm_status() or [(None,) * 4]):
+            time.sleep(0.5)
         s0, f0 = norm_status(), files()
         env = dict(os.environ, PHOENIX_CYS=cys)
         p = subprocess.run([sys.executable, "-B", SUBJECT_PH, "--socket", h.HARN_SOCK, "plan"], env=env,

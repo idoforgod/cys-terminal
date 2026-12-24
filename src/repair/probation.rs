@@ -421,7 +421,7 @@ fn hook_terminal_obligations(env: &JobEnv<'_>, report: &mut TickReport) {
 
 // ───────────────────────────── the start-time pass (AK7 + DEFERRED #49) ─────────────────────────────
 
-fn in_force(rec: &RepairRecord) -> bool {
+pub(super) fn in_force(rec: &RepairRecord) -> bool {
     matches!(rec.state, RepairState::Probation | RepairState::InUse)
 }
 
@@ -1236,6 +1236,14 @@ pub fn findings_path_in(root: &Path, lane: &LaneKey) -> PathBuf {
 /// The ONE way back for a changed boot-critical file (RULINGS CP1 (a)): an ordinary repair — never a
 /// hand copy.
 pub fn m10_way_back(rel: &str) -> String {
+    m10_way_back_on(rel, super::platform::on_windows())
+}
+
+/// A5795: [`m10_way_back`] per OS form (`windows` = what a Windows user can do today).
+pub fn m10_way_back_on(rel: &str, windows: bool) -> String {
+    if windows {
+        return format!("cys repair begin --files {rel} --trigger <계기> → 예행·검토 서명까지 — {}", super::platform::windows_repair_truth(Some(rel)));
+    }
     format!("cys repair begin --files {rel} --trigger <계기> → 예행·검토 서명 → 주인 최종 승인")
 }
 

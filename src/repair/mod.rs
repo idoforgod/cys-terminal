@@ -28,6 +28,10 @@ pub mod probation;
 pub mod propagate;
 pub mod reapply_claim;
 pub mod rehearsal;
+/// The release battery's list: every repair in force is contained, local or refused (test code only).
+#[cfg(test)]
+#[path = "release_list_tests.rs"]
+mod release_list;
 /// Track T5b — the replay rules shared by the rehearsal runner and the screen (C4 BH2, BK1, BL1).
 pub mod replay;
 pub mod roles;

@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 // ★(0.14.43 · RQFIX2 m-2) PTY master raw fd 캐시(`Surface::pty_master_fd`)는 unix 전용이다.
 #[cfg(unix)]
 use std::sync::atomic::AtomicI32;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 use tokio::sync::broadcast;
 
@@ -46,60 +46,39 @@ pub(crate) mod winjob {
         OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
     };
 
-    // 데몬 소유 Job(프로세스 수명 = 핸들 수명, 명시 close 없음 → 프로세스 종료 시 OS 가 닫아 KILL 발동).
-    //   HANDLE(=*mut c_void)은 !Send 이므로 usize 로 보관한다(핸들 값 자체는 프로세스 전역 유효).
-    static JOB: OnceLock<usize> = OnceLock::new();
+    use std::os::windows::io::{AsRawHandle, AsHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
 
-    fn job() -> HANDLE {
-        (*JOB.get_or_init(|| unsafe {
+    // Only a configured kill job is permanent. A failed attempt leaves the next
+    // seat free to retry. A concurrent loser drops its own still-empty handle.
+    static JOB: OnceLock<OwnedHandle> = OnceLock::new();
+
+    pub(crate) fn parent() -> Option<BorrowedHandle<'static>> {
+        crate::conpty_exit::once_ready(&JOB, || unsafe {
             let h = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-            if !h.is_null() {
-                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-                SetInformationJobObject(
-                    h,
-                    JobObjectExtendedLimitInformation,
-                    (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
-                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-                );
+            if h.is_null() {
+                return None;
             }
-            h as usize
-        })) as HANDLE
+            let owner = OwnedHandle::from_raw_handle(h);
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                h,
+                JobObjectExtendedLimitInformation,
+                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of_val(&info) as u32,
+            );
+            (ok != 0).then_some(owner)
+        }).map(AsHandle::as_handle)
     }
 
-    /// PTY 자식(pid)을 데몬 소유 Job(KILL_ON_JOB_CLOSE)에 편입 — 데몬 사후 자식·손자 동반사망(mac SIGKILL 대칭).
-    /// ★post-spawn 편입: portable-pty(ConPTY)가 pseudoconsole 핸드셰이크를 위해 자식을 즉시 실행해야 하므로
-    /// CREATE_SUSPENDED→resume 은 ConPTY 계약과 충돌한다 — 채택하지 않았다. 편입 이후 자식이 만드는 손자는
-    /// Job 을 상속(자동 편입)하고, 편입 직전 sub-ms 창의 손자만 이론적 이탈(에이전트 실무상 무해). best-effort
-    /// (실패해도 스폰을 죽이지 않는다 — 잔존 위험은 unix 대비로만 존재, 가용성 우선).
-    pub fn assign_child(pid: u32) {
-        if pid == 0 {
-            return;
-        }
-        unsafe {
-            let j = job();
-            if j.is_null() {
-                return;
-            }
-            let proc = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
-            if !proc.is_null() {
-                AssignProcessToJobObject(j, proc);
-                CloseHandle(proc);
-            }
-        }
-    }
-
-    /// ★(0.14.56 PHX · r1 §7-2 · r2 §6-2) `assign_child` 와 같은 몸통이되 편입 성공 여부를 돌려준다 —
-    /// 실패는 호출자가 N9(`데몬 Job`)로 알린다(PTY 경로는 `assign_child` 그대로).
+    /// Non-PTY hook children still use the existing explicit assignment.
     pub fn try_assign_child(pid: u32) -> bool {
         if pid == 0 {
             return false;
         }
         unsafe {
-            let j = job();
-            if j.is_null() {
-                return false;
-            }
+            let Some(parent) = parent() else { return false };
+            let j = parent.as_raw_handle();
             let proc = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
             if proc.is_null() {
                 return false;
@@ -211,6 +190,11 @@ pub struct QueueEntry {
     /// cycle owner). The WAL row carries it only when true (ordinary rows stay byte-identical); an old daemon drops it (= ordinary).
     #[serde(default)]
     pub authoritative: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) claude_slot: Option<crate::claude_slot::delivery::QueueStamp>,
+    /// Who sent it and the order it states, for its receipt (receipts::note); null = the daemon's own text or an older entry. On a wake line: `feed_item`, no sender.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub(crate) receipt: Value,
 }
 
 /// ★(0.14.31 · WP-5 M) 큐 항목 TTL 기본(초) = 6h. env `CYS_QUEUE_TTL_SECS` 가 덮는다
@@ -247,6 +231,12 @@ pub fn queue_entry_row(surface_id: u64, role: &Option<String>, e: &QueueEntry) -
     if e.authoritative {
         row["authoritative"] = json!(true);
     }
+    if let Some(stamp) = &e.claude_slot {
+        row["claude_slot"] = json!(stamp);
+    }
+    if !e.receipt.is_null() {
+        row["receipt"] = e.receipt.clone();
+    }
     row
 }
 
@@ -255,6 +245,10 @@ pub fn queue_entry_row(surface_id: u64, role: &Option<String>, e: &QueueEntry) -
 /// 살아있는 surface 없는 복원분을 다룰 때 쓴다(원장 묘비·응답 재료).
 pub fn queue_entry_from_row(it: &Value) -> QueueEntry {
     QueueEntry {
+        claude_slot: it.get("claude_slot").map(|stamp| {
+            serde_json::from_value(stamp.clone())
+                .unwrap_or(crate::claude_slot::delivery::QueueStamp::Malformed)
+        }),
         id: it
             .get("id")
             .and_then(|v| v.as_str())
@@ -289,6 +283,7 @@ pub fn queue_entry_from_row(it: &Value) -> QueueEntry {
             .and_then(|v| v.as_bool())
             .unwrap_or(false),
         authoritative: it.get("authoritative").and_then(|v| v.as_bool()).unwrap_or(false),
+        receipt: it.get("receipt").cloned().unwrap_or_default(),
     }
 }
 
@@ -344,6 +339,9 @@ pub fn queue_entry_ttl_age_secs(e: &QueueEntry, now: f64) -> f64 {
 pub fn queue_entry_expired(e: &QueueEntry, now: f64, default_ttl: u64) -> bool {
     if e.expired_at.is_some() {
         return false;
+    }
+    if let Some(stamp) = &e.claude_slot {
+        return stamp.expired_at(now);
     }
     let ttl = queue_entry_ttl_secs(e, default_ttl);
     ttl > 0 && queue_entry_ttl_age_secs(e, now) >= ttl as f64
@@ -758,6 +756,144 @@ pub(crate) fn queue_merge_insert_pos(q: &VecDeque<QueueEntry>, at: f64, seq: u64
     }
     q.len()
 }
+/// Only emergency jobs obtain a ticket. The generation keeps an old completion
+/// from revoking or settling a later writer on the same fire.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EmergencyResolution { Zero, InFlight(u64), Effect }
+#[derive(Debug, Default)]
+pub(crate) struct FirstCall(AtomicU64);
+impl FirstCall {
+    const OPEN: u64 = 1;
+    const ZERO: u64 = 2;
+    const ENTERED: u64 = 3;
+    const EFFECT: u64 = 4;
+    /// A definitive zero after native entry (row 37 FIX2): never re-armed, unlike ZERO.
+    const ZERO_ENTERED: u64 = 5;
+    /// A new generation for a new emergency fire. Refused (false) while a first native
+    /// call is ENTERED: no re-arm before that attempt's terminal.
+    pub(crate) fn reset(&self) -> bool {
+        self.0
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                ((n & 7) != Self::ENTERED).then(|| {
+                    n.checked_add(8).expect("first-call generation exhausted") & !7
+                })
+            })
+            .is_ok()
+    }
+    pub(crate) fn arm(&self) -> Option<u64> {
+        let old = self
+            .0
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                if matches!(n & 7, 0 | Self::ZERO) {
+                    n.checked_add(8).map(|v| (v & !7) | Self::OPEN)
+                } else {
+                    None
+                }
+            })
+            .ok()?;
+        Some(((old + 8) & !7) | Self::OPEN)
+    }
+    pub(crate) fn invalidate(&self) -> bool {
+        matches!(self.resolution(), EmergencyResolution::Zero)
+    }
+    pub(crate) fn resolution(&self) -> EmergencyResolution {
+        let mut word=self.0.load(Ordering::Acquire);
+        loop {
+            match word & 7 {
+                Self::ENTERED=>return EmergencyResolution::InFlight(word & !7),
+                Self::EFFECT=>return EmergencyResolution::Effect,
+                Self::OPEN=>{},
+                _=>return EmergencyResolution::Zero,
+            }
+            match self.0.compare_exchange_weak(word,(word & !7)|Self::ZERO,Ordering::AcqRel,Ordering::Acquire){
+                Ok(_)=>return EmergencyResolution::Zero, Err(next)=>word=next,
+            }
+        }
+    }
+    pub(crate) fn completed_effect(&self, generation:u64)->Option<bool> {
+        let word=self.0.load(Ordering::Acquire);
+        if word & !7 != generation {return None;}
+        match word & 7 {Self::EFFECT=>Some(true),Self::ENTERED=>Some(false),_=>None}
+    }
+    pub(crate) fn revoke(&self, t: u64) {
+        let _ = self.0.compare_exchange(
+            t,
+            (t & !7) | Self::ZERO,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+    pub(crate) fn still_open(&self, t: u64) -> bool {
+        self.0.load(Ordering::Acquire) == t
+    }
+    fn enter(&self, t: u64) -> bool {
+        self.0
+            .compare_exchange(
+                t,
+                (t & !7) | Self::ENTERED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+    fn finish_effect(&self, t: u64) {
+        let _ = self.0.compare_exchange(
+            (t & !7) | Self::ENTERED,
+            (t & !7) | Self::EFFECT,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+    /// The generation whose first native call is entered and has no terminal yet.
+    pub(crate) fn in_flight(&self) -> Option<u64> {
+        let word = self.0.load(Ordering::Acquire);
+        (word & 7 == Self::ENTERED).then_some(word & !7)
+    }
+    /// Settles attempt `t` as a zero. `Some(entered)` when it ends zero: `false` before native
+    /// entry (the open attempt is revoked), `true` for a definitive zero after native entry.
+    pub(crate) fn settled_zero(&self, t: u64, native_zero: bool) -> Option<bool> {
+        self.revoke(t);
+        if native_zero {
+            let _ = self.0.compare_exchange(
+                (t & !7) | Self::ENTERED,
+                (t & !7) | Self::ZERO_ENTERED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+        let word = self.0.load(Ordering::Acquire);
+        if word == (t & !7) | Self::ZERO {
+            Some(false)
+        } else {
+            (word == (t & !7) | Self::ZERO_ENTERED).then_some(true)
+        }
+    }
+}
+pub(crate) struct EmergencyWrite {
+    pub latch: Arc<FirstCall>,
+    pub generation: u64,
+    pub prepare: Box<dyn Fn() -> bool + Send + Sync>,
+    /// The attempt's zero terminal; the argument says whether native entry was reached.
+    pub zero: Box<dyn Fn(bool) + Send + Sync>,
+}
+/// On pre-handoff exits the handler, not the writer, still owns a proved zero.
+pub(crate) struct EmergencyHandoff(Option<Arc<InjectGuard>>);
+impl EmergencyHandoff {
+    pub(crate) fn new(guard: Option<&Arc<InjectGuard>>) -> Self {
+        Self(guard.filter(|g| g.cycle_spend.get().is_some()).cloned())
+    }
+    pub(crate) fn handed(&mut self) {
+        self.0 = None;
+    }
+}
+impl Drop for EmergencyHandoff {
+    fn drop(&mut self) {
+        if let Some(g) = &self.0 {
+            g.emergency_zero(false);
+        }
+    }
+}
+
 
 /// ★(0.14.31 · 리뷰 R1 · codex blocking) 큐 배달의 **인계 가드** — "판정이 본 화면"과 "실제로
 /// 바이트가 나가는 순간" 사이를 잇는 유일한 축.
@@ -863,6 +999,8 @@ pub struct InjectGuard {
     pub state: AtomicU8,
     /// Bounded wake only: cancellation cannot execute a settlement callback inline.
     cancel_wake: std::sync::OnceLock<ControllerWake>,
+    pub(crate) cycle_reading_deadline: std::sync::OnceLock<std::time::Instant>,
+    pub(crate) cycle_spend: std::sync::OnceLock<EmergencyWrite>,
 
 }
 
@@ -973,6 +1111,8 @@ impl InjectGuard {
             safety,
             state: AtomicU8::new(INJECT_PENDING),
             cancel_wake: std::sync::OnceLock::new(),
+            cycle_reading_deadline: std::sync::OnceLock::new(),
+            cycle_spend: Default::default(),
             #[cfg(test)]
             win_diag: crate::agent_queue_tests::WinDiag::default(),
             #[cfg(test)]
@@ -1150,6 +1290,38 @@ impl InjectGuard {
     /// (= `now || expect_approval`). 두 번째 항이 남는 이유는 종전 핀 그대로다 — 판정이 본 재료가
     /// 사라지는 것도 변화이고, 그 판정은 이미 무효다. 탐침이 없으면(`None` = 검체 전용) 이 축은
     /// 없다(종전과 같다).
+    pub(crate) fn emergency_prepare(&self, fresh_receiver: impl FnOnce() -> bool) -> bool {
+        let Some(tx) = self.cycle_spend.get() else {
+            return true;
+        };
+        tx.latch.still_open(tx.generation)
+            && (tx.prepare)()
+            && !self.axes_moved()
+            && fresh_receiver()
+            && !self.output_moved()
+    }
+    pub(crate) fn emergency_enter(&self) -> bool {
+        let Some(tx) = self.cycle_spend.get() else {
+            return true;
+        };
+        self.cycle_reading_deadline
+            .get()
+            .is_some_and(|at| Instant::now() < *at)
+            && tx.latch.enter(tx.generation)
+    }
+    pub(crate) fn emergency_effect(&self) {
+        if let Some(tx) = self.cycle_spend.get() {
+            tx.latch.finish_effect(tx.generation);
+        }
+    }
+    pub(crate) fn emergency_zero(&self, native_zero: bool) {
+        if let Some(tx) = self.cycle_spend.get() {
+            if let Some(entered) = tx.latch.settled_zero(tx.generation, native_zero) {
+                (tx.zero)(entered);
+            }
+        }
+    }
+
     fn axes_moved(&self) -> bool {
         self.output_moved() || self.injection_blocked_now()
     }
@@ -1182,7 +1354,7 @@ impl InjectGuard {
                 continue;
             }
             // Cancellation may win while this predicate runs. A caller cannot acknowledge Claiming.
-            if self.axes_moved() {
+            if self.axes_moved() || self.cycle_reading_deadline.get().is_some_and(|at|std::time::Instant::now()>=*at) {
                 #[cfg(test)]
                 self.win_diag.record(|| format!("writer_claim axes_moved claiming={claiming} snapshot={:?}", self.revalidation_snapshot()));
                 let aborted = owner | INJECT_ABORTED;
@@ -1201,6 +1373,7 @@ impl InjectGuard {
     /// 된다). false = writer 가 이미 쓰기로 확정했다 → 그 항목은 **배달 중**이므로 처분하지 않는다
     /// (폐기 통지 뒤 실제 주입 = 승인·빈 좌석 사고로 이어지는 방향이라 그쪽을 택하지 않는다).
     pub fn abort_if_pending(&self) -> bool {
+        if let Some(tx)=self.cycle_spend.get(){tx.latch.revoke(tx.generation);}
         loop {
             let raw = self.state.load(Ordering::Acquire);
             let Some((owner, phase)) = Self::decode_state(raw) else { return false };
@@ -1260,6 +1433,8 @@ pub enum QueueHoldKind {
     PartialExact,
     /// Stopped at an unknown point: never retyped; reconciliation owns it. Reservation kept.
     PartialUnknown,
+    /// The Codex CLI handover owns the reserved IDs until settlement.
+    Handover,
 }
 
 /// ★(0.14.52 · S-a) One hold episode of a seat's queue. Leaf lock; one coalesced notice per episode.
@@ -1298,6 +1473,14 @@ pub struct PersistedWriteHold {
     pub body_offset: usize,
     /// Wall-clock epoch seconds when the hold was set (the age survives the restart).
     pub held_at: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handover: Option<crate::codex_channel::HandoverCheckpoint>,
+}
+
+impl PersistedWriteHold {
+    fn visible_in_hold_file(&self) -> bool {
+        self.handover.as_ref().is_none_or(|h| !h.is_preparing())
+    }
 }
 
 pub const WRITE_HOLDS_FILE: &str = "queue-write-holds.json";
@@ -1333,19 +1516,35 @@ pub(crate) fn load_held_bodies(dir: &std::path::Path) -> Vec<PersistedHeldBody> 
     std::fs::read_to_string(dir.join(HELD_BODIES_FILE)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
 }
 
-/// Load `queue-write-holds.json` (missing or unreadable -> empty: nothing to adopt).
+/// Load legacy holds with the existing restore policy until quarantine is decided at boot.
 pub(crate) fn load_write_holds(dir: &std::path::Path) -> HashMap<String, PersistedWriteHold> {
-    let holds: Vec<PersistedWriteHold> = std::fs::read_to_string(dir.join(WRITE_HOLDS_FILE))
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default();
+    read_write_holds(dir).unwrap_or_default()
+}
+
+fn read_write_holds(dir: &std::path::Path) -> io::Result<HashMap<String, PersistedWriteHold>> {
+    let path = dir.join(WRITE_HOLDS_FILE);
+    let (file, len) = match open_feed(&path, false) {
+        Ok(open) => open,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return match std::fs::symlink_metadata(&path) {
+                Err(missing) if missing.kind() == io::ErrorKind::NotFound => Ok(HashMap::new()),
+                _ => Err(error),
+            };
+        }
+        Err(error) => return Err(error),
+    };
+    decode_write_holds(BufReader::new(file.take(len)))
+}
+
+pub(crate) fn decode_write_holds(reader: impl std::io::Read) -> io::Result<HashMap<String, PersistedWriteHold>> {
+    let holds: Vec<PersistedWriteHold> = serde_json::from_reader(reader)?;
     let mut map = HashMap::new();
     for h in holds {
         for id in &h.entry_ids {
             map.insert(id.clone(), h.clone());
         }
     }
-    map
+    Ok(map)
 }
 
 /// Refused-hold retry backoff (design 4.6): 1, 2, 4, 8, then 30 seconds.
@@ -1427,6 +1626,8 @@ pub struct ReturnTicket {
 /// 휘발(재기동·재생성 좌석은 빈 채로 출발 = 종전 동작). `handed_at` is leaf; `done_at` also spans nonblocking writer admission in `handoff_after_gap`.
 #[derive(Debug, Default)]
 pub struct InjectTrack {
+    #[cfg(all(test, unix))]
+    pub(crate) limit_gap_frame: Mutex<Option<std::sync::Weak<Surface>>>,
     #[cfg(test)]
     pub(crate) win_diag: crate::agent_queue_tests::WinDiag,
     /// Inject arm 이 (선정리)·붙여넣기·cr_delay·CR 을 쓰는 중이다.
@@ -1459,6 +1660,8 @@ pub struct InjectTrack {
     /// ★(0.14.42 · 수정 2회차 F1 · 재개) 보류한 제출 CR — [`WithheldSubmit`]. 쓰기 = writer 의 보류 탐침(적중 시) · 소비·폐기 =
     /// watchdog 틱의 재제출(`governance::resubmit_withheld_submits`). leaf 락(다른 락을 쥔 채 잡지 않는다).
     withheld: Mutex<Option<WithheldSubmit>>,
+    /// Row 78: the withheld Return that is on its way to the pane again; the writer settles it ([`Self::submit_consumed`]).
+    resubmitted: Mutex<Option<WithheldSubmit>>,
     /// ★(0.14.52 · S-a C7b) Writer requests that wrote at least one byte to this seat (any arm). A held partial write
     /// D9 retains this conservative total, including successful CPR and possibly partial failed attempts.
     wrote: AtomicU64,
@@ -1494,12 +1697,17 @@ pub(crate) struct WithheldSubmit {
     /// byte-exact: the body counted, the unwritten Return not) - the resubmission requires exactly these. `None` = a record
     /// whose Return was counted when it was handed off (the resubmission's own re-withhold): the count must then be 0.
     pub(crate) expect: Option<(u64, u64)>,
+    /// Row 78: how many keys were let through as answers only by the look at the screen (`governance::beside_the_box`). One may
+    /// have been a late one that edited the box, so with any of them the Return goes only over the whole body.
+    pub(crate) unproven: u32,
+    /// 2.9: no window held this Return back - it was written and the program did not take it (`governance::note_swallowed_returns`).
+    pub(crate) swallowed: bool,
 }
 
 impl WithheldSubmit {
     /// 보류 탐침이 창을 본 순간의 기록 — 두 시계 0 · 창 열림.
     pub(crate) fn new(at: Instant, body_at: Instant, from: Option<u64>) -> Self {
-        Self { at, body_at, from, seen_at: at, live_ms: 0, dialog_ms: 0, dialog_open: true, expect: None }
+        Self { at, body_at, from, seen_at: at, live_ms: 0, dialog_ms: 0, dialog_open: true, expect: None, unproven: 0, swallowed: false }
     }
 
     /// ★(R3C-1) 순수 — 틱 1회의 경과를 잰다: `seen_at` 을 `now` 로 옮기고, pause 가 아니면 `live_ms` 에 더한다.
@@ -1571,6 +1779,8 @@ pub struct MachineBody {
     pub owner: Option<crate::governance::InputOwner>,
     /// 기록 단조 시각 — 이보다 **뒤의** 사람 입력은 잔여 입증을 깬다.
     pub at: Instant,
+    /// 2.9: when the first Return after this text was written, and the write count with it ([`InjectTrack::return_was_last`]).
+    pub returned: Option<(Instant, u64)>,
 }
 
 /// 기계 본문 기록이 보존하는 뒤쪽 글자 수 — 화면 커서행은 본문의 꼬리만 보인다(긴 본문은 연속행이라 관측 불능).
@@ -1629,6 +1839,11 @@ impl InjectTrack {
     pub(crate) fn submit_consumed(&self, written: bool) {
         if written {
             self.submit_written_ms.store(settle_mono_ms(), Ordering::Release);
+            self.body_returned(1);
+        } else if let Some(w) = self.resubmitted.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            // Row 78: refused with zero bytes (a payment form, a closed slot, a window), a Return that was withheld is withheld
+            //   still - unless its own probe has just made the newer record.
+            self.withheld.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(w);
         }
         self.submit_hand_failed();
     }
@@ -1685,7 +1900,28 @@ impl InjectTrack {
     pub(crate) fn note_body(&self, text: &str, owner: Option<crate::governance::InputOwner>) {
         let norm = normalize_input_text(text);
         *self.last_body.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(MachineBody { norm, owner, at: Instant::now() });
+            Some(MachineBody { norm, owner, at: Instant::now(), returned: None });
+    }
+
+    /// 2.9, writer only: a Return was written. Only the first one after a text is its own; a later one answered something else.
+    /// `uncounted` = 1 where the writer counts this same write ([`Self::note_wrote`]) after the call.
+    pub(crate) fn body_returned(&self, uncounted: u64) {
+        let epoch = self.resume_write_epoch() + uncounted;
+        if let Some(b) = self.last_body.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            b.returned.get_or_insert((Instant::now(), epoch));
+        }
+    }
+
+    /// 2.9: the box was seen without this text (noted `at`): it was taken, so its Return is never sent again.
+    pub(crate) fn body_taken(&self, at: Instant) {
+        if let Some(b) = self.last_body.lock().unwrap_or_else(|e| e.into_inner()).as_mut().filter(|b| b.at == at) {
+            b.returned = Some((at, u64::MAX));
+        }
+    }
+
+    /// 2.9: nothing was written to the seat after this text's own Return - no key, no text, no second Return.
+    pub(crate) fn return_was_last(&self, body: &MachineBody) -> bool {
+        body.returned.is_some_and(|(_, epoch)| epoch == self.resume_write_epoch())
     }
 
     /// Writer only: conservative ordinary write attempt, including possibly partial failures.
@@ -1718,7 +1954,22 @@ impl InjectTrack {
 
     /// ★(F1 · 재개) 보류 탐침 전용 — 보류 기록(덮어쓰기: 가장 최근 보류가 입력줄의 현재 사실이다).
     pub(crate) fn note_withheld(&self, w: WithheldSubmit) {
+        // 2.9: a text whose Return was held back has its one more Return in this record; it is never taken for a swallowed one.
+        if let Some(b) = self.last_body.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            b.returned.get_or_insert((w.at, u64::MAX));
+        }
         *self.withheld.lock().unwrap_or_else(|e| e.into_inner()) = Some(w);
+    }
+
+    /// 2.9: the record of a swallowed Return. One that stands already is the newer fact and stays.
+    pub(crate) fn note_swallowed(&self, w: WithheldSubmit) {
+        self.withheld.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(w);
+    }
+
+    /// Row 78: `Some` = the resubmission, inside `input_gate`, just before its hand-off. `None` = that hand-off failed, or the
+    /// writer is about to write the Return: from there on nothing gives it back, a failed write may have reached the pane.
+    pub(crate) fn note_resubmitted(&self, w: Option<WithheldSubmit>) {
+        *self.resubmitted.lock().unwrap_or_else(|e| e.into_inner()) = w;
     }
 
     /// ★(F1 · 재개) 보류 기록(없으면 None).
@@ -2259,7 +2510,21 @@ pub struct CreatedBy {
     pub role: Option<String>,
 }
 
+#[cfg(all(test, windows))]
+#[path = "channel_eof_trace.rs"]
+pub(crate) mod channel_eof_trace;
+
+pub(crate) struct GovernedPty<'a> {
+    pub prepare: Box<dyn FnOnce(&Arc<Surface>) -> Result<(), String> + 'a>,
+    pub id: u64,
+    pub command: CommandBuilder,
+    pub slot: crate::claude_slot::delivery::SurfaceSlot,
+}
+
 pub struct Surface {
+    create_notice: OnceLock<Arc<str>>,
+    /// Installed by the governed launch before exposing its role to queue routing.
+    pub(crate) claude_slot: OnceLock<crate::claude_slot::delivery::SurfaceSlot>,
     pub id: u64,
     /// WP16: server-resolved creator, set once on successful surface.create.
     /// Lifetime-bound to this incarnation; internal/restored surfaces remain unset.
@@ -2294,6 +2559,15 @@ pub struct Surface {
     /// Windows node-recover가 기존 pane 재사용 전, pane env에 CLAUDE_CONFIG_DIR 등이 실려있는지
     /// (=순수 cmd 재기동이 안전한지) 판정하는 근거. env 미주입 pane(수동·구세션) 재사용 시 fail-closed.
     pub env_injected: bool,
+    /// A4578 M1-l: the CLAUDE_CONFIG_DIR the pane env carries (the last one injected), None = none injected.
+    /// Windows in-seat reconnect accepts the pane only when this is the recorded folder (cys windows_reconnect_accepts).
+    pub injected_config_dir: Option<String>,
+    /// A4578 S1 1d (ruling 5 B2): set when the seat started fresh because its old conversation was not found
+    /// (`surface.set_meta` resume_note); shown in `cys status`, never reported as resumed.
+    pub resume_note: Mutex<Option<String>>,
+    /// A4578 S1 1d: queued messages wait until the fresh seat's first answer (its first status report): the epoch
+    /// second the wait began, 0 = not waiting (bounded by governance FIRST_ANSWER_WAIT_MAX_SECS).
+    pub await_first_answer: AtomicU64,
     /// ★(P1) 좌석 토큰 — 데몬이 스폰 시 발급해 pane PTY env(`CYS_SEAT_TOKEN`)로**만** 배달하는
     /// 세대 각인 비밀(`"{started_at:x}-{pid:x}.{128bit hex}"` — §mint_seat_token·§seat_token_generation).
     /// claim_role·hook.decide
@@ -2321,6 +2595,8 @@ pub struct Surface {
     /// 정체된 pane의 블로킹 write가 tokio 워커·watchdog을 멈추는 경로를 원천 차단한다.
     pub write_tx: crate::writer_gate::WriterSender,
     pub master: Mutex<Box<dyn MasterPty + Send>>,
+    #[cfg(windows)]
+    conpty: Option<crate::conpty_exit::native::Control>,
     pub child: Mutex<Box<dyn Child + Send + Sync>>,
     pub parser: Mutex<vt100::Parser>,
     pub scrollback: Mutex<VecDeque<String>>,
@@ -2345,6 +2621,7 @@ pub struct Surface {
     /// 인플라이트 큐: --queued 전송분 — 대상이 조용해질 때(followup) 순서대로 배달.
     /// ★G1(W2-A): 원소 = QueueEntry(id·seq·enqueued_at 관통) — String에서 승격.
     pub pending_queue: Mutex<std::collections::VecDeque<QueueEntry>>,
+    pub(crate) codex_channel: Mutex<crate::codex_channel::Seat>,
     /// T1-1 자기보고 상태 (`status.set` RPC)
     pub agent_status: Mutex<Option<AgentStatus>>,
     /// ★(0.14.42 · R2NC-F3 · R3SH-4) quiescing 을 세운 호출자 `(peer pid, 그때의 updated_at, 그때의 데몬 단조 초)` — cycle-agent 가
@@ -2396,6 +2673,17 @@ pub struct Surface {
     /// ④ 뿌리 프로세스가 셸이 아니라 에이전트 자신인 좌석·작업 제어가 없는 셸(에이전트가 뿌리 셸과 같은 그룹)은 전경 = 뿌리 그룹이라 V2(보수).
     /// ⑤ 윈도우: 전경 판정이 없다 — 틱 표식만(기본 V2 라 표식이 늘 거짓이고, 명시 `v3` 옵트인은 종전 뜻 그대로). 되돌리기도 없다(전경을 물을 수 없다 — 면제 표식이 서지 않는다).
     pub lone_key_exempt: AtomicBool,
+    /// Ghost g2: the terminal queries this pane's program printed and the reporting modes it holds on (fed by the PTY reader);
+    /// the input accounting exempts a reply-shaped input segment only if this record admits it. Leaf lock.
+    pub(crate) terminal_queries: Mutex<TerminalQueryLedger>,
+    /// Ghost g3: plain writes admitted to the writer and not yet written ([`InFlightCounters`]; read via [`Surface::pending_view`]).
+    pub(crate) input_in_flight: Arc<InFlightCounters>,
+    /// Ghost g5: the last human Return KEPT as line content on a turn-source seat - `(input generation after it, wall time in
+    /// epoch seconds)`. The usage collector retires the line only for a user turn of the pinned session written at or after
+    /// that time, and only while the generation is still this one ([`crate::governance::retire_human_input_by_turn`]).
+    pub(crate) human_return: Mutex<Option<(u64, f64)>>,
+    /// A5838: what the receipts need of this seat's input ([`crate::receipts::TypedMarks`]). Leaf lock.
+    pub(crate) typed_marks: Mutex<crate::receipts::TypedMarks>,
     /// ★(0.14.43 · RQFIX2 m-2) PTY master 의 raw fd — **좌석 생성 때 원자로 캐시**한다(unix · 모르면 −1). 입력 경로(`apply_pending_input` → `pending_input_model`)가 전경 프로세스 그룹을
     /// `tcgetpgrp` 로 묻기 위한 것이다 — `master` Mutex 를 입력 경로에서 잡지 않는다(`input_gate` 안에서는 `pending_input` leaf 만 잡는다는 계약 유지).
     /// 좌석이 살아 있는 동안 `master` 도 이 구조체 안에서 살아 있으므로 fd 는 유효하다(자식이 죽어도 master 는 남는다 — 그때 `tcgetpgrp` 는 실패 → V2).
@@ -2417,6 +2705,11 @@ pub struct Surface {
     /// 마다 +1. stale 리셋 판정이 "같은 바이트 수" 가 아니라 "같은 세대" 를 본다: 옛 초안을 제출하고
     /// 같은 길이의 새 초안을 친 ABA 를 바이트 수는 구분하지 못한다(codex 설계 검토 Q4).
     pub input_gen: AtomicU64,
+    /// Ghost FIX2 B2 (head 659 ruling on W-GHOST-B2-ASK-GUARD-658.md): the `input_gen` steps taken by the writer chain only - a
+    /// counted write's settlement ([`Surface::apply_written_input`]) and a deferred key at its turn (`handlers::key_at_turn`).
+    /// A deferred key applies its count effect only if `input_gen` moved by exactly these steps since its hand-off
+    /// ([`Surface::only_writer_chain_since`]); any other touch is a newer owner draft, which the older key never resets. Volatile.
+    pub(crate) writer_chain_gen: AtomicU64,
     /// ★R1-blocking-2 입력줄 게이트 — **직접 write 경로와 큐 Inject 경로의 상호배제**.
     ///
     /// 왜 필요한가(codex 감사 실측): `surface.send_text` 는 writer 에 Program 을 넣은 **뒤**
@@ -2479,6 +2772,9 @@ pub struct Surface {
     /// when an agent is registered/observed, recovers or exits, so a body held for one agent never
     /// binds to the next. C8 replaces it with the receiver binding epoch.
     pub agent_epoch: AtomicU64,
+    /// A6644: the one process (pid, its start time) that `surface.recover_begin` has let through. It may register the agent of
+    /// this seat once more; every accepted registration ends the permission. Leaf lock.
+    pub recover_permit: Mutex<Option<(u32, Option<u64>)>>,
     /// ★(0.14.52 · S-a C7b) Conversation counter for S4-1 "same conversation epoch": bumped with every agent_epoch bump
     /// and when the seat's agent session is re-pinned after `/clear` (`usage.session_repinned`). Only a claude `/clear`
     /// re-pin is observed as a conversation change; C8's receiver binding replaces this proxy.
@@ -2533,6 +2829,9 @@ pub struct Surface {
     pub observed_usage: Mutex<Option<crate::usage::ObservedUsage>>,
     /// T5 세션 트랜스크립트 등록 (`usage.register` — SessionStart hook의 결정론 매핑)
     pub registered_transcript: Mutex<Option<String>>,
+    /// A6065: the transcript registered since the agent in this seat was started (`surface.set_meta` empties it): its start hooks have begun.
+    /// Codex registers nothing: the record it was seen holding open (0.15.6 S13).
+    pub started_transcript: Mutex<Option<String>>,
     /// ★R3-1(0.14.42 · 리뷰 F3) /clear 재핀 연속성(ⓐ)의 기준 — 마지막 등록 중 **좌석 최상위 claude 의 훅이 아니라고
     /// 증명된 것**(조상 사슬에 에이전트 2개 이상 = 중첩 헬퍼, 또는 에이전트 1개인데 SessionStart 훅 밖 = 도구 셸의 직접
     /// 호출)을 건너뛴 등록 경로. `registered_transcript`(사용량 귀속 · 종전 그대로 매 등록 덮어씀)와 달리 좌석 안
@@ -2540,6 +2839,15 @@ pub struct Surface {
     /// `discontinuous` 로 거부돼 재기동 때까지 재핀이 꺼졌다. None 이면 판정은 직전 `registered_transcript` 로 읽는다
     /// (종전 의미). 판독 불가(윈도우 등)·비 claude 좌석·익명 발신·킬스위치 꺼짐은 종전처럼 매 등록이 옮긴다. 영속 비대상.
     pub repin_anchor: Mutex<Option<String>>,
+    /// A5816 gap 2 + row j: where this seat's own top Claude really runs - `{folder, session_id, cwd?, observed_at}` from
+    /// its last register proven from the seat's top process (governance::launch_witness_of). Persisted as the topology key
+    /// `launch_witness`; never any transcript text.
+    pub launch_witness: Mutex<Option<serde_json::Value>>,
+    /// A5877: the conversation this seat's statusline reports while it is not the pin (usage::pin_differs_step). Memory only.
+    pub pin_differs: Mutex<Option<crate::usage::PinDiffers>>,
+    /// A7135 C: when the process of the newest agy status line report of this seat began (seconds, microseconds), and the conversation last
+    /// refused with the time from which it is looked at again. Memory only.
+    pub agy_report: Mutex<((u64, u64), Option<(String, f64)>)>,
     /// (4) resume 핀용 agent transcript session_id — analytics.rs의 회계 session_id와 무관(별개 개념).
     /// usage 수집기가 transcript 발견 시 1회 stash(is_none 가드)·topology에 영속해 정확한 세션 재개.
     pub agent_session_id: Mutex<Option<String>>,
@@ -2573,6 +2881,7 @@ pub struct Surface {
     /// 이중 집행한다). 입력은 게이트(`handlers::maybe_fire_context_threshold`)·사이클 표지(`surface.quiesce` ·
     /// `governance::release_quiescing`)·수집기 틱·단일 비행 질의(`surface.cycle_claim`)뿐이다. 말단 락(안에서 다른 락을 잡지
     /// 않는다 · 발행은 놓은 뒤) · 휘발(데몬 재기동 = 새 세대 — 첫 교차는 기본 임계에서 1회 발화).
+    pub(crate) clear_floor: Arc<crate::usage::floor::State>,
     pub ctx_loop_guard: Mutex<crate::usage::clear_guard::ClearGuard>,
     /// ★(0.14.42 · clear 가드 v3) 사이클 단일 비행 점유(`surface.cycle_claim`) — `cys cycle-agent` 가 0단계에서 잡고 끝날 때
     /// 놓는다. 산 점유가 있으면 다른 집행은 busy(cycle-agent 가 --fire 면 점유자 종료를 기다렸다 다시 묻고 · 그래도 진행 중이면
@@ -2707,6 +3016,10 @@ pub struct Surface {
     /// E0 fixture notification only; absent from non-test layouts.
     #[cfg(test)]
     p1_e0_reader_completion: Mutex<(bool, Vec<std::sync::mpsc::Sender<()>>)>,
+    #[cfg(all(test, windows))]
+    pub(crate) channel_eof: Option<Box<channel_eof_trace::Trace>>,
+    #[cfg(all(test, windows))]
+    pub(crate) push4: Option<Arc<crate::conpty_exit::measure::Trace>>,
 }
 
 /// ★(U-10) 관문 보류 좌석의 근거. `surface.list`·`org.status`·`topology.json` 에 **object**
@@ -2747,6 +3060,32 @@ pub enum EscRecount {
 }
 
 impl Surface {
+    #[cfg(windows)]
+    pub(crate) fn teardown_console(&self) {
+        if let Some(console) = &self.conpty {
+            console.teardown();
+        }
+    }
+
+    /// Ordinary and governed creation each have at most one diagnostic.
+    /// Keep it on the seat even if stderr stalls or the writer cannot start.
+    pub(crate) fn record_create_notice(&self, message: String) {
+        static WRITER: OnceLock<std::sync::mpsc::SyncSender<Arc<str>>> = OnceLock::new();
+        let line = self.create_notice.get_or_init(|| Arc::from(message));
+        if WRITER.get().is_none() {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Arc<str>>(64);
+            if std::thread::Builder::new().name("create-notices".into()).spawn(move || {
+                for line in rx { eprintln!("{line}"); }
+            }).is_ok() {
+                // Concurrent initializers drop the unused sender; its empty worker exits.
+                let _ = WRITER.set(tx);
+            }
+        }
+        if let Some(writer) = WRITER.get() {
+            let _ = writer.try_send(Arc::clone(line));
+        }
+    }
+
     /// Admission is registration with this already-spawned reader, not a sampled predicate.
     #[cfg(test)]
     pub(crate) fn p1_e0_subscribe_reader_completion(&self, sender: std::sync::mpsc::Sender<()>) -> Result<(), String> {
@@ -2822,12 +3161,14 @@ impl Surface {
 
     /// ★(0.14.52 · S-a C5b) A new agent incarnation on this seat (see [`Surface::agent_epoch`]).
     pub fn bump_agent_epoch(&self) {
+        self.clear_floor.first_call.invalidate();
         self.agent_epoch.fetch_add(1, Ordering::AcqRel);
         self.bump_conversation_epoch(); // a new agent is a new conversation
     }
 
     /// ★(0.14.52 · S-a C7b) A new conversation on this seat (see [`Surface::conversation_epoch`]).
     pub fn bump_conversation_epoch(&self) {
+        self.clear_floor.first_call.invalidate();
         self.conversation_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
@@ -2846,6 +3187,7 @@ impl Surface {
     /// count 만 바꾸는 경로(큐 Inject·롤백)용 — 붙여넣기 상태는 건드리지 않는다.
     pub fn set_pending_input(&self, bytes: u64) {
         self.pending_input_bytes.store(bytes, Ordering::Relaxed);
+        self.clear_floor.first_call.invalidate();
         self.input_gen.fetch_add(1, Ordering::AcqRel);
     }
 
@@ -2902,6 +3244,13 @@ impl Surface {
     ) -> crate::governance::PendingInputState {
         // ★(R1F-IN ⓐ) 전경은 한 번만 읽는다 — 모델 판정에 쓴 값(`fg_used`)이 곧 아래 면제 표식에 적는 값이다. 시스템 콜은 `pending_input` leaf 를 잡기 **전**에 끝낸다.
         let (model, fg_used) = self.pending_input_model_with_fg();
+        let proof = crate::governance::CodexNavigationProof::current(self);
+        let navigation = origin == crate::governance::InputOrigin::Human
+            && crate::governance::codex_navigation_key(chunk)
+            && crate::governance::codex_navigation_anchor(self);
+        // Ghost g5: read before the leaf (as the navigation anchor above reads `agent_meta`).
+        let keep_human_return =
+            origin == crate::governance::InputOrigin::Human && crate::governance::turn_source_seat(self);
         let mut st = self.pending_input.lock().unwrap_or_else(|e| e.into_inner());
         st.count = self.pending_input_bytes.load(Ordering::Relaxed); // 미러가 count 의 SOT
         // count 만 바꾸는 경로(큐 Inject·롤백 `set_pending_input`)가 지나간 뒤 불변식 human ≤ count 를 복원 — 이 복원이 보호하는 쪽은
@@ -2921,24 +3270,50 @@ impl Surface {
         //   입력이 한 비트도 달라지지 않는다. ③세우지 않음의 확인 근거 = 이 커밋의 diff 가 `//` 로 시작하는 줄만 담는다(비주석
         //   줄 변경 0 — 커밋 뒤 기계 검사로 되찍었다 · U2-REPAIR 보고서의 '큐 3항' 절).
         st.human = st.human.min(st.count);
-        let mut next = crate::governance::pending_input_step_model(
-            &st,
-            chunk,
-            origin,
-            std::time::Instant::now(),
-            model,
-        );
+        // Ghost g2: a reply-shaped segment is exempt only if this pane's query record admits it (leaf lock inside the leaf).
+        let now = std::time::Instant::now();
+        let mut next =
+            crate::governance::pending_input_step_correlated(&st, chunk, origin, now, model, keep_human_return, &mut |reply| {
+                self.terminal_queries.lock().unwrap_or_else(|e| e.into_inner()).admit(reply, now)
+            });
+        // Ghost g5: the transient "kept a human Return" output is lowered before the state is stored; recorded below.
+        let kept_human_return = std::mem::take(&mut next.kept_human_return);
+        if std::mem::take(&mut next.person_return) {
+            self.typed_marks.lock().unwrap_or_else(|e| e.into_inner()).person_return(now_epoch());
+        }
         // ★(R1F-IN ⓐ) 스텝이 "이번 청크에서 사람의 단독 Esc 를 V3 로 면제했다"고 표지했다(순수 — 전경을 모른다) → 그 판정에 쓴 전경(에이전트 그룹)을 표식으로 적는다.
         //   비-unix 는 전경을 몰라 0(= 표식 없음 · 되돌리기 없음). 임시 표지 값은 저장 상태에 남지 않는다.
         if next.esc_exempt_pgid == crate::governance::ESC_EXEMPT_PGID_PENDING {
             next.esc_exempt_pgid = fg_used;
         }
+        let previous_navigation = st.codex_navigation == Some(proof);
+        // Wholly an excused answer of the terminal (a focus report, a mode answer): it typed nothing.
+        let excused_reply = !st.in_paste && st.tail.is_empty() && next.count == st.count && next.human == st.human
+            && std::str::from_utf8(chunk).is_ok_and(cys::mousereport::is_pure_terminal_autoreply);
+        let terminal_reply = previous_navigation && excused_reply;
+        let navigation_only = navigation && (st.count == 0 || previous_navigation) && st.human == st.count
+            && next.count.checked_sub(st.count) == Some(chunk.len() as u64) && next.human == next.count;
+        next.codex_navigation = (!st.in_paste && st.tail.is_empty()
+            && (terminal_reply || navigation_only) && proof == crate::governance::CodexNavigationProof::current(self))
+            .then_some(crate::governance::CodexNavigationProof {
+                input_gen: proof.input_gen.wrapping_add(1),
+                ..proof
+            });
         *st = next.clone();
         // 원자 미러 — leaf 를 쥔 채 쓴다(진실 = leaf 상태).
         #[cfg(unix)]
         self.esc_exempt_pgid.store(next.esc_exempt_pgid, Ordering::Relaxed);
         drop(st);
         self.set_pending_input(next.count);
+        if kept_human_return {
+            *self.human_return.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((self.input_gen.load(Ordering::Acquire), now_epoch()));
+        } else if excused_reply {
+            // 0156-KEPTRETURN: the Return kept right before it still ends the line, so it goes on to the new generation.
+            if let Some((at_gen, _)) = self.human_return.lock().unwrap_or_else(|e| e.into_inner()).as_mut().filter(|kept| kept.0 == proof.input_gen) {
+                *at_gen = at_gen.wrapping_add(1);
+            }
+        }
         next
     }
 
@@ -2953,6 +3328,82 @@ impl Surface {
             self.esc_exempt_pgid.store(0, Ordering::Relaxed);
         }
         self.set_pending_input(0);
+    }
+
+    /// Ghost g3: take this write's share of the in-flight counters. Call inside `input_gate`, BEFORE offering the request to
+    /// the writer; the token travels with the request and is dropped by its settlement (or by whoever discards it).
+    /// Ghost FIX2: `may_open_paste` = this write can leave a paste envelope open when it settles.
+    pub(crate) fn begin_input_in_flight(&self, bytes: u64, human: bool, may_open_paste: bool) -> InFlightToken {
+        let human = if human { bytes } else { 0 };
+        let paste_open = u64::from(may_open_paste);
+        self.input_in_flight.bytes.fetch_add(bytes, Ordering::AcqRel);
+        self.input_in_flight.human.fetch_add(human, Ordering::AcqRel);
+        self.input_in_flight.paste_open.fetch_add(paste_open, Ordering::AcqRel);
+        self.input_in_flight.writes.fetch_add(1, Ordering::AcqRel);
+        InFlightToken { counters: self.input_in_flight.clone(), bytes, human, paste_open, writes: 1 }
+    }
+
+    /// Ghost FIX2 B (head ruling ca46d032daab97a9): is a counted request in flight, whose charge lands at the writer's
+    /// settlement? A key handed now must then wait for its turn too. Read inside `input_gate`.
+    pub(crate) fn counted_writes_in_flight(&self) -> bool {
+        self.input_in_flight.writes.load(Ordering::Acquire) != 0
+    }
+
+    /// Ghost FIX2 (head ruling 6bd32dfb127109e3): is a write in flight that can still leave a paste envelope open (an opening
+    /// without its close, or a marker cut at its end) when it settles? Read inside `input_gate`.
+    pub(crate) fn paste_may_open_in_flight(&self) -> bool {
+        self.input_in_flight.paste_open.load(Ordering::Acquire) != 0
+    }
+
+    /// Ghost g3 (head ruling D1: every authoritative decider reads ONE helper): the line as a decider that may type onto,
+    /// submit or erase it must see it - settled counters + plain writes admitted to the writer and not yet written. The
+    /// settled counters alone read 0 between a write's admission and its native write.
+    pub(crate) fn pending_view(&self) -> PendingView {
+        let flight = self.input_in_flight.bytes.load(Ordering::Acquire);
+        let flight_human = self.input_in_flight.human.load(Ordering::Acquire);
+        let count = self.pending_input_bytes.load(Ordering::Relaxed);
+        let human_raw = self.pending_input.lock().unwrap_or_else(|e| e.into_inner()).human;
+        PendingView {
+            count: count.saturating_add(flight),
+            human: human_raw.min(count).saturating_add(flight_human),
+            human_raw: human_raw.saturating_add(flight_human),
+            in_flight: flight,
+        }
+    }
+
+    /// Ghost g3: the settlement of a counted plain write - the accepted prefix is charged by the ordinary step (as if it had
+    /// been charged at admission, but only what the pane received); zero accepted bytes charge nothing. Caller holds `input_gate`.
+    pub(crate) fn apply_written_input(
+        &self,
+        accepted: &[u8],
+        origin: crate::governance::InputOrigin,
+    ) -> crate::governance::PendingInputState {
+        if accepted.is_empty() {
+            return self.pending_input.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        }
+        self.charge_in_writer_chain(|| self.apply_pending_input(accepted, origin))
+    }
+
+    /// Ghost FIX2 B2: run a charge of the writer chain (a counted write's settlement, a deferred key at its turn) and add the
+    /// `input_gen` steps it took to `writer_chain_gen`. Caller holds `input_gate`, so no other charge falls between the reads.
+    pub(crate) fn charge_in_writer_chain<T>(&self, charge: impl FnOnce() -> T) -> T {
+        let before = self.input_gen.load(Ordering::Acquire);
+        let out = charge();
+        let steps = self.input_gen.load(Ordering::Acquire).wrapping_sub(before);
+        self.writer_chain_gen.fetch_add(steps, Ordering::AcqRel);
+        out
+    }
+
+    /// Ghost FIX2 B2: `(input_gen, writer_chain_gen)` now - a deferred key's mark at its hand-off. Read inside `input_gate`.
+    pub(crate) fn writer_chain_mark(&self) -> (u64, u64) {
+        (self.input_gen.load(Ordering::Acquire), self.writer_chain_gen.load(Ordering::Acquire))
+    }
+
+    /// Ghost FIX2 B2: has only the writer chain touched the line since `mark` (`input_gen` moved by exactly its steps)? Read
+    /// inside `input_gate`.
+    pub(crate) fn only_writer_chain_since(&self, (input_gen, writer_chain_gen): (u64, u64)) -> bool {
+        self.input_gen.load(Ordering::Acquire).wrapping_sub(input_gen)
+            == self.writer_chain_gen.load(Ordering::Acquire).wrapping_sub(writer_chain_gen)
     }
 
     /// ★(0.14.43 · R1F-IN ⓐ) 줄이 **제출됐다고 계상**하는 큐 인계(`governance::deliver_head_locked`)가 잠정 Esc 면제 표식을 내리고 **직전 값**(면제 당시의 그룹 번호 · 없으면 0)을 돌려준다 —
@@ -3028,6 +3479,7 @@ impl Surface {
     /// **지금 세대**로 각인한다. 호출 규약: `input_gate` 안, `apply_pending_input` 직후(그 사이 다른 변이가 없어야
     /// 세대가 맞다). pending_input leaf 만 잡는다 — 'input_gate 안에서는 pending_input leaf 만' 계약 그대로다.
     pub fn mark_pending_input_owner(&self, owner: crate::governance::InputOwner) {
+        self.clear_floor.first_call.invalidate();
         let mut st = self.pending_input.lock().unwrap_or_else(|e| e.into_inner());
         st.owner = Some((owner, self.input_gen.load(Ordering::Acquire)));
     }
@@ -3680,6 +4132,441 @@ pub fn count_dsr_queries(tail: &[u8], chunk: &[u8]) -> (usize, Vec<u8>) {
     (count, new_tail)
 }
 
+/// Ghost g3 (frozen design: "count committed text/edit effects, not successful RPC scheduling"): the bytes of plain `send_text`
+/// writes that are admitted to the pane writer but not yet written. They are NOT in `pending_input_bytes`/`human` (those change
+/// only after the native write), so every decider that may type onto, submit or erase a line reads [`Surface::pending_view`] =
+/// settled + in flight. Updated only through [`InFlightToken`].
+#[derive(Debug, Default)]
+pub(crate) struct InFlightCounters {
+    bytes: AtomicU64,
+    human: AtomicU64,
+    /// Ghost FIX2: how many of these writes can still leave a paste envelope open, or a marker half-read, when they settle
+    /// ([`crate::governance::write_can_leave_paste_open`]). Read by [`Surface::paste_may_open_in_flight`].
+    paste_open: AtomicU64,
+    /// Ghost FIX2 B: how many counted requests (plain writes and handed keys) are in flight, whatever their byte share. Read by
+    /// [`Surface::counted_writes_in_flight`].
+    writes: AtomicU64,
+}
+
+/// Ghost g3: [`Surface::pending_view`] - what a decider reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PendingView {
+    /// Settled `pending_input_bytes` + in-flight bytes.
+    pub count: u64,
+    /// Settled human share clamped to the settled count (as the gates read it) + in-flight human bytes.
+    pub human: u64,
+    /// Settled human share as stored (unclamped, for the readers that read it raw) + in-flight human bytes.
+    pub human_raw: u64,
+    /// Bytes admitted to the writer and not yet written (0 = no plain write in flight).
+    pub in_flight: u64,
+}
+
+/// One admitted write's share of [`InFlightCounters`]. Created BEFORE the request is offered to the writer (inside `input_gate`),
+/// so no drop can precede the increment. Dropping it takes the share back with atomics only and no lock: a refused admission
+/// drops it on a thread that holds `input_gate`; a written request drops it inside its settlement (after the charge, under the
+/// gate); a request the writer discards unwritten (delivery closed, release frame, writer exit) drops it with nothing charged.
+pub(crate) struct InFlightToken {
+    counters: Arc<InFlightCounters>,
+    bytes: u64,
+    human: u64,
+    paste_open: u64,
+    writes: u64,
+}
+
+impl Drop for InFlightToken {
+    fn drop(&mut self) {
+        for (cell, n) in [
+            (&self.counters.bytes, self.bytes),
+            (&self.counters.human, self.human),
+            (&self.counters.paste_open, self.paste_open),
+            (&self.counters.writes, self.writes),
+        ] {
+            let _ = cell.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| Some(v.saturating_sub(n)));
+        }
+    }
+}
+
+/// What the pane writer did with a counted plain write (Ghost g3): the settlement charges exactly the accepted prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CountedReceipt {
+    /// Every byte accepted and flushed.
+    Written,
+    /// The first write failed: no byte reached the pane.
+    Refused,
+    /// A known prefix was accepted, then the write failed.
+    Partial { accepted: usize },
+    /// A prefix was accepted and the outcome after it is unknown (the writer panicked, or the flush failed).
+    Unknown { accepted: usize },
+}
+
+impl CountedReceipt {
+    pub(crate) fn accepted(self, len: usize) -> usize {
+        match self {
+            Self::Written => len,
+            Self::Refused => 0,
+            Self::Partial { accepted } | Self::Unknown { accepted } => accepted.min(len),
+        }
+    }
+}
+
+/// Write `bytes` and report exactly what was accepted (Ghost g3). A panic inside the native writer is contained as `Unknown`
+/// so the writer thread survives (the Agent arm's rule); the returned I/O result keeps the existing error exit of the loop.
+fn counted_write<W: Write>(writer: &mut W, bytes: &[u8]) -> (CountedReceipt, std::io::Result<()>) {
+    let mut accepted = 0usize;
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> std::io::Result<()> {
+        while accepted < bytes.len() {
+            match writer.write(&bytes[accepted..]) {
+                Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+                Ok(n) => accepted += n.min(bytes.len() - accepted),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        writer.flush()
+    }));
+    match outcome {
+        Ok(Ok(())) => (CountedReceipt::Written, Ok(())),
+        Ok(Err(e)) if accepted == 0 => (CountedReceipt::Refused, Err(e)),
+        Ok(Err(e)) if accepted == bytes.len() => (CountedReceipt::Unknown { accepted }, Err(e)),
+        Ok(Err(e)) => (CountedReceipt::Partial { accepted }, Err(e)),
+        Err(_) => (CountedReceipt::Unknown { accepted }, Ok(())),
+    }
+}
+
+/// Ghost g3: a counted plain write - the native write, then its settlement on this (writer) thread with the receipt and the
+/// in-flight token. A panic in the settlement is contained so the writer survives (the Agent arm's rule for its settle).
+fn write_counted<W: Write>(writer: &mut W, bytes: &[u8], c: crate::writer_gate::CountedWrite) -> std::io::Result<()> {
+    let (receipt, result) = counted_write(writer, bytes);
+    let crate::writer_gate::CountedWrite { token, settle, .. } = c;
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || settle(receipt, token)));
+    result
+}
+
+/// Ghost g2 (design rev1 prevention: "Terminal-generated control provenance must match the registered producer and current
+/// parser state; an arbitrary human paste containing escape bytes cannot masquerade as a trusted reply"). The reply classes
+/// that `cys::mousereport::is_pure_terminal_autoreply` recognises, keyed by what makes one of them a REAL reply of this pane's
+/// terminal: a query the pane's program printed (one reply per query), or a reporting mode it switched on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TerminalReplyClass {
+    Cpr,
+    Decxcpr,
+    Dsr,
+    Da1,
+    Da2,
+    Da3,
+    Xtversion,
+    Decrqss,
+    Decrpm { dec: bool, mode: u32 },
+    Kitty,
+    ColorScheme,
+    Winops(u8),
+    Osc(u8),
+    Mouse,
+    Focus,
+}
+
+/// Per-pane record of the terminal queries the pane's program printed and the reporting modes it holds on, fed by the PTY reader
+/// from the program's OUTPUT (`note_output`). The input accounting asks it, per reply-shaped input segment, whether every reply in
+/// it answers something this pane asked (`admit`): a query admits one reply (consumed, expires after [`QUERY_REPLY_TTL`]); focus
+/// and mouse reports need their mode on; a colour-scheme report needs its query or mode 2031. A segment that is not admitted is
+/// counted as input like any other text (the step's ordinary rule). Lock: a leaf - the reader and `apply_pending_input` (under
+/// the `pending_input` leaf) take it alone and never take another lock inside it.
+#[derive(Debug, Default)]
+pub(crate) struct TerminalQueryLedger {
+    carry: Vec<u8>,
+    outstanding: Vec<(TerminalReplyClass, Instant)>,
+    focus: bool,
+    mouse_modes: Vec<u32>,
+    color_notify: bool,
+}
+
+/// A query the pane printed admits its reply for this long (a terminal answers within milliseconds; the bound only stops an
+/// unanswered query from admitting a typed look-alike much later).
+pub(crate) const QUERY_REPLY_TTL: std::time::Duration = std::time::Duration::from_secs(15);
+const QUERY_OUTSTANDING_CAP: usize = 64;
+const QUERY_CARRY_CAP: usize = 256;
+
+enum EscScan {
+    Incomplete,
+    Done(usize, Option<EscEvent>),
+}
+enum EscEvent {
+    Query(TerminalReplyClass),
+    Queries(Vec<TerminalReplyClass>),
+    Modes(bool, Vec<u32>),
+    Reset,
+}
+
+fn csi_first_number(params: &[u8]) -> Option<u32> {
+    let digits: Vec<u8> = params.iter().copied().take_while(u8::is_ascii_digit).collect();
+    (!digits.is_empty()).then(|| std::str::from_utf8(&digits).ok()?.parse().ok()).flatten()
+}
+
+/// One output escape sequence starting at `b[0] == ESC`: its length and what it asks or switches, if anything this ledger reads.
+fn scan_output_escape(b: &[u8]) -> EscScan {
+    use TerminalReplyClass as C;
+    let Some(&kind) = b.get(1) else { return EscScan::Incomplete };
+    match kind {
+        b'[' => {
+            let mut i = 2;
+            while i < b.len() && (0x30..=0x3f).contains(&b[i]) {
+                i += 1;
+            }
+            let params_end = i;
+            while i < b.len() && (0x20..=0x2f).contains(&b[i]) {
+                i += 1;
+            }
+            let Some(&fin) = b.get(i) else {
+                return if b.len() > QUERY_CARRY_CAP { EscScan::Done(2, None) } else { EscScan::Incomplete };
+            };
+            if !(0x40..=0x7e).contains(&fin) {
+                return EscScan::Done(2, None);
+            }
+            let (params, inter) = (&b[2..params_end], &b[params_end..i]);
+            let event = match (fin, inter, params) {
+                (b'n', b"", b"6") => Some(EscEvent::Query(C::Cpr)),
+                (b'n', b"", b"?6") => Some(EscEvent::Query(C::Decxcpr)),
+                (b'n', b"", b"5") => Some(EscEvent::Query(C::Dsr)),
+                (b'n', b"", b"?996") => Some(EscEvent::Query(C::ColorScheme)),
+                (b'c', b"", b"" | b"0") => Some(EscEvent::Query(C::Da1)),
+                (b'c', b"", b">" | b">0") => Some(EscEvent::Query(C::Da2)),
+                (b'c', b"", b"=" | b"=0") => Some(EscEvent::Query(C::Da3)),
+                (b'q', b"", b">" | b">0") => Some(EscEvent::Query(C::Xtversion)),
+                (b'u', b"", b"?") => Some(EscEvent::Query(C::Kitty)),
+                (b'p', b"$", p) => match p.strip_prefix(b"?") {
+                    Some(dec) => csi_first_number(dec).map(|mode| EscEvent::Query(C::Decrpm { dec: true, mode })),
+                    None => csi_first_number(p).map(|mode| EscEvent::Query(C::Decrpm { dec: false, mode })),
+                },
+                (b't', b"", p) => match csi_first_number(p) {
+                    Some(14) => Some(EscEvent::Query(C::Winops(4))),
+                    Some(16) => Some(EscEvent::Query(C::Winops(6))),
+                    Some(18) => Some(EscEvent::Query(C::Winops(8))),
+                    _ => None,
+                },
+                (b'h' | b'l', b"", p) => p.strip_prefix(b"?").map(|list| {
+                    let modes = list.split(|&c| c == b';').filter_map(csi_first_number).collect();
+                    EscEvent::Modes(fin == b'h', modes)
+                }),
+                _ => None,
+            };
+            EscScan::Done(i + 1, event)
+        }
+        b']' | b'P' => {
+            let mut i = 2;
+            let end = loop {
+                match b.get(i) {
+                    None => {
+                        return if b.len() > QUERY_CARRY_CAP { EscScan::Done(2, None) } else { EscScan::Incomplete };
+                    }
+                    Some(0x07) if kind == b']' => break (i, i + 1),
+                    Some(0x1b) => match b.get(i + 1) {
+                        None => return EscScan::Incomplete,
+                        Some(b'\\') => break (i, i + 2),
+                        Some(_) => return EscScan::Done(2, None),
+                    },
+                    Some(_) => i += 1,
+                }
+            };
+            let body = &b[2..end.0];
+            let event = if kind == b'P' {
+                body.starts_with(b"$q").then_some(EscEvent::Query(C::Decrqss))
+            } else {
+                let mut items = body.split(|&c| c == b';');
+                match items.next().and_then(csi_first_number) {
+                    Some(first @ 10..=12) => {
+                        let asked: Vec<_> = items
+                            .enumerate()
+                            .filter(|(_, item)| *item == b"?")
+                            .filter_map(|(k, _)| u8::try_from(first as usize + k).ok().filter(|n| *n <= 12))
+                            .map(C::Osc)
+                            .collect();
+                        (!asked.is_empty()).then_some(EscEvent::Queries(asked))
+                    }
+                    _ => None,
+                }
+            };
+            EscScan::Done(end.1, event)
+        }
+        b'c' => EscScan::Done(2, Some(EscEvent::Reset)),
+        _ => EscScan::Done(1, None),
+    }
+}
+
+/// The class of ONE reply unit (it starts with ESC; the caller already knows the whole segment is a concatenation of replies
+/// `is_pure_terminal_autoreply` recognises). `None` = no class this ledger can admit (the segment then counts).
+fn classify_reply_unit(u: &str) -> Option<TerminalReplyClass> {
+    use TerminalReplyClass as C;
+    if u.starts_with("\x1b[M") || u.starts_with("\x1b[<") {
+        return Some(C::Mouse);
+    }
+    if u == "\x1b[I" || u == "\x1b[O" {
+        return Some(C::Focus);
+    }
+    if let Some(osc) = u.strip_prefix("\x1b]") {
+        return match csi_first_number(osc.as_bytes()) {
+            Some(n @ 10..=12) => Some(C::Osc(n as u8)),
+            _ => None,
+        };
+    }
+    if u.starts_with("\x1bP!|") {
+        return Some(C::Da3);
+    }
+    if u.starts_with("\x1bP>|") {
+        return Some(C::Xtversion);
+    }
+    if u.starts_with("\x1bP0$r") || u.starts_with("\x1bP1$r") {
+        return Some(C::Decrqss);
+    }
+    let csi = u.strip_prefix("\x1b[")?.as_bytes();
+    let (&fin, body) = csi.split_last()?;
+    let (dec, digits) = match body.strip_prefix(b"?") {
+        Some(rest) => (true, rest),
+        None => (false, body),
+    };
+    match fin {
+        b'M' => Some(C::Mouse),
+        b'R' => Some(if dec { C::Decxcpr } else { C::Cpr }),
+        b'n' if dec => Some(C::ColorScheme),
+        b'n' => Some(C::Dsr),
+        b'c' if dec => Some(C::Da1),
+        b'c' if body.starts_with(b">") => Some(C::Da2),
+        b'y' => csi_first_number(digits).map(|mode| C::Decrpm { dec, mode }),
+        b'u' if dec => Some(C::Kitty),
+        b't' => match csi_first_number(body) {
+            Some(n @ (4 | 6 | 8)) => Some(C::Winops(n as u8)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Test fixture: the pane's program printed `out` (as the PTY reader would record it). Fixtures whose receiver really
+/// negotiates focus reports or asks the terminal (Codex startup, Claude focus) state that here before feeding the replies.
+#[cfg(test)]
+pub(crate) fn test_pane_printed(s: &Surface, out: &[u8]) {
+    s.terminal_queries.lock().unwrap().note_output(out, Instant::now());
+}
+
+/// Test fixture: one of every query and reporting mode whose reply `is_pure_terminal_autoreply` recognises.
+#[cfg(test)]
+pub(crate) const TEST_EVERY_QUERY: &[u8] = b"\x1b[?1004h\x1b[?1000h\x1b[6n\x1b[?6n\x1b[5n\x1b[?996n\x1b[c\x1b[>c\x1b[=c\x1b[>q\x1b[?2004$p\x1b[8$p\x1b[?u\x1b[14t\x1b[16t\x1b[18t\x1b]10;?\x07\x1b]11;?\x07\x1b]12;?\x07\x1bP$qm\x1b\\";
+
+impl TerminalQueryLedger {
+    /// Read the program's output chunk for queries and reporting modes (escape sequences split across chunks are carried).
+    pub(crate) fn note_output(&mut self, chunk: &[u8], now: Instant) {
+        if self.carry.is_empty() && !chunk.contains(&0x1b) {
+            return;
+        }
+        let mut buf = std::mem::take(&mut self.carry);
+        buf.extend_from_slice(chunk);
+        let mut i = 0;
+        while i < buf.len() {
+            if buf[i] != 0x1b {
+                i += 1;
+                continue;
+            }
+            match scan_output_escape(&buf[i..]) {
+                EscScan::Incomplete => {
+                    self.carry = buf[i..].to_vec();
+                    break;
+                }
+                EscScan::Done(len, event) => {
+                    match event {
+                        Some(EscEvent::Query(class)) => self.ask(class, now),
+                        Some(EscEvent::Queries(classes)) => classes.into_iter().for_each(|c| self.ask(c, now)),
+                        Some(EscEvent::Modes(on, modes)) => {
+                            for mode in modes {
+                                match mode {
+                                    1004 => self.focus = on,
+                                    2031 => self.color_notify = on,
+                                    9 | 1000..=1003 => {
+                                        self.mouse_modes.retain(|m| *m != mode);
+                                        if on {
+                                            self.mouse_modes.push(mode);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        Some(EscEvent::Reset) => {
+                            self.focus = false;
+                            self.color_notify = false;
+                            self.mouse_modes.clear();
+                        }
+                        None => {}
+                    }
+                    i += len;
+                }
+            }
+        }
+    }
+
+    fn ask(&mut self, class: TerminalReplyClass, now: Instant) {
+        if self.outstanding.len() >= QUERY_OUTSTANDING_CAP {
+            self.outstanding.remove(0);
+        }
+        self.outstanding.push((class, now));
+    }
+
+    /// Whether EVERY reply in `segment` (a concatenation of recognised replies) answers this pane: all or nothing - queries are
+    /// consumed only when the whole segment is admitted.
+    pub(crate) fn admit(&mut self, segment: &str, now: Instant) -> bool {
+        self.outstanding.retain(|(_, at)| now.duration_since(*at) < QUERY_REPLY_TTL);
+        match self.admitted(self.outstanding.clone(), segment) {
+            Some(outstanding) => {
+                self.outstanding = outstanding;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Ghost g3 + g2: [`Self::admit`]'s answer without consuming anything - the share a counted write puts in flight at
+    /// admission is what its settlement (which admits for real) will charge.
+    pub(crate) fn would_admit(&self, segment: &str, now: Instant) -> bool {
+        let live = self.outstanding.iter().filter(|(_, at)| now.duration_since(*at) < QUERY_REPLY_TTL).copied().collect();
+        self.admitted(live, segment).is_some()
+    }
+
+    /// The `outstanding` queries left after `segment` is admitted whole, or `None` if any reply in it is not held.
+    fn admitted(
+        &self,
+        mut outstanding: Vec<(TerminalReplyClass, Instant)>,
+        segment: &str,
+    ) -> Option<Vec<(TerminalReplyClass, Instant)>> {
+        let mut units: Vec<&str> = Vec::new();
+        let mut start = 0;
+        let bytes = segment.as_bytes();
+        for (k, &b) in bytes.iter().enumerate() {
+            if b == 0x1b && k > start && bytes.get(k + 1) != Some(&b'\\') {
+                units.push(&segment[start..k]);
+                start = k;
+            }
+        }
+        units.push(&segment[start..]);
+        for unit in units {
+            let class = classify_reply_unit(unit)?;
+            let held = match class {
+                TerminalReplyClass::Mouse => !self.mouse_modes.is_empty(),
+                TerminalReplyClass::Focus => self.focus,
+                TerminalReplyClass::ColorScheme if self.color_notify => true,
+                _ => match outstanding.iter().position(|(c, _)| *c == class) {
+                    Some(k) => {
+                        outstanding.remove(k);
+                        true
+                    }
+                    None => false,
+                },
+            };
+            if !held {
+                return None;
+            }
+        }
+        Some(outstanding)
+    }
+}
+
 /// ★G5-④(W5-A) WriteReq 유계 블로킹 송신 — `std::sync::mpsc::SyncSender` 에는 send_timeout
 /// 이 없으므로(타임아웃은 수신측 recv_timeout 뿐) try_send + 짧은 슬라이스 재시도로 등가
 /// 의미를 구현한다. 반환 true=송신 성공 / false=deadline 소진 또는 수신자 소멸(드롭 — 호출자가
@@ -4168,6 +5055,34 @@ mod dsr_tests {
         assert_eq!(resp, None);
     }
 
+    /// Ghost g2: a reply is admitted only for a query the pane printed (one reply per query, split queries carried, stale
+    /// queries expire), or for a reporting mode the pane holds on; a mixed segment is all or nothing.
+    #[test]
+    fn ghost_g2_query_ledger_admits_only_replies_the_pane_asked_for() {
+        use super::{TerminalQueryLedger, QUERY_REPLY_TTL};
+        let t0 = Instant::now();
+        let mut l = TerminalQueryLedger::default();
+        assert!(!l.admit("\x1b[8;0$y", t0), "no query printed");
+        assert!(!l.admit("\x1b[12;40R", t0));
+        assert!(!l.admit("\x1b[I", t0), "focus mode off");
+        l.note_output(b"text\x1b[8$", t0);
+        l.note_output(b"p more \x1b[6n", t0);
+        assert!(l.admit("\x1b[8;0$y", t0), "split DECRQM query carried across chunks");
+        assert!(!l.admit("\x1b[8;0$y", t0), "one reply per query");
+        assert!(!l.admit("\x1b[?2004;1$y", t0), "a DEC mode reply does not answer an ANSI mode query");
+        assert!(!l.admit("\x1b[12;40R\x1b[?62;22c", t0), "mixed: DA1 was not asked");
+        assert!(l.admit("\x1b[12;40R", t0), "the refused mixed segment consumed nothing");
+        l.note_output(b"\x1b[?1004h\x1b[?1000;1006h\x1b]11;?\x07\x1b[c", t0);
+        assert!(l.admit("\x1b[I\x1b[O\x1b[I", t0), "focus reports while 1004 is on");
+        assert!(l.admit("\x1b[<0;3;4M\x1b[<0;3;4m", t0), "mouse reports while a mouse mode is on");
+        assert!(l.admit("\x1b]11;rgb:0000/0000/0000\x1b\\\x1b[?62;22c", t0), "OSC 11 and DA1 both asked");
+        l.note_output(b"\x1b[?1004l\x1b[?1000l", t0);
+        assert!(!l.admit("\x1b[I", t0));
+        assert!(!l.admit("\x1b[<0;3;4M", t0), "1006 alone is an encoding, not a tracking mode");
+        l.note_output(b"\x1b[6n", t0);
+        assert!(!l.admit("\x1b[3;1R", t0 + QUERY_REPLY_TTL), "an unanswered query expires");
+    }
+
     /// 채널 포화 시 유계 실패 — 무한 블로킹(배수 정지)도, 즉시 침묵 드롭도 아니다.
     /// capacity-1 채널을 가득 채운 채 송신 → deadline 안팎의 유계 시간 내 false 반환.
     #[test]
@@ -4246,6 +5161,8 @@ pub struct PauseInfo {
 
 pub struct Daemon {
     pub(crate) receipt_registry: Arc<crate::rpc_receipt::ReceiptRegistry>,
+    pub(crate) claude_slot_reservations: Mutex<crate::claude_slot::Reservations>,
+    pub(crate) claude_slot_launches: Mutex<crate::claude_slot::Launches>,
     pub surfaces: Mutex<HashMap<u64, Arc<Surface>>>,
     /// ★(0.14.53 · U229 · 시험 전용) **이 데몬이 만든** 좌석의 약참조 대장 — 끝정리([`test_stop_daemon`])가
     /// `surfaces` 맵에서 이미 빠진 좌석에도 닿기 위한 것이다(단언의 범위는 맵이 아니라 `bus` 의
@@ -4420,6 +5337,10 @@ pub struct Daemon {
     /// 잡는다(락 순서: topology_write → surfaces → 좌석 필드). 다른 곳에서 잡지 않는다.
     /// static 이 아니라 데몬 필드인 이유: 운영 데몬은 하나라 전역과 같고, 검체의 격리 데몬끼리는 줄 세우지 않는다.
     pub topology_write: Mutex<()>,
+    /// A4578 A5 P4: set by [`crate::governance::freeze_for_stop`]: nothing is saved, declared dead or answered any more.
+    pub stopping: AtomicBool,
+    /// A4578 S1-R1 R1/R2/H1: the seats held for this daemon life (login folder unknown); a leaf lock (nothing taken inside).
+    pub b2_held: Mutex<crate::governance::B2Held>,
     /// 적대검증 벡터-9 방어심화: master role이 현재 보유 surface로 (재)claim된 epoch초.
     /// master surface가 죽는 윈도우에 다른 노드가 claim_role("master")로 합법 승계 → 즉시
     /// approval.sign으로 위험명령을 정당 서명할 수 있다. 이 값으로 갓 승계한 master의 서명을
@@ -4457,6 +5378,9 @@ pub struct Daemon {
     /// ★(0.14.52 · S-a C7a) Partial-write holds by queue entry id, mirrored to `queue-write-holds.json` (see
     /// [`PersistedWriteHold`]); loaded at start so a restored held entry is adopted as held, never handed off again.
     pub write_holds: Mutex<HashMap<String, PersistedWriteHold>>,
+    write_holds_persist_lock: Mutex<()>,
+    pub(crate) codex_handover_work: Mutex<std::collections::BTreeMap<String, crate::codex_channel::OwnedHandover>>,
+    handover_wal_conflicts: std::collections::BTreeSet<String>,
     /// ★(0.14.56 · PKG1-M1 m1) Boot-supervisor pane notices refused at their master/CEO claim (a foreign write or input after the
     /// hand-off): the writer-thread settlement puts them here and the supervisor moves them into its deferred list at its next
     /// retry, within the existing bounds (16 notices, 600 s). Leaf lock.
@@ -4483,6 +5407,11 @@ pub struct Daemon {
     /// EventBus seq와 분리 — 이벤트 발행과 enqueue는 1:1이 아니고, '살아있는 항목 대비 단조'는
     /// WAL max 시드만으로 성립해 별도 영속 파일이 불필요(최소 침습).
     pub queue_seq: AtomicU64,
+    pub(crate) queue_quarantine: Option<Arc<crate::queue_quarantine::Runtime>>,
+    pub(crate) endpoint_lock_error: Option<String>,
+    fallback_queue_held: AtomicBool,
+    fallback_quarantine_fault: Option<String>,
+    fallback_completed_intents: Option<std::collections::BTreeSet<(PathBuf, String)>>,
     /// ★G1(W2-A): persist_queue_state 직렬화 락(feed_persist_lock 관례 동형). watchdog 스레드와
     /// tokio 핸들러가 동시에 호출할 수 있는데 write_json_atomic의 tmp 이름이 고정이라 동시 쓰기가
     /// 파일을 파손할 수 있다 — G1 이후 WAL은 queue_seq 시드·entry id의 근거라 손상 대가가 크다.
@@ -4501,6 +5430,9 @@ pub struct Daemon {
     /// (`QueueEntry::paused_total_secs`)의 델타 시계. `None` = 아직 틱 없음(첫 틱 델타 0). 틱 간
     /// 실제 경과로 재므로 틱 주기가 바뀌거나 늘어져도 누적이 틀어지지 않는다.
     pub queue_tick_at: Mutex<Option<f64>>,
+    /// Row 22: how long (s) a role with waiting messages has had no seat, and whether that was told. Memory only: after a restart the
+    /// seats get the same time to come back.
+    pub(crate) role_vacancy: Mutex<HashMap<String, (f64, bool)>>,
     /// ★(0.14.31 · 리뷰 R1 · codex blocking) **큐 WAL 미영속 표식** — `persist_queue_state` 의
     /// 어느 단계든 실패하면 선다. watchdog 틱(`governance::deliver_queued` 머리)이 이 표식을 보고
     /// **큐 변경이 없어도** 재시도한다.
@@ -4550,6 +5482,9 @@ pub struct Daemon {
     pub started_instant: std::time::Instant,
     /// 세션 트랜스크립트 FTS 영속 채널 (전용 writer 스레드)
     pub recall_tx: Mutex<std::sync::mpsc::Sender<crate::recall::LineRecord>>,
+    /// Test only: the end receipt of this daemon's transcript writer thread.
+    #[cfg(all(test))]
+    pub(crate) test_recall_end: crate::recall::WriterEnd,
     /// T6 Control Center 소비 트래커 (claude 메시지 누적 — 오늘·최근창·12h 스파크라인).
     pub consumption: Mutex<Consumption>,
     /// T7 E1-3 영속 분석 저장소(analytics.db) — open 실패 시 None(graceful degrade).
@@ -4640,6 +5575,8 @@ pub struct Daemon {
     pub ready_since: AtomicU64,
     #[allow(dead_code)]
     pub repair_last_tick: AtomicU64,
+    /// A7135 C: how many looks at all seats (`governance::refresh_seat_cache`) are finished. A reader of `seat` can tell a new look from an old one.
+    pub seat_looks: AtomicU64,
     #[allow(dead_code)]
     pub repair_tick_running: AtomicBool,
     #[allow(dead_code)]
@@ -5528,7 +6465,7 @@ pub fn reconcile_restored_feed(
             continue;
         }
         let orphan_screen_item = is_daemon_issued(&it.request_id)
-            && (it.kind == "approval" || it.kind == crate::governance::GATE_FEED_KIND);
+            && (it.kind == "approval" || it.kind == "permission-notice" || it.kind == crate::governance::GATE_FEED_KIND);
         let expired_notice = !orphan_screen_item
             && notice_ttl_secs > 0
             && is_notice_feed_kind(&it.kind)
@@ -5905,10 +6842,8 @@ impl MasterPty for TestClosedPty {
 /// ★(0.14.53 · U229 · 시험 전용) 좌석들의 PTY master 를 [`TestClosedPty`] 로 교체해 **원본을 떨어뜨린다**.
 ///
 /// 【무엇을 증명하고 무엇을 증명하지 않는가 — 범위를 좁혀 적는다】
-/// * **Windows(ConPTY)**: 출력 파이프의 쓰기단은 자식이 아니라 conhost 가 쥐고, 그 핸들은 `HPCON` 이 닫힐 때
-///   (`PsuedoCon::drop` → `ClosePseudoConsole`) 닫힌다. `HPCON` 은 `Inner` 안에 있고 master 를 통해서만 도달하므로,
-///   master 원본을 떨어뜨리는 것이 **그 경로를 여는 유일한 수단**이다. 다만 「그래서 reader 가 EOF 를 받는다」는
-///   **Windows 실기 1런으로만 확인되는 거동**이며 이 함수가 보장하는 것이 아니다.
+/// * **Windows (ConPTY)**: after unlocking, revoke the observer's close right
+///   even for a removed seat. The reader still drains and publishes the exit.
 /// * **unix**: ⛔**교체는 EOF 를 증명하지 않는다.** `try_clone_reader`·`take_writer` 가 master fd 를 각각
 ///   **dup** 하므로(`vendor/portable-pty/src/unix.rs:428`·`:437`) reader 는 독립 fd 를 들고 있고, master 원본을
 ///   떨어뜨려도 그 fd 는 닫히지 않는다. unix 의 EOF 는 **자식 종료로 slave 최종 참조가 사라질 때** 온다(종전과 같다).
@@ -5927,7 +6862,11 @@ pub(crate) fn test_release_conpty_on(seats: &[Arc<Surface>], windows: bool) -> u
         let mut guard = s.master.lock().unwrap_or_else(|e| e.into_inner());
         let old = std::mem::replace(&mut *guard, Box::new(TestClosedPty) as Box<dyn MasterPty + Send>);
         drop(guard);
+        #[cfg(windows)]
+        s.teardown_console();
         drop(old);
+        #[cfg(all(test, windows))]
+        if let Some(t) = &s.push4 { t.mark(&t.e.drop_master); }
         released += 1;
     }
     released
@@ -5946,17 +6885,59 @@ pub(crate) fn test_drain_created_and_release(daemon: &Arc<Daemon>, windows: bool
     (snapshot.len(), released)
 }
 
+/// A4578 INT2: every pane of `daemon` has finished starting, so it prints nothing more into its screen: the `zsh -lc "sleep 30"` of a test
+/// pane has become its `sleep`. A condition in place of a fixed 700 ms pause, which a loaded machine could outlast. The 60 s bound only ends
+/// a wait for a pane that never starts; it decides no result. Windows (`-Command "sleep 30"` stays inside PowerShell) keeps the pause.
+#[cfg(test)]
+pub(crate) fn test_panes_settled(daemon: &Daemon) {
+    if cfg!(windows) {
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        return;
+    }
+    let pids: Vec<u32> = daemon.surfaces.lock().unwrap().values().map(|s| s.pid).collect();
+    assert!(!pids.is_empty(), "fixture: no pane to wait for"); // wallclock: guard no clock: the pause above is Windows only and returns there
+    let until = Instant::now() + std::time::Duration::from_secs(60);
+    for pid in pids {
+        loop {
+            // no child program: ps is setuid root, and the test slot's sandbox refuses to start such a program
+            let (id, mut sys) = (sysinfo::Pid::from_u32(pid), sysinfo::System::new());
+            let exe = sysinfo::ProcessRefreshKind::nothing().with_exe(sysinfo::UpdateKind::Always);
+            sys.refresh_processes_specifics(sysinfo::ProcessesToUpdate::Some(&[id]), true, exe);
+            if sys.process(id).and_then(|p| p.exe()).is_some_and(|e| e.ends_with("sleep")) {
+                break;
+            }
+            assert!(Instant::now() < until, "fixture: pane process {pid} did not become its sleep"); // wallclock: guard the bound only ends a wait for a pane that never starts
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+}
+
+/// Test only (A5860): a reader that leaves without its normal end, a panic for one, still sends its completion receipt. On the normal
+/// path the receipt has gone out before (after the daemon Arc was dropped) and this finds nothing left to send.
+#[cfg(test)]
+struct ReaderReceiptOnExit<'a>(&'a Surface);
+#[cfg(test)]
+impl Drop for ReaderReceiptOnExit<'_> {
+    fn drop(&mut self) {
+        let mut completion = self.0.p1_e0_reader_completion.lock().unwrap_or_else(|e| e.into_inner());
+        completion.0 = true;
+        for sender in completion.1.drain(..) {
+            let _ = sender.send(());
+        }
+    }
+}
+
 /// ★(0.14.53 · WP2 · B-433) **검체 끝정리 전용** — 상태 디렉터리를 지우기 전에 데몬의 좌석 PTY reader 배경 스레드를
 /// 멈추고 그 EOF 후처리(`park_active_to_restored`/`park_expired_to_restored` → `persist_queue_state` 및
 /// `surface.exited` 발행 · `Arc<Daemon>` 반납) 완료를 결정론적으로 증명하며, `recall_tx` 송신단을 교체해
-/// `recall::spawn_writer` 수신 채널을 끊는다(채널 송신단 교체는 OS 스레드 join/완결 ack 가 아니므로 결정론 증명 범위는
-/// PTY reader EOF·WAL 영속 완결이다).
+/// `recall::spawn_writer` 수신 채널을 끊는다. 증명 범위: PTY reader EOF·WAL 영속 완결, 그리고 쓰기 스레드의 종료
+/// (A5860: 둘 다 시계가 아니라 완료 영수증을 기다린다).
 ///
 /// 【불변식】
 /// 1. 모든 생성된 좌석(`surface.created`)의 자식을 종료·회수하고, 각 reader 스레드가 EOF 후처리(`persist_queue_state`)의
 ///    마지막 문장인 `surface.exited` 를 버스에 발행하고(`s.exited && s.exited_at.is_some()`) 클로저를 빠져나가
 ///    `Arc<Daemon>` 강한 참조를 놓을 때까지 기다린다.
-/// 2. `recall_tx` 를 새 채널 송신단으로 교체해 `recall::spawn_writer` 의 수신 루프에 채널 해제를 알린다(최선 대기 후 분리).
+/// 2. `recall_tx` 를 새 채널 송신단으로 교체해 `recall::spawn_writer` 의 수신 루프를 끝내고, 그 스레드의 종료 영수증(`test_recall_end`)을 기다린다(A5860).
 /// 3. 비패닉 문맥에서는 ① 상태 디렉터리가 정리 전에 미리 삭제되지 않았음(`intact_at_entry && intact_at_exit`)
 ///    ② 모든 생성 좌석의 `surface.exited` 발행 및 `s.exited && s.exited_at.is_some()` 도달
 ///    ③ PTY reader 스레드의 `Arc<Daemon>` 반납(`strong_count == expected_strong`)
@@ -5994,6 +6975,16 @@ pub(crate) fn test_stop_daemon(daemon: &Arc<Daemon>) {
         })
         .collect();
 
+    // Completion receipts, taken before any child is killed (create_surface returned only after its reader was spawned).
+    // A reader sends after it has published surface.exited and dropped its daemon Arc, so no clock is asked whether it is done.
+    let readers: Vec<_> = daemon.test_created.lock().unwrap_or_else(|e| e.into_inner())
+        .iter().filter_map(std::sync::Weak::upgrade).collect();
+    let completions: Vec<_> = readers.iter().map(|surface| {
+        crate::agent_queue_tests::p1_start_completion("stopped reader released daemon", |sender| {
+            surface.p1_e0_subscribe_reader_completion(sender)
+        })
+    }).collect();
+
     for s in &surfaces {
         #[cfg(unix)]
         if s.pid > 1 && s.pid != std::process::id() {
@@ -6005,8 +6996,19 @@ pub(crate) fn test_stop_daemon(daemon: &Arc<Daemon>) {
             }
         }
         let mut child = s.child.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = child.kill();
-        let _ = child.wait();
+        let _kill = child.kill();
+        #[cfg(all(test, windows))]
+        if let Some(t) = &s.push4 {
+            t.mark(if _kill.is_ok() { &t.e.kill_ok } else { &t.e.kill_err });
+        }
+        let _wait = child.wait();
+        #[cfg(all(test, windows))]
+        if let Some(t) = &s.push4 {
+            if let Ok(status) = _wait {
+                t.e.exit_code.store(status.exit_code() as u64, Ordering::Relaxed);
+                t.mark(&t.e.waited);
+            } else { t.mark(&t.e.wait_err); }
+        }
     }
     #[cfg(unix)]
     for &(sid, pid) in &created {
@@ -6028,36 +7030,49 @@ pub(crate) fn test_stop_daemon(daemon: &Arc<Daemon>) {
     //   ⓒ unix 에서는 `cfg!(windows)` 가 거짓이라 **무동작**이다(이 함수의 유닉스 결정론은 종전 그대로 자식 종료가 만든다).
     let _ = test_drain_created_and_release(daemon, cfg!(windows));
 
-    let deadline = Instant::now() + std::time::Duration::from_secs(5);
-    while Instant::now() < deadline {
-        let exited_ids: std::collections::HashSet<u64> = daemon
-            .bus
-            .replay_after(0)
-            .into_iter()
-            .filter(|e| e.get("name").and_then(|v| v.as_str()) == Some("surface.exited"))
-            .filter_map(|e| e.get("surface_id").and_then(|v| v.as_u64()))
-            .collect();
-        let all_bus_exited = created.iter().all(|(sid, _)| exited_ids.contains(sid));
-        let all_surf_exited = surfaces.iter().all(|s| {
-            s.exited.load(Ordering::Acquire)
-                && s.exited_at.lock().unwrap_or_else(|e| e.into_inner()).is_some()
-        });
-        if all_bus_exited && all_surf_exited && Arc::strong_count(daemon) == expected_strong {
-            break;
+    #[cfg(all(test, windows))]
+    let observed = surfaces.iter().find_map(|s| s.push4.as_ref().map(|t| (s.id, t)));
+    #[cfg(all(test, windows))]
+    if let Some((_, t)) = observed {
+        t.e.deadline.store(t.time(Instant::now() + crate::agent_queue_tests::P1_GUARD), Ordering::Relaxed);
+    }
+    // The guard only ends a wait for a receipt that never comes; during a panic a missing receipt is not a second one.
+    let panicking = std::thread::panicking();
+    for completion in completions {
+        let receipt = crate::agent_queue_tests::p1_wait_completion(completion, crate::agent_queue_tests::P1_GUARD);
+        if !panicking {
+            receipt.expect("test_stop_daemon: reader completion");
         }
-        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    #[cfg(all(test, windows))]
+    if let Some((sid, t)) = observed {
+        let exited = daemon.bus.replay_after(0).into_iter().any(|e| {
+            e.get("name").and_then(|v| v.as_str()) == Some("surface.exited")
+                && e.get("surface_id").and_then(|v| v.as_u64()) == Some(sid)
+        });
+        if exited && t.e.replay_seen.load(Ordering::Relaxed) == 0 {
+            t.mark(&t.e.replay_seen);
+        }
     }
 
-    if intact_at_entry {
-        let db_deadline = Instant::now() + std::time::Duration::from_millis(100);
-        while Instant::now() < db_deadline && !sdir.join("transcripts.db").exists() {
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-    }
+    // Closing the channel ends the transcript writer; its receipt says that the thread is gone and its database is closed.
     *daemon.recall_tx.lock().unwrap_or_else(|e| e.into_inner()) = std::sync::mpsc::channel().0;
+    let writer = crate::agent_queue_tests::p1_start_completion("stopped transcript writer ended", |sender| {
+        daemon.test_recall_end.subscribe(sender);
+        Ok(())
+    });
+    let receipt = crate::agent_queue_tests::p1_wait_completion(writer, crate::agent_queue_tests::P1_GUARD);
+    if !panicking {
+        receipt.expect("test_stop_daemon: transcript writer completion");
+    }
 
     if std::thread::panicking() {
         return;
+    }
+    // The readers are gone, but a thread of a send or of a gentle stop may hold the daemon a little longer: wait until it lets go.
+    let guard = Instant::now() + crate::agent_queue_tests::P1_GUARD;
+    while Arc::strong_count(daemon) != expected_strong && Instant::now() < guard {
+        std::thread::sleep(std::time::Duration::from_millis(2));
     }
 
     let exited_ids: std::collections::HashSet<u64> = daemon
@@ -6068,6 +7083,12 @@ pub(crate) fn test_stop_daemon(daemon: &Arc<Daemon>) {
         .filter_map(|e| e.get("surface_id").and_then(|v| v.as_u64()))
         .collect();
     for (sid, _) in &created {
+        #[cfg(all(test, windows))]
+        if let Some((id, t)) = observed {
+            if id == *sid {
+                t.mark(if exited_ids.contains(sid) { &t.e.final_seen } else { &t.e.final_missing });
+            }
+        }
         assert!(
             exited_ids.contains(sid),
             "test_stop_daemon: surface {sid} reader 스레드가 surface.exited 를 발행하기 전에 시한을 넘겼다"
@@ -6379,6 +7400,18 @@ fn queue_mid(sid: u64, text: &str) -> String {
 ///
 /// ★비타입 감사 지점 ①(§Daemon::restored_queue) — QueueEntry 스키마 변경 시 여기의
 /// 레거시 합성이 전 항목에 신 필드를 보장해야 하류(rehome·queue.list)가 결손 없이 읽는다.
+/// Begins the reason of a daemon that runs without its endpoint lock. Every other reason in that field is a start that could not prove its queue.
+pub(crate) const ENDPOINT_LOCK_UNAVAILABLE: &str = "endpoint lock unavailable: ";
+
+fn legacy_queue_fault(dir: &std::path::Path) -> Option<String> {
+    if read_write_holds(dir).is_err() {
+        return Some(WRITE_HOLDS_FILE.to_owned());
+    }
+    ["queue-state.json", "queue-expired.json"].into_iter()
+        .find(|name| load_queue_file(dir, name).incomplete)
+        .map(str::to_owned)
+}
+
 fn load_queue_state(dir: &std::path::Path) -> QueueWalRead {
     load_queue_file(dir, "queue-state.json")
 }
@@ -6389,6 +7422,7 @@ fn load_queue_state(dir: &std::path::Path) -> QueueWalRead {
 /// **빈 큐와 같은 모양**이었다. 그 모양을 하류(`alert_route::reconcile_restored_admissions`)가
 /// "큐가 이미 소비했다" 로 읽어 보관된 경보를 지웠다 — 배달·만료·폐기 어느 것도 확인되지 않은
 /// 채로. 결측은 값이 아니다: 부재(NotFound)와 판독 실패를 여기서 가른다.
+#[derive(Default)]
 pub(crate) struct QueueWalRead {
     pub(crate) rows: Vec<serde_json::Value>,
     /// 파일이 **있었는데** 그 내용을 온전히 복원하지 못했다(읽기 실패 · JSON 파손 ·
@@ -6401,27 +7435,27 @@ pub(crate) struct QueueWalRead {
 
 /// ★(0.14.31 · WP-5 M) 큐 WAL 파일 판독 본체 — 활성(`queue-state.json`)·만료(`queue-expired.json`)
 /// 두 파일이 같은 합성·dedup 규칙을 탄다(규칙 세목은 `load_queue_state` doc).
-fn load_queue_file(dir: &std::path::Path, name: &str) -> QueueWalRead {
-    let mut out: Vec<serde_json::Value> = Vec::new();
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let restored_at = now_epoch();
-    let mut incomplete = false;
-    let mut unreadable = false;
+pub(crate) fn load_queue_file(dir: &std::path::Path, name: &str) -> QueueWalRead {
     // ★부재와 실패를 가른다(triage X4). NotFound 만 "잃은 것 없음" 이고, 권한·EISDIR·I/O
     //   오류와 JSON 파손은 **파일이 있는데 못 읽은 것**이라 하류가 빈 큐로 읽으면 안 된다.
-    let content = match std::fs::read_to_string(dir.join(name)) {
-        Ok(c) => Some(c),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+    match std::fs::read_to_string(dir.join(name)) {
+        Ok(content) => decode_queue_wal(&content, name),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => QueueWalRead::default(),
         Err(e) => {
             eprintln!("[cysd] 큐 WAL '{name}' 판독 실패({e}) — 빈 큐로 읽지 않는다(복원 불완전 표시)");
-            incomplete = true;
-            unreadable = true;
-            None
+            QueueWalRead { rows: Vec::new(), incomplete: true, unreadable: true }
         }
-    };
-    if let Some(content) = content {
-        match serde_json::from_str::<Vec<serde_json::Value>>(&content) {
-            Ok(arr) => {
+    }
+}
+
+/// Parse both legacy and current rows with the same restore rules. The caller
+/// proves the bytes are from a complete, stable read before using this at boot.
+pub(crate) fn decode_queue_wal(content: &str, name: &str) -> QueueWalRead {
+    let mut out = QueueWalRead::default();
+    let mut seen = std::collections::HashSet::new();
+    let restored_at = now_epoch();
+    match serde_json::from_str::<Vec<serde_json::Value>>(content) {
+        Ok(arr) => {
             for (pos, mut it) in arr.into_iter().enumerate() {
                 let mid = it.get("mid").and_then(|v| v.as_str()).map(str::to_string);
                 let key = it
@@ -6431,7 +7465,7 @@ fn load_queue_file(dir: &std::path::Path, name: &str) -> QueueWalRead {
                     .or_else(|| mid.clone());
                 let Some(key) = key else {
                     // 신원 불능 항목은 복원하지 않는다 — 그러나 **버렸다는 사실**은 남긴다.
-                    incomplete = true;
+                    out.incomplete = true;
                     continue;
                 };
                 if !seen.insert(key) {
@@ -6450,17 +7484,16 @@ fn load_queue_file(dir: &std::path::Path, name: &str) -> QueueWalRead {
                         obj.insert("enqueued_at".into(), json!(restored_at)); // 복원 시각(0.0 금지)
                     }
                 }
-                out.push(it);
-            }
-            }
-            Err(e) => {
-                eprintln!("[cysd] 큐 WAL '{name}' 파싱 실패({e}) — 빈 큐로 읽지 않는다(복원 불완전 표시)");
-                incomplete = true;
-                unreadable = true;
+                out.rows.push(it);
             }
         }
+        Err(error) => {
+            eprintln!("[cysd] 큐 WAL '{name}' 파싱 실패({error}) — 빈 큐로 읽지 않는다(복원 불완전 표시)");
+            out.incomplete = true;
+            out.unreadable = true;
+        }
     }
-    QueueWalRead { rows: out, incomplete, unreadable }
+    out
 }
 
 /// 판독하지 못한 큐 WAL 을 **유일한 이름으로 옆에 치운다**(원본 보존).
@@ -6688,6 +7721,50 @@ fn append_feed_records(
 
 impl Daemon {
     pub fn new(socket_path: PathBuf) -> Arc<Self> {
+        Self::new_with_queue_quarantine(socket_path, None, None, None)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn new_without_endpoint_lock(socket_path: PathBuf, error: String) -> Arc<Self> {
+        Self::new_with_queue_held(socket_path, format!("{ENDPOINT_LOCK_UNAVAILABLE}{error}"))
+    }
+
+    /// The daemon runs, and the queue is held until a start can prove it. The queue files stay as they are.
+    pub(crate) fn new_with_queue_held(socket_path: PathBuf, error: String) -> Arc<Self> {
+        let dir = state_dir(&socket_path);
+        match crate::queue_quarantine::prepare_lockless_history(&dir) {
+            Ok(Some(crate::queue_quarantine::Startup::VerifiedHistory { runtime, restore })) => {
+                Self::new_with_queue_quarantine(socket_path, Some(runtime), Some(error), Some(restore))
+            }
+            _ => Self::new_with_queue_quarantine(socket_path, None, Some(error), None),
+        }
+    }
+
+    pub(crate) fn new_from_queue_startup(
+        socket_path: PathBuf,
+        startup: crate::queue_quarantine::Startup,
+    ) -> Arc<Self> {
+        match startup {
+            crate::queue_quarantine::Startup::Ordinary(restore) => {
+                Self::new_with_queue_quarantine(socket_path, None, None, Some(restore))
+            }
+            crate::queue_quarantine::Startup::VerifiedHistory { runtime, restore } => {
+                Self::new_with_queue_quarantine(socket_path, Some(runtime), None, Some(restore))
+            }
+            crate::queue_quarantine::Startup::Quarantined { runtime, worker: _ } => {
+                Self::new_with_queue_quarantine(socket_path, Some(runtime), None, None)
+            }
+        }
+    }
+
+    fn new_with_queue_quarantine(
+        socket_path: PathBuf,
+        quarantine: Option<Arc<crate::queue_quarantine::Runtime>>,
+        endpoint_error: Option<String>,
+        legacy_restore: Option<crate::queue_quarantine::LegacyRestore>,
+    ) -> Arc<Self> {
+        #[cfg(windows)]
+        crate::conpty_exit::CLOSER.start();
         let dir = state_dir(&socket_path);
         let _ = std::fs::create_dir_all(&dir);
         let feed_path = dir.join("feed.jsonl");
@@ -6768,6 +7845,8 @@ impl Daemon {
         // ★GUI 오퍼레이터 승인(오너 2026-07-15): 오퍼레이터 토큰 발급 — 소켓 listen 전(new 내부)에
         // 기동마다 재발급·덮어쓰기해 파일=메모리 정합을 데몬 재시작(churn)에도 유지한다. GUI(Tauri)가
         // 이 파일을 매 호출 신선 재독해 feed.reply에 첨부. 실패는 비치명(로그만) — 부트체인 차단 금지.
+        cys::app_only::read_switch(&dir, &cys::pack::pack_dir());
+        std::thread::spawn(crate::approval::started); // a keychain that does not answer holds up approvals, never the start
         let operator_token = match crate::channels::random_token_hex() {
             Ok(tok) => match write_operator_token(&dir.join("operator.token"), &tok) {
                 Ok(()) => Some(tok),
@@ -6785,10 +7864,30 @@ impl Daemon {
         // (미배달 큐 재기동 생존·P7). ★G1(W2-A): queue_seq 시드 계산이 이 복원분을 근거로
         // 하므로 struct init 전에 먼저 로드한다 — 시드 = max(seq)+1(WAL 부재 시 1)로
         // 재기동 후 발급 seq가 살아있는 복원 항목과 절대 겹치지 않는다.
-        let active_wal = load_queue_state(&dir);
-        // ★(0.14.31 · WP-5 M) 만료 복원분은 별 파일(queue-expired.json · 구 데몬 비가시). 시드는
-        //   두 집합의 max(seq)+1 — 만료 항목 id 와도 겹치지 않아야 revive 후 pop-by-id 가 안전하다.
-        let expired_wal = load_queue_file(&dir, "queue-expired.json");
+        let fallback_completed_intents = endpoint_error.as_ref()
+            .and_then(|_| crate::queue_quarantine::completed_intents(&dir).ok().flatten());
+        let fallback_unresolved = endpoint_error.is_some()
+            && !fallback_completed_intents.as_ref().is_some_and(|completed| match quarantine.as_ref() {
+                Some(runtime) => completed.len() == 1
+                    && completed.iter().any(|(_, id)| id == runtime.alert_generation()),
+                None => completed.is_empty(),
+            });
+        let fallback_quarantine_fault = (endpoint_error.is_some() && legacy_restore.is_none())
+            .then(|| legacy_queue_fault(&dir)).flatten();
+        let skip_legacy_restore = quarantine.as_ref().is_some_and(|boot| boot.skip_legacy_restore)
+            || fallback_unresolved || fallback_quarantine_fault.is_some();
+        let (active_wal, expired_wal, write_holds) = match (skip_legacy_restore, legacy_restore) {
+            (true, _) => {
+                let empty = || QueueWalRead { incomplete: true, ..Default::default() };
+                (empty(), empty(), HashMap::new())
+            }
+            (false, Some(restore)) => (restore.active, restore.expired, restore.holds),
+            (false, None) => (
+                load_queue_state(&dir),
+                load_queue_file(&dir, "queue-expired.json"),
+                load_write_holds(&dir),
+            ),
+        };
         // ★(triage X4) 판독 불완전은 **하나의 사실**로 모아 데몬 수명 내내 남긴다. "마지막 쓰기가
         //   성공했는가"(`queue_wal_durable`)와 다른 축이다 — 뒤이은 성공적인 쓰기가 "부팅이 전
         //   내용을 복원하지 못했다" 는 사실을 지우면 안 된다.
@@ -6805,6 +7904,11 @@ impl Daemon {
         }
         let mut restored_qentries = active_wal.rows;
         let mut restored_expired = expired_wal.rows;
+        let wal_sequence = restored_qentries.iter().chain(&restored_expired)
+            .filter_map(|row| row["seq"].as_u64()).max();
+        let handover_wal_conflicts = crate::codex_channel::boot_wal_conflicts(
+            &write_holds, &restored_qentries, &restored_expired,
+        );
         // ★(0.14.31 · 성찰 Q3) **파일 간 dedup 은 파일이 아니라 '영속된 전이 시각' 으로 푼다.**
         //
         // 【무엇이 틀렸었나】 종전 규칙은 "활성이 이긴다" 였고, 그 근거는 "활성→만료 창의 중복도
@@ -6845,6 +7949,9 @@ impl Daemon {
                 let Some(id) = it.get("id").and_then(|v| v.as_str()) else {
                     return true; // id 없는 행은 dedup 대상이 아니다(그대로 둔다)
                 };
+                if handover_wal_conflicts.contains(id) {
+                    return true;
+                }
                 let Some(&live_at) = live.get(id) else {
                     return true; // 활성 사본이 없다 — 충돌이 아니다
                 };
@@ -6863,10 +7970,8 @@ impl Daemon {
                 });
             }
         }
-        let queue_seq_seed = restored_qentries
-            .iter()
-            .chain(restored_expired.iter())
-            .filter_map(|it| it.get("seq").and_then(|v| v.as_u64()))
+        let queue_seq_seed = wal_sequence.into_iter()
+            .chain(crate::codex_channel::protected_sequences(&write_holds))
             .max()
             .map(|m| m.saturating_add(1))
             .unwrap_or(1);
@@ -6876,8 +7981,15 @@ impl Daemon {
         let channels_conn = crate::channels::open(&socket_path);
         let started_at = now_epoch();
         let incarnation = seat_token_generation(started_at);
+        // A4578 S1 D3: the tombstone read sets a malformed topology.json aside; the boot step names that file in its notice.
+        let (tombstones, b2_aside) = crate::governance::load_tombstones_noting_aside(&socket_path);
+        let handover_work = crate::codex_channel::recover_work(
+            &write_holds, &restored_qentries, &restored_expired, &handover_wal_conflicts, queue_seq_seed,
+        );
         let daemon = Arc::new(Daemon {
             receipt_registry: Arc::new(crate::rpc_receipt::ReceiptRegistry::default()),
+            claude_slot_reservations: Mutex::new(crate::claude_slot::Reservations::default()),
+            claude_slot_launches: Mutex::new(crate::claude_slot::Launches::default()),
             surfaces: Mutex::new(HashMap::new()),
             // ★(U229 계약 C-1) 등재부는 이 인스턴스와 함께 태어나고 함께 사라진다(초기화 지점은 여기 하나다).
             #[cfg(test)]
@@ -6912,7 +8024,7 @@ impl Daemon {
             ledger: Mutex::new(HashMap::new()),
             roles: Mutex::new(HashMap::new()),
             // ★W2a 콜드부트 생존: topology.json에 영속된 묘비를 기동 시 로드(구 topology=빈 집합).
-            tombstones: Mutex::new(crate::governance::load_tombstones_from_disk(&socket_path)),
+            tombstones: Mutex::new(tombstones),
             dept_tombstones: Mutex::new(crate::governance::load_dept_tombstones_from_disk(
                 &socket_path,
             )),
@@ -6927,6 +8039,8 @@ impl Daemon {
                 v
             }),
             topology_write: Mutex::new(()),
+            stopping: AtomicBool::new(false),
+            b2_held: Mutex::new(crate::governance::B2Held { corrupt_aside: b2_aside, ..Default::default() }),
             // 벡터-9 방어심화: 기동 시 master 미승계 → None (첫 claim_role("master")에서 기록).
             master_claimed_at: Mutex::new(None),
             feed_items: Mutex::new(restored),
@@ -6934,16 +8048,25 @@ impl Daemon {
             operator_token,
             feed_persist_lock: Mutex::new(()),
             restored_queue: Mutex::new(restored_qentries),
-            write_holds: Mutex::new(load_write_holds(&dir)),
+            write_holds: Mutex::new(write_holds),
+            write_holds_persist_lock: Mutex::new(()),
+            codex_handover_work: Mutex::new(handover_work),
+            handover_wal_conflicts,
             pane_notice_requeue: Mutex::new(Vec::new()),
             held_bodies_restart: Mutex::new(load_held_bodies(&dir)),
             held_bodies_written: Mutex::new(None),
             held_undelivered_pending: Mutex::new(VecDeque::new()),
             restored_expired: Mutex::new(restored_expired),
             queue_seq: AtomicU64::new(queue_seq_seed),
+            queue_quarantine: quarantine,
+            endpoint_lock_error: endpoint_error,
+            fallback_queue_held: AtomicBool::new(fallback_unresolved),
+            fallback_quarantine_fault,
+            fallback_completed_intents,
             queue_persist_lock: Mutex::new(()),
             queue_expired_persisted: Mutex::new(expired_persisted_seed),
             queue_tick_at: Mutex::new(None),
+            role_vacancy: Mutex::new(HashMap::new()),
             queue_persist_dirty: AtomicBool::new(false),
             queue_blocked_sig: Mutex::new(None),
             queue_blocked_dirty: AtomicBool::new(false),
@@ -6953,6 +8076,8 @@ impl Daemon {
             queue_wal_unpreserved: Mutex::new(queue_wal_unpreserved),
             config: Config::from_env(),
             recall_tx: Mutex::new(crate::recall::spawn_writer(socket_path.clone())),
+            #[cfg(all(test))]
+            test_recall_end: crate::recall::WriterEnd::of_last_spawn(),
             socket_path,
             writer_journal: Mutex::new(None),
             writer_inconclusive: Mutex::new(Vec::new()),
@@ -6984,6 +8109,7 @@ impl Daemon {
             listener_ready: AtomicBool::new(false),
             ready_since: AtomicU64::new(0),
             repair_last_tick: AtomicU64::new(0),
+            seat_looks: AtomicU64::new(0),
             repair_tick_running: AtomicBool::new(false),
             repair_mutexes: Mutex::new(std::collections::HashMap::new()),
         });
@@ -7000,6 +8126,11 @@ impl Daemon {
         body: &str,
         surface_id: Option<u64>,
     ) {
+        self.push_feed_notice_id(kind, title, body, surface_id);
+    }
+
+    /// [`Daemon::push_feed_notification`] that returns the notice's id `daemon-<epoch>-<n>`.
+    pub fn push_feed_notice_id(&self, kind: &str, title: &str, body: &str, surface_id: Option<u64>) -> String {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         // 예약 네임스페이스의 **유일한 생성처**다(접두 정의 = DAEMON_REQ_PREFIX).
         let request_id = format!(
@@ -7008,6 +8139,16 @@ impl Daemon {
             now_epoch() as u64,
             COUNTER.fetch_add(1, Ordering::Relaxed)
         );
+        self.insert_guard_notification(request_id.clone(), kind, title, body, surface_id, false);
+        request_id
+    }
+
+    pub(crate) fn floor_notice(&self, key:&str, kind:&str, title:&str, body:&str, recipient:Option<u64>) {
+        let id=format!("{DAEMON_REQ_PREFIX}floor-{key}");
+        self.insert_guard_notification(id,kind,title,body,recipient,true);
+    }
+
+    fn insert_guard_notification(&self, request_id:String, kind:&str, title:&str, body:&str, surface_id:Option<u64>, keyed:bool) {
         let item = FeedItem {
             request_id: request_id.clone(),
             kind: kind.into(),
@@ -7028,7 +8169,11 @@ impl Daemon {
             resolver_surface: None, // W4-A: 미해소 — 각인은 feed.reply 단일 경로에서만.
             resolver_pid: None,
         };
-        self.feed_items.lock().unwrap().push(item.clone());
+        {
+            let mut items=self.feed_items.lock().unwrap();
+            if keyed && items.iter().any(|entry|entry.request_id==request_id) {return;}
+            items.push(item.clone());
+        }
         self.persist_feed_item(&item);
         self.bus.publish(
             "feed.item.created",
@@ -7048,6 +8193,47 @@ impl Daemon {
             .unwrap()
             .iter()
             .any(|i| i.request_id == request_id && i.status == "pending")
+    }
+
+    /// The governed launch outbox retains the notice until this deterministic
+    /// feed item has been persisted. The watchdog is the sole publisher and
+    /// restart replay uses the same request ID.
+    pub(crate) fn persist_claude_slot_notice(
+        &self,
+        launch: &str,
+        head: u64,
+        text: &str,
+    ) -> std::io::Result<()> {
+        let request_id = format!("{DAEMON_REQ_PREFIX}claude-slot-{launch}");
+        if self.feed_items.lock().unwrap().iter().any(|item| item.request_id == request_id) {
+            return Ok(());
+        }
+        let item = FeedItem {
+            request_id: request_id.clone(),
+            kind: "claude_slot_held".into(),
+            title: "Claude slot held".into(),
+            body: text.into(),
+            surface_id: Some(head),
+            status: "pending".into(),
+            decision: None,
+            created_at: now_epoch(),
+            resolved_at: None,
+            tier: None,
+            publisher_pid: None,
+            publisher_pgid: None,
+            publisher_surface: None,
+            risk_class: None,
+            auto_route: false,
+            resolver_surface: None,
+            resolver_pid: None,
+        };
+        self.try_persist_feed_item(&item)?;
+        self.feed_items.lock().unwrap().push(item);
+        self.bus.publish("feed.item.created", "feed", Some(head), json!({
+            "request_id": request_id, "kind": "claude_slot_held", "title": "Claude slot held",
+            "body": text, "wait": false, "tier": "d", "auto_route": false,
+        }));
+        Ok(())
     }
 
     /// ★0.15.4 item 3 — pending `owner-need` records by ROLE: role → `{request_id, since, line}` of the OLDEST pending record of
@@ -7222,12 +8408,16 @@ impl Daemon {
     /// ★(0.14.52 · S-a C7a) Mirror `write_holds` to `queue-write-holds.json` (atomic replace). A failure is an event; the
     /// in-memory hold still blocks this run (only a restart would lose it).
     pub fn persist_write_holds(&self) {
+        let _serial = self.write_holds_persist_lock.lock().unwrap_or_else(|e| e.into_inner());
         let holds: Vec<PersistedWriteHold> = {
             let g = self.write_holds.lock().unwrap_or_else(|e| e.into_inner());
             let mut seen = std::collections::BTreeSet::new();
-            g.values().filter(|h| seen.insert(h.request_id.clone())).cloned().collect()
+            g.values().filter(|h| h.visible_in_hold_file() && seen.insert(h.request_id.clone())).cloned().collect()
         };
         let body = serde_json::to_string(&holds).unwrap_or_else(|_| "[]".into());
+        if self.queue_quarantine_refusal().is_some() {
+            return;
+        }
         if let Err(e) = crate::governance::write_json_atomic(&state_dir(&self.socket_path), WRITE_HOLDS_FILE, &body) {
             self.bus.publish(
                 "queue.write_holds_persist_failed",
@@ -7236,6 +8426,68 @@ impl Daemon {
                 serde_json::json!({"error": e.to_string(), "holds": holds.len()}),
             );
         }
+    }
+
+    pub(crate) fn try_persist_write_holds_durable(&self) -> std::io::Result<()> {
+        let _serial = self.write_holds_persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let holds: Vec<PersistedWriteHold> = {
+            let g = self.write_holds.lock().unwrap_or_else(|e| e.into_inner());
+            let mut seen = std::collections::BTreeSet::new();
+            g.values().filter(|h| h.visible_in_hold_file() && seen.insert(h.request_id.clone())).cloned().collect()
+        };
+        let dir = state_dir(&self.socket_path);
+        let body = serde_json::to_vec(&holds)?;
+        if let Some(why) = self.queue_quarantine_refusal() {
+            return Err(io::Error::other(why));
+        }
+        #[cfg(all(test, windows))]
+        if crate::codex_channel::mac_sync::enabled(self) {
+            let path = dir.join(WRITE_HOLDS_FILE);
+            let result = cys::pack::write_atomic_durable(&path, &body)
+                .and_then(|()| crate::codex_channel::mac_sync::verify(&path, &body));
+            drop(_serial);
+            if let Err(error) = &result {
+                self.bus.publish("queue.write_holds_persist_failed", "queue", None,
+                    serde_json::json!({"error": error.to_string(), "holds": holds.len()}));
+            }
+            return result;
+        }
+        let result = cys::pack::write_atomic_durable(&dir.join(WRITE_HOLDS_FILE), &body)
+            .and_then(|()| std::fs::File::open(&dir)?.sync_all());
+        drop(_serial);
+        if let Err(error) = &result {
+            self.bus.publish("queue.write_holds_persist_failed", "queue", None,
+                serde_json::json!({"error": error.to_string(), "holds": holds.len()}));
+        }
+        result
+    }
+
+    /// Publish a snapshot without this channel request before removing its
+    /// in-memory protection. A failed sync leaves the entire map unchanged.
+    pub(crate) fn try_clear_handover_intent_durable(&self, request_id: &str) -> std::io::Result<()> {
+        let _serial = self.write_holds_persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let belongs_to_request = |h: &PersistedWriteHold| h.kind == "handover" && h.request_id == request_id;
+        let holds: Vec<_> = {
+            let map = self.write_holds.lock().unwrap_or_else(|e| e.into_inner());
+            let mut seen = std::collections::BTreeSet::new();
+            map.values().filter(|h| h.visible_in_hold_file() && !belongs_to_request(h)
+                && seen.insert(h.request_id.clone())).cloned().collect()
+        };
+        let dir = state_dir(&self.socket_path);
+        let body = serde_json::to_vec(&holds)?;
+        if let Some(why) = self.queue_quarantine_refusal() {
+            return Err(io::Error::other(why));
+        }
+        cys::pack::write_atomic_durable(&dir.join(WRITE_HOLDS_FILE), &body)?;
+        #[cfg(all(test, windows))]
+        if crate::codex_channel::mac_sync::enabled(self) {
+            crate::codex_channel::mac_sync::verify(&dir.join(WRITE_HOLDS_FILE), &body)?;
+            self.write_holds.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, h| !belongs_to_request(h));
+            return Ok(());
+        }
+        std::fs::File::open(dir)?.sync_all()?;
+        self.write_holds.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, h| !belongs_to_request(h));
+        Ok(())
     }
 
     pub fn agent_journal(&self) -> Arc<dyn crate::agent_write::Journal> {
@@ -7307,10 +8559,39 @@ impl Daemon {
 
     /// ★G1(W2-A): QueueEntry 발급 단일 지점 — seq는 boot 내 단조(fetch_add), id는
     /// boot 식별자(started_at)+seq 조합이라 재기동 간에도 충돌하지 않는다.
-    pub fn next_queue_entry(&self, text: String, from: Option<String>, origin: &str) -> QueueEntry {
-        let seq = self.queue_seq.fetch_add(1, Ordering::SeqCst);
-        QueueEntry {
-            id: format!("q{:x}.{}", self.started_at as u64, seq),
+    pub(crate) fn queue_quarantine_refusal(&self) -> Option<String> {
+        if let Some(why) = self.queue_quarantine.as_ref().and_then(|runtime| runtime.refusal()) {
+            return Some(why);
+        }
+        if let Some(held) = &self.endpoint_lock_error {
+            if let Some(file) = &self.fallback_quarantine_fault {
+                return Some(format!(
+                    "Queue quarantine incomplete: {file} needs quarantine ({held}). Nothing was queued."
+                ));
+            }
+            let observed = crate::queue_quarantine::completed_intents(&state_dir(&self.socket_path));
+            if !matches!(observed, Ok(Some(ref ids)) if Some(ids) == self.fallback_completed_intents.as_ref()) {
+                self.fallback_queue_held.store(true, Ordering::Release);
+            }
+            // This process may have seen the pre-quarantine queue. Only a
+            // fresh startup can restore after observing the resolved custody.
+            if self.fallback_queue_held.load(Ordering::Acquire) {
+                return Some(format!("Queue quarantine held: {held}. Restart re-checks custody. Nothing was queued."));
+            }
+        }
+        None
+    }
+
+    pub(crate) fn try_next_queue_entry(&self, text: String, from: Option<String>, origin: &str) -> Option<QueueEntry> {
+        if self.queue_quarantine_refusal().is_some() {
+            return None;
+        }
+        let seq = self.queue_seq.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |seq| seq.checked_add(1)).ok()?;
+        Some(QueueEntry {
+            id: match &self.queue_quarantine {
+                Some(runtime) => runtime.queue_id(seq),
+                None => format!("q{:x}.{}", self.started_at as u64, seq),
+            },
             seq,
             text,
             enqueued_at: now_epoch(),
@@ -7322,9 +8603,37 @@ impl Daemon {
             expired_at: None,
             revived_at: None,
             expired_notified: false,
+            claude_slot: None,
+            receipt: Value::Null,
             expired_event_sent: false,
             authoritative: false,
+        })
+    }
+
+    #[cfg(all(test))]
+    pub fn next_queue_entry(&self, text: String, from: Option<String>, origin: &str) -> QueueEntry {
+        self.try_next_queue_entry(text, from, origin).expect("fixture queue sequence")
+    }
+
+    /// Stamp fresh work at admission. WAL replay and queue moves preserve their original stamp.
+    pub(crate) fn try_next_surface_queue_entry(
+        &self,
+        surface: &Surface,
+        text: String,
+        from: Option<String>,
+        origin: &str,
+        ttl_secs: Option<u64>,
+    ) -> Option<QueueEntry> {
+        let mut entry = self.try_next_queue_entry(text, from, origin)?;
+        entry.ttl_secs = ttl_secs;
+        if let Some(slot) = surface.claude_slot.get() {
+            entry.claude_slot = Some(slot.stamp(
+                entry.enqueued_at as u64,
+                entry.ttl_secs,
+                queue_ttl_default_secs(),
+            ));
         }
+        Some(entry)
     }
 
     /// 큐 WAL 스냅샷을 원자적으로 영속(P7·§9.1-1). enqueue/pop/clear 뒤 호출한다.
@@ -7339,10 +8648,16 @@ impl Daemon {
     /// 에서 뜬다 — 가드를 나눠 잡으면 그 사이의 `queue revive`·`rehome_restored_queue` 가 항목을 두
     /// 스냅샷 어디에도 남기지 않는다(그 파일 치환 + 크래시 = 영속된 메시지 유실).
     pub fn persist_queue_state(&self) {
+        if self.queue_quarantine_refusal().is_some() {
+            return;
+        }
         // ★G1(W2-A): 전용 직렬화 락(feed_persist_lock 관례 동형) — watchdog 스레드·tokio
         // 핸들러 동시 호출 시 고정 tmp명(.queue-state.json.tmp) 공유로 인한 파손 차단.
         // 이 락은 여기서만 잡히므로 pending_queue·surfaces 락과의 역순 획득자가 없다(데드락 무관).
         let _guard = self.queue_persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.stopping.load(Ordering::SeqCst) {
+            return;
+        }
         let dir = state_dir(&self.socket_path);
         let mut entries: Vec<serde_json::Value> = Vec::new();
         // ★(0.14.31 · WP-5 M) 만료 항목은 **다른 파일**(queue-expired.json)로 — 구 데몬(롤백)이
@@ -7383,7 +8698,9 @@ impl Daemon {
                 }
             }
             drop(surfaces);
-            Self::snapshot_restored(&restored, &restored_expired, &mut entries, &mut expired_entries, &mut seen);
+            Self::snapshot_restored(&restored, &restored_expired, &mut entries, &mut expired_entries, &mut seen,
+                &self.handover_wal_conflicts);
+            crate::codex_channel::append_outstanding_wal(self, &mut entries, &mut seen);
         }
         // (아래 주석은 위 `snapshot_restored` 호출의 근거다 — 함수 정의는 이 파일 하단.)
         // ★(0.14.31 · 리뷰 R1(R6회차) · codex major) 두 복원 컬렉션은 **한 스냅샷**이어야 한다.
@@ -7438,6 +8755,9 @@ impl Daemon {
             }
         };
         let write_file = |name: &'static str, rows: &Vec<serde_json::Value>| -> Result<(), String> {
+            if let Some(why) = self.queue_quarantine_refusal() {
+                return Err(why);
+            }
             // ★(수렴 R2 · triage X4 잔여) 보존하지 못한 판독 불능 WAL 위에는 **쓰지 않는다**.
             //   보존을 먼저 다시 시도하고(핸들이 닫혔으면 여기서 성공한다), 그래도 못 치우면
             //   이 치환을 거절한다 — 그 파일이 그 사실들의 마지막 사본이다.
@@ -7451,6 +8771,10 @@ impl Daemon {
                 }
             }
             let content = serde_json::to_string(rows).map_err(|e| format!("{name} 직렬화 실패: {e}"))?;
+            // Serialization may take time. Recheck custody before replacing the WAL.
+            if let Some(why) = self.queue_quarantine_refusal() {
+                return Err(why);
+            }
             crate::governance::write_json_atomic(&dir, name, &content)
                 .map_err(|e| format!("{name} 원자 치환 실패: {e}"))
         };
@@ -7522,7 +8846,46 @@ impl Daemon {
     /// 큐 WAL 이 **디스크에 반영됐는가**(마지막 `persist_queue_state` 가 끝까지 성공했는가).
     /// enqueue 응답의 `durable` 과 watchdog 재시도 판정이 같은 사실을 읽는다.
     pub fn queue_wal_durable(&self) -> bool {
-        !self.queue_persist_dirty.load(Ordering::Acquire)
+        self.queue_quarantine_refusal().is_none() && !self.queue_persist_dirty.load(Ordering::Acquire)
+    }
+
+    /// Confirm the on-disk WAL under the existing writer lock. The channel's
+    /// reservation keeps these IDs stable while other seats may update theirs.
+    pub(crate) fn try_persist_queue_state(&self, ids: &[String], present: bool) -> std::io::Result<()> {
+        self.persist_queue_state();
+        let _serial = self.queue_persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.queue_wal_durable() {
+            return Err(std::io::Error::other("queue WAL write failed"));
+        }
+        let dir = state_dir(&self.socket_path);
+        let mut union = std::collections::HashSet::new();
+        let mut active = std::collections::HashSet::new();
+        for name in ["queue-state.json", "queue-expired.json"] {
+            let file = std::fs::File::open(dir.join(name))?;
+            let rows: Vec<serde_json::Value> = serde_json::from_reader(&file)?;
+            for row in rows {
+                if let Some(id) = row.get("id").or_else(|| row.get("mid")).and_then(|v| v.as_str()) {
+                    if name == "queue-state.json" {
+                        active.insert(id.to_owned());
+                    }
+                    union.insert(id.to_owned());
+                }
+            }
+            #[cfg(all(test, windows))]
+            if crate::codex_channel::mac_sync::enabled(self) {
+                // The real WAL was read and parsed under queue_persist_lock.
+                continue;
+            }
+            file.sync_all()?;
+        }
+        if !ids.iter().all(|id| if present { active.contains(id) } else { !union.contains(id) }) {
+            return Err(std::io::Error::other("queue WAL lacks the requested handover state"));
+        }
+        #[cfg(all(test, windows))]
+        if crate::codex_channel::mac_sync::enabled(self) {
+            return Ok(());
+        }
+        std::fs::File::open(dir)?.sync_all()
     }
 
     /// 복원 두 컬렉션의 스냅샷을 한 임계영역 안에서 뜬다(가드는 호출부가 쥐고 있다 — 이 함수는
@@ -7535,6 +8898,7 @@ impl Daemon {
         entries: &mut Vec<serde_json::Value>,
         expired_entries: &mut Vec<serde_json::Value>,
         seen: &mut std::collections::HashSet<String>,
+        handover_conflicts: &std::collections::BTreeSet<String>,
     ) {
         let key = |it: &serde_json::Value| -> Option<String> {
             it.get("id")
@@ -7544,14 +8908,14 @@ impl Daemon {
         };
         for it in restored {
             if let Some(k) = key(it) {
-                if seen.insert(k) {
+                if seen.insert(k.clone()) || handover_conflicts.contains(&k) {
                     entries.push(it.clone());
                 }
             }
         }
         for it in restored_expired {
             if let Some(k) = key(it) {
-                if seen.insert(k) {
+                if seen.insert(k.clone()) || handover_conflicts.contains(&k) {
                     expired_entries.push(it.clone());
                 }
             }
@@ -7579,7 +8943,9 @@ impl Daemon {
         {
             let mut restored = self.restored_queue.lock().unwrap();
             let mut restored_expired = self.restored_expired.lock().unwrap();
-            if restored.is_empty() && restored_expired.is_empty() {
+            if (restored.is_empty() && restored_expired.is_empty())
+                || self.queue_quarantine_refusal().is_some()
+            {
                 return 0;
             }
             // role → 살아있는(미exit) surface 매핑
@@ -7611,9 +8977,9 @@ impl Daemon {
                 let Some(role) = it.get("role").and_then(|v| v.as_str()) else {
                     return true; // role 미기록 — 보존(정직)
                 };
-                if !role_surface.contains_key(role) {
+                let Some(surface) = role_surface.get(role) else {
                     return true; // role 무매칭 — 보존(재기동 더 기다림)
-                }
+                };
                 // ★(0.14.31 · 성찰 Q15) 종전에는 여기에 `queue_entry_from_row` 의 **바이트 동일
                 //   복제**가 인라인돼 있었고, 주석 세 개("★비타입 감사 지점 ①②③")가 그 결합을
                 //   스스로 자백했다. `QueueEntry` 에 필드를 더하면 세 곳을 동시에 고쳐야 했고,
@@ -7621,6 +8987,9 @@ impl Daemon {
                 //   였다(값 산식의 갈림은 컴파일러가 잡지 못한다). 지금은 공용 함수 하나다 —
                 //   감사 지점 ③은 소멸했다(현재 값 동일 → 동작 무변경).
                 let mut entry = queue_entry_from_row(it);
+                if crate::codex_channel::persisted_id(self, &entry.id) {
+                    return true;
+                }
                 let expired_now = entry.expired_at.is_none()
                     && queue_entry_expired(&entry, now, default_ttl);
                 if force_expired || entry.expired_at.is_some() || expired_now {
@@ -7633,6 +9002,12 @@ impl Daemon {
                     }
                     rehomed += 1;
                     return false;
+                }
+                let target_scope = surface.claude_slot.get().map(|slot| slot.scope());
+                if !entry.claude_slot.as_ref().map_or(target_scope.is_none(), |stamp| stamp.may_rehome(target_scope)) {
+                    // A different incarnation cannot accept this work. Leave
+                    // it parked for its original expiry instead of blocking the new queue.
+                    return true;
                 }
                 match batches.iter_mut().find(|(r, _)| r == role) {
                     Some((_, v)) => v.push(entry),
@@ -7748,7 +9123,45 @@ impl Daemon {
         env: &[(String, String)],
         claude_config_dir_override: Option<String>,
     ) -> Result<Arc<Surface>, String> {
-        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        self.create_surface_using(cwd, cmd, title, role, rows, cols, env, claude_config_dir_override, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn create_surface_using(
+        self: &Arc<Self>,
+        cwd: Option<String>,
+        cmd: Option<String>,
+        title: Option<String>,
+        role: Option<String>,
+        rows: u16,
+        cols: u16,
+        env: &[(String, String)],
+        claude_config_dir_override: Option<String>,
+        governed: Option<GovernedPty<'_>>,
+    ) -> Result<Arc<Surface>, String> {
+        let resolve_name = |r: &str, roles: &HashMap<String, u64>, surfaces: &HashMap<u64, Arc<Surface>>, id| {
+            dedup_worker_role(r, roles, |h| surfaces.get(&h).is_some_and(|s| !s.exited.load(Ordering::Relaxed)), id)
+        };
+        let check = |fences: &std::collections::BTreeSet<String>, name: &str| {
+            if fences.contains(name) { Err(format!("unreadable recovery journal, role {name:?}, governed status unknown")) }
+            else { Ok(()) }
+        };
+        let watched_worker = if let (None, Some(r)) = (governed.as_ref(), role.as_deref()) {
+            let fences = crate::claude_slot::ordinary_spawn_fences(self);
+            if r == "worker" && fences.iter().any(|name| name == "worker" || name.starts_with("worker-")) {
+                let surfaces = self.surfaces.lock().unwrap();
+                let roles = self.roles.lock().unwrap();
+                check(&fences, &resolve_name(r, &roles, &surfaces, self.next_id.load(Ordering::SeqCst)))?;
+                Some(fences)
+            } else {
+                check(&fences, r)?;
+                None
+            }
+        } else { None };
+        let (id, command, governed_slot, prepare) = match governed {
+            Some(pty) => (pty.id, Some(pty.command), Some(pty.slot), Some(pty.prepare)),
+            None => (self.next_id.fetch_add(1, Ordering::SeqCst), None, None, None),
+        };
         // ★(0.14.31 · WP-4 R2 · codex blocking) 계정 dir 의 **값과 그 출처**를 함께 확정한다.
         //   데몬이 스스로 해소했고(오버라이드 없음) 호출자 env 가 그 값을 다른 값으로 덮지
         //   않았을 때만 "기록 = 실제 실행"이라고 말할 수 있다. 그 표식이 없으면 reclaim 의
@@ -7770,9 +9183,9 @@ impl Daemon {
             .map_err(|e| map_pty_open_error(e.as_ref()))?;
 
         let shell = default_shell();
-        let mut builder = CommandBuilder::new(&shell);
+        let mut builder = command.unwrap_or_else(|| CommandBuilder::new(&shell));
         #[cfg(not(windows))]
-        {
+        if governed_slot.is_none() {
             if let Some(c) = &cmd {
                 builder = CommandBuilder::new(&shell);
                 // D8(RC-19·mac): 로그인셸이 path_helper로 runtime 선두주입(아래 builder.env PATH)을 맨 뒤로
@@ -7793,7 +9206,7 @@ impl Daemon {
             }
         }
         #[cfg(windows)]
-        if let Some(c) = &cmd {
+        if let Some(c) = cmd.as_ref().filter(|_| governed_slot.is_none()) {
             builder = CommandBuilder::new(&shell);
             // -Command는 PowerShell 전용 플래그다. CYS_SHELL로 cmd.exe를 지정하면
             // cmd.exe는 -Command를 못 알아듣고 명령이 깨진다 → 셸명으로 플래그를 선택.
@@ -7863,6 +9276,10 @@ impl Daemon {
         for (k, v) in env {
             builder.env(k, v);
         }
+        if governed_slot.is_some() {
+            builder.env("CLAUDE_CONFIG_DIR", &resolved_config_dir);
+            builder.env("CYS_ACCOUNT_DIR", &resolved_config_dir);
+        }
         // ★(0.14.41 · U18) 작업 폴더 읽기 관측 — **맥 한정 · 역할 좌석만 · 스폰 동작 불변**.
         // · 자리: 호출자 env 오버레이 **뒤**(호출자·상속 env 가 이 키를 위조·잔존시키지 못하게 먼저
         //   걷는다 — 부서 데몬이 막힌 좌석 안에서 떴다면 그 env 를 물려받았을 수 있다), 스폰 **앞**
@@ -7915,20 +9332,12 @@ impl Daemon {
             }
         };
 
-        let mut child = pair
-            .slave
-            .spawn_command(builder)
-            .map_err(|e| format!("spawn failed: {e}"))?;
-        let pid = child.process_id().unwrap_or(0);
-        // ★D3(W5): 스폰 직후 자식을 데몬 소유 Job 에 편입 — 데몬 사후 동반사망(Windows P2-9). unix 는 no-op.
         #[cfg(windows)]
-        winjob::assign_child(pid);
-        drop(pair.slave);
-
-        // Observation failure only leaves R absent. The original child stays owned
-        // here and is transferred unchanged into Surface.child below.
-        let root_registration = crate::root_registration::observe(child.as_mut(), pid);
-
+        let reader = match pair.master.conpty_control() {
+            Some(control) => control.take_output(),
+            None => pair.master.try_clone_reader(),
+        }.map_err(|e| format!("take reader failed: {e}"))?;
+        #[cfg(not(windows))]
         let reader = pair
             .master
             .try_clone_reader()
@@ -7938,6 +9347,30 @@ impl Daemon {
             .take_writer()
             .map_err(|e| format!("take writer failed: {e}"))?;
 
+        // Cwd observation and PTY setup are lock-free. Only a generic worker
+        // facing ambiguous authority must bind its checked name through publication.
+        let (mut pinned_surfaces, mut pinned_roles, mut pinned_name) = (None, None, None);
+        if let Some(fences) = watched_worker {
+            let surfaces = self.surfaces.lock().unwrap();
+            let roles = self.roles.lock().unwrap();
+            let name = resolve_name("worker", &roles, &surfaces, id);
+            check(&fences, &name)?;
+            (pinned_surfaces, pinned_roles, pinned_name) = (Some(surfaces), Some(roles), Some(name));
+        }
+        #[cfg(windows)]
+        let (mut child, pending_exit) = crate::conpty_exit::native::spawn(&pair, builder)?;
+        #[cfg(not(windows))]
+        let mut child = pair
+            .slave
+            .spawn_command(builder)
+            .map_err(|e| format!("spawn failed: {e}"))?;
+        let pid = child.process_id().unwrap_or(0);
+        drop(pair.slave);
+
+        // Observation failure only leaves R absent. The original child stays owned
+        // here and is transferred unchanged into Surface.child below.
+        let root_registration = crate::root_registration::observe(child.as_mut(), pid);
+
         let (out_tx, _) = broadcast::channel(256);
 
         // PTY writer 전용 스레드: 유한 채널 수신 루프가 단독으로 writer를 소유한다.
@@ -7946,24 +9379,21 @@ impl Daemon {
         // 영구 잔존 → recv()가 영영 반환 않고 writer 스레드·PTY writer fd가 누수된다.
         // writer_stop을 reader 스레드(EOF)가 세우면 recv_timeout 루프가 이를 보고 종료해
         // 좀비 writer 스레드와 그 fd를 즉시 회수한다.
-        let (write_tx, write_rx) = crate::writer_gate::WriterSender::channel(128);
+        let (write_tx, write_rx) = crate::writer_gate::WriterSender::channel_for_slot(128, governed_slot.clone());
         let writer_stop = Arc::new(AtomicBool::new(false));
         let inject_track = Arc::new(InjectTrack::default());
-        {
-            let writer = writer;
-            // test-only U4-3 probe: every daemon → PTY write is reported to the bench sink (off by default).
-            #[cfg(test)]
-            let writer = crate::activity::bench::CountingWriter::new(writer, id);
-            let stop = Arc::clone(&writer_stop);
-            let track = Arc::clone(&inject_track);
-            std::thread::spawn(move || run_writer_loop_tracked(writer, write_rx, stop, Some(track)));
-        }
 
         // ★(0.14.43 · RQFIX2 m-2) PTY master raw fd 캐시(unix) — master 를 Mutex 로 옮기기 전에 읽는다. 모르면 −1(= 전경 판정 불능 → V2).
         #[cfg(unix)]
         let pty_master_fd = pair.master.as_raw_fd().unwrap_or(-1);
         let surface = Arc::new(Surface {
+            create_notice: OnceLock::new(),
+            claude_slot: governed_slot.clone().map_or_else(OnceLock::new, OnceLock::from),
             id,
+            #[cfg(all(test, windows))]
+            push4: crate::conpty_exit::measure::attach(
+                cmd.as_deref(), &shell, id, pid, &write_tx, child.as_ref(),
+            ),
             creator_surface: std::sync::OnceLock::new(),
             created_by: std::sync::OnceLock::new(),
             title: Mutex::new(title.unwrap_or_else(|| format!("surface {id}"))),
@@ -8011,6 +9441,9 @@ impl Daemon {
             //     '격리 키가 pane 에 실렸는가'를 별도 bool 로 기록하는 것이며, 그때 이 주석과
             //     아래 회귀 핀(create_surface_with_env_records_env_injected_flag)을 함께 고쳐라.
             env_injected: !env.is_empty(),
+            injected_config_dir: env.iter().rev().find(|(k, _)| k == "CLAUDE_CONFIG_DIR").map(|(_, v)| v.clone()),
+            resume_note: Mutex::new(None),
+            await_first_answer: AtomicU64::new(0),
             // ★(P1) 인메모리 저장이 전부다 — persist_topology(governance.rs)는 필드를 손으로
             // 골라 조립하므로 이 값이 topology.json 으로 샐 구조적 경로가 없다(명시 제외 불요·
             // '조립 지점에 추가하지 않는 한' 영속 금지가 기본값). 회귀 핀 P5 가 봉인한다.
@@ -8020,6 +9453,8 @@ impl Daemon {
             close_operation: Mutex::new(()),
             write_tx,
             master: Mutex::new(pair.master),
+            #[cfg(windows)]
+            conpty: pending_exit.as_ref().map(|p| Arc::clone(&p.control)),
             child: Mutex::new(child),
             parser: Mutex::new(vt100::Parser::new(rows, cols, SCROLLBACK_LINES)),
             scrollback: Mutex::new(VecDeque::with_capacity(1024)),
@@ -8055,6 +9490,10 @@ impl Daemon {
             pending_input: Mutex::new(Default::default()),
             // ★(0.14.43 · RQFIX B-1) 신생 좌석은 거짓(v2 = 종전 동작) — 첫 watchdog 틱의 생존·마커 판정이 확정한다.
             lone_key_exempt: AtomicBool::new(false),
+            terminal_queries: Mutex::new(TerminalQueryLedger::default()),
+            input_in_flight: Arc::new(InFlightCounters::default()),
+            human_return: Mutex::new(None),
+            typed_marks: Mutex::new(Default::default()),
             #[cfg(unix)]
             pty_master_fd: AtomicI32::new(pty_master_fd),
             // ★(R1F-IN) ⓑ 에이전트 전경 그룹은 틱 전이라 0(= V2) · ⓐ 신생 좌석은 면제한 Esc 가 없다(0).
@@ -8063,6 +9502,7 @@ impl Daemon {
             #[cfg(unix)]
             esc_exempt_pgid: AtomicI32::new(0),
             input_gen: AtomicU64::new(0),
+            writer_chain_gen: AtomicU64::new(0),
             input_gate: std::sync::Mutex::new(()),
             // ★(0.14.42 · A2) 흡수 표는 휘발 — 재기동·재생성 좌석은 빈 채로 출발(= 종전 동작).
             return_tickets: Mutex::new(HashMap::new()),
@@ -8075,10 +9515,12 @@ impl Daemon {
             // ★(0.14.31 · WP-5) 만료 큐·배달 간격 시계·stale 입력 관측 — 전부 빈 채로 출발.
             expired_queue: Mutex::new(std::collections::VecDeque::new()),
             inject_reservation: Mutex::new(None),
+            codex_channel: Mutex::new(crate::codex_channel::Seat::default()),
             queue_hold: Mutex::new(None),
             receiver_proof: Mutex::new(None),
             submit_assoc: Mutex::new(crate::submit_assoc::AssociationTable::default()),
             agent_epoch: AtomicU64::new(0),
+            recover_permit: Mutex::new(None),
             conversation_epoch: AtomicU64::new(0),
             last_queue_delivery_at: Mutex::new(None),
             queue_completion_pending: AtomicBool::new(false),
@@ -8087,13 +9529,18 @@ impl Daemon {
             inject_track,
             observed_usage: Mutex::new(None),
             registered_transcript: Mutex::new(None),
+            started_transcript: Mutex::new(None),
             repin_anchor: Mutex::new(None),
+            launch_witness: Mutex::new(None),
+            pin_differs: Mutex::new(None),
+            agy_report: Mutex::default(),
             agent_session_id: Mutex::new(None),
             // (W1) restore가 넘긴 원값이 있으면 그대로 고정(재해소 금지 — 데몬 env 변동 시 오염 방지),
             // 없으면(신규 기동) 이 데몬 프로세스 env로 결정론 해소(pane 셸이 실제 해소할 값과 일치).
             claude_config_dir: Mutex::new(Some(resolved_config_dir)),
             config_dir_trusted,
             pack_reinject: Mutex::new(None),
+            clear_floor: Default::default(),
             ctx_loop_guard: Mutex::new(crate::usage::clear_guard::ClearGuard::default()),
             cycle_claim: Mutex::new(None),
             auth_born: Mutex::new(AuthBook::default()),
@@ -8126,38 +9573,71 @@ impl Daemon {
             cwd_blocked,
             #[cfg(test)]
             p1_e0_reader_completion: Mutex::new((false, Vec::new())),
+            #[cfg(all(test, windows))]
+            channel_eof: channel_eof_trace::take(),
         });
+
+        {
+            let writer = writer;
+            // test-only U4-3 probe: every daemon → PTY write is reported to the bench sink (off by default).
+            #[cfg(test)]
+            let writer = crate::activity::bench::CountingWriter::new(writer, id);
+            let stop = Arc::clone(&writer_stop);
+            let track = Arc::clone(&surface.inject_track);
+            let seat = Arc::downgrade(&surface);
+            std::thread::spawn(move || run_writer_with_limit(writer, write_rx, stop, Some(track),
+                &|| seat.upgrade().is_some_and(|s| crate::governance::seat_limit_form(&s))));
+        }
 
         #[cfg(test)]
         crate::agent_queue_tests::win_diag_surface_created(&surface);
 
         // ★W2a: 이 create가 실제 등록한(dedup 후) 역할 — 아래에서 묘비 해제에 쓴다.
         let mut registered_role: Option<String> = None;
-        {
+        let registered = (|| -> Result<(), String> {
+            if let Some(check) = prepare { check(&surface)?; }
+            let _topology = governed_slot.as_ref().map(|_| self.topology_write.lock().unwrap_or_else(|e| e.into_inner()));
             // surfaces 등록 '이후'에 역할 공개 — resolve_role 직후 get_surface가
             // 실패해 스케줄러가 역할 부재로 오판하는 창을 닫는다.
             // 락 순서는 surfaces→roles→surface.role (close_surface와 동일 — AB-BA 데드락 차단).
-            let mut surfaces = self.surfaces.lock().unwrap();
-            surfaces.insert(id, surface.clone());
+            let mut surfaces = pinned_surfaces.take().unwrap_or_else(|| self.surfaces.lock().unwrap());
             if let Some(r) = &role {
-                let mut roles = self.roles.lock().unwrap();
+                let mut roles = pinned_roles.take().unwrap_or_else(|| self.roles.lock().unwrap());
+                if governed_slot.is_some() && roles.contains_key(r) {
+                    return Err("the governed role became occupied before publication".into());
+                }
+                if governed_slot.is_some() {
+                    // The role lock is already held. Include the pending holder in the pre-publication snapshot.
+                    if self.stopping.load(Ordering::SeqCst) {
+                        return Err("cannot publish a governed seat during shutdown".into());
+                    }
+                    let mut holders = roles.clone();
+                    holders.insert(r.clone(), id);
+                    crate::governance::save_topology_snapshot(self, surfaces.values().chain(std::iter::once(&surface)), &holders)
+                        .map_err(|error| format!("cannot save governed topology: {error}"))?;
+                }
+                surfaces.insert(id, surface.clone());
                 // worker면 충돌 없는 고유 역할명 배정(worker-N) — 복수 워커 todo 충돌 방지.
                 // 비-worker는 기존 latest-wins(같은 역할 재등록=최신 승리).
-                let final_role = dedup_worker_role(
-                    r,
-                    &roles,
-                    |h| {
-                        surfaces
-                            .get(&h)
-                            .map(|s| !s.exited.load(Ordering::Relaxed))
-                            .unwrap_or(false)
-                    },
-                    id,
-                );
+                let final_role = pinned_name.take().unwrap_or_else(|| resolve_name(r, &roles, &surfaces, id));
                 *surface.role.lock().unwrap() = Some(final_role.clone());
                 roles.insert(final_role.clone(), id);
                 registered_role = Some(final_role);
+            } else {
+                surfaces.insert(id, surface.clone());
             }
+            Ok(())
+        })();
+        if let Err(error) = registered {
+            writer_stop.store(true, Ordering::Release);
+            let mut child = surface.child.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
+        // CEO A5982 a: a window that is opened for a reviewer is known as one until it closes (a claimed role is noted where it is claimed).
+        if let Some(r) = registered_role.as_deref().filter(|r| cys::reviewer_fence::is_reviewer(r)) {
+            crate::repair::note_role_claim(self, id, None, r);
         }
         // (P0-2 · 세대 증가 ⓐ) surface 등록이 pid→sid 매핑을 바꿨다 — 이 순간 이전에 각인된
         // 발신자 캐시의 '음성' 판정은 낡았을 수 있으므로 세대를 올려 다음 히트에서 재해석을
@@ -8175,9 +9655,11 @@ impl Daemon {
             if rr == "master" {
                 *self.master_claimed_at.lock().unwrap() = Some(now_epoch());
             }
-        }
-        if role.is_some() {
-            crate::governance::persist_topology(self);
+            if governed_slot.is_none() {
+                if let Err(error) = crate::governance::try_persist_topology(self) {
+                    surface.record_create_notice(format!("cysd: topology save failed for role {rr:?}: {error}"));
+                }
+            }
         }
         // ★(0.14.53 · U229 · 시험 전용 · 계약 C-1/C-2 의 O-1) 발행 **앞**에서 약참조로 등재한다 — 이 순서가
         //   `등재부 ⊇ 버스 created 집합`을 보장하고, 그래서 끝정리가 맵에서 이미 빠진 좌석에도 닿는다.
@@ -8201,10 +9683,18 @@ impl Daemon {
         let daemon = Arc::clone(self);
         let surf = Arc::clone(&surface);
         let reader_writer_stop = Arc::clone(&writer_stop);
+        #[cfg(windows)]
+        let (drain_tx, drain_rx) = std::sync::mpsc::channel();
         let debug = cys::env_compat("CYS_DEBUG")
             .map(|v| v == "1")
             .unwrap_or(false);
         std::thread::spawn(move || {
+            #[cfg(test)]
+            let _receipt = ReaderReceiptOnExit(&surf); // first local = last one dropped
+            #[cfg(all(test, windows))]
+            let _return_stamp = surf.push4.as_deref().map(crate::conpty_exit::measure::ReaderReturn);
+            #[cfg(all(test, windows))]
+            let _eof_reader = surf.channel_eof.as_deref().map(channel_eof_trace::Reader);
             let mut reader = reader;
             let mut buf = [0u8; 16 * 1024];
             // DSR 질의가 청크 경계에 걸려도 감지되도록 직전 꼬리 3바이트를 이어붙인다
@@ -8218,24 +9708,52 @@ impl Daemon {
                 );
             }
             loop {
+                #[cfg(all(test, windows))]
+                if let Some(t) = &surf.channel_eof { t.read_started(); }
+                #[cfg(all(test, windows))]
+                if let Some(t) = &surf.push4 { t.mark(&t.e.read); }
                 match std::io::Read::read(&mut reader, &mut buf) {
                     Ok(0) => {
+                        #[cfg(all(test, windows))]
+                        if let Some(t) = &surf.push4 { t.mark(&t.e.eof); }
+                        #[cfg(windows)]
+                        let _ = drain_tx.send(());
+                        #[cfg(all(test, windows))]
+                        if let Some(t) = &surf.channel_eof { t.eof(); }
                         if debug {
                             eprintln!("[debug] surface {} reader EOF", surf.id);
                         }
                         break;
                     }
                     Err(e) => {
+                        #[cfg(all(test, windows))]
+                        if let Some(t) = &surf.push4 {
+                            t.e.os_error.store(e.raw_os_error().unwrap_or(-1) as u64, Ordering::Relaxed);
+                            t.mark(&t.e.error);
+                        }
+                        // This is the only output handle. Even a non-EOF failure
+                        // must release it before a console flush can wait on us.
+                        #[cfg(windows)]
+                        drop(reader);
+                        #[cfg(windows)]
+                        if e.kind() == std::io::ErrorKind::BrokenPipe {
+                            let _ = drain_tx.send(());
+                        }
+                        #[cfg(all(test, windows))]
+                        if let Some(t) = &surf.channel_eof { t.read_error(&e); }
                         if debug {
                             eprintln!("[debug] surface {} reader error: {e}", surf.id);
                         }
                         break;
                     }
                     Ok(n) => {
+                        #[cfg(all(test, windows))]
+                        if let Some(t) = &surf.channel_eof { t.data_returned(); }
                         if debug {
                             eprintln!("[debug] surface {} read {n} bytes", surf.id);
                         }
                         let chunk = &buf[..n];
+                        surf.clear_floor.first_call.invalidate();
                         // ★(0.14.31 · H-1 · 리뷰 R1) 출력 세대 **홀수** = 발행 시작. 스탬프(`last_output`)는
                         //   파서 반영·스크롤백 ingest 보다 **앞**에 찍는다 — `surface.read_text` 는 스냅샷 뒤에
                         //   스탬프를 읽고 세대가 이 창과 겹치면 관측을 버리므로, 스냅샷에 보이는 바이트는
@@ -8249,6 +9767,12 @@ impl Daemon {
                         // ★G5-④: 경계 분할 carry + 질의 '수' 계상은 순수 함수 단일 정의처
                         // (count_dsr_queries — 다중 질의 각각 응답·carry 의미 봉인 테스트 대상).
                         let (dsr_count, new_tail) = count_dsr_queries(&dsr_tail, chunk);
+                        // Ghost g2: record the program's queries and reporting modes BEFORE the attach broadcast below, so a viewer's
+                        //   reply can never arrive ahead of the record that admits it.
+                        surf.terminal_queries
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .note_output(chunk, Instant::now());
                         // attach 브로드캐스트 페이로드는 락 '밖'에서 복사한다 — send 자체는 아래
                         // 불변식상 parser 락 안이어야 하지만, chunk 복사(최대 16KB)까지 락 안에서
                         // 하면 대량출력 시 락 보유 시간이 memcpy만큼 늘어 read-screen·status·attach의
@@ -8391,13 +9915,21 @@ impl Daemon {
                     }
                 }
             }
+            #[cfg(all(test, windows))]
+            if let Some(t) = &surf.push4 { t.mark(&t.e.loop_end); }
             surf.exited.store(true, Ordering::Relaxed);
+            #[cfg(all(test, windows))]
+            if let Some(t) = &surf.push4 { t.mark(&t.e.flag); }
+            #[cfg(all(test, windows))]
+            if let Some(t) = &surf.channel_eof { t.published(); }
             // 종료 시각 stamp — watchdog reap_exited_surfaces가 grace 경과를 이 시점 기준으로 잰다.
             *surf.exited_at.lock().unwrap() = Some(Instant::now());
             // writer 스레드 종료 신호 — 자력 종료(셸 EOF)는 close_surface를 거치지 않아
             // write_tx가 맵 속 Arc에 영구 잔존하므로, 여기서 stop을 세워 recv_timeout 루프가
             // 좀비 writer 스레드와 PTY writer fd를 회수하게 한다 (24/365 데몬 fd 누수 차단).
             reader_writer_stop.store(true, Ordering::Relaxed);
+            #[cfg(all(test, windows))]
+            if let Some(t) = &surf.push4 { t.mark(&t.e.stop_writer); }
             // 좀비 회수: 자력 종료(셸 exit)는 close_surface를 거치지 않으므로 여기서 reap.
             // EOF 시점엔 거의 항상 이미 종료 — 즉시 회수, 아니면 1초 후 한 번 더.
             {
@@ -8413,6 +9945,8 @@ impl Daemon {
             //   reap(close_surface) 만 고치면 이 EOF 경로가 먼저 비워 버려 보존할 것이 없다. 그래서
             //   여기서 `restored_queue` 로 park 한다(`queue.parked` · 폐기 아님). 역할 없는 좌석은
             //   돌아올 주소가 없으므로 종전대로 폐기한다(인계 중 항목은 남긴다 — 폐기 통지 뒤 주입 금지).
+            #[cfg(all(test, windows))]
+            if let Some(t) = &surf.push4 { t.mark(&t.e.checked); t.mark(&t.e.settle); }
             match crate::governance::park_active_to_restored(&daemon, &surf, "process_exited") {
                 Some(n) => {
                     if n > 0 {
@@ -8420,22 +9954,29 @@ impl Daemon {
                     }
                 }
                 None => {
+                    #[cfg(all(test, windows))]
+                    if let Some(t) = &surf.push4 { t.mark(&t.e.queue_draining); }
                     let dropped: Vec<QueueEntry> =
-                        crate::governance::drain_active_except_inflight(&surf);
+                        crate::governance::drain_departing_active(&surf);
+                    #[cfg(all(test, windows))]
+                    if let Some(t) = &surf.push4 { t.mark(&t.e.queue_drained); }
                     if !dropped.is_empty() {
                         // ★(0.14.31 · 리뷰 R2 · claude minor) 원장 묘비 먼저(최선 노력 · 배치).
-                        crate::governance::record_active_drain(
+                        if crate::governance::record_active_drain(
                             &daemon,
                             surf.id,
                             &dropped,
                             "process_exited",
-                        );
-                        daemon.bus.publish(
-                            "queue.dropped",
-                            "queue",
-                            Some(surf.id),
-                            queue_dropped_payload("process_exited", &dropped, None),
-                        );
+                        ) {
+                            daemon.bus.publish(
+                                "queue.dropped",
+                                "queue",
+                                Some(surf.id),
+                                queue_dropped_payload("process_exited", &dropped, None),
+                            );
+                        } else {
+                            crate::governance::keep_unsaved_drop(&daemon, surf.id, &dropped);
+                        }
                     }
                 }
             }
@@ -8454,6 +9995,8 @@ impl Daemon {
             //   영영 오지 않는다. 역할 반납 자체는 reap→close_surface 가 이미 하므로(grace 는
             //   크래시 포렌식·노드복구 창) 여기서 roles 맵을 건드리지 않는다 — 이 수정은
             //   **경고(관측)** 층이다.
+            #[cfg(all(test, windows))]
+            if let Some(t) = &surf.push4 { t.mark(&t.e.settled); }
             let exited_role = surf.role.lock().unwrap().clone();
             let exited_agent = surf
                 .agent_meta
@@ -8461,12 +10004,16 @@ impl Daemon {
                 .unwrap()
                 .as_ref()
                 .map(|(name, _)| name.clone());
+            #[cfg(all(test, windows))]
+            if let Some(t) = &surf.push4 { t.mark(&t.e.publish); }
             daemon.bus.publish(
                 "surface.exited",
                 "surface",
                 Some(surf.id),
                 surface_exited_payload(surf.id, exited_role, exited_agent),
             );
+            #[cfg(all(test, windows))]
+            if let Some(t) = &surf.push4 { t.mark(&t.e.published); }
             #[cfg(test)]
             {
                 // Notify only after this reader has relinquished its daemon ownership.
@@ -8479,6 +10026,10 @@ impl Daemon {
             }
         });
 
+        #[cfg(windows)]
+        if let Some(pending) = pending_exit {
+            pending.start(&surface, drain_rx);
+        }
         Ok(surface)
     }
 
@@ -8647,7 +10198,9 @@ impl Daemon {
                         }
                     }
                     // ⓐ 발신 봉인 — 이 문자열만 데몬 밖으로 나간다(원문 트리거 유출 0).
-                    let safe_line = mask_health_line(line, &rules);
+                    // review 1 F3: the known secret shapes (channels::redact) go first, before the rules' own masking and the cut
+                    // at 200 characters; e-mail addresses are not among them
+                    let safe_line = mask_health_line(&crate::channels::redact(line).0, &rules);
                     let key = (surface_id, rule.name.clone());
                     // status 보드용 최근 alert 링 + ★auth 인터록 원장 (디바운스와 무관하게 기록, cap 50)
                     {
@@ -8760,6 +10313,7 @@ impl Daemon {
     /// 뒤의 주입 0 이 성립한다(store 만 하면 결판 대기 중인 배달이 그대로 나간다). 영속
     /// (`persist_pause`)은 종전대로 호출자 책임이다(이 함수는 I/O 를 하지 않는다).
     pub fn set_paused(&self, on: bool) -> usize {
+        if !on && self.stopping.load(Ordering::SeqCst) { return 0; } // Z2: a late resume opens no queue during the stop
         self.paused.store(on, Ordering::SeqCst);
         if on {
             self.cancel_unsettled_injects()
@@ -8777,14 +10331,15 @@ impl Daemon {
             .cloned()
             .collect();
         let mut still_writing = 0usize;
-        for s in surfaces {
+        for s in &surfaces {
+            s.clear_floor.first_call.invalidate();
             // 예약 생성이 `pending_queue` 안이므로 같은 락 아래에서 취소해야 창이 없다.
             let _q = s.pending_queue.lock().unwrap_or_else(|e| e.into_inner());
             if !s.cancel_inject_reservation().is_empty() {
                 still_writing += 1;
             }
         }
-        still_writing
+        still_writing + crate::codex_channel::detached_launches(self, &surfaces)
     }
 
     /// T4-15 pause 상태 영속 — 데몬 재시작 후에도 kill-switch가 유지된다.
@@ -8865,12 +10420,48 @@ pub(crate) fn mirror_screen_modes(surf: &Surface, screen: &vt100::Screen) {
 /// `WriteReq::Inject` 의 바이트 시퀀스 — (선정리 Ctrl-U → settle) → bracketed paste → cr_delay →
 /// CR. 종전 arm 본문 그대로이며, 인계 가드(`InjectGuard`)를 arm 머리에 넣기 위해 함수로만 뺐다
 /// (한 arm = 원자 · 다른 WriteReq 끼어듦 없음이라는 계약은 호출부가 그대로 지킨다).
+struct EmergencySink<'a, W, F> {
+    inner: &'a mut W,
+    guard: &'a InjectGuard,
+    receiver: F,
+    accepted: bool,
+    refused: bool,
+    track: Option<&'a InjectTrack>,
+    text: &'a str,
+}
+impl<W: Write, F: Fn() -> bool> Write for EmergencySink<'_, W, F> {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        if !self.accepted
+            && (!self.guard.emergency_prepare(&self.receiver) || !self.guard.emergency_enter())
+        {
+            self.refused = true;
+            return Err(std::io::Error::other("emergency first-byte refusal"));
+        }
+        let result = self.inner.write(b);
+        if !self.accepted && result.as_ref().is_ok_and(|n| *n > 0) {
+            self.accepted = true;
+            if let Some(t) = self.track {
+                t.note_body(self.text, None);
+                t.begin();
+            }
+        }
+        result
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 fn inject_write<W: Write>(
     writer: &mut W,
     text: &str,
     cr_delay_ms: u64,
     clear_first: bool,
-) -> std::io::Result<()> {
+    allowed: impl Fn() -> bool,
+) -> std::io::Result<bool> {
+    if !allowed() {
+        return Ok(false);
+    }
     if clear_first {
         // Ctrl-U(0x15) 선정리 → settle: 잔존 미제출 텍스트를 지우고 TUI가 처리할 짬을 준다.
         // paste·CR과 같은 arm에 묶여 다른 주입이 끼어들 수 없다(원자). 키 의미 게이트는
@@ -8878,6 +10469,9 @@ fn inject_write<W: Write>(
         writer.write_all(b"\x15")?;
         writer.flush()?;
         std::thread::sleep(std::time::Duration::from_millis(clear_settle_ms()));
+        if !allowed() {
+            return Ok(false);
+        }
     }
     // ★(0.14.42 · 설계 C D2) 백스톱 — Inject 생산자 전부(큐 다이제스트·clear_first·CEO·스케줄·채널·부트 통보·
     //   승계 고지 등)를 한 곳에서 덮는다. 본문 안 표지(`ESC[201~`·C1 형)와 끝 미완성 이스케이프가 봉투를 조기에
@@ -8886,8 +10480,12 @@ fn inject_write<W: Write>(
     writer.write_all(cys::paste_fence::wrap(text).as_bytes())?;
     writer.flush()?;
     std::thread::sleep(std::time::Duration::from_millis(cr_delay_ms));
+    if !allowed() {
+        return Ok(false);
+    }
     writer.write_all(b"\r")?;
-    writer.flush()
+    writer.flush()?;
+    Ok(true)
 }
 
 /// (테스트 가시성) `delivery` 모듈의 race 봉쇄 실증이 이 루프를 직접 구동한다 —
@@ -8911,10 +10509,17 @@ pub(crate) fn run_writer_loop<W: Write>(
 /// 첫 바이트 앞에서 세우고 마지막 바이트(CR) 뒤에 내린다(인계 가드가 포기한 요청은 세우지 않는다 = 한 바이트도 안 씀).
 /// 바이트·순서·지연은 [`run_writer_loop`] 와 같다(표식은 원자·leaf 락 쓰기뿐).
 pub(crate) fn run_writer_loop_tracked<W: Write, R: Into<crate::writer_gate::QueuedWrite>>(
+    writer: W, write_rx: std::sync::mpsc::Receiver<R>, stop: Arc<AtomicBool>, track: Option<Arc<InjectTrack>>,
+) {
+    run_writer_with_limit(writer, write_rx, stop, track, &|| false)
+}
+
+fn run_writer_with_limit<W: Write, R: Into<crate::writer_gate::QueuedWrite>>(
     mut writer: W,
     write_rx: std::sync::mpsc::Receiver<R>,
     stop: Arc<AtomicBool>,
     track: Option<Arc<InjectTrack>>,
+    limit_open: &dyn Fn() -> bool,
 ) {
     use std::sync::mpsc::RecvTimeoutError;
     let mut last_program_write: Option<std::time::Instant> = None;
@@ -8930,7 +10535,48 @@ pub(crate) fn run_writer_loop_tracked<W: Write, R: Into<crate::writer_gate::Queu
             Err(RecvTimeoutError::Disconnected) => break, // 모든 sender drop
         };
         // The lease spans every arm, flush and Agent terminal settlement, including early exits.
-        let (req, _operation) = req.into().into_parts();
+        // Ghost g3: `counted` is bound last so a request discarded unwritten drops its in-flight token before the lease.
+        let (req, _operation, slot, release_guard, mut counted, source) = {
+            let mut queued: crate::writer_gate::QueuedWrite = req.into();
+            let source = queued.source;
+            let counted = queued.take_counted();
+            let (req, operation, slot, release_guard) = queued.into_scoped_parts();
+            (req, operation, slot, release_guard, counted, source)
+        };
+        if let Some(guard) = release_guard {
+            // No PTY diagnostics or user-input counters may expose a release frame.
+            if let WriteReq::Data(bytes) = req {
+                if guard.write(slot.as_ref().is_some_and(|slot| slot.allows_release()), &mut writer, &bytes).is_err()
+                {
+                    break;
+                }
+            }
+            continue;
+        }
+        // The screen can change in the channel or during any of the delays below.
+        // Agent jobs have a phase-aware check. Native replies and recorder barriers are not keys.
+        let check_limit = source == crate::writer_gate::InputSource::Machine
+            && matches!(&req, WriteReq::Data(_) | WriteReq::Program(_) | WriteReq::DataAfter { .. }
+                | WriteReq::SubmitAfterGap { .. } | WriteReq::Inject { .. });
+        let allows_delivery = || slot.as_ref().is_none_or(|slot| slot.allows_delivery())
+            && !(check_limit && limit_open());
+        if !matches!(&req, WriteReq::TerminalReply(_) | WriteReq::Agent(_)) && !allows_delivery() {
+            // Row 78: a key refused at its turn was never written, so it is not charged; dropping it frees its in-flight share.
+            if let Some(crate::writer_gate::CountedWrite { token, settle, .. }) = counted.take().filter(|c| !c.at_turn) {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || settle(CountedReceipt::Refused, token)));
+            }
+            if let (WriteReq::SubmitAfterGap { .. }, Some(track)) = (&req, &track) {
+                track.submit_consumed(false);
+            }
+            continue;
+        }
+        // Ghost FIX2 B (head ruling ca46d032daab97a9): a handed key's count effect lands at its turn - after the earlier counted
+        //   writes have settled, before its own bytes - whatever the arms below do with them, as it did at hand-off.
+        if counted.as_ref().is_some_and(|c| c.at_turn) {
+            if let Some(crate::writer_gate::CountedWrite { token, settle, .. }) = counted.take() {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || settle(CountedReceipt::Refused, token)));
+            }
+        }
         #[cfg(test)]
         let win_diag_origin = track.as_ref().filter(|t| t.win_diag.enabled()).map(|_| match &req {
             WriteReq::Data(bytes) => format!("Data bytes={bytes:?}"),
@@ -8952,19 +10598,28 @@ pub(crate) fn run_writer_loop_tracked<W: Write, R: Into<crate::writer_gate::Queu
                 }
                 continue;
             }
-            WriteReq::Data(bytes) => writer.write_all(&bytes).and_then(|_| writer.flush()),
+            WriteReq::Data(bytes) => match counted.take() {
+                Some(c) => write_counted(&mut writer, &bytes, c),
+                None => writer.write_all(&bytes).and_then(|_| writer.flush()),
+            },
             WriteReq::TerminalReply(reply) => writer.write_all(&reply.0).and_then(|_| writer.flush()),
             // ★B2: 최소 간격 확보용 지연 쓰기. 단일 소비자라 이 sleep 동안 뒤 요청은 채널에
             // 머물고, 따라서 '지연된 CR 뒤에 온 바이트'가 CR 을 추월하는 일이 없다(순서 보존).
             // delay_ms=0 이면 sleep 은 즉시 반환하므로 Data 와 동일 동작이다.
             WriteReq::DataAfter { bytes, delay_ms } => {
                 std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                if !allows_delivery() {
+                    continue;
+                }
                 writer.write_all(&bytes).and_then(|_| writer.flush())
             }
             // ★B2′: 프로그램 본문 — 쓰기에 **성공했을 때만** 기준점을 찍는다(실패한 write 를
             // 기준으로 삼으면 실제로 화면에 없는 본문 때문에 다음 CR 이 늦춰진다).
             WriteReq::Program(bytes) => {
-                let r = writer.write_all(&bytes).and_then(|_| writer.flush());
+                let r = match counted.take() {
+                    Some(c) => write_counted(&mut writer, &bytes, c),
+                    None => writer.write_all(&bytes).and_then(|_| writer.flush()),
+                };
                 if r.is_ok() {
                     last_program_write = Some(std::time::Instant::now());
                 }
@@ -8989,15 +10644,22 @@ pub(crate) fn run_writer_loop_tracked<W: Write, R: Into<crate::writer_gate::Queu
                     cr_gap_delay_ms(last_program_write.map(|t| t.elapsed()), min_gap_ms)
                 {
                     std::thread::sleep(std::time::Duration::from_millis(delay));
+                    #[cfg(all(test, unix))]
+                    if let Some(s) = track.as_ref().and_then(|t| t.limit_gap_frame.lock().unwrap().take()).and_then(|w| w.upgrade()) {
+                        crate::d9_tests::limit_frame(&s, "❯ Adjust monthly spend limit: …");
+                    }
                 }
                 // ★(0.14.42 · 수정 2회차 F1) 제출 CR 보류 — 간격을 잔 **뒤**(쓰기 직전) 화면을 다시 본다. 인계~쓰기 사이에
                 //   뜬 질문·선택 창에 CR 을 쓰면 기본 선택지를 누른다(오승인). 보류면 한 바이트도 쓰지 않고 기준점·쓴 시각을
                 //   찍지 않는다 — 대기 계수만 내린다(분리 보류가 영구화되지 않는다). writer 는 막지 않는다(사람 키가 창을 푼다).
-                if withhold.as_ref().is_some_and(|p| p()) {
+                if !allows_delivery() || withhold.as_ref().is_some_and(|p| p()) {
                     if let Some(t) = &track {
                         t.submit_consumed(false);
                     }
                     continue;
+                }
+                if let Some(t) = &track {
+                    t.note_resubmitted(None);
                 }
                 let r = writer.write_all(&bytes).and_then(|_| writer.flush());
                 // ★B2″(agy 감사 R2-②): 쓴 CR **자신도** 기준점이 된다. 그러지 않으면 연속
@@ -9025,23 +10687,36 @@ pub(crate) fn run_writer_loop_tracked<W: Write, R: Into<crate::writer_gate::Queu
                 //   가드가 없으면(None) 종전 동작 그대로다.
                 // 소유권을 집지 못하면(세대가 흘렀거나 호출부가 이미 중단시켰다) **쓰지 않는다**.
                 if guard.as_ref().is_some_and(|g| !g.claim_for_write()) {
+                    if let Some(g)=&guard{g.emergency_zero(false);}
                     continue;
                 }
                 // ★(0.14.42 · 설계 H 리뷰 F2·F3) 붙여넣기~CR 창을 판정자에게 알린다(InjectTrack doc).
                 // ★(R3SH-1) 본문도 기록한다 — CR 이 삼켜져 남은 잔여가 데몬 자신의 것임을 입증하는 근거(MachineBody doc).
-                if let Some(t) = &track {
-                    t.note_body(&text, None);
-                    t.begin();
-                }
-                let r = inject_write(&mut writer, &text, cr_delay_ms, clear_first);
-                if let Some(t) = &track {
+                let emergency=guard.as_ref().filter(|g|g.cycle_spend.get().is_some());
+                let mut began=emergency.is_none();
+                let r = if let Some(g)=emergency {
+                    let mut calls=EmergencySink{inner:&mut writer,guard:g,receiver:allows_delivery,accepted:false,
+                        refused:false,track:track.as_deref(),text:&text};
+                    let result=inject_write(&mut calls,&text,cr_delay_ms,clear_first,allows_delivery);
+                    began=calls.accepted;
+                    if calls.accepted {g.emergency_effect();} else {g.emergency_zero(true);}
+                    if calls.refused {Ok(false)} else {result}
+                }else{
+                    if let Some(t)=&track {t.note_body(&text,None);t.begin();}
+                    inject_write(&mut writer,&text,cr_delay_ms,clear_first,allows_delivery)
+                };
+                if let Some(t) = track.as_ref().filter(|_|began) {
                     // ★(0.14.42 · S21-SETTLE) 끝 CR 까지 썼으면 제출 CR 을 쓴 시각이다(분리 보류의 기준점).
-                    if r.is_ok() {
+                    if matches!(&r, Ok(true)) {
                         t.submit_written();
+                        t.body_returned(1);
                     }
                     t.end();
                 }
-                r
+                if matches!(&r, Ok(false)) {
+                    continue;
+                }
+                r.map(|_| ())
             }
             // ★B2″(agy 감사 R2-①): Inject 는 기준점을 **찍지 않는다**. 이 arm 은 자체
             // cr_delay_ms(기본 400)를 두고 본문→CR 까지 원자로 보내므로, 뒤따라 오는 제출
@@ -9054,7 +10729,10 @@ pub(crate) fn run_writer_loop_tracked<W: Write, R: Into<crate::writer_gate::Queu
             //   accepted prefix (never the planned full body), `submit_written` only for a written Return.
             //   A panic inside the job is contained as PartialUnknown so the writer thread survives.
             WriteReq::Agent(job) => {
-                let job = *job;
+                let mut job = *job;
+                if let Some(slot) = &slot {
+                    job.proof = slot.bind_receiver(job.proof);
+                }
                 let mut began = false;
                 let mut body_noted = false;
                 let ex = {
@@ -9080,10 +10758,14 @@ pub(crate) fn run_writer_loop_tracked<W: Write, R: Into<crate::writer_gate::Queu
                         on_body_written: &mut on_body_written,
                     };
                     // execute catches a job panic with the identity of the run it actually began.
-                    crate::agent_write::execute(&mut writer, &job, &mut io)
+                    crate::agent_write::execute_with_limit(&mut writer, &job, &mut io, limit_open)
                 };
                 if let (Some(t), true) = (&track, began) {
-                    t.note_wrote();
+                    if job.request.origin == "modal-key" && matches!(ex.terminal, crate::agent_write::Terminal::WrittenBody { .. }) {
+                        t.note_terminal_reply(true); // Row 78: proven to have gone to the window - no taint for a queue resume
+                    } else {
+                        t.note_wrote();
+                    }
                     #[cfg(test)]
                     t.win_diag.record(|| format!("write_count={} origin={win_diag_origin:?}", t.wrote()));
                     if !body_noted && job.note_body {
@@ -9093,6 +10775,7 @@ pub(crate) fn run_writer_loop_tracked<W: Write, R: Into<crate::writer_gate::Queu
                     }
                     if ex.envelope.submitted {
                         t.submit_written();
+                        t.body_returned(0); // counted above
                     }
                     t.end();
                 }
@@ -9257,7 +10940,7 @@ fn windows_exec_flag(shell: &str) -> &'static str {
     }
 }
 
-fn default_shell() -> String {
+pub(crate) fn default_shell() -> String {
     #[cfg(windows)]
     {
         cys::env_compat("CYS_SHELL").unwrap_or_else(|| "powershell.exe".into())
@@ -10217,11 +11900,11 @@ mod tests {
         let push = src.find(".push(Arc::downgrade(&surface));").expect("등재 지점");
         let publish = src.find("            \"surface.created\",").expect("created 발행 지점");
         assert!(push < publish, "O-1: 등재가 발행보다 뒤에 있다(push={push} publish={publish})");
-        // ⑤ O-2: 끝정리의 드레인이 `created` 수집보다 뒤, 5초 대기와 panicking 가드보다 앞이다.
+        // ⑤ O-2: 끝정리의 드레인이 `created` 수집보다 뒤, 완료 영수증 대기와 panicking 가드보다 앞이다.
         let collect = src.find("        .filter(|e| e.get(\"name\").and_then(|v| v.as_str()) == Some(\"surface.created\"))")
             .expect("created 수집 지점");
         let drain = src.find("let _ = test_drain_created_and_release(daemon, cfg!(windows));").expect("드레인 호출");
-        let deadline = src.find("let deadline = Instant::now() + std::time::Duration::from_secs(5);").expect("대기 시한");
+        let deadline = src.find("    for completion in completions {").expect("대기(완료 영수증)");
         let guard = src.find("if std::thread::panicking() {").expect("panicking 가드");
         assert!(
             collect < drain && drain < deadline && deadline < guard,
@@ -10621,6 +12304,34 @@ mod tests {
         assert!(obs.since_written_ms.is_some(), "{obs:?}");
         let (out, _) = run(None);
         assert_eq!(out, b"BODY\rk".to_vec(), "탐침 없음은 종전 바이트");
+    }
+
+    /// 2.9: a text's own Return is known as the last write on both plain roads of the writer; anything after it ends that. (The third
+    /// road, body and Return in one agent job, is driven in send_settle_tests.rs.)
+    #[test]
+    fn a7372_a_texts_own_return_is_known_as_the_last_write() {
+        let inject = || WriteReq::Inject { text: "BODY".into(), cr_delay_ms: 0, clear_first: false, guard: None };
+        let typed = || WriteReq::Program(b"BODY".to_vec());
+        let ret = || WriteReq::SubmitAfterGap { bytes: b"\r".to_vec(), min_gap_ms: 0, withhold: None };
+        let cases = [
+            ("an injected text", vec![inject()], true),
+            ("a key after it", vec![inject(), WriteReq::Data(b"\x1b".to_vec())], false),
+            ("a second Return after it", vec![inject(), ret()], false),
+            ("a typed text and its Return", vec![typed(), ret()], true),
+            ("a typed text without a Return", vec![typed()], false),
+        ];
+        for (what, reqs, last) in cases {
+            let log: WriteLog = Arc::new(Mutex::new(Vec::new()));
+            let (tx, rx) = std::sync::mpsc::sync_channel::<WriteReq>(8);
+            let track = Arc::new(InjectTrack::default());
+            track.note_body("BODY", None); // the handler does it for a typed text, the writer for an injected one
+            let (w, t2) = (TimedBuf::new(&log), Arc::clone(&track));
+            let handle = std::thread::spawn(move || run_writer_loop_tracked(w, rx, Arc::new(AtomicBool::new(false)), Some(t2)));
+            reqs.into_iter().for_each(|r| tx.send(r).unwrap());
+            drop(tx);
+            handle.join().unwrap();
+            assert_eq!(track.return_was_last(&track.last_body().unwrap()), last, "{what}");
+        }
     }
 
     /// ★B2′ 핵심 회귀 핀(codex 감사 R1 — 적체 경로 붕괴).
@@ -13019,6 +14730,8 @@ mod tests {
             expired_at: None,
             revived_at: None,
             expired_notified: false,
+            claude_slot: None,
+            receipt: Value::Null,
             expired_event_sent: false,
             authoritative: false,
         }
@@ -13224,6 +14937,8 @@ mod tests {
             expired_at: None,
             revived_at: None,
             expired_notified: false,
+            claude_slot: None,
+            receipt: Value::Null,
             expired_event_sent: false,
             authoritative: false,
         }
@@ -13602,6 +15317,39 @@ mod tests {
             !queue_entry_expired(&e, 99.0, 21600),
             "미래 발신 시각을 만료로 해석하지 않는다"
         );
+    }
+
+    #[test]
+    fn a4094_queue_wal_preserves_original_governed_deadline_without_legacy_drift() {
+        use crate::claude_slot::{delivery::QueueStamp, readiness::LaunchScope};
+
+        let mut entry = w2b_entry("slot-expiry", 1, "fixture work", 1_000.0);
+        entry.ttl_secs = Some(0);
+        entry.paused_total_secs = 86_400.0;
+        entry.revived_at = Some(20_000.0);
+        let role = Some("worker-3".to_owned());
+        let legacy = queue_entry_row(4, &role, &entry);
+        assert!(legacy.get("claude_slot").is_none());
+        assert!(!queue_entry_expired(&entry, 50_000.0, 0));
+
+        let scope = LaunchScope {
+            lane: "dept-5".into(), role: "worker-3".into(), slot: "fixture".into(),
+            lease: 4, surface: 4, boot: 2, nonce_hash: "fixture-nonce".into(),
+        };
+        entry.claude_slot = Some(QueueStamp::new(scope, 1_000, entry.ttl_secs, 0));
+        let row = queue_entry_row(4, &role, &entry);
+        assert_eq!(row["claude_slot"]["deadline"], json!(22_600));
+        let restored = queue_entry_from_row(&row);
+        assert_eq!(restored.claude_slot, entry.claude_slot);
+        assert!(!queue_entry_expired(&restored, 22_599.0, 0));
+        assert!(queue_entry_expired(&restored, 22_600.0, 0));
+        assert_eq!(queue_entry_row(4, &role, &queue_entry_from_row(&legacy)), legacy);
+
+        let mut malformed = row;
+        malformed["claude_slot"]["deadline"] = json!("not a deadline");
+        let restored = queue_entry_from_row(&malformed);
+        assert!(restored.claude_slot.is_some(), "malformed governed work must not become legacy work");
+        assert!(queue_entry_expired(&restored, 1_005.0, 0));
     }
 
     /// ★WP-5: 구 데몬이 신규 5키를 지워도 보존된 발신 시각으로 7시간 항목을 만료시켜야 한다.
@@ -15152,13 +16900,14 @@ mod u10_feed_restart_tests {
         {
             let d1 = Daemon::new(sock.clone());
             d1.push_feed_notification("approval", "claude 승인 대기 감지 (surface:7)", "b", Some(7));
+            d1.push_feed_notification("permission-notice", "tool menu", "b", Some(7));
             d1.push_feed_notification(crate::governance::GATE_FEED_KIND, "관문 감지 (surface:8)", "b", Some(8));
             d1.push_feed_notification("learn_proposal", "[RSI 학습 추천] 막힘", "b", Some(9));
         }
         let d2 = Daemon::new(sock.clone());
         let items = d2.feed_items.lock().unwrap().clone();
         let by_kind = |k: &str| items.iter().find(|i| i.kind == k).cloned().expect(k);
-        for k in ["approval", crate::governance::GATE_FEED_KIND] {
+        for k in ["approval", "permission-notice", crate::governance::GATE_FEED_KIND] {
             let it = by_kind(k);
             assert_eq!(it.status, "resolved", "{k} 고아가 재시작 뒤에도 pending");
             assert_eq!(it.decision.as_deref(), Some(FEED_RESTART_STALE_DECISION), "{k}");
@@ -15255,6 +17004,27 @@ mod u10_feed_restart_tests {
             }
         }
         cleanup(&td, &sock);
+    }
+
+
+    #[test]
+    fn feed_item_deserializes_python_value_table_corpus() {
+        let corpus = include_str!("../../../cysjavis-pack/bin/tests/fixtures/p10-feed-values.jsonl");
+        let mut mismatches = Vec::new();
+        for fixture in corpus.lines() {
+            let (name, wire, expected, expected_id, _): (String, String, bool, Option<String>, String) =
+                serde_json::from_str(fixture).expect("value table fixture");
+            let result = serde_json::from_str::<FeedItem>(&wire);
+            let id = result.as_ref().ok().map(|item| item.request_id.as_str());
+            println!(
+                "P10_FEED_ITEM {}",
+                serde_json::json!([name, result.is_ok(), id])
+            );
+            if (result.is_ok(), id) != (expected, expected_id.as_deref()) {
+                mismatches.push((name, result.err()));
+            }
+        }
+        assert!(mismatches.is_empty(), "{mismatches:?}");
     }
 
     #[test]

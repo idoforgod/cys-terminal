@@ -35,9 +35,13 @@ mod approval_risk;
 mod boot_supervisor;
 mod caps;
 mod channels;
+mod queue_quarantine;
+mod claude_slot;
 mod classifier;
 // A-ID S1 (0.14.52) close authorization: original-child probe + pure owner evaluator (not wired yet — S3/S11).
 mod close_auth;
+// 0156 codex-channel slice 1 (hand a held Codex seat's queued body to `codex queue`).
+mod codex_channel;
 mod cost;
 mod cwd_probe;
 mod cycle_jobs;
@@ -50,6 +54,10 @@ mod governance;
 mod handlers;
 mod hwmon;
 mod knobs;
+// A4578 A5 P2: a starting cysd on a department lane socket (handoff to its launchd service, in place, or refused).
+mod lane_start;
+// A4578 A5 P3: the base watcher (owner intent, put-back, start queue, crash budget, roster notice).
+mod lane_watch;
 mod office_bridge;
 mod native_publication;
 mod pending_requests;
@@ -57,6 +65,7 @@ mod phoenix_plan;
 mod policy_loader;
 mod power;
 mod recall;
+mod receipts;
 mod reclaim;
 mod receiver;
 mod rpc_receipt;
@@ -69,16 +78,20 @@ mod severity;
 mod skillrun;
 mod spool_watch;
 mod state;
+#[cfg(any(windows, test))]
+mod conpty_exit;
 mod submit_assoc;
 mod teamtoken;
 mod trash;
 mod repair;
 // 「스스로 해결」 T6 — the appended job's readiness flag and its tick / sweep request side (C7).
 mod repair_job;
+mod renewal_look;
 // Track T5b — the final-approval channel (C5), a FLAT file (the C8 census refuses nested modules).
 mod repair_approval;
 mod undo;
 mod usage;
+mod wake_news;
 // ★U16(0.14.41) 팀 만들기 제안 데몬 잠금 핀 — 테스트 전용 모듈(프로덕션 코드 0).
 // 선언은 파일 맨 끝(다른 테스트 전용(cfg-gated) 모듈들 뒤)에 있다 — REVIEW1 B-1: 부트스트랩
 // 건강성 러너(run_bootstrap_health.py _rs_prod())는 파일에서 그 cfg 속성 문자열이 처음
@@ -1204,6 +1217,18 @@ fn main() {
         CysdCli::Run => {}
     }
     cys::seal_python_bytecode_in_process();
+    // A4578 A5 P2: the lane gate (lane_start.rs), here before the tokio runtime has a thread (R6: in place sets the process
+    // env, as above), the startup lock (the launchd job must win it) and Daemon::new (nothing replayed).
+    let gate = lane_start::lane_gate(&cys::socket_path());
+    lane_start::note_start(&gate); // A4 place ruling: system.identify answers the line as start_notice
+    match gate {
+        lane_start::LaneGate::Listen => {}
+        lane_start::LaneGate::ListenWithNotice(line) => eprintln!("[cysd] {line}"),
+        lane_start::LaneGate::Exit { code, line } => {
+            eprintln!("[cysd] {line} (cysd {})", env!("CARGO_PKG_VERSION"));
+            std::process::exit(code);
+        }
+    }
     async_main();
 }
 
@@ -1363,7 +1388,9 @@ async fn async_main() {
     // 재기동·로그온 자동기동마다 전량 스윕(320파일 read+해시)이 돌던 비용 제거(2026-07-12 Win11 이슈 실측).
     // 손상+마커 무결 상태의 치유는 cys init-pack/pack-update/doctor --fix 명시 경로가 담당한다
     // (매 부트 전량 치유는 seed-once 원복 사고(7-12)의 원인 기전 — 의도적 축소).
-    if !cys::pack::pack_current_for(env!("CARGO_PKG_VERSION")) {
+    if !cys::pack::pack_current_for(env!("CARGO_PKG_VERSION"))
+        && cys::pack::boot_install_permitted(env!("CARGO_PKG_VERSION"), &socket_path)
+    {
         // ★리뷰어1 F1: install(false)도 동기 블로킹(최대 320파일 read+해시+write)이라 위 heartbeat 굶김
         // 위험이 동일 — spawn_blocking 으로 분리한다. (pack_current_for 게이트는 stat 2회라 동기 유지.)
         // W0-d: cysd 부팅 자동설치는 라이브 팩 쓰기 프로덕션 진입점 — 인가 부여.
@@ -1384,7 +1411,22 @@ async fn async_main() {
             Err(e) => eprintln!("[cysd] pack auto-install task failed: {e}"),
         }
     }
-    let daemon = Daemon::new(socket_path.clone());
+    let daemon = {
+        #[cfg(unix)]
+        let daemon = match &_lock_file {
+            Ok(lock) => daemon_with_queue_startup(&socket_path, Some(lock)),
+            Err(error) => Daemon::new_without_endpoint_lock(socket_path.clone(), error.to_string()),
+        };
+        #[cfg(not(unix))]
+        let daemon = daemon_with_queue_startup(&socket_path, None);
+        daemon
+    };
+    // A4578 S1 1d: decide each claude record's folder by its own transcript ONCE, before anything is served
+    // (Daemon::new reads only the tombstones). S1-R1 R2: 3 tries; a failure leaves the records as they were and holds the
+    // Claude seats off the lane folder for this daemon life.
+    #[cfg(not(unix))]
+    governance::waiting_while_off(&state::state_dir(&daemon.socket_path), None);
+    governance::b2_boot_migration(&daemon);
     // ★(0.14.44 · A3) 승인 묶음 식별자를 부팅 때 한 번 만들어 둔다(상태 폴더의 `approval-lane` 파일 · 만들지 못하면 메모리 값 + 로그 한 줄 · 부팅을 막지 않는다).
     let _ = approval::lane_value(&socket_path, &crate::state::state_dir(&socket_path));
     // ★R1 배달 원장: 이 데몬 인스턴스 표식을 팩 계약 상태 디렉터리에 쓴다(best-effort).
@@ -1431,6 +1473,7 @@ async fn async_main() {
     //   spool lane and tells its OWN master through the router above (DESIGN-r3 4-2 step 3). Read-only: one GET + one stat a minute.
     spool_watch::spawn(Arc::clone(&daemon));
     usage::spawn_usage_collector(Arc::clone(&daemon));
+    receipts::spawn(Arc::clone(&daemon)); // A5838
     usage::spawn_agy_collector(Arc::clone(&daemon));
     // F-01 (0.14.52) display-only activity observer — its own OS thread; failure leaves dots Unknown.
     //   Rollback / OFF arm: CYS_DISPLAY_ACTIVITY=0.
@@ -1464,8 +1507,7 @@ async fn async_main() {
                 return;
             };
             tokio::select! { _ = term.recv() => {}, _ = int.recv() => {} }
-            shutdown_cleanup(&d, "signal");
-            std::process::exit(0);
+            begin_stop(d, "signal", STOP_END, || std::process::exit(0));
         });
     }
     // Windows: SIGTERM/SIGINT가 없으므로 콘솔 제어 이벤트로 같은 회수를 건다.
@@ -1487,8 +1529,7 @@ async fn async_main() {
                 _ = close.recv() => {},
                 _ = shutdown.recv() => {},
             }
-            shutdown_cleanup(&d, "console_event");
-            std::process::exit(0);
+            begin_stop(d, "console_event", STOP_END, || std::process::exit(0));
         });
     }
     daemon.bus.publish(
@@ -1512,15 +1553,52 @@ async fn async_main() {
 /// 종료 직전 회수: 원장의 scoped 그룹을 전부 죽이고, stopping 이벤트 발행 후
 /// 소켓 파일을 제거한다. unix·windows 양쪽 종료 핸들러가 공유한다 (크로스플랫폼 대칭).
 /// (windows named pipe엔 제거할 파일이 없어 remove_file은 무해한 no-op이 된다.)
+/// A4578 A5 P4: the state is saved and frozen first; the panes come last, when the socket is gone, and get up to 30 s.
 fn shutdown_cleanup(daemon: &Arc<Daemon>, reason: &str) {
-    let scoped = governance::collect_scoped_for_shutdown(&daemon.ledger.lock().unwrap());
-    for (pid, pgid) in scoped {
-        governance::kill_group_or_pid(pid, pgid);
+    let save = || {
+        governance::freeze_for_stop(daemon);
+        let scoped = governance::collect_scoped_for_shutdown(&daemon.ledger.lock().unwrap());
+        for (pid, pgid) in scoped {
+            governance::kill_group_or_pid(pid, pgid);
+        }
+        daemon
+            .bus
+            .publish("daemon.stopping", "system", None, json!({"reason": reason}));
+    };
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(save)).is_err() && !daemon.stopping.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        eprintln!("[cysd] stop: a panic (a poisoned lock?): the seat list or the waiting messages were not saved now; their files keep the last save");
     }
-    daemon
-        .bus
-        .publish("daemon.stopping", "system", None, json!({"reason": reason}));
     let _ = std::fs::remove_file(&daemon.socket_path);
+    governance::stop_all_panes(daemon);
+    #[cfg(windows)]
+    {
+        let seats: Vec<_> = daemon.surfaces.lock().unwrap_or_else(|e| e.into_inner())
+            .values().cloned().collect();
+        for seat in seats {
+            seat.teardown_console();
+        }
+    }
+}
+
+const STOP_END: std::time::Duration = std::time::Duration::from_secs(44); // Z1: before cys-dept's kill and the app's limit, 45 s
+/// A4578 A5 P4: the stop on its own thread, then `over`; after `limit` `over` in any case, whatever the stop waits for (Z1). A runtime worker held for 30 s would stop the heartbeat, and a
+/// second daemon could then take this one for dead and kill it. A panic ends the process too: a frozen daemon blocks a new one.
+fn begin_stop(daemon: Arc<Daemon>, reason: &'static str, limit: std::time::Duration, over: impl FnOnce() + Clone + Send + 'static) {
+    let (d, then, late) = (Arc::clone(&daemon), over.clone(), over.clone());
+    let _ = std::thread::Builder::new().name("cysd-stop-end".into()).spawn(move || {
+        std::thread::sleep(limit);
+        let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("[cysd] stop ({reason}): not over after {} s, the process ends now\n", limit.as_secs()));
+        late();
+    });
+    let stop = move |d: &Arc<Daemon>| drop(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| shutdown_cleanup(d, reason))));
+    let run = move || {
+        stop(&d);
+        then();
+    };
+    if std::thread::Builder::new().name("cysd-stop".into()).spawn(run).is_err() {
+        stop(&daemon); // no thread: on this worker rather than not at all
+        over();
+    }
 }
 
 /// ★F / G-01 rev2(0.14.42 WP-transport) unix accept 오류 분류·표본 로그.
@@ -1686,6 +1764,11 @@ async fn accept_loop(daemon: Arc<Daemon>, socket_path: &std::path::Path) {
     // 하므로 main()으로 전진했다(경쟁 패자가 부수효과 실행 전 즉사). 락 파일 핸들은 main 스코프에서
     // 데몬 수명 동안 보유된다. 여기(accept_loop)에는 소켓 바인드·수신 준비만 남긴다.
     // Refuse to start if a live daemon already owns the socket (중복 기동 방지 — 거버넌스 철학).
+    if daemon.endpoint_lock_error.is_some() {
+        // The tolerated fallback may serve status and direct typing. Hold
+        // inherited queue work before binding if custody is unresolved.
+        let _ = daemon.queue_quarantine_refusal();
+    }
     if socket_path.exists() {
         if std::os::unix::net::UnixStream::connect(socket_path).is_ok() {
             eprintln!(
@@ -1728,10 +1811,11 @@ async fn accept_loop(daemon: Arc<Daemon>, socket_path: &std::path::Path) {
                 }
                 // T1-3 발신자 신원: 커널이 보증하는 peer pid (자기신고 from의 검증 토대)
                 let caller_pid = peer_pid(&stream);
+                let peer = cys::app_only::peer(std::os::fd::AsRawFd::as_raw_fd(&stream));
                 let daemon = Arc::clone(&daemon);
-                tokio::spawn(async move {
+                tokio::spawn(PEER.scope(peer, async move {
                     handle_connection(daemon, Box::new(stream) as Stream, caller_pid).await;
-                });
+                }));
             }
             Err(e) => {
                 // 로그 쓰기 실패는 무시한다(`eprintln!` 은 실패 시 패닉 → 이 루프는 main 태스크 → 데몬 사망).
@@ -1755,6 +1839,30 @@ async fn accept_loop(daemon: Arc<Daemon>, socket_path: &std::path::Path) {
     }
 }
 
+fn daemon_with_queue_startup(
+    socket: &std::path::Path,
+    endpoint_lock: Option<&std::fs::File>,
+) -> Arc<Daemon> {
+    let root = state::state_dir(socket);
+    let mut told = Vec::new();
+    let selected = std::fs::create_dir_all(&root)
+        .and_then(|()| queue_quarantine::startup(&root, socket, endpoint_lock, &mut told));
+    let daemon = match selected {
+        Ok(startup) => Daemon::new_from_queue_startup(socket.to_owned(), startup),
+        Err(error) => {
+            eprintln!("queue held for {}: {error}", root.display());
+            let daemon = Daemon::new_with_queue_held(socket.to_owned(), error.to_string());
+            let held = daemon.queue_quarantine_refusal();
+            told.extend(held.map(|why| format!("메시지 배달이 멈춰 있습니다. 자비스를 다시 시작하면 한 번 더 확인합니다. 이유: {why}")));
+            daemon
+        }
+    };
+    for line in &told {
+        daemon.push_feed_notification("notification", "대기 중인 메시지", line, None);
+    }
+    daemon
+}
+
 /// ★W3 startup lock 획득 — 경합 시 데드맨 에스컬레이션(hung 홀더 회수·인수)까지 수행한다.
 /// 성공 시 락파일에 자기 pid 기록 + heartbeat 초기 touch 후 락 핸들 반환(데몬 수명 동안 보유).
 /// 락 파일 자체를 못 열면 None(기존 동작 — connect 점검만으로 진행).
@@ -1764,7 +1872,7 @@ fn acquire_startup_lock(
     lock_path: &std::path::Path,
     socket_path: &std::path::Path,
     state_dir: &std::path::Path,
-) -> Option<std::fs::File> {
+) -> std::io::Result<std::fs::File> {
     use std::os::unix::io::AsRawFd;
     let mut file = match std::fs::OpenOptions::new()
         .create(true)
@@ -1773,14 +1881,14 @@ fn acquire_startup_lock(
         .open(lock_path)
     {
         Ok(f) => f,
-        Err(_) => return None, // 락 파일 생성 실패 — 기존 connect 점검만으로 진행
+        Err(error) => return Err(error), // The existing lock-less startup fallback still proceeds.
     };
     let try_flock =
         |f: &std::fs::File| unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 };
 
     if try_flock(&file) {
         deadman::claim_lock(&mut file, state_dir);
-        return Some(file);
+        return Ok(file);
     }
 
     // ★WS-7: try_flock 실패는 곧바로 데드맨 판정으로 넘기지 않고 **지수 백오프+지터로 재시도**한다.
@@ -1794,7 +1902,7 @@ fn acquire_startup_lock(
         std::thread::sleep(jittered(backoff));
         if try_flock(&file) {
             deadman::claim_lock(&mut file, state_dir);
-            return Some(file);
+            return Ok(file);
         }
     }
 
@@ -1814,7 +1922,7 @@ fn acquire_startup_lock(
             {
                 deadman::claim_lock(&mut file, state_dir);
                 eprintln!("[cysd] deadman: reclaimed startup lock from dead holder (pid {pid})");
-                return Some(file);
+                return Ok(file);
             }
             log_lock_loss(state_dir, lock_path, "dead-holder-reclaim-failed");
             std::process::exit(1);
@@ -1940,6 +2048,7 @@ fn decide_auto_restore(
     // mac Resources/runtime/python/bin/python3), 없으면 "python3" 리터럴(PATH 폴백). 순정 Windows(python3 부재)·
     // mac CLT 미설치 소비자에서 첫 스폰 단절(P0-7·P1-9)을 절대경로로 끊는다. PATH 선두주입과 이중 방어.
     let python = bundled_python3(exe_dir).unwrap_or_else(|| "python3".to_string());
+    env.push(("CYS_RESTORE_AUTO".to_string(), "1".to_string())); // A5816: `cys restore` leaves a seat gone for a day (cys::gone_for_a_day)
     // args[0]=디스크 phoenix(폴백 후보) · 이후 `--socket <s> restore --auto`. spawn 이 args[0]을 실 실행원으로 교체.
     AutoRestore::Ready {
         program: python,
@@ -2204,10 +2313,33 @@ fn post_listen_boot(socket_path: &std::path::Path, daemon: &Arc<Daemon>) {
     // 「스스로 해결」(T6 · C7 O-C7-3 / RULINGS F8): the listener is bound and the startup lock is held —
     // the readiness flag and its time are set FIRST, at one instant; the appended job does nothing before.
     crate::repair_job::mark_ready(daemon);
+    // No validation on the listener thread. The first stock hook has its own deadline.
+    if !cfg!(test) {
+        drop(tokio::task::spawn_blocking(|| {
+            if cys::pack::pack_current_for(env!("CARGO_PKG_VERSION")) {
+                cys::living_rules::activation::after_install(&cys::pack::pack_dir(), env!("CARGO_PKG_VERSION"));
+            }
+        }));
+    }
+    // R4: the living rules renew themselves in the background - the first look one minute after start, then every ten minutes
+    if !cfg!(test) {
+        crate::renewal_look::spawn(Arc::clone(daemon));
+    }
     let state_dir = crate::state::state_dir(socket_path);
+    crate::claude_slot::fence_startup_recovery(daemon);
     prune_stale_phoenix_embed(&state_dir);
     spawn_auto_restore(&state_dir, socket_path, daemon);
     spawn_deferred_agy_statusline_reconcile();
+    // A4578 A5 P3: only the base of this account, on its default socket and own list, starts lanes again (lane_watch.rs)
+    let home = cys::home_dir();
+    let own = *socket_path == cys::default_socket_path()
+        && lane_start::account_start(&home, &cys::lane::registry_path(), lane_start::account_home().as_deref());
+    if !cfg!(test) && own {
+        let d = Arc::clone(daemon); // Q2 a: the owner's one notice, in the feed
+        let notify = move |t: &str| d.push_feed_notification("warn", "Department stopped three times", t, None);
+        let watch = std::thread::Builder::new().name("lane-watch".into()).spawn(move || lane_watch::run_watch_for(&home, 0, &notify));
+        let _ = watch.map_err(|e| eprintln!("[cysd] the lane watcher did not start: {e}"));
+    }
 }
 
 /// ★(0.14.45 · B1) agy 상태줄 조정(윈도우 실연 검사 포함)을 **소켓 바인드 뒤** 별도 스레드에서 매 부트 한 번 한다 —
@@ -3580,8 +3712,7 @@ fn push_wall_loud(daemon: &std::sync::Arc<Daemon>, bounds: &phoenix_plan::HookBo
 
 /// T1-3: UDS peer pid 조회 — macOS LOCAL_PEERPID, Linux SO_PEERCRED.
 #[cfg(unix)]
-fn peer_pid(stream: &tokio::net::UnixStream) -> Option<u32> {
-    use std::os::unix::io::AsRawFd;
+fn peer_pid(stream: &impl std::os::unix::io::AsRawFd) -> Option<u32> {
     let fd = stream.as_raw_fd();
     #[cfg(target_os = "macos")]
     {
@@ -4197,6 +4328,11 @@ where
     .await
 }
 
+tokio::task_local! {
+    /// CEO A5990 A: who made this connection, as the Mac named it at that moment (`cys::app_only::peer`).
+    static PEER: Option<cys::app_only::Peer>;
+}
+
 async fn handle_connection(daemon: Arc<Daemon>, stream: Stream, caller_pid: Option<u32>) {
     handle_connection_capped(
         daemon,
@@ -4256,6 +4392,9 @@ async fn handle_connection_capped(
                 (req, received)
             }
         };
+        if daemon.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+            return; // A4578 A5 P4: nothing is saved any more, so nothing is promised
+        }
 
         // ★(0.14.31 · 리뷰 R2 · claude minor) dispatch 는 **동기**다 — 파일 I/O·락·그리고 이제는
         //   큐 배달의 인계 결판 대기(최대 800ms)까지 그 안에서 돈다. 커넥션 태스크에서 그대로
@@ -4269,7 +4408,11 @@ async fn handle_connection_capped(
             let req_id = req.id.clone();
             // ★FATAL-1: 입장 게이트 — 동시 실행 dispatch ≤ DISPATCH_INFLIGHT_MAX(초과분은 대기 · 거절 없음).
             let exempt = dispatch_admission_exempt(&req.method);
-            match run_admitted(&DISPATCH_GATE, exempt, move || handlers::dispatch_received(&d, req, caller_pid, received))
+            let peer = PEER.try_with(|p| *p).ok().flatten();
+            match run_admitted(&DISPATCH_GATE, exempt, move || match handlers::app_only_refusal(&d, &req, caller_pid, peer) {
+                Some(no) => no,
+                None => handlers::dispatch_received(&d, req, caller_pid, received),
+            })
                 .await
             {
                 Ok(r) => r,
@@ -4282,6 +4425,9 @@ async fn handle_connection_capped(
                 )),
             }
         };
+        if daemon.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+            return; // the stop began during this request: its change may have missed the save
+        }
         match dispatched {
             Reply::Single(resp) => {
                 if let Err(e) = write_reply_line(&mut write_half, resp, write_stall_cap).await {
@@ -6191,6 +6337,21 @@ mod auto_restore_tests {
         let consumer = src.find("fn spawn_deferred_agy_statusline_reconcile(").expect("소비 함수");
         let cbody = &src[consumer..src[consumer..].find("\n}\n").expect("fn end") + consumer];
         assert!(cbody.contains("std::thread::Builder::new()") && cbody.contains("run_deferred_agy_statusline_reconcile()"));
+    }
+
+    /// RED-A5660 (head 712 ruling on the guard scope): the boot auto-install asks the one A5660 guard in the boot gate's
+    /// condition, before it installs. The boot install line itself stays as it was (its pin is the test above).
+    #[test]
+    fn boot_auto_install_asks_the_a5660_guard_first() {
+        let src = include_str!("main.rs");
+        let boot = src.find("\nasync fn async_main() {").expect("async_main");
+        let install = src.find("cys::pack::install(false, Some(cys::pack::PackWriteAuth::production()))").expect("boot install");
+        let block = &src[boot..install];
+        let gate = block.rfind("if !cys::pack::pack_current_for(env!(\"CARGO_PKG_VERSION\"))").expect("boot gate");
+        let guard = block.find(concat!("&& cys::pack::boot_install", "_permitted(env!(\"CARGO_PKG_VERSION\"), &socket_path)"));
+        assert!(guard.is_some_and(|g| g > gate), "the boot install is not gated by cys::pack::boot_install_permitted");
+        let open = block[gate..].find('{').expect("gate brace") + gate;
+        assert!(guard.is_some_and(|g| g < open), "the guard must sit in the gate's condition, not inside its block");
     }
 
     /// ★P0-5(D3/W5·CI 28780215417): auto-restore 스레드 panic 을 삼키지 않고 포착·기록하는지 — 재현 테스트.
@@ -8767,7 +8928,8 @@ mod cysd_args_tests {
         let raise = body.find("fdlimit::raise()").expect("fd 한도 상향 배선 누락");
         let lock = body.find("acquire_startup_lock(").expect("시작 락 앵커");
         let journal = body.find("recover_pack_journal").expect("pack 저널 복구 앵커");
-        let daemon = body.find("Daemon::new(").expect("Daemon::new 앵커");
+        let daemon = body.find("let daemon = {\n        #[cfg(unix)]").expect("daemon construction anchor");
+        assert_eq!(body.matches("daemon_with_queue_startup(&socket_path").count(), 2);
         assert!(lock < raise, "fd 한도 상향이 시작 락보다 앞이다 — 락 패자에게 부수효과가 생긴다");
         assert!(raise < journal && raise < daemon, "fd 한도 상향이 부트 부수효과보다 늦다");
         assert_eq!(body.matches("fdlimit::raise()").count(), 1, "상향 호출은 정확히 1곳");
@@ -8835,6 +8997,8 @@ mod close_auth_tests;
 mod pty_admission_tests;
 #[cfg(test)]
 mod agent_queue_tests;
+#[cfg(test)]
+mod channel_mailbox_tests;
 #[cfg(test)]
 mod direct_agent_tests;
 
@@ -10066,6 +10230,21 @@ mod lane_pack_mismatch_log_tests {
 #[cfg(all(test, unix))]
 mod idle_shell_tests;
 
+// 0.15.6 (CEO A5899) - the same line on Windows: the proof is "the shell has no living child" (test-only module).
+#[cfg(test)]
+mod idle_shell_win_tests;
+
 // 0.15.4 item 3 - feed kind `owner-need` (this seat needs the owner): daemon contract pins (test-only module; the end-of-file convention is the one above).
 #[cfg(test)]
 mod owner_need_tests;
+#[cfg(test)]
+#[path = "row9_tests.rs"]
+mod row9_tests;
+#[cfg(test)] mod a4578_red_tests;
+#[cfg(test)] mod a5816_restore_tests;
+#[cfg(all(test, unix))] mod receipts_tests;
+#[cfg(all(test, unix))] mod a4578_a5_tests;
+#[cfg(all(test, unix))] mod a4578_s2_tests;
+// 0.15.6, CEO A5982 a: the reviewer's fence inside the daemon (test-only module).
+#[cfg(test)]
+mod reviewer_fence_tests;

@@ -99,12 +99,18 @@ import argparse
 import os
 import plistlib
 import posixpath
+import stat
 import struct
+import subprocess
 import sys
 import tarfile
+import tempfile
 import zlib
 
 EXIT_OK, EXIT_FAIL, EXIT_UNJUDGEABLE = 0, 1, 2
+
+MACOS_SIDECARS = ("Contents/MacOS/cys", "Contents/MacOS/cysd")
+ARCHIVE_SIDECARS = tuple("cys.app/" + path for path in MACOS_SIDECARS)
 
 MH_MAGIC, MH_MAGIC_64 = 0xFEEDFACE, 0xFEEDFACF
 FAT_MAGIC, FAT_MAGIC_64 = 0xCAFEBABE, 0xCAFEBABF
@@ -347,6 +353,8 @@ class Tree:
     def __init__(self, archive=False):
         self.archive = archive
         self.records, self.links, self.files, self.problems = {}, {}, set(), []
+        self.sidecar_modes = {}
+        self.unsearchable_dirs = []
         self.hardlinks, self.dirs = {}, set()
         self.unmeasurable = {}      # path → why: a refused member, a rejected link, where an odd member could land
         self.uncertain = set()      # the parents of where an odd member could land (consulted only when a lookup fails)
@@ -358,7 +366,7 @@ class Tree:
         self.order = 0
 
     def forget(self, rel):
-        for m in (self.records, self.links, self.hardlinks):
+        for m in (self.records, self.links, self.hardlinks, self.sidecar_modes):
             m.pop(rel, None)
         self.files.discard(rel)
         self.dirs.discard(rel)
@@ -699,6 +707,9 @@ def scan_tar(path, target_arch, out):
                 continue
             if m.isdir():
                 tree.dirs.add(rel)
+                # The updater creates directories as the installing user and applies each archived mode.
+                if not (m.mode & stat.S_IXUSR):
+                    tree.unsearchable_dirs.append((rel, stat.S_IMODE(m.mode)))
                 continue
             if m.issym():
                 tree.symlinks.add(rel)
@@ -707,6 +718,10 @@ def scan_tar(path, target_arch, out):
             if not m.isfile():
                 continue
             tree.files.add(rel)
+            if rel in ARCHIVE_SIDECARS:
+                tree.sidecar_modes[rel] = stat.S_IMODE(m.mode)
+            if target_arch is None:
+                continue  # Mode-only checks use the same archive census and never inspect the Mach-O bytes.
             try:
                 info = inspect(ForwardReader(tar.extractfile(m)).read, m.size, target_arch)
             except Unjudgeable as e:
@@ -811,11 +826,134 @@ def resolve(rel, tree):
     return None, ("dangling link: no member %s" % final if final != rel else "missing"), WRONG
 
 
-def check_one(path, target_arch, requires, quiet, out):
+def sidecar_mode_ok(path, mode, out):
+    """All three execute bits are required for a distributable sidecar."""
+    if mode & 0o111 != 0o111:
+        out.append("FAIL %s: mode %04o lacks one or more execute bits" % (path, mode))
+        return False
+    out.append("  sidecar %s: mode %04o" % (path, mode))
+    return True
+
+
+def app_sidecar_modes(app, out):
+    """Check the two exact product paths using metadata only, without following links in the bundle."""
+    if os.path.basename(os.path.normpath(app)) != "cys.app":
+        out.append("FAIL %s: expected the product cys.app" % app)
+        return EXIT_FAIL
+    try:
+        for directory in (app, os.path.join(app, "Contents"), os.path.join(app, "Contents", "MacOS")):
+            if not stat.S_ISDIR(os.lstat(directory).st_mode):
+                out.append("FAIL %s: expected a directory" % directory)
+                return EXIT_FAIL
+    except FileNotFoundError as e:
+        out.append("FAIL %s: missing directory" % e.filename)
+        return EXIT_FAIL
+    rc = EXIT_OK
+    for path in MACOS_SIDECARS:
+        try:
+            mode = os.lstat(os.path.join(app, path)).st_mode
+        except FileNotFoundError:
+            out.append("FAIL %s: missing" % path)
+            rc = EXIT_FAIL
+            continue
+        if not stat.S_ISREG(mode):
+            out.append("FAIL %s: expected a regular file" % path)
+            rc = EXIT_FAIL
+        elif not sidecar_mode_ok(path, stat.S_IMODE(mode), out):
+            rc = EXIT_FAIL
+    return rc
+
+
+def archive_sidecar_modes(tree, out):
+    if tree.shape:
+        _, problem = min(tree.shape)
+        out.append("CANNOT JUDGE updater sidecar modes: " + problem)
+        return EXIT_UNJUDGEABLE
+    # Case-insensitive extraction can merge a differently spelled path with a required entry.
+    expected = set(ARCHIVE_SIDECARS) | {"cys.app", "cys.app/Contents", "cys.app/Contents/MacOS"}
+    folded = {path.casefold() for path in expected}
+    aliases = sorted(path for path in tree.kinds if path.casefold() in folded and path not in expected)
+    if aliases:
+        out.extend("FAIL %s: ambiguous spelling of a sidecar path" % path for path in aliases)
+        return EXIT_FAIL
+    rc = EXIT_OK
+    for path, mode in tree.unsearchable_dirs:
+        out.append("FAIL %s: directory mode %04o lacks owner search permission" % (path, mode))
+        rc = EXIT_FAIL
+    for path in ARCHIVE_SIDECARS:
+        mode = tree.sidecar_modes.get(path)
+        if mode is None:
+            why = "expected a regular file" if path in tree.kinds else "missing"
+            out.append("FAIL %s: %s" % (path, why))
+            rc = EXIT_FAIL
+        elif not sidecar_mode_ok(path, mode, out):
+            rc = EXIT_FAIL
+    return rc
+
+
+def dmg_sidecar_modes(path, out):
+    """Read the actual DMG payload without a copy, app launch or Gatekeeper evaluation."""
+    mount = tempfile.mkdtemp(prefix="cys-sidecar-modes-")
+    attached = False
+    rc = EXIT_UNJUDGEABLE
+    try:
+        result = subprocess.run(
+            ["/usr/bin/hdiutil", "attach", "-readonly", "-nobrowse", "-noautoopen",
+             "-mountpoint", mount, os.path.abspath(path)],
+            capture_output=True, text=True, timeout=120,
+        )
+        if result.returncode:
+            out.append("CANNOT JUDGE %s: hdiutil attach failed (exit %d)" % (path, result.returncode))
+            out.extend((result.stdout + result.stderr).splitlines())
+        else:
+            attached = True
+            support = os.path.join(mount, ".support")
+            if os.path.lexists(support) and not stat.S_ISDIR(os.lstat(support).st_mode):
+                out.append("FAIL %s: expected a directory in the image" % support)
+                rc = EXIT_FAIL
+            else:
+                rc = app_sidecar_modes(os.path.join(support, "cys.app"), out)
+    finally:
+        # Only detach our unique read-only mount; never recursively remove an attached directory.
+        mount_in_use = attached or os.path.ismount(mount)
+        if mount_in_use:
+            result = subprocess.run(["/usr/bin/hdiutil", "detach", "-force", mount],
+                                    capture_output=True, text=True, timeout=30)
+            mount_in_use = result.returncode != 0
+            if mount_in_use:
+                out.append("CANNOT JUDGE %s: hdiutil detach failed (exit %d)" % (path, result.returncode))
+                out.extend((result.stdout + result.stderr).splitlines())
+                rc = EXIT_UNJUDGEABLE
+        if not mount_in_use:
+            os.rmdir(mount)
+    return rc
+
+
+def check_sidecar_modes_only(path, out):
+    out.append("== %s" % path)
+    try:
+        if os.path.islink(path):
+            out.append("FAIL %s: expected a built artifact, found a symlink" % path)
+            return EXIT_FAIL
+        if path.rstrip("/").endswith(".app"):
+            return app_sidecar_modes(path.rstrip("/"), out)
+        mode = os.lstat(path).st_mode
+        if stat.S_ISREG(mode):
+            if path.endswith(".dmg"):
+                return dmg_sidecar_modes(path, out)
+            if path.endswith((".tar.gz", ".tgz", ".tar")):
+                return archive_sidecar_modes(scan_tar(path, None, out), out)
+        out.append("CANNOT JUDGE %s: expected a product .app, updater tar or DMG" % path)
+    except (OSError, subprocess.SubprocessError, tarfile.TarError, EOFError, ValueError, zlib.error) as e:
+        out.append("CANNOT JUDGE %s: %s" % (path, e))
+    return EXIT_UNJUDGEABLE
+
+
+def check_one(path, target_arch, requires, quiet, out, require_sidecar_modes=False):
     """RULINGS DL1 (4): the checker's own failure — recursion, memory, any unexpected exception — is exit 2."""
     head = len(out)
     try:
-        return _check_one(path, target_arch, requires, quiet, out)
+        return _check_one(path, target_arch, requires, quiet, out, require_sidecar_modes)
     except Exception as e:                                    # noqa: BLE001 — never dressed as a FAIL (1)
         del out[head:]
         out.append("== %s" % path.rstrip("/"))
@@ -823,16 +961,27 @@ def check_one(path, target_arch, requires, quiet, out):
         return EXIT_UNJUDGEABLE
 
 
-def _check_one(path, target_arch, requires, quiet, out):
+def _check_one(path, target_arch, requires, quiet, out, require_sidecar_modes):
     label = path.rstrip("/")
     head = len(out)
     out.append("== %s" % label)
     is_tar = os.path.isfile(path) and (path.endswith((".tar.gz", ".tgz", ".tar")) or tarfile.is_tarfile(path))
+    mode_rc = EXIT_OK
+    if require_sidecar_modes:
+        if os.path.islink(label):
+            out.append("FAIL %s: expected a built artifact, found a symlink" % label)
+            return EXIT_FAIL
+        if not is_tar:
+            mode_rc = app_sidecar_modes(label, out)
+            if mode_rc != EXIT_OK:
+                return mode_rc
     try:
         tree = scan_tar(path, target_arch, out) if is_tar else scan_dir(path, target_arch)
     except (tarfile.TarError, OSError, EOFError, zlib.error) as e:
         out.append("CANNOT JUDGE: %s unreadable (%s)" % (path, e))
         return EXIT_UNJUDGEABLE
+    if require_sidecar_modes and is_tar:
+        mode_rc = archive_sidecar_modes(tree, out)
     records, links, files, problems, hardlinks = tree.records, tree.links, tree.files, tree.problems, tree.hardlinks
     counts = {}
     failures = []                                     # DN4: proven wrong (exit 1) — `problems` are not measurable (2)
@@ -885,9 +1034,9 @@ def _check_one(path, target_arch, requires, quiet, out):
         except (OSError, plistlib.InvalidFileException, ValueError):
             plist_min = None
     rc = EXIT_OK
-    if failures:
+    if failures or mode_rc == EXIT_FAIL:
         rc = EXIT_FAIL
-    elif problems or not records:
+    elif problems or not records or mode_rc == EXIT_UNJUDGEABLE:
         rc = EXIT_UNJUDGEABLE
     if quiet and rc == EXIT_OK:
         del out[head:]
@@ -917,9 +1066,12 @@ def _check_one(path, target_arch, requires, quiet, out):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description="fail when a Mach-O file lacks the target architecture")
-    ap.add_argument("--target", required=True, help="x86_64-apple-darwin | aarch64-apple-darwin (or x86_64 / arm64)")
+    ap.add_argument("--target", help="x86_64-apple-darwin | aarch64-apple-darwin (or x86_64 / arm64)")
     ap.add_argument("--require", action="append", default=[], metavar="REL",
                     help="an entry point (relative-path suffix) that must exist, resolve and carry the target; repeatable")
+    modes = ap.add_mutually_exclusive_group()
+    modes.add_argument("--require-sidecar-modes", action="store_true", help="also require both bundled sidecars to be executable")
+    modes.add_argument("--sidecar-modes-only", action="store_true", help="check sidecar file modes in an app, updater tar or DMG")
     ap.add_argument("--quiet", action="store_true", help="print only problems and the result line")
     ap.add_argument("paths", nargs="+")
     try:
@@ -927,20 +1079,26 @@ def main(argv=None):
     except SystemExit as e:
         return EXIT_UNJUDGEABLE if e.code else EXIT_OK
     target_arch = TARGETS.get(a.target)
-    if target_arch is None:
+    if not a.sidecar_modes_only and target_arch is None:
         print("check_macho_arch: unknown --target %r (x86_64-apple-darwin | aarch64-apple-darwin)" % a.target)
         return EXIT_UNJUDGEABLE
-    out = ["check_macho_arch: target %s (%s)" % (target_arch, a.target)]
+    out = ["check_macho_arch: sidecar modes only"] if a.sidecar_modes_only else [
+        "check_macho_arch: target %s (%s)" % (target_arch, a.target)]
     rc = EXIT_OK
     for p in a.paths:
         if not os.path.lexists(p):
             out.append("CANNOT JUDGE: %s does not exist" % p)
             r = EXIT_UNJUDGEABLE
+        elif a.sidecar_modes_only:
+            r = check_sidecar_modes_only(p, out)
         else:
-            r = check_one(p, target_arch, a.require, a.quiet, out)
+            r = check_one(p, target_arch, a.require, a.quiet, out, a.require_sidecar_modes)
         rc = EXIT_FAIL if EXIT_FAIL in (r, rc) else max(rc, r)
     if rc == EXIT_OK:
-        out.append("RESULT: PASS — every Mach-O file runs on %s (exit 0)" % target_arch)
+        if a.sidecar_modes_only:
+            out.append("RESULT: PASS — both sidecars have execute bits (exit 0)")
+        else:
+            out.append("RESULT: PASS — every Mach-O file runs on %s (exit 0)" % target_arch)
     elif rc == EXIT_FAIL:
         out.append("RESULT: FAIL — see the FAIL lines (exit 1)")
     else:

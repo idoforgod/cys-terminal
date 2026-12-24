@@ -1,0 +1,66 @@
+
+  xxx xxxxxx x xxx xxxxx xxx xxxx xxxxxxxxx xxxx xxx xxx:
+  - xxx xxxx xxxxxx xxxx xxxxx xxxx x xxxx: 00-00 xx 00:00
+    xxx, xxx 00:00. xxx xxxxx xxxxxx xxxxxxx xxxx xxxx, xx
+    xx xxxxx xxxxx xxxxxx xxx xxxxxx.
+  - xxx xxxx xxxx xxxxx xxxxx xxx xxxx xxxxxxxx xx 00:00 xxx
+    xx 00-00. xxxx xxxx xxxxxxx xx xxxxxx xxxxxxxxx xxxx
+    xxxx xxx xxxxxxx xxx xxxxx xxxx xxx xxx 00-xxxx xxxxx
+    xxxxxxx x xxxxxx. xxxx xxxxx xxxx xxxxx xxx xxx xxxxxx
+    xxxxx xxxx.
+  
+  xx xxxxxxxx: xxx xx xxx xxxxx xxxx xxxx xxxxx xxxxx xxxxx
+  xxx xx xxxxxx xxxxxxxx, xx xxx xxx xxxx xxxxxxxxx xxxxx
+  xxx xxxxxxxxxxx xxx xxx'x xxxxx. xxx xxxxx xxxxxxx xxxx
+  xxx xx xxxx xxxxxxxx. xx xxxx xxxx x xxxx xxxx, xxx xxxxx
+  xxxxxx xx xxxx xx 00-00, xxx xxxx'x xx xxxxxxxx.
+
+  xxxxxxxxx: xxx xxxxxxxxxxx xxx xxxxx xxxxx. xx xxx xxx
+  xxxxxxxxx xxxx xxxxx 00 % xxx, xxx xxxxx xx xxxx xx xxx
+  xxxxxxxx xx xxxx.
+  
+  xxxx x xxxxxxx xxxxx xxxx: xxx xxxxxxxx xx xxx xxx xxxxx
+  xxxxxxx xx xxxx xxxxxx, xxxx xxxxx 0.0 xxxxx xx xxxxxx. xx
+  xxxxxxxx xxxx xx xxxx.
+
+✻ xxxxxxx xxx 0x 00x · xxxx 가가 0:00
+
+❯ [xxxxxx-0 -> xxxx] x0000: xxx x0000/xxxx/xxx-xxxxx-x0x.xx 
+  xxxx0x00x00000x0 xxxxxxx xx x0 xxx00x00. xxx: xxxxxxx 0   
+  xxx xxx xxxx xx x xxxx xx xxxxxxx (00:00x: xxx xxxxx, 00  
+  xxxxxxx xxxxx = 0.0 x xx xxx xxx; xxxx xx xxxx) xxx xxx   
+  xxx xxxx xx 0 xxxxx; xxx xxx-xxx 00-00 00:00x xx xx       
+  xxxxxxxx 0 xxx 0. xxxxx: xx xxx xx 00-00 00:00x. xxxxxx,  
+  xxxxx xxxxx xxxx xxxx: xx xxx xxxxxxx xxxx xxxx xx xxx    
+  xxxxx xxxxx xx xx xx xxx xxx-xxx, xx xxx xxxxxx xxxx      
+  xxxxx xx xxxxxxx xx xxxxxxx xxxx, xxx xx x xxxx.          
+  xxxxxxxxx xx xxxxxx xxxxxxxx xxxxxxx xxx xxxxx xxx xxxx   
+  xx: x 0 xxxxx xxxxx 00 x xx x xxxx xxxx, xx xx xxxx xxxxx 
+  xx xxxxx 00-00 00x xx xxx xxxx xxxxxx. xxx x xxxx xxx     
+  xxxxxxx xxx xxxxx xx xxxxxx xxxxxxxx (xxxx 0)?            
+
+  xxx 0 xxxxx xxxxxxxx
+
+⏺ xxxxxx-0'x xxxxxxx xxxxxxx xxxx xx xxxxx. x'xx xxxxxxxxx
+  xxxxx xxxx xxx xxxx xxxxx xxx xxxxxxx xx xxxxxx xxxxxxxx:
+  xxx xxx, xxx xxx xxxxx xx xxxx xx xxx xxxxxxxx. xxxx
+  xxxxxx xxx xxx xxxxx xx xxxxxx xxx xxx-xxx xx 00-00 xx
+  00:00 xxx. xxx xxxx xxx xx xx xxxx xxxxxx xx xxx xxxxxxxx,
+  xxx xxx xxxxxxx xxxxx xxxx xxxxx.
+
+  xxx xxx xxx xxx xx xxxxxxxx xxxxxxx xx xxx xxxxxxx xxxxx.
+  xx xxxx xxx xxxxxx xxx xxx xxxxx xxx:
+  - xxxx x xxxx xxxxx: xx xx xxxx xxxxxxxxx, xxx xxx xxxxx
+    xx xxxxxxxx, xxxxx xxxxx 0 xxxxx xx xxx xxx'x xxxxxxxxx
+    xxxx. xxxxxxxx xxxxx xxx xxxx.
+  - xxx xxx xxxx, xx xxx xxxxx, xx xxxxxxxx xxxxx xxxxx xxx
+    xxxxxxx. xx xxx xxxx xxxxxx xxxx xx xxxx-xx xxxx xx xxx,
+    xxx xxx xxxxx xxxx xx.
+
+✻ xxxxx xxx 00x · xxxx 가가 0:00
+
+────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────
+  Opus 5.6 · CTX 64% · 7d 54%
+  ⏵⏵ bypass permissions on (shift+tab to cycle)

@@ -13,7 +13,7 @@
 
 실행: python3 cysjavis-pack/bin/tests/test_seat_revival.py
 """
-import importlib.util, json, os, re, shutil, subprocess, sys, time
+import importlib.util, json, os, re, shutil, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.normpath(os.path.join(HERE, "..", "..", ".."))
@@ -33,6 +33,17 @@ if not (CYSD and CYS):
     print("SKIP: cysd/cys 미발견(빌드 필요) — CI 게이트는 빌드 후 실행. skip(exit 0).")
     sys.exit(0)
 
+# The harness derives its socket, state, logs and cleanup targets at import time.
+target = os.path.join(REPO, "target")
+if os.path.realpath(target) != target:
+    raise RuntimeError("refusing an aliased test target")
+os.makedirs(target, exist_ok=True)
+private_home = tempfile.mkdtemp(prefix="rev-", dir=target)
+os.environ.update(HOME=private_home, CYS_PACK_DIR=os.path.join(private_home, ".cys", "pack"),
+                  CYS_LOCAL_DIR=os.path.join(private_home, ".cys", "local"),
+                  CYS_STATE_DIR=os.path.join(private_home, ".cys", "state"))
+# Force the daemon's default account path to be derived from its own HOME.
+os.environ.pop("CYS_ACCOUNT_DIR", None)
 os.environ["PHOENIX_HARNESS_CYSD"] = CYSD
 os.environ["PATH"] = DBG + ":" + os.environ.get("PATH", "")
 os.environ["PHOENIX_CYS"] = CYS
@@ -80,18 +91,53 @@ def _wait_seat(ref, want, timeout=20.0):
 
 
 def main():
-    h.teardown(verbose=False); h._fresh_harness()
-    shutil.rmtree(os.path.join(h.HARN_DIR, "phoenix"), ignore_errors=True)
-    for f in ("topology.json", "desired_roster.json", "queue-state.json"):
-        try: os.remove(os.path.join(h.HARN_DIR, f))
-        except OSError: pass
-    h.start_daemon(wait=12.0)
+    env = h._daemon_env()
+    pack = os.path.join(env["HOME"], ".cys", "pack")
+    if (env["CYS_PACK_DIR"] != pack or os.path.realpath(pack) != pack
+            or not h._inside(env["HOME"], h.HARN_DIR) or not h._inside(h.HARN_DIR, private_home)):
+        raise RuntimeError("refusing unisolated daemon")
+    if sys.argv[1:] == ["--check-isolation"]:
+        print("PRESTART isolated", env["HOME"], pack)
+        return 0
+    # This is a seat revival test on an installed pack. First-boot installation
+    # time is outside the harness's unchanged 12-second daemon startup bound.
+    cli = os.path.realpath(os.path.join(DBG, "cys"))
+    if (os.path.realpath(CYS) != cli or not h._inside(cli, target)
+            or not h._inside(os.path.realpath(pack), private_home)):
+        raise RuntimeError("private pack setup requires the worktree debug CLI and sandbox")
+    setup = subprocess.run(
+        [cli, "init-pack", "--no-install-hook"], env=dict(env, CYS_NO_AUTOSTART="1"),
+        cwd=env["HOME"], capture_output=True, text=True, timeout=180, check=True)
+    if (f"CYSJavis Pack installed at {pack} (" not in setup.stdout
+            or os.path.realpath(pack) != pack or not os.path.isfile(os.path.join(pack, ".pack-version"))):
+        raise RuntimeError("fixture did not install the private pack")
+    check("private pack installed before startup", True, pack)
     try:
+        # _fresh_harness starts the daemon. This private directory has no prior log.
+        h._fresh_harness()
+        with open(h.DAEMON_LOG, encoding="utf-8", errors="replace") as log:
+            lanes = [line.strip() for line in log if line.startswith("[cysd] lane: socket=")]
+        expected = f"[cysd] lane: socket={h.HARN_SOCK} pack={pack} (dept=false)"
+        if lanes != [expected] or not h.harness_ping():
+            raise RuntimeError(f"unexpected startup path or daemon unavailable: {lanes!r}")
+        # Check our child without reading process environments or invoking setuid ps.
+        child = h._tracked_daemon
+        if child is None or child.poll() is not None:
+            raise RuntimeError("the harness daemon is not running")
+        check("started daemon uses its private pack", True, expected)
         # ── 셋업: cys-dept 가 만드는 것과 동일한 '빈 셸 좌석'(role=master·agent 없음) ──
         seat = _ref(h.cys("new-surface", "--role", "master").stdout)
         check("셋업: role=master 빈 좌석 생성", bool(seat), "seat=%s" % seat)
         if not seat:
             return
+
+        # new-surface sends no folder override. The daemon records its HOME-derived
+        # default (src/lib.rs resolve_claude_config_dir) and returns it in surface.list.
+        folders = [row.get("claude_config_dir") for row in h._surface_inventory()
+                   if row.get("surface_ref") == seat]
+        if folders != [os.path.join(env["HOME"], ".cys", "claude")] or child.poll() is not None:
+            raise RuntimeError("daemon did not resolve the seat folder from its private HOME")
+        check("running daemon HOME is isolated", True, env["HOME"])
 
         # ── SEAT-1: 커널 사실 판정 — 셸 단독이면 empty ──
         check("SEAT-1 빈 셸 좌석 = seat:empty", _wait_seat(seat, "empty"),
@@ -122,7 +168,7 @@ def main():
             (신 플래그 미지원 → clap exit 2). 반드시 방금 빌드한 절대경로로 호출한다."""
             flag = " --takeover-empty-seat" if takeover else ""
             h.cys("send", "--surface", ref,
-                  "%s claim-role %s%s >/tmp/seat_%s.out 2>&1; echo RC_%s_$?"
+                  '%s claim-role %s%s >"$HOME/seat_%s.out" 2>&1; echo RC_%s_$?'
                   % (CYS, role_name, flag, tag, tag))
             h.cys("send-key", "--surface", ref, "Return")
             t0 = time.time()

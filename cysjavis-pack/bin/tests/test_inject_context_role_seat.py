@@ -100,7 +100,8 @@ def run_hook(tmp, seats, cys_mode, role_env=None, cys_present=True):
         _write_exec(os.path.join(bindir, "cys"),
                     "#!/bin/sh\n"
                     'printf "%%s\\n" "${CYS_NO_AUTOSTART:-<unset>}" >> "%s/autostart.log"\n'
-                    'case "$1" in surface-role) %s ;; esac\nexit 0\n' % (tmp, body))
+                    'printf "%%s\\n" "$*" >> "%s/calls.log"\n'
+                    'case "$1" in surface-role) %s ;; esac\nexit 0\n' % (tmp, tmp, body))
     env = {k: v for k, v in os.environ.items()
            if k not in ("CYS_ROLE", "CYS_SURFACE_ROLE", "CYS_SOCKET",
                         "CYS_GATE_LANE_SOCKET", "CYS_SOUL")}
@@ -311,19 +312,27 @@ try:
     #    갈리면서(⑨~) 역할을 모르면 문안을 고를 수 없다. 그래서 ⓐ env 가 lead(master·cso*)면 조회 0 을
     #    유지하고(lead 좌석의 비용·출력 불변을 구조로 보장) ⓑ 그 밖은 훅 1회당 조회 ≤1 로 상한을 옮긴다
     #    (정본 `cys_resolve_role` 의 60s 캐시·30s 실패 백오프·2s 상한이 그대로 걸린다 · ⑬ 이 재는 축).
+    #    0.15.6: 7b and 7c count the ROLE lookup by its own words. Since R3 (living rules) the hook also asks for the rules; 7d holds
+    #    that call, and every other one, by itself: once per start, and nothing else.
     d7 = os.path.join(tmp, "c7")
+    q7 = {"calls": os.path.join(d7, "calls.log")}
     r = run_hook(d7, seats=1, cys_mode="role", role_env="cso")
     check("7a 단일 세션은 정보·경고 0",
           INFO_MARK not in r.stdout and WARN_MARK not in r.stdout, r.stdout[-200:])
     check("7b 단일 세션 + lead env(cso) 는 조회 자체가 없다(비용 0)",
-          not os.path.exists(os.path.join(d7, "autostart.log")))
+          gate_queries(q7) == 0, "조회 %d회" % gate_queries(q7))
     d7c = os.path.join(tmp, "c7c")
     r = run_hook(d7c, seats=1, cys_mode="role")
-    _l7 = os.path.join(d7c, "autostart.log")
-    _n7 = len(open(_l7, encoding="utf-8").read().split()) if os.path.exists(_l7) else 0
+    q7c = {"calls": os.path.join(d7c, "calls.log")}
+    _n7 = gate_queries(q7c)
     check("7c 단일 세션 + env 없음 → 조회 ≤1(역할별 복원 신호) · 정보·경고 0",
           _n7 <= 1 and INFO_MARK not in r.stdout and WARN_MARK not in r.stdout,
           "조회 %d회 · %r" % (_n7, r.stdout[-200:]))
+    for seat, q in (("lead env(cso)", q7), ("env 없음", q7c)):
+        said = open(q["calls"], encoding="utf-8").read().splitlines() if os.path.exists(q["calls"]) else []
+        rest = [c for c in said if c != "surface-role"]
+        check("7d %s: `cys rules part 0` exactly once per start, and no other call beside the role lookup" % seat,
+              rest == ["rules part 0 --source startup"], repr(rest))
 
     # ⑧ ★R1: 여러 줄 역할 값이 어느 경로로 들어와도 정보줄은 **1줄**이다.
     #    ★R2(리뷰 minor): 이 블록은 종전에 `finally: rmtree(tmp)` **뒤**에 있었고,
@@ -483,6 +492,23 @@ try:
     r = gate_run(fx, role_env="worker", source="compact")
     check("14 member compact — 종전 문안(진행 중 턴의 연속) · 착수 게이트 0",
           LEGACY_COMPACT in r.stdout and GATE_MARK not in r.stdout, r.stdout[-300:])
+
+    # ⑯ A6935-3: the master check hits its 5 s cap -> one line says the snapshot is missing and where to read it
+    fx = gate_fixture(os.path.join(tmp, "g16"), daemon="worker")
+    snap = os.path.join(fx["cwd"], "_round", "BOOT_SNAPSHOT.md")
+    with open(snap, "w", encoding="utf-8") as f:
+        f.write("SNAPSHOT-BODY\n")
+    os.makedirs(os.path.join(fx["pack"], "bin"), exist_ok=True)
+    stub = os.path.join(fx["pack"], "bin", "javis_snapshot.py")
+    for label, body, told in (("cap hit", "import time\ntime.sleep(20)\n", True),
+                              ("not master", "import sys\nsys.exit(1)\n", False)):
+        with open(stub, "w", encoding="utf-8") as f:
+            f.write(body)
+        r = gate_run(fx, role_env="worker", source="clear")
+        lines = [ln for ln in r.stdout.splitlines() if "BOOT_SNAPSHOT" in ln and "5s" in ln]
+        check("16 %s - missing snapshot %s" % (label, "named in one line" if told else "not mentioned"),
+              len(lines) == (1 if told else 0) and (not told or snap in lines[0]) and "SNAPSHOT-BODY" not in r.stdout,
+              r.stdout[-400:])
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
 

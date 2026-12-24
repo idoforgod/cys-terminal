@@ -520,6 +520,36 @@ check("F17 a long card is never cut to make room for the orders: fewer orders ar
       "BIG-TAIL" in out and "card cut at" not in out and len(out) <= MOD.HOOK_CAP and "more" in out
       and not any(ln.startswith("- O-11") for ln in out.splitlines()),
       (len(out), out[:300]))
+# Row 81 of the 0.15.6 cut list: F17 and E3 were green or red by the length of the temporary folder. The folder length is part of the case here:
+# each card length is printed without orders, with one and with fifteen; the promise of F17 is then read off the same card.
+cut_for_orders, over_cap, not_counted, whole_cards = [], [], [], 0
+for more in (20, 60, 100, 140):
+    deep = os.path.join(ROOT, "d" * more)
+    folder = len(deep)
+    dcard = MOD.card_file("worker-9", deep, None)
+    os.makedirs(os.path.dirname(dcard), exist_ok=True)
+    for size in list(range(5800, 7300, 50)) + [20000]:
+        MOD.save(dcard, good_card(fp, {7: "z" * size}) + "\nDEEP-TAIL\n", now=T0)
+        outs = [MOD.hook_text("worker-9", "startup", pack=deep, now=T0 + 3300, sessions=[],
+                              orders=lambda st: {"state": "ok", "rows": many[:n], "bad": 0, "detail": "", "source": dcard + ".jsonl"})
+                for n in (0, 1, 15)]
+        fits = "card cut at" not in outs[0] and "DEEP-TAIL" in outs[0]
+        whole_cards += fits
+        cut_for_orders += [(folder, size, len(o)) for o in outs[1:] if fits and ("card cut at" in o or "DEEP-TAIL" not in o)]
+        over_cap += [(folder, size, len(o)) for o in outs if len(o) > MOD.HOOK_CAP]
+        not_counted += [(folder, size, n) for o, n in zip(outs[1:], (1, 15)) if "- O-00 " not in o and "%d more" % n not in o]
+check("F17b fixture: cards that print whole without orders were measured", whole_cards >= 20, whole_cards)
+check("F17b at every folder length a card that prints whole without orders prints whole with them", not cut_for_orders,
+      (len(cut_for_orders), cut_for_orders[:3]))
+check("F17c at every folder length the output stays under the cap, the cut notice included", not over_cap, (len(over_cap), over_cap[:3]))
+check("F17d orders that find no room are at least counted", not not_counted, (len(not_counted), not_counted[:3]))
+try:                                             # rule R2 of the printer: the card prints whatever the order ledger holds
+    out = MOD.hook_text("worker-9", "startup", pack=fp, now=T0 + 3300, sessions=[],
+                        orders=lambda st: {"state": "ok", "rows": [], "bad": "x", "detail": "", "source": ""})
+except Exception as e:  # noqa: BLE001 - a raised error is the red of this row
+    out = "raised %r" % e
+check("F17e an order result that cannot be built takes neither the card nor the start", "BIG-TAIL" in out
+      and "the order block could not be built" in out, out[:200])
 wr(of, json.dumps({"id": "O-ESC", "at": stamp(T0 + 5), "text": "bell\x07 and esc\x1b[31m here"}) + "\n")
 r = hook({"source": "startup"}, extra=["--orders-file", of])
 check("F19 control characters of an order line are not printed raw", "O-ESC" in r.stdout and "\x1b" not in r.stdout
@@ -1188,9 +1218,14 @@ for label, name in (("plain", "plain/WORKER_1_TODO.md"), ("space", "with space/W
     before = tree(cwd)
     b = subprocess.run(["bash", "-c", line + "\n" + good_card(ROOT, {7: "VIA-BASH-" + label}) + "CARD\n"], cwd=cwd,
                        capture_output=True, text=True, env=tenv, timeout=30)
+    # a save holds a per-card lock '.<card name>.lock' beside the card, and the lock file stays: it is the one name allowed
+    lockp = os.path.join(os.path.dirname(target), ".%s.lock" % os.path.basename(target))
     check("I4 %s path: the printed save line, run by bash, writes exactly the named file" % label,
-          b.returncode == 0 and "VIA-BASH-" + label in rd(target) and tree(cwd) == before,
+          b.returncode == 0 and "VIA-BASH-" + label in rd(target) and tree(cwd) - {lockp} == before,
           (b.returncode, b.stderr[-200:], sorted(tree(cwd) - before), line))
+    check("I4b %s path: the save's only new entry is the card's own lock file, a regular file, not a link" % label,
+          tree(cwd) - before == {lockp} and os.path.isfile(lockp) and not os.path.islink(lockp),
+          (sorted(tree(cwd) - before), os.path.isfile(lockp), os.path.islink(lockp)))
     if label == "plain":
         check("I4 plain path: printed unchanged (no quoting)", line.endswith(" save --file %s <<'CARD'" % target), line)
 cwd = os.path.join(ROOT, "refl-t-tilde")
@@ -1256,6 +1291,98 @@ for loc in ("ko_KR.CP949", "ko_KR.eucKR", "en_US.ISO8859-1"):
               (r.returncode, len(r.stdout), r.stderr[-300:]))
 check("I7 both hooks start Python in UTF-8 mode",
       '"$CYS_PY" -I -B -X utf8 "$_rc_py" hook' in rd(HOOK) and '-I -B -X utf8 "$PACK/bin/javis_context_given.py"' in rd(MAPHOOK))
+
+# ─── J history archive + one save at a time (a history block past HISTORY_KEEP held hand-written text that a save cut;
+#     two overlapping saves of one card lost a card body) ────────────────────────────────────────────────────────────
+print("[J] history archive, one save at a time")
+ARCH = getattr(MOD, "ARCHIVE_DIR", "_restore-card-archive")
+
+
+def jfiles(card):
+    d = os.path.join(os.path.dirname(card), ARCH)
+    return sorted(os.path.join(d, n) for n in os.listdir(d)) if os.path.isdir(d) else []
+
+
+def jcard(pk, k):
+    return good_card(pk, {7: "J-SAVE-%d HAND-NOTE-%d\nwritten by hand: keep me %d" % (k, k, k)})
+
+
+jp = os.path.join(ROOT, "j-archive")
+jc = os.path.join(jp, "round", "WORKER_9_TODO.md")
+wr(jc, "# T\n")
+for k in range(4):
+    MOD.save(jc, jcard(jp, k), now=T0 + 10 * k)
+oldest = "\n".join(MOD.split_file(rd(jc))[4][-1])           # the block the next save drops (J-SAVE-0)
+rc5, info5 = MOD.save(jc, jcard(jp, 4), now=T0 + 40)
+af = jfiles(jc)
+check("J1a five saves: the dropped history block is in a NEW archive file, verbatim",
+      len(af) == 1 and oldest in rd(af[0]) and "HAND-NOTE-0" in rd(af[0]), (len(af), af[:1]))
+check("J1b the save that drops names its archive file", rc5 == 0 and info5.get("archived") == (af[0] if af else "-"),
+      info5.get("archived"))
+first = open(af[0], "rb").read() if af else b""
+MOD.save(jc, jcard(jp, 5), now=T0 + 50)
+af2 = jfiles(jc)
+check("J1c a second drop writes a second new file; the first stays byte-identical",
+      len(af2) == 2 and bool(af) and af[0] in af2 and open(af[0], "rb").read() == first
+      and "HAND-NOTE-1" in rd([x for x in af2 if x != af[0]][0]), (len(af2), bool(af) and af[0] in af2))
+jt = rd(jc)
+check("J1d control: the card file keeps HISTORY_KEEP blocks and no longer holds the dropped body",
+      len(MOD.split_file(jt)[4]) == MOD.HISTORY_KEEP and "HAND-NOTE-0" not in jt and "HAND-NOTE-1" not in jt, len(MOD.split_file(jt)[4]))
+
+kp = os.path.join(ROOT, "j-keep")
+kc = os.path.join(kp, "round", "WORKER_9_TODO.md")
+wr(kc, "# T\n")
+for k in range(4):
+    MOD.save(kc, jcard(kp, k), now=T0 + 10 * k)
+wr(os.path.join(kp, "round", ARCH), "a file where the archive folder would go\n")
+rck, infok = MOD.save(kc, jcard(kp, 4), now=T0 + 40)
+kt = rd(kc)
+chk = infok.get("check") or {}
+check("J2a the archive cannot be written (a file stands at the folder's name): every history block stays in the card",
+      len(MOD.split_file(kt)[4]) == MOD.HISTORY_KEEP + 1 and "HAND-NOTE-0" in kt, len(MOD.split_file(kt)[4]))
+check("J2b the save says the history was kept (check not ok, a warn names it)",
+      chk.get("ok") is False and any("kept in the file" in w for w in chk.get("warn") or []), (chk.get("ok"), chk.get("warn")))
+check("J2c control: rc 0 (the save itself succeeded)", rck == 0, (rck, infok))
+
+lk = os.path.join(ROOT, "j-lock")
+lc = os.path.join(lk, "round", "WORKER_9_TODO.md")
+MOD.save(lc, jcard(lk, 0), now=T0)
+before = open(lc, "rb").read()
+had_wait = hasattr(MOD, "SAVE_LOCK_WAIT_S")
+saved_wait = getattr(MOD, "SAVE_LOCK_WAIT_S", None)
+MOD.SAVE_LOCK_WAIT_S = 0.3
+held = MOD._lock_record(lc, 1.0)                              # another save of the same card holds its lock
+try:
+    rcl, infol = MOD.save(lc, jcard(lk, 1), now=T0 + 10)
+finally:
+    if held is not None:
+        MOD._unlock_record(held)
+check("J3a a save while another save holds the card's lock waits, then refuses: rc 1, names the card lock, file untouched",
+      held is not None and rcl == 1 and "card lock" in str(infol.get("error")) and open(lc, "rb").read() == before,
+      (rcl, held is not None, str(infol)[:200]))
+rcu, _iu = MOD.save(lc, jcard(lk, 2), now=T0 + 20)
+check("J3b control: after the lock is released the save writes, rc 0", rcu == 0 and "J-SAVE-2" in rd(lc), rcu)
+if had_wait:
+    MOD.SAVE_LOCK_WAIT_S = saved_wait
+else:
+    del MOD.SAVE_LOCK_WAIT_S
+
+nc = os.path.join(ROOT, "j-new", "deeper", "round", "WORKER_9_TODO.md")
+rcn, _in = MOD.save(nc, jcard(os.path.join(ROOT, "j-new"), 0), now=T0)
+check("J4 control: a new card in a new folder saves (rc 0, card at the top)",
+      rcn == 0 and os.path.isfile(nc) and MOD.split_file(rd(nc))[2] is True, (rcn, _in))
+
+real_round = os.path.join(ROOT, "j-real-round")
+os.makedirs(real_round, exist_ok=True)
+lpk = os.path.join(ROOT, "j-linkdir")
+os.makedirs(lpk, exist_ok=True)
+os.symlink(real_round, os.path.join(lpk, "round"))
+try:
+    _r5 = MOD.save(os.path.join(lpk, "round", "WORKER_9_TODO.md"), jcard(lpk, 0), now=T0)
+except Exception as e:                                       # the link refusal itself is the existing rule's, not this row's
+    _r5 = ("raised", type(e).__name__)
+check("J5 control: a card folder that is a link gets no lock file written through it",
+      not os.path.lexists(os.path.join(real_round, ".WORKER_9_TODO.md.lock")), (_r5, os.listdir(real_round)))
 
 shutil.rmtree(ROOT, ignore_errors=True)
 if fails:

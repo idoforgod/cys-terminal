@@ -248,6 +248,9 @@ def _capgate_eligibility(pack, timeout=6):
             if not ok_alert and not missing:
                 missing.append("데몬 alert_route 미지원(status --json 에 alert_route.enabled=true 없음)")
     d = os.path.join(pack, "directives", "CSO_DIRECTIVE.md")
+    up, name = os.path.split(os.path.normpath(pack))
+    if name.startswith("pack-dept-") and not os.path.lexists(d):   # 자기 규칙 파일이 없는 부서는 본부의 것을 읽는다(preflight C28 과 같다)
+        d = os.path.join(up, "pack", "directives", "CSO_DIRECTIVE.md")
     try:
         with open(d, encoding="utf-8", errors="replace") as f:
             head = [next(f, "") for _ in range(CSO_DIRECTIVE_MARKER_MAX_LINE)]

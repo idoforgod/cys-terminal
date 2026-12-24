@@ -66,6 +66,7 @@ import contextlib
 import hashlib
 import io
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -104,7 +105,7 @@ def todo_block(t):
     """`todo 영속:` 줄부터 `보고 채널:` 직전까지 — 티켓의 todo 지시 전체."""
     lines = t.splitlines()
     starts = [i for i, ln in enumerate(lines) if ln.startswith("todo 영속:")]
-    ends = [i for i, ln in enumerate(lines) if ln.startswith("보고 채널:")]
+    ends = [i for i, ln in enumerate(lines) if ln.startswith("Reporting channel:")]
     if len(starts) != 1 or len(ends) != 1 or ends[0] <= starts[0]:
         return None
     return "\n".join(lines[starts[0]:ends[0]])
@@ -129,11 +130,22 @@ GOLDEN = {"worker": ("task-prompt-noflag-worker.txt",
                      "fa0f875eb2ae6ec3ca32018f2843fbe13d0ac8afd6f8cd3217b31be2752ecd8a"),
           "worker-2": ("task-prompt-noflag-worker-2.txt",
                        "dd25356bd074a8c86e89ff6ec96e4d26493049549f612066a4c875278791491a")}
+NEW_GOLDEN = {"worker": "task-prompt-noflag-en-worker.txt", "worker-2": "task-prompt-noflag-en-worker-2.txt"}
 _real_strftime = time.strftime
 
 
 def _fixed_date(fmt, *a):
     return "2026-10-28" if fmt == "%Y-%m-%d" else _real_strftime(fmt, *a)
+
+
+def signed_task_header(text):
+    return bool(re.match(r"^\[Task delegation [0-9a-f]{8} — includes the four absolute-emphasis rules · work management anchor\]\n", text))
+
+
+def expected_signed_task(body, role="worker", surface="", recipient_role=""):
+    header = "[Task delegation %s — includes the four absolute-emphasis rules · work management anchor]"
+    payload = "\0".join((header, role, surface, recipient_role, body)).encode("utf-8")
+    return (header % hashlib.sha256(payload).hexdigest()[:8]) + "\n" + body
 
 
 def golden_mismatch(actual, expected):
@@ -157,10 +169,14 @@ else:
             check("N1 골든 픽스처 고정(%s · sha256 핀)" % role, got_sha == pin, got_sha)
             cur = orch.build_task_ticket("T-PIN", "S-PIN", "C-PIN", role,
                                          rules=orch.FALLBACK_RULES).encode("utf-8")
-            off = golden_mismatch(cur, exp)
-            check("N2 --surface 없는 티켓이 9da2418d 골든과 바이트 동일(%s)" % role, off is None,
-                  "첫 불일치 바이트 %s: 현재=%r 골든=%r" % (off, cur[off:off + 60] if off is not None else b"",
-                                                   exp[off:off + 60] if off is not None else b""))
+            # U9 영문 골든(새 이름 · 구 픽스처는 이력으로 남는다): 헤더·라벨·보고·증거 줄은 영문, todo 세 줄은 구 바이트 그대로.
+            with open(os.path.join(SELF, "fixtures", NEW_GOLDEN[role]), "rb") as f:
+                new_exp = f.read()
+            # The historical English fixture pins the body; derive its current signature independently.
+            expected = expected_signed_task(new_exp.decode("utf-8").partition("\n")[2], role).encode("utf-8")
+            off = golden_mismatch(cur, expected)
+            check("N2 signed English ticket keeps the golden body (%s)" % role,
+                  off is None, "offset=%s header=%r" % (off, cur.splitlines()[0]))
             for pos in (0, len(exp) // 2, len(exp) - 1):
                 bad = bytearray(exp)
                 bad[pos] ^= 0x01
@@ -361,18 +377,18 @@ check("C1 죽은 수신 surface 는 같은 역할의 산 좌석이 있어도 거
 # C2 — 수신 surface 가 살아 있고 역할이 worker 가 아니다(역할 worker 는 아예 없다)
 rc, so, se, _ = run_x([row(133, "worker-7")], "dept-T/surface:133")
 check("C2 산 수신 surface(역할 worker-7)는 역할 worker 부재여도 발부",
-      rc == 0 and "[작업 위임" in so and LANE_UNV not in so, "rc=%s se=%r" % (rc, se[-200:]))
+      rc == 0 and signed_task_header(so) and LANE_UNV not in so, "rc=%s se=%r" % (rc, se[-200:]))
 
 # C3 — ★`--surface` 없이 역할 worker 의 산 좌석 둘: 0.14.55 게이트 그대로 발부(CEO ruling ebe80812 §1 · 실패 방향:
 #   헌장이 부르는 경로는 rc 1 로 답하지 않는다 — 막히면 헌장을 그대로 따른 좌석이 값을 치른다)
 rc, so, se, _ = run_tp([row(126, "worker"), row(150, "worker")], to="worker")
 check("C3 --surface 없음 · 역할 worker 의 산 좌석 둘 → 발부(exit 0 · 0.14.55 형식 · 거부 문구 없음)",
-      rc == 0 and "[작업 위임" in so and "WORKER_TODO.md" in so and "산 좌석이" not in se,
+      rc == 0 and signed_task_header(so) and "WORKER_TODO.md" in so and "산 좌석이" not in se,
       "rc=%s se=%r" % (rc, se[-240:]))
 
 # C4 — 역할의 산 좌석이 하나면 종전대로
 rc, so, se, _ = run_tp([row(126, "worker"), row(150, "worker", alive=False, exited=True)], to="worker")
-check("C4 역할의 산 좌석 하나 → 발부(exit 0)", rc == 0 and "[작업 위임" in so, "rc=%s se=%r" % (rc, se[-200:]))
+check("C4 역할의 산 좌석 하나 → 발부(exit 0)", rc == 0 and signed_task_header(so), "rc=%s se=%r" % (rc, se[-200:]))
 
 # C5 — 이 데몬에 없는 surface: 거부하지 않고 UNVERIFIED 를 stderr 와 티켓 머리에
 rc, so, se, _ = run_tp([row(126, "worker")], to="worker", surface="999")
@@ -395,7 +411,7 @@ check("C6 idle 경고가 수신 surface:133 의 idle 을 읽는다",
 
 # C7 — --no-survival-gate 는 status 를 읽지 않는다(Control Center 일회용 경로 · 종전 그대로)
 rc, so, se, calls = run_tp(None, to="worker", surface=None, no_gate=True)
-check("C7 --no-survival-gate → status 미호출·발부", rc == 0 and calls == 0 and "[작업 위임" in so,
+check("C7 --no-survival-gate → status 미호출·발부", rc == 0 and calls == 0 and signed_task_header(so),
       "rc=%s calls=%s" % (rc, calls))
 
 # C8 — --surface 값 위생
@@ -406,7 +422,7 @@ check("C8 --surface 위생 위반 → exit 2", rc == 2 and so == "", "rc=%s" % r
 r_sf = subprocess.run([PY, ORCH, "task-prompt", "--task", "T", "--scope", "S", "--surface", "surface:12",
                        "--no-survival-gate"],
                       capture_output=True, text=True, encoding="utf-8", env=env, timeout=60)
-check("C9 CLI --surface 인자 수용", r_sf.returncode == 0 and "[작업 위임" in r_sf.stdout,
+check("C9 CLI --surface 인자 수용", r_sf.returncode == 0 and signed_task_header(r_sf.stdout),
       "rc=%s se=%r" % (r_sf.returncode, r_sf.stderr[-200:]))
 
 # C10 — live_roles 술어(cmd_check·self-test 의 소비)는 종전 그대로
@@ -489,21 +505,28 @@ check("X7 task-prompt --help 에 <lane>/surface:N 형식", r_h.returncode == 0 a
 
 # ── G. 작업 지침 선택 플래그(R4·R6·R7·R11) — 주면 그 줄 하나만 늘고, 안 주면 티켓 바이트가 그대로다 ──────────────
 GUIDE = (  # (build_task_ticket 인자, task-prompt 플래그, 티켓 줄 머리)
-    ("inputs", "--inputs", "넘겨받은 입력: "),
-    ("check", "--check", "확인 검사(명령과 기대 결과): "),
-    ("evidence", "--evidence", "완료 보고에 담을 증거: "),
-    ("stops_at", "--stops-at", "무인 실행에서 멈추는 조건: "),
-    ("result_to", "--result-to", "무인 실행의 결과를 보낼 곳: "),
-    ("waits_for_owner", "--waits-for-owner", "무인 실행에서 오너 확인을 기다릴 일: "),
+    ("inputs", "--inputs", "Inputs received: "),
+    ("check", "--check", "Check (commands and expected results): "),
+    ("evidence", "--evidence", "Evidence for the completion report: "),
+    ("stops_at", "--stops-at", "Stop conditions for unattended execution: "),
+    ("result_to", "--result-to", "Where to send unattended results: "),
+    ("waits_for_owner", "--waits-for-owner", "Items awaiting owner confirmation in unattended execution: "),
 )
 OLD_PARAMS = ["task", "scope", "success", "to_role", "rules", "output_format", "prereq_block", "dont", "tier_hint",
               "probes", "task_id", "liveness_note", "recipient"]
 NEW_PARAMS = [k for k, _f, _h in GUIDE]
 
 
-def added_lines(base, new):
-    """new 가 base 에 줄을 끼워 넣기만 한 것이면 끼운 줄 목록, 아니면 None(바뀌거나 사라진 줄이 있다)."""
-    b, n = base.split("\n"), new.split("\n")
+def added_lines(base, new, *, address=("worker", "", ""), printed=False):
+    """Validate both signatures and return added body lines, or reject altered/removed lines."""
+    if printed:
+        if not (base.endswith("\n") and new.endswith("\n")):
+            return None
+        base, new = base[:-1], new[:-1]
+    base_body, new_body = base.partition("\n")[2], new.partition("\n")[2]
+    if base != expected_signed_task(base_body, *address) or new != expected_signed_task(new_body, *address):
+        return None
+    b, n = base_body.split("\n"), new_body.split("\n")
     out, i = [], 0
     for ln in n:
         if i < len(b) and ln == b[i]:
@@ -521,11 +544,12 @@ for key, _flag, label in GUIDE:
     check("G1 %s → 그 줄 하나만 늘어난다" % key, extra == [label + value], repr(extra if extra is not None else t[:300]))
     rows = t.split("\n")
     at = rows.index(label + value) if label + value in rows else -1
-    rules_at = next((i for i, ln in enumerate(rows) if ln.startswith("절대 강조 4규칙 (")), -1)
+    rules_at = next((i for i, ln in enumerate(rows) if ln.startswith("Four absolute-emphasis rules (")), -1)
     check("G1 %s 줄은 4규칙 블록보다 앞(작업 설명 부)" % key, 0 < at < rules_at - 1, "at=%s rules=%s" % (at, rules_at))
     rcp = {"surface": 7, "role": "worker"}
     check("G1 %s — --surface 형식 티켓에서도 그 줄 하나만" % key,
-          added_lines(ticket("worker", recipient=rcp), ticket("worker", recipient=rcp, **{key: value}))
+          added_lines(ticket("worker", recipient=rcp), ticket("worker", recipient=rcp, **{key: value}),
+                      address=("worker", "7", "worker"))
           == [label + value])
 
 all_kw = {k: "V-" + k for k in NEW_PARAMS}
@@ -547,26 +571,27 @@ for key, _flag, label in GUIDE:
           and added_lines(g_base, ticket("worker", **{key: "v\n"})) == [label + "v"])
 multi = "첫 줄\n  둘째 줄(들여쓰기 보존)"
 check("G4 여러 줄 값은 속을 그대로 싣는다(오류 출력·원문)",
-      added_lines(g_base, ticket("worker", inputs=multi)) == ["넘겨받은 입력: 첫 줄", "  둘째 줄(들여쓰기 보존)"])
+      added_lines(g_base, ticket("worker", inputs=multi)) == ["Inputs received: 첫 줄", "  둘째 줄(들여쓰기 보존)"])
 check("G4 플래그 없는 티켓은 개행으로 끝나지 않는다(종전 그대로)", not g_base.endswith("\n"))
 
 # G5 — 인자 순서: 새 인자는 맨 뒤에만 붙는다(종전 위치 인자 호출이 같은 티켓을 낸다)
 import inspect  # noqa: E402
-import re  # noqa: E402
-params = list(inspect.signature(orch.build_task_ticket).parameters)
-check("G5 종전 인자 13개의 순서 그대로 · 새 인자는 그 뒤", params == OLD_PARAMS + NEW_PARAMS, repr(params))
+params = inspect.signature(orch.build_task_ticket).parameters
+check("G5 종전 인자 순서 그대로 · extra lines는 keyword-only",
+      list(params) == OLD_PARAMS + NEW_PARAMS + ["trailing_lines"]
+      and params["trailing_lines"].kind == inspect.Parameter.KEYWORD_ONLY, repr(params))
 old_values = ["T", "S", "C", "worker", orch.FALLBACK_RULES, "F", "P-BLOCK", "D", "heavy", ["submit"], "t-1", "L",
               {"surface": 7, "role": "worker"}]
 check("G5 종전 위치 인자 전부 = 이름 인자 호출과 같은 티켓(새 줄 0)",
       orch.build_task_ticket(*old_values) == orch.build_task_ticket(**dict(zip(OLD_PARAMS, old_values)))
       and not any(h in orch.build_task_ticket(*old_values) for _k, _f, h in GUIDE))
 
-# G6 — 새 인자를 None·빈 값으로 넘겨도 0.14.55 골든 바이트 그대로
+# G6 — blank optional fields keep the complete signed frame from the historical body.
 if os.sep == "/":
     with pack_env(GOLDEN_PACK), mock.patch("time.strftime", side_effect=_fixed_date):
-        for role, (fname, _pin) in GOLDEN.items():
+        for role, fname in NEW_GOLDEN.items():
             with open(os.path.join(SELF, "fixtures", fname), "rb") as f:
-                exp = f.read()
+                exp = expected_signed_task(f.read().decode("utf-8").partition("\n")[2], role).encode("utf-8")
             for blank in (None, ""):
                 try:
                     cur = orch.build_task_ticket("T-PIN", "S-PIN", "C-PIN", role, rules=orch.FALLBACK_RULES,
@@ -588,13 +613,33 @@ pairs = [[flag, "V-" + key] for key, flag, _h in GUIDE]
 c_fwd = run_cli(*[a for p in pairs for a in p])
 c_rev = run_cli(*[a for p in reversed(pairs) for a in p])
 check("G7 CLI 여섯 플래그 → 여섯 줄만 늘어난다",
-      c_base.returncode == 0 and c_fwd.returncode == 0 and added_lines(c_base.stdout, c_fwd.stdout) == want_all,
+      c_base.returncode == 0 and c_fwd.returncode == 0
+      and added_lines(c_base.stdout, c_fwd.stdout, printed=True) == want_all,
       "rc=%s se=%r" % (c_fwd.returncode, c_fwd.stderr[-200:]))
 check("G7 CLI 플래그 순서를 바꿔도 stdout 바이트 동일", c_rev.returncode == 0 and c_rev.stdout == c_fwd.stdout)
+
+base_output, optional_output = c_base.stdout, c_fwd.stdout
+check("G7 CLI baseline and optional output have a final LF",
+      base_output.endswith("\n") and optional_output.endswith("\n"))
+bad_signature = re.sub(r"(?<=\[Task delegation )[0-9a-f]",
+                       lambda match: "1" if match[0] == "0" else "0", optional_output, count=1)
+optional_body = optional_output.partition("\n")[2].removesuffix("\n")
+changed_body = re.sub(r"^Task: T$", "Task: changed", optional_body, count=1, flags=re.MULTILINE)
+for label, before, after in (
+    ("baseline missing final LF", base_output.removesuffix("\n"), optional_output),
+    ("optional output missing final LF", base_output, optional_output.removesuffix("\n")),
+    ("both outputs missing final LF", base_output.removesuffix("\n"), optional_output.removesuffix("\n")),
+    ("an extra final LF on the optional output", base_output, optional_output + "\n"),
+    ("a bad signature on the optional output", base_output, bad_signature),
+    ("a changed existing body line with a valid signature", base_output, expected_signed_task(changed_body) + "\n"),
+):
+    observed = added_lines(before, after, printed=True)
+    check("G7 CLI rejects " + label, observed is None, repr(observed))
+
 for key, flag, label in GUIDE:
     one = run_cli(flag, "V-" + key)
     check("G7 CLI %s 하나 → 그 줄 하나만" % flag,
-          one.returncode == 0 and added_lines(c_base.stdout, one.stdout) == [label + "V-" + key],
+          one.returncode == 0 and added_lines(c_base.stdout, one.stdout, printed=True) == [label + "V-" + key],
           "rc=%s se=%r" % (one.returncode, one.stderr[-160:]))
     for blank in ("", "  ", "\n"):
         empty = run_cli(flag, blank)

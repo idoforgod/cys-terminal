@@ -2,6 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
+pub mod whole;
+
 pub const ENV_PACK_DIR: &str = "CYS_PACK_DIR";
 /// cys 전용 CLAUDE_CONFIG_DIR 오버라이드(주로 테스트 격리용). 미설정 시 pack_dir 형제(~/.cys/claude).
 pub const ENV_CONFIG_DIR: &str = "CYS_CONFIG_DIR";
@@ -562,6 +564,42 @@ pub const AWAKENING_HOOKS: [DesiredHook; 2] = [
     },
 ];
 
+/// ★0156-PARTHOOKS: the hooks that bring a seat the parts of its rules (R3) at every start, `/clear` and compaction; 0156-LOOKHOOK: and the
+/// one that brings the sheet of a step at its command, what did not fit into the start, and a part that is missing. A list of its own:
+/// `AWAKENING_HOOKS` is also what the app's onboarding and the FAIL tier of C28 ask for. The same rows as the preflight writes
+/// (`SELFCORR_HOOKS`, `HOOK_TIMEOUT_S`); `repair::boot_critical_derive` turns red when one of the two lists changes alone.
+pub const RULE_PART_HOOKS: [DesiredHook; 7] = [
+    DesiredHook { script: "rules-1.sh", event: "SessionStart", matcher: None, timeout: Some(40) },
+    DesiredHook { script: "rules-2.sh", event: "SessionStart", matcher: None, timeout: Some(40) },
+    DesiredHook { script: "rules-3.sh", event: "SessionStart", matcher: None, timeout: Some(40) },
+    DesiredHook { script: "rules-4.sh", event: "SessionStart", matcher: None, timeout: Some(40) },
+    DesiredHook { script: "rules-look.sh", event: "PreToolUse", matcher: None, timeout: Some(10) },
+    DesiredHook { script: "rules-look.sh", event: "UserPromptSubmit", matcher: None, timeout: Some(10) },
+    DesiredHook { script: "rules-look.sh", event: "Stop", matcher: None, timeout: Some(10) },
+];
+
+/// What `pack` registers in a login folder before a seat starts there: the awakening hooks, and each rule hook whose file the pack holds
+/// (a row without its file is an error at every start) and that no recorded repair took out (`repair::tombstones`, as the preflight).
+pub fn start_hooks(pack: &Path) -> Vec<DesiredHook> {
+    let mut parts = RULE_PART_HOOKS.to_vec();
+    parts.retain(|h| pack.join("hooks").join(h.script).is_file());
+    if !parts.is_empty() {
+        let removed = removed_by_repair(pack);
+        parts.retain(|h| !removed.contains(&hook_kind(h)));
+    }
+    AWAKENING_HOOKS.into_iter().chain(parts).collect()
+}
+
+fn hook_kind(h: &DesiredHook) -> crate::repair::tombstones::TombstoneKind {
+    crate::repair::tombstones::TombstoneKind::Hook { event: h.event.into(), script: h.script.into() }
+}
+
+/// What recorded repairs took out in the lane of `pack`; a list that cannot be read = nothing (the rule of `repair::tombstones`).
+fn removed_by_repair(pack: &Path) -> Vec<crate::repair::tombstones::TombstoneKind> {
+    let list = lane_for_install(pack).and_then(|l| crate::repair::tombstones::load(&l).ok());
+    list.unwrap_or_default().into_iter().map(|t| t.kind).collect()
+}
+
 // ═════════════════════════════════════════════════════════════════════════════
 // U-21 · 선언 timeout 축의 **롤백 스위치**
 // ═════════════════════════════════════════════════════════════════════════════
@@ -714,7 +752,7 @@ fn sh_old_forms(path: &str) -> [String; 3] {
 /// 제품이 등록하는 (이벤트, 스크립트) 전부 — preflight `_reconcile_hook_table` 의 미러(`statusLine` = 그 칸 하나).
 /// 제자리 교정([`requote_legacy_hook_commands`])은 **이 자리의 우리 등록만** 만진다. 파리티는
 /// `bin/tests/test_capgate_registration.py` 가 이 상수를 읽어 대조한다.
-pub const PRODUCT_HOOK_ROWS: [(&str, &str); 24] = [
+pub const PRODUCT_HOOK_ROWS: [(&str, &str); 31] = [
     ("SessionStart", "session-start.sh"),
     ("statusLine", "cys-statusline.sh"),
     ("PreToolUse", "cys-hook.sh"),
@@ -739,6 +777,13 @@ pub const PRODUCT_HOOK_ROWS: [(&str, &str); 24] = [
     ("PostToolUse", "grill-count.sh"),
     ("PreToolUse", "grill-arm.sh"),
     ("Stop", "grill-stop.sh"),
+    ("SessionStart", "rules-1.sh"),
+    ("SessionStart", "rules-2.sh"),
+    ("SessionStart", "rules-3.sh"),
+    ("SessionStart", "rules-4.sh"),
+    ("PreToolUse", "rules-look.sh"),
+    ("UserPromptSubmit", "rules-look.sh"),
+    ("Stop", "rules-look.sh"),
 ];
 
 /// ★0.15.3 제자리 교정(unix 전용 · 순수) — 팩 경로에 인용이 필요한 설치에서, 우리 등록 중 **`sh <팩>/hooks/<스크립트>`**
@@ -849,7 +894,7 @@ pub fn hook_command_for(pack_dir: &Path, script: &str) -> String {
 
 /// settings.json hook 객체의 `timeout` 을 수로 읽는다. 수가 아니면 `None`(= 미기록 취급).
 /// 사용자 파일에 `900.0` 같은 실수가 들어 있을 수 있어 정수·실수 둘 다 본다.
-fn hook_entry_timeout(h: &serde_json::Value) -> Option<u64> {
+pub fn hook_entry_timeout(h: &serde_json::Value) -> Option<u64> {
     let v = h.get("timeout")?;
     if let Some(n) = v.as_u64() {
         return Some(n);
@@ -1217,7 +1262,8 @@ pub fn merge_desired_hooks(
         settings_backup_from(settings_path, body)?;
     }
     let body = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
-    write_atomic(settings_path, body.as_bytes()).map_err(|e| e.to_string())?;
+    // 0156-PARTHOOKS: the file keeps who may read it (it can hold the user's keys); a rename alone would open a private one
+    write_atomic_mode(settings_path, body.as_bytes(), existing_file_mode(settings_path)).map_err(|e| e.to_string())?;
     Ok(added)
 }
 
@@ -1415,7 +1461,7 @@ pub fn merge_awakening_hooks_into_personal_profiles() -> Vec<(String, Vec<String
     }
     let mut out = vec![];
     for settings in personal_profile_settings_paths() {
-        match merge_desired_hooks(&settings, &pack, &AWAKENING_HOOKS) {
+        match merge_desired_hooks(&settings, &pack, &start_hooks(&pack)) {
             Ok(added) if added.is_empty() => {}
             Ok(added) => {
                 eprintln!(
@@ -1432,6 +1478,48 @@ pub fn merge_awakening_hooks_into_personal_profiles() -> Vec<(String, Vec<String
         }
     }
     out
+}
+
+/// ★0156-PARTHOOKS (the head's ruling of 2026-12-23): a Claude is about to start with the login folder `cfg`. A folder made after the last
+/// base install has no hook of ours: the missing rows are added here, for this one folder.
+/// They name the BASE pack, also for a department (`lane_pack`): its hooks hand over to the seat's own lane (`cys_lane_guard`).
+pub fn serve_login_folder(cfg: &Path, lane_pack: &Path) -> Result<Vec<String>, String> {
+    let base = home_default_pack_dir();
+    let off = std::env::var("CYS_NO_PERSONAL_HOOK_MERGE").ok();
+    if cfg!(test) || !serves_login_folders(off.as_deref(), &base, lane_pack) {
+        return Ok(vec![]);
+    }
+    serve_login_folder_from(cfg, &base, lane_pack)
+}
+
+/// Not when the user has switched it off, and only for the base pack and the departments beside it (never for a trial pack elsewhere).
+fn serves_login_folders(off: Option<&str>, base: &Path, lane_pack: &Path) -> bool {
+    off != Some("1") && lane_pack.parent() == base.parent() && (lane_pack == base || dept_scope_of(lane_pack).is_some())
+}
+
+/// [`serve_login_folder`] with the base pack named. A folder that is not there is not made; a settings file that cannot be read or may not
+/// be written stays as it is (`Err`; the merge writes a new file and renames it, which would replace a read-only one).
+pub fn serve_login_folder_from(cfg: &Path, base: &Path, lane_pack: &Path) -> Result<Vec<String>, String> {
+    let settings = cfg.join("settings.json");
+    let missing_start_hooks = missing_start_hooks(&settings, base, lane_pack);
+    if missing_start_hooks.is_empty() || !cfg.is_dir() {
+        return Ok(vec![]);
+    }
+    if settings.is_file() {
+        std::fs::OpenOptions::new().append(true).open(&settings).map_err(|e| format!("settings write error: {e}"))?;
+    }
+    merge_desired_hooks(&settings, base, &missing_start_hooks)
+}
+
+/// The start hooks this folder lacks, only those whose script the base pack holds. A department's own row counts, and so does its recorded repair.
+fn missing_start_hooks(settings: &Path, base: &Path, lane_pack: &Path) -> Vec<DesiredHook> {
+    let text = settings_read_bounded(settings).ok().flatten().unwrap_or_default();
+    let root = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null); // no JSON: the merge refuses it
+    let there = |pack: &Path, h: &DesiredHook| hook_registered_in(&root, h.event, &hook_command_for(pack, h.script));
+    let removed = if lane_pack == base { vec![] } else { removed_by_repair(lane_pack) };
+    let mut hooks = start_hooks(base);
+    hooks.retain(|h| base.join("hooks").join(h.script).is_file() && !there(base, h) && !there(lane_pack, h) && !removed.contains(&hook_kind(h)));
+    hooks
 }
 
 /// ★0.14.42 agy(Antigravity CLI) 상태줄 자동 연결 — 설치·팩 병합 때 한 번 조정한다(계약 전문: `crate::agy_statusline`).
@@ -1767,7 +1855,7 @@ fn setup_isolated_config_dir(install_hooks: bool) {
     //   이제 파일이 있어도 **없는 이벤트만 추가**한다 — 문자열이 byte-identical 이라 중복 0이고,
     //   사용자 항목은 병합기 계약상 불가침이다.
     let settings = cfg.join("settings.json");
-    match merge_desired_hooks(&settings, &pack_dir(), &AWAKENING_HOOKS) {
+    match merge_desired_hooks(&settings, &pack_dir(), &start_hooks(&pack_dir())) {
         Ok(added) if !added.is_empty() => eprintln!(
             "[pack] 격리 config 각성 훅 병합: {} ({})",
             settings.display(),
@@ -1777,7 +1865,7 @@ fn setup_isolated_config_dir(install_hooks: bool) {
         Err(e) => eprintln!("[pack] ⚠ 격리 config 훅 병합 건너뜀: {} — {e}", settings.display()),
     }
     // ★W3 게이트: 설치 직후 '등록 집합 ⊇ 소망 집합' 실측 검증(주장 아닌 파생 보고).
-    let missing = verify_desired_hooks_registered(&settings, &pack_dir(), &AWAKENING_HOOKS);
+    let missing = verify_desired_hooks_registered(&settings, &pack_dir(), &start_hooks(&pack_dir()));
     if !missing.is_empty() {
         eprintln!(
             "[pack] ⚠ 각성 훅 등록 미충족(등록 집합 ⊅ 소망 집합): {} — {} \
@@ -2796,9 +2884,92 @@ pub fn hooks_report_scan(
     HooksScan { rows, incomplete }
 }
 
+// ── A5795 (rule 0 · CEO A5840): what pack scripts print about a protected repair ──
+// A script never asks which system it runs on: it prints the sentence this binary hands out. The constants are the Mac
+// words, byte for byte what the scripts said before; `<rel>` = the file.
+/// `pack-guard`: hooks/pack-guard.sh, the edit of a shipped file.
+pub const GUIDE_PACK_GUARD: &str = "[pack-guard] '<rel>' 은 vendor(system) 파일 — 이 수정은 보존됩니다(kept-drift). 다음 벤더 업데이트 때 자동 병합되며, 충돌하면 내 수정본이 살아 있고 vendor 본은 <rel>.new 로 보관돼 워커가 합칩니다(기동 필수 파일은 vendor 본이 먼저 서고 내 수정본은 보관돼 워커가 승인 절차로 다시 입힙니다). 보안 잠금 파일(trusted-keys.json)은 예외 — 즉시 vendor 본으로 치유(<rel>.user 백업). 영속 경로: ① 자작 기능은 새 파일로(비임베드=업데이트 불가침) ② 스킬 커스텀은 ~/.cys/local/skills(shadowing, cys pack-merge --to-local) ③ 「스스로 해결」 수리는 워커가 한다 — 고치기 전에 cys repair begin 으로 시작하고(고친 뒤에 부른 begin 은 고친 내용을 원본으로 보관한다) 기동 필수·보호장치 관련 파일은 begin 이 알려 주는 작업 사본에서 고쳐 cys repair submit 으로 최종 승인을 받는다(수리 장부 = 업데이트 뒤 다시 입히기·되돌리기의 근거). (WARN — 차단 아님)";
+/// `gate-worker`: hooks/role-capability-gate.sh, a worker that writes a boot-critical file (inside the answer of `cys repair boot-critical --path … --json`).
+pub const GUIDE_GATE_WORKER: &str = " 살아 있는 기동 필수 파일은 직접 고치지 않는다: `cys repair begin --files <rel> --trigger <계기>`(계기는 `owner-order` · `grant` · `update` 중 하나 — 주인의 지시 · 자동 수리 권한 · 업데이트 충돌 중 해당하는 것)로 수리를 열고, begin 이 알려 주는 작업 사본을 고친 뒤 예행 · 리뷰어1 검증 · 리뷰어2 감사 서명을 받아 `cys repair submit <R-번호>` 로 제출하라. 주인의 수정 최종 승인 뒤 데몬이 적용한다.";
+/// `reapply-unrecorded`: bin/javis_preflight.py C62, a parked copy without a record.
+pub const GUIDE_REAPPLY_UNRECORDED: &str = "다시 입히기 = 워커가 승인 절차로 `cys repair begin --files <파일> --trigger update`";
+/// `reapply-vendor-first`: bin/javis_preflight.py C62, the vendor-first files.
+pub const GUIDE_REAPPLY_VENDOR_FIRST: &str = "다시 입히기 = 워커가 승인 절차로: 수리로 고친 파일이면 `cys repair reapply <수리번호>`, 직접 고친 파일이면 `cys repair begin --files <파일> --trigger update`";
+/// `wake-parked`: bin/javis_preflight.py, the head's task for parked edits.
+pub const GUIDE_WAKE_PARKED: &str = "vendor-first 는 승인 절차로 다시 입히기(수리로 고친 파일이면 cys repair reapply <수리번호>, 직접 고친 파일이면 cys repair begin --files <파일> --trigger update · 주인 승인)";
+/// `wake-legacy`: bin/javis_preflight.py, the head's task for older parked edits.
+pub const GUIDE_WAKE_LEGACY: &str = "기동 필수는 승인 절차";
+/// `merge-ticket`: bin/javis_orchestra.py, step 3 of a merge ticket.
+pub const GUIDE_MERGE_TICKET: &str = "리뷰어1·리뷰어2 서명 뒤: cys repair submit <새 수리 번호>  (주인의 최종 승인은 이 부서의 승인 탭)";
+
+/// The keys of [`script_guide`] (`cys pack-ownership <rel> --guide <key>`).
+pub const SCRIPT_GUIDE_KEYS: [&str; 7] = ["pack-guard", "gate-worker", "reapply-unrecorded", "reapply-vendor-first", "wake-parked", "wake-legacy", "merge-ticket"];
+
+/// The sentence a pack script prints for `key`, in the form of the host (`windows`); None = no such key.
+pub fn script_guide(key: &str, rel: &str, windows: bool) -> Option<String> {
+    // Windows: the three facts and the way back that exists, no approval and no `submit`
+    if windows {
+        use crate::repair::platform::{windows_repair_truth, WINDOWS_REPAIR_TRUTH_KO};
+        return Some(match key {
+            "pack-guard" => {
+                // the hooks guidance that follows says the facts itself
+                let hook = rel.starts_with("hooks/");
+                let truth = if hook { String::new() } else { format!("{} ", windows_repair_truth(Some(rel))) };
+                let text = format!("[pack-guard] '{rel}' 은 vendor(system) 파일 — 이 수정은 보존됩니다(kept-drift). 다음 벤더 업데이트 때 자동 병합되며, 충돌하면 내 수정본이 살아 있고 vendor 본은 {rel}.new 로 보관돼 워커가 합칩니다(기동 필수 파일은 vendor 본이 먼저 서고 내 수정본은 보관돼 워커가 다시 입히기를 수리로 준비합니다). 보안 잠금 파일(trusted-keys.json)은 예외 — 즉시 vendor 본으로 치유({rel}.user 백업). 영속 경로: ① 자작 기능은 새 파일로(비임베드=업데이트 불가침) ② 스킬 커스텀은 ~/.cys/local/skills(shadowing, cys pack-merge --to-local) ③ 「스스로 해결」 수리는 워커가 한다 — 고치기 전에 cys repair begin 으로 시작하고(고친 뒤에 부른 begin 은 고친 내용을 원본으로 보관한다) 기동 필수·보호장치 관련 파일은 begin 이 알려 주는 작업 사본에서 고쳐 리뷰어 서명까지 받는다(수리 장부 = 업데이트 뒤 다시 입히기·되돌리기의 근거). {truth}(WARN — 차단 아님)");
+                if hook {
+                    format!("{text} {}", hooks_local_guidance(true).replace("<rel>", rel))
+                } else {
+                    text
+                }
+            }
+            "gate-worker" => format!(
+                " 살아 있는 기동 필수 파일은 직접 고치지 않는다: `cys repair begin --files {rel} --trigger <계기>`(계기는 `owner-order` · `grant` · `update` 중 하나 — 주인의 지시 · 자동 수리 권한 · 업데이트 충돌 중 해당하는 것)로 수리를 열고, begin 이 알려 주는 작업 사본을 고친 뒤 예행 · 리뷰어1 검증 · 리뷰어2 감사 서명까지 받는다. {}",
+                windows_repair_truth(Some(rel))
+            ),
+            "reapply-unrecorded" => format!("다시 입히기 준비 = 워커가 `cys repair begin --files <파일> --trigger update`(예행·검사까지 — {WINDOWS_REPAIR_TRUTH_KO})"),
+            "reapply-vendor-first" => format!(
+                "다시 입히기 준비 = 워커가: 수리로 고친 파일이면 `cys repair reapply <수리번호>`, 직접 고친 파일이면 `cys repair begin --files <파일> --trigger update`(예행·검사까지 — {WINDOWS_REPAIR_TRUTH_KO})"
+            ),
+            "wake-parked" => format!(
+                "vendor-first 는 다시 입히기를 수리로 준비(수리로 고친 파일이면 cys repair reapply <수리번호>, 직접 고친 파일이면 cys repair begin --files <파일> --trigger update · 예행·검사까지 — {WINDOWS_REPAIR_TRUTH_KO})"
+            ),
+            "wake-legacy" => format!("기동 필수는 수리로 준비({WINDOWS_REPAIR_TRUTH_KO})"),
+            "merge-ticket" => format!("리뷰어1·리뷰어2 서명까지 받는다. {WINDOWS_REPAIR_TRUTH_KO}"),
+            _ => return None,
+        });
+    }
+    let mac = match key {
+        "pack-guard" => GUIDE_PACK_GUARD,
+        "gate-worker" => GUIDE_GATE_WORKER,
+        "reapply-unrecorded" => GUIDE_REAPPLY_UNRECORDED,
+        "reapply-vendor-first" => GUIDE_REAPPLY_VENDOR_FIRST,
+        "wake-parked" => GUIDE_WAKE_PARKED,
+        "wake-legacy" => GUIDE_WAKE_LEGACY,
+        "merge-ticket" => GUIDE_MERGE_TICKET,
+        _ => return None,
+    };
+    let mut text = mac.replace("<rel>", rel);
+    if key == "pack-guard" && rel.starts_with("hooks/") {
+        text = format!("{text} {}", HOOKS_LOCAL_GUIDANCE.replace("<rel>", rel));
+    }
+    Some(text)
+}
+
 /// ★F10 C3 — 안내 문장의 **단일 출처**. 이 상수를 `cys doctor` 의 `hooks/` drift 행 아래와 `cys pack-ownership <hooks/…>` 가 찍는다.
 /// `pack-guard.sh` 의 메시지는 같은 낱말을 쓴다(`<rel>` 만 경로로 치환). 0.15.0 M2: 밖으로 보내는 제안 경로 대신 수리 장부(`cys repair`)를 가리킨다.
 pub const HOOKS_LOCAL_GUIDANCE: &str = "hooks/ 아래 vendor 파일의 수정은 제자리에 보존됩니다. 「스스로 해결」 수리라면 워커가 고치기 전에 cys repair begin --files <rel> --trigger <계기>(owner-order · grant · update 중 하나) 로 시작해 원본을 보관한 뒤 고치고 cys repair record 로 수리 장부에 남깁니다(장부가 업데이트 뒤 다시 입히기·되돌리기·감사의 근거) — 기동 필수·보호장치 관련 훅은 살아 있는 파일이 아니라 begin 이 알려 주는 작업 사본 repairs/R-<n>/staging/ 에서 고치고, 리뷰어1의 검증과 리뷰어2의 감사 서명을 받은 뒤 cys repair submit 으로 수정 최종 승인을 받습니다. 따로 두고 싶은 자기 훅은 ~/.cys/local/hooks/<이벤트>.d/ 에 둡니다(업데이트·치유 불가침).";
+
+/// A5795: [`HOOKS_LOCAL_GUIDANCE`] per OS form (`windows` = what a Windows user can do today).
+pub fn hooks_local_guidance(windows: bool) -> &'static str {
+    if !windows {
+        return HOOKS_LOCAL_GUIDANCE;
+    }
+    concat!(
+        "hooks/ 아래 vendor 파일의 수정은 제자리에 보존됩니다. 「스스로 해결」 수리라면 워커가 고치기 전에 cys repair begin --files <rel> --trigger <계기>(owner-order · grant · update 중 하나) 로 시작해 원본을 보관한 뒤 고치고 cys repair record 로 수리 장부에 남깁니다(장부가 업데이트 뒤 다시 입히기·되돌리기·감사의 근거) — 기동 필수·보호장치 관련 훅은 살아 있는 파일이 아니라 begin 이 알려 주는 작업 사본 repairs/R-<n>/staging/ 에서 고치고, 리뷰어1의 검증과 리뷰어2의 감사 서명까지 받습니다. ",
+        crate::windows_repair_truth_ko!(),
+        " · 따로 두고 싶은 자기 훅은 ~/.cys/local/hooks/<이벤트>.d/ 에 둡니다(업데이트·치유 불가침)."
+    )
+}
 
 /// ★B2(§2 축B 소유권 매니페스트): 팩 파일의 system|user 소유권 축. **기본값=system**(임베드 진실 —
 /// 벤더 전진 시 갱신·병합, 벤더 미전진 드리프트는 kept-drift 제자리 보존 · v2 §3 L0-L4),
@@ -3126,6 +3297,9 @@ pub struct UpdateFacts {
     pub tombstoned: Option<String>,
     /// 이미 `user-kept` 로 보관 중이고 `<rel>.new` 가 지금 vendor 본과 같음 — 다시 합치지 않는다(가).
     pub parked_same_vendor: bool,
+    /// UPDATE4-1: the repair in force whose exact bytes are on disk — its committed / applied / merged result (by sha256), or the
+    /// file an earlier update joined with it (`merged` entry naming it, `joined_sha` = the disk). None = BO1 as before.
+    pub repaired: Option<String>,
 }
 
 /// 본부 지침 상대경로 — 바 가드 4 의 대상(`cys.rs` `MASTER_DIRECTIVE_REL` 과 같은 값).
@@ -3157,11 +3331,14 @@ pub fn ceo_pre_ceo_present_in(dir: &Path) -> bool {
 /// 조립 구분선 — `scripts/gen_ceo_template.py` 의 `SEPARATOR` 와 같은 바이트(`test_ceo_composition.py` 가 고정한다).
 pub const CEO_SEPARATOR: &str = "\n---\n\n# [본문 — 표준 MASTER 운영 계약 전문]\n\n";
 
+/// The one place that looks for the mark in a text, also as an editor on Windows saves it: the CEO's part before it and the master text
+/// behind it, each as it stands there.
+pub fn split_ceo(text: &str) -> Option<(&str, &str)> {
+    text.split_once(CEO_SEPARATOR).or_else(|| text.split_once(&CEO_SEPARATOR.replace('\n', "\r\n")))
+}
 /// 지침에 조립 구분선이 있는가 — LF 철자 또는 같은 바이트의 CRLF 철자.
 fn has_ceo_separator(b: &[u8]) -> bool {
-    let crlf = CEO_SEPARATOR.replace('\n', "\r\n");
-    let has = |needle: &[u8]| b.windows(needle.len()).any(|w| w == needle);
-    has(CEO_SEPARATOR.as_bytes()) || has(crlf.as_bytes())
+    split_ceo(&String::from_utf8_lossy(b)).is_some()
 }
 
 /// 바 가드 2 — `.merge-audit.jsonl` 에서 사용자가 일부러 옛 버전을 유지한 기록이 있는 파일 집합.
@@ -3253,6 +3430,20 @@ pub fn released_bytes(_dir: &Path, rel: &str, bytes: &[u8], sources: &UpdateSour
 
 /// ★T2f: 등재 파일에 출시본이 아닌 바이트를 넣으려는 팩 쓰기 동사의 거부 문장(동사마다 같은 문장 — 수리 흐름 안내).
 pub fn listed_file_refusal(rel: &str, verb: &str) -> String {
+    listed_file_refusal_on(rel, verb, crate::repair::platform::on_windows())
+}
+
+/// A5795: [`listed_file_refusal`] per OS form (`windows` = what a Windows user can do today).
+pub fn listed_file_refusal_on(rel: &str, verb: &str, windows: bool) -> String {
+    if windows {
+        return format!(
+            "⛔ 거부: '{rel}' 은 기동 필수·보호 목록에 있는 파일입니다 — `{verb}` 는 이 파일에 출시본이 아닌 바이트를 넣지 \
+             않습니다(아무것도 쓰지 않았습니다). 이 파일의 변경은 수리로 준비합니다: 워커가 `cys repair begin --files {rel} \
+             --trigger …` → 예행·검사까지(업데이트가 보관한 내 사본 {rel}.user 을 다시 입히려면: {}). {}",
+            parked_copy_routes(rel),
+            crate::repair::platform::windows_repair_truth(Some(rel))
+        );
+    }
     format!(
         "⛔ 거부: '{rel}' 은 기동 필수·보호 목록에 있는 파일입니다 — `{verb}` 는 이 파일에 출시본이 아닌 바이트를 넣지 \
          않습니다(아무것도 쓰지 않았습니다). 이 파일을 바꾸는 길은 수리 흐름뿐입니다: 워커가 `cys repair begin --files {rel} \
@@ -3277,6 +3468,21 @@ pub fn parked_copy_routes(rel: &str) -> String {
 /// 출시 후보) 둘을 함께 말하는 한 문장이다. 두 길만 알린다: 수리 흐름(이 사본을 후보로 · 검사·서명·주인 승인), 다음
 /// 프로그램 업데이트. `cys pack-heal` 은 알리지 않는다(이 바이너리의 더 오래된 사본을 쓰기 때문이다).
 pub fn unknown_release_refusal(rel: &str, what: &str) -> String {
+    unknown_release_refusal_on(rel, what, crate::repair::platform::on_windows())
+}
+
+/// A5795: [`unknown_release_refusal`] per OS form. The Windows form does not name `cys pack-heal` either (same reason).
+pub fn unknown_release_refusal_on(rel: &str, what: &str, windows: bool) -> String {
+    if windows {
+        return format!(
+            "⛔ 거부: '{rel}' 은 기동 필수·보호 목록에 있는 파일이고, 이 바이너리는 {what} 의 바이트를 출시본으로 알지 \
+             못합니다(이 바이너리의 내장본·과거 출시 해시 표에 없음 — 변조된 바이트일 수도, 이 바이너리보다 새 서명 팩의 \
+             바이트일 수도 있습니다) — 아무것도 쓰지 않았습니다. 이 바이트를 살리는 길은 다음 프로그램 업데이트입니다(그 \
+             내장본·과거 출시 표가 이 바이트를 안다). 이 사본을 후보로 수리를 준비할 수도 있습니다(워커가 `cys repair begin \
+             --files {rel} --trigger …` → 예행·검사·서명까지). {}",
+            crate::repair::platform::WINDOWS_REPAIR_TRUTH_FACTS_KO
+        );
+    }
     format!(
         "⛔ 거부: '{rel}' 은 기동 필수·보호 목록에 있는 파일이고, 이 바이너리는 {what} 의 바이트를 출시본으로 알지 \
          못합니다(이 바이너리의 내장본·과거 출시 해시 표에 없음 — 변조된 바이트일 수도, 이 바이너리보다 새 서명 팩의 \
@@ -3303,6 +3509,12 @@ pub struct UpdateSources {
     prev_vendor: RelHashes,
     /// 업데이트 전 스냅샷 루트(`~/.cys/local/update-snapshots`). None = 스냅샷을 만들지 않는다.
     pub snapshot_root: Option<PathBuf>,
+    /// UPDATE4-1: rel -> every (repair in force in this lane, sha256 of bytes it left in that file): its committed result, its
+    /// applied and merged results in this lane. Only these exact bytes are joined with a new version.
+    repaired: std::collections::BTreeMap<String, Vec<(String, String)>>,
+    /// A6682: why the version number could not be written, left here by the run that used these sources. A caller of the library
+    /// gets a loud warning for that, as before; what a user starts asks [`UpdateSources::numbered`].
+    unnumbered: std::sync::OnceLock<String>,
 }
 
 impl std::fmt::Debug for UpdateSources {
@@ -3356,7 +3568,36 @@ impl UpdateSources {
                     .collect()
             }),
             snapshot_root: None,
+            repaired: std::collections::BTreeMap::new(),
+            unnumbered: std::sync::OnceLock::new(),
         }
+    }
+
+    /// A6682: for what a user starts (init-pack, the start of the daemon, the way back to free): without its version number the
+    /// run is no success, the next start does the update again.
+    fn numbered(&self, done: (usize, usize)) -> Result<(usize, usize), String> {
+        match self.unnumbered.get() {
+            Some(why) => Err(why.clone()),
+            None => Ok(done),
+        }
+    }
+
+    /// UPDATE4-1: an owner-approved repair in force left these bytes (their hash) in this file.
+    pub fn with_repaired(mut self, rel: &str, repair: &str, sha256: &str) -> Self {
+        self.repaired
+            .entry(rel.to_string())
+            .or_default()
+            .push((repair.to_string(), sha256.to_string()));
+        self
+    }
+
+    /// UPDATE4-1: the repair in force whose exact bytes (`disk_hash`) are in this file, if any.
+    pub fn repaired_for(&self, rel: &str, disk_hash: &str) -> Option<&str> {
+        self.repaired
+            .get(rel)?
+            .iter()
+            .find(|(_, sha)| sha.eq_ignore_ascii_case(disk_hash))
+            .map(|(repair, _)| repair.as_str())
     }
 
     /// 라이브 팩용 — 레인을 해소해 그 레인의 묘비만 읽고(`repair::tombstones::load`, 실패·부재 = 빈
@@ -3381,6 +3622,18 @@ impl UpdateSources {
                     lane.0,
                     e.code()
                 ),
+            }
+            // ★UPDATE4-1: the bytes the repairs in force left in this lane's files — a start file holding one of them is joined with the
+            //   new version, not laid aside. A record that cannot be read is named; the others still count.
+            let (bytes, unread) =
+                crate::repair::ledger::in_force_bytes_in(&crate::repair::paths::repairs_root(), &lane);
+            for (rel, repair, sha) in bytes {
+                s = s.with_repaired(&rel, &repair, &sha);
+            }
+            for u in unread {
+                eprintln!(
+                    "[init-pack] ⚠ 수리 기록 하나를 읽지 못했습니다({u}) — 그 수리가 고친 기동 필수 파일은 이번 업데이트에서 새 버전과 합치지 않습니다(다른 수리는 그대로)"
+                );
             }
             // 경로 = `repair::paths::update_snapshot_dir` 와 같은 배치(`local/update-snapshots/<lane>/<from>-<ts>`).
             // 테스트 빌드는 `CYS_LOCAL_DIR` 을 명시한 시험만 스냅샷을 만든다(공용 임시 디렉터리의 `local/` 오염 방지).
@@ -3553,6 +3806,16 @@ impl<'s> UpdateContext<'s> {
         }
         let dh = content_hash(d);
         f.prev_vendor_match = self.sources.prev_vendor_for(rel).contains(&dh);
+        if f.boot_critical {
+            f.repaired = self.sources.repaired_for(rel, &dh).map(str::to_string).or_else(|| {
+                // the file an earlier update joined with the repair: the repair's file again (the next update joins anew)
+                let e = pending.get(rel)?;
+                let s = |k: &str| e.get(k).and_then(|v| v.as_str());
+                (s("kind") == Some("merged") && s("joined_sha") == Some(dh.as_str()))
+                    .then(|| s("repair").map(str::to_string))
+                    .flatten()
+            });
+        }
         match ownership_scoped(rel, self.scope) {
             Ownership::User => {
                 f.audit_keep = self
@@ -3743,6 +4006,13 @@ pub fn decide_file_action_with(
             // 병합 결과를 **쓰지 않는다** — 고친 기동 필수 파일을 vendor 가 전진시키면 언제나 vendor 우선(출시본이 살아
             // 있고 고친 사본은 시각별 보관 · vendor-first 기록). 다시 입히기는 `cys repair reapply` — 워커가 합치고 예행·
             // 검사·서명·주인 승인을 거친다(D:911, D:913). 일반 파일은 위 UserWins 의 설치 시 병합을 그대로 쓴다.
+            // ★UPDATE4-1 (CEO A6172; head 712, the one exception to BO1): when the disk holds the EXACT bytes of a repair in force
+            //   (`facts.repaired`), the verdict is still vendor-first — the released file goes live first, so Javis can start at every
+            //   moment. The installer then joins (base, the repair's bytes, the new version) and puts the joined file live ONLY if the
+            //   join is clean, passes the json gate and the damage heuristic, and the file's own check row (`rehearsal::run_check`)
+            //   passes with the joined file on a scratch copy of the pack. A red, a timeout or a file no rehearsal can check keeps the
+            //   released file live (the repair's copy in `.user`, the entry names the repair, one line with `cys repair reapply`).
+            //   Anything else changed by hand stays exactly as BO1 says. (`install_into_with`, `join_repaired_start_files`.)
             let reason = if manifest_hash.is_some() && verified_base.is_some() {
                 "vendor-advanced"
             } else {
@@ -4739,6 +5009,14 @@ fn plan_install_core(
     let pending_now = load_merge_pending(dir);
     let ctx = UpdateContext::new(dir, scope, sources, manifest_corrupt);
     for (rel, content) in items.iter().copied() {
+        if crate::living_rules::preserve(dir, scope, rel) {
+            if read_start_meta(&dir.join(rel)).text().as_deref() == Some(content) {
+                plan.unchanged += 1;
+            } else {
+                plan.keep_user.push(rel.to_owned());
+            }
+            continue;
+        }
         let path = dir.join(rel);
         let exists = path.exists();
         let disk = if exists { read_start_live(&path).text() } else { None };
@@ -4894,7 +5172,313 @@ pub fn pack_current_in(dir: &Path, binary_version: &str) -> bool {
 /// ★게이트는 반드시 **부트 호출부**에 두고 install() 내부에 넣지 마라 — 내부에 넣으면 수동
 /// `cys init-pack`·pack-update·pack-downgrade(치유의 정식 경로)까지 게이트되어 치유가 불구가 된다.
 pub fn pack_current_for(binary_version: &str) -> bool {
-    pack_current_in(&pack_dir(), binary_version)
+    let dir = pack_dir();
+    pack_current_in(&dir, binary_version) && !whole::lacks_a_rule(&dir)
+}
+
+/// A5660 guard (A5659: a debug cysd started with its own state dir and socket but no pack variable fell back to the home
+/// default pack and rewrote 41 files of the pack the running 0.15.5 base daemon was using). The one check of the cysd BOOT
+/// auto-install: `cys init-pack` and `cys pack-update` are commands a person types and do not pass here. Returns why the
+/// boot must not install, or None when it may. Both halves of A5659:
+/// (b) a debug build never auto-installs into the home default pack unless CYS_PACK_DIR names a pack explicitly;
+/// (a) the target pack is owned by a running daemon of another version. Its owners are the daemon at the default socket
+///     when the target is the home default pack (the base lane sets neither variable) and every lane of the registry whose
+///     pack_dir is the target. Each owner socket other than this daemon's own (the startup lock is per socket path) is
+///     asked `system.identify`: an answer with another version is a running owner of another version; a connection that is
+///     accepted but gives no version within the timeout is a running owner of unknown version (refused too). A socket no
+///     one accepts on has no running owner. The registry is read with the bounded start-path reader.
+#[allow(clippy::too_many_arguments)]
+pub fn boot_install_refusal_in(
+    target: &Path,
+    cys_pack_dir_set: bool,
+    debug_build: bool,
+    home_default: &Path,
+    default_socket: &Path,
+    registry: &Path,
+    own_socket: &Path,
+    binary_version: &str,
+) -> Option<String> {
+    fn same(a: &Path, b: &Path) -> bool {
+        a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
+    }
+    let at_home = same(target, home_default);
+    if debug_build && at_home && !cys_pack_dir_set {
+        return Some(format!(
+            "a debug build does not auto-install into the home default pack {} unless CYS_PACK_DIR names a pack",
+            target.display()
+        ));
+    }
+    let mut owners: Vec<PathBuf> = Vec::new();
+    if at_home {
+        owners.push(default_socket.to_path_buf());
+    }
+    // The registry as lane::registry_sockets reads it (BOM stripped, 64 lanes at most); unreadable = no lane owners known.
+    let lanes: Vec<(String, String)> = read_start_live(registry)
+        .text()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(crate::strip_utf8_bom(&text)).ok())
+        .and_then(|v| {
+            Some(
+                v.get("depts")?
+                    .as_object()?
+                    .values()
+                    .take(64)
+                    .filter_map(|d| Some((d.get("pack_dir")?.as_str()?.to_owned(), d.get("socket")?.as_str()?.to_owned())))
+                    .collect(),
+            )
+        })
+        .unwrap_or_default();
+    for (pack, sock) in lanes {
+        if !pack.trim().is_empty() && !sock.trim().is_empty() && same(Path::new(&pack), target) {
+            owners.push(PathBuf::from(sock));
+        }
+    }
+    for sock in owners.iter().filter(|s| !same(s.as_path(), own_socket)) {
+        match running_daemon_version(sock) {
+            None => {}
+            Some(Ok(v)) if v == binary_version => {}
+            Some(Ok(v)) => {
+                return Some(format!(
+                    "pack {} is in use by a running daemon v{v} at {} (this cysd is v{binary_version})",
+                    target.display(),
+                    sock.display()
+                ))
+            }
+            Some(Err(why)) => {
+                return Some(format!(
+                    "pack {} has a running daemon at {} that gave no version ({why})",
+                    target.display(),
+                    sock.display()
+                ))
+            }
+        }
+    }
+    None
+}
+
+/// A5660: the version the daemon at `socket` reports (`system.identify`, one JSON line), for the boot install guard.
+/// None = no one accepts a connection there (no running daemon). Some(Err) = a connection was accepted but no version came
+/// back within 1 s. unix: socket read/write timeouts. windows: WaitNamedPipeW(1 s) first (ERROR_FILE_NOT_FOUND at once when no
+/// server has the name), then the request and the reply on a reader thread that the probe waits on for 1 s; on a timeout
+/// that thread stays blocked until the other daemon answers or closes the pipe (the boot does not wait for it).
+fn running_daemon_version(socket: &Path) -> Option<Result<String, String>> {
+    const REQUEST: &[u8] = b"{\"id\":1,\"method\":\"system.identify\",\"params\":{}}\n";
+    const LIMIT: std::time::Duration = std::time::Duration::from_millis(1000);
+    const REPLY_CAP: u64 = 1024 * 1024;
+    let version_of = |line: &str| -> Result<String, String> {
+        let v: serde_json::Value = serde_json::from_str(line.trim()).unwrap_or_default();
+        v["result"]["version"].as_str().map(str::to_owned).ok_or_else(|| "reply without a version".to_owned())
+    };
+    #[cfg(unix)]
+    {
+        use std::io::{BufRead, Read, Write};
+        let mut stream = std::os::unix::net::UnixStream::connect(socket).ok()?;
+        let _ = stream.set_read_timeout(Some(LIMIT));
+        let _ = stream.set_write_timeout(Some(LIMIT));
+        if let Err(e) = stream.write_all(REQUEST) {
+            return Some(Err(format!("request not sent: {e}")));
+        }
+        let mut line = String::new();
+        if let Err(e) = std::io::BufReader::new((&stream).take(REPLY_CAP)).read_line(&mut line) {
+            return Some(Err(format!("no reply within 1 s: {e}")));
+        }
+        Some(version_of(&line))
+    }
+    #[cfg(windows)]
+    {
+        use std::io::{BufRead, Read, Write};
+        use std::os::windows::ffi::OsStrExt;
+        let wide: Vec<u16> = socket.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        // SAFETY: `wide` is a NUL-terminated UTF-16 string that outlives the call.
+        let free = unsafe { windows_sys::Win32::System::Pipes::WaitNamedPipeW(wide.as_ptr(), LIMIT.as_millis() as u32) } != 0;
+        if !free {
+            let e = std::io::Error::last_os_error();
+            if e.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND as i32) {
+                return None;
+            }
+            return Some(Err(format!("no free pipe instance within 1 s: {e}")));
+        }
+        let pipe = match std::fs::OpenOptions::new().read(true).write(true).open(socket) {
+            Ok(p) => p,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(e) => return Some(Err(format!("pipe not opened: {e}"))),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let reply = (&pipe).write_all(REQUEST).and_then(|_| {
+                let mut line = String::new();
+                std::io::BufReader::new((&pipe).take(REPLY_CAP)).read_line(&mut line).map(|_| line)
+            });
+            let _ = tx.send(reply);
+        });
+        match rx.recv_timeout(LIMIT) {
+            Ok(Ok(line)) => Some(version_of(&line)),
+            Ok(Err(e)) => Some(Err(format!("no reply: {e}"))),
+            Err(_) => Some(Err("no reply within 1 s".to_owned())),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (socket, REQUEST, LIMIT, REPLY_CAP, version_of);
+        Some(Err("no daemon probe on this platform".to_owned()))
+    }
+}
+
+/// The cysd boot call site's form of [`boot_install_refusal_in`]: the real target (`pack_dir()`), this build's profile,
+/// the registry, and the one log line on a refusal. false = skip the install; the daemon boots on.
+pub fn boot_install_permitted(binary_version: &str, own_socket: &Path) -> bool {
+    let refusal = boot_install_refusal_in(
+        &pack_dir(),
+        std::env::var(ENV_PACK_DIR).is_ok_and(|v| !v.is_empty()),
+        cfg!(debug_assertions),
+        &home_default_pack_dir(),
+        &crate::default_socket_path(),
+        &crate::lane::registry_path(),
+        own_socket,
+        binary_version,
+    );
+    if let Some(why) = &refusal {
+        eprintln!("[cysd] pack auto-install refused (A5660): {why}; the daemon boots on without it");
+    }
+    refusal.is_none()
+}
+
+/// RED-A5660 (head 712 ruling on the guard scope; cause file A5659-CAUSE.md): the boot auto-install guard, both halves.
+/// Each test builds its own folder (pid + clock in the name); a fake daemon answers one `system.identify` line.
+#[cfg(test)]
+mod a5660_boot_install_guard_tests {
+    use super::*;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let d = std::env::temp_dir().join(format!("cys-a5660-{tag}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// A daemon at `sock` that accepts one connection within 60 s, reads the request line and then answers `reply` as one
+    /// line, or (None) holds the connection 2.5 s without a word. Nobody connecting is no hang: the thread ends at 60 s.
+    #[cfg(unix)]
+    fn fake_daemon(sock: &Path, reply: Option<&'static str>) -> std::thread::JoinHandle<bool> {
+        use std::io::{BufRead, Write};
+        let listener = std::os::unix::net::UnixListener::bind(sock).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        std::thread::spawn(move || {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            let stream = loop { // wallclock: guard the install asks at once; the 60 s only end a wait for one that never asks
+                match listener.accept() {
+                    Ok((s, _)) => break s,
+                    Err(_) if std::time::Instant::now() < end => std::thread::sleep(std::time::Duration::from_millis(10)),
+                    Err(_) => return false,
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            let mut line = String::new();
+            let _ = std::io::BufReader::new(&stream).read_line(&mut line);
+            assert!(line.contains("\"system.identify\""), "the guard asks system.identify: {line:?}");
+            match reply {
+                Some(r) => {
+                    let _ = (&stream).write_all(format!("{r}\n").as_bytes());
+                }
+                None => std::thread::sleep(std::time::Duration::from_millis(2500)),
+            }
+            true
+        })
+    }
+
+    // Only the unix fake-daemon tests use these; on Windows they would be unused (MSVC warnings, A5660 run2).
+    #[cfg(unix)]
+    const OLD: &str = r#"{"id":1,"ok":true,"result":{"version":"0.15.5","daemon_pid":1}}"#;
+    #[cfg(unix)]
+    const SAME: &str = r#"{"id":1,"ok":true,"result":{"version":"0.15.6","daemon_pid":1}}"#;
+
+    /// (b): a debug build never auto-installs into the home default pack unless CYS_PACK_DIR names a pack.
+    #[test]
+    fn a5660_debug_build_skips_home_default_pack_unless_cys_pack_dir_names_it() {
+        let d = scratch("b");
+        let home = d.join("home-pack");
+        std::fs::create_dir_all(&home).unwrap();
+        let (nobody, reg, own) = (d.join("nobody.sock"), d.join("no-registry.json"), d.join("own.sock"));
+        let refusal = boot_install_refusal_in(&home, false, true, &home, &nobody, &reg, &own, "0.15.6");
+        assert!(refusal.as_deref().is_some_and(|w| w.contains("debug build") && w.contains("CYS_PACK_DIR")), "{refusal:?}");
+        // The home default pack reached by another spelling of the same folder is the same pack.
+        let refusal = boot_install_refusal_in(&home.join("."), false, true, &home, &nobody, &reg, &own, "0.15.6");
+        assert!(refusal.is_some(), "the same folder by another spelling");
+        // CYS_PACK_DIR naming a pack is the owner's own choice: (b) lets it through (the target is that pack).
+        assert_eq!(boot_install_refusal_in(&home, true, true, &home, &nobody, &reg, &own, "0.15.6"), None);
+        let lane = d.join("lane-pack");
+        std::fs::create_dir_all(&lane).unwrap();
+        assert_eq!(boot_install_refusal_in(&lane, true, true, &home, &nobody, &reg, &own, "0.15.6"), None);
+        // A release build is not (b)'s matter: with no running owner it installs as before.
+        assert_eq!(boot_install_refusal_in(&home, false, false, &home, &nobody, &reg, &own, "0.15.6"), None);
+    }
+
+    /// (a), home default pack: owned by the daemon at the default socket. Another version -> refused (also when CYS_PACK_DIR
+    /// names it); the same version -> installs; no one accepting -> installs; accepted but silent -> refused; this daemon's
+    /// own socket is never asked.
+    #[cfg(unix)]
+    #[test]
+    fn a5660_refuses_home_pack_owned_by_a_running_daemon_of_another_version() {
+        let d = scratch("a");
+        let home = d.join("home-pack");
+        std::fs::create_dir_all(&home).unwrap();
+        let (reg, own) = (d.join("no-registry.json"), d.join("own.sock"));
+
+        let old = d.join("old.sock");
+        let t = fake_daemon(&old, Some(OLD));
+        let refusal = boot_install_refusal_in(&home, false, false, &home, &old, &reg, &own, "0.15.6");
+        let asked = t.join().unwrap();
+        assert!(refusal.as_deref().is_some_and(|w| w.contains("0.15.5") && w.contains("old.sock")), "{refusal:?}");
+        assert!(asked, "the owner was asked");
+
+        let old2 = d.join("old2.sock");
+        let t = fake_daemon(&old2, Some(OLD));
+        let refusal = boot_install_refusal_in(&home, true, true, &home, &old2, &reg, &own, "0.15.6");
+        t.join().unwrap();
+        assert!(refusal.as_deref().is_some_and(|w| w.contains("0.15.5")), "CYS_PACK_DIR does not lift (a): {refusal:?}");
+
+        let same = d.join("same.sock");
+        let t = fake_daemon(&same, Some(SAME));
+        assert_eq!(boot_install_refusal_in(&home, false, false, &home, &same, &reg, &own, "0.15.6"), None);
+        t.join().unwrap();
+
+        assert_eq!(boot_install_refusal_in(&home, false, false, &home, &d.join("nobody.sock"), &reg, &own, "0.15.6"), None);
+
+        let silent = d.join("silent.sock");
+        let t = fake_daemon(&silent, None);
+        let refusal = boot_install_refusal_in(&home, false, false, &home, &silent, &reg, &own, "0.15.6");
+        t.join().unwrap();
+        assert!(refusal.as_deref().is_some_and(|w| w.contains("gave no version") && w.contains("silent.sock")), "{refusal:?}");
+
+        // The daemon's own socket: a listener there that never answers would be refused if it were asked.
+        let selfs = d.join("self.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&selfs).unwrap();
+        assert_eq!(boot_install_refusal_in(&home, false, false, &home, &selfs, &reg, &selfs, "0.15.6"), None);
+    }
+
+    /// (a), a lane pack named in the registry: owned by that lane's daemon. Another version -> refused; the lane's own daemon
+    /// booting on its own socket is not asked; a pack no lane names and that is not the home default has no owner.
+    #[cfg(unix)]
+    #[test]
+    fn a5660_refuses_lane_pack_owned_by_its_registered_daemon_of_another_version() {
+        let d = scratch("r");
+        let (home, lane, free) = (d.join("home-pack"), d.join("pack-dept-x"), d.join("pack-free"));
+        for p in [&home, &lane, &free] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        let lane_sock = d.join("dept-x.sock");
+        let reg = d.join("depts.json");
+        let body = serde_json::json!({"depts": {"dept-x": {"pack_dir": lane, "socket": lane_sock, "role": "dept"}}});
+        std::fs::write(&reg, format!("\u{feff}{body}")).unwrap();
+        let base = d.join("base.sock");
+
+        let t = fake_daemon(&lane_sock, Some(OLD));
+        let refusal = boot_install_refusal_in(&lane, true, true, &home, &base, &reg, &d.join("other.sock"), "0.15.6");
+        t.join().unwrap();
+        assert!(refusal.as_deref().is_some_and(|w| w.contains("0.15.5") && w.contains("dept-x.sock")), "{refusal:?}");
+
+        assert_eq!(boot_install_refusal_in(&lane, true, true, &home, &base, &reg, &lane_sock, "0.15.6"), None);
+        assert_eq!(boot_install_refusal_in(&free, true, true, &home, &base, &reg, &d.join("other.sock"), "0.15.6"), None);
+    }
 }
 
 /// 원자적 파일 쓰기(§7-⑤): 같은 디렉터리 temp 파일에 쓰고 fsync → rename으로 원자 교체 →
@@ -6856,13 +7440,23 @@ pub fn install(force: bool, auth: Option<PackWriteAuth>) -> Result<(usize, usize
     // 얇은 래퍼: embed PACK_ALL(git-추적 전체 트리)를 입력원으로 install_from_iter에 위임한다.
     // ★외부 동작(반환값·디스크 결과·부수효과)은 완전 불변 — C/D/E 호출처 무영향(§3 하위호환).
     // auth는 라이브 대상 쓰기 인가(W0-d) — install_from_iter가 pack_dir()에 쓰므로 그대로 전달한다.
-    install_from_iter(
+    // A6682: the same call as there, and the version number is asked for afterwards.
+    let dir = pack_dir();
+    let scope = pack_scope_of(&dir);
+    let sources = UpdateSources::for_live_pack(&dir);
+    let done = install_into_with(
+        dir,
         PACK_ALL.iter().map(|(r, c)| (*r, *c)),
         force,
         env!("CARGO_PKG_VERSION"),
         false, // embed/cysd 경로(비트랜잭션): .pack-version 직접 기록 + 매니페스트 best-effort(외부 동작 불변).
+        true,
+        scope,
         auth,
-    )
+        None,
+        &sources,
+    )?;
+    sources.numbered(done)
 }
 
 /// ★결함3(b) **승계 금지 가드 마커 규약 v2** — 2026-08-22 적대 리뷰 BLOCK(F2 치명·F3 중대) 시정본.
@@ -7138,7 +7732,7 @@ fn dept_name_for_seed(dir: &Path) -> Option<String> {
 /// 부서 마스터가 **자신을 부서장으로 인식·호칭하지 못했다** — 표준 디렉티브에도, 빈 soul 템플릿
 /// 에도 "너는 <부서명> 부서장 마스터다"라고 말해 주는 정의처가 없었기 때문이다. 승계본이든
 /// 폴백 템플릿이든 **이 스탬프는 항상 앞에 붙는다**(정체 없이 뜨는 부서장 0).
-fn dept_identity_stamp(dept: Option<&str>) -> String {
+pub(crate) fn dept_identity_stamp(dept: Option<&str>) -> String {
     let name = dept.unwrap_or("(부서명 미상)");
     format!(
         "# 부서 정체 — {name} 부서장 마스터 (부서 팩 최초 시드 자동 스탬프)\n\
@@ -7442,6 +8036,239 @@ macro_rules! install_human_line {
     };
 }
 
+/// ★UPDATE4-1: a start file whose disk held a repair's exact bytes when a new version came — the sweep put the new version live and
+/// the repair's bytes in `<rel>.user`; [`join_repaired_start_files`] then tries the join.
+struct RepairJoin {
+    rel: String,
+    repair: String,
+    /// the verified original the repair was made on (`.pristine`)
+    base: String,
+    /// the repair's bytes (their hash proved them)
+    ours: String,
+    /// the new version
+    theirs: String,
+}
+
+/// ★UPDATE4-1 (CEO A6172; head 712 — BO1's one exception, written beside it in `decide_file_action_with`): each repaired start
+/// file is joined with its new version, and the joined file goes live only when the join is clean, passes the json gate and the
+/// damage heuristic, and the file's own check row passes with it on a scratch copy of the whole pack. Otherwise the new version
+/// stays live and the entry says why. Returns one line for the person per file.
+fn join_repaired_start_files(
+    dir: &Path,
+    items: &[(&str, &str)],
+    joins: Vec<RepairJoin>,
+    pending: &mut serde_json::Map<String, serde_json::Value>,
+    pending_dirty: &mut bool,
+    target_version: &str,
+    now_ts: u64,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    for j in joins {
+        let path = dir.join(&j.rel);
+        let live = joined_text(&j)
+            .and_then(|t| check_joined(dir, items, &j.rel, &t).map(|()| t))
+            .and_then(|t| {
+                // ★WJ1 (RULINGS KB2): announced first.
+                announce_placement(&path, Some(t.as_bytes()))
+                    .and_then(|_| write_atomic(&path, t.as_bytes()))
+                    .map(|()| t)
+                    .map_err(|e| format!("join-write: {e}"))
+            });
+        match live {
+            Ok(t) => {
+                if let serde_json::Value::Object(entry) = serde_json::json!({
+                    "kind": "merged", "side": j.rel, "repair": j.repair,
+                    "joined_sha": content_hash(&t), "repair_side": format!("{}.user", j.rel),
+                    "version": target_version, "ts": now_ts,
+                }) {
+                    upsert_pending_v2(pending, pending_dirty, &j.rel, entry);
+                }
+                lines.push(format!(
+                    "[init-pack] 수리 {r} 가 고친 기동 필수 파일 {rel} 을 새 버전과 합쳤습니다 — 합친 파일이 그 파일의 검사를 통과해 그대로 쓰입니다(고친 사본: {rel}.user)",
+                    r = j.repair,
+                    rel = j.rel
+                ));
+            }
+            Err(reason) => {
+                if let Some(serde_json::Value::Object(e)) = pending.get_mut(&j.rel) {
+                    e.insert("reason".into(), serde_json::json!(reason));
+                    *pending_dirty = true;
+                }
+                lines.push(format!(
+                    "[init-pack] 수리 {r} 가 고친 기동 필수 파일 {rel} 은 새 버전과 합치지 못해 새 버전을 썼습니다({reason}) — 고친 사본은 {rel}.user 에 있습니다 · 다시 입히기: `cys repair reapply {r}`",
+                    r = j.repair,
+                    rel = j.rel
+                ));
+            }
+        }
+    }
+    lines
+}
+
+/// ★UPDATE4-1: the join with the installer's own merge gates (clean · json gate · damage heuristic); a shell script keeps no CR.
+fn joined_text(j: &RepairJoin) -> Result<String, String> {
+    let merged = match crate::merge3::merge3(&j.base, &j.ours, &j.theirs) {
+        crate::merge3::Merge3Outcome::Clean(m) => m,
+        crate::merge3::Merge3Outcome::Conflict(_) => return Err("merge-conflict".to_string()),
+    };
+    if !crate::merge3::json_gate(&j.rel, &merged) {
+        return Err("json-gate".to_string());
+    }
+    if let Some(rsn) = crate::merge3::suspect_damage(&j.base, &j.ours, &merged) {
+        return Err(format!("suspect:{rsn:?}"));
+    }
+    Ok(if is_shell_script(&j.rel, &j.theirs) { merged.replace('\r', "") } else { merged })
+}
+
+/// ★UPDATE4-1 (head 712): the file's own check row with the joined file on a scratch copy of the whole pack —
+/// `rehearsal::run_check` through `apply::production_check`, the row's deadline. Pass = Ok; a red, a timeout, an error or a file
+/// no rehearsal can check = Err (the new version stays live).
+fn check_joined(dir: &Path, items: &[(&str, &str)], rel: &str, joined: &str) -> Result<(), String> {
+    use crate::repair::{apply, rehearsal, replay};
+    if !rehearsal::prerehearsal_possible(rel) {
+        return Err(format!("join-check: {}", rehearsal::NOT_REHEARSABLE_KO));
+    }
+    let scratch = replay::ScratchRoot::new(&rehearsal::scratch_base(), "u4j-")
+        .map_err(|e| format!("join-check: scratch {e:?}"))?;
+    let checked = (|| {
+        rehearsal::copy_layout(dir, scratch.path()).map_err(|e| format!("copy {e:?}"))?;
+        let at = scratch.path().join(rel);
+        // the copy of the new version goes first (a link there is never written through)
+        match std::fs::remove_file(&at) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("write {e}")),
+        }
+        if let Some(parent) = at.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("write {e}"))?;
+        }
+        std::fs::write(&at, joined).map_err(|e| format!("write {e}"))?;
+        // the runnable bits the install sets last (the live layout gets them after this step)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for (r, content) in items {
+                let p = scratch.path().join(r);
+                // a link in the copy is never followed (its target may lie outside the scratch root)
+                let plain = std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_file());
+                if content.starts_with("#!") && plain {
+                    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755))
+                        .map_err(|e| format!("mode {r}: {e}"))?;
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = items;
+        apply::production_check(rel, scratch.path(), apply::check_deadline(rel)).map_err(|e| format!("check {e:?}"))
+    })();
+    // RULINGS CZ4: a scratch root that could not be removed is said, never swallowed
+    if let Err(e) = scratch.close() {
+        eprintln!("[init-pack] ⚠ 합친 파일 검사용 임시 사본을 지우지 못했습니다({e:?}) — 설치는 계속");
+    }
+    match checked.map_err(|e| format!("join-check: {e}"))?.result {
+        rehearsal::CheckResult::Pass => Ok(()),
+        rehearsal::CheckResult::Fail(m) => Err(format!("join-check: {m}")),
+        rehearsal::CheckResult::Timeout => Err("join-check: 검사 시간 초과".to_string()),
+    }
+}
+
+/// ★UPDATE4-1 (ticket: no printed state says "in use" for a file whose bytes are not the repaired ones): what one lane's pack
+/// holds of a repair in force. Every place that prints a repair's state asks this first; the record's stored state stays as it
+/// is (0.15.5 must still read it on the way back).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RepairStanding {
+    /// not in force, or this lane never took it — the record's own state stands
+    NotHere,
+    /// every file holds the repair's bytes
+    InPlace,
+    /// an update joined the repair with its new version and the joined file is live
+    Joined { version: String },
+    /// an update laid the repair aside: its new version is live, the repair's bytes in `<rel>.user`
+    LaidAside { version: String, rel: String },
+    /// the file holds neither the repair's bytes nor a join with them (changed by hand, gone, or unreadable)
+    Changed { rel: String },
+}
+
+impl RepairStanding {
+    /// The state a person reads in place of the record's own (None = the record's own label).
+    pub fn label(&self, repair: &str) -> Option<String> {
+        let back = format!("다시 입히기: `cys repair reapply {repair}`");
+        match self {
+            RepairStanding::NotHere | RepairStanding::InPlace => None,
+            RepairStanding::Joined { version } => Some(format!("업데이트 {version} 와 합쳐 쓰는 중")),
+            RepairStanding::LaidAside { version, rel } => {
+                Some(format!("업데이트 {version} 가 비켜 둠 — 고친 사본 {rel}.user · {back}"))
+            }
+            RepairStanding::Changed { rel } => Some(format!("{rel} 에 고친 내용이 없음 — {back}")),
+        }
+    }
+
+    /// The short form, for counts by state.
+    pub fn short_label(&self) -> Option<String> {
+        match self {
+            RepairStanding::NotHere | RepairStanding::InPlace => None,
+            RepairStanding::Joined { version } => Some(format!("업데이트 {version} 와 합쳐 쓰는 중")),
+            RepairStanding::LaidAside { version, .. } => Some(format!("업데이트 {version} 가 비켜 둠")),
+            RepairStanding::Changed { .. } => Some("파일에 고친 내용이 없음".to_string()),
+        }
+    }
+}
+
+/// ★UPDATE4-1: [`RepairStanding`] of `rec` in the pack of `lane` (`row` = that lane's row of it, if read). Only a repair in force
+/// (시험 기간 · 사용 중) that this lane took (its origin, or a row applied / verified here) is compared: each committed file's live
+/// bytes against the repaired bytes (committed, applied, merged), else the installer's entry for it (`merged` naming the repair
+/// with `joined_sha` = the live file, or `vendor-first` naming it).
+pub fn repair_standing(
+    pack: &Path,
+    lane: &crate::repair::types::LaneKey,
+    rec: &crate::repair::ledger::RepairRecord,
+    row: Option<&crate::repair::ledger::LaneRecord>,
+) -> RepairStanding {
+    use crate::repair::types::{LaneState, RepairState, TargetState};
+    use sha2::{Digest, Sha256};
+    if !matches!(rec.state, RepairState::Probation | RepairState::InUse) {
+        return RepairStanding::NotHere;
+    }
+    let taken = rec.origin_lane == *lane || row.is_some_and(|r| matches!(r.state, LaneState::Applied | LaneState::Verified));
+    if !taken {
+        return RepairStanding::NotHere;
+    }
+    let file_sha = |canon: &str| match crate::repair::apply::state_of_canon(canon) {
+        Some(TargetState::File { sha256, .. }) => Some(sha256),
+        _ => None,
+    };
+    let pending = load_merge_pending(pack);
+    let mut joined: Option<String> = None;
+    for (rel, canon) in &rec.committed {
+        let Some(sha) = file_sha(canon.as_str()) else { continue };
+        let mut repaired = vec![sha];
+        if let Some(r) = row {
+            let merged = r.merge.iter().flat_map(|m| m.result.iter());
+            for (other, c) in r.applied.iter().chain(merged) {
+                if other == rel {
+                    repaired.extend(file_sha(c.as_str()));
+                }
+            }
+        }
+        let live: Option<String> = read_start_live(&pack.join(rel)).bytes().map(|b| format!("{:x}", Sha256::digest(&b)));
+        if live.as_deref().is_some_and(|h| repaired.iter().any(|s| s.eq_ignore_ascii_case(h))) {
+            continue;
+        }
+        let entry = pending.get(rel.as_str());
+        let s = |k: &str| entry.and_then(|e| e.get(k)).and_then(|v| v.as_str());
+        let mine = s("repair") == Some(rec.id.as_str());
+        let version = s("version").unwrap_or("?").to_string();
+        match s("kind") {
+            Some("merged") if mine && live.is_some() && s("joined_sha") == live.as_deref() => {
+                joined.get_or_insert(version);
+            }
+            Some("vendor-first") if mine => return RepairStanding::LaidAside { version, rel: rel.clone() },
+            _ => return RepairStanding::Changed { rel: rel.clone() },
+        }
+    }
+    joined.map_or(RepairStanding::InPlace, |version| RepairStanding::Joined { version })
+}
+
 /// [`install_into`] 의 입력원 주입판 — 판정·실행의 본체(★0.15.0 M11 업데이트 규칙).
 #[allow(clippy::too_many_arguments)]
 pub fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
@@ -7461,6 +8288,10 @@ pub fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
     authorize_pack_write(&dir, auth)?;
     // items를 한 번 Vec로 고정 — 쓰기 루프·prune embedded-set·exec bit 루프 세 곳이 같은 집합을 본다.
     let items: Vec<(&str, &str)> = items.into_iter().collect();
+    if items.iter().any(|(rel, _)| crate::living_rules::is_rule(rel))
+        && std::fs::symlink_metadata(&dir).is_ok_and(|meta| meta_is_link_like(&meta)) {
+        return Err("A linked pack directory cannot receive rule files".into());
+    }
     // ★채널 가드(v6 §5 — 내장/비트랜잭션 경로만): state=pro·손상이면 쓰기+prune **전체 생략**
     // (내장 free 팩이 pro 팩을 파괴하는 R1 실증 재앙 차단). pack-update(transactional=true)는
     // 자체 채널·버전 게이트를 통과한 서명 팩이므로 이 가드를 타지 않는다.
@@ -7499,6 +8330,8 @@ pub fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
             }
         }
     }
+    // A6682: what the pack holds now. The check at the end compares with it.
+    let before = whole::Before::read(&dir, &items);
     // ★0.15.0 M11 아 + RULINGS AC3·AC4: 업데이트 전 스냅샷 — 이번 설치가 덮거나 지울 파일만(같은 판정 함수로 고른다),
     // 상한 안에서, 전환마다 한 번. 첫 쓰기보다 **먼저** 확정한다(제자리 쓰기인 기동 설치가 중간에 멈춰도 보존본은
     // 온전하다). 복사만 한다(살아 있는 팩의 이름을 바꾸지 않는다 — 윈도우 규칙). 실패는 설치를 막지 않는다(경고 1줄).
@@ -7525,12 +8358,17 @@ pub fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
         None => {}
     }
     let update_ctx = UpdateContext::new(&dir, scope, sources, manifest_corrupt);
+    crate::living_rules::stage_defaults(&dir, scope, target_version, &items)?;
+    // A6682: the rule files first. If they cannot be had, nothing else has been written yet.
+    let rules_first = before.rules_first(&items, scope, sources)?;
     // ★M11 마: 묘비로 부재를 유지한 파일(rel, 수리 번호) — 같은 실행의 출력에 사실대로 드러낸다.
     let mut absent_kept: Vec<String> = Vec::new();
     // ★M11 가: 사용자 우선 폴백으로 불필요해진 이번 스윕의 병합 전 사본(정리 대상 — 설계 §4-11 가).
     let mut capture_cleanup: Vec<PathBuf> = Vec::new();
-    let mut written = 0;
-    let mut kept = 0;
+    // ★UPDATE4-1: start files whose repair's exact bytes met a new version — joined after the sweep (`join_repaired_start_files`).
+    let mut repair_joins: Vec<RepairJoin> = Vec::new();
+    let mut written = rules_first.len();
+    let mut kept: usize = 0;
     // ★커스터마이즈 절충 원장(②): .new/.user 병치·pristine 미러·병합 대기 기록.
     // 판정 자체는 decide_file_action(순수 — ★B2 user-owned 영구 보존 · system 은 L0-L4 판정표
     // (v2 §3) · 비수정 자동 갱신)에 위임하고, 여기는 부수효과만 수행한다.
@@ -7573,6 +8411,24 @@ pub fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
         .unwrap_or_else(|| "pack".to_string());
     let mut capture_seg: Option<(PathBuf, String)> = None;
     for (rel, content) in items.iter().copied() {
+        if crate::living_rules::preserve(&dir, scope, rel) {
+            if pending.get(rel).and_then(|entry| entry["kind"].as_str()) == Some("new-pending")
+                && crate::living_rules::retire_pending(&dir, rel) {
+                pending.remove(rel);
+                pending_dirty = true;
+            }
+            // A6682: a file of the approved set that is gone from the disk comes back with its approved text.
+            if let Some(text) = crate::living_rules::lost_text(&dir, scope, rel)
+                .filter(|_| !sources.tombstoned_files.contains_key(rel)) {
+                announce_placement(&dir.join(rel), Some(text.as_bytes()))
+                    .and_then(|_| beneath_write(&dir, rel, text.as_bytes(), Some(0o600), true, Place::NoReplace, true))
+                    .map_err(|e| format!("cannot write {}: {e}", dir.join(rel).display()))?;
+                written += 1;
+                continue;
+            }
+            kept += 1;
+            continue;
+        }
         let path = dir.join(rel);
         let exists = path.exists();
         let disk = if exists { read_start_live(&path).text() } else { None };
@@ -7682,11 +8538,27 @@ pub fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
                                 let _ = remove_announced(&dir.join(format!("{rel}.new"))); // ★WJ1: announced first
                             }
                         }
+                        // ★UPDATE4-1: the join of a repair's exact bytes, tried after the sweep — only once this entry is on disk.
+                        let mut join_now: Option<RepairJoin> = None;
                         if let serde_json::Value::Object(mut entry) = serde_json::json!({
                             "kind": "vendor-first", "side": format!("{rel}.user"),
                             "reason": reason, "parked_at": now_ts,
                             "version": target_version, "ts": now_ts,
                         }) {
+                            // ★UPDATE4-1: the repair whose exact bytes were laid aside — named in the entry; with a verified
+                            //   original the join is tried after the sweep (BO1's one exception).
+                            if let Some(repair) = facts.repaired.as_deref() {
+                                entry.insert("repair".into(), serde_json::json!(repair));
+                                if let (Some(base), Some(ours)) = (verified_base.as_deref(), disk.as_deref()) {
+                                    join_now = Some(RepairJoin {
+                                        rel: rel.to_string(),
+                                        repair: repair.to_string(),
+                                        base: base.to_string(),
+                                        ours: ours.to_string(),
+                                        theirs: content.to_string(),
+                                    });
+                                }
+                            }
                             // ★T2i(RULINGS EC2): 자리가 끝내 비지 않아 이 사본이 세대 자리에 있으면 그 자리를 함께 적는다
                             //   (겹침은 감사 원장에도).
                             if parked.overlap {
@@ -7713,6 +8585,7 @@ pub fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
                             kept += 1;
                             continue;
                         }
+                        repair_joins.extend(join_now);
                     }
                     other => {
                         let why = match other {
@@ -8173,10 +9046,21 @@ pub fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
         }
         // ★WJ1 (RULINGS KB2): announced first.
         announce_placement(&path, Some(content.as_bytes()))
-            .and_then(|_| write_atomic(&path, content.as_bytes()))
+            .and_then(|_| {
+                if crate::living_rules::is_rule(rel) {
+                    // Only a missing rule can reach this branch. Pin the parent
+                    // and never replace an entry created after the check.
+                    beneath_write(&dir, rel, content.as_bytes(), Some(0o600), true, Place::NoReplace, true)
+                } else {
+                    write_atomic(&path, content.as_bytes())
+                }
+            })
             .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
         manifest.insert(rel.to_string(), content_hash(content));
-        ensure_pristine(&dir, rel, content);
+        if !crate::living_rules::is_rule(rel)
+            || sidecar_path_gate(&dir, &format!("{PRISTINE_DIR}/{rel}")).is_ok() {
+            ensure_pristine(&dir, rel, content);
+        }
         // 정상 갱신으로 합류(비수정 update·신규 생성) — 남은 new-pending 잔재는 무의미하므로 청소.
         // ★M11 가: user-kept 잔재도 같다(디스크가 vendor 본이 됐다). vendor-first 는 다시 입히기가 남아
         // 있으므로 지우지 않는다.
@@ -8191,6 +9075,13 @@ pub fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
             }
         }
         written += 1;
+    }
+    // ★UPDATE4-1: the joins of repaired start files — the whole layout is written now, so the check sees the new version of
+    //   every other file.
+    for line in join_repaired_start_files(
+        &dir, &items, repair_joins, &mut pending, &mut pending_dirty, target_version, now_ts,
+    ) {
+        install_human_line!(transactional, "{line}");
     }
     if pending_dirty {
         let _ = save_merge_pending(&dir, &pending);
@@ -8320,6 +9211,46 @@ pub fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
             }
         }
     }
+    // A6682: no shipped file is missing or empty, checked before the install record and the version number are written.
+    #[cfg(test)]
+    whole::seam::strike(&dir);
+    let mut back = before.emptied(&rules_first);
+    back.extend(before.finish(&items, scope, sources)?);
+    #[cfg(test)]
+    whole::seam::note(&back);
+    // A rule file that a stopped run or the look at the beginning has filled has no entry yet either.
+    let unrecorded: Vec<(&str, &str)> = items
+        .iter()
+        .copied()
+        .filter(|(rel, _)| back.iter().any(|b| b == rel) || (crate::living_rules::is_rule(rel) && !manifest.contains_key(*rel)))
+        .collect();
+    for (rel, content) in unrecorded {
+        if read_start_live(&dir.join(rel)).text().as_deref() == Some(content) {
+            manifest.insert(rel.to_string(), content_hash(content));
+            ensure_pristine(&dir, rel, content);
+        }
+    }
+    install_human_line!(transactional, "[init-pack] {}", whole::told(&back));
+    for line in before.said(&items, scope, sources) {
+        install_human_line!(transactional, "{line}");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // 실행권한은 임베드 내용의 shebang으로 결정한다 — 고정 목록은 스킬 스크립트
+        // 추가 시 드리프트(fs::write가 exec 비트를 만들지 않아 직접 실행 스킬·hook
+        // 등록이 신규 머신에서 깨짐)의 원천이었다. kept 파일에도 적용해 기존 설치본을
+        // 복구한다.
+        for (rel, content) in items.iter().copied() {
+            if !content.starts_with("#!") {
+                continue;
+            }
+            let p = dir.join(rel);
+            if p.exists() {
+                let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+    }
     // 매니페스트 영속:
     // - transactional=false(embed/cysd/init-pack): 최선노력 — 직렬화·write 실패해도 설치 자체는
     //   유효하고 다음 판정은 보존(안전측)으로 떨어진다(외부 동작 불변).
@@ -8366,9 +9297,10 @@ pub fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
                     }
                 }
             }
-            Err(e) => eprintln!(
-                "[init-pack] ⚠ .pack-version 기록 실패 — state 미갱신(불일치 미생성): {e}"
-            ),
+            Err(e) => {
+                eprintln!("[init-pack] ⚠ .pack-version 기록 실패 — state 미갱신(불일치 미생성): {e}");
+                let _ = sources.unnumbered.set(format!("팩 파일은 모두 제자리에 있으나 버전 번호를 쓰지 못했습니다({e})"));
+            }
         }
     }
     // cys 전용 CLAUDE_CONFIG_DIR 격리 셋업(오너 2026-06-15) — 사용자 ~/.claude 오염으로부터
@@ -8380,24 +9312,7 @@ pub fn install_into_with<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
         // 경로(cysd 자동설치·install_from_iter)는 항상 완전 시드다(거동 불변·설계 확정).
         setup_isolated_config_dir(true);
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        // 실행권한은 임베드 내용의 shebang으로 결정한다 — 고정 목록은 스킬 스크립트
-        // 추가 시 드리프트(fs::write가 exec 비트를 만들지 않아 직접 실행 스킬·hook
-        // 등록이 신규 머신에서 깨짐)의 원천이었다. kept 파일에도 적용해 기존 설치본을
-        // 복구한다.
-        for (rel, content) in items.iter().copied() {
-            if !content.starts_with("#!") {
-                continue;
-            }
-            let p = dir.join(rel);
-            if p.exists() {
-                let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755));
-            }
-        }
-    }
-    Ok((written, kept))
+    Ok((written, kept.saturating_sub(rules_first.len())))
 }
 
 /// install_into의 공개 얇은 래퍼 — 실 pack_dir() 대상, config 격리 셋업 포함(외부 동작 완전 불변).
@@ -8669,7 +9584,7 @@ pub fn install_staged(
     let in_place = || -> Result<(usize, usize), String> {
         let items: Vec<(&str, &str)> = PACK_ALL.iter().map(|(r, c)| (*r, *c)).collect();
         let sources = UpdateSources::for_live_pack(&dir);
-        let (written, kept) = install_into_with(
+        let done = install_into_with(
             dir.clone(),
             items.iter().copied(),
             force,
@@ -8681,10 +9596,11 @@ pub fn install_staged(
             capture_ns.as_deref(),
             &sources,
         )?;
-        verify_staging_with(&dir, &items, &sources.authorised_absent())
+        let absent = whole::absences(&dir, &items, scope, &sources);
+        verify_staging_with(&dir, &items, &absent)
             .map_err(|e| format!("제자리 갱신 뒤 팩 검사 — {e}"))?;
         setup_isolated_config_dir(install_hooks);
-        Ok((written, kept))
+        sources.numbered(done)
     };
     if dir.is_dir() {
         return in_place();
@@ -8710,7 +9626,9 @@ pub fn install_staged(
         None, // staging은 비라이브 형제 경로 — 여기 쓰기는 인가 불요(라이브 인가는 위 swap 게이트가 담당).
         capture_ns.as_deref(), // 캡처 레인 = 논리 대상 basename(스코프와 동일 주입 계약).
         &sources,
-    ) {
+    )
+    .and_then(|done| sources.numbered(done))
+    {
         Ok(v) => v,
         Err(e) => {
             let _ = std::fs::remove_dir_all(&staging);
@@ -8719,7 +9637,8 @@ pub fn install_staged(
     };
     // ③ 검증(존재·수) — 실패 시 staging 폐기·교체 안 함(기존 팩 온전). ★M11 마: 묘비가 부재를 유지하는
     // 파일은 허가된 부재다(덜 만들어진 준비본과 구분 — 그 밖의 누락은 지금처럼 실패).
-    if let Err(e) = verify_staging_with(&staging, &items, &sources.authorised_absent()) {
+    let absent = whole::absences(&dir, &items, scope, &sources);
+    if let Err(e) = verify_staging_with(&staging, &items, &absent) {
         let _ = std::fs::remove_dir_all(&staging);
         return Err(e);
     }
@@ -12364,18 +13283,18 @@ mod tests {
         let get = |rel: &str| PACK_ALL.iter().find(|(r, _)| *r == rel).map(|(_, c)| *c)
             .unwrap_or_else(|| panic!("팩에 {rel} 부재"));
         let sys_a = "README.md";  // system·비수정 → 갱신 + pristine 미러
-        let user_b = "soul.md";   // user-owned·수정 + vendor 전진 → 보존 + .new + pending
+        let user_b = "acl.json";   // user-owned·수정 + vendor 전진 → 보존 + .new + pending
         // ★W-ACL 이후 acl.json 은 user 등급이라 system 픽스처가 될 수 없다 — 성격이 같은
         // 루트 JSON 설정 중 system 으로 남은 alerts-config.json 으로 대조군을 옮긴다.
         let sys_c = "alerts-config.json"; // system·수정 → 치유 + .user + pending
         std::fs::create_dir_all(&td).unwrap();
-        for (rel, stale) in [(sys_a, "OLD-INSTALLED"), (user_b, "USER-SOUL"), (sys_c, "SYS-DRIFT")] {
+        for (rel, stale) in [(sys_a, "OLD-INSTALLED"), (user_b, "USER-ACL"), (sys_c, "SYS-DRIFT")] {
             std::fs::write(td.join(rel), stale).unwrap();
         }
         // sys_a=비수정 증명(설치-당시 해시), user_b=마지막 적용본이 embed 와 다름(vendor 전진) 증명.
         let manifest = serde_json::json!({
             sys_a: content_hash("OLD-INSTALLED"),
-            user_b: content_hash("OLD-SOUL-BASE"),
+            user_b: content_hash("OLD-ACL-BASE"),
         });
         std::fs::write(td.join(INSTALL_MANIFEST), manifest.to_string()).unwrap();
 
@@ -12383,8 +13302,8 @@ mod tests {
         let read = |rel: &str| std::fs::read_to_string(td.join(rel)).unwrap();
 
         // ① user-owned: 보존 + 신버전 .new 병치 + 원장 new-pending.
-        assert_eq!(read(user_b), "USER-SOUL", "user-owned 보존 불변");
-        assert_eq!(read("soul.md.new"), get(user_b), ".new = 임베드 신버전");
+        assert_eq!(read(user_b), "USER-ACL", "user-owned 보존 불변");
+        assert_eq!(read("acl.json.new"), get(user_b), ".new = 임베드 신버전");
         // ② ★0.15.0 M11 가(H-RW 재작성 — 종전: "system 수정본: 치유(임베드) + 사용자본 .user 보존 + 원장 healed"):
         //   기준본 없는 system 수정본은 사용자 파일이 살아 있고 vendor 신버전은 `.new`, 원장 user-kept(파괴 0 은 그대로).
         assert_eq!(read(sys_c), "SYS-DRIFT", "system 수정본 = 사용자 파일 유지(가)");
@@ -12400,12 +13319,12 @@ mod tests {
         assert!(!td.join(PRISTINE_DIR).join(user_b).exists(), "동결 파일 조상은 미갱신");
         // ④ 멱등: 재실행해도 상태 동일(원장 중복 기록·불필요 rewrite 없음).
         install(false, None).expect("재실행 실패");
-        assert_eq!(read(user_b), "USER-SOUL");
+        assert_eq!(read(user_b), "USER-ACL");
         assert_eq!(load_merge_pending(&td).len(), 2);
         // ⑤ 해소: 사용자가 vendor 본 채택(디스크=임베드) → .new·원장 항목 자동 청소.
         std::fs::write(td.join(user_b), get(user_b)).unwrap();
         install(false, None).expect("3차 실행 실패");
-        assert!(!td.join("soul.md.new").exists(), "채택 후 .new 청소");
+        assert!(!td.join("acl.json.new").exists(), "채택 후 .new 청소");
         assert!(load_merge_pending(&td).get(user_b).is_none(), "채택 후 원장 소거");
 
         let _ = std::fs::remove_dir_all(&td);
@@ -12492,7 +13411,7 @@ mod tests {
 
         std::fs::create_dir_all(&td).unwrap();
         std::fs::write(td.join("README.md"), "OLD-INSTALLED").unwrap();
-        std::fs::write(td.join("soul.md"), "USER-SOUL").unwrap();
+        std::fs::write(td.join("acl.json"), "USER-ACL").unwrap();
         std::fs::write(td.join("alerts-config.json"), "SYS-DRIFT").unwrap(); // system 대조군(W-ACL 이후)
         // ★T3(커밋① · D14): kept-drift 픽스처 — manifest[rel]==hash(embed)(벤더 미전진 증명) +
         // 드리프트 → plan.kept_drift 버킷(unchanged 오계상·heal 버킷 재사용 금지의 박제).
@@ -12504,7 +13423,7 @@ mod tests {
         // (현행 픽스처는 pristine 부재라 병합 경로가 무검증이던 사각의 봉인 · v1 감사 D6).
         // base = 임베드 머리에 LEGACY 헤더를 얹은 구본 · ours = base⊕꼬리 δ · theirs = 임베드
         // (머리 제거) — 머리/꼬리 분리라 clean 병합 = 임베드⊕δ.
-        let m3_rel = "directives/CEO_TEMPLATE.md";
+        let m3_rel = "CHARTER-RATIONALE.md";
         let m3_embed = PACK_ALL.iter().find(|(r, _)| *r == m3_rel).map(|(_, c)| *c)
             .expect("팩에 CEO_TEMPLATE.md 부재(system 픽스처)");
         let m3_base = format!("LEGACY-HEADER\n{m3_embed}");
@@ -12521,7 +13440,7 @@ mod tests {
         let _cap = EnvGuard::set("CYS_PACK_CAPTURES_DIR", td.join("cap-root"));
         let manifest = serde_json::json!({
             "README.md": content_hash("OLD-INSTALLED"),
-            "soul.md": content_hash("OLD-SOUL-BASE"),
+            "acl.json": content_hash("OLD-ACL-BASE"),
             kd_rel: content_hash(kd_embed),
             m3_rel: content_hash(&m3_base),
         });
@@ -12531,7 +13450,7 @@ mod tests {
         let plan = plan_install(&td, &items, false, env!("CARGO_PKG_VERSION"));
         assert!(plan.blocked.is_none());
         assert!(plan.update.iter().any(|r| r == "README.md"), "비수정 → update");
-        assert!(plan.merge_new.iter().any(|r| r == "soul.md"), "user-owned+전진 → merge_new");
+        assert!(plan.merge_new.iter().any(|r| r == "acl.json"), "user-owned+전진 → merge_new");
         // ★0.15.0 M11 가(H-RW-11 재작성 — 종전: "system 수정 → heal"): 기록 없는 system 수정본은 사용자 우선
         //   (user-kept) 버킷이다 — heal 로 오보하지 않는다.
         assert!(plan.user_kept.iter().any(|r| r == "alerts-config.json"), "system 수정(기준본 없음) → user_kept");
@@ -12545,8 +13464,8 @@ mod tests {
         // 실제 install 이 플랜과 같은 행동을 하는지 대조.
         install(false, None).expect("install 실패");
         let read = |rel: &str| std::fs::read_to_string(td.join(rel)).unwrap();
-        assert_eq!(read("soul.md"), "USER-SOUL");
-        assert!(td.join("soul.md.new").exists());
+        assert_eq!(read("acl.json"), "USER-ACL");
+        assert!(td.join("acl.json.new").exists());
         // ★0.15.0 M11 가(plan=actual — 종전: alerts-config.json.user 존재): 사용자 파일 유지 + vendor `.new` + 원장 user-kept.
         assert_eq!(read("alerts-config.json"), "SYS-DRIFT", "user-kept: 사용자 파일 유지(plan=actual)");
         assert!(td.join("alerts-config.json.new").exists(), "user-kept: vendor 신버전 .new");
@@ -19794,6 +20713,362 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    // ── 0156-PARTHOOKS: the four hooks that bring a seat its rules stand in its login folder before it starts ──
+
+    const RULE_PARTS: [&str; 4] = ["rules-1.sh", "rules-2.sh", "rules-3.sh", "rules-4.sh"];
+
+    fn ph_json(settings: &Path) -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(settings).unwrap()).unwrap()
+    }
+
+    /// How often `script` of `pack` stands under `event`, only with the timeout the preflight gives it.
+    fn ph_count(settings: &Path, pack: &Path, event: &str, script: &str, timeout: Option<u64>) -> usize {
+        let want = hook_command_for(pack, script);
+        ph_json(settings)["hooks"][event].as_array().map_or(0, |a| {
+            a.iter()
+                .flat_map(|e| e["hooks"].as_array().cloned().unwrap_or_default())
+                .filter(|h| h["command"] == want.as_str() && h["timeout"].as_u64() == timeout)
+                .count()
+        })
+    }
+
+    fn ph_rules(settings: &Path, pack: &Path) -> [usize; 4] {
+        RULE_PARTS.map(|s| ph_count(settings, pack, "SessionStart", s, Some(40)))
+    }
+
+    fn ph_awakening(settings: &Path, pack: &Path) -> [usize; 2] {
+        [ph_count(settings, pack, "SessionStart", "session-start.sh", None), ph_count(settings, pack, "UserPromptSubmit", "role-bootstrap.sh", Some(600))]
+    }
+
+    /// 0156-LOOKHOOK: the three rows of the hook that brings the sheet of a step and what did not fit into the start.
+    fn ph_look(settings: &Path, pack: &Path) -> [usize; 3] {
+        ["PreToolUse", "UserPromptSubmit", "Stop"].map(|e| ph_count(settings, pack, e, "rules-look.sh", Some(10)))
+    }
+
+    fn ph_base(tag: &str) -> PathBuf {
+        let base = std::env::temp_dir().join(format!("cys-ph-{tag}-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        base
+    }
+
+    /// A pack folder that holds only these hook files.
+    fn ph_pack(dir: &Path, scripts: &[&str]) {
+        std::fs::create_dir_all(dir.join("hooks")).unwrap();
+        for s in scripts {
+            std::fs::write(dir.join("hooks").join(s), "#!/bin/sh\nexit 0\n").unwrap();
+        }
+    }
+
+    const PH_SIX: [&str; 6] = ["session-start.sh", "role-bootstrap.sh", "rules-1.sh", "rules-2.sh", "rules-3.sh", "rules-4.sh"];
+
+    /// 0156-LOOKHOOK: a login folder as an install of 0.15.5 leaves it (two hooks of ours beside the user's own), updated by a whole install of
+    /// the shipped pack. No check has run, no master is declared: all seven rows stand, each once, also after a second install.
+    #[test]
+    fn lookhook_an_update_from_0155_registers_rules_look() {
+        let _g = PACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let base = ph_base("look-update");
+        let (pd, cfg) = (base.join("pack"), base.join("cfg"));
+        std::fs::create_dir_all(&cfg).unwrap();
+        let s = cfg.join("settings.json");
+        let own = |f: &str| serde_json::json!([{"matcher": "Bash", "hooks": [{"type": "command", "command": format!("sh /home/u/mine/{f}"), "timeout": 5}]}]);
+        let user = serde_json::json!({"theme": "dark", "hooks": {"SessionStart": own("a.sh"), "UserPromptSubmit": own("b.sh"),
+            "PreToolUse": own("rules-look.sh"), "Stop": own("c.sh")}});
+        std::fs::write(&s, user.to_string()).unwrap();
+        merge_desired_hooks(&s, &pd, &AWAKENING_HOOKS).unwrap();
+        let _env = set_pack_env(&pd, &cfg);
+        super::install_staged(false, None, true).unwrap();
+        assert_eq!((ph_awakening(&s, &pd), ph_rules(&s, &pd), ph_look(&s, &pd)), ([1; 2], [1; 4], [1; 3]), "after the update");
+        let after = ph_json(&s);
+        assert_eq!(after["theme"], "dark");
+        for event in ["SessionStart", "UserPromptSubmit", "PreToolUse", "Stop"] {
+            assert_eq!(after["hooks"][event][0].to_string(), user["hooks"][event][0].to_string(), "{event}: the user's hook changed or moved");
+        }
+        let once = std::fs::read(&s).unwrap();
+        super::install_staged(false, None, true).unwrap();
+        super::setup_isolated_config_dir(true);
+        assert_eq!(std::fs::read(&s).unwrap(), once, "a second install wrote again");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 0156-LOOKHOOK: the same at a launch, for a new folder and for one that 0.15.5 or an install without these rows has served. No row for a
+    /// pack without the file, none that a recorded repair took out, no second set beside a department's own.
+    #[test]
+    fn lookhook_a_launch_registers_rules_look() {
+        use crate::repair::{tombstones, types};
+        let _g = PACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let base = ph_base("look-launch");
+        let _l = EnvGuard::set("CYS_LOCAL_DIR", base.join("local"));
+        let (office, lane, bare) = (base.join(".cys/pack"), base.join(".cys/pack-dept-x"), base.join("bare/.cys/pack"));
+        for p in [&office, &lane] {
+            ph_pack(p, &PH_SIX);
+            ph_pack(p, &["rules-look.sh"]);
+        }
+        ph_pack(&bare, &PH_SIX);
+        let cfg = base.join(".claude-14");
+        std::fs::create_dir_all(&cfg).unwrap();
+        let s = cfg.join("settings.json");
+        for l in [&lane, &office] {
+            std::fs::write(&s, "{\"theme\": \"dark\"}").unwrap();
+            assert_eq!(serve_login_folder_from(&cfg, &bare, &bare).unwrap().len(), 6, "no row for a file the pack does not hold");
+            assert_eq!(ph_look(&s, &bare), [0; 3]);
+            std::fs::write(&s, "{\"theme\": \"dark\"}").unwrap();
+            merge_desired_hooks(&s, &office, &AWAKENING_HOOKS).unwrap();
+            assert_eq!(serve_login_folder_from(&cfg, &office, l).unwrap().len(), 7, "a folder of 0.15.5: the four parts and the three rows");
+            assert_eq!((ph_awakening(&s, &office), ph_rules(&s, &office), ph_look(&s, &office)), ([1; 2], [1; 4], [1; 3]));
+            assert_eq!(serve_login_folder_from(&cfg, &office, l), Ok(vec![]), "the second launch adds nothing");
+        }
+        // a department's own rows, as its preflight writes them: no second set beside them
+        std::fs::write(&s, "{}").unwrap();
+        merge_desired_hooks(&s, &lane, &start_hooks(&lane)).unwrap();
+        assert_eq!(serve_login_folder_from(&cfg, &office, &lane), Ok(vec![]));
+        assert_eq!((ph_look(&s, &lane), ph_look(&s, &office)), ([1; 3], [0; 3]));
+        // the row a recorded repair took out stays out, at a launch and at an install; the two others come
+        let t = tombstones::Tombstone {
+            rel: "settings:Stop:rules-look.sh".into(),
+            kind: tombstones::TombstoneKind::Hook { event: "Stop".into(), script: "rules-look.sh".into() },
+            repair: types::RepairId::parse("R-8").unwrap(),
+        };
+        tombstones::record(&types::LaneKey("base".into()), &t).unwrap();
+        let _env = set_pack_env(&office, &cfg);
+        std::fs::write(&s, "{}").unwrap();
+        serve_login_folder_from(&cfg, &office, &office).unwrap();
+        assert_eq!(ph_look(&s, &office), [1, 1, 0], "a launch");
+        std::fs::write(&s, "{}").unwrap();
+        super::setup_isolated_config_dir(true);
+        assert_eq!((ph_rules(&s, &office), ph_look(&s, &office)), ([1; 4], [1, 1, 0]), "an install");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The lane's own login folder after a whole install of the shipped pack: an empty one, one with the user's own hooks, one that the
+    /// preflight has served, and `--no-install-hook`, which still adds nothing.
+    #[test]
+    fn parthooks_an_install_puts_the_four_rule_hooks_into_the_login_folder_once() {
+        let _g = PACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let base = ph_base("install");
+        let pd = base.join("pack");
+        let empty = base.join("empty");
+        {
+            let _env = set_pack_env(&pd, &empty);
+            super::install_staged(false, None, true).unwrap();
+        }
+        let s = empty.join("settings.json");
+        assert_eq!((ph_awakening(&s, &pd), ph_rules(&s, &pd)), ([1; 2], [1; 4]), "an empty folder");
+
+        let own = base.join("own");
+        std::fs::create_dir_all(&own).unwrap();
+        let s = own.join("settings.json");
+        let user = serde_json::json!({"theme": "dark", "hooks": {
+            "SessionStart": [{"matcher": "startup", "hooks": [{"type": "command", "command": "sh /home/u/mine/rules-1.sh", "timeout": 5}]}],
+            "Stop": [{"hooks": [{"type": "command", "command": "sh /home/u/mine/stop.sh"}]}]}});
+        std::fs::write(&s, user.to_string()).unwrap();
+        let _env = set_pack_env(&pd, &own);
+        super::setup_isolated_config_dir(true);
+        assert_eq!((ph_awakening(&s, &pd), ph_rules(&s, &pd)), ([1; 2], [1; 4]), "a folder with the user's own hooks");
+        let after = ph_json(&s);
+        assert_eq!((&after["theme"], &after["hooks"]["Stop"][0]), (&user["theme"], &user["hooks"]["Stop"][0]));
+        assert_eq!(after["hooks"]["SessionStart"][0], user["hooks"]["SessionStart"][0], "the user's hook changed or moved");
+        let once = std::fs::read(&s).unwrap();
+        super::setup_isolated_config_dir(true);
+        assert_eq!(std::fs::read(&s).unwrap(), once, "a second install wrote again");
+
+        // as the preflight leaves it: its own order, the rule hooks before the start hook
+        let row = |s: &str, t: Option<u64>| {
+            let mut h = serde_json::json!({"type": "command", "command": hook_command_for(&pd, s)});
+            if let Some(t) = t {
+                h["timeout"] = t.into();
+            }
+            serde_json::json!({"hooks": [h]})
+        };
+        let mut start: Vec<_> = RULE_PARTS.iter().map(|s| row(s, Some(40))).collect();
+        start.push(row("session-start.sh", None));
+        let look = || row("rules-look.sh", Some(10));
+        let served = serde_json::json!({"hooks": {"SessionStart": start, "UserPromptSubmit": [look(), row("role-bootstrap.sh", Some(600))],
+            "PreToolUse": [look()], "Stop": [look()]}}).to_string();
+        std::fs::write(&s, &served).unwrap();
+        super::setup_isolated_config_dir(true);
+        assert_eq!(std::fs::read_to_string(&s).unwrap(), served, "a folder the preflight has served is left as it is");
+
+        std::fs::write(&s, user.to_string()).unwrap();
+        super::setup_isolated_config_dir(false);
+        assert_eq!(std::fs::read_to_string(&s).unwrap(), user.to_string(), "--no-install-hook adds no hook");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// No row for a file the pack does not hold (each start would name a missing file), none for a hook a recorded repair took out.
+    #[test]
+    fn parthooks_a_recorded_removal_and_a_missing_file_get_no_row() {
+        use crate::repair::{tombstones, types};
+        let _g = PACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let base = ph_base("removed");
+        let (pd, cfg) = (base.join("pack"), base.join("cfg"));
+        ph_pack(&pd, &PH_SIX[..5]); // rules-4.sh is not there
+        let _env = set_pack_env(&pd, &cfg);
+        let _l = EnvGuard::set("CYS_LOCAL_DIR", base.join("local"));
+        let t = tombstones::Tombstone {
+            rel: "settings:SessionStart:rules-2.sh".into(),
+            kind: tombstones::TombstoneKind::Hook { event: "SessionStart".into(), script: "rules-2.sh".into() },
+            repair: types::RepairId::parse("R-7").unwrap(),
+        };
+        tombstones::record(&types::LaneKey("base".into()), &t).unwrap();
+        super::setup_isolated_config_dir(true);
+        let s = cfg.join("settings.json");
+        assert_eq!((ph_awakening(&s, &pd), ph_rules(&s, &pd)), ([1; 2], [1, 0, 1, 0]));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The launch serves the one folder this Claude uses (the head's ruling of 2026-12-23): a login folder made after the last base install.
+    #[test]
+    fn parthooks_a_launch_serves_a_folder_nobody_has_served() {
+        let _g = PACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let base = ph_base("launch");
+        let _l = EnvGuard::set("CYS_LOCAL_DIR", base.join("local"));
+        let (office, lane) = (base.join(".cys/pack"), base.join(".cys/pack-dept-x"));
+        ph_pack(&office, &PH_SIX);
+        ph_pack(&lane, &PH_SIX);
+        let new = base.join(".claude-14");
+        std::fs::create_dir_all(&new).unwrap();
+        let s = new.join("settings.json");
+        std::fs::write(&s, "{\"cleanupPeriodDays\": 99999}").unwrap();
+        // the door of the product does nothing in a test build
+        assert_eq!(serve_login_folder(&new, &lane), Ok(vec![]));
+        assert_eq!(std::fs::read_to_string(&s).unwrap(), "{\"cleanupPeriodDays\": 99999}");
+
+        for l in [&lane, &office] {
+            std::fs::write(&s, "{\"cleanupPeriodDays\": 99999}").unwrap();
+            assert_eq!(serve_login_folder_from(&new, &office, l).unwrap().len(), 6);
+            assert_eq!((ph_awakening(&s, &office), ph_rules(&s, &office)), ([1; 2], [1; 4]));
+            let text = std::fs::read_to_string(&s).unwrap();
+            assert!(!text.contains("pack-dept-"), "a row names the department's pack: {text}");
+            assert_eq!(ph_json(&s)["cleanupPeriodDays"], 99999);
+            assert_eq!(serve_login_folder_from(&new, &office, l), Ok(vec![]), "the second launch adds nothing");
+            assert_eq!(std::fs::read_to_string(&s).unwrap(), text);
+        }
+
+        // a department's own folder, served by its own install: no second set beside it
+        std::fs::write(&s, "{}").unwrap();
+        merge_desired_hooks(&s, &lane, &AWAKENING_HOOKS).unwrap();
+        assert_eq!(serve_login_folder_from(&new, &office, &lane).unwrap().len(), 4, "only the missing four");
+        assert_eq!((ph_awakening(&s, &lane), ph_awakening(&s, &office), ph_rules(&s, &office)), ([1; 2], [0; 2], [1; 4]));
+
+        // a settings file that cannot be read stays byte for byte
+        std::fs::write(&s, "{ not json").unwrap();
+        assert!(serve_login_folder_from(&new, &office, &lane).is_err());
+        assert_eq!(std::fs::read_to_string(&s).unwrap(), "{ not json");
+
+        // nothing for a script the base pack does not hold, nothing for a folder that is not there
+        std::fs::write(&s, "{}").unwrap();
+        let old = base.join("old/.cys/pack");
+        ph_pack(&old, &PH_SIX[..2]);
+        assert_eq!(serve_login_folder_from(&new, &base.join("none/.cys/pack"), &lane), Ok(vec![]));
+        assert_eq!(std::fs::read_to_string(&s).unwrap(), "{}");
+        assert_eq!(serve_login_folder_from(&new, &old, &lane).unwrap().len(), 2);
+        assert_eq!(serve_login_folder_from(&base.join(".claude-15"), &office, &lane), Ok(vec![]));
+        assert!(!base.join(".claude-15").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Launches at the same moment into one folder, and another writer beside them: no row lost, none twice, the file always whole.
+    #[cfg(unix)]
+    #[test]
+    fn parthooks_launches_at_the_same_moment_lose_no_row() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let _g = PACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let base = ph_base("race");
+        let _l = EnvGuard::set("CYS_LOCAL_DIR", base.join("local"));
+        let (office, other) = (base.join(".cys/pack"), base.join("other/pack"));
+        ph_pack(&office, &PH_SIX);
+        for round in 0..20 {
+            let cfg = base.join(format!(".claude-{round}"));
+            std::fs::create_dir_all(&cfg).unwrap();
+            let s = cfg.join("settings.json");
+            std::fs::write(&s, "{\"theme\": \"dark\"}").unwrap();
+            let (go, done) = (std::sync::Barrier::new(9), AtomicBool::new(false));
+            std::thread::scope(|sc| {
+                let work: Vec<_> = (0..8)
+                    .map(|n| {
+                        let (go, cfg, s, office, other) = (&go, &cfg, &s, &office, &other);
+                        sc.spawn(move || {
+                            go.wait();
+                            match n % 4 {
+                                3 => merge_desired_hooks(s, other, &AWAKENING_HOOKS).map(|_| ()),
+                                _ => serve_login_folder_from(cfg, office, office).map(|_| ()),
+                            }
+                        })
+                    })
+                    .collect();
+                let reader = sc.spawn(|| {
+                    go.wait();
+                    while !done.load(Ordering::Relaxed) {
+                        assert_eq!(ph_json(&s)["theme"], "dark", "the file was not whole");
+                    }
+                });
+                let all: Vec<_> = work.into_iter().map(|w| w.join().unwrap()).collect();
+                done.store(true, Ordering::Relaxed);
+                reader.join().unwrap();
+                assert!(all.iter().all(Result::is_ok), "{all:?}");
+            });
+            assert_eq!((ph_awakening(&s, &office), ph_rules(&s, &office), ph_awakening(&s, &other)), ([1; 2], [1; 4], [1; 2]), "round {round}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The user's settings file keeps who may read it; one that may not be written stays as it is and is not replaced by a new one.
+    #[cfg(unix)]
+    #[test]
+    fn parthooks_a_private_settings_file_stays_private_and_a_read_only_one_untouched() {
+        use std::os::unix::fs::PermissionsExt;
+        let _g = PACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let base = ph_base("mode");
+        let _l = EnvGuard::set("CYS_LOCAL_DIR", base.join("local"));
+        let office = base.join(".cys/pack");
+        ph_pack(&office, &PH_SIX);
+        let folder = |name: &str, text: &str, mode: u32| {
+            let s = base.join(name).join("settings.json");
+            std::fs::create_dir_all(s.parent().unwrap()).unwrap();
+            std::fs::write(&s, text).unwrap();
+            std::fs::set_permissions(&s, std::fs::Permissions::from_mode(mode)).unwrap();
+            s
+        };
+        let mode = |s: &Path| std::fs::metadata(s).unwrap().permissions().mode() & 0o777;
+
+        let s = folder("installed", "{}", 0o600);
+        {
+            let _env = set_pack_env(&office, s.parent().unwrap());
+            super::setup_isolated_config_dir(true);
+        }
+        assert_eq!((ph_rules(&s, &office), mode(&s)), ([1; 4], 0o600), "an install");
+        let s = folder("launched", "{}", 0o600);
+        assert_eq!(serve_login_folder_from(s.parent().unwrap(), &office, &office).unwrap().len(), 6);
+        assert_eq!((ph_rules(&s, &office), mode(&s)), ([1; 4], 0o600), "a launch");
+
+        let s = folder("read-only", "{\"theme\": \"dark\"}", 0o444);
+        assert!(serve_login_folder_from(s.parent().unwrap(), &office, &office).is_err());
+        assert_eq!((std::fs::read_to_string(&s).unwrap().as_str(), mode(&s)), ("{\"theme\": \"dark\"}", 0o444));
+        assert_eq!(std::fs::read_dir(s.parent().unwrap()).unwrap().count(), 1, "nothing beside it either");
+        let whole = std::fs::read_to_string(base.join("launched/settings.json")).unwrap();
+        let s = folder("complete", &whole, 0o444);
+        assert_eq!(serve_login_folder_from(s.parent().unwrap(), &office, &office), Ok(vec![]), "nothing is missing: no error");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Which launch serves its login folder: never when the user has switched it off, never for a trial pack in another place.
+    #[test]
+    fn parthooks_only_the_base_pack_and_its_departments_serve_a_login_folder() {
+        let base = Path::new("/h/.cys/pack");
+        for (off, lane, want) in [
+            (None, "/h/.cys/pack", true),
+            (Some("0"), "/h/.cys/pack-dept-x", true),
+            (Some("1"), "/h/.cys/pack", false),
+            (Some("1"), "/h/.cys/pack-dept-x", false),
+            (None, "/h/.cys/pack-old", false),
+            (None, "/tmp/trial/pack", false),
+            (None, "/tmp/trial/pack-dept-x", false),
+        ] {
+            assert_eq!(serves_login_folders(off, base, Path::new(lane)), want, "{off:?} {lane}");
+        }
+    }
+
     /// ★W-A1(커스텀 생존 계약 2026-07-17): 비임베드 신규 파일(사용자 자작 도구·스킬 등 출하물이
     /// 아닌 파일)은 재설치 스윕·원자 교체·prune 어디서도 소실되지 않는다 — "자작 신규 파일은
     /// 절대 안전"을 제품 약속으로 박제하는 회귀 핀. 대조군으로 진짜 prune 대상(매니페스트에
@@ -20663,6 +21938,93 @@ mod tests {
         assert!(!HOOKS_LOCAL_GUIDANCE.contains("pack-drift"), "만들지 않은 명령을 약속하지 않는다");
         assert!(!vendor_hook_hashes().is_empty(), "임베드 팩에 hooks/ 가 있다");
     }
+
+    // ───────────────────────────── A5795 — what a Windows user reads ─────────────────────────────
+
+    use crate::repair::platform::{a5795_assert_says_the_facts, a5795_gaps};
+
+    #[test]
+    fn a5795_b11_hooks_guidance_mac_bytes() {
+        assert_eq!(hooks_local_guidance(false), HOOKS_LOCAL_GUIDANCE);
+    }
+
+    #[test]
+    fn a5795_b11_hooks_guidance_windows() {
+        let t = hooks_local_guidance(true);
+        a5795_assert_says_the_facts("B11 hooks guidance", t);
+        assert!(!t.contains("최종 승인을 받습니다"), "{t}");
+        assert!(t.contains("~/.cys/local/hooks/<이벤트>.d/") && !t.contains('|'), "{t}");
+        assert!(t.find("cys repair begin").unwrap() < t.find("cys repair record").unwrap(), "{t}");
+    }
+
+    // B12: the Mac words as the scripts said them (taken from the scripts of 59197ca29, not from the constants by hand)
+    #[test]
+    fn a5795_b12_script_guides_mac_bytes() {
+        for (key, rel, want) in [
+            ("pack-guard", "bin/a.py", "[pack-guard] 'bin/a.py' 은 vendor(system) 파일 — 이 수정은 보존됩니다(kept-drift). 다음 벤더 업데이트 때 자동 병합되며, 충돌하면 내 수정본이 살아 있고 vendor 본은 bin/a.py.new 로 보관돼 워커가 합칩니다(기동 필수 파일은 vendor 본이 먼저 서고 내 수정본은 보관돼 워커가 승인 절차로 다시 입힙니다). 보안 잠금 파일(trusted-keys.json)은 예외 — 즉시 vendor 본으로 치유(bin/a.py.user 백업). 영속 경로: ① 자작 기능은 새 파일로(비임베드=업데이트 불가침) ② 스킬 커스텀은 ~/.cys/local/skills(shadowing, cys pack-merge --to-local) ③ 「스스로 해결」 수리는 워커가 한다 — 고치기 전에 cys repair begin 으로 시작하고(고친 뒤에 부른 begin 은 고친 내용을 원본으로 보관한다) 기동 필수·보호장치 관련 파일은 begin 이 알려 주는 작업 사본에서 고쳐 cys repair submit 으로 최종 승인을 받는다(수리 장부 = 업데이트 뒤 다시 입히기·되돌리기의 근거). (WARN — 차단 아님)"),
+            ("gate-worker", "bin/a.py", " 살아 있는 기동 필수 파일은 직접 고치지 않는다: `cys repair begin --files bin/a.py --trigger <계기>`(계기는 `owner-order` · `grant` · `update` 중 하나 — 주인의 지시 · 자동 수리 권한 · 업데이트 충돌 중 해당하는 것)로 수리를 열고, begin 이 알려 주는 작업 사본을 고친 뒤 예행 · 리뷰어1 검증 · 리뷰어2 감사 서명을 받아 `cys repair submit <R-번호>` 로 제출하라. 주인의 수정 최종 승인 뒤 데몬이 적용한다."),
+            ("reapply-unrecorded", "bin/a.py", "다시 입히기 = 워커가 승인 절차로 `cys repair begin --files <파일> --trigger update`"),
+            ("reapply-vendor-first", "bin/a.py", "다시 입히기 = 워커가 승인 절차로: 수리로 고친 파일이면 `cys repair reapply <수리번호>`, 직접 고친 파일이면 `cys repair begin --files <파일> --trigger update`"),
+            ("wake-parked", "bin/a.py", "vendor-first 는 승인 절차로 다시 입히기(수리로 고친 파일이면 cys repair reapply <수리번호>, 직접 고친 파일이면 cys repair begin --files <파일> --trigger update · 주인 승인)"),
+            ("wake-legacy", "bin/a.py", "기동 필수는 승인 절차"),
+            ("merge-ticket", "bin/a.py", "리뷰어1·리뷰어2 서명 뒤: cys repair submit <새 수리 번호>  (주인의 최종 승인은 이 부서의 승인 탭)"),
+        ] {
+            assert_eq!(script_guide(key, rel, false).as_deref(), Some(want), "{key}");
+        }
+        // an edit under hooks/ carries the hooks guidance after the general words, with the path in both
+        let hook = script_guide("pack-guard", "hooks/guard.sh", false).unwrap();
+        assert_eq!(hook, format!("{} {}", GUIDE_PACK_GUARD, HOOKS_LOCAL_GUIDANCE).replace("<rel>", "hooks/guard.sh"));
+        assert_eq!(script_guide("no-such-key", "bin/a.py", false), None);
+    }
+
+    #[test]
+    fn a5795_b12_script_guides_windows() {
+        for key in SCRIPT_GUIDE_KEYS {
+            for rel in ["bin/a.py", "hooks/guard.sh"] {
+                let t = script_guide(key, rel, true).unwrap();
+                a5795_assert_says_the_facts(&format!("B12 {key}"), &t);
+                for promise in ["승인 절차", "주인 승인", "최종 승인을 받는다", "최종 승인을 받습니다", "주인의 수정 최종 승인", "승인 탭", "repair submit"] {
+                    assert!(!t.contains(promise), "a5795 B12 {key}: still says {promise}: {t}");
+                }
+                assert_eq!(t.matches("잃는 것은 없습니다").count(), 1, "a5795 B12 {key}: the facts once: {t}");
+            }
+        }
+    }
+
+    #[test]
+    fn a5795_b10_refusals_mac_bytes() {
+        assert_eq!(
+            listed_file_refusal_on("hooks/guard.sh", "cys pack-adopt", false),
+            "⛔ 거부: 'hooks/guard.sh' 은 기동 필수·보호 목록에 있는 파일입니다 — `cys pack-adopt` 는 이 파일에 출시본이 아닌 바이트를 넣지 않습니다(아무것도 쓰지 않았습니다). 이 파일을 바꾸는 길은 수리 흐름뿐입니다: 워커가 `cys repair begin --files hooks/guard.sh --trigger …` → 예행·검사 → 주인 승인(업데이트가 보관한 내 사본 hooks/guard.sh.user 을 다시 입히려면: 수리로 고친 파일이면 `cys repair reapply <수리번호>`, 직접 고친 파일이면 `cys repair begin --files hooks/guard.sh --trigger update`)."
+        );
+        assert_eq!(
+            unknown_release_refusal_on("hooks/guard.sh", "보관된 hooks/guard.sh.new", false),
+            "⛔ 거부: 'hooks/guard.sh' 은 기동 필수·보호 목록에 있는 파일이고, 이 바이너리는 보관된 hooks/guard.sh.new 의 바이트를 출시본으로 알지 못합니다(이 바이너리의 내장본·과거 출시 해시 표에 없음 — 변조된 바이트일 수도, 이 바이너리보다 새 서명 팩의 바이트일 수도 있습니다) — 아무것도 쓰지 않았습니다. 이 바이트를 살리는 길은 둘입니다: (1) 수리 흐름 — 워커가 이 사본을 후보로 `cys repair begin --files hooks/guard.sh --trigger …` → 예행·검사·서명 → 주인 승인, (2) 다음 프로그램 업데이트(그 내장본·과거 출시 표가 이 바이트를 안다)."
+        );
+        // the verbs print the host's form
+        let host = cfg!(windows);
+        assert_eq!(listed_file_refusal("a", "b"), listed_file_refusal_on("a", "b", host));
+        assert_eq!(unknown_release_refusal("a", "b"), unknown_release_refusal_on("a", "b", host));
+    }
+
+    #[test]
+    fn a5795_b10_listed_file_refusal_windows() {
+        let t = listed_file_refusal_on("hooks/guard.sh", "cys pack-adopt", true);
+        a5795_assert_says_the_facts("B10 listed_file_refusal", &t);
+        assert!(t.starts_with("⛔ 거부: 'hooks/guard.sh'") && t.contains("아무것도 쓰지 않았습니다"), "{t}");
+        assert!(t.contains("cys repair begin --files hooks/guard.sh") && !t.contains("주인 승인"), "{t}");
+        assert!(t.contains("cys pack-heal hooks/guard.sh"), "the way back names the file: {t}");
+    }
+
+    #[test]
+    fn a5795_b10_unknown_release_refusal_windows() {
+        let t = unknown_release_refusal_on("hooks/guard.sh", "보관된 hooks/guard.sh.new", true);
+        // the three facts; NOT the pack-heal way back (it would write this binary's older copy)
+        let gaps: Vec<String> = a5795_gaps(&t).into_iter().filter(|g| g != "missing cys pack-heal").collect();
+        assert!(gaps.is_empty(), "a5795 B10 unknown_release_refusal: {} - text: {t}", gaps[0]);
+        assert!(!t.contains("pack-heal") && !t.contains("주인 승인"), "{t}");
+        assert!(t.contains("다음 프로그램 업데이트") && t.contains("cys repair begin --files hooks/guard.sh"), "{t}");
+    }
     // ── F10 R2 minors (리뷰 2회차): r2-m2 불완전 순회 · r2-m3 읽는 동안 자란 파일 ──
     #[test]
     fn f10_r2m3_a_file_that_grows_past_the_cap_while_being_read_is_rejected_not_hashed_as_a_prefix() {
@@ -21074,6 +22436,8 @@ mod m11_tests {
     fn bc_only(rels: &'static [&'static str]) -> impl Fn(&str) -> bool + Send + Sync + 'static {
         move |r: &str| rels.contains(&r)
     }
+
+    include!("pack_update4_tests.rs");
 
     /// O-C8-2 순수 분류기 — 입력 갈래 전수(ruled 결과표). 각 행이 계약의 한 문장이다.
     #[test]
@@ -22203,7 +23567,11 @@ mod m11_tests {
             out
         };
         let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-        let mut stack: Vec<String> = ["recover_pack_journal", "pack_current_for", "install"].iter().map(|s| s.to_string()).collect();
+        // A5660: the boot install guard also runs before the daemon listens (main.rs boot gate) - a 4th root.
+        let mut stack: Vec<String> = ["recover_pack_journal", "pack_current_for", "install", "boot_install_permitted"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
         for r in &stack {
             assert!(names.contains(r), "census root {r} not found");
         }
@@ -22700,11 +24068,8 @@ mod m11_tests {
                 Some(composed.as_str()),
                 "{tag}: 실제 기록에서도 보존"
             );
-            assert_eq!(
-                rig.read(&format!("{MASTER_DIRECTIVE_REL}.new")).as_deref(),
-                Some(vendor_new),
-                "{tag}: 신본은 .new 로 곁에 둔다"
-            );
+            assert!(rig.read(&format!("{MASTER_DIRECTIVE_REL}.new")).is_none());
+            assert_eq!(crate::living_rules::incoming(&rig.pack,"9.9.9").unwrap()[MASTER_DIRECTIVE_REL],vendor_new);
             drop(rig);
         }
         // ③
@@ -22718,8 +24083,8 @@ mod m11_tests {
         );
         assert_eq!(
             rig.read(MASTER_DIRECTIVE_REL).as_deref(),
-            Some(vendor_new),
-            "평범한 미수정 MASTER 는 갱신된다"
+            Some(body),
+            "even a stock master waits for checked renewal"
         );
     }
 
@@ -22824,7 +24189,8 @@ mod m11_tests {
         assert_eq!(rig.read("agents.json").as_deref(), Some("{\"x\":9}\n"), "가드 1: 그 파일의 과거 vendor 본 → 갱신");
         assert_eq!(rig.read("schedule.json").as_deref(), Some(old_sched_kept), "가드 2: '되돌림' 기록 → 건너뜀");
         assert_eq!(rig.read("directives/WORKER_DIRECTIVE.md").as_deref(), Some(old_dir), "가드 3: 안전 조항을 잃는 새 규칙 문서는 바꾸지 않는다");
-        assert_eq!(rig.read("directives/WORKER_DIRECTIVE.md.new").as_deref(), Some(new_dir_drops), "가드 3 실패 → .new");
+        assert!(rig.read("directives/WORKER_DIRECTIVE.md.new").is_none());
+        assert_eq!(crate::living_rules::incoming(&rig.pack,"9.9.9").unwrap()["directives/WORKER_DIRECTIVE.md"],new_dir_drops);
         assert_eq!(rig.read("directives/MASTER_DIRECTIVE.md").as_deref(), Some(old_master), "가드 4: CEO 승격 중 MASTER 건너뜀");
         // 부서: agents.json·acl.json·schedule.json 은 cys-dept 가 다시 쓴다 — 이 규칙에 걸리지 않는다.
         let f = UpdateFacts { prev_vendor_match: true, ..UpdateFacts::default() };
@@ -23537,6 +24903,17 @@ mod m47_line_swap_tests {
                               PackScope::Base, None, None, &UpdateSources::none())
                 .expect("install_into_with");
         }
+        // Exercise the old migration as a separate operation on this private
+        // fixture. The installer itself must leave the input byte-identical.
+        fn exercise_swap(&self, rel: &str) {
+            let old = self.read(rel);
+            self.install();
+            assert_eq!(self.read(rel), old);
+            assert_eq!(crate::living_rules::incoming(&self.pack, "9.9.9").unwrap()[rel], embedded(rel));
+            assert!(!self.pack.join(format!("{rel}.new")).exists());
+            assert!(!load_merge_pending(&self.pack).contains_key(rel));
+            apply_line_swap(&self.pack, rel, &old, ceo_promoted_in(&self.pack) && rel == MASTER, "9.9.9", 1_795_000_000);
+        }
         fn plan(&self) -> InstallPlan {
             plan_install_with(&self.pack, &Self::items(), false, "9.9.9", &UpdateSources::none())
         }
@@ -23591,15 +24968,13 @@ mod m47_line_swap_tests {
         let r = Rig::new("t5");
         let before = edited_cso();
         r.write(CSO, &before);
-        r.install();
+        r.exercise_swap(CSO);
         let want = line_swap(CSO, &before).unwrap();
         assert_eq!((want.replaced.len(), want.left_edited.len(), want.left_absent.len()), (3, 1, 1), "fixture");
         assert_eq!(r.read(CSO), want.text, "only the byte-equal lines changed");
         let b = r.backups(CSO);
         assert_eq!(b.len(), 1, "one backup beside the file");
         assert_eq!(std::fs::read_to_string(&b[0]).unwrap(), before, "backup = the file before the swap");
-        assert_eq!(r.read(&format!("{CSO}.new")), embedded(CSO), "the .new copy as today");
-        assert_eq!(load_merge_pending(&r.pack).get(CSO).and_then(|e| e["kind"].as_str()), Some("new-pending"));
         let all = r.audit(CSO);
         // Z4 record-first: the pending line (every table line as left) before the change, then the settled line.
         assert_eq!(all.len(), 2, "two ledger lines: pending, then settled");
@@ -23613,7 +24988,7 @@ mod m47_line_swap_tests {
         assert!(ll.iter().any(|l| l["line"] == 115 && l["new"] == want.left_edited[0].new.as_str()));
         assert!(ll.iter().any(|l| l["line"].is_null() && l["new"] == want.left_absent[0].new.as_str()));
         // second install: nothing more
-        r.install();
+        r.exercise_swap(CSO);
         assert_eq!(r.read(CSO), want.text);
         assert_eq!(r.backups(CSO).len(), 1, "no second backup");
         assert_eq!(r.audit(CSO).len(), 2, "no further ledger line");
@@ -24095,7 +25470,7 @@ mod m47_line_swap_tests {
         let before = edited_cso();
         r.write(CSO, &before);
         FAIL_LINE_SWAP_BACKUP.with(|f| f.set(true));
-        r.install();
+        r.exercise_swap(CSO);
         FAIL_LINE_SWAP_BACKUP.with(|f| f.set(false));
         assert_eq!(r.read(CSO), before, "file untouched");
         assert!(r.backups(CSO).is_empty());
@@ -24119,7 +25494,7 @@ mod m47_line_swap_tests {
         r.write(CSO, &before);
         let p = r.pack.join(CSO);
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o444)).unwrap();
-        r.install();
+        r.exercise_swap(CSO);
         let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(mode, 0o444, "mode kept");
@@ -24140,7 +25515,8 @@ mod m47_line_swap_tests {
         let m: std::collections::BTreeMap<String, String> = [(CSO.to_string(), content_hash(&v))].into_iter().collect();
         std::fs::write(r.pack.join(INSTALL_MANIFEST), serde_json::to_string(&m).unwrap()).unwrap();
         r.install();
-        assert_eq!(r.read(CSO), embedded(CSO), "whole file by rule 바");
+        assert_eq!(r.read(CSO), v);
+        assert_eq!(crate::living_rules::incoming(&r.pack,"9.9.9").unwrap()[CSO], embedded(CSO));
         assert!(r.backups(CSO).is_empty());
         assert!(r.audit(CSO).is_empty(), "no line-swap entry");
         assert!(!r.pack.join(format!("{CSO}.new")).exists());
@@ -24169,7 +25545,8 @@ mod m47_line_swap_tests {
                 record(&r);
             }
             r.install();
-            assert_eq!(r.read(CSO), shipped, "unedited (record {with_record}): replaced whole by the shipped 0.15.2 file");
+            assert_eq!(r.read(CSO), old);
+            assert_eq!(crate::living_rules::incoming(&r.pack,"9.9.9").unwrap()[CSO], shipped);
             assert!(!r.pack.join(format!("{CSO}.new")).exists(), "unedited (record {with_record}): no .new");
             assert!(r.backups(CSO).is_empty() && r.audit(CSO).is_empty(), "unedited (record {with_record}): no line swap");
         } // each rig is dropped before the next takes PACK_ENV_LOCK
@@ -24184,7 +25561,7 @@ mod m47_line_swap_tests {
         let edited = lines.join("\n");
         r.write(CSO, &edited);
         record(&r);
-        r.install();
+        r.exercise_swap(CSO);
         let after = r.read(CSO);
         let (a, b): (Vec<&str>, Vec<&str>) = (edited.split('\n').collect(), after.split('\n').collect());
         assert_eq!(a.len(), b.len(), "edited: one line for one line");
@@ -24203,8 +25580,9 @@ mod m47_line_swap_tests {
         for e in &es {
             assert_eq!(shipped_lines.iter().filter(|l| **l == e.new).count(), 1, "the swapped-in line is a shipped line, once");
         }
-        assert_eq!(r.read(&format!("{CSO}.new")), shipped, "edited: .new = the shipped 0.15.2 file");
-        assert_eq!(load_merge_pending(&r.pack).get(CSO).and_then(|e| e["kind"].as_str()), Some("new-pending"));
+        assert_eq!(crate::living_rules::incoming(&r.pack, "9.9.9").unwrap()[CSO], shipped);
+        assert!(!r.pack.join(format!("{CSO}.new")).exists());
+        assert!(!load_merge_pending(&r.pack).contains_key(CSO));
     }
 
     /// RULING-CI-GREEN-BOTTLENECK R4 (head 605, 2026-11-30) - an EDITED v0.15.1 MASTER keeps every line the table does not
@@ -24224,7 +25602,7 @@ mod m47_line_swap_tests {
         r.write(MASTER, &edited);
         let record: std::collections::BTreeMap<String, String> = [(MASTER.to_string(), content_hash(&old))].into_iter().collect();
         std::fs::write(r.pack.join(INSTALL_MANIFEST), serde_json::to_string(&record).unwrap()).unwrap();
-        r.install();
+        r.exercise_swap(MASTER);
         let after = r.read(MASTER);
         let (a, b): (Vec<&str>, Vec<&str>) = (edited.split('\n').collect(), after.split('\n').collect());
         assert_eq!(a.len(), b.len(), "edited: one line for one line");
@@ -24240,8 +25618,9 @@ mod m47_line_swap_tests {
         }
         assert_eq!(swapped, es.len(), "edited: every table line, nothing else");
         assert_eq!(b[L285], was[L285], "edited: line 285 stays the file's own");
-        assert_eq!(r.read(&format!("{MASTER}.new")), shipped, "edited: .new = the shipped 0.15.2 file");
-        assert_eq!(load_merge_pending(&r.pack).get(MASTER).and_then(|e| e["kind"].as_str()), Some("new-pending"));
+        assert_eq!(crate::living_rules::incoming(&r.pack, "9.9.9").unwrap()[MASTER], shipped);
+        assert!(!r.pack.join(format!("{MASTER}.new")).exists());
+        assert!(!load_merge_pending(&r.pack).contains_key(MASTER));
     }
 
     /// T9 - a CEO-promoted MASTER is skipped like guard 4 (RULING-12 choice 9 b): byte for byte unchanged (header and body),
@@ -24253,7 +25632,8 @@ mod m47_line_swap_tests {
         r.write(MASTER, &ceo);
         let cso = edited_cso();
         r.write(CSO, &cso);
-        r.install();
+        r.exercise_swap(MASTER);
+        r.exercise_swap(CSO);
         assert_eq!(r.read(MASTER), ceo, "CEO-promoted MASTER byte for byte");
         assert!(r.backups(MASTER).is_empty());
         let a = r.audit(MASTER);
@@ -24272,13 +25652,13 @@ mod m47_line_swap_tests {
         let ceo = format!("# CEO\nh{}{}", CEO_SEPARATOR, v0151(MASTER));
         r.write(MASTER, &ceo);
         let p = r.plan();
-        assert_eq!(p.line_swap.len(), 2, "{:?}", p.line_swap);
+        assert!(p.line_swap.is_empty());
+        let original = [r.read(CSO), r.read(MASTER)];
         r.install();
-        for rel in [CSO, MASTER] {
-            let a = r.audit(rel);
-            let a = a.last().unwrap(); // the settled line (Z4: a change is preceded by its pending line)
-            let want = line_swap_summary(rel, a["outcome"].as_str().unwrap(), n(a, "replaced"), n(a, "left"));
-            assert!(p.line_swap.contains(&want), "plan {:?} lacks {want}", p.line_swap);
+        for (rel, before) in [CSO, MASTER].into_iter().zip(original) {
+            assert!(p.keep_user.iter().any(|p| p == rel));
+            assert_eq!(r.read(rel), before);
+            assert!(r.audit(rel).is_empty());
         }
         drop(r); // the rig holds PACK_ENV_LOCK: a second rig on this thread would wait for itself (sampled hang, 11-24)
         let r2 = Rig::new("t10b");

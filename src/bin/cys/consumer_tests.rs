@@ -89,6 +89,9 @@ mod p2_consumer_tests {
             ("src/bin/cys.rs:main:initialize_lane_identity", 1),
             ("src/bin/cys.rs:initialize_lane_identity:identity_consumer", 1),
             ("src/bin/cys.rs:initialize_lane_identity:permits_inference", 2),
+            // A4578 S6/B3 (HEAD-RULING-S6-SUITE-REDS-707.md C1): the route decision reads the rule twice (a seat lane: keep the
+            // inferred socket for transport consumers, else set CYS_SOCKET). Consumer-contract review asked of both S6 reviewers.
+            ("src/bin/cys.rs:decide_route:permits_inference", 2),
             ("src/bin/cys.rs:inferred_identity:permits_inference", 1),
             ("src/bin/cys.rs:resolved_caller_surface:permits_inference", 1),
             ("src/bin/cys.rs:<module>:ACTIVE_CONSUMER", 1),
@@ -102,7 +105,12 @@ mod p2_consumer_tests {
             ("src/bin/cys.rs:resolve_targets:target_surface", 1),
             ("src/bin/cys.rs:resolved_caller_surface:current_consumer", 1),
             ("src/bin/cys.rs:resolved_caller_surface:inferred_identity", 1),
-            ("src/bin/cys.rs:run:target_surface", 9),
+            // INT3 fix (e) (HEAD-RULING-INT3-PLAN-707 item 4): A4578 A5 P1 made `run` a wrapper that only maps a dead daemon to
+            // exit 69 (cys.rs:6461-6467) and moved the dispatch body, unchanged, into `run_command` (cys.rs:6469-7688). The 9 calls
+            // are the same arms, each a consumer that permits inference (identity_consumer cys.rs:3619-3640, pinned by
+            // p2_closed_consumer_contract): SetTitle 6559, SetStatus 6838, UsageRegister 6848, Watch 7171, Attest Pin 7200 and
+            // Verify 7221, ReadScreen 7364, Quiesce 7491, Resize 7522.
+            ("src/bin/cys.rs:run_command:target_surface", 9),
             ("src/bin/cys.rs:run_claim_role:target_surface", 1),
             ("src/bin/cys.rs:run_usage_event_stdin:target_surface", 1),
             ("src/bin/cys.rs:run_usage_report_stdin:target_surface", 2),
@@ -110,6 +118,11 @@ mod p2_consumer_tests {
             ("src/bin/cys.rs:socket_path:current_consumer", 1),
             ("src/bin/cys.rs:socket_path:inferred_identity", 1),
             ("src/bin/cys.rs:target_surface:resolved_caller_surface", 1),
+            // INT3 fix (e): A4578 A5 P1's child-process harness (src/bin/cys/a4578_red_tests.rs:522-546, #[cfg(unix)] #[test]
+            // #[ignore]). Its file is compiled only under #[cfg(test)] (cys.rs:63633), which this per-file census cannot see. It
+            // repeats main's order (socket, then initialize_lane_identity, then run: cys.rs:3786-3808) so the child CLI picks its
+            // lane as the real binary does; it reads no identity itself and is never in a release binary.
+            ("src/bin/cys/a4578_red_tests.rs:a4578_a5_cli_child:initialize_lane_identity", 1),
         ].into_iter().map(|(k,v):(&str,usize)|(k.to_owned(),v)).collect();
         assert_eq!(got,expected,"new inferred-identity reader/caller requires a consumer-contract review");
     }
@@ -269,32 +282,37 @@ fn recorder_load() -> String { String::from_utf8_lossy(&std::process::Command::n
  let claims=fs::read_dir(&claim_dir).map(|x|x.flatten().map(|e|e.file_name().to_string_lossy().into_owned()).collect::<Vec<_>>()).unwrap_or_default();
  fs::create_dir_all(&out).unwrap();fs::write(out.join("RESULT.json"),serde_json::to_vec_pretty(&json!({"root":root,"results":results,"base_claim_files":claims,"fixture_read_errors":read_errors,"scope":"real CLI and finite BASE/DEPT peers; no live daemon, no actual agent launch"})).unwrap()).unwrap();
  assert!(read_errors.is_empty(),"the recorder peer could not read a request (fixture fault, not a CLI result): {read_errors:?}");
+ // A4578 S6/B3 (HEAD-RULING-S6-SUITE-REDS-707.md A1; S6 row 7 / design point 4, ruled by head 697): a seat's command keeps its lane. Without
+ // CYS_SOCKET the mixed commands no longer fall to the BASE with an "inferred lane" line: reinject, reinject --check and launch-agent are
+ // refused (93) and send nothing; the agy usage report goes to the seat's DEPT lane. The guarded hazard stays: no BASE directive reaches DEPT.
  let mut violations=Vec::new();
- if claims.is_empty() || claims.iter().any(|p|!p.starts_with("s7-")) { violations.push(format!("reinject-check claim used inferred instead of real identity: {claims:?}")); }
+ if !claims.is_empty() { violations.push(format!("a reinject-check claim was written in the BASE pack: {claims:?}")); }
  let stamp_dir=root.join("tmp").join(format!("cys-outside-usage-{}",unsafe{libc::getuid()}));
  let base_stamp=agy_stamp_path_in(&stamp_dir,&base,7);
  let inferred_stamp=agy_stamp_path_in(&stamp_dir,&dept,9);
  let explicit_stamp=agy_stamp_path_in(&stamp_dir,&dept,7);
- if !base_stamp.exists() || inferred_stamp.exists() || !explicit_stamp.exists() {violations.push(format!("agy stamp keys: base7={} inferred9={} explicit-dept7={}",base_stamp.exists(),inferred_stamp.exists(),explicit_stamp.exists()));}
+ if base_stamp.exists() || inferred_stamp.exists() || !explicit_stamp.exists() {violations.push(format!("agy stamp keys: base7={} inferred9={} dept7={}",base_stamp.exists(),inferred_stamp.exists(),explicit_stamp.exists()));}
  fs::write(out.join("LOCAL-STATE.json"),serde_json::to_vec_pretty(&json!({"base_claims":claims,"base_stamp":base_stamp.exists(),"inferred_stamp":inferred_stamp.exists(),"explicit_stamp":explicit_stamp.exists()})).unwrap()).unwrap();
  for r in &results {
   let name=r["case"].as_str().unwrap();let explicit=r["explicit_context"]==true;
-  assert_eq!(r["rc"],0,"fixture must reach success: {r}");
-  let calls=r["calls"].as_array().unwrap();
-  let mixed=["reinject","reinject-check","launch","agy-missing-surface","agy-explicit-surface"].contains(&name);
-  let diagnostics=r["stderr"].as_str().unwrap().lines().filter(|l|l.starts_with("cys: inferred lane ")).collect::<Vec<_>>();
-  assert_eq!(diagnostics.len(),usize::from(mixed && !explicit),"diagnostic count: {r}");
-  if mixed && !explicit {
-   assert!(calls.iter().filter(|c|c["request"]["method"]!="system.identify").all(|c|c["lane"]=="BASE"),"mixed command changed the legacy target: {r}");
-   for token in [base.to_str().unwrap(),dept.to_str().unwrap(),"CYS_SOCKET","CYS_PACK_DIR"] {assert!(diagnostics[0].contains(token),"diagnostic omits {token}");}
+  let calls=r["calls"].as_array().unwrap();let stderr=r["stderr"].as_str().unwrap();
+  let pack_cmd=["reinject","reinject-check","launch"].contains(&name);
+  assert_eq!(stderr.lines().filter(|l|l.starts_with("cys: inferred lane ")).count(),0,"no 'inferred lane' line under S6: {r}");
+  if calls.iter().any(|c|c["request"]["method"]=="surface.send_text" && c["request"]["params"]["text"].as_str().unwrap_or("").contains("BASE_P2_RECORDER_MARKER")) {violations.push(format!("{name}, explicit {explicit}: BASE directive was sent"));}
+  if pack_cmd && !explicit {
+   assert_eq!(r["rc"],93,"a seat's pack command without CYS_PACK_DIR is refused: {r}");
+   let refusal=stderr.lines().filter(|l|l.starts_with("cys: nothing was done: this command needs the department's folder too")).collect::<Vec<_>>();
+   assert_eq!(refusal.len(),1,"one refusal line: {r}");
+   for token in [dept.to_str().unwrap(),"CYS_SOCKET","CYS_PACK_DIR"] {assert!(refusal[0].contains(token),"the refusal omits {token}: {r}");}
+   assert!(calls.iter().all(|c|c["request"]["method"]=="system.identify"),"a refused command sent something: {r}");
+   continue;
   }
-
-  if ["reinject","reinject-check","launch"].contains(&name) {
-   let marker=if explicit{"DEPT_P2_RECORDER_MARKER"}else{"BASE_P2_RECORDER_MARKER"};
-   let payloads=calls.iter().filter(|c|c["request"]["method"]=="surface.send_text" && c["request"]["params"]["text"].as_str().unwrap_or("").contains(marker)).collect::<Vec<_>>();
+  assert_eq!(r["rc"],0,"fixture must reach success: {r}");
+  if pack_cmd {
+   let payloads=calls.iter().filter(|c|c["request"]["method"]=="surface.send_text" && c["request"]["params"]["text"].as_str().unwrap_or("").contains("DEPT_P2_RECORDER_MARKER")).collect::<Vec<_>>();
    assert!(!payloads.is_empty(),"fixture did not exercise directive delivery: {name}, {explicit}");
-   if payloads.iter().any(|c|c["lane"] != if explicit{"DEPT"}else{"BASE"}) {violations.push(format!("{name}: BASE directive reached DEPT"));}
-  } else if !name.starts_with("agy-") { assert!(calls.iter().all(|c|c["lane"]=="DEPT"),"transport recovery/explicit control: {r}"); }
+   if payloads.iter().any(|c|c["lane"]!="DEPT") {violations.push(format!("{name}: DEPT directive left DEPT"));}
+  } else { assert!(calls.iter().all(|c|c["lane"]=="DEPT"),"a seat's command keeps its lane (transport, agy and explicit controls): {r}"); }
  }
  fs::remove_dir_all(&root).unwrap();
  assert!(violations.is_empty(),"{violations:?}");println!("BASE/DEPT recorder and explicit controls PASS");

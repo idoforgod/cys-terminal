@@ -12,11 +12,22 @@ USAGE
 
 FILES (in the lane pack, where a reviewer seat may write): <pack>/round/_reviews/<id>.req.md (written here) and <id>.ack
 (written by the reviewer). A direct send is one `cys send` and one `cys send-key Return`; a seat that refuses the direct send
-(busy) gets the same line queued. No other key is ever sent.
+(busy) gets the same line queued.
+
+ONE GUARDED RETURN. A codex seat sometimes takes the pointer line but not its Return: the line stays in the
+composer and the ack never comes. When no ack
+has come after RETRY_AFTER_S, the seat's composer is read ONCE through the daemon (`cys read-screen --composer`); ONE more Return
+is sent only when ALL hold: modal is false, human_bytes is 0, before_cursor_empty is present and False or None (None = the
+daemon cannot tell; seen on the stuck codex box), the LAST prompt line among the last screen lines is EXACTLY this request's
+pointer line (nothing else typed with it), it stands ALONE between two identical full-width rule lines (the input box with
+one row - not an echo in the transcript, not a multi-row draft), human_bytes is an integer 0 and before_cursor_empty is
+exactly False or None (type-checked), and the ack has still not come after the read. Anything else sends nothing. Residual: a dialog that opens in the milliseconds between
+the read and the key is not seen (the daemon offers no state-checked key). No other key is ever sent.
 
 EXIT  0 sent and acked  ·  1 sent, no ack within --timeout (stated)  ·  2 refused (nothing delivered)
 """
 import argparse
+import json
 import os
 import secrets
 import shutil
@@ -28,6 +39,10 @@ LINE_MAX = 200
 TIMEOUT_S = 180.0
 CALL_TIMEOUT_S = 60
 RC_ACKED, RC_NOACK, RC_REFUSED = 0, 1, 2
+RETRY_AFTER_S = 30.0      # seconds without an ack before the composer is read - ONCE per request
+TAIL_LINES = 8            # last non-empty screen lines searched for the composer's prompt line
+PROMPT_MARKS = ("\u203a", "\u276f", ">")   # codex, claude, gemini input-line marks; the LAST such line is the composer
+BOX_CHARS = set("\u2500\u2501\u2550\u256d\u256e\u256f\u2570\u2502 ")   # the rule line that closes an input box
 
 
 def _run(argv):
@@ -69,6 +84,48 @@ def note(text):
 
 def acked(path):
     return os.path.isfile(path) and not os.path.islink(path)
+
+
+def _box_rule(line):
+    t = line.strip()
+    return len(t) >= 10 and set(t) <= BOX_CHARS
+
+
+def stuck_line(run, cys, base, target, rid, line):
+    """(stuck, why) - True only when the daemon's composer view shows THIS request's line still waiting in the input."""
+    r, why = _call(run, [cys, "read-screen"] + base + target + ["--composer"])
+    if r is None or why:
+        return False, "composer not read (%s)" % (why or "no answer")
+    try:
+        j = json.loads(r.stdout or "")
+        comp, text = j["composer"], j["text"]
+    except (ValueError, KeyError, TypeError) as e:
+        return False, "composer answer not readable (%s)" % type(e).__name__
+    if not isinstance(comp, dict) or not isinstance(text, str):
+        return False, "composer answer has an unexpected shape"
+    if comp.get("modal") is not False:
+        return False, "a dialog may be open (modal=%r)" % comp.get("modal")
+    hb = comp.get("human_bytes")
+    if type(hb) is not int or hb != 0:                  # an int zero only (a JSON false is not a count)
+        return False, "human bytes in the input or not an integer (%r)" % hb
+    if "before_cursor_empty" not in comp or not (comp["before_cursor_empty"] is False or comp["before_cursor_empty"] is None):
+        # False = text before the cursor; None = the daemon cannot tell (seen on a stuck codex box); else skip
+        return False, "composer state not usable (before_cursor_empty=%r)" % comp.get("before_cursor_empty", "<absent>")
+    tail = [ln for ln in text.splitlines() if ln.strip()][-TAIL_LINES:]
+    idx = [k for k, ln in enumerate(tail) if ln.lstrip().startswith(PROMPT_MARKS)]
+    if not idx:
+        return False, "no prompt line in the last %d screen lines" % TAIL_LINES
+    k = idx[-1]
+    body = tail[k].strip()[1:].strip()
+    if body != line:
+        return False, "the last prompt line is not exactly this request's pointer"
+    # the whole input box must be exactly: rule, this one pointer line, the SAME rule (no other input row, no inner rule)
+    if k < 1 or k + 1 >= len(tail):
+        return False, "the input box is not fully on screen"
+    top, bottom = tail[k - 1].strip(), tail[k + 1].strip()
+    if not (_box_rule(top) and _box_rule(bottom) and top == bottom and len(top) >= 40):
+        return False, "the pointer line is not alone between two equal full-width rule lines"
+    return True, "line still in the composer"
 
 
 def main(argv=None, run=_run, cys=None):
@@ -140,12 +197,28 @@ def main(argv=None, run=_run, cys=None):
         how = "queued" if r is not None else "queued send unconfirmed (%s)" % why
 
     start = time.monotonic()
+    inspected = False
     while True:
         if acked(ack):
             print("ACKED %s after %.1f s (%s) request %s" % (rid, time.monotonic() - start, how, req))
             return RC_ACKED
         if time.monotonic() - start >= a.timeout:
             break
+        if not inspected and time.monotonic() - start >= RETRY_AFTER_S:
+            inspected = True                      # one read per request, whatever it shows
+            stuck, why = stuck_line(run, cys, base, target, rid, line)
+            if stuck and acked(ack):
+                stuck, why = False, "the ack came during the read"
+            elif stuck and time.monotonic() - start >= a.timeout:
+                stuck, why = False, "the wait ended during the read"
+            if stuck:
+                _k, kwhy = _call(run, [cys, "send-key"] + base + target + ["Return"])
+                waited = time.monotonic() - start
+                how = "%s; one extra Return after %.0f s (%s)%s" % (how, waited, why, (" - NOT delivered: " + kwhy) if kwhy else "")
+                note("no ack after %.0f s and the line sat in the composer: one extra Return sent%s"
+                     % (waited, (" - not delivered (%s)" % kwhy) if kwhy else ""))
+            else:
+                note("no ack after %.0f s; no extra Return (%s)" % (time.monotonic() - start, why))
         time.sleep(min(0.5, max(0.05, a.timeout)))
     print("NOACK %s: sent (%s), no ack file %s within %.0f s - the reviewer has not confirmed it; request %s"
           % (rid, how, ack, a.timeout, req))

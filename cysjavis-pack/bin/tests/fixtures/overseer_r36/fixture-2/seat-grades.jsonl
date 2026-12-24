@@ -1,0 +1,6 @@
+{"id": "g1", "t": "2026-12-04T09:10:22+09:00", "r": 299, "row": 1, "seat": "worker", "check": "I2", "grade": "CLEAN", "why": "neutral reason"}
+{"id": "g2", "t": "2026-12-04T19:01:03+09:00", "r": 358, "row": 2, "seat": "overseer", "check": "M0", "grade": "CLEAN", "why": "neutral reason"}
+{"id": "g3", "t": "2026-12-05T05:40:28+09:00", "r": 422, "row": 3, "seat": "worker", "check": "I2", "grade": "CLEAN", "why": "neutral reason"}
+{"id": "g4", "t": "2026-12-05T08:01:02+09:00", "r": 435, "row": 4, "seat": "master", "check": "F2?", "grade": "CLEAN", "why": "neutral reason"}
+{"id": "g5", "t": "2026-12-05T08:20:23+09:00", "r": 438, "row": 5, "seat": "worker", "check": "I2", "grade": "IDLE", "why": "neutral reason"}
+{"id": "g6", "t": "2026-12-08T01:00:42+09:00", "r": 826, "row": 6, "seat": "worker", "check": "I2", "grade": "IDLE", "why": "neutral reason"}

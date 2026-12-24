@@ -3,8 +3,23 @@
 
 #[path = "cys/lane_fallback.rs"]
 mod lane_fallback;
+#[path = "cys/lane_route.rs"]
+mod lane_route;
+use lane_route::{route_verdict, CallOrigin, Class, RouteVerdict};
+#[path = "cys/claude_slot_cli.rs"]
+mod claude_slot_cli;
 #[path = "cys/repair_cli.rs"]
 mod repair_cli;
+#[path = "cys/rules_arrival.rs"]
+mod rules_arrival;
+#[path = "cys/rules_give.rs"]
+mod rules_give;
+#[cfg(test)]
+#[path = "cys/rules_give_tests.rs"]
+mod rules_give_tests;
+#[cfg(test)]
+#[path = "cys/linked_start_tests.rs"]
+mod linked_start_tests;
 
 use clap::{Parser, Subcommand};
 // ★EXIT_BOOT_BUSY 정본은 lib 상수다(GUI cys-app·python javis_bootstrap 과 3자 공유 — 사본 금지).
@@ -27,6 +42,13 @@ struct Cli {
 }
 
 /// `cys kept-pane-notice` arguments (see [`Command::KeptPaneNotice`]).
+/// `cys lane-intent <lane> deleted|rollback|running|service-off`: cys-dept's hand for the owner's word and the lane's service (A5 P5)
+#[derive(clap::Args)]
+struct LaneIntentArgs {
+    lane: String,
+    word: String,
+}
+
 #[derive(clap::Args)]
 struct KeptPaneNoticeArgs {
     /// the input JSON file, or `-` for stdin: {"command", "records": [...], "ready_withheld": null | {...}}
@@ -148,6 +170,12 @@ enum Command {
         /// The sender's own missing count, for a class whose route depends on it (with --class)
         #[arg(long, requires = "class")]
         missing: Option<u64>,
+        /// The owner's order this line comes from. A "[CEO 지시]" line of the head office needs this or --no-origin
+        #[arg(long, value_name = "ORDER")]
+        origin: Option<String>,
+        /// The line comes from no order of the owner: the reason (10 characters or more), kept on record
+        #[arg(long, value_name = "REASON", conflicts_with = "origin")]
+        no_origin: Option<String>,
     },
     /// ★S1-QUIET: the lines that were NOT delivered to a head / CEO seat (the lane's seat-line ledger), on demand - or, with
     /// --decisions, one day of the CEO's decision ledger as one screen
@@ -267,6 +295,9 @@ enum Command {
         /// verify 모드 노드별 검증 대기(초) — 전역 하드캡=timeout+마진. plain drain은 무영향.
         #[arg(long, default_value_t = 20)]
         timeout: u64,
+        /// with --verify: ask only the daemon on this command's own socket (one department is restarted)
+        #[arg(long)]
+        here: bool,
     },
     /// preflight 게이트: exit 0 = running, 4 = paused (자율주행 매 action 전 확인용)
     GateCheck,
@@ -293,7 +324,7 @@ enum Command {
         /// 2-phase handshake 검증자 역할 — master cycle엔 필수 (self-clear 금지)
         #[arg(long)]
         verifier: Option<String>,
-        /// 저장 검증 파일 (반복 가능; 기본: <cwd>/_round/SESSION_STATE.md 자동 탐지)
+        /// 저장 검증 파일 (반복 가능; 기본: 그 좌석 자신의 <pack>/round/<ROLE>_TODO.md, master 는 SESSION_STATE.md 의 RESTORE CARD 도)
         #[arg(long = "save-file")]
         save_files: Vec<String>,
         /// clear 명령 override (기본: agents.json clear_cmd)
@@ -342,6 +373,20 @@ enum Command {
         /// 에이전트 resume 플래그(agents.json resume_arg) 미사용
         #[arg(long)]
         no_resume: bool,
+    },
+    /// A5834 u1: read-only pre-update check - the Claude seats a restore would bring back on another conversation than the one
+    /// they write (saved pin vs the seat's statusline file), each with the way out; exit 1 when any is listed, 2 unreadable
+    RestoreCheck {
+        #[arg(long)]
+        json: bool,
+        /// A5834 u2: also write the list the daemon's next boot step reads (the drain and the app's gate do)
+        #[arg(long)]
+        record: bool,
+    },
+    /// The rule files of this pack (soul.md and the directives)
+    Rules {
+        #[command(subcommand)]
+        action: RulesCmd,
     },
     /// T2-7 디렉티브 재주입 (+--check: 각성 핑으로 드리프트 감지 후 필요 시에만 재주입)
     Reinject {
@@ -527,6 +572,14 @@ enum Command {
     ///   the inline form, 2044 KiB without the variant and with this form — measured, debug build).
     #[command(name = "kept-pane-notice", hide = true)]
     KeptPaneNotice(KeptPaneNoticeArgs),
+    #[command(name = "lane-intent", hide = true)]
+    LaneIntent(LaneIntentArgs),
+    /// Reviewed result (A4264): `--reviewed-result TASK VERSION` or `--resolve-reviewed javis-reviewed:TASK/VERSION/SHA256`.
+    /// One TSV row on stdout, exit 0 MATCH · 10 CHANGED · 11 MISSING · 12 UNREADABLE; or exit 64 with one `REFUSED` line on
+    /// stderr. Read-only and local: reads `$CYS_PACK_DIR/round/reviewed-results/`, never the daemon. macOS only.
+    /// Everything after the entry goes to the reader exactly as given.
+    #[command(name = "reviewed-result", disable_help_flag = true)]
+    ReviewedResult,
     /// ★0.14.42 대화 승인 1회용 팀 생성 토큰 — `cys-dept create --team-token` 전용 내부 동사(도움말 비노출)
     #[command(hide = true)]
     TeamToken {
@@ -624,6 +677,12 @@ enum Command {
         /// 등급 문자열만 출력(스크립트 소비용)
         #[arg(long)]
         quiet: bool,
+        /// 팩 스크립트가 그대로 찍을 안내 문장(이 운영체제에서 되는 것만) — 열쇠는 pack::SCRIPT_GUIDE_KEYS
+        #[arg(long, value_name = "KEY", conflicts_with = "quiet")]
+        guide: Option<String>,
+        /// (--guide 전용) JSON 문자열로 출력
+        #[arg(long, requires = "guide")]
+        json: bool,
     },
     /// 공용(~/.cys/claude)·개인(~/.claude*) settings.json 에서 **지정 팩을 가리키는 훅만** 제거 —
     /// 부서 teardown 잔존 치유의 단일 진입점(G3 축1 · 제거 엔진 단일). 경로 접두가 곧 소유 ID.
@@ -851,6 +910,27 @@ enum Command {
         agent: String,
         #[arg(long)]
         cwd: Option<String>,
+        /// A4578 M1-j: the claude folder recorded for this seat (a fresh start of a known seat); the daemon pins it
+        #[arg(long = "config-dir", conflicts_with = "claude_slot")]
+        config_dir: Option<String>,
+        /// A4578 S1-R1 R1: start a held seat on the folder you choose (needs --config-dir; nothing automatic sends it)
+        #[arg(long = "resolve-hold", requires = "config_dir", conflicts_with = "claude_slot")]
+        resolve_hold: bool,
+        /// A5834 u2: start the held seat on this conversation (its session id), as the hold line says; only with --resolve-hold
+        #[arg(long)]
+        session: Option<String>,
+        /// A5816: start empty on purpose. Without it a start brings the seat's saved conversation back when its file is there
+        #[arg(long, conflicts_with = "claude_slot")]
+        fresh: bool,
+        /// Launch built-in Claude in an approved account slot for this lane.
+        #[arg(long, hide = true)]
+        claude_slot: Option<String>,
+        /// 검토자(codex·gemini) 자리의 웹 읽기를 이름을 적은 검토 하나 동안만 켠다 (web reading for one named review)
+        #[arg(long = "web-for", value_name = "REVIEW", conflicts_with = "claude_slot")]
+        web_for: Option<String>,
+        /// 검토자 울타리 없이 시작한다. 이유는 기록에 남는다 (start a reviewer without the system fence; the reason is kept)
+        #[arg(long = "no-fence", value_name = "REASON", conflicts_with_all = ["claude_slot", "web_for"])]
+        no_fence: Option<String>,
     },
     /// Boot the standard node set — 설치된 CLI만 자동 감지·기동·지침 주입. 표준 편성 4종(CSO 먼저 + worker claude + reviewer agy/codex) + 선택 grok
     Boot {
@@ -1000,6 +1080,40 @@ enum Command {
         #[command(subcommand)]
         cmd: repair_cli::RepairCmd,
     },
+    /// 막는 검사들: 무엇을 몇 번 막았는지 이름으로 보고, 이유를 적고 지나가게 한다 (the refusing checks: their count by name and their way out)
+    Refusals {
+        #[command(subcommand)]
+        action: RefusalsAction,
+    },
+    /// Typed by launch-agent into the window of a codex or gemini reviewer: starts the program behind the fence of the system and waits for it
+    #[command(hide = true)]
+    SeatFence {
+        #[arg(long)]
+        role: String,
+        #[arg(long)]
+        agent: String,
+        #[arg(long = "web-for")]
+        web_for: Option<String>,
+        #[arg(last = true, required = true)]
+        program: Vec<String>,
+    },
+    /// The hook of a fenced gemini: one tool call on stdin, yes or no on stdout
+    #[command(hide = true)]
+    SeatFenceHook,
+    /// For the daily report: what the fences refused for the first time in the last day
+    #[command(hide = true)]
+    SeatFenceNews,
+    /// The guard (hooks/guard.sh) asks about one command, given on stdin: "pass" and exit 0, or the line for the seat and exit 1
+    #[command(hide = true)]
+    ScriptGate {
+        #[arg(long)]
+        cwd: std::path::PathBuf,
+    },
+    /// 연결 도구(mcp__ 로 시작하는 도구)를 어느 자리가 쓰는지 보고, 부서장이 읽기 도구를 열거나 닫는다 (which connector tools a seat may use)
+    Connector {
+        #[command(subcommand)]
+        action: ConnectorAction,
+    },
 }
 
 /// `cys hook <event>` — 훅 이벤트별 결정 요청. 현재 UserPromptSubmit 하나뿐이다.
@@ -1044,6 +1158,12 @@ enum DaemonAction {
     Uninstall,
     /// 등록·가동 상태 확인
     Status,
+    /// Start the base daemon: register or repair its service, run it, wait until it answers (A4578 A5: no other
+    /// client starts a daemon)
+    Start,
+    /// Ask the daemon on this socket to stop its seats and end (answered on Windows only; used by `cys-dept rotate`)
+    #[command(hide = true)]
+    AskStop,
 }
 
 #[derive(Subcommand)]
@@ -1072,6 +1192,12 @@ enum QueueAction {
         /// were not delivered (newest first; --full prints the text)
         #[arg(long, conflicts_with = "expired")]
         held: bool,
+    },
+    /// Acknowledge the exact queue quarantine notice revision shown in status
+    QuarantineAck {
+        id: String,
+        #[arg(long)]
+        revision: u64,
     },
     /// Drop all undelivered queued messages for a surface
     Clear { surface: String },
@@ -1721,6 +1847,42 @@ fn parse_kept_pane_notice_input(raw: &str) -> Result<(String, Vec<Value>, Option
     Ok((command.to_string(), records.clone(), withheld))
 }
 
+/// Splits a `cys [--socket PATH] reviewed-result ...` command line after the entry: what clap checks, and the reader's
+/// arguments exactly as given. clap must not see the second part: it drops a `--` and takes the global `--socket` there,
+/// so a request the reader refuses would be answered. `None`: not this entry.
+fn split_reviewed_result(argv: Vec<std::ffi::OsString>) -> Option<(Vec<std::ffi::OsString>, Vec<std::ffi::OsString>)> {
+    let first = argv.get(1)?;
+    let entry = if first == "--socket" {
+        3
+    } else if first.as_encoded_bytes().starts_with(b"--socket=") {
+        2
+    } else {
+        1
+    };
+    if argv.get(entry)? != "reviewed-result" {
+        return None;
+    }
+    let mut head = argv;
+    let args = head.split_off(entry + 1);
+    Some((head, args))
+}
+
+/// `cys reviewed-result ...` — see [`Command::ReviewedResult`]. The reader (`cys::reviewed_result`, the reviewed crate
+/// 406a30a2) is macOS-only; elsewhere the entry refuses before reading anything (exit 64, one `REFUSED` line), never a row.
+fn run_reviewed_result(args: Vec<std::ffi::OsString>) -> i32 {
+    #[cfg(target_os = "macos")]
+    return i32::from(cys::reviewed_result::main(args));
+    #[cfg(not(target_os = "macos"))]
+    {
+        drop(args);
+        let _ = std::io::Write::write_all(
+            &mut std::io::stderr(),
+            b"REFUSED\tReviewed results can be read only on macOS.\n",
+        );
+        64
+    }
+}
+
 /// `cys kept-pane-notice --input <path|->` — see [`Command::KeptPaneNotice`]. Reuses [`kept_pane_notify_master`] (the
 /// same bounded transport, resolve and queue scan); it never calls `request()`, so it never autostarts a daemon.
 fn run_kept_pane_notice(input: &str) -> i32 {
@@ -1812,6 +1974,12 @@ const EXIT_DIRECTIVE_REFUSED: i32 = 90;
 /// verifier, 84-89 cycle-agent, then this family. 92-99 unassigned. Outside sysexits 64-78.
 const EXIT_WRITE_OUTCOME_UNKNOWN: i32 = 91;
 
+/// A6065 launch-agent: the rules were typed, the start hooks have ended, and the conversation file does not hold them. The pane is kept,
+/// nothing is typed twice. Inside the program the error stays of the 91 family (every caller already keeps the pane on it).
+/// 100, not 92-99: that range is `cys repair`'s alone (repair/types.rs), and 93 there means "a new CLI met an old daemon" (guard.sh blocks on it).
+const EXIT_RULES_NOT_DELIVERED: i32 = 100;
+const RULES_NOT_DELIVERED: &str = "RULES NOT DELIVERED";
+
 /// [결재 7ⓑ] `cycle-agent` 의 clear 는 **송신(행위)과 실효(결과)가 다르다.**
 ///
 /// 종전엔 `/clear` 키 입력을 보낸 직후 `cycle complete` + exit 0 을 냈다. 대상이 작업 중이면
@@ -1867,6 +2035,8 @@ const CYCLE_SKIPPED_TOKEN: &str = "cycle-skipped:";
 /// 된다**: 데몬이 판정한다(그 통보 뒤 사이클이 끝났으면 87 · 미해결이면 집행). ★(RR2-ROLE-2) 다만 턴 안에서 기다리거나 곧바로
 /// 재집행하지 않는다 — 점유(0단계)는 quiescing(5단계)보다 먼저 잡혀 '진행 중'을 상태로 판정할 수 없고, 점유자가 clear 전에 끝나면
 /// 데몬이 그 통보를 한 번 재배달한다(`context.threshold` · 같은 fire_id · redelivery) — 그 재배달이 다시 집행할 계기다.
+/// ★0156-FLOORDIP: also when the floor holds the clear back at the writer (`context_floor_held`: the last reading of the seat is too
+/// old): the save was asked for, no clear was sent, the alert stands and is delivered once more.
 const EXIT_CYCLE_BUSY: i32 = 88;
 const CYCLE_BUSY_TOKEN: &str = "cycle-busy:";
 /// 유휴 대기 또는 알려진 0바이트 가드 거부 상한의 보류 머리표. 새 관측으로 재시도.
@@ -2542,6 +2712,23 @@ fn statusline_session_file(entry: &Value) -> Option<String> {
 }
 
 /// clear 전후 session_file 로 실효를 판정한다(순수 · 회귀 핀 대상).
+// A pinned rollout can attest a floor-only session change. Keep it separate
+// from the historical statusline-only clear verdict and its exit codes.
+fn floor_rollout(entry: &Value) -> Option<String> {
+    if entry["agent"] != "codex" || entry["usage"]["source"] != "rollout" {
+        return None;
+    }
+    let id = entry["registered_session_id"].as_str()?;
+    let file = entry["usage"]["session_file"].as_str()?;
+    let path = std::path::Path::new(file);
+    let stem = path.file_stem()?.to_str()?;
+    (path.is_absolute() && path.extension()?.to_str()? == "jsonl"
+        && id.len() == 36 && id.bytes().enumerate().all(|(index, b)| {
+            if matches!(index, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() }
+        }) && stem.strip_suffix(id)?.ends_with('-'))
+        .then(|| file.to_owned())
+}
+
 fn clear_effect_verdict(pre: Option<&str>, post: Option<&str>) -> ClearEffect {
     match (pre, post) {
         (None, _) => ClearEffect::Unmeasurable,
@@ -3470,6 +3657,154 @@ enum ScheduleAction {
     RunNow { id: String },
 }
 
+#[derive(clap::ValueEnum, Clone, Copy)]
+enum RenewalWord {
+    Stop,
+    Go,
+    Status,
+}
+
+#[derive(clap::ValueEnum, Clone, Copy)]
+enum YesNo {
+    Yes,
+    No,
+}
+
+#[derive(Subcommand)]
+enum RulesCmd {
+    /// R3: are the rule files the approved version? One line; exit 0 approved, 1 different, 2 not compared. Read-only, no daemon
+    Check {
+        /// {"state","line"}, exit 0 (the start check reads this)
+        #[arg(long)]
+        json: bool,
+    },
+    /// The owner approved the text of a rule file: the seats work by it from their next start. First, when he said '<file> 승인':
+    /// `cys repair owner-token --path <file>` gives the token
+    Approve {
+        /// one for each file
+        #[arg(long = "owner-token", required = true)]
+        owner_token: Vec<String>,
+    },
+    /// Restore the previous approved rule set after verifying its archive.
+    Undo {
+        /// the id of the user's message that asked, kept in the renewal's book
+        #[arg(long)]
+        message: Option<String>,
+    },
+    /// The silent renewal of the rules: stop it, let it go on, or show where it stands
+    Renewal {
+        #[arg(value_enum)]
+        what: RenewalWord,
+        /// the id of the user's message that asked, kept in the renewal's book
+        #[arg(long)]
+        message: Option<String>,
+    },
+    /// May Javis use the user's Claude login to fit the rules to a new model? Without a word: the answer and the calls so far
+    Usage {
+        #[arg(value_enum)]
+        answer: Option<YesNo>,
+    },
+    /// Switch the living rules on, for this pack or for every pack without its own word
+    On {
+        #[arg(long)]
+        machine: bool,
+    },
+    /// Switch them off; this pack gets its first rule files back
+    Off {
+        #[arg(long)]
+        machine: bool,
+    },
+    /// On or off, and where that is written
+    Status,
+    /// R3: did the whole set reach a seat? From the seat's own record; exit 0 every part once, 1 no, 2 not measured
+    Seen {
+        #[arg(long)]
+        transcript: std::path::PathBuf,
+        /// the seat's name as in CYS_ROLE (worker-2)
+        #[arg(long)]
+        role: String,
+    },
+    /// The rules of one step, to read before the step comes
+    Sheet { id: String },
+    /// session-start.sh: the role is settled
+    #[command(hide = true)]
+    Begin {
+        #[arg(long, required_unless_present = "none")]
+        role: Option<String>,
+        /// the start ends without rules
+        #[arg(long, conflicts_with = "role")]
+        none: bool,
+        #[arg(long, default_value = "")]
+        transcript: String,
+        #[arg(long, default_value = "")]
+        source: String,
+    },
+    /// rules-<n>.sh: this part
+    #[command(hide = true)]
+    Part {
+        n: usize,
+        #[arg(long, default_value = "")]
+        source: String,
+        #[arg(long, default_value = "")]
+        transcript: String,
+    },
+    /// rules-look.sh: is everything there?
+    #[command(hide = true)]
+    Look,
+}
+
+/// 0.15.6, CEO A5963 and A5975 - `cys connector` (the table, the texts and the owner's list in lib `cys::connector_gate`)
+#[derive(Subcommand)]
+enum ConnectorAction {
+    /// 읽기 도구 하나를 한 역할에게 열어 준다. 부서장 자리에서만 되고, 주인님께 한 번 알린다. 바깥으로 보내거나 지우는 도구는 열리지 않는다
+    Allow {
+        /// 도구의 전체 이름 (mcp__<서버>__<도구>)
+        #[arg(required_unless_present = "list")]
+        tool: Option<String>,
+        /// cso, reviewer, planner, worker, master 가운데 하나
+        #[arg(long = "for", value_name = "ROLE", required_unless_present = "list")]
+        role: Option<String>,
+        /// 이유 (10자 이상, 기록에 남는다)
+        #[arg(long, required_unless_present_any = ["list", "remove"])]
+        reason: Option<String>,
+        /// 처음부터 쓰는 도구와 열어 준 도구를, 누가 언제 왜 열었는지와 함께 보여 준다
+        #[arg(long, conflicts_with_all = ["tool", "role", "reason", "remove"])]
+        list: bool,
+        /// 열어 준 도구를 다시 닫는다
+        #[arg(long)]
+        remove: bool,
+    },
+    /// The role gate (hooks/role-capability-gate.sh) asks for one tool: "pass" and exit 0, or the line for the seat and exit 1
+    #[command(hide = true)]
+    Gate {
+        #[arg(long)]
+        role: String,
+        #[arg(long)]
+        tool: String,
+    },
+}
+
+/// 0.15.6 rows 10-II and 11 - `cys refusals` (rules, ledger and texts in lib `cys::refusing_checks`)
+#[derive(Subcommand)]
+enum RefusalsAction {
+    /// 검사마다 막은 일과 이유를 적고 지나간 일을 이름으로 보여 준다
+    List {
+        /// 최근 얼마 동안만 (예: 7d)
+        #[arg(long, value_name = "DURATION")]
+        since: Option<String>,
+    },
+    /// 이유를 적어 이 이름 하나를 이 검사에서 지나가게 한다 (이유는 기록에 남는다)
+    Allow {
+        check: String,
+        name: String,
+        #[arg(long)]
+        reason: String,
+    },
+    /// The order ledger asks before it writes "done": one JSON object on stdin, one JSON line back (exit 0 = write it, 1 = refused)
+    #[command(hide = true)]
+    Done,
+}
+
 /// 0.15.4 item 3 — `cys owner-need`: "this seat needs the owner" records (feed kind `owner-need`; rules in lib `cys::owner_need`).
 #[derive(Subcommand)]
 enum OwnerNeedAction {
@@ -3590,6 +3925,8 @@ impl IdentityConsumer {
 
 /// Closed recovery set derived from target_surface's consumers plus basic transport queries.
 /// File-based sends and all mixed pack/local-file consumers retain the original environment.
+/// S6 exceptions (codex S6 r1 C1): below a department's daemon an EnvironmentOnly command gets that lane from decide_route (exported: its
+/// children see it); a command that also works in the pack, and `run` (its child may), is refused there by needs_pack instead.
 fn identity_consumer(command: &Command) -> IdentityConsumer {
     match command {
         Command::Identify => IdentityConsumer::Identify,
@@ -3642,11 +3979,110 @@ fn excluded_identity_diagnostic(environment: &std::path::Path, inferred: &std::p
         cys::lane::lane_key(inferred), inferred, cys::lane::lane_key(environment), environment))
 }
 
+/// S6: what each command does, in ONE table and without a catch-all arm: a new command does not compile before it has a class.
+/// Local = it asks no daemon for a target, or (daemon ...) means the base by its own rule.
+fn command_class(command: &Command) -> Class {
+    match command {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        Command::PathRepair { .. } => Class::Local,
+        #[cfg(windows)]
+        Command::WindowsPathRepair { .. } => Class::Local,
+        Command::ReviewedResult => Class::Local,
+        Command::Feed { action: FeedAction::List { .. } } | Command::Queue { action: QueueAction::List { .. } } => Class::Reads,
+        Command::NewSurface { .. } | Command::SetTitle { .. } | Command::Send { .. } | Command::SendKey { .. } | Command::SetStatus { .. }
+        | Command::UsageRegister { .. } | Command::UsageReportStdin { .. } | Command::UsageEventStdin { .. } | Command::LearnCheckpoint { .. }
+        | Command::KeptPaneNotice { .. } | Command::Pause { .. } | Command::Resume { .. } | Command::Drain { .. } | Command::Queue { .. }
+        | Command::CycleAgent { .. } | Command::NodeRecover { .. } | Command::Restore { .. } | Command::Reinject { .. } | Command::Attest { .. }
+        | Command::Approval { .. } | Command::PackUpdate { .. } | Command::Quiesce { .. } | Command::ClaimRole { .. } | Command::LaunchAgent { .. }
+        | Command::Boot { .. } | Command::ReclaimRole { .. } | Command::Hook { .. } | Command::BootIntent { .. } | Command::Resize { .. }
+        | Command::CloseSurface { .. } | Command::ReapSurface { .. } | Command::Tombstone { .. } | Command::Attach { .. } | Command::Run { .. }
+        | Command::Kill { .. } | Command::AddHealthRule { .. } | Command::Feed { .. } | Command::TeamPropose { .. } | Command::OwnerNeed { .. }
+        | Command::Learn { .. } | Command::Schedule { .. } | Command::Skill { .. } | Command::Channel { .. } => Class::Changes,
+        Command::Ping { .. } | Command::Identify { .. } | Command::List { .. } | Command::Lines { .. } | Command::UsageAccounts { .. }
+        | Command::Status { .. } | Command::Fleet { .. } | Command::GateCheck { .. } | Command::Watch { .. } | Command::ReadScreen { .. }
+        | Command::TodoPath { .. } | Command::SurfaceRole { .. } | Command::ReapDue { .. } | Command::Events { .. } | Command::Ps { .. }
+        | Command::HealthRules { .. } | Command::CostBaseline { .. } | Command::Recall { .. } | Command::RestoreCheck { .. } => Class::Reads,
+        Command::Repair { .. } | Command::Lanes { .. } | Command::PhoenixIdentity { .. } | Command::Actions { .. } | Command::LaneIntent { .. }
+        | Command::Daemon { .. } | Command::InitPack { .. } | Command::PackPlan { .. } | Command::PackMerge { .. } | Command::PackOwnership { .. }
+        | Command::PackRollback { .. } | Command::PackAdopt { .. } | Command::PackHeal { .. } | Command::HooksPrune { .. }
+        | Command::PackManifest { .. } | Command::Doctor { .. } | Command::FactoryReset { .. } | Command::License { .. }
+        | Command::PackDowngradeToFree { .. } | Command::PackRepairChannel { .. } | Command::AgentDetect { .. } | Command::GateCorpus { .. }
+        | Command::TeamToken { .. } | Command::Persona { .. } | Command::Rules { .. } | Command::Refusals { .. } | Command::Connector { .. } | Command::ScriptGate { .. } | Command::SeatFence { .. } | Command::SeatFenceHook | Command::SeatFenceNews => Class::Local,
+    }
+}
+
+/// S6: the route of a command that names no target. true = settled here; false = as ever (the base, or the found lane of the 17).
+fn decide_route(class: Class, consumer: IdentityConsumer, command: &Command, found: Option<&lane_fallback::Binding>) -> bool {
+    let origin = match found {
+        Some(b) => CallOrigin::Seat { socket: b.socket.to_string_lossy().into_owned() },
+        None if answers_outside_cys(command) => return false,
+        None => lane_route::origin_without_seat(),
+    };
+    let base = cys::default_socket_path();
+    match route_verdict(&origin, None, class == Class::Changes, &base.to_string_lossy()) {
+        RouteVerdict::Refuse(line) => no_lane(&line),
+        RouteVerdict::Unknown { exit } => {
+            eprintln!("cys: unknown: this shell gives no department; name the target: --socket <path> (paths: ~/.cys/depts.json)");
+            std::process::exit(exit)
+        }
+        RouteVerdict::To(socket) if matches!(origin, CallOrigin::Seat { .. }) => {
+            if needs_pack(command) && std::path::Path::new(&socket) != base {
+                no_lane(&format!("cys: nothing was done: this command needs the department's folder too; set both: CYS_SOCKET={socket} CYS_PACK_DIR=<its pack_dir in ~/.cys/depts.json>"));
+            }
+            if !consumer.permits_inference() { std::env::set_var(cys::ENV_SOCKET, socket); }
+            !consumer.permits_inference()
+        }
+        RouteVerdict::To(socket) => {
+            let warn = origin == CallOrigin::Detached && class == Class::Changes;
+            if warn { eprintln!("cys: no department is named (CYS_SOCKET): this goes to the head office, {socket}"); }
+            warn
+        }
+    }
+}
+
+fn no_lane(line: &str) -> ! {
+    eprintln!("{line}");
+    std::process::exit(lane_route::EXIT_NO_LANE)
+}
+
+/// M1: our hooks and status lines call these in a person's own Claude or Codex outside cys: they answer as ever.
+fn answers_outside_cys(command: &Command) -> bool {
+    matches!(command, Command::Hook { .. } | Command::BootIntent | Command::ReclaimRole { .. } | Command::UsageReportStdin { .. } | Command::UsageEventStdin { .. })
+}
+
+/// Commands that ask a daemon AND work in the pack folder, and `run`, whose child gets the route's lane (gemini M2: any pack command there).
+fn needs_pack(command: &Command) -> bool {
+    matches!(command, Command::CycleAgent { .. } | Command::NodeRecover { .. } | Command::Restore { .. } | Command::Reinject { .. } | Command::PackUpdate { .. }
+        | Command::LaunchAgent { .. } | Command::Boot { .. } | Command::TodoPath { .. } | Command::TeamPropose { .. } | Command::Schedule { .. } | Command::Skill { .. }
+        | Command::Run { .. })
+}
+
+/// Q3: the number of the seat that is CHANGED comes from CYS_SURFACE_ID. The daemon knows the caller by its parents; if it names another
+/// seat, the number is of another life: refused. It names none (an old daemon, no pane above) = as ever. Never asked for a sender.
+/// codex S6 r1 M2 (F3): ONE rule, where the target is taken (target_surface), not a list of commands. 0 = no check (no CYS_SOCKET given,
+/// or the command changes nothing), 1 = refused with 93, 2 = not given: a status line or a hook never blocks its agent.
+static SEAT_CHECK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+fn another_seats_number(mine: u64) -> Option<String> {
+    if SEAT_CHECK.load(std::sync::atomic::Ordering::Relaxed) == 0 { return None; }
+    let said = request_on_timeout(&socket_path(), "system.identify", json!({"caller": null}), lane_fallback::BUDGET).ok();
+    let real = said.and_then(|v| v["caller"]["surface_id"].as_u64()).filter(|n| *n != mine)?;
+    Some(format!("cys: nothing was done: CYS_SURFACE_ID says seat {mine}, but this shell belongs to seat {real} of that daemon; name the seat: --surface surface:{real}"))
+}
+
 fn initialize_lane_identity(command: &Command) {
     let consumer = identity_consumer(command);
     let _ = ACTIVE_CONSUMER.set(consumer);
-    if cys::env_compat(cys::ENV_SOCKET).is_some() { return; }
-    match lane_fallback::discover() {
+    let class = command_class(command);
+    if cys::env_compat(cys::ENV_SOCKET).is_some() {
+        let quiet = matches!(command, Command::UsageReportStdin { .. } | Command::UsageEventStdin { .. } | Command::Hook { .. });
+        let check = if class != Class::Changes { 0 } else if quiet { 2 } else { 1 };
+        return SEAT_CHECK.store(check, std::sync::atomic::Ordering::Relaxed);
+    }
+    if class != Class::Local && lane_route::socket_taken_away() { return; } // Q4: the base, for every command
+    let found = lane_fallback::discover();
+    if class != Class::Local && decide_route(class, consumer, command, found.as_ref().ok()) { return; }
+    match found {
         Ok(binding) => {
             if consumer.permits_inference() {
                 // Inference is not permission to spawn a daemon.
@@ -3769,10 +4205,19 @@ fn main() {
     // (`cys run -- <임의명령>`·`launch-agent` 로 뜨는 pane·팩 python 헬퍼)이 상속으로 덮인다.
     // 층1(python_command)·층2(spawn_env_pairs)가 못 닿는 임의 명령 경로의 바닥(lib.rs SOT).
     cys::seal_python_bytecode_in_process();
+    if let Some(code) = claude_slot_cli::run_child_entry() {
+        std::process::exit(code);
+    }
     // 파이프(head 등)로 출력이 끊겨도 패닉하지 않도록 SIGPIPE 기본 동작 복원
     #[cfg(unix)]
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+    // A4264 W2: the reviewed-result view is a local read-only reader. It ends here, before lane discovery
+    //   (`system.identify`), any daemon request and any autostart. clap checks only what precedes the entry.
+    if let Some((head, args)) = split_reviewed_result(std::env::args_os().collect()) {
+        let _ = Cli::parse_from(head);
+        std::process::exit(run_reviewed_result(args));
     }
     let cli = Cli::parse();
     if let Some(s) = &cli.socket {
@@ -3821,7 +4266,12 @@ fn target_surface(explicit: &Option<String>, to_role: &Option<String>) -> Result
     if let Some(s) = explicit {
         return parse_surface_ref(s).ok_or_else(|| format!("invalid surface ref: {s}"));
     }
-    if let Some(id) = caller_surface_from_env(cys::env_compat(ENV_SURFACE_ID).as_deref(), resolved_caller_surface) {
+    let from_env = cys::env_compat(ENV_SURFACE_ID);
+    if let Some(id) = caller_surface_from_env(from_env.as_deref(), resolved_caller_surface) {
+        if let Some(line) = from_env.and_then(|_| another_seats_number(id)) {
+            if SEAT_CHECK.load(std::sync::atomic::Ordering::Relaxed) == 2 { return Err(line); }
+            no_lane(&line);
+        }
         return Ok(id);
     }
     Err("no --surface/--to given and CYS_SURFACE_ID is not set".into())
@@ -4952,10 +5402,11 @@ fn run_gate_corpus(agent: &str, as_json: bool, detected: Option<&str>) -> i32 {
 ///   다시 치지 않는다.
 fn gate_guard_decide_in_boot(
     sid: u64,
+    agent: &str,
     gates: &[cys::first_run_gates::Gate],
 ) -> cys::inject_guard::Decision {
     let screen = gate_guard_screen_or_warn(sid, "부트 주입");
-    cys::inject_guard::decide(&cys::inject_guard::Observed {
+    cys::inject_guard::decide_for(&cys::inject_guard::Observed {
         screen: &screen,
         gates,
         awakened: Some(false), // 부트 창은 상수다(위 doc 참조)
@@ -4963,7 +5414,12 @@ fn gate_guard_decide_in_boot(
         readiness_legacy: cys::readiness::legacy_v1(),
         cli_versions: &[], // 위와 같은 이유(보류 판정은 버전을 보지 않는다)
         version_pin_legacy: false, // 이 자리는 확인 경계가 아니다 — 버전 축을 소비하지 않는다
-    })
+    }, &guard_markers(Some(agent)))
+}
+
+/// 0.15.6 S13: the sign of the choice cursor for the net before a typing. Codex draws `›`; the net itself knows Claude's `❯`, other programs stay as they were.
+fn guard_markers(agent: Option<&str>) -> Vec<String> {
+    agent.filter(|a| *a == "codex").and_then(|a| load_agent_spec(a).ok()).map(|s| composer_marker_of(&s)).unwrap_or_default()
 }
 
 /// ★U-14 주입·제출 가드 — **전 주입 경로 공통 그물**(`inject_text`/`inject_text_on` 안쪽 1지점).
@@ -4986,7 +5442,7 @@ fn gate_guard_check(sid: u64, stage: &str) -> Result<(), String> {
     // ★(P4-4) 코퍼스는 부트 폴링·`adapter_ready` 와 **같은 소스**에서 온다 — 종전의
     //   `builtin()` 직호출은 override 봉투가 이 그물에만 도달하지 않는 탈출구의 거짓말이었다.
     let gates = gate_corpus_for_seat(surface_agent_in(&rows, sid).as_deref());
-    let decision = cys::inject_guard::decide(&cys::inject_guard::Observed {
+    let decision = cys::inject_guard::decide_for(&cys::inject_guard::Observed {
         screen: &screen,
         gates: &gates,
         awakened,
@@ -4996,7 +5452,7 @@ fn gate_guard_check(sid: u64, stage: &str) -> Result<(), String> {
         //   버전 축은 키를 **쏘는** 자리(확인 경계)에만 든다 — H2-B.
         cli_versions: &[],
         version_pin_legacy: false,
-    });
+    }, &guard_markers(surface_agent_in(&rows, sid).as_deref()));
     match decision {
         cys::inject_guard::Decision::Send => Ok(()),
         cys::inject_guard::Decision::SendObserved(hit) => {
@@ -5118,6 +5574,10 @@ fn queued_inject_line(entry_id: &str, sid: u64) -> String {
 /// queue a second authoritative job); the line [`queued_inject_line`] says so on stderr.
 fn inject_text_sent(sid: u64, text: &str) -> Result<Sent, String> {
     // ★U-14 관문 가드 ①(붙여넣기 직전). 이 한 줄이 `inject_text` 를 부르는 모든 경로를 덮는다.
+    inject_text_receipt(sid, text, false)
+}
+
+fn inject_text_receipt(sid: u64, text: &str, cycle_resume: bool) -> Result<Sent, String> {
     gate_guard_check(sid, "디렉티브 주입")?;
     // ★(0.14.42 · 설계 C D4) 봉투는 lib 단일 정의처 — 본문 안 표지·끝 미완성 이스케이프를 살균한다(표지 없는
     //   디렉티브는 종전 바이트 그대로). 큐 폴백은 원문을 보내고, 그 원문은 데몬 다이제스트 살균(D3)이 덮는다.
@@ -5137,7 +5597,7 @@ fn inject_text_sent(sid: u64, text: &str) -> Result<Sent, String> {
             "inject",
         ),
     ) {
-        Ok(r) if r["converted"] == "one_job" => {
+        Ok(r) if r["converted"] == "one_job" || (cycle_resume && r["queued"] == true) => {
             let entry_id = r["queue_entry_id"].as_str().unwrap_or("?").to_string();
             eprintln!("{}", queued_inject_line(&entry_id, sid));
             return Ok(Sent::Queued { entry_id });
@@ -5176,6 +5636,7 @@ fn inject_text_sent(sid: u64, text: &str) -> Result<Sent, String> {
         "surface.send_key",
         json!({"surface_id": sid, "key": "Return", "authoritative": true}),
     ) {
+        Ok(r) if cycle_resume && r["queued"] == true => Ok(Sent::Queued { entry_id: r["queue_entry_id"].as_str().unwrap_or("?").into() }),
         Ok(_) => Ok(Sent::Typed),
         Err(e) if is_typing_guard_err(&e) => {
             // 본문은 이미 직접 들어갔고 **제출만** 막혔다 — Return 만 큐로 1회 전환한다
@@ -5184,11 +5645,11 @@ fn inject_text_sent(sid: u64, text: &str) -> Result<Sent, String> {
                 "[inject] 사람 입력 감지 — 입력을 멈추면 큐가 배달합니다(제출 Return --queued 1회 전환) surface={}",
                 surface_ref(sid)
             );
-            request(
+            let result = request(
                 "surface.send_key",
                 json!({"surface_id": sid, "key": "Return", "queued": true}),
             )?;
-            Ok(Sent::Typed) // the body was typed directly; only its Return waits in the queue
+            if cycle_resume { Ok(Sent::Queued { entry_id: result["queue_entry_id"].as_str().unwrap_or("?").into() }) } else { Ok(Sent::Typed) }
         }
         Err(e) => Err(e),
     }
@@ -5247,7 +5708,7 @@ fn sha256_file(path: &str) -> Option<String> {
 #[cfg(unix)]
 fn connect_raw() -> Result<std::os::unix::net::UnixStream, String> {
     let path = socket_path();
-    std::os::unix::net::UnixStream::connect(&path)
+    std::os::unix::net::UnixStream::connect(cys::seat_fence::way(&path))
         .map_err(|e| format!("cannot connect to cysd at {}: {e}", path.display()))
 }
 
@@ -5288,19 +5749,25 @@ fn connect_raw() -> Result<std::fs::File, String> {
         .map_err(|e| format!("cannot connect to cysd pipe {}: {e}", path.display()))
 }
 
-/// 온보딩④: 자동 기동 허용 — ping(순수 프로브)·daemon status는 main()에서 끈다.
+/// Probes clear it (ping, daemon status, factory-reset in main(); an inferred lane; the repair verbs): on a dead socket
+/// they keep the plain connect error and their own exit code. Named for the autostart it once allowed: since A4578 A5
+/// no client starts a daemon.
 static AUTOSTART: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-/// autostart 자격 거부: exit 2 + stderr 사유 1줄 + 처방(접속 실패 원문은 별도 출력).
-const EXIT_AUTOSTART_REFUSED: i32 = 2;
-/// 한 CLI 실행에서 spawn 시도는 1회만
-static AUTOSTART_TRIED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+/// A4578 A5 (ruling 5, addendum 2 1.5): a client whose daemon is not running exits 69 (EX_UNAVAILABLE).
+const EXIT_DAEMON_NOT_RUNNING: i32 = 69;
+thread_local! {
+    /// Set when `connect()` answers with the refusal line; `run` then turns a plain failure (exit 1) into 69.
+    static DEAD_SOCKET: std::cell::Cell<bool> = std::cell::Cell::new(false);
+}
 
 fn sibling_daemon_path() -> Option<std::path::PathBuf> {
     let name = if cfg!(windows) { "cysd.exe" } else { "cysd" };
-    std::env::current_exe()
-        .ok()?
-        .parent()
+    let exe = std::env::current_exe().ok()?;
+    // A4578 A5 P1 (head ruling P1 M2): /usr/local/bin/cys is a link into /Applications/cys.app and current_exe() gives
+    // the link (measured: _NSGetExecutablePath answers the path that was run). The plist names the resolved bundle file.
+    #[cfg(target_os = "macos")]
+    let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
+    exe.parent()
         .map(|d| d.join(name))
         .filter(|p| p.exists())
 }
@@ -5686,99 +6153,37 @@ fn spawn_detached_daemon(path: &std::path::Path) -> std::io::Result<()> {
     for k in SEAT_IDENTITY_ENV_KEYS {
         cmd.env_remove(k);
     }
+    // A4578 A5 (daemon rule 3; M3): the one direct start of `cys daemon start` runs in HOME, not in the caller's folder,
+    // and is marked, so the daemon never hands itself to the service it could not get (read by the handoff, part P2).
+    cmd.current_dir(cys::home_dir()).env("CYS_DAEMON_DIRECT_START", "1");
     cmd.spawn_policy(cys::ChildLifetime::Survivor);
     cmd.spawn().map(|_| ())
 }
 
-/// socket-ready 실측 폴링(최대 4초=40×100ms). launchd kickstart·sibling spawn 양 경로가 공유.
-fn poll_socket_ready() -> Option<ConnStream> {
-    for _ in 0..40 {
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        if let Ok(s) = connect_raw() {
-            return Some(s);
-        }
-    }
-    None
+/// A4578 A5 P1: the one line a client prints when the daemon of `socket` is not running. Names the socket and the
+/// starter: `cys daemon start` for the base, `cys-dept launch <lane>` for a department lane.
+fn dead_socket_refusal(socket: &std::path::Path, default_base: &std::path::Path) -> String {
+    let lane = cys::pack::lane_pack_for_socket(socket)
+        .and_then(|p| p.file_name()?.to_str()?.strip_prefix("pack-dept-").map(str::to_string));
+    let starter = match lane {
+        Some(lane) => format!("cys-dept launch {lane}"),
+        None if socket == default_base => "cys daemon start".to_string(),
+        None => "the cysd started with this socket as CYS_SOCKET (the base daemon: cys daemon start)".to_string(),
+    };
+    format!("cysd is not running at {} - start it with: {starter}", socket.display()).replace(['\r', '\n'], " ")
 }
 
-/// 온보딩④: 연결 실패 시 형제 cysd를 자동 기동 후 재시도 — 신규 머신 zero-setup.
-/// 옵트아웃: CYS_NO_AUTOSTART=1. (데몬 중복 기동은 cysd 자체의 flock이 차단)
-/// autostart 자격(절대경로·unix SUN_LEN·부서 팩 env 역검사)을 위임/스폰 전에 검사한다.
-/// ★W3: 기본 base 소켓이며 macOS에서 launchd가 cysd를 소유(적재)하면 launchctl kickstart로
-/// 위임한다 — 구형 CLI가 자기 옆 구형 cysd를 띄워 startup lock을 선점하고 launchd 신형과
-/// crashloop 하는 경로를 원천 차단. kickstart 실패·폴링 타임아웃 시에만 sibling fallback(개발 환경).
-/// 부서·격리 소켓은 sibling spawn 으로만 기동한다.
+/// A4578 A5 P1 (ruling 5, addendum 2 1.5 and M3; CEO A4590 "a probe must never start a daemon"): a client never starts
+/// a daemon, with or without CYS_NO_AUTOSTART. On a dead socket it answers with the one refusal line naming the starter
+/// (`dead_socket_refusal`) and marks the run, so a plain failure ends with exit 69; probes (`AUTOSTART` cleared) keep
+/// the plain connect error. The base is started by `cys daemon start` or its service, a lane by `cys-dept launch`.
 fn connect() -> Result<ConnStream, String> {
     match connect_raw() {
         Ok(s) => Ok(s),
+        Err(first) if !AUTOSTART.load(std::sync::atomic::Ordering::Relaxed) => Err(first),
         Err(first) => {
-            let opted_out = cys::env_compat("CYS_NO_AUTOSTART")
-                .map(|v| v == "1")
-                .unwrap_or(false);
-            if opted_out
-                || !AUTOSTART.load(std::sync::atomic::Ordering::Relaxed)
-                || AUTOSTART_TRIED.swap(true, std::sync::atomic::Ordering::SeqCst)
-            {
-                return Err(first);
-            }
-            // ★A3(성찰 확정): 다른 프로세스가 완전 초기화를 **진행 중**이면 데몬을 되살리지
-            // 않는다 — 되살아난 cysd 가 격리와 경합하고(살아있는 DB 이동) phoenix 로 조직까지
-            // 복원해 "설치 초기 상태" 계약을 깬다. 판정은 fail-open(TTL·pid 생존)이라 리셋이
-            // 죽어도 다음 기동을 영구히 막지 않는다(부트 체인 불가침).
-            if cys::factory_reset::reset_in_progress() {
-                return Err(
-                    "완전 초기화가 진행 중이라 데몬을 기동하지 않는다 — 끝난 뒤 다시 실행하라".into(),
-                );
-            }
-            let socket = socket_path();
-            let pack_env = cys::pack::PACK_DIR_ENV_KEYS
-                .iter()
-                .find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
-                .map(std::path::PathBuf::from);
-            let lane = match autostart_eligibility(
-                &socket,
-                &cys::default_socket_path(),
-                pack_env.as_deref(),
-            ) {
-                Ok(lane) => lane,
-                Err(msg) => {
-                    eprintln!("[cys] {msg}");
-                    eprintln!("[cys] {first}");
-                    // 수백 개 호출부가 request() 에러를 exit 1 로 접으므로 토큰 매핑이
-                    // 불가능하다. 여기서 exit 2 를 보장하고 접속 실패 원문도 함께 낸다.
-                    std::process::exit(EXIT_AUTOSTART_REFUSED);
-                }
-            };
-            #[cfg(not(target_os = "macos"))]
-            let _ = lane;
-            // launchd 위임 우선(macOS·기본 base 소켓·적재 시). 실패 시 sibling 경로로 폴백.
-            #[cfg(target_os = "macos")]
-            {
-                if lane == AutostartLane::Base
-                    && cys::launchd::should_delegate_autostart(cys::launchd::is_loaded())
-                {
-                    eprintln!("[cys] cysd not serving — delegating to launchd (launchctl kickstart)");
-                    if cys::launchd::kickstart() {
-                        if let Some(s) = poll_socket_ready() {
-                            return Ok(s);
-                        }
-                        eprintln!(
-                            "[cys] launchd kickstart did not yield a socket within 4s — falling back to sibling spawn"
-                        );
-                    } else {
-                        eprintln!("[cys] launchctl kickstart failed — falling back to sibling spawn");
-                    }
-                }
-            }
-            let Some(daemon) = sibling_daemon_path() else {
-                return Err(format!("{first} (no sibling cysd to autostart)"));
-            };
-            eprintln!("[cys] cysd not running — autostarting {}", daemon.display());
-            if spawn_detached_daemon(&daemon).is_err() {
-                return Err(first);
-            }
-            poll_socket_ready()
-                .ok_or_else(|| format!("{first} (autostarted cysd did not come up within 4s)"))
+            DEAD_SOCKET.with(|d| d.set(true));
+            Err(format!("{} ({first})", dead_socket_refusal(&socket_path(), &cys::default_socket_path())))
         }
     }
 }
@@ -5952,7 +6357,7 @@ fn rpc_timeout_message(method: &str, waited: std::time::Duration) -> String {
          처방 ① `cys ping` 으로 데몬 응답성을 확인한다.\n\
          처방 ② `cys status --json` 으로 좌석 표가 나오는지 확인한다.\n\
          처방 ③ 여전히 무응답이면 데몬을 재기동한다(macOS: `launchctl kickstart -k gui/$UID/com.cysjavis.cysd`,\n\
-         그 외: cysd 프로세스를 종료하면 다음 cys 명령이 자동 기동한다).\n\
+         그 외: cysd 프로세스를 종료한 뒤 `cys daemon start`, 부서 레인은 `cys-dept launch <부서>`).\n\
          처방 ④ 이 상한 자체가 문제라면 `{ENV_RPC_TIMEOUT}=<초>` 로 늘리거나 `0` 으로 해제한다(0 = 개정 전 무한 대기).",
         waited.as_secs()
     )
@@ -6348,6 +6753,9 @@ fn approval_detail_line(detail: &Value) -> Option<String> {
                 None => format!("[approval] 미승인 — 같은 명령의 승인({id})이 만료됐습니다. master 가 다시 서명하면 됩니다."),
             }
         }
+        "not_signed_here" => format!(
+            "[approval] 미승인 — 같은 명령의 승인({id})이 파일에 있지만 자비스 데몬이 서명했다는 기록이 없습니다. master 가 다시 서명하면 됩니다. 막힌 기록은 `cys refusals list` 로 봅니다."
+        ),
         "lane_mismatch" => {
             if flag("target_option") {
                 format!("[approval] 미승인 — 이 데몬의 승인({id})이 있지만 명령에 대상 데몬을 바꾸는 옵션(--socket 등)이 들어 있어 맞지 않습니다.")
@@ -6421,7 +6829,7 @@ fn approval_sign_ttl_bound<S: Read + Write>(
 /// `request` 의 일반형 — 무진행 상한에 **추가 상한**(`cap`)을 얹는다(작은 쪽이 이긴다).
 ///
 /// ★상한은 **연결 성립 이후**의 왕복에만 건다. connect() 자체는 자기 유계 경로다
-///   (autostart 시 socket-ready 폴링 최대 4초 — `poll_socket_ready`). 절대 벽시계 예산이
+///   (A4578 A5: no client starts a daemon, so it is one connect attempt). 절대 벽시계 예산이
 ///   필요한 호출부는 이 함수가 아니라 [`request_before`] 를 쓴다(연결까지 예산 안에 가둔다).
 fn request_with_idle_cap(
     method: &str,
@@ -6496,13 +6904,38 @@ fn request_before(
 
 // ---------- commands ----------
 
+/// A4578 A5 P1: a run that met a dead daemon (`connect()` refused) and failed plainly (exit 1) ends with 69; the other
+/// codes keep their meaning (91 = a write's outcome is unknown, 92 = held, ...).
 fn run(command: Command) -> i32 {
+    DEAD_SOCKET.with(|d| d.set(false));
+    match run_command(command) {
+        1 if DEAD_SOCKET.with(|d| d.get()) => EXIT_DAEMON_NOT_RUNNING,
+        rc => rc,
+    }
+}
+
+fn run_command(command: Command) -> i32 {
     let result = match command {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         Command::PathRepair { system, action } => return run_path_repair(system, action),
         #[cfg(windows)]
         Command::WindowsPathRepair { action } => return run_windows_path_repair(action),
         Command::Repair { cmd } => return repair_cli::run(cmd),
+        Command::Refusals { action } => return run_refusals(action),
+        Command::Connector { action } => return run_connector(action),
+        Command::ScriptGate { cwd } => return run_script_gate(&cwd),
+        Command::SeatFence { role, agent, web_for, program } => return run_seat_fence(&role, &agent, web_for.as_deref(), program),
+        Command::SeatFenceNews => {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            cys::seat_fence::news(&cys::lane::state_dir().join("seat-fence"), now).iter().for_each(|l| println!("{l}"));
+            return 0;
+        }
+        Command::SeatFenceHook => {
+            let mut call = String::new();
+            let read = std::io::Read::read_to_string(&mut std::io::stdin(), &mut call);
+            println!("{}", cys::seat_fence::web_hook(if read.is_ok() { &call } else { "search_web" }));
+            return 0;
+        }
         Command::Lanes => cys::lane::delivery_inventory(&cys::lane::state_dir())
             .map(|rows| println!("{}", json!({"ledgers": rows})))
             .map_err(|e| e.to_string()),
@@ -6615,7 +7048,7 @@ fn run(command: Command) -> i32 {
             }
         }),
 
-        Command::Send { surface, to, queued, clear_first, stdin, file, text, class, rc, missing } => {
+        Command::Send { surface, to, queued, clear_first, stdin, file, text, class, rc, missing, origin, no_origin } => {
             resolve_targets(&surface, &to).and_then(|sids| {
                 // ★(0.14.43 · J3) pane 안(자기 surface id 있음)이면 종전 그대로 숫자 · pane 밖이면 표시용 라벨 문자열(`cli:send` — env
                 //   `CYS_SENDER_LABEL` 이 있으면 `cli:<살균값>`). 직접 요청·명시 `--queued`·아래 큐 전환 폴백이 같은 값을 쓴다. 라벨은 표시·원장용이다 —
@@ -6630,6 +7063,11 @@ fn run(command: Command) -> i32 {
                 let settle_budget_env = std::env::var("CYS_SEND_SETTLE_BUDGET_MS").ok();
                 // ★B3 #4: 본문 채널은 argv·표준입력·파일 셋이며 결정은 한 곳에서 한다.
                 let body = read_send_body(&text, stdin, file.as_deref())?;
+                let tickets = tickets_checked(&sids, &body, file.as_deref())?;
+                for note in &tickets.not_judged {
+                    eprintln!("[send] {note}");
+                }
+                let origin_order = origin_checked(&sids, &body, origin.as_deref(), no_origin.as_deref())?;
                 for sid in sids {
                     let tag = if multi { format!(" → surface:{sid}") } else { String::new() };
                     // T3-13 권위 전달: clear_first는 데몬이 원자적으로(Ctrl-U 선정리 → paste → CR)
@@ -6651,6 +7089,9 @@ fn run(command: Command) -> i32 {
                                 if let Some(n) = missing {
                                     params["missing"] = json!(n);
                                 }
+                            }
+                            if let Some(o) = &origin_order {
+                                params["origin_order"] = json!(o);
                             }
                             // ★(수정 2회차 FV1-1) 정착 재시도 표식 — 재시도에만 싣는다(첫 요청은 종전 바이트). 데몬은 pause 중
                             //   재시도를 쓰지 않고 증명 없이 거부한다 → 아래 `--queued` 1회(= pause 동안 동결).
@@ -6680,11 +7121,12 @@ fn run(command: Command) -> i32 {
                             // ★(0.14.42 · A2 C1) 자동 전환(이 폴백)만 `absorb_return:true` 를 싣는다 —
                             //   데몬이 이 발신자의 **뒤따르는 짝 Return 1회**(TTL 안)를 흡수해 맨 CR·빈 큐
                             //   항목·거짓 queue_full 을 없앤다. 명시 `--queued` 는 싣지 않는다(의도적 Return 보존).
-                            let r2 = request(
-                                "surface.send_text",
-                                json!({"surface_id": sid, "text": body, "from": from, "queued": true,
-                                       "absorb_return": true}),
-                            )?;
+                            let mut params = json!({"surface_id": sid, "text": body, "from": from, "queued": true,
+                                       "absorb_return": true});
+                            if let Some(o) = &origin_order {
+                                params["origin_order"] = json!(o);
+                            }
+                            let r2 = request("surface.send_text", params)?;
                             let depth = r2["depth"].as_u64().unwrap_or(0);
                             // 구 데몬은 키가 없다(None) → 종전 안내만(보조 문구 없음 · 하위호환).
                             let absorb_secs = (r2["return_absorb"].as_bool() == Some(true))
@@ -6723,6 +7165,7 @@ fn run(command: Command) -> i32 {
                                 eprintln!("{}", plain_absorb_aux_line(n, absorb_reflex_ms));
                             }
                             warn_if_daemon_paused();
+                            cys::refusing_checks::sent(&cys::pack::pack_dir(), &tickets.gets, sid);
                             println!("QUEUED (depth {depth}){}{tag}", queue_durable_suffix(&r2));
                             continue;
                         }
@@ -6736,6 +7179,7 @@ fn run(command: Command) -> i32 {
                     if let Some(aux) = aux {
                         eprintln!("{aux}");
                     }
+                    cys::refusing_checks::sent(&cys::pack::pack_dir(), &tickets.gets, sid);
                     println!("{line}");
                 }
                 Ok(())
@@ -6917,6 +7361,17 @@ fn run(command: Command) -> i32 {
 
         Command::Status { json: as_json } => return run_status(as_json),
         Command::KeptPaneNotice(args) => return run_kept_pane_notice(&args.input),
+        Command::LaneIntent(a) => {
+            let file = cys::home_dir().join(".cys/lane-intent.json");
+            #[cfg(target_os = "macos")]
+            let off = || cys::launchd::remove_lane_service(&a.lane).map(drop);
+            #[cfg(not(target_os = "macos"))]
+            let off = || Ok(()); // a lane has no service of its own here
+            let done = if a.word == "service-off" { off() } else { cys::lane::set_owner_intent(&file, &a.lane, &a.word) };
+            return done.map_or_else(|e| { eprintln!("[cys] {e}"); 1 }, |()| 0);
+        }
+        // main() ends this entry before `run`; without its arguments the reader refuses.
+        Command::ReviewedResult => return run_reviewed_result(Vec::new()),
         Command::Fleet { json: as_json } => return run_fleet(as_json),
 
         Command::Pause { reason } => request("system.pause", json!({"reason": reason}))
@@ -6925,8 +7380,8 @@ fn run(command: Command) -> i32 {
         Command::Resume => request("system.resume", json!({}))
             .map(|_| println!("RESUMED — 동결된 큐·스케줄 재개")),
 
-        Command::Drain { verify, timeout } if verify => {
-            return run_drain_verify(timeout);
+        Command::Drain { verify, timeout, here } if verify => {
+            return run_drain_verify(timeout, here);
         }
 
         Command::Drain { .. } => {
@@ -6938,6 +7393,8 @@ fn run(command: Command) -> i32 {
                 std::thread::sleep(std::time::Duration::from_secs(12));
                 std::process::exit(0);
             });
+            // A5834 u2: the 0.15.5 updater runs this (new) drain before it stops the daemon - record the listed seats first.
+            update_listed_now(true);
             let mut n = 0;
             if let Ok(topo) = request("system.topology", json!({})) {
                 for e in topo["live"].as_array().cloned().unwrap_or_default() {
@@ -7051,6 +7508,18 @@ fn run(command: Command) -> i32 {
                         eprintln!("error: {e}");
                         1
                     }),
+                QueueAction::QuarantineAck { id, revision } => {
+                    match request("queue.quarantine_ack", json!({"notice_id": id, "revision": revision})) {
+                        Ok(_) => {
+                            println!("Queue quarantine notice {id} revision {revision} acknowledged.");
+                            0
+                        }
+                        Err(error) => {
+                            eprintln!("error: {error}");
+                            1
+                        }
+                    }
+                }
                 QueueAction::Clear { surface } => parse_surface_ref(&surface)
                     .ok_or_else(|| format!("invalid surface ref: {surface}"))
                     .and_then(|sid| request("queue.clear", json!({"surface_id": sid})))
@@ -7181,11 +7650,13 @@ fn run(command: Command) -> i32 {
             )
         }
 
-        Command::NodeRecover { surface, role } => return run_node_recover(surface, role),
+        Command::NodeRecover { surface, role } => return run_node_recover(surface, role, false),
 
         Command::Restore { cwd, include_master, no_resume } => {
             return run_restore(cwd, include_master, no_resume)
         }
+        Command::RestoreCheck { json, record } => return run_restore_check(json, record),
+        Command::Rules { action } => return run_rules(action),
 
         Command::Reinject { role, surface, check, timeout, ack_only } => {
             return run_reinject(role, surface, check, timeout, ack_only)
@@ -7422,12 +7893,25 @@ fn run(command: Command) -> i32 {
             file, take_new, keep_mine, ai, to_local, propose, yes, force_vendor, dry_run,
             force_unsafe_core, revert_merge,
         } => {
-            return run_pack_merge(
+            let reads = dry_run || (file.is_none() && revert_merge.is_none());
+            return ending_whole(reads, || run_pack_merge(
                 file, take_new, keep_mine, ai, to_local, propose, yes, force_vendor, dry_run,
                 force_unsafe_core, revert_merge,
-            );
+            ));
         }
-        Command::PackOwnership { rel, quiet } => {
+        Command::PackOwnership { rel, guide: Some(key), json, .. } => {
+            return match script_guide_line(&rel, &key, json, cys::repair::platform::on_windows()) {
+                Ok(line) => {
+                    println!("{line}");
+                    0
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    2
+                }
+            };
+        }
+        Command::PackOwnership { rel, quiet, .. } => {
             // 결정론 조회 전용(쓰기 0) — 분류 SOT 는 pack::ownership() 한 곳(pack-guard hook 이 소비).
             // ★effective 등급: 치유·prune 은 임베드/매니페스트 파일에만 작용하므로, 임베드에 없는
             // 자작 신규 파일은 등급과 무관하게 불가침 — "custom" 으로 구분해 hook 오탐을 차단한다.
@@ -7448,13 +7932,19 @@ fn run(command: Command) -> i32 {
             return 0;
         }
         Command::PackRollback { file, yes, force_vendor, force_unsafe_core } => {
-            return run_pack_rollback(file, yes, force_vendor, force_unsafe_core);
+            return ending_whole(file.is_none(), || run_pack_rollback(file, yes, force_vendor, force_unsafe_core));
         }
         Command::PackAdopt { rel, all, from, merge_after, yes } => {
             return run_pack_adopt(rel, all, from, merge_after, yes);
         }
         Command::PackHeal { rel, yes, missing_only } => {
-            return if missing_only { run_pack_heal_missing_only(&rel) } else { run_pack_heal(&rel, yes) };
+            let mut own = 0;
+            let rc = ending_whole(false, || {
+                own = if missing_only { run_pack_heal_missing_only(&rel) } else { run_pack_heal(&rel, yes) };
+                own
+            });
+            // --missing-only answers for its one file (the app brings several back one by one); what else is missing is said.
+            return if missing_only { own } else { rc };
         }
         Command::HooksPrune { pack_dir, dry_run, allow_base } => {
             return run_hooks_prune(&pack_dir, dry_run, allow_base);
@@ -7525,7 +8015,26 @@ fn run(command: Command) -> i32 {
             return run_claim_role(&role, surface, takeover_empty_seat, ClaimOpts::cli())
         }
 
-        Command::LaunchAgent { role, agent, cwd } => return run_launch_agent(&role, &agent, cwd),
+        Command::LaunchAgent { role, agent, cwd, config_dir, resolve_hold, session, fresh, claude_slot, web_for, no_fence } => {
+            if session.is_some() && !resolve_hold {
+                eprintln!("cys launch-agent: --session starts a held seat on its conversation - it needs --resolve-hold");
+                return 2;
+            }
+            if let Some(Err(why)) = session.as_deref().filter(|_| agent == "gemini").map(|id| own_agy_conversation(&role, Some(id), Some(0))) {
+                eprintln!("cys launch-agent: {why} - not started: a conversation given by hand is taken only when this seat's own record names it");
+                return 2;
+            }
+            let own = held_own_words(&role, session.as_deref());
+            if let Err(e) = fence_choice(&role, &agent, web_for, no_fence) {
+                eprintln!("{e}");
+                return 2;
+            }
+            return match claude_slot {
+                Some(slot) => claude_slot_cli::launch(&role, &agent, cwd, &slot),
+                None if !resolve_hold => start_role(&role, &agent, cwd, config_dir, fresh),
+                None => run_launch_agent_opts(&role, &agent, cwd, session.is_some(), session, false, config_dir, own, resolve_hold),
+            };
+        }
         Command::Boot { cwd, json } => return run_boot(cwd, json),
         Command::AgentDetect { json } => return run_agent_detect(json),
         Command::GateCorpus { json, agent, detected_version } => {
@@ -7856,6 +8365,158 @@ fn run_feed(action: FeedAction) -> i32 {
             eprintln!("error: {e}");
             1
         }
+    }
+}
+
+/// 0.15.6 rows 10-II and 11: `cys refusals list|allow|done`. Asks no daemon; the ledger is the lane's (CYS_PACK_DIR).
+fn run_refusals(action: RefusalsAction) -> i32 {
+    use cys::refusing_checks as rc;
+    let pack = cys::pack::pack_dir();
+    let by = std::env::var("CYS_ROLE").unwrap_or_default();
+    let done = match action {
+        RefusalsAction::List { since } => since.as_deref().map(parse_duration_secs).transpose().map(|secs| {
+            let from = secs.map(|n| (chrono::Utc::now() - chrono::Duration::seconds(n as i64)).format("%Y-%m-%dT%H:%M:%SZ").to_string());
+            print!("{}", rc::list(&pack, from.as_deref().unwrap_or("")));
+        }),
+        RefusalsAction::Allow { check, name, reason } => rc::allow(&pack, &check, &name, &reason, &by)
+            .map(|()| println!("이유를 기록했습니다. 이제 다시 하면 지나갑니다: {check} \"{name}\"")),
+        RefusalsAction::Done => {
+            let mut text = String::new();
+            let ask = std::io::stdin().read_to_string(&mut text).map_err(|e| e.to_string()).and_then(|_| serde_json::from_str(&text).map_err(|e| e.to_string()));
+            ask.map_err(|e| format!("refusals done: {e}")).map(|ask: rc::DoneAsk| match rc::done(&pack, &ask) {
+                Ok(left) => println!("{}", json!({"ok": true, "left": left.lines, "not_judged": left.not_judged})),
+                Err(say) => {
+                    println!("{}", json!({"ok": false, "say": say}));
+                    std::process::exit(1);
+                }
+            })
+        }
+    };
+    match done {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("error: {e}");
+            2
+        }
+    }
+}
+
+/// 0.15.6, CEO A5977 and A5978: does this command send something outside through a script or `ssh`? (lib `cys::script_gate`)
+fn run_script_gate(cwd: &std::path::Path) -> i32 {
+    use std::io::Read;
+    let mut command = String::new();
+    if let Err(e) = std::io::stdin().read_to_string(&mut command) {
+        eprintln!("error: {e}");
+        return 2;
+    }
+    // the guard waits 5 s: a daemon that does not answer is no yes, and it must not turn a found sending into "not read"
+    let signed = |words: &str| {
+        let ask = json!({"command": words, "cwd": cwd.to_string_lossy(), "require_ttl": true});
+        let said = request_on_timeout(&socket_path(), "approval.check", ask, std::time::Duration::from_millis(1500));
+        said.is_ok_and(|r| r["ttl_enforced"] == true && r["approved"] == true)
+    };
+    let role = std::env::var("CYS_ROLE").unwrap_or_else(|_| "-".to_string());
+    if let Err(line) = cys::script_gate::judge(&cys::pack::pack_dir(), &cys::home_dir(), cwd, &role, &command, signed) {
+        println!("{line}");
+        return 1;
+    }
+    println!("pass");
+    0
+}
+
+/// 0.15.6, CEO A5963 and A5998: `cys connector`. What is opened for good is signed for this pack, so it counts in this department only.
+fn run_connector(action: ConnectorAction) -> i32 {
+    use cys::connector_gate as gate;
+    let pack = cys::pack::pack_dir();
+    let at_pack = pack.to_string_lossy().into_owned();
+    let holds = |words: &str| request("approval.check", json!({"command": words, "cwd": at_pack})).ok()?["approved"].as_bool();
+    let signs = |words: &str| {
+        let tokens: Vec<&str> = words.split_whitespace().collect();
+        let me = cys::env_compat(ENV_SURFACE_ID).and_then(|s| parse_surface_ref(&s)).unwrap_or_default();
+        request("approval.sign", json!({"command_prefix": tokens, "command_text": words, "cwd": at_pack}))
+            .map(|r| format!("master surface:{me} ({})", r["id"].as_str().unwrap_or("?")))
+            .map_err(|e| format!("부서장 자리에서만 할 수 있습니다(부서장이 방금 바뀌었으면 1분 뒤에 됩니다). 다른 자리라면 부서장에게 한 줄로 알리세요. ({e})"))
+    };
+    let shows = |title: &str, body: &str| request("feed.push", json!({"kind": "notification", "title": title, "body": body})).map(drop);
+    let daemon = gate::Daemon { holds: &holds, signs: &signs, shows: &shows };
+    match action {
+        ConnectorAction::Gate { role, tool } => {
+            // the same question as `cys approval check --require-ttl`; no daemon or an old one = no yes
+            let signed = |words: &str| {
+                let cwd = std::env::current_dir().ok().map(|p| p.to_string_lossy().into_owned());
+                let said = request("approval.check", json!({"command": words, "cwd": cwd, "require_ttl": true}));
+                said.is_ok_and(|r| r["ttl_enforced"] == true && r["approved"] == true)
+            };
+            if let Err(line) = gate::judge(&pack, &role, &tool, signed, holds) {
+                println!("{line}");
+                DEAD_SOCKET.with(|d| d.set(false)); // a refusal is an answer, not a command that failed: it keeps 1 (`run`)
+                return 1;
+            }
+            println!("pass");
+        }
+        ConnectorAction::Allow { list: true, .. } => print!("{}", gate::list(&pack, &holds)),
+        ConnectorAction::Allow { tool, role, reason, remove, .. } => {
+            let (tool, role, reason) = (tool.unwrap_or_default(), role.unwrap_or_default(), reason.unwrap_or_default());
+            let act = if remove { gate::close } else { gate::open };
+            match act(&pack, &role, &tool, &reason, &daemon) {
+                Ok(done) => println!("{done}"),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return 2;
+                }
+            }
+        }
+    }
+    0
+}
+
+/// 0.15.6 row 11: the tickets a line names are looked at before anything is typed. Only a line from a seat that names a ticket costs the
+/// one extra question to the daemon; no seat or no answer = sent as before. Ok = who gets which ticket.
+fn tickets_checked(sids: &[u64], body: &str, file: Option<&std::path::Path>) -> Result<cys::refusing_checks::Sendable, String> {
+    let nothing = cys::refusing_checks::Sendable::default();
+    let Some(me) = cys::env_compat(ENV_SURFACE_ID).and_then(|s| parse_surface_ref(&s)) else { return Ok(nothing) };
+    let pack = cys::pack::pack_dir();
+    // a ticket sent as the body itself (--file TICKET-x.md) is named by its path
+    let line = file.map_or_else(|| body.to_string(), |f| format!("{} {body}", f.display()));
+    if cys::refusing_checks::tickets_named(&pack, &line).is_empty() {
+        return Ok(nothing);
+    }
+    let Ok(r) = request("surface.list", json!({})) else { return Ok(nothing) };
+    let seats = r["surfaces"].as_array().cloned().unwrap_or_default();
+    let roles = seats.iter().filter_map(|s| Some((s["surface_id"].as_u64()?, s["role"].as_str()?.to_string()))).collect();
+    cys::refusing_checks::send(&pack, &roles, me, sids, &line)
+}
+
+/// 0.15.6, CEO A5961: an order line from a seat of the head office says which order of the owner it comes from, or that it comes from
+/// none. Looked at before anything is typed. Ok = the origin for the request (None = nothing stated, or not asked).
+fn origin_checked(sids: &[u64], body: &str, origin: Option<&str>, no_origin: Option<&str>) -> Result<Option<String>, String> {
+    use cys::refusing_checks::{self as checks, Said};
+    let said = origin.map(Said::Order).or(no_origin.map(Said::NoOrder)).unwrap_or(Said::Nothing);
+    let in_a_seat = cys::env_compat(ENV_SURFACE_ID).is_some();
+    if !in_a_seat || !checks::hands_down(body) || !checks::is_head_office(&cys::pack::pack_dir()) {
+        if said != Said::Nothing {
+            eprintln!("[send] --origin 과 --no-origin 은 CEO 자리가 보내는 「[CEO 지시]」 줄에만 쓰입니다. 이 줄은 그대로 보냅니다.");
+        }
+        return Ok(None);
+    }
+    let pack = cys::pack::pack_dir();
+    let orders = if matches!(said, Said::NoOrder(_)) { None } else { owner_orders(&pack) };
+    let now = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
+    let to = sids.iter().map(|s| surface_ref(*s)).collect::<Vec<_>>().join(",");
+    let judged = checks::origin(&pack, orders.as_deref(), now, &to, body, said)?;
+    if !judged.note.is_empty() {
+        eprintln!("[send] {}", judged.note);
+    }
+    Ok(judged.field)
+}
+
+/// The order ledger's own answer (it takes new lines in first). None = no answer in time, or not readable.
+fn owner_orders(pack: &std::path::Path) -> Option<Vec<cys::refusing_checks::Order>> {
+    let mut cmd = cys::python_command("python3");
+    cmd.arg(pack.join("bin").join("javis_open_orders.py")).arg("--pack").arg(pack).args(["open", "--all", "--json"]);
+    match output_within(cmd, std::time::Duration::from_secs(15)) {
+        Ok((0, out)) => cys::refusing_checks::orders(&out),
+        _ => None,
     }
 }
 
@@ -9138,6 +9799,16 @@ fn run_schedule(action: ScheduleAction) -> i32 {
     }
 }
 
+/// A6682: a command that changes the pack ends with a look: a pack that lacks a shipped file is no success. It writes nothing.
+fn ending_whole(reads: bool, command: impl FnOnce() -> i32) -> i32 {
+    if reads {
+        return command();
+    }
+    let dir = cys::pack::pack_dir();
+    let sources = cys::pack::UpdateSources::for_live_pack(&dir);
+    cys::pack::whole::around(&dir, &sources, command)
+}
+
 /// CYSJavis Pack 설치: 임베드된 템플릿을 ~/.cys/pack 에 기록 (기존 파일 보존이 기본).
 /// SessionStart hook 등록도 기본 동작이다(절대지침 — 터미널 작동 순간부터 활성화).
 /// --no-install-hook으로만 끌 수 있다.
@@ -9155,7 +9826,8 @@ fn run_init_pack(force: bool, no_install_hook: bool, claude_settings: Option<Str
     ) {
         Ok(wk) => wk,
         Err(e) => {
-            eprintln!("error: {e}");
+            // A6682: one sentence with the reason and what follows; the app shows this line.
+            eprintln!("error: {e} — {}", cys::pack::whole::goes_on(&dir));
             return 1;
         }
     };
@@ -9489,11 +10161,44 @@ fn warn_if_config_target_mismatch() {
     );
 }
 
+/// 0156-PARTHOOKS: the login folder a Claude is about to use gets the start hooks it lacks (`cys::pack::serve_login_folder`), once per folder in
+/// one process. false = it could not be completed: said here in one plain line (and in the feed); the start goes on in any case.
+fn serve_login_folder(dir: &std::path::Path) -> bool {
+    static SERVED: std::sync::Mutex<Vec<(std::path::PathBuf, bool)>> = std::sync::Mutex::new(Vec::new());
+    let mut served = SERVED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, well)) = served.iter().find(|(d, _)| d == dir) {
+        return *well;
+    }
+    let lane_pack = awakening_expected_pack(&cys::socket_path(), cys::pack::pack_dir());
+    let answer = if cfg!(test) { Ok(vec![]) } else { cys::pack::serve_login_folder(dir, &lane_pack) };
+    served.push((dir.to_path_buf(), answer.is_ok()));
+    if let Some(line) = login_folder_line(dir, &answer) {
+        eprintln!("[launch-agent] {line}");
+        if answer.is_err() {
+            let _ = request("feed.push", json!({"kind": "hook-missing", "title": "시작 훅을 넣지 못함", "body": line})); // best effort, as the warning
+        }
+    }
+    answer.is_ok()
+}
+
+fn login_folder_line(dir: &std::path::Path, served: &Result<Vec<String>, String>) -> Option<String> {
+    let file = dir.join("settings.json");
+    match served {
+        Ok(added) if added.is_empty() => None,
+        Ok(added) => Some(format!("{}: 빠진 시작 훅 {}개를 넣었습니다({})", file.display(), added.len(), added.join(", "))),
+        Err(e) => Some(format!(
+            "⚠ {} 을(를) 고칠 수 없어 그대로 두었습니다({}). 좌석은 시작합니다. 이 폴더에서는 /clear·압축 뒤에 규칙이 저절로 다시 실리지 않습니다 — 파일을 바로잡으면 다음 시작 때 채워집니다.",
+            file.display(),
+            e.split_whitespace().collect::<Vec<_>>().join(" ")
+        )),
+    }
+}
+
 fn install_claude_hook(settings_path: &str, pack_dir: &std::path::Path) -> Result<String, String> {
     let added = cys::pack::merge_desired_hooks(
         std::path::Path::new(settings_path),
         pack_dir,
-        &cys::pack::AWAKENING_HOOKS,
+        &cys::pack::start_hooks(pack_dir),
     )?;
     if added.is_empty() {
         return Ok("hook already installed (skipped)".into());
@@ -11329,11 +12034,10 @@ fn diag_app_seal(ctx: &DoctorCtx) -> DiagItem {
     if !tool.exists() {
         return skip("/usr/bin/codesign 부재 — 판정 불가".into());
     }
-    // `--verify --strict` = Gatekeeper 가 보는 최상위 봉인 판정(+ 주 실행파일). `--deep` 은 쓰지
-    // 않는다: 이번 파손은 최상위 sealed resource 이고, --deep 은 중첩 서명까지 훑어 느리다.
+    // Verify nested code too. A changed helper can leave the top-level seal intact.
     // 읽기 전용·로컬·유계 연산이라 별도 타임아웃을 두지 않는다(실측: 실 번들 0.47s).
     let out = match std::process::Command::new(tool)
-        .args(["--verify", "--strict", "--verbose"])
+        .args(["--verify", "--deep", "--strict", "--verbose"])
         .arg(bundle)
         .output()
     {
@@ -11637,7 +12341,7 @@ fn hook_drift_parts(rows: &[cys::pack::HookRow]) -> Vec<String> {
         parts.push(format!("hooks 자작(extra) {}건: {} — vendor 가 모르는 파일(등급 무관)", extra.len(), extra.join(", ")));
     }
     if rows.iter().any(|r| matches!(r.state, cys::pack::HookState::Drift | cys::pack::HookState::DriftBehind)) {
-        parts.push(cys::pack::HOOKS_LOCAL_GUIDANCE.to_string());
+        parts.push(cys::pack::hooks_local_guidance(cys::repair::platform::on_windows()).to_string());
     }
     parts
 }
@@ -12221,10 +12925,11 @@ fn run_factory_reset(
     }
     if !yes {
         println!(
-            "\n⚠ 지금 열려 있는 세션(마스터·워커·부서)이 **저장 신호 없이 즉시 종료**된다 — \
+            "\n⚠ 지금 열려 있는 세션(마스터·워커·부서 {}개)이 **저장 신호 없이 즉시 종료**된다 — \
 중요한 작업은 먼저 마무리하라.\n\
              모든 부서·대화기억·작업기억이 격리되고 설치 초기 상태로 돌아간다.\n\
-             에이전트 계정 로그인(~/.cys/claude*)도 격리되어 재로그인이 필요하다."
+             에이전트 계정 로그인(~/.cys/claude*)도 격리되어 재로그인이 필요하다.",
+            cys::lane::registry_sockets(&cys::lane::registry_path()).map_or("? ".into(), |s| s.len().to_string())
         );
         // ★P2-1: 따옴표 동반 복사·NFD 자모·NBSP/전각/ZWSP 는 육안상 같은 입력이므로 같게 받고
         // (normalize_confirm_phrase), 틀리면 **사유를 말하고 최대 3회** 다시 받는다.
@@ -12345,6 +13050,15 @@ fn run_factory_reset(
     }
 }
 
+/// A5795: what `cys pack-ownership <rel> --guide <key>` prints — the script prints it as it came (rule 0: no OS check in a script).
+fn script_guide_line(rel: &str, key: &str, json: bool, windows: bool) -> Result<String, String> {
+    match cys::pack::script_guide(key, rel, windows) {
+        Some(t) if json => Ok(serde_json::json!(t).to_string()),
+        Some(t) => Ok(t),
+        None => Err(format!("cys pack-ownership: --guide '{key}' 는 없는 열쇠입니다({})", cys::pack::SCRIPT_GUIDE_KEYS.join(" · "))),
+    }
+}
+
 /// `cys pack-ownership <rel>` 의 사람용 한 줄(순수). ★F10 C3: vendor 소유 `hooks/` 파일에는 안내 문장(단일 출처 `pack::HOOKS_LOCAL_GUIDANCE`)을 덧붙인다.
 /// `--quiet` 어휘 4종({system,user,seed-once,custom})은 이 함수와 무관하게 그대로다.
 fn pack_ownership_line(rel: &str, name: &str, dept_soul: bool) -> String {
@@ -12359,7 +13073,7 @@ fn pack_ownership_line(rel: &str, name: &str, dept_soul: bool) -> String {
         }
     };
     if name == "system" && rel.starts_with("hooks/") {
-        return format!("{rel}: {name} — {meaning}\n{}", cys::pack::HOOKS_LOCAL_GUIDANCE);
+        return format!("{rel}: {name} — {meaning}\n{}", cys::pack::hooks_local_guidance(cys::repair::platform::on_windows()));
     }
     format!("{rel}: {name} — {meaning}")
 }
@@ -12447,7 +13161,7 @@ fn render_lanes_text(lanes: &[LaneDrift]) -> String {
         }
     }
     if any_drift {
-        o.push_str(&format!("{}\n", cys::pack::HOOKS_LOCAL_GUIDANCE));
+        o.push_str(&format!("{}\n", cys::pack::hooks_local_guidance(cys::repair::platform::on_windows())));
     }
     o
 }
@@ -12602,6 +13316,7 @@ const BUDGET_RESTORE_CAP_SECS: u64 = 20;
 const BUDGET_TICK_MS: u64 = 2500;
 const BUDGET_POST_MARKER_SETTLE_SECS: u64 = 2;
 const BUDGET_ACK_WAIT_SECS: u64 = 8;
+const BUDGET_HOOKS_WAIT_SECS: u64 = 10;
 const BUDGET_TRUST_SETTLE_SECS: u64 = 2;
 const BUDGET_HEARTBEAT_INTERVAL_SECS: u64 = 20;
 /// non-unix pidfile 락의 스테일 회수 임계(초). 정상 부트 최악치보다 **넉넉히 크게** 잡아
@@ -12610,6 +13325,9 @@ const BUDGET_HEARTBEAT_INTERVAL_SECS: u64 = 20;
 ///  파리티 블록의 일원으로 **항상 소스에 존재**해야 한다(H-PRED-6 이 텍스트로 대조).)
 #[allow(dead_code)]
 const BUDGET_LOCK_STALE_SECS: u64 = 900;
+/// 0.15.6 S13: how long a start of Codex waits for the record with its rules, at most. No budget of its own: only time that the same start did not
+/// need to get ready is used beyond `BUDGET_ACK_WAIT_SECS`, so the sum above stays as it is.
+const CODEX_RECORD_WAIT_MAX_SECS: u64 = 45;
 /// G35: 폴더신뢰 자동확인 재전송 상한(멱등 래치 + 이 상한으로 매 tick 재전송을 절단).
 const BUDGET_TRUST_MAX_SENDS: u32 = 2;
 
@@ -12665,11 +13383,31 @@ fn boot_lock_already_held() -> bool {
 /// 한다 — 중복 스폰 창을 '무제한'에서 '대기 상한 이후의 꼬리'로 줄이는 것이 이 게이트의 목적이고,
 /// 최종 중복 방어는 데몬의 특권 가드·live-slot 계약이다(가용성 우선).
 fn acquire_launch_lock() -> Option<LockHold> {
+    launch_lock_within(4).unwrap_or_else(|()| {
+        eprintln!(
+            "[launch-agent] boot 락 대기 상한 초과 — 직렬화 없이 진행(중복은 데몬 특권 \
+             가드·live-slot 계약이 방어). 동시 부트가 진행 중일 수 있다."
+        );
+        None
+    })
+}
+
+/// A4578 S2 m0 (HEAD 707): a restore's wait for another start's launch lock, both ways (fresh and in-seat): TICK x 24 = 60 s,
+/// the number javis_budget.launch_lock_wait_max_s models. Still busy then = busy: the restore starts nothing (EXIT_BOOT_BUSY).
+const RESTORE_LOCK_TICKS: u64 = 24;
+
+/// S2 r2 (codex M0, M1): run_launch_agent_opts to run_restore when the read under the lock leaves the role alone; never a process exit (only
+/// run_restore asks with restore = true). LEFT = closed or taken (no start, no failure), UNREAD = the daemon could not be read (a failure).
+const RESTORE_LEFT: i32 = -1;
+const RESTORE_UNREAD: i32 = -2;
+
+/// S2: wait until the other start is through, at most `ticks` x 2.5 s. Ok(None) = run_boot holds it already; Err = still busy.
+fn launch_lock_within(ticks: u64) -> Result<Option<LockHold>, ()> {
     if boot_lock_already_held() {
-        return None; // 이미 상위(run_boot)가 쥐고 있다 — 재획득은 자기 교착이다.
+        return Ok(None); // 이미 상위(run_boot)가 쥐고 있다 — 재획득은 자기 교착이다.
     }
     let deadline = std::time::Instant::now()
-        + std::time::Duration::from_millis(BUDGET_TICK_MS * 4);
+        + std::time::Duration::from_millis(BUDGET_TICK_MS * ticks);
     loop {
         match acquire_boot_lock() {
             // ★플래그를 여기서 세우지 않는다(의도): 세우면 이 함수가 반환한 guard 가 drop 된 뒤에도
@@ -12677,14 +13415,10 @@ fn acquire_launch_lock() -> Option<LockHold> {
             //   락을 아예 건너뛴다(`cys restore` 처럼 한 프로세스가 여러 role 을 순차 기동하는 경로에서
             //   2번째부터 커버리지가 조용히 사라진다). 플래그의 유일한 writer 는 run_boot 다 —
             //   그쪽은 함수 전체 수명 동안 guard 를 쥐고 있어 참/거짓이 실제 보유 상태와 일치한다.
-            BootLock::Acquired(g) => return Some(g),
+            BootLock::Acquired(g) => return Ok(Some(g)),
             BootLock::Busy => {
                 if std::time::Instant::now() >= deadline {
-                    eprintln!(
-                        "[launch-agent] boot 락 대기 상한 초과 — 직렬화 없이 진행(중복은 데몬 특권 \
-                         가드·live-slot 계약이 방어). 동시 부트가 진행 중일 수 있다."
-                    );
-                    return None;
+                    return Err(());
                 }
                 std::thread::sleep(std::time::Duration::from_millis(300));
             }
@@ -13401,6 +14135,41 @@ mod seat_latch_negation_tests {
         );
     }
 
+    /// A7135 C: a failed start is held by what it had proven itself, once, and only for its own role and conversation. No daemon is asked here.
+    #[test]
+    fn a7135_c_a_failed_start_is_held_by_what_it_had_proven() {
+        for (role, agent, id, held) in [("r1", "gemini", "id-1", true), ("r2", "gemini", "id-1", false), ("r1", "claude", "id-1", false), ("r1", "gemini", "id-2", false)] {
+            AGY_TOOK_UP.set(Some(("r1".into(), "id-1".into())));
+            assert_eq!(agy_held(role, agent, Some(id)), held, "{role} {agent} {id}");
+        }
+        AGY_TOOK_UP.set(Some(("r1".into(), "id-1".into())));
+        assert_eq!([agy_held("r1", "gemini", Some("id-1")), agy_held("r1", "gemini", Some("id-1"))], [true, false], "it counts once");
+    }
+
+    /// A7135: dead = never seen, no child process of the shell, and the start line was run. Each one missing = not known.
+    #[test]
+    fn a7135_a_program_that_never_came_up_is_known_by_its_empty_window() {
+        let row = |alive: Value, seat: &str| vec![json!({"surface_id": 7, "agent": "claude", "agent_alive": alive, "seat": seat})];
+        let typed = format!("CLAUDE_CONFIG_DIR=\"/x\" claude --resume {}", "a".repeat(60));
+        let (waits, ran) = (format!("$ {}\n{}\n", &typed[..70], &typed[70..]), format!("$ {typed}\nError: no such conversation\n$ "));
+        assert!(never_came_up(&row(Value::Null, "empty"), 7, &typed, &ran));
+        for (alive, seat) in [(Value::Null, "occupied"), (Value::Null, "unknown"), (json!(true), "empty"), (json!(false), "empty")] {
+            assert!(!never_came_up(&row(alive.clone(), seat), 7, &typed, &ran), "{alive} {seat}");
+        }
+        for (sid, typed, screen) in [(7, typed.as_str(), waits.as_str()), (7, typed.as_str(), " \n"), (7, "", ran.as_str()), (8, typed.as_str(), ran.as_str())] {
+            assert!(!never_came_up(&row(Value::Null, "empty"), sid, typed, screen), "{sid} [{screen}]");
+        }
+        // a prompt that comes late: the line is typed, or not even shown, and what follows is the start file of the shell. Not run = not dead
+        for late in [format!("{typed}\nloading 1\nloading 2\n"), format!("loading\n{typed}\nloading\nloading\n"), "Windows PowerShell\nCopyright (C) Microsoft\n".to_string()] {
+            assert!(!never_came_up(&row(Value::Null, "empty"), 7, &typed, &late), "[{late}]");
+        }
+        // a prompt without one of the usual last characters is known by standing before the typed line on its row: one line, two lines, a wrapped line
+        let (head, rest) = typed.split_at(50);
+        for theme in [format!("{typed}\n➜  ~ {typed}\nError: gone\n➜  ~ \n"), format!("~/work\nx> {typed}\nError: gone\n~/work\nx> \n"), format!("x> {head}\n{rest}\nError: gone\nx> \n")] {
+            assert!(never_came_up(&row(Value::Null, "empty"), 7, &typed, &theme), "[{theme}]");
+        }
+    }
+
     /// ★★M2 검체(2026-08-24) — **관문 통과 → 재부트 → 주입**. 보류에서 빠져나오는 길이 있다.
     ///
     /// 【고치는 결함】 `run_boot` 의 `gate_pending` 분기는 출력 후 `continue` 뿐이었다.
@@ -13862,7 +14631,7 @@ mod seat_latch_negation_tests {
         //   and after the ack proves that an UNKNOWN submit landed (an UNKNOWN is not a success, so it is not cleared at
         //   submit time). The contract — never clear before the submit — is what this pin keeps.
         let inj = fn_body("inject_directive_after_ready");
-        let inject_at = inj.find("inject_text(sid, &directive)").expect("제출 지점");
+        let inject_at = inj.find("inject_text_sent(sid, &directive)").expect("제출 지점");
         let clears: Vec<usize> = inj.match_indices("clear_gate_pending(sid);").map(|(i, _)| i).collect();
         assert_eq!(clears.len(), 2, "표식 해제 지점이 2곳(PASSED 직후 · UNKNOWN 의 ack 확인 뒤)이 아니다");
         assert!(clears.iter().all(|&c| c > inject_at), "표식 해제가 제출보다 앞이다 — 중단 시 [RESTORE] 가 소실된다");
@@ -15403,7 +16172,7 @@ fn run_boot(cwd: Option<String>, as_json: bool) -> i32 {
             }
         }
         println!("· {agent}: 기동 시작 (role={role})…");
-        let launch_rc = run_launch_agent(role, agent, cwd.clone());
+        let launch_rc = start_role(role, agent, cwd.clone(), None, false);
         if launch_rc == cys::EXIT_GATE_PENDING {
             // ★(U-11) pane 은 떴고 프로세스도 살아 있다 — 실패로 계상하지 않는다.
             //   U-10 이 **좌석 경로**의 같은 상태에 이미 준 판정과 같은 값을 쓴다(같은 사실 =
@@ -15420,20 +16189,20 @@ fn run_boot(cwd: Option<String>, as_json: bool) -> i32 {
         if launch_rc == 0 {
             outcomes.push(json!({"role": role, "agent": agent, "outcome": "launched",
                                  "mandatory": mandatory}));
-        } else if launch_rc == EXIT_DIRECTIVE_REFUSED || launch_rc == EXIT_WRITE_OUTCOME_UNKNOWN {
+        } else if [EXIT_DIRECTIVE_REFUSED, EXIT_WRITE_OUTCOME_UNKNOWN, EXIT_RULES_NOT_DELIVERED].contains(&launch_rc) {
             // ★(B-360 R2 revise · S23 · option a) launch-agent KEPT the pane (and recorded it). The outcome keeps the fatal
             //   value `failed` (same fatal accounting in both channels: boot's exit AND javis_bootstrap's JSON verdict,
             //   which reads only failed|missing); the kept pane is labelled in `kept_pane` with the right hint.
             println!("· {agent}: 기동 — pane kept after a REFUSED / UNKNOWN write (not a broken install) — 나머지 노드는 계속 진행");
             outcomes.push(boot_launch_kept_pane(role, agent, *mandatory, launch_rc));
         } else {
-            println!("· {agent}: 기동 실패 — 나머지 노드는 계속 진행");
-            outcomes.push(json!({"role": role, "agent": agent, "outcome": "failed",
-                                 "mandatory": mandatory,
-                                 "install_hint": install_hint(agent)}));
+            let row = boot_launch_failed(role, agent, *mandatory, launch_rc);
+            println!("· {agent}: {} — 나머지 노드는 계속 진행", row["hint"].as_str().unwrap_or("기동 실패"));
+            outcomes.push(row);
         }
     }
     // ★(M3) 집계는 **전부 typed outcome 에서 파생**한다(손 계상 0 — 위 선언부 주석 참조).
+    tell_empty_seats();
     let summary = boot_summary_buckets(&outcomes);
     let b = |k: &str| summary.get(k).and_then(|v| v.as_u64()).unwrap_or(0);
     let (fatal_failed, fatal_gate_pending) = (b("fatal_failed"), b("fatal_gate_pending"));
@@ -15501,8 +16270,9 @@ fn boot_launch_kept_pane(role: &str, agent: &str, mandatory: bool, rc: i32) -> V
         .and_then(|x| x["surface_id"].as_u64())
         .map(surface_ref)
         .unwrap_or_else(|| "the new pane".to_string());
-    let unknown = rc == EXIT_WRITE_OUTCOME_UNKNOWN;
+    let unknown = rc == EXIT_WRITE_OUTCOME_UNKNOWN || rc == EXIT_RULES_NOT_DELIVERED;
     let (label, hint) = match (write, unknown) {
+        (_, true) if rc == EXIT_RULES_NOT_DELIVERED => ("directive_unknown", format!("{RULES_NOT_DELIVERED}: `cys reinject --role {role}` types them again ({sref})")),
         ("launch", true) => (
             "launch_unknown",
             format!("check the seat (`cys read-screen --surface {sref}`): an agent at its prompt needs `cys reinject --role {role}`, an empty shell needs `cys restore`"),
@@ -15513,6 +16283,15 @@ fn boot_launch_kept_pane(role: &str, agent: &str, mandatory: bool, rc: i32) -> V
     };
     json!({"role": role, "agent": agent, "outcome": "failed", "mandatory": mandatory,
            "kept_pane": label, "surface_ref": sref, "launch_rc": rc, "hint": hint})
+}
+
+/// The boot record of a start that made no seat: `failed`, the team is not whole. A held seat (rc 92) is no broken install: its own words.
+fn boot_launch_failed(role: &str, agent: &str, mandatory: bool, rc: i32) -> Value {
+    let (key, text) = match rc {
+        cys::EXIT_HELD_LOGIN_FOLDER => ("hint", format!("hold - not started, and not a broken install: `cys launch-agent --role {role} --agent {agent}` says why and what starts it")),
+        _ => ("install_hint", install_hint(agent).to_string()),
+    };
+    json!({"role": role, "agent": agent, "outcome": "failed", "mandatory": mandatory, key: text})
 }
 
 /// `cys boot` bare exit 판정의 **순수 함수**(W4 · ★M3 에서 78 추가) — 0/1/75/78 네 의미의 단일
@@ -15666,7 +16445,7 @@ fn boot_node_recover(sref: &str, role: &str) -> i32 {
     if let Some(rc) = std::env::var("CYS_B360_TEST_NODE_RECOVER_RC").ok().and_then(|v| v.parse::<i32>().ok()) {
         return rc;
     }
-    run_node_recover(Some(sref.to_string()), Some(role.to_string()))
+    run_node_recover(Some(sref.to_string()), Some(role.to_string()), true)
 }
 
 /// 죽음 확정 좌석의 reclaim 에스컬레이션 — 팩 헬퍼(`javis_boot_node.py --reclaim`)에 위임한다.
@@ -15860,14 +16639,77 @@ fn trust_prompt_hit(
 /// agents.json에서 어댑터 스펙 로드.
 /// ★(0.14.39 · D-04) 알려진 옛 vendor 마커만 필드 계층 뒤 메모리 승격한다(디스크 무접촉).
 /// 승격은 매 launch 에 반복될 수 있으므로 고지하지 않는다(신규 관문 키 보강과 같은 소음 규율).
+/// What `cys launch-agent` was told about the fence of this one start: the review that may read the web, or the reason to go without.
+static FENCE_WEB: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+static FENCE_OFF: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+fn fence_choice(role: &str, agent: &str, web_for: Option<String>, no_fence: Option<String>) -> Result<(), String> {
+    use cys::refusing_checks::MIN_REASON;
+    let Some((name, why)) = web_for.as_ref().map(|id| ("launch:web", id)).or(no_fence.as_ref().map(|r| ("launch:no-fence", r))) else { return Ok(()) };
+    if cys::seat_fence::program(role, agent).is_none() {
+        return Err(format!("{role} / {agent}: 이 선택은 codex 와 gemini 검토자 자리에만 있습니다."));
+    }
+    if web_for.is_some() && !cys::seat_fence::plain_id(why) {
+        return Err("--web-for 에는 검토 이름을 적으세요(영문, 숫자, - _ . 만).".into());
+    }
+    if no_fence.is_some() && why.trim().chars().count() < MIN_REASON {
+        return Err(format!("--no-fence 에는 이유를 {MIN_REASON}자 이상으로 적으세요. 이유는 기록에 남습니다."));
+    }
+    if !cys::seat_fence::noted(role, name, "allowed", why.trim()) {
+        return Err("기록을 남기지 못해 시작하지 않았습니다(cys refusals 의 기록 파일).".into());
+    }
+    web_for.map(|id| FENCE_WEB.set(id));
+    no_fence.map(|r| FENCE_OFF.set(r));
+    Ok(())
+}
+
+/// CEO A5982: the line typed for a codex or gemini reviewer starts the program behind the fence of the system. On the Mac a line that cannot be fenced is not typed.
+fn fenced_launch(line: String, role: &str, agent: &str) -> Result<String, String> {
+    if cys::seat_fence::program(role, agent).is_none() || FENCE_OFF.get().is_some() {
+        return Ok(line);
+    }
+    let me = std::env::current_exe().map_err(|e| e.to_string())?;
+    let hooks = cys::lane::state_dir().join("seat-fence").join(role);
+    if cfg!(windows) {
+        cys::seat_fence::write_hook(&hooks, &me)?;
+    }
+    let web = FENCE_WEB.get().map(String::as_str);
+    let typed = cys::seat_fence::behind(&line, role, agent, web, &me.display().to_string(), cfg!(windows), &hooks.display().to_string())
+        .or_else(|e| if cfg!(target_os = "macos") { Err(e) } else { eprintln!("[launch-agent] {role}: {e} 울타리 없이 시작합니다."); Ok(line.clone()) })
+        .map_err(|e| format!("검토자 울타리를 치지 못해 시작하지 않았습니다: {e}\n그래도 시작하려면: cys launch-agent --role {role} --agent {agent} --no-fence \"<이유>\""))?;
+    if cfg!(windows) {
+        eprintln!("[launch-agent] {role}: {}", cys::seat_fence::said_on_windows(&line, &typed));
+    }
+    Ok(typed)
+}
+
+/// The process that stays in the window of a fenced reviewer.
+#[cfg(unix)]
+fn run_seat_fence(role: &str, agent: &str, web_for: Option<&str>, program: Vec<String>) -> i32 {
+    match cys::seat_fence::run(role, agent, web_for, program) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("검토자 울타리를 치지 못해 시작하지 않았습니다: {e}\n그래도 시작하려면 부서장이 자기 창에서: cys launch-agent --role {role} --agent {agent} --no-fence \"<이유>\"");
+            78
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn run_seat_fence(_: &str, _: &str, _: Option<&str>, _: Vec<String>) -> i32 {
+    eprintln!("cys seat-fence: 이 운영체제에는 없습니다.");
+    2
+}
+
 /// ★S1-SUPERVISOR 19b S6 (RULING-S1-SUPERVISOR-03 (c2)): the command a launch / relaunch types for `role` on adapter
 /// `agent` - the adapter cmd plus the role's extra launch arguments (role_launch_args). boot_agent_on_surface calls it: the
 /// one point launch-agent, node-recover and in-seat restore pass through (restore-fresh and the phoenix fallback reach it
 /// through launch-agent). The agent NAME is untouched (it stays the adapter key, e.g. "claude").
 /// ★19b FIX 1 V1 (codex M1 + gemini major 3): for role overseer* the model is a RULE, not a default - the builder REFUSES
 /// (Err, the launch does not start) unless the adapter is claude and the typed command carries exactly one
-/// `--model OVERSEER_MODEL` / `--model=OVERSEER_MODEL`: an empty / other-model `_role_args`, a non-claude adapter or an adapter
-/// cmd with its own --model is a refusal with the reason, never a silent plain or Opus launch. Role mgrloop-run* goes to
+/// `--model OVERSEER_MODEL` as claude's first argument. R-24 (OV2): the launch sets that option itself (pin_overseer_model) -
+/// an empty / other-model `_role_args` or an adapter cmd with its own --model no longer refuses; a non-claude adapter or a line
+/// whose shell meaning is not proved still does, with the reason, never a silent plain or Opus launch. Role mgrloop-run* goes to
 /// mgrloop_run_launch_cmd (S1-WIRING-MGRLOOP: its tool walls first, or a refusal). P15: every other role gets its role
 /// arguments after the program word and never a refusal (role_args_cmd), and a cso* seat its one model (pin_cso_model, owner's
 /// absolute rule 9). The runtime guard (javis_overseer.py M1) stays the second layer.
@@ -15877,7 +16719,8 @@ fn launch_cmd_for(spec: &Value, role: &str, agent: &str) -> Result<String, Strin
         return mgrloop_run_launch_cmd(cmd, role, agent);
     }
     if !role.starts_with("overseer") {
-        return Ok(pin_cso_model(&role_args_cmd(cmd, role, agent, cfg!(windows)), role, agent, cfg!(windows)));
+        let cmd = own_words_cmd(&role_args_cmd(cmd, role, agent, cfg!(windows)), &spec["_own_args"], role, agent, cfg!(windows));
+        return Ok(pin_cso_model(&cmd, role, agent, cfg!(windows)));
     }
     if agent != "claude" {
         return Err(format!(
@@ -15893,12 +16736,12 @@ fn launch_cmd_for(spec: &Value, role: &str, agent: &str) -> Result<String, Strin
     let head = words.iter().position(|w| !is_env_assignment(w)).map_or(words.len(), |i| i + 1);
     let built: Vec<&str> =
         words[..head].iter().copied().chain(extra.split_whitespace()).chain(words[head..].iter().copied()).collect();
-    let cmd = built.join(" ");
+    let cmd = pin_overseer_model(&built.join(" "), cfg!(windows));
     if let Some(why) = overseer_cmd_refusal(&cmd) {
         return Err(format!(
             "role {role} must launch with exactly one --model {OVERSEER_MODEL} as claude's first argument (owner's absolute \
              rule: the overseer is Haiku 5.5) - {why}: fix agents.json `_role_args` (\"overseer\": {{\"claude\": \"--model \
-             {OVERSEER_MODEL}\"}}) or remove that key; the claude cmd must be plain words and must not name a model"
+             {OVERSEER_MODEL}\"}}) or remove that key; the claude cmd must be plain words with claude as its program"
         ));
     }
     Ok(cmd)
@@ -16093,6 +16936,161 @@ fn role_args_cmd(cmd: &str, role: &str, agent: &str, windows: bool) -> String {
     with_words_after(cmd, words[at].end, &args)
 }
 
+/// A5816 rows 8, 9, 10, 15 (CEO A5955; head 712, TO-719-BOOTA): a start brings the seat's saved conversation back - its folders, its own
+/// words - when the file is there and the seat was neither closed on purpose nor held. `fresh` = empty on purpose. A conversation that does
+/// not start (rc 1) gets one empty start, so it cannot keep the seat away. Every empty start over a saved conversation says so.
+/// A7135 B: an empty start stays on the seat's own login folder (`cys::seat_folder`), never in silence on the lane's default; that folder gone,
+/// or a record that cannot be read = held (exit 92). A folder given by hand wins, for the conversation too.
+fn start_role(role: &str, agent: &str, cwd: Option<String>, config_dir: Option<String>, fresh: bool) -> i32 {
+    let rec = saved_record(role, agent).unwrap_or_else(|e| {
+        eprintln!("[launch-agent] role={role}: the saved record is unreadable: {e}");
+        Some(Value::Null) // not the same as "there is none"
+    });
+    if agent == "claude" && config_dir.is_none() && rec == Some(Value::Null) {
+        eprintln!("[launch-agent] {}", cys::held_folder_line(role, "its record cannot be read, so its login folder is not known"));
+        return cys::EXIT_HELD_LOGIN_FOLDER;
+    }
+    let Some(rec) = rec.filter(|r| agent == "gemini" || !r.is_null()) else {
+        return match config_dir {
+            None => run_launch_agent(role, agent, cwd),
+            given => run_launch_agent_opts(role, agent, cwd, false, None, false, given, Value::Null, false),
+        };
+    };
+    if agent == "gemini" {
+        // A7135 C: its own conversation in its own folder, or a new one; one that does not start is held, never replaced
+        let sess = rec["session_id"].as_str();
+        let own = !fresh && own_agy_conversation(role, sess, None).is_ok();
+        let cwd = if own { rec["cwd"].as_str().map(String::from).or(cwd) } else { cwd };
+        let rc = run_launch_agent_opts(role, agent, cwd, !fresh, sess.map(String::from), false, config_dir, Value::Null, false);
+        return if rc == 1 && own && agy_held(role, agent, sess) { cys::EXIT_HELD_LOGIN_FOLDER } else { rc };
+    }
+    let mut seat = rec.clone();
+    if let Some(given) = &config_dir {
+        seat["claude_config_dir"] = json!(given);
+        if seat["launch_witness"].is_object() {
+            seat["launch_witness"]["folder"] = json!(given);
+        }
+    }
+    if let (false, Some((sess, folder, dir, _))) = (fresh, cys::saved_conversation_file(&seat)) {
+        eprintln!("[launch-agent] role={role}: brings its saved conversation {sess} back in {dir} (`--fresh` starts empty)");
+        let rc = run_launch_agent_opts(role, agent, Some(dir), true, Some(sess), false, Some(folder), rec["launch_witness"]["args"].clone(), false);
+        if rc != 1 {
+            return rc;
+        }
+        // A7135: one more look at the seat - no second start beside a first one that came up late
+        if let Err(why @ ("taken" | "unreadable")) = seat_now(role, None) {
+            eprintln!("[launch-agent] role={role}: held, no second start: its seat is {why} now. Look at it: cys status");
+            return cys::EXIT_GATE_PENDING;
+        }
+        eprintln!("[launch-agent] role={role}: it did not start on its saved conversation - one empty start");
+    }
+    let there = cys::saved_conversation_file(&rec);
+    let recorded = match cys::seat_folder(role, &rec) {
+        Err(line) if config_dir.is_none() => {
+            eprintln!("[launch-agent] {line}");
+            return cys::EXIT_HELD_LOGIN_FOLDER;
+        }
+        folder => folder.unwrap_or(None).filter(|f| !f.trim().is_empty()),
+    };
+    if let (None, Some(sess)) = (&there, cys::restore_resume_target(&rec).0.filter(|s| !s.trim().is_empty())) {
+        let folder = recorded.as_deref().unwrap_or("?");
+        eprintln!("[launch-agent] role={role}: the file of its saved conversation {sess} is not in {folder} - one empty start");
+    }
+    let own = if there.is_some() { json!({"started_empty": rec}) } else { Value::Null };
+    run_launch_agent_opts(role, agent, cwd, false, None, false, config_dir.or(recorded), own, false)
+}
+
+/// The saved record a start of this role goes by: a Claude or agy seat that is neither living, closed on purpose nor held. Err = nobody can say.
+fn saved_record(role: &str, agent: &str) -> Result<Option<Value>, String> {
+    if !matches!(agent, "claude" | "gemini") {
+        return Ok(None);
+    }
+    let topo = request("system.topology", json!({}))?;
+    if topo["saved_unreadable"] == true {
+        return Err("the daemon cannot read its topology.json".into());
+    }
+    let lives = topo["live"].as_array().into_iter().flatten().any(|e| e["role"] == role && e["seat"].as_str() != Some("empty"));
+    let closed = topo["tombstones"].as_array().into_iter().flatten().any(|t| t == role);
+    let rows = one_record_per_role(topo["saved"].as_array().cloned().unwrap_or_default(), &|_: &str| false);
+    let rec = rows.into_iter().find(|e| e["role"] == role && e["agent"] == agent && e["unknown_kept"] != json!(true) && e["claude_slot"].is_null());
+    Ok(rec.filter(|_| !lives && !closed))
+}
+
+/// The line of an empty start over a saved conversation (`_own_args` carries that record).
+fn started_empty(spec: &Value, role: &str, sid: u64) -> Option<String> {
+    let older = spec["_own_args"].get("started_empty")?;
+    Some(cys::started_empty_line(role, &surface_ref(sid), older, &cys::socket_path()))
+}
+
+/// CEO A5955 3: the seats that stand on an empty conversation although an older one is on record - the number, then one line each.
+fn empty_seats(topo: &Value) -> Vec<String> {
+    let rows = |k: &str| topo[k].as_array().cloned().unwrap_or_default();
+    let mut out: Vec<String> = Vec::new();
+    for e in rows("saved").iter().filter(|e| e["older"]["second_record"] != true && cys::saved_conversation_file(&e["older"]).is_some()) {
+        if let (Some(role), Some(sid)) = (e["role"].as_str(), rows("live").iter().find(|l| l["role"] == e["role"]).and_then(|l| l["surface_id"].as_u64())) {
+            out.push(format!("  {}", cys::started_empty_line(role, &surface_ref(sid), &e["older"], &cys::socket_path())));
+        }
+    }
+    if !out.is_empty() {
+        out.insert(0, format!("⚠ {} seat{} started empty although an older conversation is on record:", out.len(), if out.len() == 1 { "" } else { "s" }));
+    }
+    out
+}
+
+/// After a start of many seats: the count on the screen and in the user's list.
+fn tell_empty_seats() {
+    let lines = request("system.topology", json!({})).map(|t| empty_seats(&t)).unwrap_or_default();
+    if let Some(title) = lines.first() {
+        println!("{}", lines.join("\n"));
+        if let Err(e) = request("feed.push", json!({"kind": "notification", "title": title, "body": lines[1..].join("\n")})) {
+            eprintln!("{e}");
+        }
+    }
+}
+
+/// A5816 row 11: the own profile words of the held seat that `--session` starts. The record's own conversation is the old one
+/// (`update_listed_line` names the newer file), so the row is found by its recorded start. Read before the create ends the hold.
+fn held_own_words(role: &str, session: Option<&str>) -> Value {
+    let Some(session) = session else { return Value::Null };
+    let topo = request("system.topology", json!({})).unwrap_or_default();
+    let mut rows = topo["saved"].as_array().into_iter().flatten().flat_map(|e| [e, &e["older"]]);
+    if let Some(row) = rows.find(|e| e["role"] == role && e["launch_witness"]["session_id"] == session) {
+        return row["launch_witness"]["args"].clone();
+    }
+    eprintln!("[launch-agent] role={role}: no recorded start on {session} - settings options it may have run with are not known");
+    Value::Null
+}
+
+/// A5816 gap 5: the launch line with the own profile words a restored seat ran with (`launch_witness.args`; `_own_args` of the
+/// spec) right after the program word. A line that names a profile option itself wins whole (a lane's line, later a rules
+/// package), and a path that is gone keeps the line as it is: Claude does not start on a missing settings file. One line says so.
+fn own_words_cmd(cmd: &str, own: &Value, role: &str, agent: &str, windows: bool) -> String {
+    let Some(own) = own.as_array().filter(|a| agent == "claude" && !a.is_empty()) else { return cmd.to_string() };
+    let argv: Vec<String> = std::iter::once("claude").chain(own.iter().map(|w| w.as_str().unwrap_or(""))).map(String::from).collect();
+    let words = launch_words(cmd, windows);
+    let line: Vec<String> = words.iter().map(|r| bare_launch_word(&cmd[r.clone()], windows)).collect();
+    let named = line.iter().any(|w| cys::claude_launch::OWN_PROFILE_FLAGS.contains(&w.split('=').next().unwrap_or("")));
+    let why = match (cys::claude_launch::own_profile_words(&argv), launch_program_word(cmd, &words, agent, windows)) {
+        (Some(_), _) if named && argv[1..].iter().all(|w| line.contains(w)) => return cmd.to_string(), // the same words already
+        (Some(_), _) if named => "the launch line names its own".to_string(),
+        (Some(own), Some(at)) => match own.iter().map(std::path::Path::new).find(|p| p.is_absolute() && !p.exists()) {
+            Some(gone) => format!("{} is gone", gone.display()),
+            None => {
+                let quote: fn(&str) -> String = if windows { cys::claude_launch::ps_quote } else { cys::claude_launch::sh_quote };
+                let own: Vec<String> = own.iter().map(|w| if w.starts_with("--") { w.clone() } else { quote(w) }).collect();
+                let own = own.join(" ");
+                if own.len() <= 600 {
+                    return with_words_after(cmd, words[at].end, &own);
+                }
+                format!("{} bytes are too long for a terminal line", own.len())
+            }
+        },
+        _ => "they are not plain words for this agent".to_string(),
+    };
+    eprintln!("[launch-agent] role={role}: the settings options this seat ran with are left out - {why}");
+    cmd.to_string()
+}
+
 /// The CSO seat's model (owner's absolute rule 9: every CSO runs Claude Haiku 5.5).
 const CSO_MODEL: &str = "claude-haiku-5-5";
 
@@ -16114,6 +17112,18 @@ fn pin_cso_model(cmd: &str, role: &str, agent: &str, windows: bool) -> String {
 
 /// The overseer seat's model (owner's absolute rule (2) "감독관의 모델은 하이쿠 5.5로 한다"; RULING-S1-SUPERVISOR-03).
 const OVERSEER_MODEL: &str = "claude-haiku-5-5";
+
+/// R-24 (CEO A4731, ORDER-OV-0156 OV2): an overseer* line carries exactly one model option, `--model OVERSEER_MODEL`, as
+/// claude's first argument - the lane's and the role arguments' model and fallback-model options go (pin_cso_model's
+/// helpers), so a lane whose agents.json names another model (dept-6) still gets its overseer, on Haiku. Where claude cannot
+/// be named (a wrapper such as `sh -c`) the line stays as it is, and overseer_cmd_refusal refuses it with its reason.
+fn pin_overseer_model(cmd: &str, windows: bool) -> String {
+    let words = launch_words(cmd, windows);
+    let Some(at) = launch_program_word(cmd, &words, "claude", windows) else {
+        return cmd.to_string();
+    };
+    with_words_after(&without_model_options(cmd, at + 1, windows), words[at].end, &format!("--model {OVERSEER_MODEL}"))
+}
 
 /// The `--model X` / `--model=X` values of a typed launch command, in order (whitespace tokens).
 fn launch_model_tokens(cmd: &str) -> Vec<&str> {
@@ -16572,11 +17582,19 @@ fn compose_directive(role: &str) -> Result<String, String> {
         eprintln!("[directive] non-standard role '{role}' — falling back to WORKER_DIRECTIVE");
         dir.join("directives/WORKER_DIRECTIVE.md")
     });
-    let mut directive = std::fs::read_to_string(&directive_path)
-        .map_err(|e| format!("cannot read {}: {e}", directive_path.display()))?;
+    // R3: the living set whole (identity, permanent rules, the user's own file, every step), once. It takes the place of the files,
+    //   the core rules, soul.md, the user's own file and the role block below. None = rules off or not switched on yet.
+    //   A role outside the standard ones asks as a worker here too: a department without rule files has no worker sheet to fall back on.
+    let standard = cys::pack::role_directive_path(role).is_some();
+    let living = cys::living_rules::launch::launch_text(if standard { role } else { "worker" }, &dir);
+    let old = living.is_none();
+    let mut directive = match living {
+        Some(text) => text,
+        None => std::fs::read_to_string(&directive_path).map_err(|e| format!("cannot read {}: {e}", directive_path.display()))?,
+    };
     // RSI 학습 directive(5번째)는 master·worker 양쪽에 추가 주입한다(cso·reviewer 제외 — RSI
     // 학습 루프 주체는 master·worker). 기존 역할 directive 흐름은 보존하고 뒤에 이어붙인다.
-    if role == "master" || role.starts_with("worker") {
+    if old && (role == "master" || role.starts_with("worker")) {
         let rsi_path = dir.join("directives/RSI_LEARNING_DIRECTIVE.md");
         // ★fail-closed(codex REVISE): 5번째 절대지침 누락을 침묵 통과시키지 않는다 — 다른 directive
         // 읽기와 동일하게 실패 시 Err. 침묵 스킵은 학습 봉쇄 지침 없는 master·worker 각성을 부른다.
@@ -16591,11 +17609,11 @@ fn compose_directive(role: &str) -> Result<String, String> {
     // to the L0 ANCHOR (hooks/_lib.sh `cys_ceo_promoted` = the meaning of `ceo_promoted_in`). LOUD-SKIP, not an error
     // (HANDOVER-13c item 1 left the choice to 13c): in a cycle this runs AFTER the verified /clear (reinject, step 7/7), so an
     // error leaves a cleared seat with no directive at all; an unreadable CORE instead leaves one loud line in its place.
-    if paste_carries_core(role, &dir) {
+    if old && paste_carries_core(role, &dir) {
         directive.push_str(&core_section(role, &dir));
     }
     let soul_path = dir.join("soul.md");
-    if let Ok(soul) = std::fs::read_to_string(&soul_path) {
+    if let (true, Ok(soul)) = (old, std::fs::read_to_string(&soul_path)) {
         directive.push_str("\n\n■ soul.md (운영 헌장)\n");
         directive.push_str(&soul);
     }
@@ -16668,7 +17686,7 @@ fn compose_directive(role: &str) -> Result<String, String> {
     // 업데이트·치유가 절대 건드리지 않는 사용자 영역. 안전핵 키워드 줄은 strip(오버라이드 동일
     // 필터·⑥ 경계). 아래 render_block 의 SAFETY_CORE_REASSERT last-word 가 항상 뒤따르게 한다.
     let mut local_appended = false;
-    if let Some(stem) = directive_path.file_name().and_then(|n| n.to_str()) {
+    if let Some(stem) = directive_path.file_name().and_then(|n| n.to_str()).filter(|_| old) {
         let local_name = format!("{}.local.md", stem.trim_end_matches(".md"));
         let local_path = cys::pack::local_dir().join("directives").join(&local_name);
         if let Ok(raw) = std::fs::read_to_string(&local_path) {
@@ -16697,7 +17715,7 @@ fn compose_directive(role: &str) -> Result<String, String> {
     //   안전핵 재확인 문단이 붙는 경우에는 **그 바로 앞**(안전핵이 계속 마지막 말이다). `render_block` 은
     //   비어 있지 않으면 늘 SAFETY_CORE_REASSERT 로 끝나므로 그 접미에서 갈라 블록을 끼운다(overrides.rs 무변경).
     //   보통 설치(오버라이드·로컬 지침 없음)에는 안전핵 문단이 없고 블록이 맨 끝이다.
-    let rules_block = role_rules_block(role);
+    let rules_block = if old { role_rules_block(role) } else { String::new() };
     let safety = cys::overrides::SAFETY_CORE_REASSERT;
     if ov_block.is_empty() && local_appended {
         // 오버라이드 파일이 없어도 로컬 지침이 붙었으면 안전핵 재선언이 최후(last-word)여야 한다(⑥).
@@ -16908,7 +17926,8 @@ use cys::terminal_screen::screen_is_bare_shell_on;
 /// readiness 폴링이 죽은 셸에 지침을 주입하는 것을 막는 사망 감지의 핵심 술어다.
 /// Unix sh/zsh/bash뿐 아니라 Windows PowerShell·cmd.exe의 표현까지 덮어
 /// 크로스플랫폼으로 동일하게 기동 실패를 잡는다(`hook_command` OS 대칭화와 짝).
-use cys::terminal_screen::screen_shows_launch_failure;
+/// A5816 gap 4: the boot loop judges only the new output before the agent's banner (`launch_failure_before_agent`).
+use cys::terminal_screen::{agent_banner_shown, launch_failure_before_agent};
 
 /// 살아있는 surface 위에서: 에이전트 기동 → 준비 폴링 → 지침 주입 → 메타 등록.
 /// RC-3(B′): agents.json env 값의 셸 확장을 Rust에서 해소한다(Windows용 — unix는 셸이 직접 전개).
@@ -16920,27 +17939,8 @@ fn resolve_env_value(v: &str) -> String {
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default()
     }
-    let mut s = v.to_string();
-    // ${VAR:-default} 한 겹 해소 (default 내부의 $HOME도 재귀 전개)
-    if let (Some(a), Some(b)) = (s.find("${"), s.find('}')) {
-        if a < b {
-            let inner = &s[a + 2..b];
-            let resolved = if let Some((name, default)) = inner.split_once(":-") {
-                std::env::var(name)
-                    .ok()
-                    .filter(|x| !x.is_empty())
-                    .unwrap_or_else(|| resolve_env_value(default))
-            } else {
-                std::env::var(inner).unwrap_or_default()
-            };
-            s.replace_range(a..=b, &resolved);
-        }
-    }
-    s = s.replace("$HOME", &home());
-    if let Some(rest) = s.strip_prefix("~/") {
-        s = format!("{}/{}", home(), rest);
-    }
-    s
+    // A4578 M1-a: the rules live in the library (the daemon expands the same template in the seat's env).
+    cys::expand_env_template(v, &|k: &str| std::env::var(k).ok(), &home())
 }
 
 /// spec["env"] 맵 → 정렬된 (key, value) 벡터(결정론). 없으면 빈 벡터(레거시 cmd·env 없는 에이전트).
@@ -16975,14 +17975,14 @@ fn render_launch(cmd: &str, env: &[(String, String)]) -> (String, Vec<(String, S
         let line = windows_agy_launch(cmd, agy_seam_path().as_deref(), localappdata.as_deref(), &home, &|p: &str| {
             std::path::Path::new(p).is_file()
         })
-        .unwrap_or_else(|| cmd.to_string());
+        .unwrap_or_else(|| windows_codex_seat_names(cmd, env));
         (line, inject)
     } else {
-        let mut s = String::new();
+        let (mut s, line) = with_codex_seat_tool_vars(cmd);
         for (k, v) in env {
             s.push_str(&format!("{k}=\"{v}\" "));
         }
-        s.push_str(&with_codex_seat_tool_vars(cmd));
+        s.push_str(&line);
         (s, Vec::new())
     }
 }
@@ -17051,8 +18051,9 @@ fn agy_path_from_install_json(text: &str) -> Option<String> {
 /// USERNAME TMPDIR TEMP TMP 만 간다 — 개발자 도구 없는 맥에서 /usr/bin/python3·git(애플 stub)은 DEVELOPER_DIR 없이
 /// 설치 창을 띄운다. 여기 있는 것은 `spawn_env_pairs` 가 좌석에 싣는 도구 쌍 중 "core" 가 떨구는 것이다(PATH·HOME 은
 /// 남는다 · npm_config_prefix 와 Windows 전용 쌍은 세 도구의 해석과 무관해 넣지 않는다).
-const CODEX_SEAT_TOOL_VARS: [&str; 5] =
-    ["DEVELOPER_DIR", "CYS_PY", "CYS_PY_ORIGIN", "PYTHONDONTWRITEBYTECODE", "PYTHONUTF8"];
+/// A4578 S6 (M5): and the five names of the seat itself, so that its commands keep their lane. Never CYS_SEAT_TOKEN or CYS_ACCOUNT_DIR.
+const CODEX_SEAT_TOOL_VARS: [&str; 10] = ["DEVELOPER_DIR", "CYS_PY", "CYS_PY_ORIGIN", "PYTHONDONTWRITEBYTECODE", "PYTHONUTF8",
+    "CYS_SOCKET", "CYS_PACK_DIR", "CYS_SURFACE_ID", "CYS_SURFACE_REF", "CYS_ROLE"];
 
 /// 실행할 바이너리가 codex 인 unix 실행 줄에, 바이너리 **바로 뒤**(하위 명령 `resume --last` 앞 · 최상위 플래그 자리)에
 /// 변수마다 `${N:+-c} ${N:+"shell_environment_policy.set.N='''$N'''"}` 를 끼운다. 값은 좌석 셸이 **자기 변수**를 전개해
@@ -17061,20 +18062,45 @@ const CODEX_SEAT_TOOL_VARS: [&str; 5] =
 /// 나른다(실측 a5/m2/measure/codex-sandbox-policy-probe.txt) — 따옴표 없는 `1` 은 codex 를 세우지 못한다(정수 → 형식 오류).
 /// 사용자 codex 설정은 건드리지 않는다. 한계(이월): 사람이 pane 에 직접 친 codex 에는 플래그가 없다. 같은 실행 줄의
 /// claude 환경값이 이미 `${…:-…}` 전개에 기대므로 셸 요구도 같다(POSIX 셸 · fish 는 측정하지 않았다).
-fn with_codex_seat_tool_vars(cmd: &str) -> String {
+/// codex S6 r3 (head 707, every system): (the check that goes before the line's first assignment, the line).
+fn with_codex_seat_tool_vars(cmd: &str) -> (String, String) {
     let Some(bin) = cmd.split_whitespace().find(|t| !is_env_assignment(t)) else {
-        return cmd.to_string();
+        return (String::new(), cmd.to_string());
     };
     if bin.rsplit('/').next() != Some("codex") {
-        return cmd.to_string();
+        return (String::new(), cmd.to_string());
     }
     let end = bin.as_ptr() as usize - cmd.as_ptr() as usize + bin.len();
     let mut s = String::from(&cmd[..end]);
     for n in CODEX_SEAT_TOOL_VARS {
-        s.push_str(&format!(" ${{{n}:+-c}} ${{{n}:+\"shell_environment_policy.set.{n}='''${n}'''\"}}"));
+        s.push_str(&format!(" ${{_cys_{n}:+-c}} ${{_cys_{n}:+\"shell_environment_policy.set.{n}='''$_cys_{n}'''\"}}"));
     }
     s.push_str(&cmd[end..]);
-    s
+    // _cys_<N> holds the seat's value only when the TOML literal carries it exactly: no ''', no newline first, no control byte but tab and
+    // newline (round3/class-probe). printf makes those bytes, so the typed line holds none; a `case` cannot follow an assignment.
+    let c0: String = (1u8..32).filter(|b| *b != 9 && *b != 10).chain([127]).map(|b| format!("\\{b:03o}")).collect();
+    let check = format!("_cys_c=$(printf '{c0}'); _cys_l=$(printf '\\n_'); _cys_l=${{_cys_l%_}}; for _cys_n in {}; do eval \"_cys_v=\\${{$_cys_n-}}\"; case $_cys_v in *\"'''\"*|*[\"$_cys_c\"]*|\"$_cys_l\"*) echo \"cys: $_cys_n is not given to codex: its value holds three apostrophes in a row, a newline at its start or a control character other than tab and newline, which cannot reach codex exactly\"; _cys_v=;; esac; eval \"_cys_$_cys_n=\\$_cys_v\"; done; ", CODEX_SEAT_TOOL_VARS.join(" "));
+    (check, s)
+}
+
+/// S6, Windows: the typed line is PowerShell; a value comes from `env`, else from the seat's own variable; TOML '...' keeps backslashes.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_codex_seat_names(cmd: &str, env: &[(String, String)]) -> String {
+    let (bin, rest) = cmd.split_once(' ').unwrap_or((cmd, ""));
+    if bin.rsplit(['/', '\\']).next().map(|n| n.trim_end_matches(".exe").trim_end_matches(".cmd")) != Some("codex") {
+        return cmd.to_string();
+    }
+    // codex S6 r2 F5, head 707 form C: a value reaches codex EXACTLY in a TOML literal ('''...''') inside ONE PowerShell literal, or it is not
+    // given and one line says so: the literal holds no ''' and no control character, and powershell.exe 5.1 drops a " in a native argument.
+    // A value read at run time ($env:) is checked by the same rule in PowerShell.
+    const CANNOT: &str = r#"'''|\p{Cc}|""#;
+    let say = |n: &str| format!("Write-Host {}", cys::claude_launch::ps_quote(&format!("cys: {n} is not given to codex: its value holds three apostrophes in a row, a control character or a double quote, which cannot reach codex exactly")));
+    let names = CODEX_SEAT_TOOL_VARS[5..].iter().map(|n| match env.iter().find(|(k, _)| k == n) {
+        Some((_, v)) if regex::Regex::new(CANNOT).map_or(true, |r| r.is_match(v)) => format!(" $({})", say(n)),
+        Some((_, v)) => format!(" -c {}", cys::claude_launch::ps_quote(&format!("shell_environment_policy.set.{n}='''{v}'''"))),
+        None => format!(" $(if ($env:{n} -match {}) {{ {} }} else {{ '-c'; \"shell_environment_policy.set.{n}='''$env:{n}'''\" }})", cys::claude_launch::ps_quote(CANNOT), say(n)),
+    });
+    format!("{bin}{} {rest}", names.collect::<String>())
 }
 
 /// (W1-5) resume 인자 해소 + claude 사전검증 게이트. `{session_id}` 정확 핀은 실제
@@ -17090,13 +18116,14 @@ fn with_codex_seat_tool_vars(cmd: &str) -> String {
 /// 세션이 없으면 fresh 로 정직하게 기동하고, 호출부는 `effective_resume=false` 로 **전문 디렉티브 +
 /// [RESTORE]** 를 주입한다(`boot_agent_on_surface`). `resume_arg_fallback` 키는 **읽되 claude 에는
 /// 적용하지 않는다**(사용자 agents.json 동결본 호환 — 키를 지우라고 요구하지 않는다).
-/// 범위는 claude·codex 어댑터다: gemini 의 `--continue` 는 placeholder 가 없어 이 분기에 오지 않는다.
+/// 범위는 claude·codex·gemini 어댑터다(gemini = A7135 C · 아래).
 /// ★(0.15.3 · U1 · owner defect ledger row 9) codex 도 id 가 없으면 fresh(`None`)다 — 종전 `resume --last` 폴백은
 /// cwd 의 **마지막** 대화를 좌석 무관하게 이어받았다(dept-1 2026-11-26 12:47 · reviewer-codex surface:5 node-recover ·
 /// registered_session_id null → 다른 좌석의 대화). id 가 **있는** codex 좌석은 종전 그대로 핀을 붙인다.
 ///
 /// ★(리뷰 R1b) claude 의 세션 **파일** 검사는 placeholder 조기 반환보다 **앞**이다 — placeholder 없는
 /// 사용자 어댑터도 파일이 없으면 None(fresh). 파일이 있으면 그 인자를 그대로 붙인다(종전 호환).
+/// A7135 C: gemini too - no id, or a line that cannot name one, = no word at all. The id was checked by the caller (`own_agy_conversation`).
 fn resolve_resume_suffix(
     agent: &str,
     arg: &str,
@@ -17108,7 +18135,7 @@ fn resolve_resume_suffix(
     // 빈 문자열 id 는 부재와 같다(topology 구판의 `"session_id": ""`) — **claude 한정**이다(리뷰 R1 · codex
     //   major): 타 어댑터의 빈 id 는 종전 그대로 치환된다(codex `resume {session_id}` + `""` → `resume ` —
     //   F-1 의 범위는 claude 어댑터만이고, 그 밖의 동작 변경은 이 WP 의 계약 밖이다).
-    let no_session_is_fresh = agent == "claude" || agent == "codex"; // ★(0.15.3 · U1 row 9) codex joins the claude rule
+    let no_session_is_fresh = agent == "claude" || agent == "codex" || agent == "gemini"; // ★(0.15.3 · U1 row 9) codex joins the claude rule; A7135 C: gemini
     let session_id = if no_session_is_fresh {
         session_id.filter(|s| !s.trim().is_empty())
     } else {
@@ -17140,7 +18167,7 @@ fn resolve_resume_suffix(
             .unwrap_or_else(cys::resolve_claude_config_dir);
         let comp = cys::claude_project_component(cwd.unwrap_or(""));
         let jsonl = format!("{cfg}/projects/{comp}/{id}.jsonl");
-        if !std::path::Path::new(&jsonl).exists() {
+        if !std::path::Path::new(&jsonl).is_file() { // A4578 S1-R1 R4: a folder at the transcript name is no conversation
             eprintln!(
                 "[launch-agent] resume 생략: 세션 파일 미실재 ({jsonl}) — `{arg}` 를 붙이지 않고 새 세션으로 \
                  기동(다른 대화 오염 방지 · placeholder 없는 어댑터도 동일)"
@@ -17154,7 +18181,7 @@ fn resolve_resume_suffix(
         });
     }
     if !arg.contains("{session_id}") {
-        return Some(arg.to_string());
+        return (agent != "gemini").then(|| arg.to_string());
     }
     let Some(id) = session_id else {
         return Some(fallback.to_string());
@@ -17176,6 +18203,8 @@ fn resolve_resume_suffix(
 /// 그 좌석에 가는 `[RESUME] … 절대지침은 이미 보유 중이니 재숙지만 하고` 는 거짓 진술이다 —
 /// 그 노드는 자기 역할 지침을 **한 번도 받지 못한 채** 남의 대화를 이어간다(치명위험 ③).
 ///
+/// (A7135 C: gemini no longer gets such a word at all - `resolve_resume_suffix`.)
+///
 /// 【무엇을 바꾸고 무엇을 안 바꾸는가】 접미 문자열은 **그대로 붙인다**(하위호환 · byte-identical —
 /// `--continue` 를 명시적으로 고른 사용자의 선택을 CLI 가 몰래 지우지 않는다). 바뀌는 것은
 /// **디렉티브 선택의 근거**뿐이다(`apply_resume_suffix` 가 세운 '문자열'과 '효력'의 분리를 그대로
@@ -17192,6 +18221,43 @@ fn resume_suffix_is_precise(agent: &str, arg: &str, session_id: Option<&str>) ->
     // "**이 좌석의** 세션 id 가 접미에 실제로 치환됐다" 이다.
     arg.contains("{session_id}")
         && session_id.map(|s| !s.trim().is_empty()).unwrap_or(false)
+}
+
+/// A7135 C: the conversation a start of an agy seat takes up, PROVEN its own (cys::agy_own), with the claim on it: claimed first, then looked up,
+/// and held by the caller until the start is over. `seat` as in `proven`. Err = why not.
+fn own_agy_conversation(role: &str, session: Option<&str>, seat: Option<u64>) -> Result<(String, std::fs::File), String> {
+    let (id, claim) = cys::agy_own::claim(&cys::home_dir(), session)?;
+    let look = || request("system.topology", json!({})).map_err(|e| format!("the record of its conversation {id} is unreadable ({e})"));
+    let at_prompt = |w: &Value| {
+        let screen = request("surface.read_text", json!({"surface_id": w["surface_id"]}));
+        screen.is_ok_and(|s| screen_tail_is_shell_prompt(s["text"].as_str().unwrap_or("")))
+    };
+    let limit = std::time::Duration::from_secs(30); // two looks of the daemon take 5 to 10 s, on a busy machine more
+    cys::agy_own::proven_now(role, &id, seat, look, at_prompt, limit, || cys::agy_own::other_records(&socket_path()))?;
+    Ok((id, claim))
+}
+
+thread_local! {
+    /// A7135 C: the role and the conversation that the last start of this command took up, proven at that moment (`boot_agent_on_surface`).
+    static AGY_TOOK_UP: std::cell::RefCell<Option<(String, String)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A7135 C: a start of an agy seat failed (rc 1). True, and said, when it was a start on its own conversation: the seat is held, no other
+/// conversation is opened in its place. What the start had proven counts: a minute later another lane's record may not be readable any more.
+fn agy_held(role: &str, agent: &str, session: Option<&str>) -> bool {
+    if agent != "gemini" {
+        return false;
+    }
+    let took = AGY_TOOK_UP.take().filter(|(r, id)| r == role && session.map(str::trim) == Some(id.as_str())).map(|(_, id)| id);
+    let Some(id) = took.or_else(|| own_agy_conversation(role, session, None).ok().map(|(id, _)| id)) else { return false };
+    eprintln!("· {role}: hold - agy did not start on the seat's own conversation {id}; no other is opened for it (`cys status` shows the way back)");
+    true
+}
+
+/// A4578 S1-R1 R12 (G2): the note and the first-answer wait need a Claude seat whose conversation file was looked for and not
+/// found. `lookup` = None when the resolver did not run; Some(resolved) when it did (claude: None = no such file).
+fn conversation_file_missing(agent: &str, session_id: Option<&str>, lookup: Option<Option<&str>>) -> bool {
+    agent == "claude" && session_id.is_some_and(|s| !s.trim().is_empty()) && matches!(lookup, Some(None))
 }
 
 /// ★(0.14.31 · F-1 · 리뷰 R2 · codex major) 해소된 resume 접미를 기동 명령에 붙이고 **효력**을 돌려준다.
@@ -17220,7 +18286,13 @@ fn apply_resume_suffix(cmd: &mut String, resolved: Option<&str>) -> bool {
 /// `[RESTORE]`/`[RECOVER]` 연속 지시는 부트 공용 함수가 이 결과 뒤에 **한 제출**로 잇는다(`adoption_payload` ·
 /// 0.14.41 U8 P0-M1 — 보류 좌석은 데몬 표식의 `followup` 으로 이월돼 채택이 같은 한 제출을 싣는다).
 fn boot_directive_for(role: &str, effective_resume: bool, seat: Option<u64>) -> Result<String, String> {
-    if effective_resume && role.starts_with("overseer") {
+    // the research run reads its own brief and no rule file
+    let reads_rules = !role.starts_with(MGRLOOP_RUN_ROLE);
+    if let Some(why) = cys::living_rules::no_whole_set(&cys::pack::pack_dir(), role).filter(|_| reads_rules) {
+        return Err(why);
+    }
+    let living = if effective_resume { cys::living_rules::launch::launch_text(role, &cys::pack::pack_dir()) } else { None };
+    if effective_resume && living.is_none() && role.starts_with("overseer") {
         // ★19b FIX 1 V3 (codex M3 + gemini major 2 (4)): the overseer's directive is verified on a resume like on a fresh
         //   launch (compose_directive) - a relaunch never resumes an overseer whose directive file is missing.
         let p = cys::pack::role_directive_path(role).ok_or_else(|| format!("role {role}: no directive path"))?;
@@ -17253,6 +18325,14 @@ fn boot_directive_for(role: &str, effective_resume: bool, seat: Option<u64>) -> 
         //   leaves the marker that keeps inject-context.sh from printing it again on the same start (T2). The CEO's text comes
         //   from inject-context.sh on resume too; its payload keeps the conditional pointer as a fallback (not a delivery).
         let dir = cys::pack::pack_dir();
+        // R3: the living set goes in again - the version may be a newer one than the conversation holds. Where our hooks run they bring
+        //   only what is missing, and the launch takes this block out again (`without_given`).
+        if let Some(living) = living {
+            return Ok(format!(
+                "[RESUME] 직전 작업 컨텍스트가 복원됐다(역할={role}). 네 규칙은 '■ RULES' 로 시작하는 조각으로 이 대화에 들어온다 — \
+                 규칙 파일을 따로 읽지 마라. _round/SESSION_STATE.md와 자기 TODO를 읽어 상태를 정합한 뒤 이어서 작업하라.{held}\n{living}"
+            ));
+        }
         let pointers = if paste_carries_core(role, &dir) {
             core_section(role, &dir)
         } else {
@@ -17347,35 +18427,53 @@ fn format_held_repair(h: &cys::repair::ledger::HeldRepair) -> String {
     one_line(&line, HELD_REPAIR_LINE_MAX_CHARS)
 }
 
-/// (W1-4) restore 시 agents.json env 템플릿(`${CYS_ACCOUNT_DIR:-...}`) 대신 topology에 기록된 원
-/// config_dir을 launch 문자열에 리터럴 인라인 오버라이드한다 — 데몬 env가 바뀌어도 원 계정 dir로 정확히
-/// 재개. 신규 기동(restore=false)·config_dir 부재는 무변경(mac 무회귀·byte-identical 유지). spec env에
-/// CLAUDE_CONFIG_DIR 키가 있을 때만 치환하므로 codex 등 타 agent엔 무영향(claude 한정).
+/// (W1-4) agents.json env 템플릿(`${CYS_ACCOUNT_DIR:-...}`) 대신 데몬이 기록한 config_dir을 launch 문자열에
+/// 리터럴 인라인한다. config_dir 부재는 무변경(byte-identical). spec env에 CLAUDE_CONFIG_DIR 키가 있을 때만
+/// 치환하므로 codex 등 타 agent엔 무영향(claude 한정).
+/// A4578 M1-f (head ruling 3 M1): one effective folder - the value the daemon recorded is typed on EVERY
+/// launch that carries it, a new launch included; the restore gate is gone (`restore` no longer decides).
+/// A4578 S1-R1 R9 (codex M4) + H2: a given folder is always present for the Claude process (inserted when the adapter's env lacks
+/// the key) and, on unix, escaped for the "..." of the typed line (\ " $ `). Callers pass a folder only for a Claude seat.
 fn apply_config_dir_override(
-    env_pairs: &mut [(String, String)],
+    env_pairs: &mut Vec<(String, String)>,
     restore: bool,
     config_dir: Option<&str>,
 ) {
-    if !restore {
-        return;
-    }
+    let _ = restore;
     let Some(cfg) = config_dir else {
         return;
     };
-    for (k, v) in env_pairs.iter_mut() {
-        if k == "CLAUDE_CONFIG_DIR" {
-            *v = cfg.to_string();
-        }
+    let typed = if cfg!(windows) {
+        cfg.to_string() // Windows types no env (render_launch); the pane env carries it
+    } else {
+        cfg.chars().fold(String::new(), |mut o, c| {
+            if matches!(c, '\\' | '"' | '$' | '`') {
+                o.push('\\');
+            }
+            o.push(c);
+            o
+        })
+    };
+    match env_pairs.iter_mut().find(|(k, _)| k == "CLAUDE_CONFIG_DIR") {
+        Some((_, v)) => *v = typed,
+        None => env_pairs.push(("CLAUDE_CONFIG_DIR".to_string(), typed)),
     }
 }
 
-/// 0.14.45 렌더러 설정의 표적 — 이 좌석 claude 가 쓰는 설정 폴더(순수). `bin == "claude"` 이고 spec env 에
+/// A4578 S1 D4 (head S1-R2 final): is this launch a Claude process - the adapter is "claude", or the command's file name
+/// without its folder and a .exe/.cmd ending is "claude" (a full-path cmd included; B's bare-word test missed it).
+fn launches_claude(agent: &str, exe: &str) -> bool {
+    let name = exe.rsplit(|c: char| c == '/' || c == '\\').next().unwrap_or(exe);
+    agent == "claude" || name.strip_suffix(".exe").or_else(|| name.strip_suffix(".cmd")).unwrap_or(name) == "claude"
+}
+
+/// 0.14.45 렌더러 설정의 표적 — 이 좌석 claude 가 쓰는 설정 폴더(순수). `is_claude`([`launches_claude`]) 이고 spec env 에
 /// `CLAUDE_CONFIG_DIR` 가 있을 때만 그 값을 **이 프로세스 env 로 해소**한다([`resolve_env_value`] — Windows 의
 /// launch-agent 가 surface.create 로 pane 에 싣는 값과 같은 해소). restore 면 호출부가 이미
 /// [`apply_config_dir_override`] 로 기록된 원 폴더를 넣어 두었다. 키가 없거나 비면 `None`(표적 없음 = 쓰지 않음 —
 /// 추측한 폴더에 쓰지 않는다).
-fn seat_claude_config_dir(env_pairs: &[(String, String)], bin: &str) -> Option<String> {
-    if bin != "claude" {
+fn seat_claude_config_dir(env_pairs: &[(String, String)], is_claude: bool) -> Option<String> {
+    if !is_claude {
         return None;
     }
     env_pairs
@@ -17664,6 +18762,22 @@ fn boot_verdict_effective(v: BootVerdict, close_override: bool) -> BootVerdict {
     }
 }
 
+/// A7135 (head 745): the program of a start is dead although the daemon never saw it, because it ended between two of its looks. Known only when the
+/// pane's shell has no child process at all, has run the start line (`typed` is no longer the last thing on the `screen`) and is back at its prompt:
+/// the last line looks like one, or is what stands before the typed line on its own row (a theme; a start file may print one line again and again).
+/// Else not known = held.
+fn never_came_up(surfaces: &[Value], sid: u64, typed: &str, screen: &str) -> bool {
+    let bare = |t: &str| t.split_whitespace().collect::<String>(); // a long line is wrapped on the screen
+    let (line, seen, last) = (bare(typed), bare(screen), bare(screen.trim_end().lines().last().unwrap_or("")));
+    let end: String = line.chars().skip(line.chars().count().saturating_sub(40)).collect();
+    let head: String = typed.trim_start().chars().take(20).collect();
+    let before = screen.lines().rev().find_map(|row| row.split_once(&head)).map_or(String::new(), |(before, _)| bare(before));
+    let prompt = screen_tail_is_shell_prompt(screen) || (!last.is_empty() && before == last);
+    let ran = !line.is_empty() && !seen.ends_with(&end) && prompt;
+    let row = surfaces.iter().find(|s| s["surface_id"].as_u64() == Some(sid));
+    ran && row.is_some_and(|r| r["agent"].is_string() && r["agent_alive"].is_null() && r["seat"] == "empty")
+}
+
 /// 데몬이 관측한 `agent_alive`(커널 프로세스 표 사실). 필드 부재·조회 실패는 `None`(판정 불가).
 fn surface_agent_alive(sid: u64) -> Option<bool> {
     surface_agent_alive_in(&fetch_surfaces(), sid)
@@ -17873,8 +18987,19 @@ fn launch_on_surface_guarded(
     boot()
 }
 
+/// LAUNCH-REUSE L2 (CEO A4929): the answer of a launch that got an existing seat back (`idempotent_reuse`) whose agent is already
+/// recorded - the same launch asked twice, so nothing is typed: Ready, or the gate hold its mark still names (`cys boot` adopts it).
+/// `None` = boot as before: no agent is recorded (the first launch was cut off before it typed), or the daemon saw that agent end
+/// (`agent_alive: false`), or the seat itself has exited (U2). `null` is an agent that is still starting and counts as there.
+fn reused_seat_verdict(rows: &[Value], sid: u64) -> Option<BootVerdict> {
+    let there = |s: &&Value| s["surface_id"].as_u64() == Some(sid) && s["agent"].is_string() && s["agent_alive"].as_bool() != Some(false) && s["exited"].as_bool() != Some(true);
+    let gate = rows.iter().find(there)?[cys::GATE_PENDING_KEY]["gate"].as_str();
+    eprintln!("[launch-agent] {}: its agent is already recorded by an earlier launch - nothing typed", surface_ref(sid));
+    Some(gate.map_or(BootVerdict::Ready, |g| BootVerdict::GatePending { gate: g.to_string(), tail: String::new() }))
+}
+
 /// 0.15.3 UNIT-C item 1: one plain line when the held gate is a vendor sign-in screen (the seat waits for
-/// the user's own sign-in; no key was sent). `None` for every other gate.
+/// the user's own sign-in; no key was sent). `None` for every gate without words of its own here.
 /// A1738 (CEO condition 1, carried false hold): the old sign-in text can stay on the Codex screen after sign-in and
 /// keep the seat held; Ctrl+L (Codex: clear the terminal UI, keeps the chat) removes it from the visible grid -
 /// measured in guest a1738/06-cells5.txt and pinned by inject_guard::tests::a1738_* - then `cys boot` adopts the seat.
@@ -17888,6 +19013,10 @@ fn gate_signin_wait_line(gate: &str, surface: &str) -> Option<String> {
             "[launch-agent] {surface}: codex 가 아직 로그인되지 않았다 — 사용자의 로그인을 기다린다 \
              (보낸 키 0 · 연 브라우저 0). 그 화면에서 직접 로그인한 뒤, 그 pane 에서 Ctrl+L 을 한 번 눌러 \
              지나간 로그인 메뉴 글자를 화면에서 지우고 `cys boot` 을 다시 실행하라 (새 pane 을 만들지 마라)."
+        )),
+        // 0.15.6 S13: the general words below this line name the keys of Claude's trust window.
+        "codex-update-question" => Some(format!(
+            "[launch-agent] {surface}: Codex asks about an update - press 2 (Skip) in that pane, then run `cys boot` again (keys sent 0)."
         )),
         _ => None,
     }
@@ -18211,6 +19340,16 @@ mod gate_signin_wait_line_tests {
             assert_eq!(gate_signin_wait_line(gate, "surface:7"), None, "{gate}");
         }
     }
+
+    /// 0.15.6 S13: the general words of a hold speak of Claude's trust window. At Codex's update question the line names the key that skips
+    /// it (recorded with 0.179.0: 0.1 s after a 2 the question is gone and the input line stands), then `cys boot`.
+    #[test]
+    fn a7372_the_update_question_names_the_key_that_skips_it() {
+        let line = gate_signin_wait_line("codex-update-question", "surface:7").expect("no line for the update question");
+        assert!(line.contains("surface:7") && !line.contains('\n'), "{line}");
+        let (key, boot) = (line.find("press 2 (Skip)").expect("the key is not named"), line.find("`cys boot`").expect("no cys boot"));
+        assert!(key < boot, "the key comes before cys boot: {line}");
+    }
 }
 
 /// 보류 처방 문안(stderr 전용 — stdout 은 surface ref 계약이 소유한다).
@@ -18278,13 +19417,22 @@ fn boot_agent_on_surface(
     //   지침 없이 "재숙지만 하라" 는 말을 듣고 앉아 있는 **바보 좌석**이 된다(치명위험 ③ · 감사 에러 2).
     //   디렉티브 선택의 근거는 의도가 아니라 **사실**(접미 부착)이어야 한다.
     let requested_resume = resume;
+    // A7135 C: the claim in it is held until this start is over
+    let agy = (requested_resume && agent == "gemini").then(|| own_agy_conversation(role, session_id, Some(sid)).map_err(|why| cys::agy_own::started_new(&why, session_id)));
+    if let (Some(Err(why)), Some(_)) = (&agy, session_id.filter(|s| !s.trim().is_empty())) {
+        eprintln!("[launch-agent] {role}: {why}"); // never a new conversation in silence
+    }
+    let session_id = agy.as_ref().map_or(session_id, |own| own.as_ref().ok().map(|(id, _)| id.as_str()));
+    AGY_TOOK_UP.set(agy.as_ref().and_then(|own| own.as_ref().ok()).map(|(id, _)| (role.to_string(), id.clone())));
     let mut effective_resume = false;
+    let mut lookup: Option<Option<String>> = None; // A4578 S1-R1 R12: Some(found suffix | None) once the resolver ran
     if requested_resume {
         if let Some(arg) = spec["resume_arg"].as_str() {
             // T2-6 resume 어댑터: 대화 기억 복원 플래그 (예: claude --resume <id>).
             // `resume_arg_fallback` 은 읽되 claude 에는 적용되지 않는다(`resolve_resume_suffix` doc).
             let fallback = spec["resume_arg_fallback"].as_str().unwrap_or("--continue");
             let resolved = resolve_resume_suffix(agent, arg, session_id, config_dir, cwd, fallback);
+            lookup = Some(resolved.clone());
             // ★(리뷰 R2 · codex major) 효력은 `Some` 이 아니라 **비공백 접미**다(`apply_resume_suffix` doc).
             // ★(성찰 C7) 그 위에 **정확성** 축을 하나 더 AND 한다 — 접미가 붙었어도 그것이
             //   역할 무관 최근 대화(`--continue`·`resume --last`)면 `[RESUME]` 은 거짓 진술이다.
@@ -18318,7 +19466,11 @@ fn boot_agent_on_surface(
     // windows는 순수 cmd(env는 surface.create가 pane env로 주입). send_env는 여기선 미사용
     // (주입은 run_launch_agent_opts의 surface.create에서 이미 수행) — send 문자열만 취한다.
     let mut env_pairs = agent_env_pairs(spec);
-    apply_config_dir_override(&mut env_pairs, restore, config_dir);
+    // A4578 S1-R1 R9: only a Claude process gets the folder (inserted when the adapter has no key, escaped for the typed line).
+    // D4 (head S1-R2 final, codex M6): Claude by adapter identity, so a full-path cmd keeps its recorded folder (v0.15.5 did).
+    let exe = extract_bin(&cmd, agent);
+    let is_claude = launches_claude(agent, exe);
+    apply_config_dir_override(&mut env_pairs, restore, config_dir.filter(|_| is_claude));
     // ★D5(v4 · W4): claude 에 fullscreen(alternate screen) 차단 기본값을 주입 — spec env 에
     // 키가 **부재할 때만**(사용자 "0" 불가침 — fullscreen 되살리기 · append+sort 금지 함정은
     // lib 헬퍼 주석 참조).
@@ -18360,8 +19512,11 @@ fn boot_agent_on_surface(
     //   파일은 기존 pane 재기동에도 닿는다). 게이트(Windows ∧ ¬`CYS_WIN_TUI_CLASSIC_OFF`)는 그 모듈이 건다.
     //   ★이 dir 은 좌석 spec env 에 CLAUDE_CONFIG_DIR 이 명시된 경우만 온다(SeatSpec 출처).
     //   킬스위치는 원장의 cys 삽입값도 되돌린다. 결과가 무엇이든 기동은 계속한다 — 항목별 로그뿐이다.
-    if let Some(dir) = seat_claude_config_dir(&env_pairs, extract_bin(&cmd, agent)) {
+    // A4578 S1-R1 R9 (H2): the settings file gets the RAW folder; env_pairs now holds the typed (escaped) value.
+    let settings_dir = config_dir.filter(|_| is_claude).map(String::from).or_else(|| seat_claude_config_dir(&env_pairs, is_claude));
+    if let Some(dir) = settings_dir {
         let dir = std::path::PathBuf::from(dir);
+        serve_login_folder(&dir);
         if let Some(outcome) = cys::claude_tui::reconcile_for_launch(&dir) {
             if let cys::claude_tui::Outcome::RolledBack(entries) = &outcome {
                 for (dir, outcome) in entries {
@@ -18389,6 +19544,16 @@ fn boot_agent_on_surface(
         }
     }
     let (send, _send_env) = render_launch(&cmd, &env_pairs);
+    let mut send = fenced_launch(send, role, agent)?;
+    if let Some((sess, ..)) = spec["_own_args"].get("started_empty").and_then(cys::saved_conversation_file) {
+        // the window says it above the new Claude. Short: a terminal drops a line over 1024 bytes typed before its shell reads
+        let told = format!("echo '{role}: started empty, the old conversation is {sess} - cys status shows the command that brings it back'; {send}");
+        // and no `;` in cmd.exe: there the notice list and `cys status` say it
+        let cmd_exe = cys::claude_launch::shell_kind_for(&cys::env_compat("CYS_SHELL").unwrap_or_default(), cfg!(windows)) == cys::claude_launch::ShellKind::Cmd;
+        if told.len() < 1000 && !cmd_exe {
+            send = told;
+        }
+    }
     // ★(W2 · B4) **기동 send 직전 line_count 스냅샷** — readiness 판정의 시간 귀속 기준선.
     //
     // 종전 판정은 화면 **전체**를 봤다. claude 의 ready_marker 는 `❯`(agents.json)이고 그건
@@ -18421,10 +19586,16 @@ fn boot_agent_on_surface(
     // 있으면 readiness 미확인·restore 중 stall 시 meta=None으로 남아 → 사망감지 스킵(governance.rs)
     // → agent_seen 영원히 false → status 허위 DEAD → task-prompt 생존게이트가 '미기동' 오판(DRILL_LIVE_1).
     // 스폰 시점에 의도가 확정되므로 여기서 등록하는 것이 정직하다(§3-1 진단의 수리).
+    // A4578 S1 1d (head S1-R2 final D5: back in its v0.15.5 place, after the two launch writes - a refused write leaves
+    // neither agent meta nor note): the note only for a Claude seat whose conversation file was looked for and not found
+    // (`cys status` line; its queue waits for its first answer, 180 s at most). null = found / not asked.
     let bin = extract_bin(&cmd, agent).to_string();
+    let resume_note = conversation_file_missing(agent, session_id, lookup.as_ref().map(|r| r.as_deref()))
+        .then(|| "old conversation not found - started fresh".to_string())
+        .or_else(|| agy.as_ref().and_then(|own| own.as_ref().err().cloned())); // A7135 C
     request(
         "surface.set_meta",
-        json!({"surface_id": sid, "agent": agent, "agent_bin": bin}),
+        json!({"surface_id": sid, "agent": agent, "agent_bin": bin, "resume_note": resume_note}),
     )?;
     // ★(0.14.31 · 성찰 C12) 기동 로그의 예산 문구는 **판정과 같은 값 1지점**에서 나온다.
     //   종전 `delay.max(30) * 2` 는 `budget_readiness_max` 를 우회한 마지막 하드코딩 사본이라
@@ -18554,6 +19725,7 @@ fn boot_agent_on_surface(
     // ★(W4 · B19) 폴더신뢰 프롬프트 패턴을 **어댑터 선언에서** 읽는다(하드코딩 제거).
     //   상세 근거는 trust_prompt_regex·trust_prompt_hit 정의부 주석.
     let trust_re: Option<regex::Regex> = trust_prompt_regex(&spec);
+    let mut banner_seen = false; // K2: once the agent's banner was in the new output, later words are the agent's
     while std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(BUDGET_TICK_MS));
         // 화면(vt100 그리드) — 사람이 보는 현재 상태. 잔존 프롬프트도 여기 남는다.
@@ -18576,7 +19748,7 @@ fn boot_agent_on_surface(
         seat_cli_versions =
             cys::inject_guard::latch_seat_versions(seat_cli_versions, &delta_text, text);
         // ① 기동 실패 — **신규 출현분에서만** 판정한다(잔존 에러 텍스트로 새 기동을 죽이지 않는다).
-        if screen_shows_launch_failure(&delta_flat) {
+        if !banner_seen && launch_failure_before_agent(&delta_text) {
             // ★(U-11) 화면이 기동 실패를 **확증**한 유일한 지점 — 종전 귀결(close)을 그대로
             //   유지한다. 보류로 흐르면 안 된다: 여기서 보류하면 진짜 실패 좌석이 역할을 쥔 채
             //   쌓이고, 그 다음 기동이 전부 claim_denied 가 된다(2026-08-16 실사고 계열).
@@ -18586,6 +19758,7 @@ fn boot_agent_on_surface(
                 ),
             });
         }
+        banner_seen |= agent_banner_shown(&delta_text);
         // ② 폴더신뢰 프롬프트 — 멱등 래치·화면 재확인·1발. `continue` 하지 않는다(ready 검사 계속).
         //
         // ★(U-15) 감지는 **누적 델타**에서 하지만 전송 판정은 **지금 화면**을 한 번 더 본다.
@@ -18808,7 +19981,14 @@ fn boot_agent_on_surface(
         //   그것을 close·kill·좌석증식으로 각자 번역했다. 이제 커널 사실(`agent_alive`)로
         //   '없다(파괴 가능)' 와 '있는데 준비 미확정(보류)' 을 가른다 — 판정식 전문은
         //   `readiness_timeout_verdict` doc 표 참조.
-        let verdict = boot_verdict_effective(
+        // A7135: two looks, further apart than two looks of the daemon (5 s): a program that has only just started is not taken for a dead one
+        let screen = || request("surface.read_text", json!({"surface_id": sid})).ok().and_then(|s| Some(s["text"].as_str()?.to_string()));
+        let dead = || screen().is_some_and(|now| never_came_up(&fetch_surfaces(), sid, &send, &now));
+        let verdict = if dead() && { std::thread::sleep(std::time::Duration::from_secs(6)); dead() } {
+            BootVerdict::LaunchFailed {
+                evidence: format!("agent '{agent}' did not start: its program ended at once, nothing runs in the window any more. Last lines:\n{tail}"),
+            }
+        } else {
             readiness_timeout_verdict(
                 surface_agent_alive(sid),
                 agent,
@@ -18817,9 +19997,9 @@ fn boot_agent_on_surface(
                 // ★(N2) 폴링 루프가 관측한 관문 id. 바로 위 루프가 `id=…` 로 stderr 에 찍은
                 //   그 값이며, 여기서 버리면 좌석 표식·처방이 전부 미식별로 굳는다.
                 gate_logged.as_deref(),
-            ),
-            gate_close_override,
-        );
+            )
+        };
+        let verdict = boot_verdict_effective(verdict, gate_close_override);
         if let BootVerdict::GatePending { gate, .. } = &verdict {
             // 좌석 등급을 기록한다(U-10 이 만든 자리의 유일한 생산자). 이것이 없으면 보류 좌석이
             // `agent_alive` 하나로 `AlivePresumed` → **"이미 가동 중"** 으로 접혀, 관문에 갇힌
@@ -18849,6 +20029,7 @@ fn boot_agent_on_surface(
         since_line,
         followup,
         effective_resume,
+        deadline.saturating_duration_since(std::time::Instant::now()),
     )
 }
 
@@ -18876,6 +20057,8 @@ fn inject_directive_after_ready(
     followup: Option<&str>,
     // ★(0.14.31 · 성찰 C6) 그 재표식이 함께 나르는 **디렉티브 종류 축**(전문 재주입 금지 플래그).
     directive_held: bool,
+    // 0.15.6 S13: time of this start that is not used up; Codex's record may come that much later
+    spare: std::time::Duration,
 ) -> Result<BootVerdict, String> {
     // ★(U-11) 준비 확정 = 보류 표식의 **해제** 지점. 보류 좌석은 `cys boot` 이 관측만 하고
     //   건너뛰므로(U-10), 사람이 관문을 통과시킨 뒤 이 좌석에 다시 붙는 경로(node-recover·
@@ -18889,6 +20072,19 @@ fn inject_directive_after_ready(
     //   다음 부트의 채택이 같은 지시를 다시 싣는다(지시는 관문도 실패도 넘어 살아남는다).
     // marker 감지 직후 TUI 입력 활성화까지 약간의 여유
     std::thread::sleep(std::time::Duration::from_secs(BUDGET_POST_MARKER_SETTLE_SECS));
+    // A6065: Claude loses what is typed before its start hooks begin (its prompt stands earlier) and keeps what is typed while they run
+    let mut arrival = rules_arrival::Arrival::default();
+    let seat_row = || fetch_surfaces().into_iter().find(|s| s["surface_id"].as_u64() == Some(sid));
+    let limit = std::time::Duration::from_secs(BUDGET_HOOKS_WAIT_SECS);
+    if agent == "claude" && !rules_arrival::wait_for_hooks(&mut arrival, limit, seat_row) {
+        eprintln!("[launch-agent] the start hooks have not ended after {BUDGET_HOOKS_WAIT_SECS} s - typing now");
+    }
+    // 0.15.6 S13: Codex looks ready before it asks about an update, and loses with that question what was typed. Same limit: only one of the two waits
+    if agent == "codex" && !rules_arrival::wait_for_setup(limit, || gate_guard_screen(sid)) {
+        eprintln!("[launch-agent] Codex still sets itself up after {BUDGET_HOOKS_WAIT_SECS} s - typing now");
+    }
+    // R3: what the hooks brought is not typed a second time
+    let directive = &*rules_give::without_given(sid, seat_row().as_ref(), directive);
 
     // ★(W4 · D5 관측) ready 판정 직후 alternate-screen 확인 — 판정·문안은 alt_screen_notice
     // (순수 fn) 참조. 필드 부재(구 데몬)면 as_bool()=None → 판정 불가·통지 생략(FAIL 금지).
@@ -18918,7 +20114,7 @@ fn inject_directive_after_ready(
     //   ★부트 창은 상수로 연다(`gate_guard_decide_in_boot`): 구 데몬에서 `awakened_at` 키가
     //     없다는 이유로 가드가 가장 필요한 자리에서 꺼지면 안 된다.
     if let cys::inject_guard::Decision::Hold(hit) =
-        gate_guard_decide_in_boot(sid, &gates)
+        gate_guard_decide_in_boot(sid, agent, &gates)
     {
         // 진단 문안 전용 — 판정이 아니라 에러 본문이라 관측 실패의 빈 문자열이 정확하다.
         let tail = screen_tail_lines(&gate_guard_screen(sid).unwrap_or_default(), 5);
@@ -18946,7 +20142,9 @@ fn inject_directive_after_ready(
     //   latch is affirmative evidence (continue as PASSED); without it the UNKNOWN is returned (91) after recording
     //   `directive.verify` as not verified with the reason.
     let mut write_unknown: Option<String> = None;
-    if let Err(e) = inject_text(sid, &directive).or_else(|e| {
+    let typed_at = std::time::SystemTime::now();
+    let mut queued = false;
+    if let Err(e) = inject_text_sent(sid, &directive).map(|sent| queued = sent != Sent::Typed).or_else(|e| {
         if is_write_outcome_unknown(&e) {
             eprintln!(
                 "[launch-agent] directive write outcome unknown (it may still land — not re-sent) — waiting for the ack \
@@ -18998,8 +20196,11 @@ fn inject_directive_after_ready(
     // ★멱등 1회 재주입은 여기가 아니라 `javis_boot_node` VERIFY 가 담당한다(B11 3분기 + 짧은
     //   각성문). 여기서 **전문 디렉티브를 재주입하면** 토큰 2배·중복 지침 혼선 + resume 직후
     //   컨텍스트 임계라는, 이 함수가 이미 주석으로 경고하는 그 사고를 만든다.
+    // 0.15.6 S13: for Codex its own record decides, not the wake latch: a seat without its rules wakes up too. The record can come late
+    let codex = agent == "codex";
+    let ack_secs = if codex { (BUDGET_ACK_WAIT_SECS + spare.as_secs()).min(CODEX_RECORD_WAIT_MAX_SECS) } else { BUDGET_ACK_WAIT_SECS };
     let ack_deadline =
-        std::time::Instant::now() + std::time::Duration::from_secs(BUDGET_ACK_WAIT_SECS);
+        std::time::Instant::now() + std::time::Duration::from_secs(ack_secs);
     let mut verified = false;
     let mut verify_reason = String::new();
     while std::time::Instant::now() < ack_deadline {
@@ -19008,12 +20209,39 @@ fn inject_directive_after_ready(
             .into_iter()
             .find(|s| s["surface_id"].as_u64() == Some(sid));
         if let Some(row) = row {
-            if row["awakened_at"].as_f64().unwrap_or(0.0) > 0.0 {
+            // A6065: where the conversation is known its file decides, not the wake latch and not the screen
+            arrival.note(&row, Some(typed_at));
+            let seen = arrival.seen(directive);
+            if seen == rules_arrival::Seen::There {
+                verified = true;
+                verify_reason = "the conversation file holds the typed text".into();
+                break;
+            }
+            if !codex && seen == rules_arrival::Seen::Unknown && row["awakened_at"].as_f64().unwrap_or(0.0) > 0.0 {
                 verified = true;
                 verify_reason = "awakened_at 래치(set-status ack)".into();
                 break;
             }
         }
+    }
+    // A6065: absent from the known file, not queued, no unknown write. Hooks that still run = Claude takes the text at their end: not seen yet,
+    //   no alarm. Else one more look a second later, and the rules are lost.
+    let mut hooks_still_run = false;
+    let lost = !verified && !queued && write_unknown.is_none() && arrival.seen(directive) == rules_arrival::Seen::Absent && {
+        hooks_still_run = seat_row().is_some_and(|row| rules_arrival::hooks_run(&row, &arrival) == Some(true));
+        !hooks_still_run && {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            verified = arrival.seen(directive) == rules_arrival::Seen::There;
+            if verified {
+                verify_reason = "the conversation file holds the typed text".into();
+            }
+            !verified
+        }
+    };
+    // 0.15.6 S13: no record with the rules. A Mac shows the record as soon as Codex has one, so there this start is not good; elsewhere nobody can look
+    let unseen = codex && !verified && !queued && !lost && write_unknown.is_none();
+    if unseen && cfg!(target_os = "macos") {
+        write_unknown = Some(format!("{}: Codex has no record of the typed rules {ack_secs} s after the typing", cys::ERR_WRITE_OUTCOME_UNKNOWN));
     }
     if !verified {
         // 보조 증거(주 신호가 아니다): 주입 커서 **이후 신규 출현분**에 지침 머리말이 있나.
@@ -19032,10 +20260,17 @@ fn inject_directive_after_ready(
             .collect();
         let echoed = flat.contains("ABSOLUTEDIRECTIVE") || flat.contains("절대지침");
         verify_reason = format!(
-            "ack 미확인({BUDGET_ACK_WAIT_SECS}s 창) · 화면 에코(신규 출현분)={}",
+            "{}ack 미확인({ack_secs}s 창) · 화면 에코(신규 출현분)={}",
+            if unseen && write_unknown.is_none() { "not measured: this system does not show which record Codex writes · " } else { "" },
             if echoed { "관측" } else { "미관측" }
         );
-        if write_unknown.is_some() {
+        if hooks_still_run {
+            verify_reason.push_str(" · not seen yet: the start hooks still run, Claude takes the typed text at their end");
+        }
+        if lost {
+            verify_reason = format!("{RULES_NOT_DELIVERED}: {} was typed at and its conversation file does not hold the text", surface_ref(sid));
+            write_unknown = Some(format!("{}: {verify_reason}", cys::ERR_WRITE_OUTCOME_UNKNOWN));
+        } else if write_unknown.is_some() {
             // ★(B-360 R2 revise · S29/B34) the bool cannot say "unknown"; the reason can (no daemon change needed)
             verify_reason = format!(
                 "{}: the directive write's outcome is unknown and no ack came — it may still land (not re-sent) · {verify_reason}",
@@ -19599,6 +20834,7 @@ fn gate_pending_adopt(sid: u64, role: &str, agent: &str) -> Result<BootVerdict, 
         followup.as_deref(),
         // ★(성찰 C6) 종류 축도 함께 이월한다 — 표식이 살아 있는 한 이 사실은 변하지 않는다.
         directive_held,
+        std::time::Duration::from_secs(CODEX_RECORD_WAIT_MAX_SECS), // nothing was spent on getting ready
     )
 }
 
@@ -20308,9 +21544,11 @@ fn read_hook_input(path: &std::path::Path) -> Result<HookInput, String> {
 /// arm 전 ack 가 되어 무시된다(T1-8 결함). 주입된 디렉티브는 UserPromptSubmit 으로 도착하므로
 /// 이 자리가 "주입 직후·arm 직후"이며 결정론이다.
 /// ★왜 논스 포함을 확인하는가: env 만 보고 ack 하면 **아무 프롬프트나** ack 가 된다.
-fn hook_ack_boot_nonce(socket: &std::path::Path, prompt: &str) -> Option<String> {
+fn hook_ack_boot_nonce(socket: &std::path::Path, input: &HookInput) -> Option<String> {
     let nonce = std::env::var(cys::ENV_BOOT_NONCE).ok().filter(|n| !n.is_empty())?;
-    if !prompt.contains(&nonce) {
+    if !input.prompt.contains(&nonce)
+        || !claude_slot_cli::directive_ack_allowed(&input.session_id, &input.prompt)
+    {
         return None;
     }
     // ★메서드명은 `status.set` 이다. 명세 §2-8 이 적은 `surface.set_status` 는 이 저장소에
@@ -20612,7 +21850,7 @@ fn hook_prompt_axis(
             );
         }
     };
-    let ack = hook_ack_boot_nonce(socket, &inp.prompt);
+    let ack = hook_ack_boot_nonce(socket, &inp);
     let ack_note = ack.map(|a| format!(" · {a}")).unwrap_or_default();
 
     // ★순서는 명세 §2-2 그대로 **층1·층2 → 층0 → 층0-c → 선언** 이다. 층1/2 가 앞이라 push
@@ -21521,7 +22759,7 @@ fn log_failed_launch_screen(sid: u64, reason: &str) {
 }
 
 fn run_launch_agent(role: &str, agent: &str, cwd: Option<String>) -> i32 {
-    run_launch_agent_opts(role, agent, cwd, false, None, false, None)
+    run_launch_agent_opts(role, agent, cwd, false, None, false, None, Value::Null, false)
 }
 
 /// 절대지침(앵커1-b): 탭(타이틀) = 워크플로우 폴더명 — "{role}-{agent} · {폴더}".
@@ -21550,11 +22788,25 @@ fn run_launch_agent_opts(
     restore: bool,
     // (W1) restore가 topology에 기록된 원 계정 config_dir을 넘긴다(재해소 금지). 신규 기동은 None.
     config_dir_override: Option<String>,
+    // A5816 gap 5: the own profile words of the seat `cys restore` brings back (own_words_cmd); null = none.
+    own_args: Value,
+    // A4578 S1-R1 R1: only `cys launch-agent --resolve-hold` sets it - the create may start a held role on config_dir_override.
+    resolve_hold: bool,
 ) -> i32 {
     // ★(W2 · G12) LAUNCH 경로의 boot 락 참여 — 별도 프로세스로 도는 `cys launch-agent`
     //   (javis_boot_node → boot-reviewers 경로)를 GUI/훅 `cys boot` 와 직렬화한다.
     //   run_boot 이 이미 쥐고 있으면 None(재진입 방어). Drop 에서 flock 자동 해제.
-    let _launch_lock = acquire_launch_lock();
+    let _launch_lock = if restore {
+        // A4578 S2 m0: still busy after the wait = nothing is started; run_restore counts the role busy.
+        let Ok(hold) = launch_lock_within(RESTORE_LOCK_TICKS) else { return EXIT_BOOT_BUSY };
+        hold
+    } else {
+        acquire_launch_lock()
+    };
+    if let Some(Err(word)) = restore.then(|| seat_now(role, None)) {
+        restore_outcome(role, word);
+        return if word == "unreadable" { RESTORE_UNREAD } else { RESTORE_LEFT };
+    }
     // ★(B-360 R2 revise) kept-pane records of this launch go under the outermost command's name
     let _kept_scope = KeptPaneScope::open(if restore { "restore" } else { "launch-agent" });
     // 절대지침(앵커1-b): 워커는 워크플로우 폴더에서 산다 — cwd 미지정이면 호출 폴더가
@@ -21575,21 +22827,14 @@ fn run_launch_agent_opts(
         .map(sanitize_launch_cwd);
     // 기동 실패 시 정리용 — 만들어 둔 surface가 role을 점유한 채 남으면 재기동이 차단된다
     let mut created: Option<u64> = None;
+    let mut reused = false; // LAUNCH-REUSE L1: `created` is a seat this call was given back, not one it made
     let result = (|| -> Result<BootVerdict, String> {
-        let spec = load_agent_spec(agent)?;
+        let mut spec = load_agent_spec(agent)?;
+        spec["_own_args"] = own_args;
         // (E-f) 멱등 기동 키 — 같은 role+agent+cwd 재시도가 중복 surface를 만들지 않게
         // 데몬이 단기 캐시(create_idem)로 기존 surface를 재반환하도록. 단일 머신·단일
-        // 사용자라 단순 해시로 충분(설계 §4.1.5).
-        let idem = format!(
-            "la-{}-{}-{}",
-            role,
-            agent,
-            cwd.as_deref()
-                .unwrap_or("")
-                .chars()
-                .map(|c| c as u32)
-                .fold(0u64, |a, c| a.wrapping_mul(31).wrapping_add(c as u64))
-        );
+        // 사용자라 (설계 §4.1.5) 키는 평문이다. LAUNCH-REUSE U1: the folder itself, not a number of it - two folders never share a seat.
+        let idem = format!("la-{role}-{agent}-{}", cwd.as_deref().unwrap_or(""));
         // RC-3(B′): Windows는 해소된 env(CLAUDE_CONFIG_DIR 등)를 surface.create로 넘겨 데몬이
         // PTY spawn 시 builder.env로 주입한다(순수 cmd send와 짝). unix는 빈 맵 — 셸 인라인 전개가
         // 진실원(무회귀). render_launch와 동일 규약이라 두 경로 결정론 일치.
@@ -21612,6 +22857,9 @@ fn run_launch_agent_opts(
             &mut create_env_pairs,
             extract_bin(spec["cmd"].as_str().unwrap_or(""), agent),
         );
+        // A4578 M1-b: the seat spec's RAW folder template goes to the daemon, which expands it once in the seat's
+        // environment and records that value; the CLI then types the recorded value (one effective folder).
+        let spec_cfg = create_env_pairs.iter().find(|(k, _)| k == "CLAUDE_CONFIG_DIR").map(|(_, v)| v.clone());
         let (_, inject_env) = render_launch("", &create_env_pairs);
         let env_obj: serde_json::Map<String, Value> = inject_env
             .into_iter()
@@ -21627,7 +22875,9 @@ fn run_launch_agent_opts(
                    // 강제가 아니다. agent 가 붙은 정당한 보유자는 종전대로 claim_denied 로 보호된다.
                    "takeover_empty_seat": true,
                    // (W1) restore 원값 전달(부재=신규는 데몬이 자기 env로 결정론 해소·기록).
-                   "claude_config_dir": config_dir_override}),
+                   "claude_config_dir": config_dir_override,
+                   "claude_config_dir_spec": spec_cfg,
+                   "resolve_hold": resolve_hold}),
         )?;
         let sid = r["surface_id"].as_u64().ok_or("create returned no id")?;
         created = Some(sid);
@@ -21637,10 +22887,19 @@ fn run_launch_agent_opts(
         // ★T-0147-5(W3): 그 config dir 의 settings.json 에 각성 훅이 없으면 **1분 내 원인 가시화**.
         //   이 노드는 뜨지만 `/clear` 후 지침 재주입도, 마스터 선언 부트도 발화하지 않는다 —
         //   종전엔 그 사실이 어디에도 나타나지 않아 "노드는 살아있는데 각성만 안 되는" 침묵 고장이 됐다.
-        warn_if_awakening_hooks_missing(recorded_cfg.as_deref(), role, agent);
+        // 0156-PARTHOOKS: served first, so that the warning names only what stays missing; it does not speak beside the line about a file that cannot be changed
+        if recorded_cfg.as_deref().filter(|_| agent.starts_with("claude")).map_or(true, |dir| serve_login_folder(std::path::Path::new(dir))) {
+            warn_if_awakening_hooks_missing(recorded_cfg.as_deref(), role, agent);
+        }
         note_lane_pack_mismatch(role); // ★U10: 레인 팩 어긋남 드러내기(stderr 1줄 · feed 0)
         // ★UNIT-C FIX1: a reused seat (2nd launch of the same role) that shows a gate gets nothing typed - rc 78.
-        let reused = r["idempotent_reuse"].as_bool() == Some(true);
+        reused = r["idempotent_reuse"].as_bool() == Some(true);
+        // A4578 M1 (version skew): a daemon older than this CLI records its own default, not the spec's folder, so
+        // its value is typed only on a restore (as before); a new daemon marks its record as the launch folder.
+        // S1-R1 D10 (R6 x R9): with no spec folder sent, the daemon's record is the folder to type.
+        let recorded_cfg = recorded_cfg.filter(|_| {
+            config_dir_override.is_some() || spec_cfg.is_none() || r["config_dir_is_launch_folder"].as_bool() == Some(true)
+        });
         let verdict = launch_on_surface_guarded(
             reused,
             agent,
@@ -21648,6 +22907,10 @@ fn run_launch_agent_opts(
             &resolve_gate_corpus(agent).gates,
             &launch_hold_markers(&spec),
             || {
+                // LAUNCH-REUSE L2: a list that cannot be read is an error, never "no agent there"
+                if let Some(v) = if reused { reused_seat_verdict(&try_fetch_surfaces()?, sid) } else { None } {
+                    return Ok(v);
+                }
                 boot_agent_on_surface(
                     sid,
                     role,
@@ -21667,6 +22930,12 @@ fn run_launch_agent_opts(
         //   `javis_bootstrap` 이 이 값으로 ③claim-role 을 그 pane 에 귀속시키므로, 보류를 침묵으로
         //   처리하면 pane 은 살아 있는데 소비부가 그것을 못 찾는 침묵 고장이 된다. 진단·처방·
         //   보류 사유는 전부 stderr 로 간다(계약은 "stdout 마지막 줄 = surface ref" 하나다).
+        if let Some(line) = started_empty(&spec, role, sid) {
+            eprintln!("{line}"); // stdout stays "the last line is the surface"
+            if let Err(e) = request("feed.push", json!({"kind": "notification", "title": format!("Started empty: {role}"), "body": line, "surface_id": sid})) {
+                eprintln!("{e}");
+            }
+        }
         println!("{}", surface_ref(sid));
         Ok(verdict)
     })();
@@ -21720,6 +22989,8 @@ fn run_launch_agent_opts(
                     surface_ref(sid),
                     surface_ref(sid)
                 );
+            } else if e.contains(RULES_NOT_DELIVERED) {
+                eprintln!("[launch-agent] {} kept: the agent runs WITHOUT its rules - type them again: cys reinject --role {role}", surface_ref(sid));
             } else {
                 eprintln!(
                     "[launch-agent] {} kept: the directive's outcome is unknown (it may still land) — do NOT re-inject yet; \
@@ -21730,16 +23001,26 @@ fn run_launch_agent_opts(
             }
             record_kept_pane(sid, role, agent, &e, KeptWrite::of(&e, KeptWrite::Directive), KeptOutcome::of_err(&e));
             println!("{}", surface_ref(sid));
-            EXIT_WRITE_OUTCOME_UNKNOWN
+            if e.contains(RULES_NOT_DELIVERED) { EXIT_RULES_NOT_DELIVERED } else { EXIT_WRITE_OUTCOME_UNKNOWN }
         }
         // ★(U-11) `LaunchFailed` 는 종전의 `Err`(데몬 왕복 실패 등 절차 미완)와 **완전히 같은
         //   귀결**이다 — or-패턴으로 합류시켜 롤백 close 블록을 한 벌로 유지한다. 두 벌이 되면
         //   한쪽만 고쳐지는 날 '실패했는데 좌석이 남는' 또는 '보류인데 닫히는' 비대칭이 생긴다.
         //   (귀결이 갈리는 것은 `GatePending` 하나뿐이라는 사실이 이 구조에 그대로 드러난다.)
+        // A4578 S1-R1 R1: the daemon holds this role (login folder unknown) - no seat was made, nothing to close; held, not failed.
+        Err(e) if created.is_none() && e.starts_with("held_login_folder:") => {
+            eprintln!("[launch-agent] {}", e.trim_start_matches("held_login_folder:").trim());
+            cys::EXIT_HELD_LOGIN_FOLDER
+        }
         Ok(BootVerdict::LaunchFailed { evidence: e }) | Err(e) => {
             eprintln!("error: {e}");
             if let Some(sid) = created {
                 log_failed_launch_screen(sid, &e);
+                // LAUNCH-REUSE L1: only the launch that made the seat may close it
+                if reused {
+                    eprintln!("[launch-agent] {} was there before this launch: it stays open", surface_ref(sid));
+                    return 1;
+                }
                 // close 결과를 정직히 보고한다 — 실패를 'closed'로 거짓 보고하면 role이
                 // 좀비 surface에 점유된 채 남아 재기동이 claim_denied로 막힌다(이번 회귀의 근원).
                 // ★W2/P0-6: cause="reap" — launch 실패 롤백은 역할을 묘비화하지 않는다(부활 대상 유지). 과거
@@ -21789,12 +23070,81 @@ fn daemon_answers_within(socket: &std::path::Path, budget: std::time::Duration) 
     }
 }
 
+/// `cys daemon start` (A4578 A5 P1; ruling 5 M3: the app and the CLI follow one plan, `cys::base_bootstrap_plan`). A
+/// daemon that accepts is never touched (head ruling P1 M1, C-LOUD row 3): it answers within 15 s = nothing to do, else
+/// one line and exit 1. No start while a factory reset runs (M3). Else the base service is registered or repaired, run
+/// and waited for; if it cannot be registered or does not run (M4): the reason, the plan's one line and ONE direct start
+/// of the sibling cysd (`spawn_detached_daemon`: cwd HOME, marked). A socket that is not the base never touches the base
+/// service: one direct start (M1). Ends well only once the daemon answers.
+fn daemon_start(
+    state: impl Fn(&std::path::Path) -> cys::BaseTaskState,
+    register: impl Fn(&std::path::Path) -> Result<(), String>,
+    run_task: impl Fn() -> Result<(), String>,
+) -> Result<(), String> {
+    use cys::BootstrapStep as Step;
+    let socket = socket_path();
+    let wait = std::time::Duration::from_secs(15);
+    if connect_raw().is_ok() {
+        if daemon_answers_within(&socket, wait) {
+            println!("cysd is already running at {}", socket.display());
+            return Ok(());
+        }
+        return Err(format!("cysd at {} accepts but does not answer within 15 s: it is left as it is", socket.display()));
+    }
+    if cys::factory_reset::reset_in_progress() {
+        return Err("a factory reset is in progress: cysd is not started - run `cys daemon start` again when it has finished".into());
+    }
+    let daemon = sibling_daemon_path().ok_or("cysd binary not found next to cys")?;
+    let mut steps = if socket == cys::default_socket_path() {
+        cys::base_bootstrap_plan(state(&daemon), false)
+    } else {
+        eprintln!("[daemon] {} is not the base socket: cysd starts directly, without a service", socket.display());
+        vec![Step::DirectStart, Step::WaitBase]
+    }
+    .into_iter();
+    let mut direct = false;
+    while let Some(step) = steps.next() {
+        let failed = match step {
+            Step::Register | Step::Repair => register(&daemon).err().map(|e| format!("could not be registered: {e}")),
+            Step::Run => run_task().err().map(|e| format!("did not start: {e}")),
+            Step::DirectStart => {
+                direct = true;
+                spawn_detached_daemon(&daemon).map_err(|e| format!("direct start of {}: {e}", daemon.display()))?;
+                None
+            }
+            Step::WaitBase if !daemon_answers_within(&socket, wait) => {
+                if direct || connect_raw().is_ok() {
+                    return Err(format!("cysd did not answer at {} within 15 s", socket.display()));
+                }
+                Some("ran, but cysd did not answer within 15 s".into())
+            }
+            Step::WaitBase => None,
+            Step::Line(text) => {
+                eprintln!("[daemon] {text}");
+                None
+            }
+        };
+        if let Some(why) = failed {
+            eprintln!("[daemon] the base service {why}");
+            steps = cys::base_bootstrap_plan(cys::BaseTaskState::Missing, true).into_iter();
+        }
+    }
+    println!("cysd is running at {}", socket.display());
+    Ok(())
+}
+
 fn run_daemon_cmd(action: DaemonAction) -> i32 {
     let result: Result<(), String> = (|| {
+        if matches!(action, DaemonAction::AskStop) {
+            return request("daemon.stop", json!({})).map(drop);
+        }
         #[cfg(target_os = "macos")]
         {
             match action {
                 DaemonAction::Install { takeover } => {
+                    if socket_path() != cys::default_socket_path() {
+                        return Err(format!("this registers the base only, and {} is not its socket: nothing was changed", socket_path().display()));
+                    }
                     let daemon = sibling_daemon_path()
                         .ok_or("cysd binary not found next to cys (같은 폴더에 동봉 필요)")?;
                     let running = connect_raw().is_ok();
@@ -21805,6 +23155,13 @@ fn run_daemon_cmd(action: DaemonAction) -> i32 {
                              (주의: 가동 중인 세션이 소멸한다 — `cys list`로 먼저 확인)"
                                 .into(),
                         );
+                    }
+                    // P3-PLAN point 5: this socket's daemon only, by its answer or its folder's lock file, never by name; else nothing
+                    let held = || doctor_read_holder_pid(&socket_path().with_extension("lock")).filter(|p| doctor_pid_is_cysd(*p));
+                    let asked = || request("system.identify", json!({})).ok().and_then(|v| v["daemon_pid"].as_u64()).map(|p| p as u32);
+                    let pid = if running { asked().or_else(held) } else { None };
+                    if running && pid.is_none() {
+                        return Err("the running daemon does not say its process id and its lock file names none: nothing was stopped".into());
                     }
                     let plist = cys::launchd::render_plist(&daemon, &cys::launchd::log_path());
                     let path = cys::launchd::plist_path();
@@ -21823,25 +23180,15 @@ fn run_daemon_cmd(action: DaemonAction) -> i32 {
                                 .arg(&path)
                                 .output();
                         }
-                        // ⚠ `pkill -x cysd`는 macOS comm이 15자로 잘려(/Applications/cy…)
-                        // 매칭에 실패한다 → 데몬이 보고하는 self-pid로 정확히 종료한다.
-                        let pid = request("system.identify", json!({}))
-                            .ok()
-                            .and_then(|v| v["daemon_pid"].as_u64());
                         if let Some(pid) = pid {
                             let _ = std::process::Command::new("kill")
                                 .args(["-TERM", &pid.to_string()])
                                 .output();
-                        } else {
-                            // 폴백: 전체 인자 경로 매칭(comm 절단 무관).
-                            let _ = std::process::Command::new("pkill")
-                                .args(["-TERM", "-f", "MacOS/cysd"])
-                                .output();
                         }
-                        // 고정 sleep 대신 flock 해제(=소켓 연결 불가)까지 폴링(최대 5초).
+                        // its process, not its socket: since A5 P4 the socket goes first and the stop may take 44 s
                         let mut down = false;
-                        for _ in 0..50 {
-                            if connect_raw().is_err() {
+                        for _ in 0..500 {
+                            if !pid.is_some_and(doctor_pid_alive) {
                                 down = true;
                                 break;
                             }
@@ -21849,7 +23196,7 @@ fn run_daemon_cmd(action: DaemonAction) -> i32 {
                         }
                         if !down {
                             return Err(
-                                "기존 데몬이 5초 내 종료되지 않음 — launchctl load 보류(수동 확인 필요)"
+                                "기존 데몬이 50초 내 종료되지 않음 — launchctl load 보류(수동 확인 필요)"
                                     .into(),
                             );
                         }
@@ -21879,14 +23226,28 @@ fn run_daemon_cmd(action: DaemonAction) -> i32 {
                     println!("⚠ 이후 nohup 수동 기동과 병행 금지 (flock 충돌 — launchd가 단독 소유)");
                     Ok(())
                 }
+                DaemonAction::Start => daemon_start(
+                    cys::launchd::base_task_state,
+                    |d| {
+                        cys::launchd::start_may_register(d)?;
+                        cys::launchd::register_if_absent(d, connect_raw().is_ok()).map(drop).map_err(|e| e.to_string())
+                    },
+                    || cys::launchd::kickstart().then_some(()).ok_or_else(|| "the base service did not start (kickstart)".into()),
+                ),
                 DaemonAction::Uninstall => {
                     let path = cys::launchd::plist_path();
+                    let n = cys::lane::registry_sockets(&cys::lane::registry_path()).map_or("an unknown number of".into(), |s| s.len().to_string());
+                    eprintln!("[daemon] this stops the base and {n} departments and takes their services out");
                     let _ = std::process::Command::new("launchctl")
                         .args(["unload", "-w"])
                         .arg(&path)
                         .output();
                     if path.exists() {
                         std::fs::remove_file(&path).map_err(|e| e.to_string())?;
+                    }
+                    let lanes = cys::launchd::boot_out_lane_services(path.parent().unwrap_or(&path));
+                    for plist in lanes.map_err(|e| format!("the base is already out, but not every department: {e}; then run this again: cys daemon uninstall"))? {
+                        std::fs::remove_file(&plist).map_err(|e| e.to_string())?; // after the base: its watcher starts lanes
                     }
                     println!("launchd 등록 해제 완료 (데몬 정지됨 — 세션도 함께 종료)");
                     Ok(())
@@ -21909,6 +23270,7 @@ fn run_daemon_cmd(action: DaemonAction) -> i32 {
                     }
                     Ok(())
                 }
+                DaemonAction::AskStop => unreachable!("ask-stop returned before this match"),
             }
         }
         #[cfg(windows)]
@@ -21951,6 +23313,32 @@ fn run_daemon_cmd(action: DaemonAction) -> i32 {
                     println!("작업 스케줄러 등록 완료 (로그온 시 자동 기동 + 사망 시 자동 재기동 지원 — RestartOnFailure PT1M×10·실행시간 무제한).");
                     Ok(())
                 }
+                // A4578 A5 P1 (add-2 1.1/1.7, R-CR-4): the first start runs the task now instead of at the next logon.
+                DaemonAction::Start => daemon_start(
+                    |_| {
+                        let found = std::process::Command::new("schtasks")
+                            .args(["/Query", "/TN", TASK])
+                            .output()
+                            .map(|o| o.status.success())
+                            .unwrap_or(false);
+                        if found { cys::BaseTaskState::Present } else { cys::BaseTaskState::Missing }
+                    },
+                    |_| match run_daemon_cmd(DaemonAction::Install { takeover: false }) {
+                        0 => Ok(()),
+                        rc => Err(format!("cys daemon install exited {rc}")),
+                    },
+                    || {
+                        let out = std::process::Command::new("schtasks")
+                            .args(["/Run", "/TN", TASK])
+                            .output()
+                            .map_err(|e| e.to_string())?;
+                        if out.status.success() {
+                            Ok(())
+                        } else {
+                            Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+                        }
+                    },
+                ),
                 DaemonAction::Uninstall => {
                     let out = std::process::Command::new("schtasks")
                         .args(["/Delete", "/TN", TASK, "/F"])
@@ -21976,12 +23364,18 @@ fn run_daemon_cmd(action: DaemonAction) -> i32 {
                     );
                     Ok(())
                 }
+                DaemonAction::AskStop => unreachable!("ask-stop returned before this match"),
             }
         }
         #[cfg(not(any(target_os = "macos", windows)))]
         {
-            let _ = action;
-            Err("이 OS에서는 미지원 (macOS launchd / Windows 작업 스케줄러만)".into())
+            match action {
+                // no service manager here: the plan's failed-registration branch (its line, one direct start)
+                DaemonAction::Start => {
+                    daemon_start(|_| cys::BaseTaskState::Missing, |_| Err("no service manager on this OS".into()), || Ok(()))
+                }
+                _ => Err("이 OS에서는 미지원 (macOS launchd / Windows 작업 스케줄러만)".into()),
+            }
         }
     })();
     match result {
@@ -22048,11 +23442,30 @@ fn statusline_to_report_params(v: &Value) -> Value {
         }
     }
     let mut params = json!({ "rate": rate });
+    if let Some(tokens) = ctx_tokens {
+        let current = cw.and_then(|c| c.get("current_usage")).filter(|u| {
+            ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"]
+                .iter().any(|key| u[*key].as_u64().unwrap_or(0) > 0)
+        });
+        params["ctx_tokens_source"] = json!(if current.is_some() { "current_usage" } else { "cumulative" });
+        if current.is_some() {
+            if let Some((window, pct)) = ctx_window.filter(|w| *w > 0 && tokens <= *w).zip(ctx_pct) {
+                let ratio = 100.0 * tokens as f64 / window as f64;
+                let tolerance = if pct.fract() == 0.0 { 0.5 } else { 0.000_001 };
+                if pct > 0.0 && (ratio - pct).abs() <= tolerance {
+                    params["effective_window"] = json!(window);
+                }
+            }
+        }
+        params["ctx_tokens"] = json!(tokens);
+    }
+    for field in ["request_id", "observed_at", "session_id", "is_sidechain", "turn_index"] {
+        if let Some(value) = v.get(field) { params[field] = value.clone(); }
+    }
+    if let Some(model) = v.pointer("/model/id").and_then(Value::as_str) { params["model"] = json!(model); }
+    if let Some(version) = v["version"].as_str() { params["agent_version"] = json!(version); }
     if let Some(p) = ctx_pct {
         params["ctx_pct"] = json!(p);
-    }
-    if let Some(t) = ctx_tokens {
-        params["ctx_tokens"] = json!(t);
     }
     if let Some(w) = ctx_window {
         params["ctx_window"] = json!(w);
@@ -22373,7 +23786,11 @@ fn agy_statusline_to_report_params(v: &Value, now: f64) -> Value {
             w
         })
         .collect();
-    json!({"rate": rate, "reporter": "agy"})
+    let mut params = json!({"rate": rate, "reporter": "agy"});
+    if let Some(id) = cys::agy_own::reported(v) {
+        params["conversation"] = json!(id); // A7135 C: which conversation the seat is on (an id, no text of it)
+    }
+    params
 }
 
 /// agy 상태줄에 쌓아 보일 사람용 한 줄(`5h n% · 7d n% · cys`) — 쿼터 숫자만(이메일·경로 등 비노출).
@@ -22527,8 +23944,8 @@ fn run_usage_report_stdin(surface: &Option<String>, quiet: bool, agy_only: bool)
         let mut params = agy_statusline_to_report_params(&v, unix_now() as f64);
         let mut stamp = None;
         let push = match target_surface(surface, &None) {
-            Ok(sid) if params["rate"].as_array().is_some_and(|a| !a.is_empty()) => {
-                let sig = agy_rate_sig(&params["rate"]);
+            Ok(sid) if params["conversation"].is_string() || params["rate"].as_array().is_some_and(|a| !a.is_empty()) => {
+                let sig = agy_rate_sig(&params["rate"]) + params["conversation"].as_str().unwrap_or("");
                 let path = usage_stamp_dir().map(|d| agy_stamp_path_in(&d, &socket_path(), sid));
                 let prev = path.as_deref().and_then(read_outside_stamp);
                 if outside_push_due(prev.as_ref(), &sig, now_secs_f64()) {
@@ -22700,7 +24117,7 @@ fn run_usage_event_stdin(surface: &Option<String>) -> i32 {
 /// 상한 해제 = 개정 전 거동)도 여기서 그대로 유효하다.
 fn request_on(socket: &std::path::Path, method: &str, params: Value) -> Result<Value, String> {
     #[cfg(unix)]
-    let mut stream = std::os::unix::net::UnixStream::connect(socket)
+    let mut stream = std::os::unix::net::UnixStream::connect(cys::seat_fence::way(socket))
         .map_err(|e| format!("connect {}: {e}", socket.display()))?;
     // busy-retry: 부서 fan-out 도 ERROR_PIPE_BUSY(231)를 다운으로 오판하지 않는다(connect_raw 대칭).
     #[cfg(windows)]
@@ -22727,7 +24144,7 @@ fn request_on_timeout(
 ) -> Result<Value, String> {
     // 연결 자체는 종전 경로 유지(unix=UnixStream::connect · windows=busy-retry open).
     #[cfg(unix)]
-    let mut stream = std::os::unix::net::UnixStream::connect(socket)
+    let mut stream = std::os::unix::net::UnixStream::connect(cys::seat_fence::way(socket))
         .map_err(|e| format!("connect {}: {e}", socket.display()))?;
     #[cfg(windows)]
     let mut stream =
@@ -23052,7 +24469,7 @@ fn gate_guard_check_on(
     };
     // ★(P4-4) 코퍼스 단일 소스 — 기본 소켓 판과 **같은 함수**를 지난다.
     let gates = gate_corpus_for_seat(surface_agent_in(&rows, sid).as_deref());
-    match cys::inject_guard::decide(&cys::inject_guard::Observed {
+    match cys::inject_guard::decide_for(&cys::inject_guard::Observed {
         screen: &screen,
         gates: &gates,
         awakened,
@@ -23062,7 +24479,7 @@ fn gate_guard_check_on(
         //   버전 축은 키를 **쏘는** 자리(확인 경계)에만 든다 — H2-B.
         cli_versions: &[],
         version_pin_legacy: false,
-    }) {
+    }, &guard_markers(surface_agent_in(&rows, sid).as_deref())) {
         cys::inject_guard::Decision::Send => Ok(()),
         cys::inject_guard::Decision::SendObserved(hit) => {
             eprintln!(
@@ -23506,7 +24923,7 @@ fn request_on_timeout_split(
     timeout: std::time::Duration,
 ) -> Result<Value, RpcSplitFail> {
     #[cfg(unix)]
-    let mut stream = std::os::unix::net::UnixStream::connect(socket)
+    let mut stream = std::os::unix::net::UnixStream::connect(cys::seat_fence::way(socket))
         .map_err(|e| RpcSplitFail::Connect(format!("connect {}: {e}", socket.display())))?;
     #[cfg(windows)]
     let mut stream = open_pipe_busy_retry(socket)
@@ -23520,7 +24937,7 @@ fn request_on_timeout_split(
 
 /// depts.json + 본부 소켓을 순회해 verify 대상(살아있는 AI 역할 노드)을 수집한다(run_fleet 소스 동형).
 /// live_cwd는 org.status의 노드별 cd 추적값을 그대로 쓴다.
-fn drain_verify_targets() -> (Vec<VerifyTarget>, Vec<UnreachableDaemon>) {
+fn drain_verify_targets(here: bool) -> (Vec<VerifyTarget>, Vec<UnreachableDaemon>) {
     let home = cys::home_dir().to_string_lossy().into_owned();
     let mut sockets: Vec<(std::path::PathBuf, String, String)> =
         vec![(socket_path(), "main".to_string(), "본부 · CEO".to_string())];
@@ -23543,7 +24960,17 @@ fn drain_verify_targets() -> (Vec<VerifyTarget>, Vec<UnreachableDaemon>) {
             }
         }
     }
+    if here {
+        sockets = only_this_socket(sockets, &socket_path());
+    }
     drain_verify_collect(sockets, std::time::Duration::from_secs(4))
+}
+
+/// A4578 S7 E: `--here` asks the daemon on this command's own socket only (one department is restarted; the others are not disturbed). Its row of the
+/// department list is kept for the name; a socket that is in no list keeps the first row.
+fn only_this_socket(mut sockets: Vec<(std::path::PathBuf, String, String)>, own: &std::path::Path) -> Vec<(std::path::PathBuf, String, String)> {
+    sockets.retain(|s| s.0 == own);
+    sockets.split_off(sockets.len().saturating_sub(1)) // the last one: its own row of the list, if it has one
 }
 
 /// 소켓 목록 → (verify 대상, 도달 불가 데몬). 상한을 인자로 받아 검체가 짧은 시계로 돈다(U4-B2②).
@@ -23555,10 +24982,11 @@ fn drain_verify_collect(
     let mut targets = Vec::new();
     for (sock, dept, disp) in sockets {
         let (kind, detail) = match request_on_timeout_split(&sock, "org.status", json!({}), timeout) {
-            Ok(r) => {
+            Ok(r) if r["surfaces"].is_array() => {
                 collect_verify_targets_from(&r, &sock, &dept, &disp, &mut targets);
                 continue;
             }
+            Ok(r) => (UnreachableKind::Unresponsive, format!("org.status without its list of seats: {r}")), // 0156-WIN5: not known is not saved
             Err(RpcSplitFail::Connect(e)) => (UnreachableKind::Down, e),
             Err(RpcSplitFail::AfterConnect(e)) => (UnreachableKind::Unresponsive, e),
         };
@@ -23604,7 +25032,7 @@ fn collect_verify_targets_from(
 
 /// `cys drain --verify` 진입점 — 결정론 JSON을 stdout에, exit code로 전원 저장 여부를 반환한다
 /// (전원 saved=0, 아니면 1). 0-노드는 우아한 no-op(exit 0)[A3-F5].
-fn run_drain_verify(timeout: u64) -> i32 {
+fn run_drain_verify(timeout: u64, here: bool) -> i32 {
     // 백스톱 하드 워치독 — 메인 로직이 어떤 이유로든 멈춰도 프로세스가 영구 정지하지 않게(plain drain 12s 패턴).
     // fan-out은 timeout+5s 안에 반환하므로 정상 경로에선 절대 발화하지 않는다.
     let cap = timeout + 10;
@@ -23616,7 +25044,7 @@ fn run_drain_verify(timeout: u64) -> i32 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let (targets, unreachable) = drain_verify_targets();
+    let (targets, unreachable) = drain_verify_targets(here);
     let io: std::sync::Arc<dyn VerifyIo + Send + Sync> = std::sync::Arc::new(RealVerifyIo);
     let mut report =
         drain_verify_fanout(io, targets, std::time::Duration::from_secs(timeout), now);
@@ -23971,6 +25399,12 @@ fn run_status(as_json: bool) -> i32 {
         println!("{}", serde_json::to_string_pretty(&r).unwrap());
         return 0;
     }
+    if let Some(error) = r["endpoint_lock"]["error"].as_str() {
+        println!("Endpoint lock unavailable ({error}).");
+    }
+    if let Some(line) = r["queue_quarantine"]["line"].as_str() {
+        println!("{line}");
+    }
     if r["paused"].as_bool() == Some(true) {
         // 실패 방향: 설정자를 못 읽으면 미상으로 표시하며 PAUSED 사실을 숨기지 않는다.
         let who = match (
@@ -23989,6 +25423,35 @@ fn run_status(as_json: bool) -> i32 {
         println!(
             "⛔ PAUSED — {why} · {who} (cys resume로 해제; 큐·스케줄 동결 중, 실행 중 에이전트 행동은 계속)"
         );
+    }
+    // A4578 S1 1d + S1-R1 H1: a held seat (the daemon's held_seats, the notice text) and a seat that started fresh are named.
+    for s in r["held_seats"].as_array().into_iter().flatten() {
+        println!("⏸ {}", s["text"].as_str().unwrap_or("?"));
+    }
+    // A5838 R2: a seat whose typed messages reach no order list is named with the reason.
+    for s in r["surfaces"].as_array().into_iter().flatten() {
+        if let Some(why) = s["order_list_gap"].as_str() {
+            let (role, seat) = (s["role"].as_str().unwrap_or("-"), s["surface_ref"].as_str().unwrap_or("?"));
+            println!("✎ {role} ({seat}): what is typed here reaches no order list - {why}");
+        }
+    }
+    if let Ok(topo) = request("system.topology", json!({})) {
+        for s in topo["live"].as_array().into_iter().flatten() {
+            if let Some(note) = s["resume_note"].as_str() {
+                println!("ℹ {}: {note}", s["role"].as_str().unwrap_or("?"));
+            }
+        }
+        for e in topo["saved"].as_array().into_iter().flatten().filter(|e| cys::gone_for_a_day(e, now_secs_f64())) {
+            println!("⏸ {}", cys::gone_for_a_day_line(e, &cys::socket_path()));
+        }
+        for e in topo["saved"].as_array().into_iter().flatten().filter(|e| !cys::gone_for_a_day(e, now_secs_f64())) {
+            if let Some(line) = cys::agy_own::held_line(&cys::home_dir(), e, &cys::socket_path()) {
+                println!("⏸ {line}"); // A7135 C
+            }
+        }
+        for line in empty_seats(&topo) {
+            println!("{line}");
+        }
     }
     let header = format!(
         "{:<14} {:<12} {:<8} {:<9} {:>5} {:>7} {:>5}  {}",
@@ -24081,8 +25544,8 @@ fn resolve_role_or_surface(
 #[allow(clippy::too_many_arguments)]
 /// cycle-agent가 대상 surface를 quiescing(=채널 inbox 주입 보류)으로 마킹/해제한다(§2.2 S5).
 /// clear 직전 on, resume 후(또는 실패해도) off로 호출해 clear·복원 구간의 채널 주입을 봉한다.
-fn set_surface_quiescing(sid: u64, on: bool) -> Result<(), String> {
-    request("surface.quiesce", cycle_quiesce_params(sid, on, None)).map(|_| ())
+fn set_surface_quiescing(sid: u64, on: bool) -> Result<Option<String>, String> {
+    request("surface.quiesce", cycle_quiesce_params(sid, on, None)).map(|r| r["floor_cycle_nonce"].as_str().map(str::to_owned))
 }
 
 /// ★(0.14.42 · RR1-ROLE-1) 사이클 표지 끔이 싣는 결과 — 데몬 clear 가드는 이것으로 '사이클 끝'을 판정한다(추측하지 않는다).
@@ -24235,6 +25698,38 @@ fn cycle_save_directive(role: &str, files: &[String]) -> String {
     )
 }
 
+/// 0156-WAKES W6: what the pack's own card check says about the restore card of the seat that is being cycled, on one line.
+/// `start` is the start of the cycle, so a card stamped before it is named as old. It informs the verifying seat and decides
+/// nothing: whatever goes wrong here is said as "not measured" and the cycle goes on.
+fn cycle_card_answer(tool: &std::path::Path, card: Option<&str>, start: std::time::SystemTime) -> String {
+    let Some(card) = card else { return "not measured (the card file is not among the saved files)".into() };
+    let since = start.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let mut cmd = cys::python_command("python3");
+    cmd.arg(tool).args(["check", "--file", card, "--cycle-start", &since.to_string()]).stdin(std::process::Stdio::null());
+    match output_within(cmd, std::time::Duration::from_secs(10)) {
+        Ok((0 | 3, out)) if out.starts_with("CHECK:") => {
+            let old = ["card stamp", "no restore card block", "card file unreadable"].iter().any(|w| out.contains(w));
+            let line: Vec<&str> = out.lines().map(|l| l.split(" (never blocks").next().unwrap_or(l).trim()).filter(|l| !l.is_empty()).collect();
+            format!("{} | {}", if old { "NOT FRESH" } else { "FRESH" }, line.join(" | ")).chars().filter(|c| !c.is_control()).take(600).collect()
+        }
+        Ok((rc, _)) => format!("not measured (javis_restore_card.py check ended with {rc})"),
+        Err(e) => format!("not measured (javis_restore_card.py check: {e})"),
+    }
+}
+
+/// The card file of `role` among the files this cycle watches (the pack's `card_name` rule); the pack's own round folder first.
+fn cycle_card_file<'a>(role: &str, files: &'a [String], pack_round: &std::path::Path) -> Option<&'a str> {
+    let name = if role == "master" { "SESSION_STATE.md".to_string() } else { format!("{}_TODO.md", role.to_uppercase().replace('-', "_")) };
+    let own = pack_round.join(&name);
+    let named = |f: &&String| std::path::Path::new(f.as_str()).file_name().is_some_and(|n| n.to_string_lossy() == name);
+    files.iter().find(|f| std::path::Path::new(f.as_str()) == own).or_else(|| files.iter().find(named)).map(String::as_str)
+}
+
+/// The request typed to the verifying seat.
+fn cycle_verify_request(role_name: &str, sid: u64, req_id: &str, card: &str) -> String {
+    format!("[CYCLE-VERIFY] role '{role_name}'(surface:{sid})의 컨텍스트 순환 전 저장 검증 요청. SESSION_STATE/TODO 파일이 방금 갱신되었는지 확인하고 `cys feed reply {req_id} allow` 또는 `cys feed reply {req_id} deny`로 판정하라. 복원 카드 자동 점검(순환 시작 시각 기준): {card}. 이 점검은 판정이 아니다 — 카드를 직접 열어 내용을 읽고 판정하라.")
+}
+
 /// 저장 게이트 1틱 판정(ANY-match) — 하나라도 `start_time` 이후 갱신됐고 해시가 baseline과
 /// 다르면 통과. 화면 마커(CYCLE-SAVED)는 참고 신호일 뿐이고 **파일 변화가 사실**이다
 /// (reward-hack·stale 마커 차단).
@@ -24243,9 +25738,12 @@ fn cycle_save_directive(role: &str, files: &[String]) -> String {
 /// mtime>start && `Some(해시)` != `None` 이 성립해 이 판정이 그대로 '변화'로 인정한다 —
 /// 기대 경로를 게이트에 넣기 위해 판정 로직을 바꿀 필요가 없다는 것이 이 함수의 계약이다.
 /// 루프에서 분리한 이유도 그 계약을 테스트가 직접 단정할 수 있게 하기 위함이다.
+///
+/// 0156-SAVECHECK: `mark` = what of a file is compared, the same one that made `baseline`: `sha256_file`, or `cycle_own_mark` for the default list.
 fn cycle_save_verified(
     baseline: &[(String, Option<String>)],
     start_time: std::time::SystemTime,
+    mark: fn(&str) -> Option<String>,
 ) -> bool {
     baseline.iter().any(|(f, base_hash)| {
         let mtime_ok = std::fs::metadata(f)
@@ -24253,7 +25751,50 @@ fn cycle_save_verified(
             .and_then(|m| m.modified().ok())
             .map(|t| t > start_time)
             .unwrap_or(false);
-        mtime_ok && sha256_file(f) != *base_hash
+        mtime_ok && mark(f) != *base_hash
+    })
+}
+
+/// 0156-SAVECHECK: the restore card in the text of a save file (markers of javis_restore_card.py); `None` = no card, or only a part of one.
+fn cycle_card(text: &str) -> Option<String> {
+    let from = text.lines().position(|l| l.trim().starts_with("<!-- restore-card v1 begin "))?;
+    let card: Vec<&str> = text.lines().skip(from).collect();
+    let to = card.iter().position(|l| l.trim() == "<!-- restore-card v1 end -->")?;
+    Some(card[..=to].join("\n"))
+}
+
+/// 0156-SAVECHECK: the part of a file that only its seat writes. Others write into SESSION_STATE.md too, there it is the card.
+fn cycle_own_mark(path: &str) -> Option<String> {
+    let text = path.ends_with("SESSION_STATE.md").then(|| std::fs::read_to_string(path).ok()).flatten();
+    text.and_then(|t| cycle_card(&t)).or_else(|| sha256_file(path))
+}
+
+/// 0156-SAVECHECK: (unix seconds, save file -> (bytes, has a card)) at the last good save check of a role, `<pack>/state/cycle-good.<TODO>.json`.
+type CycleGood = (u64, std::collections::BTreeMap<String, (u64, bool)>);
+
+fn cycle_sizes(files: &[String]) -> std::collections::BTreeMap<String, (u64, bool)> {
+    let size = |b: Vec<u8>| (b.len() as u64, cycle_card(&String::from_utf8_lossy(&b)).is_some());
+    files.iter().map(|f| (f.clone(), size(std::fs::read(f).unwrap_or_default()))).collect()
+}
+
+/// 0156-SAVECHECK: the first save file that lost its card or most of its text since `good`, as a message with both sizes and the way out.
+/// Not lost: a rotation, it leaves a copy `archive/<name>.<stamp>.md` made after `good`; a text whose seat wrote the line of the message.
+fn cycle_save_loss(good: &CycleGood) -> Option<String> {
+    let since = std::time::UNIX_EPOCH + std::time::Duration::from_secs(good.0);
+    good.1.iter().find_map(|(f, &(was, card))| {
+        let (path, bytes) = (std::path::Path::new(f), std::fs::read(f).unwrap_or_default());
+        let (now, text) = (bytes.len() as u64, String::from_utf8_lossy(&bytes));
+        let (copy, line) = (format!("{}.", path.file_name()?.to_string_lossy()), format!("<!-- shortened on purpose, was {was} bytes -->"));
+        let made = |e: std::fs::DirEntry| e.file_name().to_string_lossy().starts_with(&copy) && e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t >= since);
+        let rotated = || std::fs::read_dir(path.with_file_name("archive")).is_ok_and(|d| d.flatten().any(made));
+        let way = if card && cycle_card(&text).is_none() {
+            "Its restore card is gone: write it again (javis_restore_card.py template).".to_string()
+        } else if now * 2 + 1024 < was && !text.contains(&line) && !rotated() {
+            format!("Most of its text is gone: put it back. If it was shortened on purpose, add this line to it: {line}")
+        } else {
+            return None;
+        };
+        Some(format!("the save is not complete, nothing was cleared: {f} had {was} bytes at the last good check and has {now} now. {way}"))
     })
 }
 
@@ -24717,6 +26258,7 @@ fn cycle_cleared_reinject_err(e: String, sid: u64, role: &str) -> String {
 struct CycleClaim {
     sid: u64,
     held: bool,
+    emergency: bool,
 }
 
 impl CycleClaim {
@@ -24734,7 +26276,7 @@ impl CycleClaim {
                 Ok(r) => r,
                 Err(e) => {
                     eprintln!("[cycle 0/7] 단일 비행 점유 질의 불가({e}) — 종전처럼 진행한다(중복 집행 차단만 빠진다)");
-                    return Ok(CycleClaim { sid, held: false });
+                    return Ok(CycleClaim { sid, held: false, emergency: false });
                 }
             };
             return match r["claim"].as_str() {
@@ -24772,8 +26314,8 @@ impl CycleClaim {
                      송신 0건 · 재집행 금지)",
                     fire.unwrap_or("-"),
                 )),
-                Some("claimed") => Ok(CycleClaim { sid, held: true }),
-                _ => Ok(CycleClaim { sid, held: false }),
+                Some("claimed") => Ok(CycleClaim { sid, held: true, emergency: r["floor_emergency"] == true }),
+                _ => Ok(CycleClaim { sid, held: false, emergency: false }),
             };
         }
     }
@@ -24942,7 +26484,7 @@ fn run_cycle_agent(
         //   ∴ clear 뒤 읽는 `directive_verified` 는 **직전 launch-agent 부트가 남긴 낡은 래치**이지
         //   이번 세션의 훅 발화 관측이 아니다. 그것으로 판정하면 vacuous(항상 true → 강등 0) 이거나
         //   매 사이클 강등(항상 false)이 된다. 대신 훅이 **실제로 남기는** 표식을 읽는다(위 lane_trip).
-        // 저장 검증 파일 확정 (기본: <cwd>/_round/SESSION_STATE.md + *_TODO.md 자동 탐지)
+        // 저장 검증 파일 확정 (기본: 그 좌석 자신의 파일만)
         let cwd = entry["live_cwd"]
             .as_str()
             .or(entry["cwd"].as_str())
@@ -24953,53 +26495,33 @@ fn run_cycle_agent(
         let role_todo = format!("{}_TODO.md", role_name.to_uppercase().replace('-', "_"));
         // ★19b FIX 1 V3 (gemini major 2 (3)): a watch-only overseer cannot write - no save instruction, no save wait
         let watch_only = cycle_role_is_watch_only(&role_name);
+        let mark: fn(&str) -> Option<String> = if save_files.is_empty() { cycle_own_mark } else { sha256_file };
         let files: Vec<String> = if watch_only {
             Vec::new()
         } else if !save_files.is_empty() {
             save_files
         } else {
-            // 기본 탐지: <cwd>/_round 전체 + pack/round의 '대상 역할 소유분'만 — 절대지침이
-            // todo·SESSION_STATE 정본을 pack/round로 통일했으므로(앵커5·6) 거기 저장분도
-            // 검증 대상이다. 단 pack/round는 전 노드 공유 디렉터리라 다른 노드의 갱신이
-            // 저장 게이트를 거짓 통과시킬 수 있어(타이밍 의존) 대상 역할 파일로 한정한다.
-            let mut v = Vec::new();
-            let ss = cwd_round.join("SESSION_STATE.md");
-            if ss.exists() {
-                v.push(ss.to_string_lossy().into_owned());
-            }
-            // ★C3(설계 §4-5): cwd/_round도 전 노드가 함께 쓰는 디렉터리다. 바로 위 pack/round
-            // 분기는 그 사실을 알고 대상 역할 파일로 한정하는데 **이 분기만 무방비**였던 비대칭이
-            // 유령 todo 사고의 코드 수준 원인이다. 종결된 레인의 유산 파일(status=retired)과 남의
-            // 팩 파일(foreign-scope)을 목록에서 빼 handshake 본문을 정화한다.
-            // 판정 의미는 바꾸지 않는다 — 게이트는 여전히 ANY-match(하나라도 갱신되면 통과)다.
-            let my_scope = cys::pack::scope_id();
-            let scope_exists = |s: &str| cys::pack::scope_exists(s);
-            if let Ok(entries) = std::fs::read_dir(&cwd_round) {
-                for e in entries.flatten() {
-                    let name = e.file_name().to_string_lossy().into_owned();
-                    if name.ends_with("_TODO.md")
-                        && !todo_decl_excluded(&e.path(), &my_scope, &scope_exists)
-                    {
-                        v.push(e.path().to_string_lossy().into_owned());
-                    }
-                }
-            }
-            // ★C2: 기대 경로(지시문이 **생성을 명령하는** 파일)는 실존 여부와 무관하게 넣는다.
-            // 종전 `pt.exists()` 가드가 만든 협로: 신설 노드는 아직 이 파일이 없어 게이트에서
-            // 빠지고, 지시문은 바로 그 파일을 만들라고 시킨다 — 순응해 저장해도 아무도 안 보므로
-            // 검증 실패로 clear가 막힌다. 비존재 파일의 baseline은 `None`이고, 생성되면
-            // mtime>start && 해시(Some) != None 이 성립해 현행 ANY-match 루프가 그대로 인정한다.
-            // SESSION_STATE(pack 정본)는 master 소관이므로 master cycle에서만 기대 경로다.
-            let mut expected = vec![pack_round.join(&role_todo)];
+            // 0156-SAVECHECK: only what belongs to this seat: its own to-do file, and SESSION_STATE.md for a master. All lanes share the cwd
+            // folder, so a file there counts only while the pack has none of that name (the rule of javis_restore_card.py card_file).
+            let mut own = vec![role_todo.clone()];
             if role_name == "master" {
-                expected.push(pack_round.join("SESSION_STATE.md"));
+                own.push("SESSION_STATE.md".into());
             }
-            cycle_gate_files(v, expected)
+            let my_scope = cys::pack::scope_id();
+            let in_cwd = own.iter().filter(|n| !pack_round.join(n).exists()).map(|n| cwd_round.join(n))
+                .filter(|p| p.exists() && !todo_decl_excluded(p, &my_scope, &|s: &str| cys::pack::scope_exists(s)));
+            let v = in_cwd.map(|p| p.to_string_lossy().into_owned()).collect();
+            // ★C2: the pack path always counts, also before the file exists: the save instruction orders it, and making it is a change.
+            cycle_gate_files(v, own.iter().map(|n| pack_round.join(n)).collect())
         };
         // ★E3 주석 정정: C2 폴백(`cycle_gate_files`)이 기대 경로를 무조건 넣으므로 `files` 는
         // 실질적으로 비지 않는다 — 이 분기는 폴백이 되돌려지는 미래를 대비한 **방어적 잔존**이지
         // "진짜 예외가 여기 남았다"는 종전 서술은 사실이 아니었다. 그래서 `--force-no-verify` 의
         // 실질 의미도 이 분기가 아니라 **아래 검증 대기 생략**에 있다(비상 탈출구).
+        // 0156-FLOORDIP: at the ceiling as at 60 %: the save is checked, only a master needs a second seat (asked above).
+        if claim.emergency && force_no_verify {
+            return Err("emergency clear requires a verified save; nothing was sent: run it again without --force-no-verify".into());
+        }
         if files.is_empty() && !force_no_verify && !watch_only {
             return Err(
                 "저장 검증 파일 없음 — --save-file로 지정하거나 --force-no-verify(위험)".into(),
@@ -25008,8 +26530,13 @@ fn run_cycle_agent(
         let start_time = std::time::SystemTime::now();
         let baseline: Vec<(String, Option<String>)> = files
             .iter()
-            .map(|f| (f.clone(), sha256_file(f)))
+            .map(|f| (f.clone(), mark(f)))
             .collect();
+        // 0156-SAVECHECK: what the save has to measure up to: the last good check, or this moment where it holds more
+        let good_path = cys::pack::pack_dir().join("state").join(format!("cycle-good.{role_todo}.json"));
+        let last: CycleGood = std::fs::read(&good_path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_else(|| (unix_now(), Default::default()));
+        let most = |f: &String, (size, card): (u64, bool)| last.1.get(f).map_or((size, card), |l| (l.0.max(size), l.1 || card));
+        let good: CycleGood = (last.0, cycle_sizes(&files).into_iter().map(|(f, now)| (f.clone(), most(&f, now))).collect());
 
         // 0) [결재 6 ⓑ] 호출자==검증자 사전검사 — 저장 지시(첫 쓰기) 주입 **전**.
         if let Some(v) = &verifier {
@@ -25047,7 +26574,7 @@ fn run_cycle_agent(
                 let mut verified = false;
                 while std::time::Instant::now() < deadline {
                     std::thread::sleep(std::time::Duration::from_secs(2));
-                    if cycle_save_verified(&baseline, start_time) {
+                    if cycle_save_verified(&baseline, start_time, mark) {
                         verified = true;
                         break;
                     }
@@ -25060,7 +26587,9 @@ fn run_cycle_agent(
                         ));
                     }
                     return Err(format!(
-                        "저장 검증 실패 — {wait_secs}s 내 파일 갱신 없음. cycle 중단 (clear 미실행)"
+                        "저장 검증 실패 — {wait_secs}s 내 파일 갱신 없음. cycle 중단 (clear 미실행). The seat has to save in: {} \
+                         (in SESSION_STATE.md its restore card; a write by another seat does not count), then run the cycle again",
+                        files.join(" · ")
                     ));
                 }
                 eprintln!("[cycle] 저장 검증 통과");
@@ -25099,6 +26628,11 @@ fn run_cycle_agent(
                 .map(|(f, _)| handshake_file_line(f, sha256_file(f)))
                 .collect::<Vec<_>>()
                 .join("\n");
+            let card = cycle_card_answer(
+                &cys::pack::pack_dir().join("bin").join("javis_restore_card.py"),
+                cycle_card_file(&role_name, &files, &pack_round),
+                start_time,
+            );
             let push = request(
                 "feed.push",
                 json!({"kind": "cycle-verify",
@@ -25116,7 +26650,7 @@ fn run_cycle_agent(
             // ★(수정 6회차 V42R-1) 검증자 좌석 주입 직렬화 — 붙여넣기~Return 을 좌석당 하나씩(동시 비동기 사이클의 요청 합체 차단).
             let vlock = InjectLock::acquire(vsid, deadline.min(std::time::Instant::now() + std::time::Duration::from_secs(20)));
             // ★(B-360 R2 revise · S49) an UNKNOWN request may still be typed: the receipt poll below still decides
-            let verifier_unknown = match inject_text(vsid, &format!("[CYCLE-VERIFY] role '{role_name}'(surface:{sid})의 컨텍스트 순환 전 저장 검증 요청. SESSION_STATE/TODO 파일이 방금 갱신되었는지 확인하고 `cys feed reply {req_id} allow` 또는 `cys feed reply {req_id} deny`로 판정하라.")) {
+            let verifier_unknown = match inject_text(vsid, &cycle_verify_request(&role_name, sid, &req_id, &card)) {
                 Ok(()) => None,
                 Err(e) if is_write_outcome_unknown(&e) => {
                     eprintln!("[cycle 3/7] verifier request outcome unknown (it may still be typed — not re-sent) — the receipt poll decides: {e}");
@@ -25197,6 +26731,15 @@ fn run_cycle_agent(
             "clear 직전",
             true,
         )?;
+        // 0156-SAVECHECK: the save turn is over, the last look before the clear. A refusal keeps `good`, so the next try is not measured against
+        // the cut file, and tells the seat; 84 = held, nothing cleared: the automatic cycle tries again by itself. --force-no-verify skips it.
+        let loss = if force_no_verify { None } else { cycle_save_loss(&good) };
+        let keep = if loss.is_some() { good } else { (unix_now(), cycle_sizes(&files)) };
+        cys::atomic_write_json(&good_path, &keep).unwrap_or_else(|e| eprintln!("[cycle] {} not written: {e}", good_path.display()));
+        if let Some(loss) = loss {
+            inject_text(sid, &format!("[CYCLE] {loss}")).unwrap_or_else(|e| eprintln!("[cycle] the seat was not told: {e}"));
+            return Err(format!("{CYCLE_TARGET_BUSY_TOKEN} {loss} (forced way: --force-no-verify)"));
+        }
         // 사용자 문안 또는 실경로 기본값을 clear 클로저 전에 한 번만 확정한다.
         let resume_text = resume_text.unwrap_or_else(|| {
             default_resume_text(&role_name, &cwd_round, &pack_round, &role_todo, &|p| p.exists())
@@ -25219,16 +26762,17 @@ fn run_cycle_agent(
         // 이게 채널×clear 레이스의 실질 봉합이다.
         // [결재 7ⓑ] clear 실효 판정의 '전' 값 — clear 직전에 잰다(저장·handshake 대기 동안
         // 세션이 바뀌었을 수 있으므로 함수 머리의 entry 를 재사용하지 않는다).
-        let pre_session_file = surface_entry(sid)
-            .ok()
-            .as_ref()
-            .and_then(statusline_session_file);
-        set_surface_quiescing(sid, true)?;
+        let pre_entry = surface_entry(sid).ok();
+        let pre_session_file = pre_entry.as_ref().and_then(statusline_session_file);
+        let old_rollout = pre_entry.as_ref().and_then(floor_rollout);
+        let nonce = set_surface_quiescing(sid, true)?;
         // No write has been attempted yet: start NotCleared, switch to Unknown immediately before the RPC.
         // A successful RPC is not proof of a clear; the existing session-file check below determines its effect. 실효 확인(0·86) = cleared · 실효 미관측(80) = not_cleared(그 통보는 미해결 → 같은 --fire 재집행 ·
         //   autopilot 재시도 가능) · 사람 초안 거부(85 머리표 — 표지 켬 뒤 어느 단계든 clear 미제출) = not_cleared(클로저 뒤에서 접는다).
         //   데몬 가드는 not_cleared 를 사이클 끝으로 보지 않는다(발화를 풀지 않고 수준을 다시 재지 않는다).
         let mut outcome = CycleOutcome::NotCleared;
+        let mut post_session_file = None;
+        let mut floor_reinjection = None;
         let clear_result = (|| -> Result<(), String> {
             // ★(B-360 R2) set when the atomic clear's outcome is unknown (it may still be typed): the effect check decides
             let mut clear_unknown: Option<String> = None;
@@ -25297,9 +26841,11 @@ fn run_cycle_agent(
                             outcome = CycleOutcome::NotCleared;
                             return Err(format!("{CYCLE_HUMAN_DRAFT_TOKEN} clear 원자 송신 거부(송신 0건 · composer 무변경): {e}"));
                         }
-                        if e.contains("own_paste_settling:") || e.contains("cycle_clear_unclaimed:") {
+                        if e.contains("own_paste_settling:") || e.contains("cycle_clear_unclaimed:") || e.starts_with("context_floor_held:") {
                             outcome = CycleOutcome::NotCleared;
-                            return Err(format!("{CYCLE_TARGET_BUSY_TOKEN} transient cycle clear hold: {e}"));
+                            // the floor's veto leaves the alert to be served: 88, after which the same --fire is taken again
+                            let token = if e.starts_with("context_floor_held:") { CYCLE_BUSY_TOKEN } else { CYCLE_TARGET_BUSY_TOKEN };
+                            return Err(format!("{token} transient cycle clear hold: {e}"));
                         }
                         if let Some(kind) = cycle_clear_retry_kind(&e) {
                             outcome = CycleOutcome::NotCleared;
@@ -25330,6 +26876,7 @@ fn run_cycle_agent(
                             .as_ref()
                             .and_then(statusline_session_file);
                         let v = clear_effect_verdict(Some(pre), post.as_deref());
+                        if v == ClearEffect::Verified { post_session_file = post; }
                         if v == ClearEffect::Verified || std::time::Instant::now() >= deadline {
                             break v;
                         }
@@ -25357,6 +26904,34 @@ fn run_cycle_agent(
                     ));
                 }
             }
+            let mut deliver = |body: &str| -> Result<(), String> {
+                let rollout = old_rollout.as_ref().and_then(|old| {
+                    let new = surface_entry(sid).ok().as_ref().and_then(floor_rollout)?;
+                    (old != &new).then_some(new)
+                });
+                let at = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                    .map(|duration| duration.as_secs_f64()).unwrap_or_default();
+                let submitted_at = at();
+                let body = &*rules_give::without_given(sid, surface_entry(sid).ok().as_ref(), body); // R3: not what the hooks brought
+                let sent = inject_text_receipt(sid, body, true);
+                let (delivery, entry_id) = match &sent {
+                    Ok(Sent::Typed) => ("confirmed", None),
+                    Ok(Sent::Queued { entry_id }) => ("queued", Some(entry_id)),
+                    Err(e) if is_write_outcome_unknown(e) => ("unknown", None),
+                    Err(_) => ("refused", None),
+                };
+                if effect == ClearEffect::Verified || rollout.is_some() {
+                    floor_reinjection = Some(json!({
+                        "old_session_file": pre_session_file.as_ref().or(old_rollout.as_ref()),
+                        "new_session_file": post_session_file.as_ref().or(rollout.as_ref()),
+                        "pinned_rollout_swap": rollout.is_some(),
+                        "fire_id": fire, "cycle_nonce": nonce, "delivery": delivery,
+                        "queue_entry_id": entry_id, "resume_sha256": sha256_hex(&cys::paste_fence::sanitize(body)),
+                        "submitted_at": submitted_at, "confirmed_at": at()
+                    }));
+                }
+                sent.map(|_| ())
+            };
             match effect {
                 ClearEffect::Verified => {
                     outcome = CycleOutcome::Cleared;
@@ -25378,10 +26953,8 @@ fn run_cycle_agent(
                             // ★(0.14.41 · U8 P0-M1) 디렉티브 뒤 RESUME 을 **한 제출**로 — 두 번째 제출이
                             //   Claude 큐 선두에 끼어 감독자 지시를 막던 경로(반박 M1)를 닫는다.
                             //   합성 실패는 종전대로 `?` 로 올린다(판정·보고 계약 불변).
-                            let reinject = (|| -> Result<(), String> {
-                                inject_text(sid, &cycle_reinject_payload(hooks_inject, &resume_text, &mut || compose_directive(&role_name))?)?;
-                                Ok(())
-                            })();
+                            let reinject = cycle_reinject_payload(hooks_inject, &resume_text, &mut || compose_directive(&role_name))
+                                .and_then(|body| deliver(&body));
                             // ★(B-360 R2) the seat IS cleared: REFUSED → 86 with the journal named · UNKNOWN → 91, never re-sent
                             reinject.map_err(|e| cycle_cleared_reinject_err(e, sid, &role_name))
                         }
@@ -25390,7 +26963,7 @@ fn run_cycle_agent(
                             hooks_inject,
                             &resume_text,
                             &mut || compose_directive(&role_name),
-                            &mut |text| inject_text(sid, text),
+                            &mut deliver,
                         )),
                     }
                 }
@@ -25429,7 +27002,7 @@ fn run_cycle_agent(
                                 hooks_inject,
                                 &resume_text,
                                 &mut || compose_directive(&role_name),
-                                &mut |text| inject_text(sid, text),
+                                &mut deliver,
                             );
                             eprintln!("[cycle] 측정 불능 — 화면 유휴 관측 후 재주입(실효 미확인): {sent}");
                             if is_write_outcome_unknown(&sent) {
@@ -25458,7 +27031,13 @@ fn run_cycle_agent(
         if clear_result.as_ref().is_err_and(|e| e.starts_with(CYCLE_HUMAN_DRAFT_TOKEN)) {
             outcome = CycleOutcome::NotCleared;
         }
-        let _ = end_surface_quiescing(sid, outcome);
+        if let Some(proof) = floor_reinjection {
+            let mut params = cycle_quiesce_params(sid, false, Some(outcome));
+            params["floor_reinjection"] = proof;
+            let _ = request("surface.quiesce", params);
+        } else {
+            let _ = end_surface_quiescing(sid, outcome);
+        }
         clear_result?;
         println!("cycle complete → surface:{sid} ({role_name}) · clear 실효 확인(session_file 교체)");
         Ok(())
@@ -25470,7 +27049,8 @@ fn run_cycle_agent(
 }
 
 /// T2-5 노드 복구: 죽은 에이전트를 같은 surface에서 재기동 + 지침 재주입 + 복원 포인터
-fn run_node_recover(surface: Option<String>, role: Option<String>) -> i32 {
+/// `boot`: called by `cys boot`, not by the command itself (A6644).
+fn run_node_recover(surface: Option<String>, role: Option<String>, boot: bool) -> i32 {
     // ★(0.14.31 · 성찰 C11) node-recover 도 boot 락에 참여한다 — 이 경로는
     //   `boot_agent_on_surface` 를 **직접** 부르므로 종전엔 락 밖이었다(doc 은 3경로 커버리지를
     //   주장했지만 실제 `acquire_launch_lock()` 호출은 launch-agent 한 곳뿐이었다). 같은 pane 을
@@ -25482,7 +27062,7 @@ fn run_node_recover(surface: Option<String>, role: Option<String>) -> i32 {
     let mut seat: Option<(u64, String, String)> = None; // (sid, role, agent) once known — for the kept-pane record
     let result = (|| -> Result<BootVerdict, String> {
         let sid = resolve_role_or_surface(&role, &surface)?;
-        let entry = surface_entry(sid)?;
+        let mut entry = surface_entry(sid)?;
         if entry["exited"].as_bool() == Some(true) {
             return Err(format!(
                 "surface:{sid} 셸 자체가 종료됨 — `cys restore`로 재기동하라"
@@ -25505,17 +27085,41 @@ fn run_node_recover(surface: Option<String>, role: Option<String>) -> i32 {
         // (RC-3 B′). 그 pane이 env 미주입(create_surface_with_env 경유 아님 — 수동 생성·구세션)이면
         // CLAUDE_CONFIG_DIR 등이 pane env에 없어 claude가 오염된 기본 config로 뜬다. fail-closed로 차단
         // (unix는 인라인 `KEY="val" cmd` 재조립이 env를 셸 전개하므로 무관 — Windows 한정 가드).
+        // A4578 S1-R1 R10 (G1): ...and its injected folder must be the recorded one ("/" = "\"); unknown keeps the v0.15.5 rule.
         #[cfg(windows)]
-        if entry["env_injected"].as_bool() != Some(true) {
+        if !windows_reconnect_accepts(
+            entry["env_injected"].as_bool() == Some(true),
+            entry["injected_config_dir"].as_str(),
+            entry["claude_config_dir"].as_str(),
+        ) {
             return Err(format!(
-                "surface:{sid}는 env 미주입 pane(수동 생성·구세션) — Windows에선 순수 cmd 재기동 시 \
-                 CLAUDE_CONFIG_DIR 등이 실리지 않아 안전하지 않다. `cys restore` 또는 \
-                 `cys close-surface {sid}` 후 `cys launch-agent`로 재기동하라"
+                "surface:{sid}는 env 미주입 pane(수동 생성·구세션)이거나 pane 폴더({})가 기록된 폴더({})와 다르다 — Windows에선 \
+                 순수 cmd 재기동이 pane env 의 CLAUDE_CONFIG_DIR 로 뜨므로 안전하지 않다. `cys restore` 또는 \
+                 `cys close-surface {sid}` 후 `cys launch-agent`로 재기동하라",
+                entry["injected_config_dir"].as_str().unwrap_or("-"),
+                entry["claude_config_dir"].as_str().unwrap_or("-")
             ));
         }
         let role_name = entry["role"].as_str().unwrap_or("worker").to_string();
+        if agent == "claude" {
+            // 0156-LOGINPAIR F3: no witness (one of an earlier life of the daemon, a hook that did not run): the seat's pin. A folder nobody knows holds no seat here:
+            // it starts, and `cys status` says so when its conversation was not found.
+            if !entry["launch_witness"]["session_id"].is_string() {
+                entry["session_id"] = entry["pinned_session"].take();
+                entry.as_object_mut().into_iter().for_each(|row| row.retain(|k, v| k != "claude_config_dir" || !v.is_null()));
+            }
+            cys::seat_folder(&role_name, &entry).map_err(|line| format!("{RECOVER_REFUSED_TOKEN} {line}"))?; // A7135 B: nothing typed, nothing closed
+        }
         seat = Some((sid, role_name.clone(), agent.clone()));
-        let spec = load_agent_spec(&agent)?;
+        let mut spec = load_agent_spec(&agent)?;
+        spec["_own_args"] = entry["launch_witness"]["args"].clone();
+        // A6644: the daemon says now whether this recovery may register the agent - before a key is typed. A daemon from before
+        // this question does not know it: the recovery goes on as it did.
+        if let Err(e) = request("surface.recover_begin", json!({"surface_id": sid, "agent": agent, "boot": boot})) {
+            if !e.starts_with("method_not_found") {
+                return Err(format!("{RECOVER_REFUSED_TOKEN} {e} (nothing typed, nothing started)"));
+            }
+        }
         eprintln!("[node-recover] surface:{sid} 위에 {agent} 재기동 (role={role_name})");
         // 셸 입력 잔재 정리 후 기동 (resume 플래그로 대화 기억 복원 시도)
         // ★(0.14.39 · WP-C-input 라운드 3→4 · 리뷰 major 1) authoritative 는 master/cso pane·phoenix 에서 부를 때 면제이고, 분리 호출자(setsid 부트·GUI 버튼 체인·watchdog 자식)에서는 면제가 없다 — 그 거부(타이핑 가드·초안 게이트 · 코드 typing_guard)는 사람 관측이지 파괴 근거가 아니므로 RECOVER_REFUSED_TOKEN 으로 접어 rc 79(run_boot skipped_unconfirmed) 로 낸다.
@@ -25523,10 +27127,13 @@ fn run_node_recover(surface: Option<String>, role: Option<String>) -> i32 {
             .map_err(recover_refusal_from_input_guard)?;
         std::thread::sleep(std::time::Duration::from_millis(200));
         // (4b) topology에 영속된 session_id가 있으면 정확한 세션 재개(없으면 fallback)
-        let sess = entry["session_id"].as_str().map(String::from);
-        // (W1) 같은 pane 재기동(restore=false → 인라인 없음)이나 resume 게이트엔 기록된 config_dir·cwd를 쓴다.
+        // A5816: session and login folder as `cys restore` takes them (the witness); the same pane keeps the recorded cwd.
+        let (sess, rec_cfg, _) = cys::restore_resume_target(&entry);
+        // (W1) 같은 pane 재기동과 resume 게이트엔 기록된 config_dir·cwd를 쓴다.
+        // A4578 M1-g + S1-R1 R10: node-recover types the recorded folder (rec_cfg; apply_config_dir_override ignores
+        // `restore` since M1-f), so the seat relaunches on the folder its conversation lives in; restore=false keeps
+        // node-recover's 60 s readiness.
         let rec_cwd = entry["cwd"].as_str().map(String::from);
-        let rec_cfg = entry["claude_config_dir"].as_str().map(String::from);
         // 기동 send_text/Return 도 같은 접기 — C-u 는 지났는데 그 200ms 창에 사람이 치면 같은 코드로 거부된다.
         let verdict = boot_agent_on_surface(
             sid,
@@ -25632,11 +27239,75 @@ fn recover_directive() -> &'static str {
     "[RECOVER] 너는 방금 재기동되었다. _round/SESSION_STATE.md와 자기 TODO 파일을 읽어 작업 기억을 복원한 뒤 master에게 복귀를 1줄 push로 보고하라. 작업 재개는 master 지시를 따른다."
 }
 
+/// S2: the lane's registered folder (its row in the department list); the base, a lane without one, or a folder that is gone = home.
+fn lane_folder() -> String {
+    let text = std::fs::read_to_string(cys::lane::registry_path()).unwrap_or_default();
+    let list: Value = serde_json::from_str(cys::strip_utf8_bom(&text)).unwrap_or_default();
+    let me = socket_path();
+    let row = list["depts"].as_object().and_then(|d| d.values().find(|r| r["socket"].as_str().map(std::path::Path::new) == Some(me.as_path())).cloned());
+    let own = row.and_then(|r| r["cwd"].as_str().map(String::from)).filter(|c| std::path::Path::new(c).is_dir());
+    own.unwrap_or_else(|| cys::home_dir().to_string_lossy().into_owned())
+}
+
+/// S2 (HEAD-RULING-S2-DESIGN-697.md): at most one saved record per exact role name, each with a folder that exists. Several records: the
+/// one whose own conversation holds the newest answer (UPDATE4-2: `answered_at`, noted by the daemon's start); none has one: the marked holder, if it has a conversation or none has one; else one in the lane's own folder (INSIDE its pack, or EQUAL to the registered
+/// one: that is the home folder for most lanes); else the last, started in the registered folder. A held record only if no other is left.
+/// javis_phoenix.py one_record_per_role is its twin: both answer tests/fixtures/a4578_s2_records.json alike.
+fn one_record_per_role(saved: Vec<Value>, live: &dyn Fn(&str) -> bool) -> Vec<Value> {
+    let (pack, own) = (cys::pack::pack_dir(), lane_folder());
+    let talks = |e: &Value| e["session_id"].as_str().is_some_and(|s| !s.is_empty());
+    let ours = |e: &Value| e["cwd"].as_str().is_some_and(|c| c == own || std::path::Path::new(c).starts_with(&pack));
+    let mut out: Vec<Value> = Vec::new();
+    for role in saved.iter().filter_map(|e| e["role"].as_str()) {
+        if out.iter().any(|e| e["role"] == role) {
+            continue;
+        }
+        let all: Vec<&Value> = saved.iter().filter(|e| e["role"] == role).collect();
+        let free: Vec<&Value> = all.iter().copied().filter(|e| e["unknown_kept"] != true).collect();
+        let pool = if free.is_empty() { &all } else { &free };
+        let marked = pool.iter().find(|e| e["holder"] == true && (talks(e) || !pool.iter().any(|x| talks(x))));
+        let at = |e: &Value| e["answered_at"].as_f64();
+        let newest = pool.iter().filter(|e| at(e).is_some()).max_by(|a, b| at(a).partial_cmp(&at(b)).unwrap_or(std::cmp::Ordering::Equal));
+        let marked = newest.or(marked);
+        let Some(&pick) = marked.or_else(|| pool.iter().rev().find(|e| ours(e))).or(pool.last()) else { continue };
+        let mut rec = pick.clone();
+        if pool.len() > 1 && marked.is_none() && !ours(pick) {
+            rec["cwd"] = json!(own);
+        }
+        let quiet = live(role);
+        for e in all.iter().filter(|e| !std::ptr::eq(**e, pick) && !quiet) {
+            eprintln!("· {role}: not started: second record of this role (folder {}, conversation {})", e["cwd"], e["session_id"]);
+        }
+        let at = rec["cwd"].as_str().unwrap_or("").to_string();
+        if !std::path::Path::new(&at).is_dir() {
+            if !at.is_empty() && !quiet {
+                eprintln!("· {role}: its saved folder {at} is gone; it starts in the registered folder {own}");
+            }
+            rec["cwd"] = json!(own);
+        }
+        out.push(rec);
+    }
+    out
+}
+
+/// S2 r2 (codex M0, M1; head D2): the role read again under the launch lock. Err = why it is not started: unreadable (nothing typed or started),
+/// closed (on purpose, meanwhile), taken (another start was quicker), absent (`seat`, its empty seat when the restore began, is not any more).
+fn seat_now(role: &str, seat: Option<u64>) -> Result<(), &'static str> {
+    let topo = request("system.topology", json!({})).map_err(|e| { eprintln!("· {role}: {e}"); "unreadable" })?; // e.g. the dead-daemon line naming the starter
+    let rows: Vec<&Value> = topo["live"].as_array().ok_or("unreadable")?.iter().filter(|e| e["role"] == role).collect();
+    let closed = topo["tombstones"].as_array().is_some_and(|t| t.iter().any(|x| x == role));
+    let taken = rows.iter().any(|e| e["seat"].as_str() != Some("empty"));
+    let gone = seat.is_some_and(|s| !rows.iter().any(|e| e["surface_id"].as_u64() == Some(s)));
+    match (closed, taken, gone) { (true, ..) => Err("closed"), (_, true, _) => Err("taken"), (.., true) => Err("absent"), _ => Ok(()) }
+}
+
 /// T2-6 조직 복원: 토폴로지 스냅샷 기준으로 죽은 역할 일괄 재기동 (작업 재개는 master 판단)
 fn run_restore(cwd: Option<String>, include_master: bool, no_resume: bool) -> i32 {
     // ★(B-360 R2) in-seat seats kept after a REFUSED (90) / UNKNOWN (91) write — never a fresh fallback
     // ★(B-360 R2 revise) and fresh launches that came back 90 / 91 (pane kept by launch-agent) — counted the same way
-    let (mut refused, mut unknown) = (0usize, 0usize);
+    // A4578 S1 D2 (head S1-R2 final): a held seat is its own outcome - neither started nor failed - and is in the totals.
+    let (mut refused, mut unknown, mut held) = (0usize, 0usize, 0usize);
+    let mut busy = 0usize; // A4578 S2 m0: roles another start's launch lock kept past the wait - not started
     let _kept_scope = KeptPaneScope::open("restore");
     let result = (|| -> Result<(usize, usize, usize), String> {
         let topo = request("system.topology", json!({}))?;
@@ -25651,17 +27322,18 @@ fn run_restore(cwd: Option<String>, include_master: bool, no_resume: bool) -> i3
             .filter(|e| e["seat"].as_str() != Some("empty"))
             .filter_map(|e| e["role"].as_str().map(String::from))
             .collect();
-        // 빈 좌석 인덱스: role → (surface_id, env_injected). 부활 대상이면서 좌석이 이미 존재하는 경우.
-        let empty_seats: std::collections::HashMap<String, (u64, bool)> = live_entries
+        // 빈 좌석 인덱스: role → (surface_id, env_injected, injected folder). 부활 대상이면서 좌석이 이미 존재하는 경우.
+        let empty_seats: std::collections::HashMap<String, (u64, bool, Option<String>)> = live_entries
             .iter()
             .filter(|e| e["seat"].as_str() == Some("empty"))
             .filter_map(|e| {
                 let role = e["role"].as_str()?.to_string();
                 let sid = e["surface_id"].as_u64()?;
-                Some((role, (sid, e["env_injected"].as_bool().unwrap_or(false))))
+                let injected = e["injected_config_dir"].as_str().map(String::from);
+                Some((role, (sid, e["env_injected"].as_bool().unwrap_or(false), injected)))
             })
             .collect();
-        let saved = topo["saved"].as_array().cloned().unwrap_or_default();
+        let saved = one_record_per_role(topo["saved"].as_array().cloned().unwrap_or_default(), &|r: &str| live.contains(r));
         // ★W2a 심층방어: 의도적으로 닫힌(surface.close 경유) 역할의 묘비 — raw restore도 절대 재스폰하지
         // 않는다(1급 원칙: 사고사만 부활, 의도삭제는 좀비 차단). phoenix가 desired_roster로 병합하는
         // 것과 별개로, 이 경로가 직접 호출돼도 좀비를 살리지 않도록 한 겹 더 막는다.
@@ -25690,12 +27362,28 @@ fn run_restore(cwd: Option<String>, include_master: bool, no_resume: bool) -> i3
                 println!("· {role}: 의도적 삭제(묘비) — 부활 안 함 (좀비 차단)");
                 continue;
             }
+            // A4578 S1 1d (ruling 5 B2): a held record (its login folder is unknown) is never started on a guess.
+            if entry["unknown_kept"].as_bool() == Some(true) {
+                let rec = entry["claude_config_dir"].as_str().unwrap_or("?");
+                held += 1;
+                match entry.get("update_listed").filter(|l| l.is_object()) {
+                    Some(l) => println!("· {}", cys::update_listed_line_stored(l, &cys::socket_path())), // A5834 u2: the file and the one command
+                    None => println!("· {role}: hold - login folder unknown ({rec}); not started (`cys status` shows it)"),
+                }
+                continue;
+            }
             if role == "master" && !include_master {
                 println!("· {role}: 제외 (restore 실행자가 보통 master — --include-master로 포함)");
                 continue;
             }
             if live.contains(role) {
                 println!("· {role}: 이미 가동 중 — 건너뜀");
+                continue;
+            }
+            if cys::env_compat("CYS_RESTORE_AUTO").as_deref() == Some("1") && cys::gone_for_a_day(&entry, now_secs_f64()) {
+                held += 1;
+                println!("· {}", cys::gone_for_a_day_line(&entry, &cys::socket_path()));
+                restore_outcome(role, "waiting");
                 continue;
             }
             let Some(agent) = entry["agent"].as_str() else {
@@ -25710,13 +27398,23 @@ fn run_restore(cwd: Option<String>, include_master: bool, no_resume: bool) -> i3
                 println!("· {role}: agent 미상 — 건너뜀 (claim-role로 등록된 pane){hint}");
                 continue;
             };
-            let target_cwd = cwd
-                .clone()
-                .or_else(|| entry["cwd"].as_str().map(String::from));
-            // (4b) saved entry의 session_id를 꺼내 정확한 세션 재개(없으면 fallback)
-            let sess = entry["session_id"].as_str().map(String::from);
-            // (W1) topology에 기록된 원 계정 config_dir을 넘긴다(구 topology=None → 기존 템플릿 동작).
-            let cfg = entry["claude_config_dir"].as_str().map(String::from);
+            // (4b)(W1) + A5816: the session, login folder and working folder to resume - the seat's own witness where it holds
+            //   the conversation (a null pin takes its session id), else the record as before (old topology = the old rule).
+            let (sess, cfg, own_cwd) = cys::restore_resume_target(&entry);
+            if let Some(Err(line)) = (agent == "claude").then(|| cys::seat_folder(role, &entry)) {
+                held += 1; // A7135 B: as a start by hand
+                println!("· {line}");
+                restore_outcome(role, "held");
+                continue;
+            }
+            // gemini 1-4J major: an empty pane stays in its recorded folder - a seat whose witness folder is another one starts fresh
+            let pane_elsewhere = cwd.is_none() && own_cwd.as_deref() != entry["cwd"].as_str();
+            let target_cwd = cwd.clone().or(own_cwd);
+            if !no_resume && cwd.is_none() {
+                if let Some(line) = cys::restore_resume_label(role, &entry) {
+                    println!("{line}"); // phoenix reads it (CEO A5840 2)
+                }
+            }
             // ★SEAT in-seat 연결(오너 의도: "최초로 만들어지는 surface에 클로드가 연결되고 마스터로
             // 부활"): 그 역할의 좌석이 이미 있고 비어 있으면 **새 surface 를 만들지 않고 그 좌석에
             // 직접** 에이전트를 기동한다. 좌석이 늘지 않고(796형 잔존 pane 0) 사용자가 보는 그 pane 이
@@ -25727,13 +27425,14 @@ fn run_restore(cwd: Option<String>, include_master: bool, no_resume: bool) -> i3
             // Windows 는 순수 cmd 를 보내므로 CLAUDE_CONFIG_DIR 이 실리지 않아 **계정 격리가 깨진다**
             // (node-recover 가 같은 이유로 fail-closed 하는 지점). 안전하지 않으면 in-seat 를 포기하고
             // fresh 로 폴백한다 — 기능은 회복되고 격리는 보존된다(좌석이 하나 늘 뿐이며 승계가 정리한다).
-            let in_seat = empty_seats.get(role).and_then(|&(sid, env_injected)| {
-                let safe = cfg!(unix) || env_injected;
-                safe.then_some(sid)
+            // A4578 M1-l: on Windows a pane injected with ANOTHER folder is not reused (it goes the fresh way).
+            let in_seat = empty_seats.get(role).and_then(|(sid, env_injected, injected)| {
+                let safe = !pane_elsewhere && (cfg!(unix) || windows_reconnect_accepts(*env_injected, injected.as_deref(), cfg.as_deref()));
+                safe.then_some(*sid)
             });
             if let Some(sid) = in_seat {
                 println!("· {role}: {agent} 좌석 내 재연결(surface:{sid})…");
-                let spec = match load_agent_spec(agent) {
+                let mut spec = match load_agent_spec(agent) {
                     Ok(s) => s,
                     Err(e) => {
                         println!("· {role}: agent spec 해석 실패({e}) — 건너뜀");
@@ -25741,6 +27440,7 @@ fn run_restore(cwd: Option<String>, include_master: bool, no_resume: bool) -> i3
                         continue;
                     }
                 };
+                spec["_own_args"] = entry["launch_witness"]["args"].clone();
                 let seat_cwd = target_cwd.clone();
                 // ★(0.14.31 · 성찰 C11) 좌석 내 재연결도 boot 락에 참여한다 — 이 경로는
                 //   `boot_agent_on_surface` 를 **직접** 부르므로 종전엔 락 밖이었다. 같은 pane 을
@@ -25748,7 +27448,18 @@ fn run_restore(cwd: Option<String>, include_master: bool, no_resume: bool) -> i3
                 //   보내면 화면 파괴·이중 기동이다. 가드는 이 블록 수명이다 — 아래 fresh 폴백의
                 //   `run_launch_agent_opts` 가 같은 락을 다시 잡으므로(자기 교착 방지) 그 전에
                 //   반드시 drop 돼야 한다(블록 끝 · `continue` 둘 다 여기서 벗어난다).
-                let _seat_lock = acquire_launch_lock();
+                // gemini S2 M1: the same wait as the fresh way; m0: still busy then = nothing started.
+                let Ok(_seat_lock) = launch_lock_within(RESTORE_LOCK_TICKS) else {
+                    busy += 1;
+                    restore_outcome(role, "busy");
+                    eprintln!("{}", restore_busy_line(role));
+                    continue;
+                };
+                if let Err(word) = seat_now(role, Some(sid)) {
+                    fail += usize::from(matches!(word, "unreadable" | "absent")); // nothing typed; a later restore reads again
+                    restore_outcome(role, word);
+                    continue;
+                }
                 match boot_agent_on_surface(
                     sid,
                     role,
@@ -25810,6 +27521,7 @@ fn run_restore(cwd: Option<String>, include_master: bool, no_resume: bool) -> i3
                     }
                     Err(e) if is_write_outcome_unknown(&e) => {
                         unknown += 1;
+                        restore_outcome(role, "unknown");
                         // ★(B-360 R2 revise · minor) name the recovery: inspect first, re-inject only if it did not land
                         println!(
                             "· {role}: 좌석 내 재연결 — a write's outcome is unknown (it may still land) — seat surface:{sid} \
@@ -25837,9 +27549,18 @@ fn run_restore(cwd: Option<String>, include_master: bool, no_resume: bool) -> i3
                         println!("· {role}: 좌석 내 재연결 실패({e}) — fresh 기동으로 폴백");
                     }
                 }
+                // K1 (CEO A5955, "in truth alive"): the daemon looks at a seat every 5 s - after a failed in-seat start wait for a newer look,
+                //   so that the check in run_launch_agent_opts finds a Claude that lives (outcome=taken) and opens no second window over it
+                let _ = (0..12).find(|_| { std::thread::sleep(std::time::Duration::from_millis(500)); seat_now(role, Some(sid)).is_err() });
+                // A7135 C: held here - for a second window this one still has the role, so that one would start new
+                if !no_resume && seat_now(role, Some(sid)).is_ok() && agy_held(role, agent, sess.as_deref()) {
+                    held += 1;
+                    restore_outcome(role, "held");
+                    continue;
+                }
             }
             println!("· {role}: {agent} 재기동…");
-            let rc = run_launch_agent_opts(role, agent, target_cwd, !no_resume, sess, true, cfg);
+            let rc = run_launch_agent_opts(role, agent, target_cwd, !no_resume, sess.clone(), true, cfg, entry["launch_witness"]["args"].clone(), false);
             if rc == cys::EXIT_GATE_PENDING {
                 // 새 pane 은 떴고 프로세스도 살아 있다 — 닫지 않고, 디렉티브도 넣지 않는다.
                 // (처방 문안은 run_launch_agent_opts 가 stderr 로 이미 냈다.)
@@ -25875,14 +27596,28 @@ fn run_restore(cwd: Option<String>, include_master: bool, no_resume: bool) -> i3
                     "· {role}: 재기동 — the writer journal refused a write (zero bytes) — pane kept, no marker; make the \
                      journal writable, then `cys reinject --role {role}` (an empty shell: `cys restore` again)"
                 );
-            } else if rc == EXIT_WRITE_OUTCOME_UNKNOWN {
+            } else if rc == EXIT_WRITE_OUTCOME_UNKNOWN || rc == EXIT_RULES_NOT_DELIVERED {
                 // ★(B-360 R2 revise · S62) a write may still land: pane kept (recorded by launch-agent), nothing re-sent,
                 //   no marker seeded (that would say "delivered"), no pack-update entry (kept panes are record-only)
                 unknown += 1;
+                restore_outcome(role, "unknown");
                 println!(
                     "· {role}: 재기동 — a write's outcome is unknown (it may still land) — pane kept, nothing re-sent, no \
                      marker: check the seat first; only if the directive did not land, `cys reinject --role {role} --check`"
                 );
+            } else if rc == cys::EXIT_HELD_LOGIN_FOLDER {
+                // A4578 S1-R1 R1: the daemon holds this role (its login folder is unknown) - held, not failed.
+                held += 1;
+                println!("· {role}: hold - login folder unknown; not started (`cys status` shows it)");
+            } else if rc == EXIT_BOOT_BUSY {
+                busy += 1; // A4578 S2 m0: the fresh way's wait ran out - nothing started
+                restore_outcome(role, "busy");
+                eprintln!("{}", restore_busy_line(role));
+            } else if rc == RESTORE_LEFT || rc == RESTORE_UNREAD {
+                fail += usize::from(rc == RESTORE_UNREAD); // codex r2 M1: no start; seat_now's line is out
+            } else if rc == 1 && !no_resume && agy_held(role, agent, sess.as_deref()) {
+                held += 1;
+                restore_outcome(role, "held"); // phoenix leaves it alone: its last resort is an empty start
             } else {
                 fail += 1;
                 println!("· {role}: 기동 실패 — 나머지 역할 계속 진행");
@@ -25893,19 +27628,235 @@ fn run_restore(cwd: Option<String>, include_master: bool, no_resume: bool) -> i3
     match result {
         Ok((ok, fail, gated)) => {
             println!(
-                "restore 완료: 재기동 {ok} · 실패 {fail} · 관문 보류 {gated} · journal refused {refused} · outcome unknown \
-                 {unknown} · 현황 `cys status`"
+                "restore 완료: 재기동 {ok} · 실패 {fail} · 관문 보류 {gated} · held {held} · journal refused {refused} · \
+                 outcome unknown {unknown} · 현황 `cys status`"
             );
             if refused > 0 || unknown > 0 {
                 println!("restore: 좌석 보존 — journal refused {refused} · outcome unknown {unknown} (fresh 폴백 0)");
             }
-            restore_exit_code(fail, gated, unknown, refused)
+            tell_empty_seats();
+            // A4578 S2 m0 (HEAD 707): busy and nothing failed = EXIT_BOOT_BUSY, as `cys boot`: busy, nothing started, try later.
+            //   Above 90/91: any other non-zero sends phoenix to its retries and its fresh start, a second start of the busy role.
+            if busy > 0 && fail == 0 && gated == 0 { EXIT_BOOT_BUSY } else { restore_exit_code(fail, gated, unknown, refused) }
         }
         Err(e) => {
             eprintln!("error: {e}");
             1
         }
     }
+}
+
+/// S2 r2 (codex M4, M5): the line phoenix reads (javis_phoenix.py restore_outcomes) for a role this restore left alone or cannot say.
+fn restore_outcome(role: &str, word: &str) {
+    println!("[restore] role={role} outcome={word}");
+}
+
+/// A5834 u1: `cys restore-check` - one line per listed seat with the way out (CEO A5834); exit 1 when any is listed, 2 when
+/// unreadable. `record` (u2: the drain and the app's gate) also writes the list, an empty one too (a fixed seat is not held
+/// by an old list), to the lane's file the daemon's next boot step reads.
+fn run_restore_check(as_json: bool, record: bool) -> i32 {
+    let (topo, status) = match (request("system.topology", json!({})), request("org.status", json!({}))) {
+        (Ok(t), Ok(s)) => (t, s),
+        (Err(e), _) | (_, Err(e)) => {
+            eprintln!("cys restore-check: unreadable: {e}");
+            return 2;
+        }
+    };
+    let (mut listed, unmeasured) = cys::update_listed_seats(&topo, &status);
+    // A5877: the daemon these seats belong to - the way out names it, wherever the line is read
+    for s in &mut listed {
+        s["socket"] = json!(cys::socket_path().to_string_lossy());
+    }
+    if record {
+        let path = cys::lane::update_listed_path_in(&cys::lane::state_dir(), &cys::socket_path());
+        let wrote = path.parent().map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|_| std::fs::write(&path, json!({"at": unix_now(), "seats": listed}).to_string()));
+        if let Err(e) = wrote {
+            eprintln!("cys restore-check: the list was not written to {}: {e}", path.display());
+        }
+    }
+    if as_json {
+        println!("{}", json!({"listed": listed, "unmeasured": unmeasured}));
+    } else {
+        for s in &listed {
+            println!("⚠ {}", cys::update_listed_line(s, false));
+        }
+        if !unmeasured.is_empty() {
+            println!("· not measured (no statusline file): {}", unmeasured.join(", "));
+        }
+        println!("{} seat(s) listed", listed.len());
+    }
+    i32::from(!listed.is_empty())
+}
+
+fn run_rules(action: RulesCmd) -> i32 {
+    use cys::living_rules::{activation, off_gate, own, undo};
+    let pack = cys::pack::pack_dir();
+    off_gate::ask_with(|| request("repair.rules_off", json!({})).map(|_| ()).map_err(|e| format!("{} ({e})", off_gate::HOW)));
+    // with the rules off the files are read as they stand: what waited for his word is named
+    let let_in = match action {
+        RulesCmd::Off { machine } => own::let_in_by_off(&pack, machine),
+        RulesCmd::Undo { .. } => own::let_in_by_off(&pack, false),
+        _ => Vec::new(),
+    };
+    let off_for_all = matches!(action, RulesCmd::Off { machine: true });
+    let say_let_in = || {
+        for (root, changes) in let_in.iter().filter(|(root, _)| !activation::enabled(root)) {
+            println!("규칙이 꺼졌으므로 승인을 기다리던 내용도 지금부터 적용됩니다 ({}):", root.display());
+            print_changes(changes);
+        }
+        for one in if off_for_all { activation::still_on(&pack) } else { Vec::new() } {
+            println!("{} 은(는) 따로 켜 두셔서 그대로 켜져 있습니다. 끄시려면 그 팩의 창에서 `cys rules off` 를 실행해 주세요.", one.display());
+        }
+    };
+    let machine = matches!(action, RulesCmd::On { machine: true });
+    // what a stop cut off is finished first; the hooks of a starting seat do not wait for it
+    if !matches!(action, RulesCmd::Seen { .. } | RulesCmd::Sheet { .. } | RulesCmd::Begin { .. } | RulesCmd::Part { .. } | RulesCmd::Look) {
+        own::finish(&pack);
+    }
+    let done = match action {
+        RulesCmd::Check { json } => return run_rules_check(json),
+        RulesCmd::Approve { owner_token } => {
+            return match request("repair.rules_approve", json!({"owner_tokens": owner_token})) {
+                Ok(v) => {
+                    let names = |key: &str| {
+                        v[key].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")
+                    };
+                    println!("{} 의 새 내용을 승인된 규칙으로 받았습니다. 다음에 시작하는 창부터 이 내용으로 일합니다.", names("files"));
+                    if !names("waiting").is_empty() {
+                        println!("아직 승인을 기다리는 파일: {}", names("waiting"));
+                    }
+                    0
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    1
+                }
+            }
+        }
+        RulesCmd::Seen { transcript, role } => return rules_give::seen(&transcript, &role),
+        RulesCmd::Sheet { id } => return rules_give::sheet(&id),
+        RulesCmd::Begin { role, none: _, transcript, source } => return rules_give::begin(role.as_deref(), &transcript, &source),
+        RulesCmd::Part { n, source, transcript } => return rules_give::part(n, &transcript, &source),
+        RulesCmd::Look => return rules_give::look(),
+        RulesCmd::Undo { message } => {
+            return match undo(&pack) {
+                Ok(_) => {
+                    say_let_in();
+                    if let Err(e) = cys::living_rules::renewal::noted(&pack, "undo", message.as_deref()) {
+                        eprintln!("the undo is done; the renewal's book did not take it: {e}");
+                    }
+                    0
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    1
+                }
+            }
+        }
+        RulesCmd::Usage { answer } => {
+            use cys::living_rules::renewal::usage;
+            return match usage::command(&usage::home(), answer.map(|a| matches!(a, YesNo::Yes))) {
+                Ok(line) => {
+                    println!("{line}");
+                    0
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    1
+                }
+            };
+        }
+        RulesCmd::Renewal { what, message } => {
+            use cys::living_rules::renewal;
+            let r = match what {
+                RenewalWord::Stop => renewal::switch(&pack, false, message.as_deref()),
+                RenewalWord::Go => renewal::switch(&pack, true, message.as_deref()),
+                RenewalWord::Status => Ok(()),
+            };
+            return match r {
+                Ok(()) => {
+                    println!("{}", renewal::status(&pack));
+                    0
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    1
+                }
+            };
+        }
+        RulesCmd::Status => Ok(()),
+        RulesCmd::On { machine } => activation::set(&pack, machine, true),
+        RulesCmd::Off { machine } => activation::set(&pack, machine, false),
+    };
+    match done {
+        Ok(()) => {
+            println!("{}", activation::status(&pack));
+            say_let_in();
+            for line in activation::waiting(&pack, machine) {
+                println!("{line}");
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            // the word can say off all the same: one pack was stuck, the others went back
+            say_let_in();
+            1
+        }
+    }
+}
+/// Of a changed rule file this many lines are shown, new ones first.
+const RULE_LINES_SHOWN: usize = 10;
+
+fn print_changes(changes: &[cys::living_rules::own::Change]) {
+    for c in changes {
+        let (new, gone, more) = c.first(RULE_LINES_SHOWN);
+        println!("{}", c.file);
+        new.iter().for_each(|l| println!("  + {l}"));
+        gone.iter().for_each(|l| println!("  - {l}"));
+        if more > 0 {
+            println!("  and {more} more");
+        }
+    }
+}
+
+fn run_rules_check(as_json: bool) -> i32 {
+    let pack = cys::pack::pack_dir();
+    let found = cys::rules_approved::check(&pack);
+    let road = cys::rules_approved::road(&pack, &found.waiting);
+    let line = if road.is_empty() { found.line } else { format!("{} {road}", found.line) };
+    if as_json {
+        let root = cys::living_rules::shared_root(&pack);
+        // `base` = the base's pack, where the seats of this department read their rules there, else null
+        // `lacks` = what the base has lost, `own` = files of this pack that no seat reads
+        let changed: Vec<Value> = found.waiting.iter().map(|c| {
+            let (new, gone, more) = c.first(RULE_LINES_SHOWN);
+            json!({"file": c.file, "new": new, "gone": gone, "more": more})
+        }).collect();
+        println!("{}", json!({"state": found.state, "line": line, "changed": changed, "template_sha256": found.template_sha256,
+            "base": (root != pack).then(|| root.to_string_lossy()), "lacks": cys::living_rules::base_lacks(&pack, cys::pack::pack_scope_of(&pack)),
+            "own": cys::living_rules::own_not_in_use(&pack)}));
+        return 0;
+    }
+    println!("{line}");
+    print_changes(&found.waiting);
+    match found.state {
+        "approved" => 0,
+        "differs" => 1,
+        _ => 2,
+    }
+}
+
+/// A5834 u2: what `cys drain` runs first - the check with its record; its lines go to the drain's own output.
+fn update_listed_now(record: bool) -> i32 {
+    run_restore_check(false, record)
+}
+
+/// A4578 S2 m0: the one line for a role this restore did not start because another start held its launch lock past the wait.
+fn restore_busy_line(role: &str) -> String {
+    let secs = BUDGET_TICK_MS * RESTORE_LOCK_TICKS / 1000;
+    format!("· {role}: busy - another start holds the launch lock ({secs} s waited); not started, try again later")
 }
 
 /// ★(B-360 R2 revise · aggregate precedence) `cys restore`'s exit: an existing real failure first (1: a failed launch or
@@ -27367,6 +29318,26 @@ fn pack_update_from_dir(
         running_binary,
     );
 
+    // A6682: "up to date" is a pack that has its rule files. The same signed version goes in once more if one is missing, also
+    // into a pack that has lost its install record.
+    let same = manifest.channel == disk_channel
+        && manifest.pro_revision == disk_pro_rev
+        && manifest.pack_version == disk_version;
+    let gate = if gate == VersionGate::UpToDate && same {
+        let tree = collect_tree(staging)?;
+        let rules: Vec<(&str, &str)> =
+            tree.iter().map(|(r, c)| (r.as_str(), c.as_str())).filter(|(r, _)| cys::living_rules::is_rule(r)).collect();
+        match cys::pack::whole::lacking(&pack_dir, &rules, &cys::pack::UpdateSources::for_live_pack(&pack_dir)) {
+            Some(line) => {
+                eprintln!("[pack-update] {line}");
+                VersionGate::Apply
+            }
+            None => gate,
+        }
+    } else {
+        gate
+    };
+
     let mut written = 0;
     let mut kept = 0;
     let mut accepted_recorded = true;
@@ -27400,12 +29371,7 @@ fn pack_update_from_dir(
         written = w;
         kept = k;
         accepted_recorded = post_ok;
-    } else if gate == VersionGate::UpToDate
-        && do_apply
-        && manifest.channel == disk_channel
-        && manifest.pro_revision == disk_pro_rev
-        && manifest.pack_version == disk_version
-    {
+    } else if gate == VersionGate::UpToDate && do_apply && same {
         // ─ self-heal(v5 §3 — 4조건·apply lock 보유 중): 동일 튜플 + 더 새 서명(1차 게이트가
         // 이미 보장 — 낡은 signed_at이면 verify가 replay 거부) 번들로 accepted 기준선만 수렴.
         // 조건③ "적용된 콘텐츠 == manifest.files"의 판정 기준 = `.install-manifest.json`
@@ -27719,9 +29685,14 @@ fn run_pack_reinject(new_version: &str) -> Result<ReinjectReport, String> {
     //   inject nor is dropped by it (the file is shared by every lane; surface numbers are per daemon)
     let here = PendingHere::measure();
     let lane = here.lane();
+    let keep = rules_give::running_seats_keep_theirs(); // R3
     for node in &fleet {
         let Some(sid) = node["surface_id"].as_u64() else { continue };
         let Some(role) = node["role"].as_str() else { continue };
+        if keep {
+            skipped += 1;
+            continue;
+        }
         let agent = node["agent"].as_str().map(|s| s.to_string());
         let idle = node["state"].as_str() == Some("idle");
         let idle_secs = node["idle_secs"].as_u64().unwrap_or(0);
@@ -28325,6 +30296,17 @@ fn run_pack_reinject_held(
     rep
 }
 
+/// A5795: the note of the vendor-first bucket of `cys pack-plan`, per OS form.
+fn vendor_first_plan_note(windows: bool) -> &'static str {
+    if windows {
+        return concat!(
+            "vendor 본을 먼저 살리고 내 수정본은 <파일>.user(이전 세대 보존) → 다시 입히기는 수리로 준비: 수리로 고친 파일이면 `cys repair reapply <수리번호>`, 직접 고친 파일이면 `cys repair begin --files <파일> --trigger update`. ",
+            cys::windows_repair_truth_ko!()
+        );
+    }
+    "vendor 본을 먼저 살리고 내 수정본은 <파일>.user(이전 세대 보존) → 다시 입히기는 승인 절차: 수리로 고친 파일이면 `cys repair reapply <수리번호>`, 직접 고친 파일이면 `cys repair begin --files <파일> --trigger update`"
+}
+
 /// `cys pack-plan` 이 보이는 버킷 목록(제목 · 파일 · 설명) — 설치 계획의 **모든** 쓰기·보존 버킷이 여기 있어야 한다.
 /// ★0.15.0 M11(RULINGS AB1): 사용자 파일 유지(user-kept) · vendor 우선(vendor-first) · 수리 장부의 부재 유지(keep-absent)
 /// 세 버킷을 더한다 — 종전에는 계획에만 있고 화면에서는 조용히 빠졌다. 치유·병합 설명도 0.15.0 규칙으로 고친다.
@@ -28339,7 +30321,7 @@ fn pack_plan_sections(plan: &cys::pack::InstallPlan) -> Vec<(&'static str, &[Str
             "일반 파일의 수정본+vendor 전진 — 검증된 조상 위 자동 병합(충돌·실패는 내 파일 유지+<파일>.new) · 기동 필수 파일은 설치 때 병합하지 않는다(vendor 우선 — 아래 버킷)",
         ),
         ("⏸ 사용자 파일 유지(user-kept)", &plan.user_kept, "내 수정본이 그대로 살아 있음 + vendor 신버전 <파일>.new 보관 → 워커가 합친다(cys pack-merge)"),
-        ("🔁 기동 필수 vendor 우선(vendor-first)", &plan.vendor_first, "vendor 본을 먼저 살리고 내 수정본은 <파일>.user(이전 세대 보존) → 다시 입히기는 승인 절차: 수리로 고친 파일이면 `cys repair reapply <수리번호>`, 직접 고친 파일이면 `cys repair begin --files <파일> --trigger update`"),
+        ("🔁 기동 필수 vendor 우선(vendor-first)", &plan.vendor_first, vendor_first_plan_note(cys::repair::platform::on_windows())),
         ("🪦 수리 장부의 부재 유지", &plan.keep_absent, "수리가 기록한 삭제 — 만들지 않음(되돌리기: cys repair revert <번호>)"),
         ("📌 제자리 보존(kept-drift)", &plan.kept_drift, "system 수정본+vendor 미전진 — 그대로 둠(다음 vendor 전진 때 자동 병합 후보)"),
         ("⏸ 보존+병합 대기", &plan.merge_new, "user-owned 수정본 유지 + 신버전 <파일>.new 병치 → cys pack-merge"),
@@ -28620,6 +30602,19 @@ fn pack_rel_normal_form(rel: &str) -> Result<(), String> {
     }
 }
 
+/// 0156-REVERT (D5H-20261101-A): the live text that a pack command is about to write over; None = nothing stands there. A file that
+/// can not be read (no right, not UTF-8, a read error) is never taken for an empty one: Err = the sentence for the user.
+fn live_text(target: &std::path::Path, rel: &str) -> Result<Option<String>, String> {
+    match std::fs::read_to_string(target) {
+        Ok(text) => Ok(Some(text)),
+        Err(_) if std::fs::symlink_metadata(target).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) => Ok(None),
+        Err(e) => Err(format!(
+            "⛔ 거부: '{rel}' 을 읽을 수 없어({e}) 그대로 두었습니다. 아무것도 바꾸지 않았습니다. 읽을 수 있게 고치거나(권한 · UTF-8) \
+             다른 이름으로 옮긴 뒤 같은 명령을 다시 실행하십시오"
+        )),
+    }
+}
+
 /// ★T2f(RULINGS BO2 · BV3 · BV4): 팩 쓰기 동사의 rel 관문 — ① 정규형(`pack_rel_normal_form`) ② T3c 의 상위 경로 규칙
 /// (`repair::types::parent_chain_link` — RULINGS AW3 (b): 팩 루트와 대상 사이의 이미 있는 구성 요소에 링크·연결 지점·
 /// 재분석 지점이 있으면 거부; 구현은 그 하나뿐이고 여기에 사본을 두지 않는다). 술어(목록 대조)와 어떤 쓰기보다 **먼저**
@@ -28633,6 +30628,10 @@ fn pack_rel_gate(dir: &std::path::Path, rel: &str) -> Result<(), String> {
         };
         format!("⛔ 거부: {why} — 아무것도 쓰지 않았습니다")
     })?;
+    // A6682: whose file it is comes before any write.
+    if let Some(why) = cys::living_rules::not_ours(dir, rel) {
+        return Err(format!("⛔ 거부: {why} — 아무것도 쓰지 않았습니다"));
+    }
     pack_sidecar_gate(dir, rel)
 }
 
@@ -28775,6 +30774,8 @@ fn run_pack_merge_with(
         }
     }
     let target = dir.join(&rel);
+    // CEO row 76, F4: the live file as this command saw it. What the user saves while a question stands is never written over.
+    let seen_live = cys::pack::side_identity(&target);
     let embed_now: Option<&str> = cys::pack::PACK_ALL
         .iter()
         .find(|(r, _)| *r == rel.as_str())
@@ -28869,7 +30870,11 @@ fn run_pack_merge_with(
                     }
                 },
             };
-            let ours = std::fs::read_to_string(&target).unwrap_or_default();
+            let ours = match live_text(&target, &rel) {
+                Ok(text) => text.unwrap_or_default(),
+                Err(_) if keep_mine && !take_new => String::new(), // the live file is not written
+                Err(why) => return { eprintln!("{why}"); 1 },
+            };
             // ★T2f(RULINGS BD4 · BO3 · BO4 · BO5): 이 쓰기 동사의 단일 술어 호출 — 아래 세 갈래(take-new · keep-mine · 병합)가
             // 함께 쓴다. 등재 파일의 '출시본'은 내장본·과거 출시 표뿐이다(`.new`·매니페스트는 근거가 아니다).
             let listed = sources.is_listed(&rel);
@@ -28927,6 +30932,10 @@ fn run_pack_merge_with(
                     return 0;
                 }
                 if confirm(&format!("'{rel}' 을 vendor 신버전으로 교체(내 수정 폐기)?")) {
+                    if cys::pack::side_identity(&target) != seen_live {
+                        eprintln!("{}", side_changed_refusal(&rel, ""));
+                        return 1;
+                    }
                     // H-08: 쓰기 **전** 대상 mode 를 읽어 규칙에 넘긴다(tmp+rename 이 원본 mode 를 버린다).
                     let prior = cys::pack::current_mode(&target);
                     let sysent = cys::pack::is_system_manifest_entry(&dir, &rel);
@@ -29009,6 +31018,10 @@ fn run_pack_merge_with(
                     println!("── 병합 제안 diff (내 수정본 → 병합본) ──");
                     print_unified_diff(&ours, &m);
                     if confirm(&format!("'{rel}' 에 병합본 적용?")) {
+                        if cys::pack::side_identity(&target) != seen_live {
+                            eprintln!("{}", side_changed_refusal(&rel, ""));
+                            return 1;
+                        }
                         // H-08
                         let prior = cys::pack::current_mode(&target);
                         let sysent = cys::pack::is_system_manifest_entry(&dir, &rel);
@@ -29386,6 +31399,12 @@ thread_local! {
 
 /// ★T2i(RULINGS FP5 m7): 보관본이 이 실행이 본 것과 달라졌을 때의 거부 문장.
 fn side_changed_refusal(rel: &str, side_suffix: &str) -> String {
+    if side_suffix.is_empty() {
+        return format!(
+            "⛔ '{rel}' 파일이 이 명령이 확인한 뒤에 바뀌었습니다. 그래서 이 파일에는 아무것도 쓰지 않고 지금 그대로 두었습니다. \
+             병합 대기 기록도 바꾸지 않았습니다. 바뀐 내용을 확인한 뒤 같은 명령을 다시 실행해 주세요."
+        );
+    }
     format!(
         "⛔ '{rel}{side_suffix}' 가 이 명령이 확인한 뒤에 바뀌었습니다(다른 쓰기가 보관했거나 누가 고쳤습니다) — 그 보관본과 병합 대기 \
          기록을 지우지 않았습니다. 바뀐 내용을 확인한 뒤 같은 명령을 다시 실행하십시오."
@@ -29449,6 +31468,7 @@ fn run_pack_heal(rel: &str, yes: bool) -> i32 {
     }
     // ③ 이미 vendor 본과 동일 = 조치 불요.
     let target = dir.join(rel);
+    let seen_live = cys::pack::side_identity(&target); // CEO row 76, F4: as in pack-merge
     let disk = std::fs::read_to_string(&target).ok();
     if disk.as_deref() == Some(embed) {
         println!("'{rel}' 은 이미 vendor 본과 동일 — 조치 불요");
@@ -29475,9 +31495,26 @@ fn run_pack_heal(rel: &str, yes: bool) -> i32 {
     if let Some(k) = kind.as_deref() {
         println!("원장 kind: {k}");
     }
+    // A6682: a missing rule file of the approved set comes back as approved, or not at all.
+    let gone = disk.is_none() && !target.exists();
+    let approved = if gone {
+        match cys::living_rules::text_to_bring_back(&dir, rel) {
+            Ok(text) => text,
+            Err(why) => {
+                eprintln!("error: {rel}: {why}");
+                return 1;
+            }
+        }
+    } else {
+        None
+    };
     if !yes && !confirm_stdin(&heal_prompt_line(kind.as_deref(), ts, rel)) {
         println!("보류 — 무변경");
         return 0;
+    }
+    if cys::pack::side_identity(&target) != seen_live {
+        eprintln!("{}", side_changed_refusal(rel, ""));
+        return 1;
     }
     // ⑤-0 ★T4-fix(R1-적대 #2): 기존 {rel}.user 세대 보존 선행 — conflicted(reason:
     // capture-failed) 의 .user 는 자동 병합 실패 때 살아남은 유일 원본이라, 아래 백업이 이를
@@ -29506,7 +31543,9 @@ fn run_pack_heal(rel: &str, yes: bool) -> i32 {
     // H-08: 치유가 실행비트를 떨어뜨리지 않는다 — 쓰기 전 mode 를 읽어 규칙에 넘긴다.
     let prior = cys::pack::current_mode(&target);
     let sysent = cys::pack::is_system_manifest_entry(&dir, rel);
-    if let Err(e) = cys::pack::write_pack_file_beneath(&dir, rel, embed.as_bytes(), prior, sysent, cys::pack::Place::Replace) {
+    let text = approved.as_deref().unwrap_or(embed);
+    let place = if gone { cys::pack::Place::NoReplace } else { cys::pack::Place::Replace };
+    if let Err(e) = cys::pack::write_pack_file_beneath(&dir, rel, text.as_bytes(), prior, sysent, place) {
         eprintln!("복원 쓰기 실패: {e}");
         return 1;
     }
@@ -29524,7 +31563,7 @@ fn run_pack_heal(rel: &str, yes: bool) -> i32 {
     let before = disk.unwrap_or_default();
     if let Err(e) = cys::pack::append_merge_audit(
         &dir,
-        &merge_audit_entry(rel, "pack-heal", &before, embed, "n/a", &t4_flags(yes)),
+        &merge_audit_entry(rel, "pack-heal", &before, text, "n/a", &t4_flags(yes)),
     ) {
         eprintln!("⚠ 감사 원장 기록 실패(치유는 완료): {e}");
     }
@@ -29588,11 +31627,20 @@ fn run_pack_heal_missing_only_with(rel: &str, sources: &cys::pack::UpdateSources
         );
         return 0;
     }
+    // A6682: a rule file of the approved set comes back as approved, or not at all.
+    let approved = match cys::living_rules::text_to_bring_back(&dir, rel) {
+        Ok(text) => text,
+        Err(why) => {
+            eprintln!("error: {rel}: {why}");
+            return 1;
+        }
+    };
+    let text = approved.as_deref().unwrap_or(embed);
     // H-08: 없던 파일이라 선행 mode 가 없다 — 내장본의 shebang 에서 파생한다(install 과 같은 규칙).
     // ★T2i(RULINGS EC4): 닻 내린 쓰기 · **덮지 않는** 놓기 — 확인 뒤에 누가 그 이름을 만들었으면 아무것도 바꾸지 않는다
     //   (없던 파일만 되살리는 동사의 뜻 그대로). 폴더도 닻 내린 기술자에서 만든다(링크를 거치지 않는다).
     let sysent = cys::pack::is_system_manifest_entry(&dir, rel);
-    if let Err(e) = cys::pack::write_pack_file_beneath(&dir, rel, embed.as_bytes(), None, sysent, cys::pack::Place::NoReplace) {
+    if let Err(e) = cys::pack::write_pack_file_beneath(&dir, rel, text.as_bytes(), None, sysent, cys::pack::Place::NoReplace) {
         eprintln!("복원 쓰기 실패: {e}");
         return 1;
     }
@@ -29600,7 +31648,7 @@ fn run_pack_heal_missing_only_with(rel: &str, sources: &cys::pack::UpdateSources
     // 병합 대기 원장은 읽지도 쓰지도 않는다. 감사 기록 실패는 loud 경고 후 계속(관측이지 게이트가 아니다).
     if let Err(e) = cys::pack::append_merge_audit(
         &dir,
-        &merge_audit_entry(rel, "pack-heal-missing-only", "", embed, "n/a", &["missing-only".to_string()]),
+        &merge_audit_entry(rel, "pack-heal-missing-only", "", text, "n/a", &["missing-only".to_string()]),
     ) {
         eprintln!("⚠ 감사 원장 기록 실패(복원은 완료): {e}");
     }
@@ -29653,12 +31701,16 @@ fn run_pack_revert_merge(dir: &std::path::Path, rel: &str, yes: bool, sources: &
     }
     // 현 디스크 전문 → {rel}.user 백업(병합 후 사용자 재수정 보호).
     let target = dir.join(rel);
-    let merged_now = std::fs::read_to_string(&target).unwrap_or_default();
+    let merged_now = match live_text(&target, rel) {
+        Ok(text) => text,
+        Err(why) => return { eprintln!("{why}"); 1 },
+    };
     // ★T4-fix(R1-적대 #2 동계열): 이전 세대 .user(병합 이전 치유·충돌의 보존본) 침묵 클로버 방지.
     // (RULINGS EC1: 잠금을 새로 잡지 않는다 — 세대는 배타 자리 예약이 지킨다.)
     // ★T2i(RULINGS EC2): 세대 보존과 백업이 하나다 — `park_copy`(덮지 않는 놓기).
-    match cys::pack::park_copy(dir, rel, merged_now.as_bytes(), false) {
-        Ok(parked) => print_park_outcome(dir, rel, &parked),
+    match merged_now.as_ref().map(|text| cys::pack::park_copy(dir, rel, text.as_bytes(), false)).transpose() {
+        Ok(Some(parked)) => print_park_outcome(dir, rel, &parked),
+        Ok(None) => {}
         Err(e) => {
             eprintln!("백업 쓰기 실패({e}) — fail-closed 거부(무변경)");
             return 1;
@@ -29682,12 +31734,13 @@ fn run_pack_revert_merge(dir: &std::path::Path, rel: &str, yes: bool, sources: &
     let _ = cys::pack::save_merge_pending(dir, &pending);
     if let Err(e) = cys::pack::append_merge_audit(
         dir,
-        &merge_audit_entry(rel, "revert-merge", &merged_now, &captured, "n/a", &t4_flags(yes)),
+        &merge_audit_entry(rel, "revert-merge", merged_now.as_deref().unwrap_or_default(), &captured, "n/a", &t4_flags(yes)),
     ) {
         eprintln!("⚠ 감사 원장 기록 실패(복원은 완료): {e}");
     }
+    let kept = if merged_now.is_some() { format!("병합본은 {rel}.user 보존") } else { "그 자리에 파일이 없어 보관한 것 없음".into() };
     println!(
-        "✅ {rel} ← 캡처본 복원(병합본은 {rel}.user 보존) — 원장 conflicted 강등(manifest·pristine 불변). 다음 vendor 전진 때 재병합 기회가 있습니다."
+        "✅ {rel} ← 캡처본 복원({kept}) — 원장 conflicted 강등(manifest·pristine 불변). 다음 vendor 전진 때 재병합 기회가 있습니다."
     );
     0
 }
@@ -29763,9 +31816,7 @@ fn run_pack_adopt_with(
         if n == 0 {
             println!("복권 가능한 보존본 없음(원장 healed·conflicted ∧ <rel>.user 실재 기준)");
         } else {
-            println!(
-                "※ 진짜 수정만 다시 입힌다 — 워커가 하나씩 평가(기동 필수는 승인 절차 · 판독 불가는 UTF-8 로 바꿔 수리 흐름으로)"
-            );
+            println!("{}", adopt_list_footer(cys::repair::platform::on_windows()));
         }
         return 0;
     }
@@ -29937,11 +31988,30 @@ fn adopt_list_line(
         AdoptVerdict::VendorAdvanced => {
             ("복권 가능 — vendor 전진: --merge-after 로 복원 후 자동 병합".into(), None)
         }
-        AdoptVerdict::BootCritical => (
-            format!("기동 필수 — 승인 절차로만(워커가 이 사본을 후보로 `cys repair begin --files {rel} --trigger …` · 이 동사는 거부)"),
-            Some("boot-critical"),
-        ),
+        AdoptVerdict::BootCritical => (boot_critical_adopt_line(rel, cys::repair::platform::on_windows()), Some("boot-critical")),
     }
+}
+
+/// A5795: the verdict of a boot-critical kept copy in the `cys pack-adopt` list, per OS form.
+fn boot_critical_adopt_line(rel: &str, windows: bool) -> String {
+    if windows {
+        return format!(
+            "기동 필수 — 수리로만 준비(워커가 이 사본을 후보로 `cys repair begin --files {rel} --trigger …` · 이 동사는 거부). {}",
+            cys::repair::platform::windows_repair_truth(Some(rel))
+        );
+    }
+    format!("기동 필수 — 승인 절차로만(워커가 이 사본을 후보로 `cys repair begin --files {rel} --trigger …` · 이 동사는 거부)")
+}
+
+/// A5795: the last line of the `cys pack-adopt` list, per OS form.
+fn adopt_list_footer(windows: bool) -> &'static str {
+    if windows {
+        return concat!(
+            "※ 진짜 수정만 다시 입힌다 — 워커가 하나씩 평가(기동 필수는 수리로 준비 · 판독 불가는 UTF-8 로 바꿔 수리 흐름으로). ",
+            cys::windows_repair_truth_ko!()
+        );
+    }
+    "※ 진짜 수정만 다시 입힌다 — 워커가 하나씩 평가(기동 필수는 승인 절차 · 판독 불가는 UTF-8 로 바꿔 수리 흐름으로)"
 }
 
 /// pack-adopt 파일별 절차(v2 §9 순서 고정) — Err = 해당 건 거부 사유(그 파일 무변경).
@@ -30439,6 +32509,10 @@ fn unrecorded_parked_copies_capped(
             if matches!(kind, Some("vendor-first" | "healed" | "conflicted")) {
                 continue;
             }
+            // ★UPDATE4-1: a start file joined with a repair in force keeps the repair's bytes beside it — recorded by the entry.
+            if kind == Some("merged") && pending.get(&rel).and_then(|e| e.get("repair")).is_some() {
+                continue;
+            }
             let record = kind.map(str::to_string);
             scan.copies.push((rel, orphan, record));
         }
@@ -30617,12 +32691,24 @@ fn merge_status_line(dir: &std::path::Path, rel: &str, e: &serde_json::Value, li
                 )
             }
         }
-        "vendor-first" => format!(
-            "  🔁 {rel} — 기동 필수 파일: vendor {ver} 본을 먼저 살림 · 내 수정본은 {side} 에 보관(이전 세대는 {rel}.user.prev-*)\n     → 다시 입히기(워커 · 주인 승인): {} · vendor 본 유지 확정: cys pack-merge --file {rel} --take-new(보관본은 지우지 않음)",
-            cys::pack::parked_copy_routes(rel)
-        ),
+        "vendor-first" => vendor_first_status_line(rel, ver, side, cys::repair::platform::on_windows()),
         _ => format!("  ? {rel} ({kind})"),
     }
+}
+
+/// A5795: the vendor-first line of [`merge_status_line`], per OS form.
+fn vendor_first_status_line(rel: &str, ver: &str, side: &str, windows: bool) -> String {
+    if windows {
+        return format!(
+            "  🔁 {rel} — 기동 필수 파일: vendor {ver} 본을 먼저 살림 · 내 수정본은 {side} 에 보관(이전 세대는 {rel}.user.prev-*)\n     → 다시 입히기 준비(워커 · 예행·검사까지): {} · vendor 본 유지 확정: cys pack-merge --file {rel} --take-new(보관본은 지우지 않음)\n     {}",
+            cys::pack::parked_copy_routes(rel),
+            cys::repair::platform::windows_repair_truth(Some(rel))
+        );
+    }
+    format!(
+        "  🔁 {rel} — 기동 필수 파일: vendor {ver} 본을 먼저 살림 · 내 수정본은 {side} 에 보관(이전 세대는 {rel}.user.prev-*)\n     → 다시 입히기(워커 · 주인 승인): {} · vendor 본 유지 확정: cys pack-merge --file {rel} --take-new(보관본은 지우지 않음)",
+        cys::pack::parked_copy_routes(rel)
+    )
 }
 
 /// ★T2g(RULINGS CL2): 기동 필수·보호 목록 파일에서 `cys pack-merge` · `pack-heal` · `--propose` 가 내는 안내 — 그 파일에서
@@ -30680,6 +32766,17 @@ fn listed_advice(site: ListedAdvice, rel: &str, system: bool) -> String {
 /// ★T2g(RULINGS CL2): 기동 필수·보호 목록 파일의 안내 줄이, 그 파일에서 거부되는 동사(되살리기 · 합치기 · AI 병합 · 병합
 /// 되돌리기) 대신 이름 대는 길 — 수리 흐름(워커 → 예행·검사 → 주인 승인).
 fn listed_repair_route(rel: &str) -> String {
+    listed_repair_route_on(rel, cys::repair::platform::on_windows())
+}
+
+/// A5795: [`listed_repair_route`] per OS form (`windows` = what a Windows user can do today).
+fn listed_repair_route_on(rel: &str, windows: bool) -> String {
+    if windows {
+        return format!(
+            "수리 흐름(워커가 `cys repair begin --files {rel} --trigger …` → 예행·검사까지 — {})",
+            cys::repair::platform::windows_repair_truth(Some(rel))
+        );
+    }
     format!("수리 흐름(워커가 `cys repair begin --files {rel} --trigger …` → 예행·검사 → 주인 승인)")
 }
 
@@ -30788,6 +32885,18 @@ fn live_is_embedded(dir: &std::path::Path, rel: &str) -> bool {
 /// ★T2g(RULINGS CL1 · CN2): 보관된 내 수정본을 다시 입히는 길 — 두 경우와 그 조건(`pack::parked_copy_routes`), 그리고 그 뒤의
 /// 절차(새 수리 · 예행·검사 · 주인 최종 승인). `reapply` 혼자는 쓰지 않는다.
 fn parked_reapply_way(rel: &str) -> String {
+    parked_reapply_way_on(rel, cys::repair::platform::on_windows())
+}
+
+/// A5795: [`parked_reapply_way`] per OS form.
+fn parked_reapply_way_on(rel: &str, windows: bool) -> String {
+    if windows {
+        return format!(
+            "다시 입히기는 수리로 준비합니다: {} — 워커가 그 사본으로 새 수리를 열어 예행·검사까지 거칩니다({}).",
+            cys::pack::parked_copy_routes(rel),
+            cys::repair::platform::windows_repair_truth(Some(rel))
+        );
+    }
     format!(
         "다시 입히는 길은 수리 흐름입니다: {} — 워커가 그 사본으로 새 수리를 열어 예행·검사를 거치고 주인 최종 승인 뒤에 다시 \
          입힙니다.",
@@ -30826,6 +32935,20 @@ fn to_local_no_reader_refusal(rel: &str, kind: &str, listed: bool) -> Option<Str
 }
 
 fn vendor_first_merge_refusal(rel: &str) -> String {
+    vendor_first_merge_refusal_on(rel, cys::repair::platform::on_windows())
+}
+
+/// A5795: [`vendor_first_merge_refusal`] per OS form.
+fn vendor_first_merge_refusal_on(rel: &str, windows: bool) -> String {
+    if windows {
+        return format!(
+            "'{rel}' 은 기동 필수 파일의 vendor 우선 보관(vendor-first) — 보관된 내 사본({rel}.user)을 다시 입히기는 워커의 수리로만 \
+             준비합니다: {}. --keep-mine·--to-local·병합·복권은 검사 없이 기동 필수 파일을 바꾸므로 거부한다. vendor 본 유지 확정은 \
+             --take-new. {}",
+            cys::pack::parked_copy_routes(rel),
+            cys::repair::platform::windows_repair_truth(Some(rel))
+        );
+    }
     format!(
         "'{rel}' 은 기동 필수 파일의 vendor 우선 보관(vendor-first) — 보관된 내 사본({rel}.user)을 다시 입히는 길은 워커의 승인 \
          절차뿐입니다: {}. --keep-mine·--to-local·병합·복권은 승인 없이 기동 필수 파일을 바꾸므로 거부한다. vendor 본 유지 \
@@ -30904,6 +33027,17 @@ fn park_case(
 
 /// ★T2i(RULINGS FP4 (iii)): vendor 우선 기록이 없는 사본을 다시 입히는 길 — 직접 고친 파일의 길 하나(`reapply` 는 거부된다).
 fn unrecorded_copy_route(rel: &str) -> String {
+    unrecorded_copy_route_on(rel, cys::repair::platform::on_windows())
+}
+
+/// A5795: [`unrecorded_copy_route`] per OS form.
+fn unrecorded_copy_route_on(rel: &str, windows: bool) -> String {
+    if windows {
+        return format!(
+            "워커가 `cys repair begin --files {rel} --trigger update` 로 그 사본으로 새 수리를 열어 예행·검사까지 거칩니다({})",
+            cys::repair::platform::windows_repair_truth(Some(rel))
+        );
+    }
     format!(
         "워커가 `cys repair begin --files {rel} --trigger update` 로 그 사본으로 새 수리를 열어 예행·검사를 거치고 주인 최종 승인 뒤에 \
          다시 입힙니다"
@@ -30938,6 +33072,19 @@ fn rollback_unrecorded_copy_refusal(rel: &str, prev_ver: &str, live_is_embed: bo
 /// ★T2g(RULINGS CL2): 등재 파일의 원천 사본이 링크일 때의 거부 문장 — 변조·새 서명 팩 문장은 링크에 참이 아니다(검토자 F4 ·
 /// F5 (d)).
 fn rollback_link_refusal(rel: &str, source: &str, target: &str) -> String {
+    rollback_link_refusal_on(rel, source, target, cys::repair::platform::on_windows())
+}
+
+/// A5795: [`rollback_link_refusal`] per OS form.
+fn rollback_link_refusal_on(rel: &str, source: &str, target: &str, windows: bool) -> String {
+    if windows {
+        return format!(
+            "⛔ 되돌리지 않음: '{rel}' 은 기동 필수·보호 목록 파일이고, {source}에 있는 이 파일의 사본은 링크(→ {target})라 출시본 \
+             바이트가 아닙니다. 이 목록의 파일은 출시본 바이트로만 되돌리고 링크로 되돌리지 않습니다 — 아무것도 쓰지 않았습니다. 이 \
+             파일의 변경은 수리로 준비합니다: 워커가 `cys repair begin --files {rel} --trigger …` → 예행·검사까지. {}",
+            cys::repair::platform::windows_repair_truth(Some(rel))
+        );
+    }
     format!(
         "⛔ 되돌리지 않음: '{rel}' 은 기동 필수·보호 목록 파일이고, {source}에 있는 이 파일의 사본은 링크(→ {target})라 출시본 \
          바이트가 아닙니다. 이 목록의 파일은 출시본 바이트로만 되돌리고 링크로 되돌리지 않습니다 — 아무것도 쓰지 않았습니다. 이 \
@@ -30959,6 +33106,18 @@ fn guarded_rollback_refusal(rel: &str, copy: &GuardedCopy, source: &str, unknown
 /// ★T2g(RULINGS CL2): 등재 파일을 출시본 바이트로 되돌린 뒤의 문장 — 그 파일에서 거부되는 동사를 권하지 않는다(`pack-heal` 은
 /// system 파일에서만 · 병합 문장 없음 — 이 목록의 파일은 업데이트가 병합하지 않는다).
 fn rollback_guarded_restored(rel: &str, source: &str, system: bool) -> String {
+    rollback_guarded_restored_on(rel, source, system, cys::repair::platform::on_windows())
+}
+
+/// A5795: [`rollback_guarded_restored`] per OS form.
+fn rollback_guarded_restored_on(rel: &str, source: &str, system: bool, windows: bool) -> String {
+    if windows {
+        return format!(
+            "✅ {rel} 복원({source}의 출시본 바이트 · 기동 필수·보호 목록 파일). 이 파일의 변경은 수리로 준비합니다: 워커가 `cys repair \
+             begin --files {rel} --trigger …` → 예행·검사까지. {}",
+            cys::repair::platform::windows_repair_truth(Some(rel))
+        );
+    }
     let head = format!("✅ {rel} 복원({source}의 출시본 바이트 · 기동 필수·보호 목록 파일).");
     if system {
         format!(
@@ -31250,6 +33409,8 @@ fn run_pack_rollback_with(
         eprintln!("{e}");
         return 1;
     }
+    // CEO row 76, F4: the live file as this command saw it. What the user saves while the question stands is never written over.
+    let seen_live = cys::pack::side_identity(&dir.join(&rel));
     // ★A12 승격 가드 — 롤백 '도구' 자체가 승격 파괴 벡터(R2 치명 분류): 승격 중 MASTER 후진 거부.
     if let Some(msg) = ceo_vendor_overwrite_rejection(&dir, &rel, force_vendor, CeoGuardVerb::Rollback) {
         eprintln!("{msg}");
@@ -31318,6 +33479,15 @@ fn run_pack_rollback_with(
     // (vendor-first 기록이 있는 파일은 위에서 이미 거부했다 — 여기의 '지키는 파일'은 등재 파일이다.)
     let guarded = listed;
     let snap_source = format!("업데이트 전 스냅샷(팩 {})", prev_ver.trim());
+    // 0156-REVERT: no write over the live bytes without a copy beside them; none for the same bytes or this program's own shipped text.
+    let park_live = |new: &[u8]| match cys::pack::read_start_live(&dir.join(&rel)) {
+        cys::pack::StartRead::Missing if std::fs::symlink_metadata(dir.join(&rel)).is_err() => Ok(String::new()),
+        cys::pack::StartRead::Bytes(b) if b == new || live_is_embedded(&dir, &rel) => Ok(String::new()),
+        cys::pack::StartRead::Bytes(b) => cys::pack::park_copy(&dir, &rel, &b, true)
+            .map(|p| { print_park_outcome(&dir, &rel, &p); format!("되돌리기 전 내용의 사본: {}\n", dir.join(&p.at).display()) }),
+        unread => Err(format!("{unread:?}")),
+    };
+    let refused = |why: String| { eprintln!("⛔ 거부: '{rel}' 의 지금 내용을 사본으로 남길 수 없어({why}) 되돌리지 않았습니다. 그 파일은 그대로입니다"); 1 };
     let content: Vec<u8> = if let Some((sp, f)) = &snap_entry {
         let verified = cys::pack::verify_snapshot_entry(sp, f);
         // ★RULINGS BO2(c): 등재 파일은 색인의 `released` 표시를 믿지 않고, 쓰려는 바이트를 다시 잰다(링크는 출시본이 아니다).
@@ -31346,9 +33516,15 @@ fn run_pack_rollback_with(
                         println!("취소됨");
                         return 0;
                     }
+                    if cys::pack::side_identity(&dir.join(&rel)) != seen_live {
+                        eprintln!("{}", side_changed_refusal(&rel, ""));
+                        return 1;
+                    }
                     #[cfg(unix)]
                     {
                         let dest = dir.join(&rel);
+                        let new = cys::pack::read_start_live(&dest.with_file_name(target)).bytes().unwrap_or_default();
+                        let kept = match park_live(&new) { Ok(line) => line, Err(why) => return refused(why) };
                         if std::fs::symlink_metadata(&dest).is_ok() {
                             if let Err(e) = std::fs::remove_file(&dest) {
                                 eprintln!("기존 항목 제거 실패: {e}");
@@ -31360,6 +33536,7 @@ fn run_pack_rollback_with(
                             return 1;
                         }
                         println!("✅ {rel} 링크 복원(→ {target})");
+                        print!("{kept}");
                         return 0;
                     }
                     #[cfg(not(unix))]
@@ -31458,7 +33635,10 @@ fn run_pack_rollback_with(
     //   강제 진행의 실행 감사 라인은 실제 쓰기 성공 **후**에만 남긴다(미실행 사실의 원장 오염 금지).
     let mut forced_unsafe: Option<(String, String)> = None; // (verify_label, 교체 전 현재본)
     if cys::pack::is_constitution_file(&rel) {
-        let cur = std::fs::read_to_string(dir.join(&rel)).unwrap_or_default();
+        let cur = match live_text(&dir.join(&rel), &rel) {
+            Ok(text) => text.unwrap_or_default(),
+            Err(why) => return { eprintln!("{why}"); 1 },
+        };
         let prev_s = String::from_utf8_lossy(&content);
         if let Err(lost) = cys::overrides::verify_constitution_takeover(&cur, &prev_s) {
             eprint!("{}", takeover_risk_summary(&cur, &lost));
@@ -31496,6 +33676,10 @@ fn run_pack_rollback_with(
         println!("취소됨");
         return 0;
     }
+    if cys::pack::side_identity(&dir.join(&rel)) != seen_live {
+        eprintln!("{}", side_changed_refusal(&rel, ""));
+        return 1;
+    }
     // ★T2i(RULINGS EC4 (4)): 폴더는 닻 내린 쓰기가 만든다(링크를 따라 다른 곳에 폴더를 만들지 않는다).
     let dest = dir.join(&rel);
     // H-08: 보존본(원본)이 실행 가능하면 그 mode 가 권위다 — 대상은 이전 치유가 0644 로 망가뜨린
@@ -31505,6 +33689,7 @@ fn run_pack_rollback_with(
         .filter(|m| m & 0o111 != 0)
         .or_else(|| cys::pack::current_mode(&dest));
     let sysent = cys::pack::is_system_manifest_entry(&dir, &rel);
+    let kept = match park_live(&content) { Ok(line) => line, Err(why) => return refused(why) };
     if let Err(e) = cys::pack::write_pack_file_beneath(&dir, &rel, &content, prior, sysent, cys::pack::Place::Replace) {
         eprintln!("복원 쓰기 실패: {e}");
         return 1;
@@ -31526,6 +33711,7 @@ fn run_pack_rollback_with(
             "{}",
             rollback_guarded_restored(&rel, &format!("{source_name}(팩 {})", prev_ver.trim()), own == "system")
         );
+        print!("{kept}");
         return 0;
     }
     match own {
@@ -31536,6 +33722,7 @@ fn run_pack_rollback_with(
              --to-local(스킬) — 공유용 diff 파일(--propose)은 원할 때만 쓰는 선택 사항)"
         ),
     }
+    print!("{kept}");
     0
 }
 
@@ -31789,51 +33976,20 @@ fn ai_three_way_merge(rel: &str, base: Option<&str>, ours: &str, theirs: &str) -
     println!("(AI 병합 제안 생성 중 — claude 헤드리스, 최대 180초…)");
     // ★세션 env 스크럽(cysd scrub_claude_session_env 동형): claude 세션 안에서 실행하면 자식이
     // child-session 으로 강등·hang 하는 문제 차단. + 폴링 타임아웃(무한 대기 금지).
-    let child = std::process::Command::new("claude")
-        .args(["-p", &prompt, "--output-format", "text"])
+    let mut cmd = std::process::Command::new("claude");
+    cmd.args(["-p", &prompt, "--output-format", "text"])
         .env_remove("CLAUDE_CODE_SESSION_ID")
         .env_remove("CLAUDE_CODE_CHILD_SESSION")
-        .env_remove("CLAUDECODE")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn();
-    let result = child.ok().and_then(|mut c| {
-        // stdout 은 별도 스레드로 동시 드레인 — 자식이 파이프 버퍼(64KB+)를 채우고 write 블록,
-        // 부모는 try_wait 대기하는 상호 데드락을 차단한다(병합 파일은 64KB 를 넘을 수 있음).
-        let drain = c.stdout.take().map(|mut out| {
-            std::thread::spawn(move || {
-                use std::io::Read;
-                let mut s = String::new();
-                let _ = out.read_to_string(&mut s);
-                s
-            })
-        });
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
-        let status = loop {
-            match c.try_wait() {
-                Ok(Some(status)) => break Some(status),
-                Ok(None) => {
-                    if std::time::Instant::now() > deadline {
-                        let _ = c.kill();
-                        let _ = c.wait(); // zombie 수거(드레인 스레드도 EOF 로 종료)
-                        eprintln!("claude 헤드리스 180초 타임아웃 — 3-way/수동 경로를 사용하라");
-                        break None;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(500));
-                }
-                Err(_) => break None,
-            }
-        };
-        let stdout = drain.and_then(|h| h.join().ok()).unwrap_or_default();
-        match status {
-            Some(st) if st.success() => {
-                let s = stdout.trim_end().to_string();
-                if s.is_empty() { None } else { Some(s) }
-            }
-            _ => None,
+        .env_remove("CLAUDECODE");
+    // ★row 13 (R4): the hidden child - no console window on Windows, asked to end at the limit, after 30 s the whole tree
+    //   ends (a hanging call on Windows left its children running); what it says on stderr comes back in the error
+    let result = match cys::hidden::run(cmd, None, cys::hidden::Limits::MODEL) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            eprintln!("claude 헤드리스: {e}");
+            None
         }
-    });
+    };
     if result.is_none() {
         eprintln!("claude 헤드리스 병합 제안 실패 — 3-way/수동 경로를 사용하라");
     }
@@ -32217,6 +34373,12 @@ fn run_pack_update(
                     &cys::pack::pack_update_uptodate_line(&outcome.pack_version))?);
                 // Legacy reinjection details follow, never precede, the terminal compatibility record.
                 println!("{}", pack_update_result_line(&outcome.pack_version, &rep));
+                // The records are already emitted. A diagnostic write must not change the exit code.
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "[pack-update] 디스크 반영 완료: 팩 {}. 라이브 노드 재주입 {} · 건너뜀 {} · 보류 {} · 실패 {} · 결과 미확인 {}.",
+                    outcome.pack_version, rep.injected, rep.skipped, rep.deferred, rep.failed, rep.unknown,
+                );
                 Ok(code)
             }
             // 데몬 미가동 등으로 reinject 자체를 못 함 — 디스크 반영은 성공(무중단 정책상 0).
@@ -32229,6 +34391,11 @@ fn run_pack_update(
                 println!(
                     "{}",
                     pack_update_reinject_skipped_line(&outcome.pack_version, REINJECT_SKIP_REASON_RPC)
+                );
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "[pack-update] 디스크 반영 완료: 팩 {}. 라이브 노드 재주입은 하지 못했습니다.",
+                    outcome.pack_version,
                 );
                 if accepted_degraded {
                     return Ok(cys::pack::EXIT_ACCEPTED_DEGRADED);
@@ -32404,6 +34571,44 @@ extern "C" fn scoped_cleanup_handler(sig: libc::c_int) {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn launch_agent_accepts_each_login_source_and_rejects_mixed_sources() {
+        let parse = |extra: &[&str]| {
+            let args = ["cys", "launch-agent", "--role", "worker-1", "--agent", "claude"];
+            Cli::try_parse_from(args.into_iter().chain(extra.iter().copied()))
+        };
+        for args in [&[][..], &["--config-dir", "/fixture"], &["--config-dir", "/fixture", "--resolve-hold"],
+                     &["--claude-slot", "fixture"]] {
+            assert!(matches!(parse(args).unwrap().command, Command::LaunchAgent { .. }));
+        }
+        let help = <Cli as clap::CommandFactory>::command().find_subcommand_mut("launch-agent").expect("launch-agent").render_long_help().to_string();
+        assert!(help.contains("--config-dir") && !help.contains("--claude-slot"), "{help}"); // asleep in 0.15.6: no user meets it
+        for flag in ["--config-dir", "--resolve-hold"] {
+            let mut args = vec!["--claude-slot", "fixture", flag];
+            if flag == "--config-dir" { args.push("/fixture"); }
+            let error = parse(&args).err().expect("mixed login sources must fail");
+            assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+            assert_eq!(error.exit_code(), 2);
+            let message = error.to_string();
+            assert!(message.contains(flag) && message.contains("--claude-slot"), "{message}");
+            eprintln!("{} exit={} {message}", flag, error.exit_code());
+        }
+    }
+
+    mod row25_carrier_tests {
+        include!("cys/row25_carrier_tests.rs");
+    }
+
+    #[test]
+    fn queue_quarantine_ack_requires_the_notice_and_its_revision() {
+        let arguments = ["cys", "queue", "quarantine-ack", "queue-quarantine:fixture", "--revision", "2"];
+        let parsed = Cli::try_parse_from(arguments).unwrap();
+        assert!(matches!(parsed.command, Command::Queue {
+            action: QueueAction::QuarantineAck { ref id, revision: 2 }
+        } if id == "queue-quarantine:fixture"));
+        assert!(Cli::try_parse_from(&arguments[..4]).is_err());
+    }
+
+    #[test]
     fn p2_socket_precedence_is_explicit_then_process_local_then_default() {
         let inferred = std::path::PathBuf::from("/dept/socket");
         assert_eq!(super::cli_socket_path(Some("/explicit/socket".into()), Some(&inferred), || panic!("explicit")), std::path::Path::new("/explicit/socket"));
@@ -32420,6 +34625,7 @@ mod tests {
     }
 
     use super::*;
+    use cys::terminal_screen::screen_shows_launch_failure;
 
     /// ★K2-01(2026-09-17 한글 사용자명 감사) 회귀 핀: schtasks XML 의 UserId 는 **Unicode-정확한 env** 에서 나오고,
     /// OEM(cp949) whoami 바이트는 어떤 경로로도 채택되지 않는다(U+FFFD 가 XML 에 박히던 종전 경로 봉쇄).
@@ -33709,15 +35915,15 @@ mod tests {
     #[test]
     fn seat_claude_config_dir_truth_table() {
         let pairs = |v: &str| vec![("CLAUDE_CONFIG_DIR".to_string(), v.to_string())];
-        assert_eq!(seat_claude_config_dir(&pairs("/x/acct"), "claude").as_deref(), Some("/x/acct"));
-        assert_eq!(seat_claude_config_dir(&pairs("/x/acct"), "codex"), None, "claude 한정");
-        assert_eq!(seat_claude_config_dir(&pairs(""), "claude"), None, "빈 값 = 표적 없음");
-        assert_eq!(seat_claude_config_dir(&[], "claude"), None, "키 부재 = 표적 없음");
+        assert_eq!(seat_claude_config_dir(&pairs("/x/acct"), true).as_deref(), Some("/x/acct"));
+        assert_eq!(seat_claude_config_dir(&pairs("/x/acct"), false), None, "claude 한정");
+        assert_eq!(seat_claude_config_dir(&pairs(""), true), None, "빈 값 = 표적 없음");
+        assert_eq!(seat_claude_config_dir(&[], true), None, "키 부재 = 표적 없음");
         // `${VAR:-default}` 템플릿은 이 프로세스 env 로 해소된다(Windows surface.create 주입과 같은 해소).
         let home = cys::home_dir().to_string_lossy().into_owned();
         let got = seat_claude_config_dir(
             &pairs("${CYS_TEST_UNSET_ACCOUNT_DIR_0145:-$HOME/.cys/claude}"),
-            "claude",
+            true,
         )
         .expect("템플릿 해소");
         assert_eq!(got, format!("{home}/.cys/claude"));
@@ -34869,6 +37075,10 @@ mod tests {
         if mode != "unknown" {
             std::fs::write(pack.join(".pack-version"), if mode.starts_with("apply-") { "1.0.0" } else { "2.0.0" }).unwrap();
         }
+        if !mode.starts_with("apply-") {
+            // A6682: only a pack that has its rule files is up to date; without this one the command rightly fills it in and says Applied.
+            std::fs::write(pack.join("soul.md"), "fixture\n").unwrap();
+        }
         let (pk, sign) = gen_signer();
         let now = chrono::Utc::now().timestamp();
         build_signed_pack(&from, &[("soul.md", "fixture\n")], "TESTKEY", "2.0.0", "0.4.1", now - 1, now + 3600, &sign);
@@ -35071,6 +37281,40 @@ mod tests {
         test_keyring("TESTKEY", pk)
     }
 
+    #[cfg(unix)]
+    struct Po1CloseStderrAfterRecords<'a> {
+        output: &'a mut dyn Write,
+        records: &'a mut usize,
+    }
+
+    #[cfg(unix)]
+    impl Write for Po1CloseStderrAfterRecords<'_> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.output.write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            use std::os::{fd::AsRawFd, unix::net::UnixStream};
+
+            self.output.flush()?;
+            *self.records += 1;
+            if *self.records == 2 {
+                // Both terminal records are now visible. Disconnect stderr inside the isolated child.
+                let (writer, reader) = UnixStream::pair().unwrap();
+                drop(reader);
+                // SAFETY: writer owns a valid descriptor. Only this fixture child replaces its stderr.
+                let fd = unsafe { libc::dup2(writer.as_raw_fd(), libc::STDERR_FILENO) };
+                assert_eq!(fd, libc::STDERR_FILENO, "could not replace fixture stderr");
+                let error = std::io::stderr().write_all(b"stderr failure control\n").unwrap_err();
+                assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+            }
+            Ok(())
+        }
+    }
+
+    const PO1_RULES: &str = "directives/WORKER_DIRECTIVE.md";
+    const PO1_RULES_OLD: &str = "# WORKER_DIRECTIVE po1 0.0.1\n";
+
     /// ★PO1 (RULINGS LH36) — the child of the PO1 real-process specimens, the b428-U9 pattern: THIS test binary runs the
     /// real `run_pack_update` (signature, digest, version gate, journal, install core, the real pending consumer, terminal
     /// record) with its stdout on the process's own fd 1, on a fixture signed by a TEST key, in an empty folder of its own
@@ -35110,7 +37354,7 @@ mod tests {
         match mode.as_str() {
             // (a) the disk version (1.0.0) differs from the target (2.0.0), an install record exists and one vendor file's
             //     bytes change → the update snapshot is taken (src/pack.rs take_update_snapshot) and its line printed
-            "snapshot" => {
+            "snapshot" | "snapshot-closed-stderr" => {
                 put("bin/po1.sh", PO1_OLD.as_bytes());
                 record(&[("bin/po1.sh", PO1_OLD)]);
                 fixture.push(("bin/po1.sh", PO1_NEW));
@@ -35159,16 +37403,19 @@ mod tests {
                 fixture.push(("schedule.json", "{\"jobs\": []}\n"));
             }
             // criterion (4): the real `cys init-pack --no-install-hook` over the embedded pack — an unmodified vendor file
-            // whose embedded bytes differ (→ the snapshot) and a user-modified user-owned file (→ the pending summary)
+            // whose embedded bytes differ (→ the snapshot) and a user-modified user-owned file (→ the pending summary). Beside
+            // them an old rule file: since the living rules (0.15.6) no install writes over one (checked after the run).
             "init-pack" => {
-                let worker = "directives/WORKER_DIRECTIVE.md";
-                assert!(cys::pack::PACK_ALL.iter().any(|(r, _)| *r == worker), "{worker} is in the embedded pack");
-                let old = "# WORKER_DIRECTIVE po1 0.0.1\n";
+                let (tool, tool_old) = ("bin/javis_brief_lint.py", "# javis_brief_lint po1 0.0.1\n");
+                for rel in [tool, PO1_RULES] {
+                    assert!(cys::pack::PACK_ALL.iter().any(|(r, _)| *r == rel), "{rel} is in the embedded pack");
+                }
                 let acl_old = "{\"po1\": \"acl 0.0.1\"}\n";
-                put(worker, old.as_bytes());
+                put(tool, tool_old.as_bytes());
+                put(PO1_RULES, PO1_RULES_OLD.as_bytes());
                 put("acl.json", b"{\"po1\": \"the user's acl\"}\n");
                 put(".pristine/acl.json", acl_old.as_bytes());
-                record(&[(worker, old), ("acl.json", acl_old)]);
+                record(&[(tool, tool_old), (PO1_RULES, PO1_RULES_OLD), ("acl.json", acl_old)]);
             }
             // FR1 (RULINGS LH37): the remote route the app uses (`--manifest-url`, also with `--dry-run`) — the real
             //   `fetch_remote_pack` with the machine's own `curl`, served WITHOUT the network (`file://`: the fetch derives
@@ -35185,15 +37432,36 @@ mod tests {
         let pk = po1_sign_fixture(&from, &fixture);
         println!("PO1-OUTPUT");
         std::io::stdout().flush().unwrap();
+        let mut stdout = std::io::stdout().lock();
+        let output: &mut dyn Write = &mut stdout;
+        #[cfg(unix)]
+        let mut records = 0;
+        #[cfg(unix)]
+        let mut closed_stderr;
+        #[cfg(unix)]
+        let output: &mut dyn Write = if mode == "snapshot-closed-stderr" {
+            closed_stderr = Po1CloseStderrAfterRecords { output, records: &mut records };
+            &mut closed_stderr
+        } else {
+            output
+        };
         let rc = if mode == "init-pack" {
             run_init_pack(false, true, None)
         } else if mode.starts_with("remote") {
             run_pack_update(None, Some(po1_file_url(&from.join("pack-manifest.json"))), mode == "remote-dry",
-                &|| Ok(test_keyring("TESTKEY", &pk)), &consume_reinject_pending, &mut std::io::stdout().lock())
+                &|| Ok(test_keyring("TESTKEY", &pk)), &consume_reinject_pending, output)
         } else {
             run_pack_update(Some(from.to_string_lossy().into_owned()), None, false,
-                &|| Ok(test_keyring("TESTKEY", &pk)), &consume_reinject_pending, &mut std::io::stdout().lock())
+                &|| Ok(test_keyring("TESTKEY", &pk)), &consume_reinject_pending, output)
         };
+        #[cfg(unix)]
+        if mode == "snapshot-closed-stderr" {
+            assert_eq!(records, 2, "fixture must disconnect stderr after both applied records");
+            assert_eq!(std::fs::read_to_string(pack.join(".pack-version")).unwrap().trim(), "2.0.0");
+        }
+        if mode == "init-pack" {
+            assert_eq!(std::fs::read(pack.join(PO1_RULES)).unwrap(), PO1_RULES_OLD.as_bytes(), "the rule file, byte for byte");
+        }
         std::io::stdout().flush().unwrap();
         std::io::stderr().flush().unwrap();
         // the parent asserts on this process's stdout, stderr and exit code only — nothing it checks lives in `base`
@@ -35261,6 +37529,35 @@ mod tests {
         let (rc, out, err) = po1_command_output(case);
         let f = po1_failures(case, rc, &out, &err, human);
         assert!(f.is_empty(), "{}\n--- stdout (exit {rc}) ---\n{out}--- stderr ---\n{err}", f.join("\n"));
+    }
+
+    // The PO1 snapshot fixture has a real disk apply and an absent daemon. Older GUI consumers
+    // depend on the exact first record and the following detail line.
+    const ROW21_SNAPSHOT_STDOUT: &str = concat!(
+        "PACK_UPDATE_OUTCOME gate=up-to-date schema=2 terminal=applied pack_action=applied ",
+        "compat=unknown exit=0 observed_remote=2.0.0 observed_disk=2.0.0 ",
+        "failed=0 deferred=0 unknown=0 new_unknown=0 node_unknown=0 node_new_unknown=0 ",
+        "pending_kept=0 intent_refused=0 pending_persist=0 reinject_skipped=1 accepted_degraded=0\n",
+        "PACK_UPDATE_RESULT pack_version=2.0.0 reinject=skipped reason=daemon_rpc_failed\n",
+    );
+
+    #[test]
+    fn row21_pack_apply_clearly_reports_disk_result_on_stderr() {
+        let (rc, stdout, stderr) = po1_command_output("snapshot");
+        assert_eq!(rc, 0, "{stderr}");
+        assert_eq!(stdout.as_bytes(), ROW21_SNAPSHOT_STDOUT.as_bytes(), "stdout={stdout:?}; stderr={stderr}");
+        assert!(stderr.lines().any(|line| line ==
+            "[pack-update] 디스크 반영 완료: 팩 2.0.0. 라이브 노드 재주입은 하지 못했습니다."),
+            "missing applied disk result on stderr after the follow-up outcome: {stderr}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn row21_pack_apply_preserves_stdout_and_exit_when_final_stderr_is_closed() {
+        let (rc, stdout, stderr) = po1_command_output("snapshot-closed-stderr");
+        assert!(stderr.contains("[pack-update] reinject 스킵"), "earlier stderr must still work: {stderr}");
+        assert_eq!(stdout.as_bytes(), ROW21_SNAPSHOT_STDOUT.as_bytes(), "stdout={stdout:?}; stderr={stderr}");
+        assert_eq!(rc, 0, "stderr failure after both applied records changed the exit code: {stderr}");
     }
 
     /// PO1 (a) — RED on b821759c: line 0 of stdout is `[init-pack] 업데이트 전 스냅샷 …` (src/pack.rs 6575, `println!`),
@@ -35830,6 +38127,7 @@ mod tests {
         std::env::set_var(cys::pack::ENV_PACK_DIR, &pack_dir);
         std::env::set_var(cys::pack::ENV_CONFIG_DIR, td.join("cysclaude"));
         std::fs::write(pack_dir.join(".pack-version"), "1.0.0").unwrap();
+        std::fs::write(pack_dir.join("soul.md"), "S\n").unwrap(); // A6682: up to date = the rule file is there too
 
         let (pk, sign) = gen_signer();
         let (_pk_other, sign_other) = gen_signer();
@@ -36486,12 +38784,12 @@ mod tests {
             assert!(e.contains("claude-haiku-5-5") && e.contains("gemini"), "{name}: {e}");
             assert_eq!(got[7].as_deref(), Ok("agy"), "{name}: a worker on gemini is untouched");
         }
-        assert_eq!(eq_form[0].as_deref(), Ok("claude --model=claude-haiku-5-5 --dangerously-skip-permissions"),
-                   "the --model= form is the rule too");
+        // R-24 (OV2): the overseer's model is set by the launch, not read from the table or the lane's cmd - the `--model=` form,
+        //   an empty table, an Opus entry and an adapter cmd with its own --model all end with the one Haiku option first.
+        assert_eq!(eq_form[0].as_deref(), Ok(haiku.as_str()), "the --model= form becomes the one `--model claude-haiku-5-5`");
         for (name, got) in [("an empty _role_args", &empty), ("an Opus entry", &opus), ("an adapter cmd with its own --model", &own_model)] {
             for k in [0, 1] {
-                let e = got[k].as_ref().expect_err(name);
-                assert!(e.contains("claude-haiku-5-5"), "{name}: the refusal names the rule: {e}");
+                assert_eq!(got[k].as_deref(), Ok(haiku.as_str()), "{name}: the overseer starts on Haiku");
             }
             assert_eq!(got[2].as_deref(), Ok(if name.contains("own --model") { "claude --dangerously-skip-permissions --model claude-opus-5-5" } else { base }),
                        "{name}: the worker launch is untouched");
@@ -36927,6 +39225,69 @@ mod tests {
                    "Windows: env is the pane's environment block, not typed");
         assert!(overseer_typed_line_refusal_for(&format!("{ok} --resume a;b"), &[], false).is_some(),
                 "the typed line re-proves the command (a resume suffix joins after launch_cmd_for)");
+    }
+
+    /// R-24 (CEO A4731, ORDER-OV-0156 OV2): a lane whose agents.json claude cmd names a model (dept-6: `claude
+    /// --dangerously-skip-permissions --model claude-opus-5-5`) gets its overseer, on Haiku: the built line carries exactly one
+    /// model option, `--model claude-haiku-5-5`, as claude's first argument - also with `--model=`, with a fallback model and
+    /// with a role table that names Opus. Through launch_cmd_for, as boot_agent_on_surface builds it (this host's shell).
+    #[test]
+    fn ov2_an_overseer_on_a_lane_whose_cmd_names_a_model_starts_on_haiku_first() {
+        let haiku = "claude --model claude-haiku-5-5 --dangerously-skip-permissions";
+        let dept6 = "claude --dangerously-skip-permissions --model claude-opus-5-5";
+        let rows: [(&str, Option<&str>); 6] = [
+            (dept6, None), // the vendor table's Haiku entry, as dept-6's agents.json has no `_role_args`
+            ("claude --dangerously-skip-permissions --model=claude-opus-5-5", None),
+            ("claude --dangerously-skip-permissions --fallback-model claude-opus-5-5", None),
+            ("claude --dangerously-skip-permissions --model claude-opus-5-5 --fallback-model=claude-sonnet-5-5", None),
+            ("claude --dangerously-skip-permissions", Some("--model claude-opus-5-5")), // the role table names Opus
+            (dept6, Some("--model=claude-opus-5-5 --fallback-model claude-opus-5-5")),
+        ];
+        for (cmd, entry) in rows {
+            let mut doc = json!({"claude": {"cmd": cmd}});
+            if let Some(e) = entry {
+                doc["_role_args"] = json!({"overseer": {"claude": e}});
+            }
+            let got = p15_with_agents(&doc, |build| [build("overseer", "claude"), build("overseer-2", "claude"), build("worker", "claude")]);
+            assert_eq!(got[0].as_deref(), Ok(haiku), "overseer on `{cmd}` with the entry {entry:?}");
+            assert_eq!(got[1].as_deref(), Ok(haiku), "overseer-2 on `{cmd}` with the entry {entry:?}");
+            assert_eq!(got[2].as_deref(), Ok(cmd), "the worker's model is not touched: `{cmd}`");
+        }
+    }
+
+    /// R-24 OV2 on both shells: the pin and the unchanged judge (overseer_cmd_refusal_for) together, as launch_cmd_for runs
+    /// them. A line whose program word is claude ends with one Haiku model option first and is accepted; a wrapper and a quoted
+    /// program word are still refused, whatever the pin does to them.
+    #[test]
+    fn ov2_pin_overseer_model_on_both_shells_keeps_every_refusal() {
+        let want = "claude --model claude-haiku-5-5 --dangerously-skip-permissions";
+        for windows in [false, true] {
+            for cmd in [
+                "claude --model claude-haiku-5-5 --dangerously-skip-permissions --model claude-opus-5-5", // dept-6, built
+                "claude --model claude-haiku-5-5 --dangerously-skip-permissions --model=claude-opus-5-5",
+                "claude --model claude-haiku-5-5 --dangerously-skip-permissions --fallback-model claude-opus-5-5",
+                "claude --model claude-opus-5-5 --dangerously-skip-permissions", // the role table names Opus
+                "claude --model=claude-opus-5-5 --fallback-model=claude-opus-5-5 --dangerously-skip-permissions",
+                "claude --dangerously-skip-permissions",
+            ] {
+                let got = pin_overseer_model(cmd, windows);
+                assert_eq!(got, want, "windows={windows} `{cmd}`");
+                assert_eq!(overseer_cmd_refusal_for(&got, windows), None, "windows={windows} `{cmd}` is accepted after the pin");
+            }
+            for cmd in [
+                "sh -c claude --model claude-opus-5-5",
+                "env claude --model claude-opus-5-5",
+                "\"claude\" --model claude-opus-5-5",
+                "'claude' --model claude-opus-5-5",
+                "claude --model claude-opus-5-5 && true",
+            ] {
+                let got = pin_overseer_model(cmd, windows);
+                assert!(overseer_cmd_refusal_for(&got, windows).is_some(), "windows={windows} `{cmd}` must stay refused: `{got}`");
+            }
+        }
+        let win = pin_overseer_model(r"C:\tools\claude.exe --dangerously-skip-permissions --model claude-opus-5-5", true);
+        assert_eq!(win, r"C:\tools\claude.exe --model claude-haiku-5-5 --dangerously-skip-permissions");
+        assert_eq!(overseer_cmd_refusal_for(&win, true), None, "a Windows program path: `{win}`");
     }
 
     #[test]
@@ -37880,6 +40241,11 @@ mod tests {
         assert_eq!(rate[1]["resets_at"].as_f64(), Some(now + 600.0), "reset_time 없으면 now+reset_in_seconds");
         let keys: Vec<&String> = p.as_object().unwrap().keys().collect();
         assert_eq!(keys, vec!["rate", "reporter"], "rate·reporter 외의 키가 실렸다: {p}");
+        // A7135 C: a full conversation id goes with it, and nothing else of the payload
+        let mut named = agy_payload();
+        named["conversation_id"] = json!("a7135e2e-1111-4111-8111-111111111111");
+        let q = agy_statusline_to_report_params(&named, now);
+        assert_eq!(q, json!({"rate": p["rate"], "reporter": "agy", "conversation": named["conversation_id"]}));
         let wire = p.to_string();
         for leak in ["someone", "example.test", "transcript", "brain", "session", "ctx", "Pro"] {
             assert!(!wire.contains(leak), "상태줄 원문 '{leak}' 이 데몬으로 새어 나간다: {wire}");
@@ -37964,7 +40330,7 @@ mod tests {
             Ok(_) => panic!("알 수 없는 인자가 통과했다"),
         };
         assert_eq!(e.exit_code(), 2, "옛 CLI 스큐 rc 가 2 가 아니다 — 훅의 rc 2 한정 폴백 근거가 무너진다");
-        assert_eq!(EXIT_AUTOSTART_REFUSED, 2, "autostart 거절 rc — 훅 폴백과 겹치지만 즉시 끝나는 경로");
+        assert_ne!(EXIT_DAEMON_NOT_RUNNING, 2, "A4578 A5: a dead daemon is 69, never the hook's rc-2 retry of an old CLI");
 
         let sh = include_str!("../../cysjavis-pack/hooks/session-start.sh");
         let code: Vec<&str> = sh.lines().filter(|l| !l.trim_start().starts_with('#')).collect();
@@ -38392,18 +40758,28 @@ mod tests {
     /// 로 싣는다 — 사용자 codex 설정이 `inherit = "core"` 면 그 변수들이 codex 의 명령 셸에 닿지 않아, 개발자 도구 없는
     /// 맥에서 /usr/bin/python3·git(애플 stub)이 설치 창을 띄운다. 값은 좌석 셸이 **자기 변수**를 전개해 채우고, 변수가
     /// 비었거나 없으면 플래그 자체가 없다. Windows 는 손대지 않는다(순수 cmd).
-    const S1_M2_CODEX_VARS: [&str; 5] =
-        ["DEVELOPER_DIR", "CYS_PY", "CYS_PY_ORIGIN", "PYTHONDONTWRITEBYTECODE", "PYTHONUTF8"];
+    /// A4578 S6 (HEAD-RULING-S6-B3-697.md M5): the seat's five names join the list, so a codex tool child keeps its lane.
+    const S1_M2_CODEX_VARS: [&str; 10] = ["DEVELOPER_DIR", "CYS_PY", "CYS_PY_ORIGIN", "PYTHONDONTWRITEBYTECODE", "PYTHONUTF8",
+        "CYS_SOCKET", "CYS_PACK_DIR", "CYS_SURFACE_ID", "CYS_SURFACE_REF", "CYS_ROLE"];
 
     #[test]
     fn codex_launch_line_carries_the_seat_tool_variables() {
         let cmd = "codex --no-daemon --dangerously-bypass-approvals-and-sandbox resume --last";
         let (send, inject) = render_launch(cmd, &[]);
+        // codex S6 r3 m0 (head 707): the Windows line when the slice is empty: each of the five names is read at run time and checked first
+        // (form C). Written out here, not built from the product's helpers. Compared on every system through the same pure function, so
+        // macOS runs it too; on Windows also through render_launch (below).
+        let one = r#" $(if ($env:{N} -match '''''''|\p{Cc}|"') { Write-Host 'cys: {N} is not given to codex: its value holds three apostrophes in a row, a control character or a double quote, which cannot reach codex exactly' } else { '-c'; "shell_environment_policy.set.{N}='''$env:{N}'''" })"#;
+        let want_windows = format!("codex{} --no-daemon --dangerously-bypass-approvals-and-sandbox resume --last",
+            S1_M2_CODEX_VARS[5..].iter().map(|n| one.replace("{N}", n)).collect::<String>());
+        assert_eq!(want_windows.matches("'-c';").count(), 5, "{want_windows}");
+        assert_eq!(windows_codex_seat_names(cmd, &[]), want_windows, "Windows: the five seat names, each checked, right after the program");
         #[cfg(not(windows))]
         {
-            let mut want = String::from("codex");
+            // codex S6 r3 (head 707): each value is checked before the line (one shell loop) and codex reads the checked copy _cys_<N>.
+            let mut want = format!("_cys_c=$(printf '\\001\\002\\003\\004\\005\\006\\007\\010\\013\\014\\015\\016\\017\\020\\021\\022\\023\\024\\025\\026\\027\\030\\031\\032\\033\\034\\035\\036\\037\\177'); _cys_l=$(printf '\\n_'); _cys_l=${{_cys_l%_}}; for _cys_n in {}; do eval \"_cys_v=\\${{$_cys_n-}}\"; case $_cys_v in *\"'''\"*|*[\"$_cys_c\"]*|\"$_cys_l\"*) echo \"cys: $_cys_n is not given to codex: its value holds three apostrophes in a row, a newline at its start or a control character other than tab and newline, which cannot reach codex exactly\"; _cys_v=;; esac; eval \"_cys_$_cys_n=\\$_cys_v\"; done; codex", S1_M2_CODEX_VARS.join(" "));
             for n in S1_M2_CODEX_VARS {
-                want.push_str(&format!(" ${{{n}:+-c}} ${{{n}:+\"shell_environment_policy.set.{n}='''${n}'''\"}}"));
+                want.push_str(&format!(" ${{_cys_{n}:+-c}} ${{_cys_{n}:+\"shell_environment_policy.set.{n}='''$_cys_{n}'''\"}}"));
             }
             want.push_str(" --no-daemon --dangerously-bypass-approvals-and-sandbox resume --last");
             assert_eq!(send, want, "codex 실행 줄: 바이너리 바로 뒤(하위 명령 resume 앞)에 변수마다 두 단어");
@@ -38414,11 +40790,14 @@ mod tests {
             }
             // 경로로 적은 codex 도 같은 규칙.
             let (p, _) = render_launch("/opt/homebrew/bin/codex --no-daemon", &[]);
-            assert!(p.starts_with("/opt/homebrew/bin/codex ${DEVELOPER_DIR:+-c} "), "{p}");
+            assert!(p.contains("; done; /opt/homebrew/bin/codex ${_cys_DEVELOPER_DIR:+-c} "), "{p}");
         }
         #[cfg(windows)]
         {
-            assert_eq!(send, cmd, "Windows 는 순수 cmd 그대로");
+            // codex S6 r1 m0 (F6): Windows forwards the seat's five names too (S6 M5), read at run time when the slice is empty; never a
+            // token or the account folder. codex S6 r3 m0: each one checked first (want_windows above).
+            assert_eq!(send, want_windows, "Windows: the five seat names, right after the program");
+            assert!(!send.contains("TOKEN") && !send.contains("CODEX_HOME") && !send.contains("CLAUDE_CONFIG_DIR"), "{send}");
             assert!(inject.is_empty());
         }
     }
@@ -38634,8 +41013,11 @@ mod tests {
         assert!(agent_env_pairs(&no_env).is_empty());
     }
 
+    /// A4578 A5 P1 (replaces the D06 pin of connect()'s autostart): connect() starts nothing and exits nothing - no
+    /// eligibility check, no launchd delegation, no sibling spawn, no process exit; the one direct start left
+    /// (`cys daemon start` -> spawn_detached_daemon) keeps the (socket, pack) guard. A dead daemon is exit 69.
     #[test]
-    fn d06_connect_checks_eligibility_before_launchd_delegation_source_pin() {
+    fn d06_connect_starts_nothing_and_the_direct_start_keeps_the_pair_guard_source_pin() {
         fn function_body<'a>(src: &'a str, anchor: &str) -> &'a str {
             let start = src.find(anchor).expect("함수 앵커") + anchor.len();
             let rest = &src[start..];
@@ -38649,25 +41031,14 @@ mod tests {
 
         let src = include_str!("cys.rs");
         let connect = function_body(src, "\nfn connect()");
-        let eligibility = connect.find("autostart_eligibility(").expect("자격 검사 누락");
-        let delegation = connect
-            .find("launchd::should_delegate_autostart")
-            .expect("launchd 위임 조건 누락");
-        assert!(eligibility < delegation, "자격 검사가 launchd 위임보다 먼저여야 한다");
-        let condition_start = connect[..delegation].rfind("if ").expect("위임 if 조건");
-        let condition = &connect[condition_start..delegation];
-        assert!(
-            condition.contains("lane == AutostartLane::Base") && condition.contains("&&"),
-            "launchd 위임은 기본 base 소켓에만 허용해야 한다"
-        );
-        assert!(connect.contains("std::process::exit(EXIT_AUTOSTART_REFUSED)"));
+        for word in ["autostart_eligibility(", "should_delegate_autostart", "kickstart", "spawn_detached_daemon", "process::exit"] {
+            assert!(!connect.contains(word), "connect() still holds `{word}`:\n{connect}");
+        }
+        let spawn = function_body(src, "\nfn spawn_detached_daemon(");
+        assert!(spawn.contains("ensure_daemon_lane_pack(&mut cmd)?;"), "the direct start lost the (socket, pack) guard");
         let guard = function_body(src, "\nfn ensure_daemon_lane_pack(");
         assert!(guard.contains("autostart_eligibility("), "sibling spawn 가드 자격 검사 누락");
-    }
-
-    #[test]
-    fn d06_exit_autostart_refused_is_2() {
-        assert_eq!(EXIT_AUTOSTART_REFUSED, 2);
+        assert_eq!(EXIT_DAEMON_NOT_RUNNING, 69);
     }
 
     #[test]
@@ -38762,6 +41133,22 @@ mod tests {
             cys::pack::lane_pack_for_socket(std::path::Path::new("/x/cys-dept-ceo/cys.sock")),
             "cys.rs 별칭과 lib 정본의 판정이 갈렸다(중복 구현 재발)"
         );
+    }
+
+    /// LOGINWORDS 3: a held seat (rc 92) told the user to install Claude. It is counted as before (the team is not whole), and the words are the ones of a hold.
+    #[test]
+    fn a_held_seat_of_a_boot_is_not_told_as_a_broken_install() {
+        for (role, agent) in [("cso", "claude"), ("reviewer-gemini", "gemini")] {
+            let held = boot_launch_failed(role, agent, true, cys::EXIT_HELD_LOGIN_FOLDER);
+            assert_eq!((&held["outcome"], &held["mandatory"], &held["role"]), (&json!("failed"), &json!(true), &json!(role)), "{held}");
+            assert_eq!(boot_summary_buckets(&[held.clone()])["fatal_failed"], json!(1), "the count and the exit code stay: {held}");
+            assert!(held.get("install_hint").is_none(), "a held seat told as a broken install: {held}");
+            let hint = held["hint"].as_str().unwrap_or("");
+            assert!(hint.starts_with("hold - ") && hint.contains(&format!("`cys launch-agent --role {role} --agent {agent}`")), "{held}");
+        }
+        let broken = boot_launch_failed("cso", "claude", true, 1);
+        assert_eq!((&broken["outcome"], &broken["install_hint"]), (&json!("failed"), &json!(install_hint("claude"))), "{broken}");
+        assert!(broken.get("hint").is_none(), "CONTROL: {broken}");
     }
 
     /// ★W4(하드 제약 6-⑧) `cys boot` bare exit **의미 전환** 계약 박제.
@@ -39090,7 +41477,7 @@ mod tests {
     #[test]
     fn a2_explicit_queued_send_does_not_request_absorb() {
         let src = include_str!("cys.rs");
-        let arm = src.split("Command::Send { surface, to, queued, clear_first, stdin, file, text, class, rc, missing } => {")
+        let arm = src.split("Command::Send { surface, to, queued, clear_first, stdin, file, text, class, rc, missing, origin, no_origin } => {")
             .nth(1)
             .expect("Command::Send arm");
         let first = arm
@@ -39206,7 +41593,7 @@ mod tests {
         // 배선 핀: 재시도 표식은 첫 직접 요청 클로저 안에서 `settle_retry` 인자로만 싣는다.
         let src = include_str!("cys.rs");
         let arm = src
-            .split("Command::Send { surface, to, queued, clear_first, stdin, file, text, class, rc, missing } => {")
+            .split("Command::Send { surface, to, queued, clear_first, stdin, file, text, class, rc, missing, origin, no_origin } => {")
             .nth(1)
             .expect("Command::Send arm");
         let first = arm
@@ -39223,7 +41610,7 @@ mod tests {
     fn s21_send_settle_wired_on_first_direct_request_only() {
         let src = include_str!("cys.rs");
         let arm = src
-            .split("Command::Send { surface, to, queued, clear_first, stdin, file, text, class, rc, missing } => {")
+            .split("Command::Send { surface, to, queued, clear_first, stdin, file, text, class, rc, missing, origin, no_origin } => {")
             .nth(1)
             .expect("Command::Send arm");
         let first = arm
@@ -39260,7 +41647,15 @@ mod tests {
         // ★(0.14.56 · PKG1-M1) the body moved to `inject_text_sent`; `inject_text` stays its pure delegation (one choke point).
         let del = prod.split("fn inject_text(sid: u64, text: &str) -> Result<(), String> {").nth(1).expect("inject_text 소실");
         assert_eq!(del[..del.find("\n}\n").expect("함수 끝")].trim(), "inject_text_sent(sid, text).map(|_| ())", "inject_text 는 순수 위임");
-        for f in ["fn inject_text_sent(", "fn inject_text_on("] {
+        // ★(0.15.6 · INT bin reds 2a) a73db2c2 moved the body once more, to `inject_text_receipt(sid, text, cycle_resume)` (the
+        //   cycle's reinject passes `true` to learn a queued outcome); `inject_text_sent` stays its pure delegation with `false`.
+        let sent = prod.split("fn inject_text_sent(sid: u64, text: &str) -> Result<Sent, String> {").nth(1).expect("inject_text_sent 소실");
+        assert_eq!(
+            strip_line_comments(&sent[..sent.find("\n}\n").expect("함수 끝")]).trim(),
+            "inject_text_receipt(sid, text, false)",
+            "inject_text_sent 는 순수 위임"
+        );
+        for f in ["fn inject_text_receipt(", "fn inject_text_on("] {
             let body = prod.split(f).nth(1).unwrap_or_else(|| panic!("{f} 소실"));
             let body = &body[..body.find("\n}\n").expect("함수 끝")];
             assert!(body.contains("cys::paste_fence::wrap(text)"), "{f} 가 lib wrap 을 거치지 않는다");
@@ -39840,7 +42235,8 @@ mod tests {
         // ★(0.14.56 · PKG1-M1 · PKG-2 m3) the fourth site (`directive_presence`) now matches `inject_text_sent` (it needs to know
         //   whether the ping was queued); its Err still becomes `Presence::Undetermined("presence ping not delivered: {e}")`.
         assert_eq!(
-            prod.matches("if let Err(e) = inject_text(").count()
+            // A6065: the start's own typing now matches `inject_text_sent` too (a queued text is not a lost one)
+            prod.matches("if let Err(e) = inject_text(").count() + prod.matches("if let Err(e) = inject_text_sent(sid, &directive)").count()
                 + prod.matches("Err(e) => return Presence::Undetermined(format!(\"presence ping not delivered: {e}\")),").count(),
             4,
             "주입 사유를 남기는 지점 수가 동결값(4)을 벗어났다 — 줄었다면 침묵이 되살아난 것이다"
@@ -41848,6 +44244,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// 0156-PARTHOOKS: the base rows a department's launch has written are no foreign hooks: the doctor, its --fix and the look for what a
+    /// department left behind keep them, byte for byte.
+    #[test]
+    fn parthooks_the_doctor_keeps_the_rows_of_a_launch() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let base = std::env::temp_dir().join(format!("cys-ph-doctor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let _l = cys::pack::EnvGuard::set("CYS_LOCAL_DIR", base.join("local"));
+        let (pack, lane) = (base.join("pack"), base.join("pack-dept-live"));
+        for p in [&pack, &lane] {
+            std::fs::create_dir_all(p.join("hooks")).unwrap();
+            for s in ["session-start.sh", "role-bootstrap.sh", "rules-1.sh", "rules-2.sh", "rules-3.sh", "rules-4.sh", "rules-look.sh"] {
+                std::fs::write(p.join("hooks").join(s), "#!/bin/sh\n").unwrap();
+            }
+        }
+        let ctx = doctor_ctx_at(&base);
+        let settings = std::path::PathBuf::from(&ctx.settings_paths[0]);
+        let shared = base.join("claude").join("settings.json");
+        std::fs::create_dir_all(base.join("claude")).unwrap();
+        for f in [&settings, &shared] {
+            assert_eq!(cys::pack::serve_login_folder_from(f.parent().unwrap(), &pack, &lane).unwrap().len(), 9);
+        }
+        let before = [std::fs::read(&settings).unwrap(), std::fs::read(&shared).unwrap()];
+        for fix in [false, true] {
+            assert_eq!(diag_hook_personal(&ctx, fix).status, DiagStatus::Ok, "the hook look, fix {fix}");
+            let left = diag_dept_hook_residue(&ctx, fix);
+            assert_eq!(left.status, DiagStatus::Ok, "fix {fix}: {}", left.detail);
+        }
+        assert_eq!([std::fs::read(&settings).unwrap(), std::fs::read(&shared).unwrap()], before);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn doctor_pack_state_names_a_legacy_journal() {
         // ★T9 stage 2 (RULINGS GX4): the pack-state row names an older version's journal at the old shared location —
@@ -42383,6 +44811,34 @@ mod tests {
         .unwrap();
         std::fs::write(app.join("Contents/Resources/data.txt"), b"hello\n").unwrap();
         app
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn app_seal_rejects_one_changed_nested_resource() {
+        let root = std::env::temp_dir().join(format!("cys-nested-seal-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let app = make_app_fixture(&root, "Fixture.app");
+        let inner = make_app_fixture(&app.join("Contents/Helpers"), "Inner.app");
+        for path in [&inner, &app] {
+            std::fs::copy("/bin/echo", path.join("Contents/MacOS/fixture")).unwrap();
+            let sign = std::process::Command::new("/usr/bin/codesign")
+                .args(["--force", "--sign", "-"]).arg(path).output().unwrap();
+            assert!(sign.status.success(), "{sign:?}");
+        }
+        let mut ctx = doctor_ctx_at(&root);
+        ctx.app_bundle = Some(app.clone());
+        let spec = cys::app_bundle::VerifySpec {
+            executables: vec!["fixture".into()], resources: vec![], codesign: true,
+        };
+        assert_eq!(diag_app_seal(&ctx).status, DiagStatus::Ok);
+        assert!(cys::app_bundle::verify(&app, &spec).is_empty());
+        std::fs::write(inner.join("Contents/Resources/data.txt"), b"Hello\n").unwrap();
+        let doctor = diag_app_seal(&ctx);
+        let defects = cys::app_bundle::verify(&app, &spec);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(doctor.status, DiagStatus::Fail);
+        assert!(!defects.is_empty());
     }
 
     #[test]
@@ -42938,11 +45394,13 @@ mod tests {
             resolve_resume_suffix("codex", "resume {session_id}", Some("019a-s1"), Some("/nonexistent"), Some("/x"), "resume --last"),
             Some("resume 019a-s1".to_string())
         );
-        // gemini 는 placeholder 없는 `--continue` 를 선언한다(agents.json) — 종전 그대로 부착.
-        assert_eq!(
-            resolve_resume_suffix("gemini", "--continue", None, Some("/nonexistent"), Some("/x"), "--continue"),
-            Some("--continue".to_string())
-        );
+        // A7135 C (CEO A7147): an agy seat takes up its own conversation or none: without an id, or with a line that cannot name one, no word at all.
+        for (arg, id) in [("--continue", None), ("-c", None), ("--conversation {session_id}", None), ("--conversation {session_id}", Some("")), ("--continue", Some("s1")), ("-c", Some("s1")), ("", Some("s1"))] {
+            assert_eq!(resolve_resume_suffix("gemini", arg, id, Some("/nonexistent"), Some("/x"), "--continue"), None, "gemini {arg:?} {id:?}");
+        }
+        for (arg, want) in [("--conversation {session_id}", "--conversation s1"), ("--conversation {session_id} --sandbox", "--conversation s1 --sandbox")] {
+            assert_eq!(resolve_resume_suffix("gemini", arg, Some("s1"), Some("/nonexistent"), Some("/x"), "--continue").as_deref(), Some(want));
+        }
         // ★(리뷰 R1b · codex major · **재핀** — 의도적 기본값 변경 · 정본 §4 F-1 "파일 없음이면 전문 디렉티브 +
         //   [RESTORE]" 의 직접 귀결 · 오너 위임(CONTRACTS 머리말) 아래 마스터 결정 · 커밋 메시지 명기)
         //   종전 핀(bc01f43): placeholder 없는 arg + 세션 id **있음** → `Some("--continue")` (파일 검사 없음).
@@ -43041,7 +45499,7 @@ mod tests {
         let rbody = &src[ri..rend];
         // ★(0.15.3 · U1 row 9) the absence branch now covers claude AND codex (one named flag)
         assert!(
-            rbody.contains("let no_session_is_fresh = agent == \"claude\" || agent == \"codex\";"),
+            rbody.contains("let no_session_is_fresh = agent == \"claude\" || agent == \"codex\" || agent == \"gemini\";"),
             "U1 row 9: codex left the no-session-is-fresh rule - `resume --last` picks another seat's conversation"
         );
         let claude_none = rbody.find("if no_session_is_fresh && session_id.is_none() {").expect("F-1 claude 부재 분기");
@@ -43054,7 +45512,7 @@ mod tests {
             + rbody[claude_none..].find("\n    if agent == \"claude\" {\n").expect("F-1 claude 파일 검사 블록");
         assert!(claude_none < claude_file && claude_file < placeholder,
             "claude 세션 파일 검사가 placeholder 조기 반환 뒤에 있다 — placeholder 없는 어댑터가 파일 검사를 우회한다");
-        assert!(rbody[claude_file..placeholder].contains(".jsonl") && rbody[claude_file..placeholder].contains(".exists()"),
+        assert!(rbody[claude_file..placeholder].contains(".jsonl") && rbody[claude_file..placeholder].contains(".is_file()"),
             "claude 블록이 세션 파일 실재를 보지 않는다");
     }
 
@@ -43138,16 +45596,22 @@ mod tests {
         assert!(send.contains(&format!("CLAUDE_CONFIG_DIR=\"{recorded}\"")), "리터럴 인라인: {send}");
         assert!(!send.contains(template), "템플릿이 남으면 안 됨: {send}");
 
-        // restore=false → 무변경(템플릿 유지, 신규 기동 byte-identical).
+        // A4578 M1-f: a new launch (restore=false) that carries the daemon's recorded value inlines it too;
+        // no value (None) keeps the template byte-identical.
         let mut env2 = vec![("CLAUDE_CONFIG_DIR".to_string(), template.to_string())];
         apply_config_dir_override(&mut env2, false, Some(recorded));
-        assert_eq!(env2[0].1, template, "신규 기동은 템플릿 유지");
+        assert_eq!(env2[0].1, recorded, "a new launch types the recorded folder (M1-f)");
+        let mut env3 = vec![("CLAUDE_CONFIG_DIR".to_string(), template.to_string())];
+        apply_config_dir_override(&mut env3, false, None);
+        assert_eq!(env3[0].1, template, "no recorded value: the template stays");
 
-        // codex 등 CLAUDE_CONFIG_DIR 키 부재 → 무영향(엉뚱한 env 주입 안 함).
+        // A4578 S1-R1 R9: a Claude seat's folder is inserted when the adapter has no key (a codex seat gets none: the
+        //   caller's filter, boot_agent_on_surface).
         let mut env3 = vec![("OTHER".to_string(), "v".to_string())];
         apply_config_dir_override(&mut env3, true, Some(recorded));
-        assert_eq!(env3.len(), 1, "새 키 추가 금지");
+        assert_eq!(env3.len(), 2, "the folder key is inserted");
         assert_eq!(env3[0], ("OTHER".to_string(), "v".to_string()));
+        assert_eq!(env3[1], ("CLAUDE_CONFIG_DIR".to_string(), recorded.to_string()));
     }
 
     // ── WP-6 R-SIG-1 전개기 하드닝(③-2) ───────────────────────────────────────────
@@ -43725,14 +46189,14 @@ mod tests {
     fn drain_flag_parsing_defaults_to_plain() {
         use clap::Parser;
         match Cli::parse_from(["cys", "drain"]).command {
-            Command::Drain { verify, timeout } => {
+            Command::Drain { verify, timeout, .. } => {
                 assert!(!verify, "무인자 drain은 plain(verify=false)이어야 함 — 회귀");
                 assert_eq!(timeout, 20);
             }
             _ => panic!("drain이 Drain으로 파싱되지 않음"),
         }
         match Cli::parse_from(["cys", "drain", "--verify", "--timeout", "7"]).command {
-            Command::Drain { verify, timeout } => {
+            Command::Drain { verify, timeout, .. } => {
                 assert!(verify);
                 assert_eq!(timeout, 7);
             }
@@ -44417,17 +46881,67 @@ mod tests {
         assert_eq!(baseline[0].1, None, "비존재 파일의 baseline은 None이어야 한다");
 
         let start_time = std::time::SystemTime::now();
-        assert!(!cycle_save_verified(&baseline, start_time), "저장 전에 통과하면 게이트가 아니다");
+        assert!(!cycle_save_verified(&baseline, start_time, sha256_file), "저장 전에 통과하면 게이트가 아니다");
 
         // mtime 해상도(초 단위 파일시스템) 때문에 생성 시각이 start_time과 같아질 수 있다 —
         // 실제 cycle에는 지시 주입·에이전트 응답 시간이 끼어 있어 발생하지 않는 조건이다.
         std::thread::sleep(std::time::Duration::from_millis(1100));
         std::fs::write(&missing, "# 저장\n").unwrap();
         assert!(
-            cycle_save_verified(&baseline, start_time),
+            cycle_save_verified(&baseline, start_time, sha256_file),
             "새로 생성된 게이트 파일이 '갱신'으로 인정되지 않는다 — C2 전제가 깨졌다"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wakes_w6_the_cycle_request_says_whether_the_card_is_fresh() {
+        let td = std::env::temp_dir().join(format!("cys-wakes-w6-{}", std::process::id()));
+        let round = td.join("_round");
+        std::fs::create_dir_all(&round).unwrap();
+        let card = round.join("WORKER_TODO.md");
+        let at = |s: u64| std::time::UNIX_EPOCH + std::time::Duration::from_secs(s);
+        let tool = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("cysjavis-pack/bin/javis_restore_card.py");
+        let body: String = ["1 WHOLE QUESTION", "2 WORK AS A WHOLE", "3 ORDERS AND OPEN ITEMS", "4 NEXT ACTION", "5 WAITING",
+            "6 DECISIONS AND RULED OUT", "7 MUST REMEMBER", "8 PROHIBITIONS", "9 MORE"]
+            .iter()
+            .map(|h| format!("### {h}\nWAIT {}\n", card.display()))
+            .collect();
+        // The real case of dept-13, 12-20: the card stamped 18:11:14Z (1797790274) in a file written at 19:00:17Z.
+        std::fs::write(&card, format!("<!-- restore-card v1 begin saved=2026-12-20T18:11:14Z -->\n{body}<!-- restore-card v1 end -->\n")).unwrap();
+        let path = card.to_string_lossy().into_owned();
+        let old = cycle_card_answer(&tool, Some(&path), at(1_797_793_200));
+        assert!(old.starts_with("NOT FRESH | CHECK: WARN"), "{old}");
+        assert!(old.contains("card stamp 2026-12-20T18:11:14Z is older than the cycle start"), "{old}");
+        let fresh = cycle_card_answer(&tool, Some(&path), at(1_797_790_274));
+        assert!(fresh.starts_with("FRESH | CHECK:"), "{fresh}");
+        assert!(!fresh.contains("never blocks"), "a remark to the saving seat reached the verifying seat: {fresh}");
+        std::fs::write(&card, "- [ ] no card here\n").unwrap();
+        let none = cycle_card_answer(&tool, Some(&path), at(5));
+        assert!(none.starts_with("NOT FRESH |"), "{none}");
+        assert!(cycle_card_answer(&tool, None, at(5)).starts_with("not measured"));
+        assert!(cycle_card_answer(&td.join("no-tool.py"), Some(&path), at(5)).starts_with("not measured"));
+        let text = cycle_verify_request("worker", 7, "req-1", &old);
+        assert!(!text.contains('\n'), "the request stays one line: {text}");
+        for want in ["[CYCLE-VERIFY] role 'worker'(surface:7)", "cys feed reply req-1 allow", "cys feed reply req-1 deny", old.as_str(), "카드를 직접 열어"] {
+            assert!(text.contains(want), "{want:?} is missing: {text}");
+        }
+        std::fs::remove_dir_all(&td).unwrap();
+    }
+
+    #[test]
+    fn wakes_w6_the_card_is_the_one_of_the_cycled_seat() {
+        let f = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let pack = std::path::Path::new("/p/round");
+        let files = f(&["/w/_round/SESSION_STATE.md", "/w/_round/WORKER_2_TODO.md", "/p/round/MASTER_TODO.md", "/p/round/SESSION_STATE.md"]);
+        assert_eq!(cycle_card_file("master", &files, pack), Some("/p/round/SESSION_STATE.md"));
+        assert_eq!(cycle_card_file("worker-2", &files, pack), Some("/w/_round/WORKER_2_TODO.md"));
+        assert_eq!(cycle_card_file("worker", &files, pack), None);
+        let src = strip_line_comments(include_str!("cys.rs"));
+        let prod = &src[..src.find("\n#[cfg(test)]\nmod tests {").expect("the tests module")];
+        let body = refl_fn_body(prod, "run_cycle_agent");
+        let (save, card, ask) = (body.find("cycle_save_verified(").unwrap(), body.find("cycle_card_answer(").unwrap(), body.find("cycle_verify_request(").unwrap());
+        assert!(save < card && card < ask, "the card is looked at after the save and before the request");
     }
 
     /// ★A′ 회귀 핀: [CYCLE] 지시문은 감시 목록(files)의 실경로를 **그대로 전부** 열거해야
@@ -45679,13 +48193,19 @@ mod tests {
     fn j3_label_wiring_source_pin() {
         let src = include_str!("cys.rs");
         let arm = src
-            .split("Command::Send { surface, to, queued, clear_first, stdin, file, text, class, rc, missing } => {")
+            .split("Command::Send { surface, to, queued, clear_first, stdin, file, text, class, rc, missing, origin, no_origin } => {")
             .nth(1)
             .expect("Command::Send arm");
         let arm = arm.split("Command::SendKey").next().unwrap();
         assert!(arm.contains("let from = send_from_param("), "Send 의 from 이 라벨 판정을 거치지 않는다");
         assert_eq!(arm.matches("\"from\": from,").count(), 2, "직접 요청과 큐 전환 폴백이 같은 from 값을 쓰지 않는다");
-        let it = item_body(src, "\nfn inject_text_sent(sid: u64");
+        // ★(0.15.6 · INT bin reds 2a) a73db2c2 moved the body of `inject_text_sent` into `inject_text_receipt` (the former is now
+        //   its pure delegation, pinned by `c_inject_text_paths_use_lib_paste_fence_wrap`): the label wrapper lives in the receipt.
+        assert!(
+            !item_body(src, "\nfn inject_text_sent(sid: u64").contains("inject_params_with_sender("),
+            "inject_text_sent 위임에 라벨 래퍼가 생겼다"
+        );
+        let it = item_body(src, "\nfn inject_text_receipt(sid: u64");
         assert_eq!(it.matches("inject_params_with_sender(").count(), 1, "inject_text 의 라벨 래퍼는 직접 붙여넣기 요청 한 곳");
         assert!(it.contains("\"inject\","), "inject_text 의 kind 는 inject");
         assert!(it.contains("\"from\": \"inject(typing_guard fallback)\""), "타이핑 가드 폴백 라벨은 무변경");
@@ -46798,6 +49318,9 @@ mod tests {
         let unlisted = cys::pack::UpdateSources::none().with_listed(|_| false);
         assert_eq!(run_pack_rollback_with(Some(urel.clone()), true, true, false, &unlisted), 0);
         assert_eq!(std::fs::read_to_string(td.join(&urel)).unwrap(), "TAMPERED\n");
+        // 0156-REVERT: what stood there is beside it now. Out of the way with it, or (c) is refused for that copy (EF1) and not for the index.
+        assert_eq!(std::fs::read_to_string(td.join(format!("{urel}.user"))).unwrap(), "AFTER\n");
+        std::fs::rename(td.join(format!("{urel}.user")), td.join(format!("{urel}.user.kept-aside"))).unwrap();
         // (c) 색인이 `released: true` 라고 해도(색인 변조) 쓰려는 바이트가 출시본이 아니면 거부.
         std::fs::write(&stored, "SNAPSHOTTED\n").unwrap();
         let meta_p = snap.path.join(cys::pack::UPDATE_SNAPSHOT_META);
@@ -47966,7 +50489,8 @@ mod tests {
     fn t2g_new_sentences_are_pinned_word_for_word() {
         let rel = "hooks/guard.sh";
         let route = "수리 흐름(워커가 `cys repair begin --files hooks/guard.sh --trigger …` → 예행·검사 → 주인 승인)";
-        assert_eq!(listed_repair_route(rel), route);
+        assert_eq!(listed_repair_route_on(rel, false), route);
+        let route = listed_repair_route(rel); // A5795: the texts below carry the host's form
         let mut p = ParkedFacts {
             update_ver: "0.15.0".into(),
             prev_ver: "0.14.56".into(),
@@ -47983,7 +50507,8 @@ mod tests {
             "다시 입히는 길은 수리 흐름입니다: {routes} — 워커가 그 사본으로 새 수리를 열어 예행·검사를 거치고 주인 최종 승인 뒤에 \
              다시 입힙니다."
         );
-        assert_eq!(parked_reapply_way(rel), reapply);
+        assert_eq!(parked_reapply_way_on(rel, false), reapply);
+        let reapply = parked_reapply_way(rel);
         // ★RULINGS CR1: vendor-first 파일의 되돌리기는 언제나 거부 — 그 문장(사본이 무엇이든 같은 문장).
         let head = "⛔ 되돌리지 않음: 'hooks/guard.sh' 은 기동 필수·보호 목록 파일이고, 업데이트(0.15.0)가 이 파일의 출시본을 먼저 살리면서 \
                     그때 디스크에 있던 사본(내 수정본)을 hooks/guard.sh.user 에 보관했습니다. 그 사본이 다시 입혀지기 전에는 되돌리기가 \
@@ -48002,7 +50527,7 @@ mod tests {
             format!("{head}지금의 바이트로{mixed}업데이트가 보관한 내 수정본(hooks/guard.sh.user)은 지금 없습니다. {reapply}")
         );
         assert_eq!(
-            rollback_link_refusal("agents.json", src, "/home/me/dotfiles/agents.json"),
+            rollback_link_refusal_on("agents.json", src, "/home/me/dotfiles/agents.json", false),
             "⛔ 되돌리지 않음: 'agents.json' 은 기동 필수·보호 목록 파일이고, 업데이트 전 스냅샷(팩 0.14.56)에 있는 이 파일의 사본은 \
              링크(→ /home/me/dotfiles/agents.json)라 출시본 바이트가 아닙니다. 이 목록의 파일은 출시본 바이트로만 되돌리고 링크로 \
              되돌리지 않습니다 — 아무것도 쓰지 않았습니다. 이 파일은 지금 그대로 남습니다. 이 파일을 바꾸는 길은 수리 흐름입니다: \
@@ -48015,14 +50540,14 @@ mod tests {
         );
         let done = "✅ hooks/guard.sh 복원(업데이트 전 스냅샷(팩 0.14.56)의 출시본 바이트 · 기동 필수·보호 목록 파일).";
         assert_eq!(
-            rollback_guarded_restored(rel, src, true),
+            rollback_guarded_restored_on(rel, src, true, false),
             format!(
                 "{done} 이 바이너리의 내장본으로 돌아가는 길은 cys pack-heal hooks/guard.sh 이고, 그 밖의 변경은 수리 흐름입니다: \
                  워커가 `cys repair begin --files hooks/guard.sh --trigger …` → 예행·검사 → 주인 승인."
             )
         );
         assert_eq!(
-            rollback_guarded_restored(rel, src, false),
+            rollback_guarded_restored_on(rel, src, false, false),
             format!("{done} 이 파일을 바꾸는 길은 수리 흐름입니다: 워커가 `cys repair begin --files hooks/guard.sh --trigger …` → 예행·검사 → 주인 승인.")
         );
         // ★T2i(RULINGS EF1 · FP4): 표시는 경우대로 — 사본이 '있다'는 디스크에서 본 때만, 기록의 종류를 이름 댄다.
@@ -48047,7 +50572,8 @@ mod tests {
         // FP4 (iii): 기록 없는 사본을 다시 입히는 길은 `cys repair begin` 하나 — `reapply` 를 이름 대지 않는다.
         let route1 = "워커가 `cys repair begin --files hooks/guard.sh --trigger update` 로 그 사본으로 새 수리를 열어 예행·검사를 거치고 주인 \
                       최종 승인 뒤에 다시 입힙니다";
-        assert_eq!(unrecorded_copy_route(rel), route1);
+        assert_eq!(unrecorded_copy_route_on(rel, false), route1);
+        let route1 = unrecorded_copy_route(rel);
         assert_eq!(
             rollback_unrecorded_copy_refusal(rel, "0.14.56", true, None),
             format!(
@@ -48143,7 +50669,7 @@ mod tests {
         assert!(!only_none.contains("cys repair reapply"), "FP4 (iii): {only_none}");
         // ── RULINGS CN2: 보관된 사본으로 보내는 그 밖의 문장 — 두 길과 그 조건 ──
         assert_eq!(
-            cys::pack::listed_file_refusal(rel, "cys pack-adopt"),
+            cys::pack::listed_file_refusal_on(rel, "cys pack-adopt", false),
             format!(
                 "⛔ 거부: 'hooks/guard.sh' 은 기동 필수·보호 목록에 있는 파일입니다 — `cys pack-adopt` 는 이 파일에 출시본이 아닌 바이트를 \
                  넣지 않습니다(아무것도 쓰지 않았습니다). 이 파일을 바꾸는 길은 수리 흐름뿐입니다: 워커가 `cys repair begin --files \
@@ -48151,7 +50677,7 @@ mod tests {
             )
         );
         assert_eq!(
-            vendor_first_merge_refusal(rel),
+            vendor_first_merge_refusal_on(rel, false),
             format!(
                 "'hooks/guard.sh' 은 기동 필수 파일의 vendor 우선 보관(vendor-first) — 보관된 내 사본(hooks/guard.sh.user)을 다시 입히는 \
                  길은 워커의 승인 절차뿐입니다: {routes}. --keep-mine·--to-local·병합·복권은 승인 없이 기동 필수 파일을 바꾸므로 \
@@ -48163,8 +50689,9 @@ mod tests {
             plan.vendor_first.push("hooks/x.sh".into());
             pack_plan_sections(&plan).into_iter().find(|(_, r, _)| r.iter().any(|x| x == "hooks/x.sh")).map(|(_, _, n)| n).unwrap()
         };
+        assert_eq!(plan_vf, vendor_first_plan_note(cfg!(windows)));
         assert_eq!(
-            plan_vf,
+            vendor_first_plan_note(false),
             "vendor 본을 먼저 살리고 내 수정본은 <파일>.user(이전 세대 보존) → 다시 입히기는 승인 절차: 수리로 고친 파일이면 \
              `cys repair reapply <수리번호>`, 직접 고친 파일이면 `cys repair begin --files <파일> --trigger update`"
         );
@@ -48185,7 +50712,7 @@ mod tests {
         );
         assert_eq!(
             line("agents.json", merged_e.clone(), true),
-            "  🧬 agents.json — vendor 0.15.0 위 자동 병합 완료(원본 캡처 보존)\n     → 기동 필수·보호 목록 파일 — 병합본을 바꾸는 길은 수리 흐름(워커가 `cys repair begin --files agents.json --trigger …` → 예행·검사 → 주인 승인)"
+            format!("  🧬 agents.json — vendor 0.15.0 위 자동 병합 완료(원본 캡처 보존)\n     → 기동 필수·보호 목록 파일 — 병합본을 바꾸는 길은 {}", listed_repair_route("agents.json"))
         );
         let rm_e = serde_json::json!({"kind": "conflicted", "reason": "revert-merge", "state": "at-rest"});
         assert_eq!(
@@ -48209,8 +50736,9 @@ mod tests {
             format!("  ⏸ hooks/guard.sh — 내 수정본이 살아 있음(업데이트가 덮지 않음 · 사유 protection) · vendor 0.15.0 신버전은 hooks/guard.sh.new 에 보관\n     → cys pack-merge --file hooks/guard.sh [--take-new|--keep-mine] · 기동 필수·보호 목록 파일 — 합친 사본을 쓰는 길은 {route}")
         );
         let vf_e = serde_json::json!({"kind": "vendor-first", "side": "hooks/guard.sh.user", "version": "0.15.0"});
+        assert_eq!(line(rel, vf_e, true), vendor_first_status_line(rel, "0.15.0", "hooks/guard.sh.user", cfg!(windows)));
         assert_eq!(
-            line(rel, vf_e, true),
+            vendor_first_status_line(rel, "0.15.0", "hooks/guard.sh.user", false),
             format!("  🔁 hooks/guard.sh — 기동 필수 파일: vendor 0.15.0 본을 먼저 살림 · 내 수정본은 hooks/guard.sh.user 에 보관(이전 세대는 hooks/guard.sh.user.prev-*)\n     → 다시 입히기(워커 · 주인 승인): {routes} · vendor 본 유지 확정: cys pack-merge --file hooks/guard.sh --take-new(보관본은 지우지 않음)")
         );
         assert_eq!(
@@ -48297,6 +50825,62 @@ mod tests {
         ]);
         for t in reapply_texts.iter().filter(|t| t.contains("cys repair reapply")) {
             assert!(t.contains("수리로 고친 파일이면 `cys repair reapply <수리번호>`") && t.contains("--trigger update`"), "{t}");
+        }
+    }
+
+    /// A5795 (B10, B11): what a Windows user reads from the pack verbs about a listed file. The Mac words are pinned in
+    /// `t2g_new_sentences_are_pinned_word_for_word` and below.
+    #[test]
+    fn a5795_b10_b11_pack_verb_texts_windows() {
+        let (rel, src) = ("hooks/guard.sh", "업데이트 전 스냅샷(팩 0.14.56)");
+        // (site, text, names the file in its way back)
+        let sites: Vec<(&str, String, bool)> = vec![
+            ("vendor_first_status_line", vendor_first_status_line(rel, "0.15.0", "hooks/guard.sh.user", true), true),
+            ("listed_repair_route", listed_repair_route_on(rel, true), true),
+            ("parked_reapply_way", parked_reapply_way_on(rel, true), true),
+            ("unrecorded_copy_route", unrecorded_copy_route_on(rel, true), true),
+            ("rollback_link_refusal", rollback_link_refusal_on(rel, src, "/x/guard.sh", true), true),
+            ("rollback_guarded_restored", rollback_guarded_restored_on(rel, src, true, true), true),
+            ("vendor_first_merge_refusal", vendor_first_merge_refusal_on(rel, true), true),
+            ("boot_critical_adopt_line", boot_critical_adopt_line(rel, true), true),
+            ("vendor_first_plan_note", vendor_first_plan_note(true).to_string(), false),
+            ("adopt_list_footer", adopt_list_footer(true).to_string(), false),
+        ];
+        for (site, t, named) in &sites {
+            for f in ["일반 수리는 그대로 됩니다", "준비하고 검토까지 할 수 있지만", "최종 승인은 아직 윈도우에서 받을 수 없습니다", "잃는 것은 없습니다", "cys pack-heal"] {
+                assert!(t.contains(f), "a5795 {site}: missing {f} - text: {t}");
+            }
+            for promise in ["주인 승인", "주인 최종 승인", "승인 절차", "P12", "M10", "1차 출시"] {
+                assert!(!t.contains(promise), "a5795 {site}: still says {promise} - text: {t}");
+            }
+            assert!(!named || t.contains("cys pack-heal hooks/guard.sh"), "a5795 {site}: the way back does not name the file - text: {t}");
+            // the rules of RULINGS CL2 / CN2 hold for the Windows words too
+            for refused in ["pack-adopt", "--revert-merge", "--ai", "--force-vendor"] {
+                assert!(!t.contains(refused), "{refused} in: {t}");
+            }
+            if t.contains("cys repair reapply") {
+                assert!(t.contains("수리로 고친 파일이면 `cys repair reapply <수리번호>`") && t.contains("--trigger update`"), "{t}");
+            }
+        }
+        // agents.json is listed and user-owned: `pack-heal` refuses it
+        for t in [listed_repair_route_on("agents.json", true), rollback_guarded_restored_on("agents.json", src, false, true)] {
+            assert!(!t.contains("cys pack-heal agents.json") && t.contains("cys pack-merge --file agents.json --take-new"), "a5795 user-owned: {t}");
+        }
+    }
+
+    #[test]
+    fn a5795_b11_pack_adopt_lines_mac_bytes() {
+        assert_eq!(
+            boot_critical_adopt_line("hooks/guard.sh", false),
+            "기동 필수 — 승인 절차로만(워커가 이 사본을 후보로 `cys repair begin --files hooks/guard.sh --trigger …` · 이 동사는 거부)"
+        );
+        assert_eq!(
+            adopt_list_footer(false),
+            "※ 진짜 수정만 다시 입힌다 — 워커가 하나씩 평가(기동 필수는 승인 절차 · 판독 불가는 UTF-8 로 바꿔 수리 흐름으로)"
+        );
+        let src = include_str!("cys.rs");
+        for call in ["adopt_list_footer(cys::repair::platform::on_windows())", "boot_critical_adopt_line(rel, cys::repair::platform::on_windows())"] {
+            assert_eq!(src.matches(call).count(), 2, "{call}: the product prints the host's form (once there, once in this test)");
         }
     }
 
@@ -48825,6 +51409,337 @@ mod tests {
         let e2 = pend2.get(&rel).and_then(|v| v.as_object()).unwrap();
         assert_eq!(e2.get("kind").and_then(|v| v.as_str()), Some("conflicted"), "LINEAGE kind 불변");
         assert_eq!(e2.get("state").and_then(|v| v.as_str()), Some("at-rest"), "at-rest 전이");
+        let _ = std::fs::remove_dir_all(td.parent().unwrap());
+    }
+
+    /// 0156-REVERT: every file beside `target` that carries its name (`.user`, `.user.prev-*`, `.new` ...), with its bytes.
+    fn rv0156_beside(target: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+        let name = format!("{}.", target.file_name().unwrap().to_string_lossy());
+        std::fs::read_dir(target.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+            .filter(|(n, _)| n.starts_with(&name))
+            .map(|(n, p)| (n, std::fs::read(p).unwrap()))
+            .collect()
+    }
+
+    /// 0156-REVERT (D5H-20261101-A): `run` meets a live file that can not be read (another code page; on unix also no right to
+    /// read). Returns all that went wrong: the user's bytes, the copies beside it, the record, the exit.
+    fn rv0156_not_left_alone(td: &std::path::Path, rel: &str, entry: &serde_json::Value, run: &dyn Fn() -> i32) -> Vec<String> {
+        let target = td.join(rel);
+        let mut bad = Vec::new();
+        for (how, mine) in [("not UTF-8", &b"MY OWN WORK \xff\xfe\n"[..]), ("no right to read", &b"MY OWN WORK\n"[..])] {
+            if how == "no right to read" && !cfg!(unix) {
+                continue;
+            }
+            std::fs::write(&target, mine).unwrap();
+            t4_write_ledger(td, rel, entry.clone());
+            let beside = rv0156_beside(&target);
+            #[cfg(unix)]
+            let right = |mode: u32| {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode)).unwrap();
+            };
+            #[cfg(unix)]
+            if how == "no right to read" {
+                right(0o000);
+                assert!(std::fs::read(&target).is_err(), "precondition: a user whose rights count (not root)");
+            }
+            let rc = run();
+            #[cfg(unix)]
+            right(0o644);
+            let now = std::fs::read(&target).unwrap();
+            if now != mine {
+                bad.push(format!("{how}: the user's file was written over: {:?}", String::from_utf8_lossy(&now)));
+            }
+            if rv0156_beside(&target) != beside {
+                bad.push(format!("{how}: the copies beside it changed: {:?}", rv0156_beside(&target)));
+            }
+            if cys::pack::load_merge_pending(td).get(rel).cloned().unwrap_or_default() != *entry {
+                bad.push(format!("{how}: the record changed"));
+            }
+            if rc != 1 {
+                bad.push(format!("{how}: exit {rc}, wanted 1"));
+            }
+        }
+        bad
+    }
+
+    /// 0156-REVERT: a pack with a merged file and the text from before the merge. Returns the record of the merge.
+    fn rv0156_merged(td: &std::path::Path, rel: &str) -> serde_json::Value {
+        let cap_rel = format!("pack/100-42/{rel}");
+        let cap = cys::pack::pack_captures_dir(td).join(&cap_rel);
+        std::fs::create_dir_all(cap.parent().unwrap()).unwrap();
+        std::fs::write(&cap, "MY ORIGINAL BEFORE THE MERGE\n").unwrap();
+        std::fs::write(td.join(format!("{rel}.user")), "AN OLDER COPY OF MINE\n").unwrap();
+        serde_json::json!({"kind": "merged", "side": rel, "capture": cap_rel, "version": "x", "ts": 0})
+    }
+
+    /// 0156-REVERT: a rule file of the user in a pack whose last update kept a snapshot of it. Returns its path in the pack.
+    fn rv0156_snapshot_of_a_rule_file(td: &std::path::Path, local: &std::path::Path) -> String {
+        let rel = cys::pack::PACK_ALL
+            .iter()
+            .map(|(r, _)| r.to_string())
+            .find(|r| {
+                cys::pack::is_constitution_file(r)
+                    && !r.ends_with("MASTER_DIRECTIVE.md")
+                    && cys::pack::ownership_name_scoped(r, td) == "user"
+            })
+            .expect("a user-owned rule file in the pack");
+        std::fs::create_dir_all(td.join(&rel).parent().unwrap()).unwrap();
+        std::fs::write(td.join(&rel), "THE RULES BEFORE THE UPDATE\n").unwrap();
+        cys::pack::create_update_snapshot(
+            td, &local.join("update-snapshots"), "base", "0.15.5", &std::collections::BTreeMap::new(), &[rel.clone()],
+            cys::pack::PackScope::Base, &|_: &str| Vec::<String>::new(),
+            (cys::pack::UPDATE_SNAPSHOT_FILE_CAP, cys::pack::UPDATE_SNAPSHOT_TOTAL_CAP),
+        )
+        .unwrap();
+        rel
+    }
+
+    #[test]
+    fn rv0156_revert_leaves_a_file_that_it_can_not_read() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (td, rel, _embed, _env) = t4_system_fixture("rvread");
+        let entry = rv0156_merged(&td, &rel);
+        let (yes, none) = (MergeFlags { yes: true, ..MergeFlags::default() }, cys::pack::UpdateSources::none());
+        let bad = rv0156_not_left_alone(&td, &rel, &entry, &|| run_pack_merge_with(None, yes, Some(rel.clone()), &none));
+        assert!(bad.is_empty(), "{bad:#?}");
+        let _ = std::fs::remove_dir_all(td.parent().unwrap());
+    }
+
+    /// A backup is the bytes that stood there: where no file stands, the text from before the merge comes back and no empty copy
+    /// takes the place of the older one.
+    #[test]
+    fn rv0156_revert_makes_no_copy_where_nothing_stood() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (td, rel, _embed, _env) = t4_system_fixture("rvnone");
+        let entry = rv0156_merged(&td, &rel);
+        t4_write_ledger(&td, &rel, entry);
+        let target = td.join(&rel);
+        let beside = rv0156_beside(&target);
+        let (yes, none) = (MergeFlags { yes: true, ..MergeFlags::default() }, cys::pack::UpdateSources::none());
+        assert_eq!(run_pack_merge_with(None, yes, Some(rel.clone()), &none), 0);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "MY ORIGINAL BEFORE THE MERGE\n");
+        assert_eq!(rv0156_beside(&target), beside, "the older copy stays under its name, no empty one beside it");
+        let _ = std::fs::remove_dir_all(td.parent().unwrap());
+    }
+
+    #[test]
+    fn rv0156_merge_leaves_a_file_that_it_can_not_read() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (td, rel, _embed, _env) = t4_system_fixture("rvmerge");
+        // the shipped text of the last update = the common base: with an "empty" user side the merge comes out clean
+        t4_pristine_set(&td, &rel, "THE NEW RELEASE\n");
+        std::fs::write(td.join(format!("{rel}.new")), "THE NEW RELEASE\n").unwrap();
+        let entry = serde_json::json!({"kind": "user-kept", "side": format!("{rel}.new"), "version": "x", "ts": 0});
+        let none = cys::pack::UpdateSources::none();
+        let mut bad = Vec::new();
+        for (name, take_new) in [("--take-new", true), ("the merge", false)] {
+            // the first command may have taken the `.new` with it: every command gets its own
+            std::fs::write(td.join(format!("{rel}.new")), "THE NEW RELEASE\n").unwrap();
+            let flags = MergeFlags { yes: true, take_new, ..MergeFlags::default() };
+            let run = || run_pack_merge_with(Some(rel.clone()), flags, None, &none);
+            bad.extend(rv0156_not_left_alone(&td, &rel, &entry, &run).into_iter().map(|b| format!("{name}, {b}")));
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+        let _ = std::fs::remove_dir_all(td.parent().unwrap());
+    }
+
+    #[test]
+    fn rv0156_rollback_leaves_a_rule_file_that_it_can_not_read() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (td, _rel, _embed, _env) = t4_system_fixture("rvroll");
+        let local = td.parent().unwrap().join("local");
+        let _l = cys::pack::EnvGuard::set("CYS_LOCAL_DIR", &local);
+        let rel = rv0156_snapshot_of_a_rule_file(&td, &local);
+        let none = cys::pack::UpdateSources::none();
+        let mut bad = Vec::new();
+        for force in [false, true] {
+            let run = || run_pack_rollback_with(Some(rel.clone()), true, false, force, &none);
+            let found = rv0156_not_left_alone(&td, &rel, &serde_json::Value::Null, &run);
+            bad.extend(found.into_iter().map(|b| format!("--force-unsafe-core {force}, {b}")));
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+        let _ = std::fs::remove_dir_all(td.parent().unwrap());
+    }
+
+    /// He hears which file was left and why; a file that is not there is no refusal. (The function is new: never seen red.)
+    #[test]
+    fn rv0156_the_refusal_names_the_file() {
+        let dir = std::env::temp_dir().join(format!("cys-rv-say-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("mine.md");
+        std::fs::write(&file, b"MY OWN WORK \xff\n").unwrap();
+        let why = live_text(&file, "directives/mine.md").unwrap_err();
+        assert!(why.contains("'directives/mine.md'") && why.contains("UTF-8") && why.contains("그대로 두었습니다"), "{why}");
+        std::fs::write(&file, "").unwrap();
+        assert_eq!(live_text(&file, "x"), Ok(Some(String::new())), "a file that IS empty is one");
+        assert_eq!(live_text(&dir.join("not-there.md"), "x"), Ok(None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Guard, green before and after: what must go on working. `--keep-mine` never writes the live file, so it stays the way out
+    /// for one that can not be read; and where no file stands, the merge and the rollback put theirs there.
+    #[test]
+    fn rv0156_ctl_keep_mine_and_a_missing_file_work_as_before() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (td, rel, _embed, _env) = t4_system_fixture("rvctl");
+        let local = td.parent().unwrap().join("local");
+        let _l = cys::pack::EnvGuard::set("CYS_LOCAL_DIR", &local);
+        let none = cys::pack::UpdateSources::none();
+        let (target, side) = (td.join(&rel), td.join(format!("{rel}.new")));
+        let entry = serde_json::json!({"kind": "user-kept", "side": format!("{rel}.new"), "version": "x", "ts": 0});
+        let mine = &b"MY OWN WORK \xff\xfe\n"[..];
+        std::fs::write(&target, mine).unwrap();
+        std::fs::write(&side, "THE NEW RELEASE\n").unwrap();
+        t4_write_ledger(&td, &rel, entry.clone());
+        let keep = MergeFlags { yes: true, keep_mine: true, ..MergeFlags::default() };
+        assert_eq!(run_pack_merge_with(Some(rel.clone()), keep, None, &none), 0, "--keep-mine");
+        assert_eq!(std::fs::read(&target).unwrap(), mine);
+        assert!(cys::pack::load_merge_pending(&td).get(&rel).is_none(), "the waiting merge is closed");
+        std::fs::remove_file(&target).unwrap();
+        std::fs::write(&side, "THE NEW RELEASE\n").unwrap();
+        t4_write_ledger(&td, &rel, entry);
+        let take = MergeFlags { yes: true, take_new: true, ..MergeFlags::default() };
+        assert_eq!(run_pack_merge_with(Some(rel.clone()), take, None, &none), 0, "--take-new, no file there");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "THE NEW RELEASE\n");
+        let rule = rv0156_snapshot_of_a_rule_file(&td, &local);
+        std::fs::remove_file(td.join(&rule)).unwrap();
+        assert_eq!(run_pack_rollback_with(Some(rule.clone()), true, false, false, &none), 0, "rollback, no file there");
+        assert_eq!(std::fs::read_to_string(td.join(&rule)).unwrap(), "THE RULES BEFORE THE UPDATE\n");
+        let _ = std::fs::remove_dir_all(td.parent().unwrap());
+    }
+
+    /// 0156-REVERT, FINDS part 5: `rel` as it stands goes into an update snapshot, as the released text of the version before.
+    fn rv0156_snapshot(td: &std::path::Path, local: &std::path::Path, rel: &str) {
+        let now = String::from_utf8_lossy(&std::fs::read(td.join(rel)).unwrap()).into_owned();
+        let shipped: std::collections::BTreeMap<String, String> = [(rel.to_string(), cys::pack::content_hash_pub(&now))].into();
+        cys::pack::create_update_snapshot(
+            td, &local.join("update-snapshots"), "base", "0.15.5", &shipped, &[rel.to_string()], cys::pack::PackScope::Base,
+            &|_: &str| Vec::<String>::new(), (cys::pack::UPDATE_SNAPSHOT_FILE_CAP, cys::pack::UPDATE_SNAPSHOT_TOTAL_CAP),
+        )
+        .unwrap();
+    }
+
+    /// The case of the head: he wrote a line after the update, rolls back, and his line stands in the copy; an older copy of his
+    /// stays too. For every file and as bytes: a rule file, a file that is none, one in another code page.
+    #[test]
+    fn rv0156_rollback_keeps_what_he_wrote_after_the_update() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let older = &b"AN OLDER COPY OF MINE\n"[..];
+        let mut bad = Vec::new();
+        for (tag, rule_file, his) in [
+            ("rvhis1", true, &b"THE RULES AFTER THE UPDATE\nMY OWN LINE\n"[..]),
+            ("rvhis2", false, &b"THE TEXT AFTER THE UPDATE\nMY OWN LINE\n"[..]),
+            ("rvhis3", false, &b"MY OWN LINE \xff\xfe\n"[..]),
+        ] {
+            let (td, _sys, _embed, _env) = t4_system_fixture(tag);
+            let local = td.parent().unwrap().join("local");
+            let _l = cys::pack::EnvGuard::set("CYS_LOCAL_DIR", &local);
+            let none = cys::pack::UpdateSources::none();
+            let rel = if rule_file {
+                rv0156_snapshot_of_a_rule_file(&td, &local)
+            } else {
+                let rel = t2g_unlisted_system_rel(&td);
+                std::fs::create_dir_all(td.join(&rel).parent().unwrap()).unwrap();
+                std::fs::write(td.join(&rel), "THE TEXT BEFORE THE UPDATE\n").unwrap();
+                rv0156_snapshot(&td, &local, &rel);
+                rel
+            };
+            let target = td.join(&rel);
+            let before_the_update = std::fs::read(&target).unwrap();
+            std::fs::write(&target, his).unwrap();
+            std::fs::write(td.join(format!("{rel}.user")), older).unwrap();
+            assert_eq!(run_pack_rollback_with(Some(rel.clone()), true, false, false, &none), 0, "{tag} {rel}");
+            assert_eq!(std::fs::read(&target).unwrap(), before_the_update, "{tag} {rel}: rolled back");
+            let copies = rv0156_beside(&target);
+            for (what, text) in [("what he wrote after the update", his), ("his older copy", older)] {
+                if !copies.values().any(|c| c == text) {
+                    bad.push(format!("{rel}: {what} is gone, beside it: {:?}", copies.keys()));
+                }
+            }
+            let _ = std::fs::remove_dir_all(td.parent().unwrap());
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    /// The file was his link before the update, a plain file after it. The rollback sets the link again: what he wrote into the
+    /// plain file stands in the copy.
+    #[cfg(unix)]
+    #[test]
+    fn rv0156_rollback_to_a_link_keeps_what_he_wrote() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (td, _sys, _embed, _env) = t4_system_fixture("rvlink");
+        let base = td.parent().unwrap().to_path_buf();
+        let _l = cys::pack::EnvGuard::set("CYS_LOCAL_DIR", base.join("local"));
+        let rel = "directives/CSO_DIRECTIVE.md"; // the user's own, on neither guarded list
+        let target = td.join(rel);
+        let mine = base.join("my-dotfiles.md");
+        std::fs::write(&mine, "MY RULES IN MY OWN FOLDER\n").unwrap();
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&mine, &target).unwrap();
+        rv0156_snapshot(&td, &base.join("local"), rel);
+        std::fs::remove_file(&target).unwrap();
+        std::fs::write(&target, "WRITTEN AFTER THE UPDATE\n").unwrap();
+        let none = cys::pack::UpdateSources::none();
+        assert_eq!(run_pack_rollback_with(Some(rel.to_string()), true, false, false, &none), 0);
+        assert_eq!(std::fs::read_link(&target).unwrap(), mine, "the link is back");
+        let copies: Vec<Vec<u8>> = rv0156_beside(&target).into_values().collect();
+        assert_eq!(copies, vec![b"WRITTEN AFTER THE UPDATE\n".to_vec()]);
+        // the same link stands there already: the same bytes, no second copy
+        assert_eq!(run_pack_rollback_with(Some(rel.to_string()), true, false, false, &none), 0);
+        assert_eq!(rv0156_beside(&target).len(), 1);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// No copy, no rollback: a file without the right to read stays as it is.
+    #[cfg(unix)]
+    #[test]
+    fn rv0156_rollback_without_a_copy_changes_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (td, _sys, _embed, _env) = t4_system_fixture("rvnocopy");
+        let local = td.parent().unwrap().join("local");
+        let _l = cys::pack::EnvGuard::set("CYS_LOCAL_DIR", &local);
+        let rel = t2g_unlisted_system_rel(&td);
+        let target = td.join(&rel);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, "THE TEXT BEFORE THE UPDATE\n").unwrap();
+        rv0156_snapshot(&td, &local, &rel);
+        std::fs::write(&target, "MY OWN LINE\n").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(std::fs::read(&target).is_err(), "precondition: a user whose rights count (not root)");
+        let rc = run_pack_rollback_with(Some(rel.clone()), true, false, false, &cys::pack::UpdateSources::none());
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "MY OWN LINE\n", "written over without a copy");
+        assert_eq!((rc, rv0156_beside(&target).len()), (1, 0));
+        let _ = std::fs::remove_dir_all(td.parent().unwrap());
+    }
+
+    /// Guard, green before and after: no copy where nothing of his stands. The shipped text is in the program itself, and a copy
+    /// beside a guarded file would refuse every later rollback of it (`parked_copy_present`). So twice in a row works.
+    #[test]
+    fn rv0156_ctl_rollback_makes_no_copy_of_the_shipped_text() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (td, _sys, _embed, _env) = t4_system_fixture("rvship");
+        let local = td.parent().unwrap().join("local");
+        let _l = cys::pack::EnvGuard::set("CYS_LOCAL_DIR", &local);
+        let (rel, embed) = t2g_listed_system_row(&td);
+        let target = td.join(&rel);
+        let before = "#!/bin/sh\n# THE RELEASE BEFORE\n";
+        let (r, h) = (rel.clone(), cys::pack::content_hash_pub(before));
+        let src = cys::pack::UpdateSources::none().with_prev_vendor(move |x| if x == r { vec![h.clone()] } else { Vec::new() });
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, before).unwrap();
+        rv0156_snapshot(&td, &local, &rel);
+        for live in [&embed[..], &embed[..], before] {
+            std::fs::write(&target, live).unwrap();
+            assert_eq!(run_pack_rollback_with(Some(rel.clone()), true, false, false, &src), 0, "{rel}");
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), before);
+            assert!(rv0156_beside(&target).is_empty(), "{rel}: nothing of his stood there");
+        }
         let _ = std::fs::remove_dir_all(td.parent().unwrap());
     }
 
@@ -49673,8 +52588,11 @@ mod tests {
     #[test]
     fn c11_boot_lock_coverage_includes_recover_and_in_seat_restore() {
         let src = include_str!("cys.rs");
+        // A4578 S2 (gemini M1 + m0, HEAD 707): a restore waits RESTORE_LOCK_TICKS on both ways (fresh and in-seat) and starts nothing
+        // when the wait runs out; launch-agent keeps acquire_launch_lock().
+        let launch = refl_fn_body(src, "run_launch_agent_opts");
         assert!(
-            refl_fn_body(src, "run_launch_agent_opts").contains("acquire_launch_lock()"),
+            launch.contains("acquire_launch_lock()") && launch.contains("launch_lock_within(RESTORE_LOCK_TICKS)"),
             "launch-agent 경로의 락 참여가 사라졌다"
         );
         assert!(
@@ -49682,13 +52600,11 @@ mod tests {
             "node-recover 가 boot 락 밖이다 — 같은 pane 동시 기동이 가능하다"
         );
         let restore = refl_fn_body(src, "run_restore");
-        assert!(
-            restore.contains("acquire_launch_lock()"),
-            "restore in-seat 가 boot 락 밖이다 — 같은 pane 동시 기동이 가능하다"
-        );
         // in-seat 가드는 fresh 폴백보다 **앞**에서 잡히고, 그 호출부보다 앞에 있어야 한다
         // (같은 프로세스가 다른 fd 로 재획득하면 자기 교착 — 블록 수명으로 drop 된다).
-        let lock_at = restore.find("let _seat_lock = acquire_launch_lock();").expect("in-seat 락 바인딩");
+        let lock_at = restore
+            .find("let Ok(_seat_lock) = launch_lock_within(RESTORE_LOCK_TICKS) else {")
+            .expect("restore in-seat 가 boot 락 밖이다 — 같은 pane 동시 기동이 가능하다");
         let fresh_at = restore.find("run_launch_agent_opts(").expect("fresh 폴백 호출부");
         assert!(lock_at < fresh_at, "in-seat 락이 fresh 폴백 뒤에 있다 — 배선이 뒤집혔다");
     }
@@ -49699,13 +52615,16 @@ mod tests {
     /// ⓑ readiness 예산 캡(20s)을 **둘 다** 잃었다. 두 축을 함께 핀한다.
     #[test]
     fn c5_in_seat_restore_carries_the_config_dir_and_the_budget_cap() {
-        // ⓐ 기록된 config_dir 이 restore=true 에서만 리터럴로 인라인된다.
+        // ⓐ 기록된 config_dir 이 리터럴로 인라인된다 - A4578 M1-f: restore=false 도 같다(one effective folder);
+        // 값이 없으면(None) 템플릿 그대로.
         let mut pairs = vec![
             ("CLAUDE_CONFIG_DIR".to_string(), "${CYS_ACCOUNT_DIR:-/x}".to_string()),
             ("OTHER".to_string(), "keep".to_string()),
         ];
-        apply_config_dir_override(&mut pairs, false, Some("/acct/dept-1"));
-        assert_eq!(pairs[0].1, "${CYS_ACCOUNT_DIR:-/x}", "restore=false 는 종전대로 무변경");
+        apply_config_dir_override(&mut pairs, false, None);
+        assert_eq!(pairs[0].1, "${CYS_ACCOUNT_DIR:-/x}", "no recorded value: the template stays");
+        apply_config_dir_override(&mut pairs, false, Some("/acct/dept-0"));
+        assert_eq!(pairs[0].1, "/acct/dept-0", "M1-f: a new launch inlines the recorded folder too");
         apply_config_dir_override(&mut pairs, true, Some("/acct/dept-1"));
         assert_eq!(pairs[0].1, "/acct/dept-1", "restore=true 인데 리터럴 인라인이 안 됐다");
         assert_eq!(pairs[1].1, "keep", "다른 키를 건드렸다");
@@ -50276,7 +53195,9 @@ mod tests {
             // ★(0.14.41 · U8 P0-M1) 종전 핀은 이중 제출(`if !hooks_inject { inject_text(디렉티브) }` 뒤
             //   `inject_text(resume)`)을 **문자 그대로** 박제했다. 새 의도: 디렉티브 뒤 RESUME 을 채택 경로와
             //   같은 규약(`adoption_payload`)으로 **한 제출**. 훅 좌석은 종전대로 RESUME 하나다.
-            "inject_text(sid, &cycle_reinject_payload(hooks_inject, &resume_text, &mut || compose_directive(&role_name))?)?;",
+            // ★(0.15.6 · INT bin reds 2a) a73db2c2 + e1829346 moved that one submission into the `deliver` closure (it also
+            //   records the floor proof): the payload is still composed from the effective value, and its error still propagates.
+            "let reinject = cycle_reinject_payload(hooks_inject, &resume_text, &mut || compose_directive(&role_name)) .and_then(|body| deliver(&body));",
             "cycle_reinject_held( &e, hooks_inject,",
             "cycle_best_effort_reinject( hooks_inject,",
         ] {
@@ -50288,8 +53209,20 @@ mod tests {
             .split("ClearEffect::Unverified =>").next().expect("Verified 팔 끝");
         let ok_arm = verified.split("Ok(_) => {").nth(1).expect("재주입 직전 유휴 Ok 팔")
             .split("Err(e) => Err(cycle_reinject_held(").next().expect("Ok 팔 끝");
-        assert_eq!(ok_arm.matches("inject_text(sid,").count(), 1,
+        // ★(0.15.6 · INT bin reds 2a) since e1829346 the submission is the `deliver` closure: the Ok arm calls it once and types
+        //   nothing itself, and `deliver` makes exactly one `inject_text_receipt` call whose error it returns.
+        assert_eq!(ok_arm.matches("deliver(").count(), 1,
             "Verified 재주입이 한 제출이 아니다(디렉티브·RESUME 두 제출 = Claude 큐 선두 차단):\n{ok_arm}");
+        for direct in ["inject_text(", "inject_text_sent(", "inject_text_receipt(", "inject_text_on("] {
+            assert!(!ok_arm.contains(direct), "Verified 재주입이 deliver 를 거치지 않고 직접 제출한다({direct}):\n{ok_arm}");
+        }
+        let deliver = compact.split("let mut deliver = |body: &str| -> Result<(), String> {").nth(1).expect("deliver 클로저")
+            .split("match effect {").next().expect("deliver 끝");
+        assert_eq!(deliver.matches("inject_text_receipt(sid, body, true)").count(), 1, "deliver 의 제출은 한 번:\n{deliver}");
+        for other in ["inject_text(", "inject_text_sent(", "inject_text_on("] {
+            assert!(!deliver.contains(other), "deliver 가 두 번째 제출을 한다({other}):\n{deliver}");
+        }
+        assert!(deliver.contains("sent.map(|_| ())"), "deliver 가 제출 실패를 올리지 않는다:\n{deliver}");
         assert!(!compact.contains("inject_text(sid, resume)?;"), "RESUME 단독 두 번째 제출이 되살아났다");
     }
 
@@ -53145,11 +56078,11 @@ mod tests {
             "채택이 전문을 무조건 조립한다 — C6 회귀"
         );
         assert!(adopt.contains("gate_directive_held_from_row"), "채택이 축을 읽지 않는다");
-        assert!(adopt.contains("directive_held,\n    )"), "채택이 축을 재표식으로 이월하지 않는다");
+        assert!(adopt.contains("followup.as_deref(),\n") && adopt.contains("\n        directive_held,\n"), "채택이 축을 재표식으로 이월하지 않는다");
         // ⑤ 생산자 — 부트는 `effective_resume` 을, node-recover 의 주입 보류는 `true` 를 싣는다.
         let boot = refl_fn_body(src, "boot_agent_on_surface");
         assert!(boot.contains("mark_gate_pending(sid, gate, &tail, followup, effective_resume);"));
-        assert!(boot.contains("followup,\n        effective_resume,\n    )"));
+        assert!(boot.contains("followup,\n        effective_resume,\n"));
         // ⑥ 지시 부재 재표식은 축을 주장하지 않는다(무접촉 = 데몬의 보존 경로).
         let rb = refl_fn_body(src, "run_boot");
         assert!(rb.contains("(관측 이력 영속화)\", None, false);"), "관측 영속화가 봉투를 덮는다");
@@ -54267,6 +57200,18 @@ mod tests {
         assert!(u["detail"].is_string(), "{r}");
     }
 
+    /// A4578 S7 E: with `--here` the save check asks the department on this command's socket, under its own name, and no other one.
+    #[test]
+    fn a4578_s7_e_the_save_check_of_one_department_asks_that_one_only() {
+        let row = |s: &str, n: &str, d: &str| (std::path::PathBuf::from(s), n.to_string(), d.to_string());
+        let names = |own: &str, l: Vec<(std::path::PathBuf, String, String)>| only_this_socket(l, std::path::Path::new(own)).into_iter().map(|r| r.1).collect::<Vec<_>>();
+        // as drain_verify_targets builds it with CYS_SOCKET = the department: the first row is this command's socket under the base's name
+        let list = |own: &str| vec![row(own, "main", "본부 · CEO"), row("/s/dept-2", "dept-2", "영업"), row("/s/dept-3", "dept-3", "개발")];
+        assert_eq!(names("/s/dept-3", list("/s/dept-3")), ["dept-3"], "S7-E the department, under its own name, and nobody else");
+        assert_eq!(names("/s/base", list("/s/base")), ["main"], "S7-E the base");
+        assert_eq!(names("/s/new", list("/s/new")), ["main"], "S7-E a socket in no list is still asked");
+    }
+
     /// ★U4-B2② 핀(실소켓): 없는 소켓 = down · accept 후 무응답 소켓 = unresponsive. 종전에는 둘 다
     /// `Err(_) => continue` 로 목록에서 조용히 빠졌다. 상한 안에 끝나야 한다(무한 대기 금지).
     #[cfg(unix)]
@@ -54299,6 +57244,34 @@ mod tests {
         assert_eq!(by("hung"), UnreachableKind::Unresponsive);
         let _ = keep.join();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 0156-WIN5 S1b (head 731): a daemon that answers without its list of seats says nothing about them. "Not known" is never "saved": the
+    /// restart button would go on without asking.
+    #[cfg(unix)]
+    #[test]
+    fn win5_an_answer_without_the_list_of_seats_is_not_saved() {
+        use std::io::{BufRead, Write};
+        let dir = b2_tmp("dvl");
+        let mut wrong = Vec::new();
+        for (case, result, known) in [("no list", json!({}), false), ("null", json!({"surfaces": null}), false), ("CONTROL: a list with nobody in it", json!({"surfaces": []}), true)] {
+            let sock = dir.join(format!("{}.sock", result.to_string().len()));
+            let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+            let daemon = std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                std::io::BufReader::new(&stream).read_line(&mut line).unwrap();
+                let id = serde_json::from_str::<Value>(&line).unwrap()["id"].clone();
+                writeln!(&stream, "{}", json!({"id": id, "ok": true, "result": result})).unwrap();
+            });
+            let (targets, unreachable) = drain_verify_collect(vec![(sock, "main".into(), "본부".into())], std::time::Duration::from_secs(4));
+            daemon.join().unwrap();
+            let mut report = drain_verify_fanout(std::sync::Arc::new(FakeVerifyIo::new()), targets, std::time::Duration::from_secs(1), 100);
+            drain_verify_merge_unreachable(&mut report, &unreachable);
+            if report["all_saved"] != json!(known) { wrong.push(format!("{case}: {report}")); }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// ★U4-B2② 소스 핀(review1 M2 FIX #1 · blocking): 위 두 검체는 `drain_verify_merge_unreachable`·
@@ -54502,7 +57475,7 @@ mod tests {
             assert!(it.detail.contains(cys::pack::short_hash(h)), "해시 {h} 의 앞 8자가 없다: {}", it.detail);
         }
         assert!(it.detail.contains("drift"), "{}", it.detail);
-        assert!(it.detail.contains(cys::pack::HOOKS_LOCAL_GUIDANCE), "C3 안내 문장이 drift 행 아래에 있어야 한다: {}", it.detail);
+        assert!(it.detail.contains(cys::pack::hooks_local_guidance(cfg!(windows))), "C3 안내 문장이 drift 행 아래에 있어야 한다: {}", it.detail);
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -54534,11 +57507,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// A5795 B12: the flag the pack scripts call, and its answer for each key and form.
+    #[test]
+    fn a5795_b12_pack_ownership_guide_verb() {
+        for (args, want) in [
+            (&["cys", "pack-ownership", "bin/a.py", "--guide", "pack-guard"][..], Some((Some("pack-guard"), false))),
+            (&["cys", "pack-ownership", "bin/a.py", "--guide", "wake-parked", "--json"][..], Some((Some("wake-parked"), true))),
+            (&["cys", "pack-ownership", "bin/a.py", "--quiet"][..], Some((None, false))),
+            (&["cys", "pack-ownership", "bin/a.py", "--json"][..], None),
+            (&["cys", "pack-ownership", "bin/a.py", "--quiet", "--guide", "pack-guard"][..], None),
+        ] {
+            let got = match Cli::try_parse_from(args).map(|c| c.command) {
+                Ok(Command::PackOwnership { guide, json, .. }) => Some((guide, json)),
+                _ => None,
+            };
+            assert_eq!(got, want.map(|(g, j)| (g.map(str::to_string), j)), "{args:?}");
+        }
+        for key in cys::pack::SCRIPT_GUIDE_KEYS {
+            for windows in [false, true] {
+                let plain = script_guide_line("hooks/guard.sh", key, false, windows).unwrap();
+                assert_eq!(Some(plain.clone()), cys::pack::script_guide(key, "hooks/guard.sh", windows));
+                let json = script_guide_line("hooks/guard.sh", key, true, windows).unwrap();
+                assert_eq!(serde_json::from_str::<String>(&json).unwrap(), plain);
+                assert!(!plain.contains('\n') && !plain.contains("<rel>"), "{key}: {plain}");
+            }
+        }
+        assert!(script_guide_line("bin/a.py", "nope", false, false).unwrap_err().contains("pack-guard"));
+    }
+
     /// F10 C3: `cys pack-ownership hooks/…` (vendor) 는 안내 문장을 같은 출처로 덧붙이고, 그 밖의 파일 · 다른 소유 등급은 종전 문구 그대로다.
     #[test]
     fn f10_c3_pack_ownership_line_carries_the_guidance_only_for_vendor_hooks() {
         let hook = pack_ownership_line("hooks/guard.sh", "system", false);
-        assert!(hook.contains(cys::pack::HOOKS_LOCAL_GUIDANCE), "{hook}");
+        assert!(hook.contains(cys::pack::hooks_local_guidance(cfg!(windows))), "{hook}");
         assert!(hook.starts_with("hooks/guard.sh: system — vendor 소유"), "종전 문구 보존: {hook}");
         for (rel, name) in [("skills/x/SKILL.md", "system"), ("hooks/mine.sh", "custom"), ("hooks/u.sh", "user"), ("state.json", "seed-once")] {
             let line = pack_ownership_line(rel, name, false);
@@ -54584,7 +57585,7 @@ mod tests {
         assert_eq!(by("dept-x").rows.len(), 1);
         let text = render_lanes_text(&lanes);
         assert!(text.contains("base: OK") && text.contains("dept-x: WARN") && text.contains(&a), "{text}");
-        assert!(text.contains(cys::pack::HOOKS_LOCAL_GUIDANCE));
+        assert!(text.contains(cys::pack::hooks_local_guidance(cfg!(windows))));
         // 소켓 접속 없음: 이 경로는 connect()/request() 를 부르지 않는다(자동 기동 호출자가 되지 않는다 — F8 과의 결합 점검).
         let src = include_str!("cys.rs");
         let start = src.find("\nfn run_doctor_lanes(").expect("앵커");
@@ -54939,6 +57940,58 @@ mod u10_notice_lane {
         assert!(!body.contains("hook_registered_in("), "본부 팩 바이트 비교 경로가 남았다");
     }
 
+    /// 0156-PARTHOOKS: every start of a Claude (launch-agent, node-recover, restore in the seat) passes
+    /// `boot_agent_on_surface`: the login folder is served there, before the launch line is made; at a launch also before the warning.
+    #[test]
+    fn parthooks_every_start_serves_its_login_folder_first() {
+        let src = include_str!("cys.rs");
+        let boot = function_body(src, "\nfn boot_agent_on_surface(");
+        let at = boot.find("serve_login_folder(").expect("a start does not serve its login folder");
+        assert!(at < boot.find("render_launch(&cmd").expect("the launch line"));
+        let launch = function_body(src, "\nfn run_launch_agent_opts(");
+        let at = launch.find("serve_login_folder(").expect("a launch does not serve its login folder");
+        assert!(at < launch.find("warn_if_awakening_hooks_missing(").expect("the warning"));
+        for f in ["\nfn run_node_recover(", "\nfn run_launch_agent_opts("] {
+            assert!(function_body(src, f).contains("boot_agent_on_surface("), "{f} has a start of its own");
+        }
+    }
+
+    /// `cys init-pack --claude-settings <file>` and doctor --fix: the same nine rows, and a second call writes nothing.
+    #[test]
+    fn parthooks_a_named_settings_file_gets_the_rule_hooks() {
+        let _g = crate::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let base = std::env::temp_dir().join(format!("cys-ph-named-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let _l = cys::pack::EnvGuard::set("CYS_LOCAL_DIR", base.join("local"));
+        let (pack, settings) = (base.join("pack"), base.join("settings.json"));
+        std::fs::create_dir_all(pack.join("hooks")).unwrap();
+        let rules = ["rules-1.sh", "rules-2.sh", "rules-3.sh", "rules-4.sh"];
+        for s in rules.iter().chain(&["rules-look.sh"]) {
+            std::fs::write(pack.join("hooks").join(s), "#!/bin/sh\n").unwrap();
+        }
+        install_claude_hook(&settings.to_string_lossy(), &pack).unwrap();
+        let text = std::fs::read_to_string(&settings).unwrap();
+        assert_eq!(text.matches("/hooks/rules-look.sh").count(), 3, "before a tool, at a message, at the end of an answer: {text}");
+        for s in rules.iter().chain(&["session-start.sh", "role-bootstrap.sh"]) {
+            assert_eq!(text.matches(&format!("/hooks/{s}")).count(), 1, "{s}: {text}");
+        }
+        assert!(install_claude_hook(&settings.to_string_lossy(), &pack).unwrap().contains("already"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A settings file that is no JSON or may not be written: ONE plain line, no older warning beside it (CEO A7758 b).
+    #[test]
+    fn parthooks_a_folder_that_cannot_be_served_is_said_in_one_plain_line() {
+        let dir = std::path::Path::new("/h/.claude-14");
+        assert_eq!(login_folder_line(dir, &Ok(vec![])), None);
+        let line = login_folder_line(dir, &Err("settings parse error: expected value\nat line 1".into())).expect("a line");
+        assert!(line.lines().count() == 1 && line.contains("/h/.claude-14/settings.json"), "{line}");
+        let launch = function_body(include_str!("cys.rs"), "\nfn run_launch_agent_opts(");
+        let at = launch.find("warn_if_awakening_hooks_missing(").expect("the warning");
+        let before = launch[..at].trim_end();
+        assert!(before.ends_with('{') && before.rfind("serve_login_folder(").is_some_and(|s| !before[s..].contains(';')), "the warning does not hang on the serving");
+    }
+
     /// ★리뷰1 m1 처방: `awakening_expected_pack`(기대 팩 선택)과 `awakening_hooks_missing_in`(누락 계산)을
     /// **잇는 선**(`awakening_missing_for`)을 행동으로 잰다 — 소스 문자열 존재만 보는 위 핀은 그 결합
     /// 자체가 끊기는 뮤테이션(예: 결합을 인라인하면서 판정 기준을 `pack_dir()` 로 되돌리는 것)을
@@ -55109,6 +58162,131 @@ mod team_propose_tests {
 // 0.15.4 item 3 — `cys owner-need open|list|close` surface pins. The daemon contract (who may open / close, limits,
 // the per-seat flag) is measured in cysd `owner_need_tests`; the pure rules live in lib `cys::owner_need`. Here: the
 // surface only - the subcommands exist, are visible in help, and `close` takes exactly one of --answered / --withdrawn.
+#[cfg(test)]
+mod p13_refusals_cli_tests {
+    use super::*;
+
+    /// CEO A5963 and A5975: the owner's one command, and the question of the role gate. No daemon is needed to parse or to route them.
+    #[test]
+    fn a5963_the_connector_verbs_parse_and_change_no_lane() {
+        for args in [
+            vec!["cys", "connector", "allow", "mcp__our-shop__get_stock", "--for", "reviewer", "--reason", "our own tool, it only reads"],
+            vec!["cys", "connector", "allow", "--list"],
+            vec!["cys", "connector", "allow", "mcp__our-shop__get_stock", "--for", "reviewer", "--remove"],
+            vec!["cys", "connector", "gate", "--role", "worker-5", "--tool", "mcp__x__send"],
+        ] {
+            let cli = Cli::try_parse_from(&args).unwrap_or_else(|e| panic!("A5963-30 {args:?} does not parse: {e}"));
+            assert!(command_class(&cli.command) == Class::Local, "A5963-30 {args:?} may be sent to another lane");
+        }
+        for short in [vec!["cys", "connector", "allow"], vec!["cys", "connector", "allow", "mcp__x__get", "--remove"], vec!["cys", "connector", "allow", "mcp__x__get", "--for", "cso"], vec!["cys", "connector", "allow", "mcp__x__get", "--reason", "x"], vec!["cys", "connector", "gate", "--tool", "x"]] {
+            assert!(Cli::try_parse_from(&short).is_err(), "A5963-31 parsed: {short:?}");
+        }
+    }
+
+    /// 0.15.6, CEO A5977: the guard's question about scripts. Asked in this lane, never sent to another one.
+    #[test]
+    fn a5977_the_script_verb_parses_and_changes_no_lane() {
+        let args = ["cys", "script-gate", "--cwd", "/x"];
+        let cli = Cli::try_parse_from(args).unwrap_or_else(|e| panic!("A5977-30 {args:?} does not parse: {e}"));
+        assert!(command_class(&cli.command) == Class::Local, "A5977-30 may be sent to another lane");
+    }
+
+    #[test]
+    fn a5977_the_guard_asks_with_the_words_of_the_verb_source_pin() {
+        let hook = include_str!("../../cysjavis-pack/hooks/guard.sh");
+        assert_eq!(hook.matches(r#"["cys", "script-gate", "--cwd", "#).count(), 1, "A5977-31 the guard asks in other words");
+        assert_eq!(hook.matches("script_deny(command, _ledger_cwd)").count(), 1, "A5977-31 asked once");
+    }
+
+    /// The hook and the program ship together: it asks with the words this program knows, and in one place (no answer = refused, so a
+    /// wrong word would stop every connector tool).
+    #[test]
+    fn a5963_the_role_gate_asks_with_the_words_of_the_verb_source_pin() {
+        let hook = include_str!("../../cysjavis-pack/hooks/role-capability-gate.sh");
+        assert_eq!(hook.matches(r#"[cys, "connector", "gate", "--role", role, "--tool", tool]"#).count(), 1, "A5963-32 the hook asks in other words");
+        assert_eq!(hook.matches("connector_deny_reason(tool, roles)").count(), 2, "A5963-32 defined once, asked once");
+        let run = include_str!("cys.rs").split("\nfn run_connector(").nth(1).expect("run_connector").split("\n}\n").next().unwrap();
+        assert!(run.contains(r#"println!("pass");"#) && run.contains(r#""require_ttl": true"#) && run.contains(r#"r["ttl_enforced"] == true && r["approved"] == true"#), "A5963-32 {run}");
+        // what is opened for good is asked, signed and shown by the daemon; who signs is its question, not ours
+        for call in [r#"request("approval.check", json!({"command": words, "cwd": at_pack}))"#, r#"request("approval.sign", json!("#, r#"request("feed.push", json!({"kind": "notification""#] {
+            assert_eq!(run.matches(call).count(), 1, "A5998-32 {call}");
+        }
+    }
+
+    #[test]
+    fn p13_the_refusals_verb_parses_and_asks_no_daemon() {
+        for args in [
+            vec!["cys", "refusals", "list"],
+            vec!["cys", "refusals", "list", "--since", "7d"],
+            vec!["cys", "refusals", "allow", "done-missing", "O-1", "--reason", "the owner was told by voice"],
+            vec!["cys", "refusals", "done"],
+        ] {
+            let cli = Cli::try_parse_from(args.clone()).unwrap_or_else(|e| panic!("P13-20 {args:?} does not parse: {e}"));
+            assert!(command_class(&cli.command) == Class::Local, "{args:?} is not a local verb");
+        }
+        assert!(Cli::try_parse_from(["cys", "refusals", "allow", "done-missing", "O-1"]).is_err(), "a way out without a reason parsed");
+    }
+
+    /// The send arm looks at the tickets before the first seat is typed into, and writes down who got them only after the last one.
+    #[test]
+    fn p13_send_looks_at_tickets_before_it_types_source_pin() {
+        let src = include_str!("cys.rs");
+        let arm = src.split("Command::Send { surface, to, queued, clear_first, stdin, file, text, class, rc, missing, origin, no_origin } => {").nth(1).expect("the send arm");
+        let arm = arm.split("Command::SendKey").next().unwrap();
+        let at = |what: &str| arm.find(what).unwrap_or_else(|| panic!("P13-21 the send arm has no `{what}`"));
+        let judged = at("tickets_checked(&sids, &body, file.as_deref())?");
+        assert!(judged < at("for sid in sids {") && at("\"surface.send_text\"") < at("refusing_checks::sent("), "the order in the send arm");
+    }
+
+    /// Two ways a line reaches a seat (typed, or moved to the queue): each writes its own seat down before it says so, inside the loop,
+    /// so a later seat that fails takes nothing back. What a check could not judge is said.
+    #[test]
+    fn p13_send_writes_each_seat_down_when_its_line_arrived_source_pin() {
+        let src = include_str!("cys.rs");
+        let arm = src.split("Command::Send { surface, to, queued, clear_first, stdin, file, text, class, rc, missing, origin, no_origin } => {").nth(1).expect("the send arm");
+        let arm = arm.split("Command::SendKey").next().unwrap();
+        let body = arm.split("for sid in sids {").nth(1).expect("the loop");
+        for said in ["println!(\"QUEUED (depth {depth}){}{tag}\"", "println!(\"{line}\");"] {
+            // `eprintln!` ends in `println!`: the line on stdout is the one without that `e` before it
+            let written_down = |body: &str| {
+                let at = body.match_indices(said).map(|(i, _)| i).find(|i| !body[..*i].ends_with('e')).unwrap_or_else(|| panic!("P13-25 the loop has no `{said}`"));
+                body[..at].lines().rev().take(3).any(|l| l.contains("refusing_checks::sent(") && l.contains(", sid)"))
+            };
+            assert!(written_down(body), "P13-25 the seat is not written down before `{said}`");
+            assert!(!written_down(&body.replace("refusing_checks::sent(", "")), "P13-25 the pin does not see that the call before `{said}` is gone");
+        }
+        assert!(arm.contains("for note in &tickets.not_judged {"), "P13-25b what was not judged is not said");
+    }
+
+    /// CEO A5961: the two flags exclude each other, and neither belongs to another verb's grammar.
+    #[test]
+    fn a5961_the_two_flags_of_send_parse_and_exclude_each_other() {
+        let with = |more: &[&str]| Cli::try_parse_from(["cys", "send", "--to", "master"].iter().chain(more).chain(&["[CEO 지시] x"]).copied().collect::<Vec<_>>());
+        match with(&["--origin", "O-1"]).unwrap_or_else(|e| panic!("A5961-14 --origin does not parse: {e}")).command {
+            Command::Send { origin, no_origin, text, .. } => assert_eq!((origin.as_deref(), no_origin, text.len()), (Some("O-1"), None, 1), "A5961-14"),
+            _ => panic!("A5961-14 not a send"),
+        }
+        assert!(with(&["--no-origin", "not from an order of the owner"]).is_ok(), "A5961-14 --no-origin does not parse");
+        assert!(with(&["--origin", "O-1", "--no-origin", "not from an order"]).is_err(), "A5961-15 both flags at once parsed");
+    }
+
+    /// The origin is judged before the first seat is typed into, and both ways a line reaches a seat carry it.
+    #[test]
+    fn a5961_the_origin_is_judged_first_and_travels_both_ways_source_pin() {
+        let src = include_str!("cys.rs");
+        let arm = src.split("Command::Send { surface, to, queued, clear_first, stdin, file, text, class, rc, missing, origin, no_origin } => {").nth(1).expect("the send arm");
+        let arm = arm.split("Command::SendKey").next().unwrap();
+        let judged = arm.find("origin_checked(&sids, &body, origin.as_deref(), no_origin.as_deref())?").expect("A5961-16 the send arm does not judge the origin");
+        assert!(judged < arm.find("for sid in sids {").unwrap(), "A5961-16 it is judged after the first seat");
+        let (direct, queued) = arm.split_once("Err(e) if should_queue_fallback_send(queued, clear_first, &e) => {").unwrap();
+        for (way, part) in [("direct", direct), ("queue switch", queued)] {
+            assert_eq!(part.matches("params[\"origin_order\"] = json!(o);").count(), 1, "A5961-17 the {way} request does not carry the origin");
+        }
+        let body = src.split("\nfn origin_checked(").nth(1).expect("origin_checked").split("\n}\n").next().unwrap();
+        assert!(body.contains("!in_a_seat || !checks::hands_down(body) || !checks::is_head_office("), "A5961-18 who is asked");
+    }
+}
+
 #[cfg(test)]
 mod owner_need_cli_tests {
     use super::*;
@@ -55734,9 +58912,10 @@ mod update_repair_c_row7 {
 
     /// Source pin (CEO ruling 5): the row-7 probe's capability census is only its one `system.identify` request;
     /// `run_daemon_cmd` keeps exactly its base census (4ed79fdd: 2 kill-words = the row-6 takeover's `kill -TERM` /
-    /// `pkill` fallback, 10 `Command::new`, 7 launchctl, 1 `request(` for that takeover's identify), so a stop or signal
-    /// added on the row-7 path, by kill, by request or by launchctl, turns this red. Wiring: row 7 uses the probe;
-    /// rows 6, 8, 9 and the CLI transport (rows 10, 11) keep `connect_raw()` as the design table says.
+    /// `pkill` fallback, 10 `Command::new`, 7 launchctl, 1 `request(` for that takeover's identify; A4578 A5 P1 adds 2
+    /// `Command::new` = the Windows start's `schtasks /Query` and `/Run`), so a stop or signal added on the row-7 path, by
+    /// kill, by request or by launchctl, turns this red. Wiring: row 7 uses the probe; rows 6, 8, 9 and the CLI transport
+    /// (row 10) keep `connect_raw()` as the design table says; row 11 (`poll_socket_ready`) went with the client autostart.
     #[test]
     fn c_row7_probe_never_stops_a_process_and_rows_6_8_9_10_11_keep_presence() {
         let src = include_str!("cys.rs");
@@ -55751,17 +58930,27 @@ mod update_repair_c_row7 {
             "the row-7 probe is one identify on a private connection with a deadline"
         );
         let cmd = item_code(src, "fn run_daemon_cmd(");
+        // S7 C (348382134, HEAD-RULING-S7-DESIGN-697 C): the hidden `daemon ask-stop` verb adds one `request(` and one
+        // "daemon." - its arm is the function's first statement and returns, so it is never on the row-7 path (asserted below).
         assert_eq!(
             capability_census(&cmd),
-            vec![("killwords", 2), ("Command::new", 10), ("launchctl", 7), ("request(", 1), ("\"system.", 1)],
-            "run_daemon_cmd capability census changed from base 4ed79fdd"
+            vec![("killwords", 1), ("Command::new", 11), ("launchctl", 7), ("request(", 2), ("\"system.", 1), ("\"daemon.", 1)],
+            "run_daemon_cmd capability census changed from base 4ed79fdd + A4578 A5 P1 + P5 (the takeover's `pkill` by name is gone) + S7 C"
+        );
+        let body = cmd.split_once("(|| {").expect("run_daemon_cmd closure").1;
+        let first: Vec<&str> = body.lines().map(str::trim).filter(|l| !l.is_empty()).take(3).collect();
+        assert_eq!(
+            first,
+            ["if matches!(action, DaemonAction::AskStop) {", "return request(\"daemon.stop\", json!({})).map(drop);", "}"],
+            "S7 C: the AskStop arm is run_daemon_cmd's first statement and returns before any row-7 arm"
         );
         assert!(cmd.contains("let up = daemon_answers_within(&socket_path(), std::time::Duration::from_secs(4));"), "row 7");
         assert!(cmd.contains("let running = connect_raw().is_ok();"), "row 6 stays OWNERSHIP");
         assert_eq!(cmd.matches("let alive = connect_raw().is_ok();").count(), 2, "rows 8 and 9 stay presence");
-        assert_eq!(cmd.matches("connect_raw().is_ok()").count(), 3, "only rows 6, 8, 9 keep the presence check here");
+        // the 4th: A4578 A5 P1, the macOS Start arm asks before it registers the base; presence only, it stops nothing
+        assert!(cmd.contains("cys::launchd::register_if_absent(d, connect_raw().is_ok())"), "the Start arm");
+        assert_eq!(cmd.matches("connect_raw().is_ok()").count(), 4, "only rows 6, 8, 9 and the Start arm keep the presence check here");
         assert!(item_code(src, "fn connect() -> Result<ConnStream, String> {").contains("match connect_raw() {"), "row 10");
-        assert!(item_code(src, "fn poll_socket_ready(").contains("if let Ok(s) = connect_raw() {"), "row 11");
     }
 }
 
@@ -56334,8 +59523,10 @@ mod b360_tests {
         let Ok(what) = std::env::var(R2C_CHILD) else { return };
         CLEAR_VERIFY_SECS_OVERRIDE.store(2, std::sync::atomic::Ordering::Relaxed);
         let rc = match what.as_str() {
-            "drain" => run(Command::Drain { verify: false, timeout: 20 }),
+            "drain" => run(Command::Drain { verify: false, timeout: 20, here: false }),
             "cycle" => run_cycle_agent(None, Some("7".into()), None, vec![], None, None, 3, true, None),
+            // 0156-FLOORDIP: the words of the alert, with a file to check and no verifier
+            "cycle-saved" => run_cycle_agent(None, Some("7".into()), None, vec![std::env::var("CYS_FLOORDIP_SAVE").unwrap()], None, None, 3, false, None),
             "restore" => run_restore(None, false, true),
             "boot" => run_boot(None, true),
             // ★(B-360 R2 revise · area P) no `--from`: the command stops after its pending pass (exit 1)
@@ -56351,13 +59542,16 @@ mod b360_tests {
                 run_pack_update(Some(from), None, false, &|| Ok(super::tests::po1_test_keyring(&pk)), &consume_reinject_pending, &mut std::io::stdout().lock())
             }
             // ★(B-360 R2 revise · area D) the real `cys drain --verify` (exit computed by run_drain_verify)
-            "drain-verify" => run(Command::Drain { verify: true, timeout: 2 }),
+            "drain-verify" => run(Command::Drain { verify: true, timeout: 2, here: false }),
             // ★(B-360 R2 revise · area E) the save-file gate (S48) and the verifier handshake (S49), not forced
             "cycle-save" => {
                 let file = std::env::var("CYS_B360_SAVE_FILE").expect("CYS_B360_SAVE_FILE");
                 run_cycle_agent(None, Some("7".into()), None, vec![file], None, None, 8, false, None)
             }
             "cycle-verify" => run_cycle_agent(None, Some("7".into()), Some("cso".into()), vec![], None, None, 8, true, None),
+            // 0156-SAVECHECK: no --save-file (the default list); with `CYS_SAVECHECK_FORCED` also --force-no-verify
+            "cycle-own" => run_cycle_agent(None, Some("7".into()), std::env::var("CYS_SAVECHECK_VERIFIER").ok(), vec![], None, None, 8,
+                                           std::env::var_os("CYS_SAVECHECK_FORCED").is_some(), None),
             // ★(B-360 R3 · option 2) any CLI line, parsed by clap exactly as `main` parses it (`CYS_B360_CLI_ARGS` = the
             //   argv as a JSON array). A subcommand this binary does not have is clap's usage error (exit 2) — so a
             //   specimen of a NEW subcommand compiles on the tree before it and is RED there, not uncompilable.
@@ -56377,6 +59571,103 @@ mod b360_tests {
         let _ = std::io::stdout().flush();
         let _ = std::io::stderr().flush();
         std::process::exit(rc);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a4094_slot_launch_reserves_and_creates_without_client_profile_overrides() {
+        const NOTICE: &str = "Claude slot uses its own profile. Lane command options omitted: --add-dir, --setting-sources, --settings.";
+        for override_profile in [false, true] {
+            let pack = R2cPack::new();
+            let cwd = pack.dir.display().to_string();
+            let prepared_cwd = cwd.clone();
+            let daemon = R2cDaemon::start(move |method, _| match method {
+                "claude_slot.prepare" => r2c_ok(json!({
+                    "lane": "dept-5", "role": "worker-3", "slot_id": "pilot-1",
+                    "lease_generation": 2, "reservation": "fixture-reservation",
+                    "canonical_directory": "/fixture/runtime/pilot-1",
+                    "directory_fingerprint": {"unix": {"dev": 1, "ino": 2}},
+                    "expected_account_id": "fixture-account-1",
+                    "expected_organization_id": "fixture-org-1",
+                    "cwd": prepared_cwd, "adapter": "claude",
+                    "profile_notice": NOTICE,
+                })),
+                "surface.create" => r2c_reply("fixture_stop: no real pane created"),
+                _ => r2c_reply("fixture_stop: unexpected request"),
+            });
+            let fixture_secret = "71".repeat(32);
+            let fixture_token = daemon.dir.join("operator.token");
+            std::fs::write(&fixture_token, &fixture_secret).unwrap();
+            std::fs::set_permissions(&fixture_token, <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o600)).unwrap();
+            let mut envs = pack.boot_envs();
+            envs.push(("CYS_SLOT_OPERATOR_TOKEN", fixture_secret.clone().into()));
+            envs.push(("CYS_B360_CLI_ARGS", json!([
+                "cys", "launch-agent", "--role", "worker-3", "--agent", "claude",
+                "--cwd", cwd, "--claude-slot", "pilot-1"
+            ]).to_string().into()));
+            if override_profile {
+                envs.push(("CLAUDE_CONFIG_DIR", "/fixture/untrusted-claude".into()));
+                envs.push(("CYS_ACCOUNT_DIR", "/fixture/untrusted-account".into()));
+            }
+            let (rc, _, stderr) = r2c_child("cli", &daemon, &envs);
+            assert_eq!(rc, 1, "fixture must stop at the daemon create: {stderr}");
+            assert_eq!(stderr.lines().filter(|line| *line == NOTICE).count(), 1);
+            assert!(!stderr.contains("/fixture/shared-profile"));
+            let calls = daemon.calls();
+            assert_eq!(calls.len(), 2, "prepare and create only: {calls:?}");
+            assert_eq!(calls[0].0, "claude_slot.prepare");
+            assert_eq!(calls[0].1, json!({"slot_id":"pilot-1", "role":"worker-3", "cwd":pack.dir, "adapter":"claude"}));
+            assert_eq!(calls[1].0, "surface.create");
+            let create = &calls[1].1;
+            assert_eq!(create["claude_slot_id"], "pilot-1");
+            assert_eq!(create["expected_lease_generation"], 2);
+            assert_eq!(create["claude_slot_reservation"], "fixture-reservation");
+            assert!(create.get("claude_config_dir").is_none());
+            assert!(create["env"]["CLAUDE_CONFIG_DIR"].is_null());
+            assert!(create["env"]["CYS_ACCOUNT_DIR"].is_null());
+            for name in [concat!("slot_operator", "_token"), concat!("operator", "_token"), "owner_token"] {
+                assert!(create.get(name).is_none());
+            }
+            assert!(!stderr.contains(&fixture_secret));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a4094_no_flag_keeps_the_legacy_create_request() {
+        let pack = R2cPack::new();
+        let command = "claude --dangerously-skip-permissions --setting-sources project --settings /fixture/shared-profile/settings.json --add-dir /fixture/shared-profile";
+        let path = pack.dir.join("pack/agents.json");
+        let mut agents: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        agents["claude"]["cmd"] = json!(command);
+        agents["claude"]["env"] = json!({(cys::ENV_CLAUDE_NO_ALT_SCREEN): "0"});
+        std::fs::write(&path, agents.to_string()).unwrap();
+        let cwd = pack.dir.display().to_string();
+        let daemon = R2cDaemon::start(|method, _| match method {
+            "system.topology" => r2c_ok(json!({"saved": []})), // A7135 B: a daemon that cannot answer it holds the seat
+            "surface.create" => r2c_ok(json!({"surface_id": 7})),
+            "surface.list" => r2c_ok(json!({"surfaces": []})),
+            _ => r2c_reply("fixture_stop: no command delivered"),
+        });
+        let mut envs = pack.boot_envs();
+        envs.push(("CYS_B360_CLI_ARGS", json!([
+            "cys", "launch-agent", "--role", "worker-3", "--agent", "claude", "--cwd", cwd
+        ]).to_string().into()));
+        let (rc, _, stderr) = r2c_child("cli", &daemon, &envs);
+        assert_eq!(rc, 1, "fixture stopped before the command could be written: {stderr}");
+        assert!(!stderr.contains("Claude slot uses its own profile"));
+        let cwd = pack.dir.display().to_string();
+        let folder = pack.dir.file_name().unwrap().to_str().unwrap();
+        let calls = daemon.calls();
+        let expected = include!("cys/a4094_legacy_create.rs");
+        // A5816's start unit first asks system.topology (read only: a saved conversation to bring back?); the create comes after it, unchanged
+        let at = calls.iter().position(|(m, _)| m == "surface.create").unwrap_or_else(|| panic!("no surface.create: {calls:?}"));
+        assert!(calls[..at].iter().all(|(m, _)| m == "system.topology"), "only the read-only lookup comes before the create: {calls:?}");
+        assert_eq!(&calls[at], &("surface.create".into(), expected));
+        let launches: Vec<_> = calls.iter().filter(|(method, _)| method == "surface.send_text").collect();
+        assert_eq!(launches.len(), 1, "fixture did not capture exactly one launch: {stderr}");
+        assert_eq!(launches[0].1["text"], format!("{}=\"0\" {command}", cys::ENV_CLAUDE_NO_ALT_SCREEN));
+        assert!(!calls.iter().any(|(method, _)| method == "surface.send_key"));
     }
 
     // ── row 1 · `cys drain` save signal ──
@@ -56653,6 +59944,7 @@ mod b360_tests {
             (cys::ERR_JOURNAL_UNAVAILABLE, 2, "cleared"),
             ("own_paste_settling", 1, "not_cleared"),
             ("cycle_clear_unclaimed", 1, "not_cleared"),
+            ("context_floor_held", 1, "not_cleared"),
             ("clear_first_unsupported", 1, "not_cleared"),
             (cys::ERR_TYPING_GUARD, 1, "not_cleared"),
             (cys::ERR_WRITE_OUTCOME_UNKNOWN, 1, "unknown"),
@@ -56706,6 +59998,8 @@ mod b360_tests {
             assert!(!calls[first..end].iter().any(|(m,_)|m=="surface.send_key"),"D7 no split fallback {named}");
             if retries==2 { assert_eq!(rc,0,"{named}: {err}"); }
             else { assert_ne!(rc,0,"{named}"); assert!(err.contains(&named),"D7 visible refusal {named}: {err}"); }
+            // 0156-FLOORDIP: the writer's veto leaves the alert to be served: the one code after which the daemon takes the same --fire again
+            if named=="context_floor_held" { assert_eq!(rc,EXIT_CYCLE_BUSY,"{err}"); }
             assert!(!err.contains("[diag=quiet_secs_unreported]"),"D7 transient refusal {named}");
         }
     }
@@ -56860,6 +60154,169 @@ mod b360_tests {
             .rev()
             .find(|(m, p)| m == "surface.quiesce" && p["on"] == false)
             .and_then(|(_, p)| p["outcome"].as_str().map(String::from))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn row37_native_provenance_at_cli_boundary() {
+        let sample = json!({"session_id":"fixture-new", "transcript_path":"/fixture/new.jsonl",
+            "model":{"id":"fixture-haiku"}, "request_id":"req-first", "observed_at":1234.5,
+            "context_window":{"used_percentage":62.2185,"context_window_size":1_000_000,
+            "current_usage":{"input_tokens":1000,"cache_creation_input_tokens":2000,
+                             "cache_read_input_tokens":245874}}});
+        let report = statusline_to_report_params(&sample);
+        let completion = |reply: Value| {
+            let (_, _, calls) = r2c_cycle(R2cSeat {
+                clear: r2c_ok(json!({})),
+                reinject: reply,
+                swap: true,
+                usage: true,
+                busy_after_clear: false,
+            });
+            assert_eq!(r2c_pastes_after_clear(&calls), 1);
+            calls
+                .into_iter()
+                .rev()
+                .find(|(m, p)| m == "surface.quiesce" && p["on"] == false)
+                .expect("cycle completion")
+                .1["floor_reinjection"]
+                .clone()
+        };
+        let direct = completion(r2c_ok(json!({})));
+        let pending = completion(r2c_ok(
+            json!({"queued":true,"queue_entry_id":"row37-resume"}),
+        ));
+        let uncertain = completion(r2c_reply(&pending_err()));
+        assert_eq!(report["ctx_pct"], 62.2185);
+        assert_eq!(report["ctx_tokens"], 248874);
+        assert_eq!(report["session_file"], "/fixture/new.jsonl");
+        assert_eq!(
+            report["request_id"], "req-first",
+            "preserve available first-turn provenance"
+        );
+        assert_eq!(report["observed_at"], 1234.5);
+        assert_eq!(direct["delivery"], "confirmed");
+        assert_eq!(direct["old_session_file"], "S1");
+        assert_eq!(direct["new_session_file"], "S2");
+        assert_ne!(
+            pending["delivery"], "confirmed",
+            "queue acceptance is not delivery"
+        );
+        assert_eq!(
+            pending["queue_entry_id"], "row37-resume",
+            "late success must bind the actual queued write"
+        );
+        assert_ne!(uncertain["delivery"], "confirmed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn row37_emergency_claim_refuses_unverified_clear_before_save_or_write() {
+        let pack = R2cPack::new();
+        let daemon = R2cDaemon::start(|method, _| match method {
+            "surface.list" => r2c_ok(json!({"surfaces":[{"surface_id":7, "role":"worker",
+                "agent":"claude", "exited":false, "cwd":"/tmp"}]})),
+            "surface.cycle_claim" => r2c_ok(json!({"claim":"claimed","floor_emergency":true})),
+            _ => r2c_ok(json!({})),
+        });
+        let (rc, _, err) = r2c_child("cycle", &daemon, &pack.envs());
+        assert!(err.contains("emergency clear requires a verified save"), "rc={rc} {err}");
+        assert!(daemon.calls().iter().all(|(method, _)| method != "surface.send_text"));
+        // 0156-FLOORDIP: refused, not served: "it has already ended" would leave the seat to run full
+        assert_eq!(rc, 1, "{err}");
+    }
+
+    /// 0156-FLOORDIP F1: at its ceiling a seat that is not the master is cleared as at 60 %: its own save is asked for and
+    /// checked, no second seat is. A seat that only watches writes nothing, so nothing is asked of it either.
+    #[cfg(unix)]
+    #[test]
+    fn floordip_an_emergency_clear_needs_the_save_and_no_second_seat() {
+        for (role, asks) in [("worker", true), ("cso", true), ("overseer", false)] {
+            let pack = R2cPack::new();
+            let save = pack.dir.join("save.md");
+            std::fs::write(&save, "old").unwrap();
+            let daemon = R2cDaemon::start(move |method, _| match method {
+                "surface.list" => r2c_ok(json!({"surfaces":[{"surface_id":7, "role":role,
+                    "agent":"claude", "exited":false, "cwd":"/tmp"}]})),
+                "surface.cycle_claim" => r2c_ok(json!({"claim":"claimed","floor_emergency":true})),
+                _ => r2c_ok(json!({})),
+            });
+            let mut envs = pack.envs();
+            envs.push(("CYS_FLOORDIP_SAVE", save.into()));
+            let (rc, _, err) = r2c_child("cycle-saved", &daemon, &envs);
+            assert!(!err.contains("emergency clear requires") && rc != EXIT_CYCLE_SKIPPED, "{role}: refused: rc={rc} {err}");
+            let sent: Vec<_> = daemon.calls().into_iter().filter(|(m, _)| m == "surface.send_text").collect();
+            assert_eq!(sent.iter().any(|(_, p)| p["clear_first"] != true), asks, "{role}: the save is asked for: {sent:?} {err}");
+            // the file never changes here: the check of the save still stands between the order and the clear
+            assert!(!asks || sent.iter().all(|(_, p)| p["clear_first"] != true), "{role}: cleared without a save: {sent:?}");
+        }
+    }
+
+    #[test]
+    fn row37_rollout_proof_requires_the_registered_session_and_a_nonheuristic_source() {
+        let id = "00000000-0000-4000-8000-000000000002";
+        let path = std::env::temp_dir().join(format!("rollout-test-{id}.jsonl"));
+        let mut entry = json!({"agent":"codex","registered_session_id":id,
+            "usage":{"source":"rollout","session_file":path}});
+        assert_eq!(floor_rollout(&entry).as_deref(), path.to_str());
+        entry["usage"]["source"] = json!("rollout:heuristic");
+        assert_eq!(floor_rollout(&entry), None);
+        entry["usage"]["source"] = json!("rollout");
+        entry["registered_session_id"] = json!("00000000-0000-4000-8000-000000000001");
+        assert_eq!(floor_rollout(&entry), None);
+    }
+
+    #[test]
+    fn row37_fix1_m2_shipped_statusline_wire() {
+        let make = |tokens| statusline_to_report_params(&json!({
+            "model":{"id":"fixture-haiku"},"version":"fixture-1","request_id":"req-first",
+            "transcript_path":"/isolated/new.jsonl","context_window":{"used_percentage":88.0,
+                "context_window_size":1_000_000,"current_usage":{"input_tokens":tokens}}
+        }));
+        let cases=json!([make(880_000),make(352_000)]);
+        if let Some(path)=std::env::var_os("ROW37_TEST_WIRE") {
+            std::fs::write(path,serde_json::to_vec(&cases).unwrap()).unwrap();
+        }
+        assert_eq!(cases[0]["effective_window"],1_000_000,"shipped native serializer lost corroborated basis");
+        assert!(cases[1]["effective_window"].is_null(),"conflicting advertised window was certified");
+        assert_eq!(cases[1]["ctx_pct"],88.0);
+    }
+
+    #[test]
+    fn row37_statusline_current_and_cumulative_are_distinguishable() {
+        let mut input = json!({"transcript_path":"/fixture/session.jsonl", "context_window":{
+            "used_percentage":62.2185, "context_window_size":1000000,
+            "total_input_tokens":248874,
+            "current_usage":{"input_tokens":1000, "cache_creation_input_tokens":2000,
+                             "cache_read_input_tokens":245874}
+        }});
+        let first = statusline_to_report_params(&input);
+        assert_eq!(first["ctx_tokens"], 248874);
+        assert_eq!(first["ctx_pct"], json!(62.2185));
+        input["context_window"]["current_usage"] = Value::Null;
+        let cumulative = statusline_to_report_params(&input);
+        assert_ne!(first, cumulative, "a cumulative-only value cannot certify the first request");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn row37_swapped_session_needs_a_confirmed_resume_for_floor_capture() {
+        let completion = |resume, expected_rc| {
+            let (rc, error, calls) = r2c_cycle(R2cSeat {
+                clear: r2c_ok(json!({})), reinject: resume, swap: true, usage: true, busy_after_clear: false,
+            });
+            assert_eq!(rc, expected_rc, "{error}");
+            assert_eq!(r2c_pastes_after_clear(&calls), 1);
+            assert_eq!(r2c_quiesce_outcome(&calls).as_deref(), Some("cleared"));
+            let end = calls.iter().rev().find(|(m,p)| m == "surface.quiesce" && p["on"] == false).unwrap();
+            end.1["floor_reinjection"].clone()
+        };
+        let delivered = completion(r2c_ok(json!({})), 0);
+        let refused = completion(r2c_reply(&journal_err()), EXIT_CYCLE_REINJECT_HELD);
+        let ambiguous = completion(r2c_reply(&pending_err()), EXIT_WRITE_OUTCOME_UNKNOWN);
+        assert_eq!(delivered["delivery"], "confirmed", "a session swap alone is insufficient");
+        assert_ne!(refused["delivery"], "confirmed");
+        assert_ne!(ambiguous["delivery"], "confirmed");
     }
 
     /// Row 4 · cycle-agent atomic `/clear` (census row 11, cys.rs:21390), REFUSED. RED on d27e1066: the daemon's clear
@@ -57146,7 +60603,15 @@ mod b360_tests {
     /// `cys node-recover` of a dead CSO seat that has a session to resume: the typed line.
     #[cfg(unix)]
     fn p15_node_recover(resume_arg: &str, role_args: Value) -> Vec<(String, Value)> {
+        p15_node_recover_asking(resume_arg, role_args, None).1
+    }
+
+    /// `ask` = what the daemon says to `surface.recover_begin` (A6644). As the real one for a head, it then registers the agent
+    /// only if it has said yes. None = a daemon that registers for everyone. Returns the exit code and the calls.
+    #[cfg(unix)]
+    fn p15_node_recover_asking(resume_arg: &str, role_args: Value, ask: Option<Value>) -> (i32, Vec<(String, Value)>) {
         let (pack, mut envs) = p15_pack(resume_arg, role_args);
+        let mut granted = ask.is_none();
         let (cwd, cfg) = (pack.dir.clone(), pack.dir.join("account"));
         let project = cfg.join("projects").join(cys::claude_project_component(cwd.to_str().unwrap()));
         std::fs::create_dir_all(&project).unwrap();
@@ -57155,7 +60620,7 @@ mod b360_tests {
         let daemon = R2cDaemon::start(move |method, _| match method {
             "surface.list" => {
                 let mut row = json!({"surface_id": 7, "surface_ref": "surface:7", "role": "cso", "agent": "claude", "exited": false,
-                    "agent_alive": launched, "line_count": 40, "cwd": cwd, "claude_config_dir": cfg, "session_id": "S-1"});
+                    "agent_alive": launched, "line_count": 40, "cwd": cwd, "claude_config_dir": cfg, "pinned_session": "S-1"});
                 if acked {
                     row["awakened_at"] = json!(1.0);
                 }
@@ -57169,11 +60634,46 @@ mod b360_tests {
                 r2c_ok(json!({}))
             }
             "surface.create" => r2c_reply("p15: this fake daemon makes no new surface"),
+            "surface.recover_begin" if ask.is_some() => {
+                let answer = ask.clone().unwrap();
+                granted = answer["ok"] == true;
+                answer
+            }
+            "surface.set_meta" if !granted => r2c_reply("meta_denied: set_meta denied: caller (surface 1) may not overwrite the live agent meta of another surface 7"),
             _ => r2c_ok(json!({})),
         });
         envs.push(("CYS_B360_CLI_ARGS", r#"["cys","node-recover","--surface","surface:7"]"#.into()));
-        let (_rc, _out, _err) = r2c_child("cli", &daemon, &envs);
-        daemon.calls()
+        let (rc, _out, _err) = r2c_child("cli", &daemon, &envs);
+        (rc, daemon.calls())
+    }
+
+    /// A6644, the whole way: the question comes before the first key, and after the registration the role text goes in.
+    #[cfg(unix)]
+    #[test]
+    fn a6644_1_a_recovery_that_is_let_through_ends_with_the_role_text() {
+        let (rc, calls) = p15_node_recover_asking("--resume {session_id}", json!({}), Some(r2c_ok(json!({}))));
+        let at = |m: &str| calls.iter().position(|(c, _)| c == m).unwrap_or(usize::MAX);
+        let role_text = calls.iter().rposition(|(m, p)| m == "surface.send_text" && p["text"].as_str().is_some_and(|t| t.contains("[RECOVER]")));
+        let order: Vec<&str> = calls.iter().map(|(m, _)| m.as_str()).collect();
+        assert!(role_text.is_some_and(|i| i > at("surface.set_meta")), "rc {rc}: the agent runs without its role text: {order:?}");
+        assert!(at("surface.recover_begin") < at("surface.send_key").min(at("surface.send_text")), "typed before it asked: {order:?}");
+        assert_eq!(rc, 0, "{order:?}");
+    }
+
+    /// A6644: a refusal types nothing and starts no agent, and it is the exit that `cys boot` never answers with a kill.
+    #[cfg(unix)]
+    #[test]
+    fn a6644_6_a_refusal_comes_before_anything_is_typed() {
+        let no = r2c_reply("recover_denied: surface 3 is not a head of this department");
+        let (rc, calls) = p15_node_recover_asking("--resume {session_id}", json!({}), Some(no));
+        let typed: Vec<&str> = calls.iter().map(|(m, _)| m.as_str()).filter(|m| m.starts_with("surface.send_")).collect();
+        assert_eq!((rc, typed), (EXIT_RECOVER_REFUSED, vec![]));
+        // a daemon from before this question: the recovery goes on as it did
+        let old = r2c_reply("method_not_found: unknown method surface.recover_begin");
+        let (_, calls) = p15_node_recover_asking("--resume {session_id}", json!({}), Some(old));
+        assert!(calls.iter().any(|(m, _)| m == "surface.send_text"), "an older daemon stopped the recovery");
+        let asked = calls.iter().find(|(m, _)| m == "surface.recover_begin").map(|(_, p)| p.clone());
+        assert_eq!(asked, Some(json!({"surface_id": 7, "agent": "claude", "boot": false})), "the command itself is not `cys boot`");
     }
 
     /// P15 S2 (relaunch): the resume suffix joins after launch_cmd_for - a resume_arg that names a model cannot give the
@@ -58447,8 +61947,14 @@ mod b360_tests {
         for (n, s, e) in &fns {
             by_name.entry(n.as_str()).or_default().push((*s, *e));
         }
-        // the dispatch hands the command its pending provider and the process's stdout
-        match text.find("Command::PackUpdate") {
+        // the dispatch hands the command its pending provider and the process's stdout.
+        // A4578 S6 (HEAD-RULING-S6-SUITE-REDS-707.md B1): the dispatch ARM itself (`Command::PackUpdate { .. } =>`), not the first
+        // mention - S6's command table and needs_pack name PackUpdate above it.
+        let arm_at = text.match_indices("Command::PackUpdate").map(|(d, _)| d).find(|&d| {
+            let rest = text[d + "Command::PackUpdate".len()..].trim_start();
+            rest.starts_with('{') && rest.find('}').is_some_and(|c| rest[c + 1..].trim_start().starts_with("=>"))
+        });
+        match arm_at {
             Some(d) => {
                 let arm = &text[d..text[d..].find("=> {").map(|n| d + n).and_then(|o| Some(block_end(&text, o + 3))).unwrap_or(text.len())];
                 if !(arm.contains("run_pack_update(") && arm.contains("consume_reinject_pending") && arm.contains("stdout().lock()")) {
@@ -59368,6 +62874,265 @@ mod b360_tests {
         }
     }
 
+    // ── 0156-SAVECHECK · the save check before a context cycle (filter: savecheck) ─────────────────────────────────
+
+    /// A save file of exactly `bytes` bytes with a restore card `stamp` on top (at least 200 bytes).
+    #[cfg(unix)]
+    fn savecheck_text(stamp: &str, bytes: usize) -> String {
+        let mut t = format!("<!-- restore-card v1 begin saved={stamp} -->\n## RESTORE CARD v1 (top block; replaced at each save)\nnow: {stamp}\n<!-- restore-card v1 end -->\n");
+        while t.len() < bytes {
+            let left = bytes - t.len();
+            t.push_str(&"a line of the work so far, ".repeat(3)[..left.min(80) - 1]);
+            t.push('\n');
+        }
+        assert_eq!(t.len(), bytes, "the fixture text");
+        t
+    }
+
+    #[cfg(unix)]
+    fn savecheck_put(dir: &std::path::Path, rel: &str, text: &str) {
+        let p = dir.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+
+    /// A fixture in which every file stands that some seat writes: the lane's own in `pack/round`, others in `_round` of the cwd.
+    #[cfg(unix)]
+    fn savecheck_pack() -> R2cPack {
+        let pack = R2cPack::new();
+        savecheck_put(&pack.dir, "pack/directives/MASTER_DIRECTIVE.md", "M");
+        for f in ["SESSION_STATE.md", "WORKER_TODO.md", "MASTER_TODO.md", "REVIEWER_CODEX_TODO.md"] {
+            savecheck_put(&pack.dir, &format!("pack/round/{f}"), &savecheck_text("before", 6000));
+            savecheck_put(&pack.dir, &format!("_round/{f}"), &savecheck_text("elsewhere", 6000));
+        }
+        pack
+    }
+
+    /// What one cycle of the rig did.
+    #[cfg(unix)]
+    struct SavecheckRun {
+        cleared: bool,
+        rc: i32,
+        error: String,
+        /// what the seat was given after the save instruction
+        told: Vec<String>,
+    }
+
+    /// One `cys cycle-agent` (child) on surface:7 (`role`, cwd = the fixture; a master with verifier cso, who always allows).
+    /// 300 ms after the save instruction `save(fixture folder)` runs: it plays the seat, or somebody else.
+    #[cfg(unix)]
+    fn savecheck_cycle(
+        pack: &R2cPack,
+        role: &'static str,
+        what: &str,
+        more: &[(&'static str, std::ffi::OsString)],
+        save: impl Fn(&std::path::Path) + Send + Sync + 'static,
+    ) -> SavecheckRun {
+        let (dir, save) = (pack.dir.clone(), std::sync::Arc::new(save));
+        let (mut cleared, mut asked) = (false, false);
+        let daemon = R2cDaemon::start(move |method, p| match method {
+            "surface.list" => r2c_ok(json!({"surfaces": [
+                {"surface_id": 7, "surface_ref": "surface:7", "role": role, "agent": "claude", "exited": false, "awakened_at": 1.0,
+                 "cwd": dir, "live_cwd": dir, "usage": {"source": "statusline", "session_file": if cleared { "S2" } else { "S1" }}},
+                {"surface_id": 8, "surface_ref": "surface:8", "role": "cso", "agent": "claude", "exited": false, "awakened_at": 1.0}]})),
+            "surface.read_text" => r2c_ok(json!({"text": cys::first_run_gates::fixtures::LIVE_TUI_AT_PROMPT, "quiet_secs": 5.0, "line_count": 40})),
+            "system.resolve_role" => r2c_ok(json!({"surface_id": 8})),
+            "feed.push" => r2c_ok(json!({"request_id": "r1"})),
+            "feed.list" => r2c_ok(json!({"items": [{"request_id": "r1", "status": "resolved", "decision": "allow", "resolver_surface": 8}]})),
+            "surface.send_text" if p["clear_first"] == true => {
+                cleared = true;
+                r2c_ok(json!({}))
+            }
+            "surface.send_text" if p["surface_id"] == 7 && !asked => {
+                asked = true;
+                let (dir, save) = (dir.clone(), std::sync::Arc::clone(&save));
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    save(&dir);
+                });
+                r2c_ok(json!({}))
+            }
+            _ => r2c_ok(json!({})),
+        });
+        let mut envs = pack.envs();
+        if role == "master" {
+            envs.push(("CYS_SAVECHECK_VERIFIER", "cso".into()));
+        }
+        envs.extend(more.iter().cloned());
+        let (rc, _out, err) = r2c_child(what, &daemon, &envs);
+        let calls = daemon.calls();
+        let to_seat = |p: &Value| p["surface_id"] == 7 && p["clear_first"] != true;
+        SavecheckRun {
+            cleared: calls.iter().any(|(m, p)| m == "surface.send_text" && p["clear_first"] == true),
+            rc,
+            error: err.lines().filter(|l| l.starts_with("error: ")).last().unwrap_or_default().to_string(),
+            told: calls.iter().filter(|(m, p)| m == "surface.send_text" && to_seat(p)).skip(1)
+                .map(|(_, p)| p["text"].as_str().unwrap_or_default().to_string()).collect(),
+        }
+    }
+
+    /// CEO-20261104-CYCLE-SAVE-GATE-FOREIGN-WRITE. Without --save-file only what belongs to the seat is its save: its own to-do file,
+    /// and for a head the restore card of its lane's SESSION_STATE.md. RED on 057ba6448: each of the four clears the seat although it
+    /// saved nothing (cys.rs:26303 takes `<cwd>/_round/SESSION_STATE.md` for every role, :26314 every to-do file there).
+    #[cfg(unix)]
+    #[test]
+    fn savecheck_another_seats_write_is_not_this_seats_save() {
+        type Case = (&'static str, &'static str, &'static str, fn(&std::path::Path));
+        let cases: [Case; 4] = [
+            ("worker", "the SESSION_STATE.md of the head", "WORKER_TODO.md",
+             |d| savecheck_put(d, "_round/SESSION_STATE.md", &savecheck_text("the head", 6000))),
+            ("worker", "the to-do file of a reviewer", "WORKER_TODO.md",
+             |d| savecheck_put(d, "_round/REVIEWER_CODEX_TODO.md", &savecheck_text("codex", 6000))),
+            ("master", "the SESSION_STATE.md of another lane", "SESSION_STATE.md",
+             |d| savecheck_put(d, "_round/SESSION_STATE.md", &savecheck_text("other lane", 6000))),
+            ("master", "a line of somebody else below the card", "SESSION_STATE.md",
+             |d| savecheck_put(d, "pack/round/SESSION_STATE.md", &(savecheck_text("before", 6000) + "- [ ] a line of the CSO\n"))),
+        ];
+        let mut wrong = Vec::new();
+        for (role, what, own, save) in cases {
+            let pack = savecheck_pack();
+            let r = savecheck_cycle(&pack, role, "cycle-own", &[], save);
+            let way_out = r.error.contains(&pack.dir.join("pack/round").join(own).display().to_string());
+            if r.cleared || r.rc != 1 || !way_out {
+                wrong.push(format!("{role}, only written: {what}: cleared={} rc={} names its own file={way_out}: {}", r.cleared, r.rc, r.error));
+            }
+        }
+        assert!(wrong.is_empty(), "taken as this seat's save, or refused without a way out:\n{}", wrong.join("\n"));
+    }
+
+    /// Controls of the test above, green on 057ba6448 too: a seat's own save clears it, also its very first one, also where the file
+    /// stands only in the cwd; and an explicit --save-file REPLACES the default list, with its whole file counted as before.
+    #[cfg(unix)]
+    #[test]
+    fn savecheck_control_a_seats_own_save_still_clears_it() {
+        type Case = (&'static str, &'static str, &'static [&'static str], fn(&std::path::Path));
+        let cases: [Case; 5] = [
+            ("worker", "its to-do file", &[], |d| savecheck_put(d, "pack/round/WORKER_TODO.md", &savecheck_text("saved", 6000))),
+            ("worker", "its first to-do file", &["pack/round/WORKER_TODO.md", "_round/WORKER_TODO.md"],
+             |d| savecheck_put(d, "pack/round/WORKER_TODO.md", "# first\n")),
+            ("worker", "its to-do file, only in the cwd", &["pack/round/WORKER_TODO.md"],
+             |d| savecheck_put(d, "_round/WORKER_TODO.md", &savecheck_text("saved", 6000))),
+            ("master", "a new card", &[], |d| savecheck_put(d, "pack/round/SESSION_STATE.md", &savecheck_text("saved", 6000))),
+            ("master", "a first SESSION_STATE.md without a card", &["pack/round/SESSION_STATE.md", "_round/SESSION_STATE.md"],
+             |d| savecheck_put(d, "pack/round/SESSION_STATE.md", "# state\n")),
+        ];
+        let mut wrong = Vec::new();
+        for (role, what, gone, save) in cases {
+            let pack = savecheck_pack();
+            for f in gone {
+                std::fs::remove_file(pack.dir.join(f)).unwrap();
+            }
+            let r = savecheck_cycle(&pack, role, "cycle-own", &[], save);
+            if !r.cleared {
+                wrong.push(format!("{role}, {what}: not cleared, rc={}: {}", r.rc, r.error));
+            }
+        }
+        let below: fn(&std::path::Path) = |d| savecheck_put(d, "pack/round/SESSION_STATE.md", &(savecheck_text("before", 6000) + "one line\n"));
+        for (named, want) in [("SESSION_STATE.md", true), ("REVIEWER_CODEX_TODO.md", false)] {
+            let pack = savecheck_pack();
+            let file = pack.dir.join("pack/round").join(named).into_os_string();
+            let r = savecheck_cycle(&pack, "worker", "cycle-save", &[("CYS_B360_SAVE_FILE", file)], below);
+            if r.cleared != want {
+                wrong.push(format!("--save-file {named}, a line written into SESSION_STATE.md: cleared={} rc={}: {}", r.cleared, r.rc, r.error));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// D5H-20261105-CYCLE-VERIFIER-NO-SIZE-SHRINK-CHECK, a file cut short IN the save. Nothing is cleared, the message has both sizes,
+    /// and the seat itself is told the way out, so it is never locked: the second try is still measured against the whole file, and
+    /// the line that the message asks for lets the third one through. RED on 057ba6448: the first cycle clears.
+    #[cfg(unix)]
+    #[test]
+    fn savecheck_a_file_cut_short_in_the_save_is_not_saved_and_the_seat_learns_the_way_out() {
+        let pack = savecheck_pack();
+        let cut = |stamp: &'static str| move |d: &std::path::Path| savecheck_put(d, "pack/round/WORKER_TODO.md", &savecheck_text(stamp, 300));
+        let mut line = String::new();
+        for stamp in ["first", "second"] {
+            let r = savecheck_cycle(&pack, "worker", "cycle-own", &[], cut(stamp));
+            assert!(!r.cleared, "{stamp} try: cleared over a file cut from 6000 to 300 bytes");
+            // 84 = nothing sent, held: the automatic cycle tries again by itself; 1 would stop it until somebody resets it
+            assert_eq!(r.rc, EXIT_CYCLE_TARGET_BUSY, "{stamp} try: {}", r.error);
+            for part in ["WORKER_TODO.md", "6000", "300"] {
+                assert!(r.error.contains(part), "{stamp} try: no {part} in: {}", r.error);
+            }
+            assert_eq!(r.told.len(), 1, "{stamp} try: the seat is told once: {:?}", r.told);
+            assert!(r.told[0].contains("6000") && r.told[0].contains("300"), "{stamp} try: {}", r.told[0]);
+            line = r.told[0].split("<!--").nth(1).and_then(|l| l.split("-->").next()).map(|l| format!("<!--{l}-->\n")).expect("the line to write");
+        }
+        let r = savecheck_cycle(&pack, "worker", "cycle-own", &[], move |d| {
+            savecheck_put(d, "pack/round/WORKER_TODO.md", &(savecheck_text("third", 300) + &line))
+        });
+        assert!(r.cleared, "the seat did what it was told and is still locked, rc={}: {}", r.rc, r.error);
+    }
+
+    /// The same fault, a file cut BETWEEN two cycles: it is measured against the last good check, not against what stands there when
+    /// the next cycle begins. Put back, it passes. RED on 057ba6448: the second cycle clears.
+    #[cfg(unix)]
+    #[test]
+    fn savecheck_a_file_cut_between_two_cycles_is_measured_against_the_last_good_check() {
+        let pack = savecheck_pack();
+        let whole = |d: &std::path::Path| savecheck_put(d, "pack/round/WORKER_TODO.md", &savecheck_text("saved", 7000));
+        let first = savecheck_cycle(&pack, "worker", "cycle-own", &[], whole);
+        assert!(first.cleared, "the good save, rc={}: {}", first.rc, first.error);
+        savecheck_put(&pack.dir, "pack/round/WORKER_TODO.md", "");
+        let r = savecheck_cycle(&pack, "worker", "cycle-own", &[], |d| savecheck_put(d, "pack/round/WORKER_TODO.md", &savecheck_text("after", 400)));
+        assert!(!r.cleared && r.error.contains("7000") && r.error.contains("400"), "cleared={} rc={}: {}", r.cleared, r.rc, r.error);
+        let back = savecheck_cycle(&pack, "worker", "cycle-own", &[], |d| savecheck_put(d, "pack/round/WORKER_TODO.md", &savecheck_text("back", 6900)));
+        assert!(back.cleared, "the text is back, rc={}: {}", back.rc, back.error);
+    }
+
+    /// The same fault, the card: a file that had one and has none (or half of one) is not saved, whatever its size and although a copy
+    /// stands in the archive. A new card passes. RED on 057ba6448: both clear.
+    #[cfg(unix)]
+    #[test]
+    fn savecheck_a_lost_card_is_not_saved_even_beside_an_archive_copy() {
+        let whole = savecheck_text("before", 6000);
+        let half = whole.replace("<!-- restore-card v1 end -->\n", "");
+        for (name, text) in [("no card", format!("# work\n{}", "a line without a card\n".repeat(270))), ("half a card", half)] {
+            let pack = savecheck_pack();
+            let r = savecheck_cycle(&pack, "worker", "cycle-own", &[], move |d| {
+                savecheck_put(d, "pack/round/archive/WORKER_TODO.md.20261222T235900.md", "a copy\n");
+                savecheck_put(d, "pack/round/WORKER_TODO.md", &text)
+            });
+            assert!(!r.cleared && r.error.contains("restore card"), "{name}: cleared={} rc={}: {}", r.cleared, r.rc, r.error);
+            if name == "no card" {
+                let r = savecheck_cycle(&pack, "worker", "cycle-own", &[], |d| savecheck_put(d, "pack/round/WORKER_TODO.md", &savecheck_text("again", 6000)));
+                assert!(r.cleared, "the card is back, rc={}: {}", r.rc, r.error);
+            }
+        }
+    }
+
+    /// Controls of the three tests above, green on 057ba6448 too: what is no loss still clears. A rotation by our own rotator (the real
+    /// script), a file that got a little shorter, and the forced way over a cut file, after which the short file is the new measure.
+    #[cfg(unix)]
+    #[test]
+    fn savecheck_control_a_rotation_a_shorter_text_and_the_forced_way_still_clear() {
+        let pack = savecheck_pack();
+        savecheck_put(&pack.dir, "pack/round/WORKER_TODO.md", &savecheck_text("before", 70_000));
+        let r = savecheck_cycle(&pack, "worker", "cycle-own", &[], |d| {
+            let tool = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("cysjavis-pack/bin/javis_state_rotate.py");
+            let out = cys::python_command("python3").args(["-I", "-B"]).arg(tool).arg(d.join("pack/round/WORKER_TODO.md"))
+                .args(["--target-bytes", "20000"]).output().expect("python3");
+            assert!(out.status.success(), "the rotator: {out:?}");
+        });
+        let left = std::fs::metadata(pack.dir.join("pack/round/WORKER_TODO.md")).unwrap().len();
+        assert!(left < 30_000, "the rotator did not run: {left} bytes");
+        assert!(r.cleared, "a rotation from 70000 to {left} bytes, rc={}: {}", r.rc, r.error);
+
+        let pack = savecheck_pack();
+        let r = savecheck_cycle(&pack, "worker", "cycle-own", &[], |d| savecheck_put(d, "pack/round/WORKER_TODO.md", &savecheck_text("shorter", 3500)));
+        assert!(r.cleared, "6000 to 3500 bytes, rc={}: {}", r.rc, r.error);
+
+        let pack = savecheck_pack();
+        savecheck_put(&pack.dir, "pack/round/WORKER_TODO.md", &savecheck_text("before", 9000));
+        let cut = |d: &std::path::Path| savecheck_put(d, "pack/round/WORKER_TODO.md", &savecheck_text("cut", 300));
+        let r = savecheck_cycle(&pack, "worker", "cycle-own", &[("CYS_SAVECHECK_FORCED", "1".into())], cut);
+        assert!(r.cleared, "--force-no-verify, rc={}: {}", r.rc, r.error);
+        let r = savecheck_cycle(&pack, "worker", "cycle-own", &[], |d| savecheck_put(d, "pack/round/WORKER_TODO.md", &savecheck_text("next", 320)));
+        assert!(r.cleared, "the cycle after a forced one, rc={}: {}", r.rc, r.error);
+    }
+
     // ── ★(B-360 R2 revise) area B · `cys boot` under the head's option (a) ──────────────────────────────────────────
     // `cys boot` keeps its exit class (0/1/75/78 as at 11717c44: javis_bootstrap step 4 exempts only 75/78). Kept panes
     // are carried by the JSON and a kept-pane record (no ping, no re-adopt, no next-boot reconcile). node-recover's
@@ -60009,15 +63774,14 @@ mod b360_tests {
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
-    /// Carrier (A) · coordinator hazard (an exit path inside the outermost command): the only `process::exit` reachable
-    /// inside boot / restore / launch-agent / node-recover / pack-update is `connect()`'s autostart refusal on the first
-    /// failed connection (here forced by a `pack-dept-zz` pack whose socket lacks `cys-dept-zz`, so nothing is spawned).
-    /// KeptPaneScope's Drop does not run there, so no notice is sent — and none could be: the daemon is unreachable at
-    /// that moment. What must hold: every kept-pane record written before the exit is on disk (record_kept_pane appends
-    /// at the kept-pane exit), and nothing is attempted against master. Here: worker's in-seat directive is UNKNOWN
-    /// (recorded), then the socket disappears and cso's fresh launch hits the refusal → exit 2.
-    /// Cannot be red on 95a597e0: records already exist there (area R) and there is no notice to lose; it pins the
-    /// exit-path contract for the notice added on top.
+    /// Carrier (A) · coordinator hazard (an exit path inside the outermost command). Until A4578 A5 the only
+    /// `process::exit` reachable inside boot / restore / launch-agent / node-recover / pack-update was `connect()`'s
+    /// autostart refusal (exit 2 here, forced by a `pack-dept-zz` pack whose socket lacks `cys-dept-zz`). A5 P1: no client
+    /// starts a daemon and `connect()` exits nothing; on the dead daemon cso's fresh launch fails with the refusal line,
+    /// restore counts it failed and ends 1, and the run's notice at its end cannot reach the daemon. What must hold, as
+    /// before: every kept-pane record written before is on disk (record_kept_pane appends at the kept-pane exit), and
+    /// nothing reaches the daemon for master. Here: worker's in-seat directive is UNKNOWN (recorded), then the socket
+    /// disappears and cso's fresh launch meets the dead daemon.
     #[cfg(unix)]
     #[test]
     fn b360_r2r_c5_an_exit_inside_the_command_keeps_the_records_and_attempts_no_notice() {
@@ -60067,8 +63831,8 @@ mod b360_tests {
             .collect();
         let calls = daemon.calls();
         let mut failures = Vec::new();
-        if rc != EXIT_AUTOSTART_REFUSED || !err.contains("autostart 거부") {
-            failures.push(format!("exit {rc} (want the autostart refusal {EXIT_AUTOSTART_REFUSED})\n{out}\n{err}"));
+        if rc != 1 || !err.contains("is not running") {
+            failures.push(format!("exit {rc} (want 1 and the refusal line: cso's launch met the dead daemon)\n{out}\n{err}"));
         }
         if records.len() != 1 || records[0]["role"] != "worker" || records[0]["outcome"] != "unknown" {
             failures.push(format!("the record written before the exit is not on disk: {records:?}"));
@@ -61270,7 +65034,7 @@ mod b360_tests {
     fn r3x_kept_pane_labels() -> std::collections::BTreeSet<String> {
         let mut labels = std::collections::BTreeSet::new();
         for write in [Some("launch"), Some("directive"), Some("adoption"), Some("recover"), None] {
-            for rc in [EXIT_DIRECTIVE_REFUSED, EXIT_WRITE_OUTCOME_UNKNOWN] {
+            for rc in [EXIT_DIRECTIVE_REFUSED, EXIT_WRITE_OUTCOME_UNKNOWN, EXIT_RULES_NOT_DELIVERED] {
                 let records = write.map(|w| vec![json!({"role": "r3x", "write": w, "surface_id": 9})]).unwrap_or_default();
                 KEPT_PANE_RUN.with(|r| *r.borrow_mut() = Some(KeptPaneRun { command: "boot", records }));
                 let row = boot_launch_kept_pane("r3x", "claude", false, rc);
@@ -62882,3 +66646,29 @@ mod held_0153_cli_tests {
         assert_eq!(row.split('\t').collect::<Vec<_>>(), ["w1-2", "surface:7", "expired", "surface:3", "65s", "12", "a b c"], "{row:?}");
     }
 }
+// A4578 RED stubs (head 684, 12-16: "stubs first; no product path may reach a todo!()"). Replaced by the slice code.
+#[cfg(all(test, unix))] #[path = "cys/launch_reuse_tests.rs"] mod launch_reuse_tests;
+
+/// A4578 M1-l (addendum-2 M1 row 5): Windows in-seat reconnect accepts a pane only when its injected folder is the
+/// recorded one (a trailing separator and ASCII case do not count). A pane with no injected env is refused (v0.15.5);
+/// with no recorded folder, or no injected folder reported, the v0.15.5 rule (any injected env) stays.
+fn windows_reconnect_accepts(env_injected: bool, injected_folder: Option<&str>, recorded: Option<&str>) -> bool {
+    if !env_injected {
+        return false;
+    }
+    match (injected_folder, recorded) {
+        (Some(i), Some(r)) => {
+            let t = |s: &str| s.trim_end_matches(['/', '\\']).replace('/', "\\").to_ascii_lowercase(); // S1-R1 R10: "/" = "\"
+            t(i) == t(r)
+        }
+        _ => true,
+    }
+}
+#[cfg(test)] #[path = "cys/a4578_red_tests.rs"] mod a4578_red_tests;
+#[cfg(test)] #[path = "cys/a4578_a5_tests.rs"] mod a4578_a5_tests;
+#[cfg(test)] #[path = "cys/a4578_s6_tests.rs"] mod a4578_s6_tests;
+#[cfg(test)] #[path = "cys/a6682_update_tests.rs"] mod a6682_update_tests;
+#[cfg(test)] #[path = "cys/a4578_s2_tests.rs"] mod a4578_s2_tests;
+#[cfg(test)] #[path = "cys/a5816_p2_tests.rs"] mod a5816_p2_tests;
+#[cfg(test)] #[path = "cys/seat_fence_cli_tests.rs"] mod seat_fence_cli_tests;
+#[cfg(all(test, unix))] #[path = "cys/a7372_codex_start_tests.rs"] mod a7372_codex_start_tests;

@@ -288,6 +288,57 @@ def main():
     check("observed status_samples counts the liveness reads the plan made (2: view merge + target liveness)",
           d.get("observed", {}).get("status_samples") == 2, d.get("observed", {}).get("status_samples"))
 
+    # ── 0156-ROSTER: desired_roster.json is GONE. With its last good copy (.bak) beside it that is damage, not a fresh install:
+    #    worker-2 is dead, topology.json has already lost it, and only the copy still names it. ──────────────────────────────
+    gone = rig.topo(["master", "worker-1"], rev=3)
+    copy = {os.path.join("phoenix", "desired_roster.json.bak"): rig.desired(rig.ROLES, rev=3)}
+    desired_path, said, real_log = os.path.join(R.phx, "desired_roster.json"), [], m.log
+    m.log = said.append
+    try:
+        R.world(desired=None, topo=gone, live=rig.LIVE_W2_GONE, files=copy)
+        code, d, _ = plan()
+        check("ROSTER plan: gone + good copy -> worker-2 is a target, never a certified empty",
+              d.get("targets") == ["worker-2"] and "retention_missing:desired_roster" in reasons_of(d),
+              "%r %r %r" % (d.get("outcome"), d.get("targets"), reasons_of(d)))
+        del said[:]
+        roster, _tombs = m.observe_and_persist_roster(None)     # the way in of restore, roster, reconcile, inherit and deploy
+        with open(desired_path, encoding="utf-8") as fh:
+            written = json.load(fh)
+        check("ROSTER observe: the role of the copy is in the view and in the file that is written back",
+              "worker-2" in roster and "worker-2" in written["roster"], "%r %r" % (sorted(roster), sorted(written["roster"])))
+        check("ROSTER observe: a healthy topology settles the closed seats, so nothing is held",
+              "recovered_from" not in written, written.get("recovered_from"))
+        check("ROSTER observe: the use of the copy is written down", any("desired_roster.json.bak" in x for x in said), said)
+
+        R.world(desired=None, topo=dict(gone, tombstones=["worker-2"], tombstones_rev=4), live=rig.LIVE_W2_GONE, files=copy)
+        code, d, _ = plan()
+        check("ROSTER control: a seat closed on purpose after the copy was made stays closed",
+              d.get("targets") == [] and d.get("observed", {}).get("view_tombstones") == ["worker-2"],
+              "%r %r" % (d.get("targets"), d.get("observed", {}).get("view_tombstones")))
+
+        R.world(desired=None, topo=None, live=rig.LIVE_W2_GONE, files=copy)
+        res = m.run_restore(None, ticket="roster-404", stub=True, print_result=False)
+        check("ROSTER restore: no topology to settle the closed seats -> held and NAMED, as after a torn file, not NOOP",
+              res.get("phoenix_restore") == "DEGRADED" and res.get("held_roles") == ["worker-2"],
+              "%r %r" % (res.get("phoenix_restore"), res.get("held_roles")))
+
+        # no copy to use, but the trace of an earlier life: the same start as today, and it is said
+        R.world(desired=None, topo=gone, live=rig.LIVE_W2_GONE,
+                files={os.path.join("phoenix", "desired_roster.json.corrupt-20261222T000000-000001"): rig.CORRUPT})
+        del said[:]
+        code, d, _ = plan()
+        check("ROSTER trace without a copy: not certified empty, and the trace is named",
+              d.get("outcome") == "uncertified" and "retention_missing:desired_roster" in reasons_of(d)
+              and any("corrupt-20261222T000000-000001" in x for x in said), "%r %r %r" % (d.get("outcome"), reasons_of(d), said))
+
+        R.world(desired=None, topo=gone, live=rig.LIVE_W2_GONE)
+        del said[:]
+        code, d, _ = plan()
+        check("ROSTER control: no copy and no trace = a fresh install, as today, without a word",
+              d.get("outcome") == "empty" and reasons_of(d) == [] and said == [], "%r %r %r" % (d.get("outcome"), reasons_of(d), said))
+    finally:
+        m.log = real_log
+
     R.close()
     return check.finish()
 

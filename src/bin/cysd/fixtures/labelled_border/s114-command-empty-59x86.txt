@@ -1,0 +1,84 @@
+⏺ xxxx(x=/xxxxx/xxx/.xxx/xxxx-xxxx-xxxx-0/xxxxx;
+      x=$x/_xxxxxxxx/x0000; xxxx
+      xxxxx -x -- "[xxxx-0 xxxx -> xxxxxxxx-xxxxx x000]
+      xxxxxx xxxxxxx, xxxxxx xx 00-00 00:00 xxx…)
+  ⎿  0000가 00가 00가 가가가 00가 00가 00가 xxx
+     xxxxxx (xxxxx 0)
+     x000 xx=0
+     … +00 xxxxx (xxxx+x xx xxxxxx)
+
+⏺ xxx xxxxx xxx xxxxxx. xxxxxx x xxxxxx xx xxxxxx xxxx,
+  x'xx xxxxx xxxx xxxx xxxx xxxxxx xx xxx xxxxxx xxx xxxx.
+
+⏺ xxxx(x=/xxxxx/xxx/.xxx/xxxx-xxxx-xxxx-0;
+      x=$x/xxxxx/_xxxxxxxx/x0000
+      xxx -x 'x|^0\. xxxxx xxx xxxxx xxxx (x0000).*|0.
+      xxxxx xxx xxxxx xxxx (x0000) xxxxx xx xxx xxxxxx…)
+  ⎿  xxxxx /xxxxx/xxx/.xxx/xxxx-xxxx-xxxx-0/xxxxx/xxxx
+     xxx_xxxxx.xx xxxxx=0000-00-00x00:00:00x (00000 ->
+      00000 xxxxx; xxxxxxxx xxxx, xx xxx, xxxx xx xxxx
+     … +00 xxxxx (xxxx+x xx xxxxxx)
+
+⏺ xxx xxxxx xx xxxxx, xxx x000 xxx x000 xxx xxxxxxx. x000
+  xxxxx "xxxxxxx", xxx xxx xxxxxx xxxxxxx xxxxxxx xxxxx
+  xxxx, xx x'xx xxxx xxxxxx.
+
+⏺ xxxx(xxx xxxx-xxxxxx --xxxxxxx xxxxxxx:000 | xxxx -x '^
+      *$' | xxxx -00; xxxx =====000; xxx xxxx-xxxxxx
+      --xxxxxxx xxxxxxx:000 | xxxx -x '^ *$' | xxxx -00;
+      x=$(xxx xxx…)
+  ⎿  › [xxxx-0 xxxx -> xxxxxxxx-xxxxx x000]
+       xxxxxx xxxxxxx, xxxxxx xx 00-00 00:00
+       xxx, xxxxx xx xxx xxxx xxxxxxx xx: xxxx /
+     … +00 xxxxx (xxxx+x xx xxxxxx)
+
+⏺ xxxx xxxxxxxxx xxx xxxxxxx. xxx xx 00:00 xxxxx xxx xxxx,
+  xx x'xx xxxx xxxxxx-0.
+
+⏺ xxxx(x=/xxxxx/xxx/.xxx/xxxx-xxxx-xxxx-0/xxxxx/_xxxxxxxx/x
+      0000
+      xxxxx -x -- "[xxxx-0 xxxx -> xxxxxx-0] x0000x, x000:
+      xxxxxx xxxx xxxx 00:00 xxx. xxxx xxxxx 00:00, xx x…)
+  ⎿  xxxxxx (xxxxx 00)
+     xxxx xx=0
+     0000가 00가 00가 가가가 00가 00가 00가 xxx
+
+⏺ xxxxxx xxxx: xxxxxx-0 xxx xxxx xxxx xxxx (x000) xxx. xx
+  xxxx xxx xxxxx xx 00:00, xx xxxxxxxxxx xxxxx xx xxxx, xxx
+  xx xxx xxxxxxx xx xxxx xxxx. xxxxxx-0'x xxxxx xx 00
+  xxxxxxxx xxxx, xx xx xxxx xxx xxxxx xx xxxx.
+
+  xxx 00:00 xxxx xxxx xxx xx xxxx xxx xxx xxxxx xxxxx xxx
+  xxxxxxx:
+
+  xxx: xxxx xxx xxxx xxx xxxx xxxxxx xxxxx?
+  xxxx: xxxxxxxx-xxxxx x000
+  xxx: 00:00
+  ────────────────────────────────────────
+  xxx: xxx xxx xxxx xxxxx xx xxx xxxx xxxx xxxx xxxx?
+  xxxx: xxxxxxxx-xxxxx x000
+  xxx: 00:00
+  ────────────────────────────────────────
+  xxx: xxxxxxxxxx xxxxxxxx xxx xxx xxxxx xxxxxx xxxx
+    xxxxx
+  xxxx: xxxxxx x000
+  xxx: xx xxxxx xxxx; xxxxxx xxx xxx xxxxxxxx xxxxxx xxxx
+    xxx xxxxxxxxx xxxx
+
+  xxxxxx-0 xxx xxx xxxxx xxxxxxxxxx, xxx xxxxxx xxx xxx
+  xxxxxx xx xxxxxxxx'x xxxxxxx xxxxxxx.
+
+  xxxxx xxxxx xxxxx xxx xxxx
+  0. xxxxxxx xx xxx xxxxxx, xxx xxx 00:00 xxxxxxxxx xxxxx
+     xxx xxx xxx xx xxx xxxxxxxxx xxx. xxxxx xxxx, xxxxxxx
+     xxxxx xx xxx xxxxxx.
+  0. xxxx xxx xxx (x000), xxxx xxx xxxxxxxx (x000),
+     xxxxxxxxx xxx xxxxx xxxxx.
+
+✻ xxxxxxxxx xxx 00x · xxxx 가가 0:00
+
+──────────────────────────── xxxx-0 가가가 가가 가가 가가 ─
+❯ 
+───────────────────────────────────────────────────────────
+  Opus 0.0 · CTX 00% · 0d 00%
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 0 ag…

@@ -19,7 +19,7 @@ import { roleDotColor } from "./appearance";
 import { seatPriority, annotateRoles, tidyHoles } from "./seatlayout";
 import { advanceGhostStrikes } from "./wsreconcile";
 import { deptLiveRoles } from "./deptprogress";
-import { dupRoleCounts, paneTitle, paneDetails } from "./panetitle"; // ★WP13 표시 함수(순수) — 대역 대신 진짜를 태운다
+import { dupRoleCounts, paneTitle, paneDetails, orderListSuffix } from "./panetitle"; // ★WP13 표시 함수(순수) — 대역 대신 진짜를 태운다
 
 declare const Bun: { Transpiler: new (o: { loader: "ts" }) => { transformSync(code: string): string } };
 
@@ -265,7 +265,7 @@ interface FakeRt {
   termHost: { scrollTop: number };
   el: Record<string, never>;
 }
-const FNS = ["collectSids", "setRoleDot", "paintRoleDot", "paintUnknownSafely", "sweepRoleDots", "projectListArrival", "pumpRoleActivity", "onVisibilityReturn", "refreshPaneTitles"];
+const FNS = ["collectSids", "setRoleDot", "paintRoleDot", "paintUnknownSafely", "sweepRoleDots", "projectListArrival", "pumpRoleActivity", "onVisibilityReturn", "refreshPaneTitles", "isCodexRow", "extractCodexToSeatTabs"]; // P17: isCodexRow is real code the adoption loop now calls; U1: so is extractCodexToSeatTabs (the tick)
 
 function harness() {
   const mono = { t: 50_000 };
@@ -309,7 +309,7 @@ function harness() {
     panes, renderUsage: nothing,
     // ★WP13: refreshPaneTitles 가 쓰는 표시 함수는 이제 ./panetitle 의 순수 함수다(DOM 불필요) — 대역이 아니라
     //   진짜를 넣는다. 서명이 바뀌면(번호 인자) 여기서 ReferenceError/형 오류로 드러난다(이 파일 머리말 ② 규약).
-    paneTitle, paneDetails, dupRoleCounts,
+    paneTitle, paneDetails, dupRoleCounts, orderListSuffix, // A5838 R2: the tile's suffix
     makePane: async (sid: number, _title: string, sk?: string): Promise<FakeRt> => {
       const rt = makeRt(sid, sk);
       panes.set(paneKey(sid, sk), rt);

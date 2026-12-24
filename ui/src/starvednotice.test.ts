@@ -179,8 +179,8 @@ describe("★R2F-UI(A3 m1) 코드가 아예 없는 payload(0.14.42 데몬) — �
     expect(starvedHumanNeeded("wait", "input_pending")).toBe(false);
     expect(starvedHumanNeeded("phantom_count", "busy")).toBe(true);
   });
-  it("접두 목록(STARVED_LEGACY_CALM_PREFIXES)은 정확히 9개 — 데몬 wait 7 + approval_pending + paused · 서로 겹치지 않는다(어느 접두도 다른 접두의 접두가 아니다)", () => {
-    expect([...STARVED_LEGACY_CALM_PREFIXES].sort()).toEqual(["approval_pending", "busy", "delivery_interval", "human_typing", "paused", "prompt_not_ready", "queue_paused", "quiescing", "settle"]);
+  it("접두 목록(STARVED_LEGACY_CALM_PREFIXES)은 정확히 11개 — 데몬 wait 9 + approval_pending + paused · 서로 겹치지 않는다(어느 접두도 다른 접두의 접두가 아니다)", () => {
+    expect([...STARVED_LEGACY_CALM_PREFIXES].sort()).toEqual(["approval_pending", "busy", "delivery_interval", "first_answer_pending", "human_typing", "limit_wait", "paused", "prompt_not_ready", "queue_paused", "quiescing", "settle"]);
     for (const a of STARVED_LEGACY_CALM_PREFIXES) for (const b of STARVED_LEGACY_CALM_PREFIXES) if (a !== b) expect({ a, b, 겹침: b.startsWith(a) }).toEqual({ a, b, 겹침: false });
   });
   it("calm 사유는 대기 제목·대체 문장·idle 로 뜨고 id 는 그대로다(OS 배너는 없다)", () => {
@@ -214,6 +214,8 @@ describe("★R2F-UI(A3 m1) 데몬 어휘 핀 — 접두 목록은 데몬 소스�
       BLOCKED_SETTLE_BUDGET: false, // wait(settle — 다음 틱에 스스로 풀린다)
       BLOCKED_PAUSED_KILL_SWITCH: false, // paused
       BLOCKED_QUEUE_PAUSED: false, // wait(queue_paused)
+      BLOCKED_FIRST_ANSWER: false, // wait(first_answer_pending — A4578 S1 1d: the seat's first answer or FIRST_ANSWER_WAIT_MAX_SECS releases it)
+      BLOCKED_LIMIT_WAIT: false, // wait(limit_wait — S11: the seat waits at its usage limit, it ends with the limit)
       // TABLE = reading of a CODE-LESS (pre-0.14.45) payload. true does not mean a held receiver needs a human; it means a code-less
       // receiver_held cannot be told apart from one that does (not a calm prefix). Live daemons send remedy_code wait (governance.rs:8941-8943)
       // and are calm. See B-306.

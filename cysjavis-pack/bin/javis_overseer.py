@@ -17,7 +17,7 @@ absent (live), L1 erased output, L5 not English, L6 report kind; I1 / I2 exempti
 for the seat, never NOW by code). Classes (contract line 1): STOPPED / FALSE_REPORT / a seat's IDLE grade = NOW; counted SLOPPY,
 episodes found already closed, missed ticks = DAILY; clean rounds, closings, proof-of-life, zeros = LEDGER.
 Receivers (contract line 2): about a worker, reviewer or the CSO -> the head; about the head, a lane stop or the overseer
-itself -> the head office (the base lane's master); a receiver with an open STOPPED episode gets nothing - its lines go one
+itself -> the head office (the base lane's master); a receiver with an open STOPPED episode gets nothing but the overseer seat's rows wake (the rule in seats_due); its lines go one
 level up as ONE combined line (line 3). One message per episode, again when its measure doubles, at most 3 (line 4).
 Thresholds, patterns and hours: resources/overseer_thresholds.json (OVERSEER_THRESHOLDS overrides the path).
 Writes: <pack>/round/overseer/ only (ledger.jsonl, findings.jsonl, findings/, rounds/, daily/, outbox/, seat-grades.jsonl).
@@ -291,7 +291,7 @@ def read_msg(path, n=65536):
         return fh.read(n * 4).decode("utf-8", "replace")[:n], None
 
 
-def read_tail(path, n):
+def read_tail(path, n, *, expected=None):
     """The last n bytes of a REGULAR file, or None (refused or unreadable): never under a cloud-managed root, never an
     evicted file (stat, then the flag again from the opened descriptor), never a FIFO / device / directory.
     19b I/O site (head 605): becomes javis_safe_io.read_regular (branch s1-safeio) in one line when that helper lands.
@@ -308,8 +308,13 @@ def read_tail(path, n):
         st_ = os.fstat(fd)
         if getattr(st_, "st_flags", 0) & SF_DATALESS or not stat.S_ISREG(st_.st_mode):
             return None
+        if expected is not None and _claim_stamp(st_) != expected:
+            return None
         fh.seek(max(0, st_.st_size - n))
-        return fh.read(n)
+        data = fh.read(n)
+        if expected is not None and _claim_stamp(os.fstat(fd)) != expected:
+            return None
+        return data
 
 
 def seat_model(session_file, tail=262144):
@@ -333,7 +338,7 @@ def seat_model(session_file, tail=262144):
     return model
 
 
-def h16_file(path, full=False):
+def h16_file(path, full=False, *, expected=None):
     """sha16 of a file's bytes (full=True: the whole SHA-256, for the claim check), or None: a path under a cloud-managed
     root, an evicted (SF_DATALESS) file, an open that fails. The dataless flag is read again from the OPENED descriptor (fstat) before the first read, so a file evicted
     between the stat and the open is still never read (codex-2 r2 race model)."""
@@ -345,11 +350,22 @@ def h16_file(path, full=False):
     except OSError:
         return None
     with os.fdopen(fd, "rb") as fh:
-        if getattr(os.fstat(fd), "st_flags", 0) & SF_DATALESS:
+        st = os.fstat(fd)
+        if getattr(st, "st_flags", 0) & SF_DATALESS:
+            return None
+        if expected is not None and (not stat.S_ISREG(st.st_mode) or _claim_stamp(st) != expected):
             return None
         d = hashlib.sha256()
-        for b in iter(lambda: fh.read(1 << 20), b""):
+        left = st.st_size if expected is not None else None
+        while left is None or left > 0:
+            b = fh.read(1 << 20 if left is None else min(left, 1 << 20))
+            if not b:
+                break
             d.update(b)
+            if left is not None:
+                left -= len(b)
+        if expected is not None and (left != 0 or _claim_stamp(os.fstat(fd)) != expected):
+            return None
     return d.hexdigest() if full else d.hexdigest()[:16]
 
 
@@ -572,7 +588,7 @@ def oserror_text(e):
     """A refusal or another OSError as 'reason: detail', for a line of the round's ledger."""
     if isinstance(e, Refused):
         return "%s: %s" % (e.reason, e.detail)
-    return "%s: %s" % (type(e).__name__, e.strerror or e)
+    return "%s: %s" % (type(e).__name__, getattr(e, "strerror", None) or e)
 
 
 class Records:
@@ -586,6 +602,9 @@ class Records:
         self.recs = {}        # role -> [(t, kind, data, path, line)]
         self.sess_role = {}
         self.sess_last = {}
+        self.sev = {}         # S8: (role, session id) -> sorted event times
+        self.read = {}        # S8: transcript file read -> the role it was read under
+        self.span = (t_from, t_to, tail_bytes)
         self.before = {}      # role -> its last tool event BEFORE the read window (codex r1 M5 / gemini 1: the anchor)
         self.refused = []     # records not read, each one said in every ledger line built from these records ("off")
         db = os.path.join(state_dir(), "analytics.db")
@@ -610,11 +629,12 @@ class Records:
                     if sid:
                         self.sess_role[sid] = role
                         self.sess_last[sid] = max(ts, self.sess_last.get(sid, 0))
+                        self.sev.setdefault((role, sid), []).append(ts)
                     self.lines += 1
             finally:
                 con.close()
             self.files += 1
-        for v in self.ev.values():
+        for v in list(self.ev.values()) + list(self.sev.values()):
             v.sort()
         idx = {}
         for pat in CFG["transcript_globs"]:
@@ -624,9 +644,17 @@ class Records:
                 except OSError:
                     continue
                 for nm in names:
-                    if nm.endswith(".jsonl") and nm[:-6] in self.sess_role and nm[:-6] not in idx:
-                        idx[nm[:-6]] = os.path.join(d, nm)
-        for sid, p in idx.items():
+                    if nm.endswith(".jsonl") and nm[:-6] in self.sess_role:
+                        p = os.path.join(d, nm)
+                        try:
+                            w = os.path.getmtime(p)
+                        except OSError as e:      # gone since the listing: skipped and said, the round goes on
+                            self.refused.append("records: transcript %s skipped (%s)" % (p, oserror_text(e)))
+                            continue
+                        if nm[:-6] not in idx or w > idx[nm[:-6]][0]:     # one id in two folders (the seat changed its
+                            idx[nm[:-6]] = (w, p)                         # account folder): the newer written counts
+        self.idx = {sid: p for sid, (_, p) in idx.items()}       # S8: session id -> the transcript the globs found
+        for sid, p in self.idx.items():
             self._parse(p, self.sess_role[sid], t_from, t_to, tail_bytes)
         for v in self.recs.values():
             v.sort(key=lambda r: r[0])
@@ -640,8 +668,8 @@ class Records:
         out = self.recs.setdefault(role, [])
         try:    # a regular file only: a FIFO, device, link or evicted file is Refused, never waited on
             fd = open_regular(path)
-        except OSError as e:    # gemini 2(3): ONE such transcript in the shared projects folders is skipped and said, the
-            self.refused.append("records: transcript %s skipped (%s)" % (path, oserror_text(e)))    # round / replay goes on
+        except (OSError, ValueError) as e:  # gemini 2(3): ONE such transcript in the shared projects folders is skipped and
+            self.refused.append("records: transcript %s skipped (%s)" % (path, oserror_text(e)))    # said, the round goes on
             return
         with os.fdopen(fd, "rb") as fh:
             start, lineno = 0, 0
@@ -657,6 +685,7 @@ class Records:
                 skipped = fh.readline()
                 lineno += 1 if skipped.endswith(b"\n") else 0
             self.files += 1
+            self.read[path] = role
             for raw in fh:
                 lineno += 1
                 if b'"timestamp"' not in raw:
@@ -788,6 +817,27 @@ class Records:
     def roles(self):
         return sorted(set(self.act) | set(self.ev))
 
+    def view(self, role, sid, path):
+        """S8: ONE session of a role (its file and its events) - what that role is graded from, None = its file was not
+        read. A file the counted checks read under this role is reused; any other is read into this view only, so the
+        counted checks keep exactly their own evidence (codex M3)."""
+        v = object.__new__(Records)
+        v.__dict__.update(self.__dict__)
+        if self.read.get(path) == role:
+            v.recs = {role: [x for x in self.recs.get(role, []) if x[3] == path]}
+            v.sends = [s for s in self.sends if s["path"] == path]
+        else:
+            v.recs, v.read, v.refused = {}, {}, []
+            v._parse(path, role, *self.span)
+            if path not in v.read:
+                return None
+            v.recs[role].sort(key=lambda r: r[0])
+            v._sends()
+        v.rtimes = {role: [x[0] for x in v.recs[role]]}
+        v.act = v.ev = {role: self.sev.get((role, sid), [])}
+        v.before = {}
+        return v
+
 
 def pair_deliveries(rec, expired):
     """Replay: a send's end = its delivery into the receiver's session (text match), or its expiry (queue-expired.json).
@@ -839,6 +889,8 @@ class State:
         self.done_grades = set()
         self.last_wake = None
         self.last_rows_wake = None
+        self.rows_wakes = []
+        self.reached = {}         # seat surface -> the last wake line DELIVERED to it
         self.daily = {}
         self.counts = {}
         self.found_keys = set()
@@ -871,6 +923,9 @@ class State:
             self.last_wake = parse_ts(f["t"])
             if f.get("kind") == "rows":
                 self.last_rows_wake = f
+                self.rows_wakes.append(f)
+        elif ev == "reached":
+            self.reached[f["seat"]] = f
         elif ev == "daily":
             self.daily[f["to"]] = f["date"]
             self.counts[f["to"]] = []
@@ -1018,7 +1073,13 @@ CLAIM_TOK = re.compile(r"[~/A-Za-z0-9_.\-][A-Za-z0-9_.\-~/+@%=]*")
 CLAIM_HASH_WORD = re.compile(r"(?i)(?:sha(?:-?256)?(?:-?16)?|sha16|hash|checksum|digest)\W{0,4}$")
 CLAIM_NOT_CURRENT = re.compile(r"(?i)\b(?:was|old|before|previous(?:ly)?|prior|pre-\w+|not|expected|superseded|stale|baseline|from|instead of|no longer)\W{0,12}(?:sha\w*\W{0,3})?$")
 CLAIM_PART_WORD = re.compile(r"(?i)\b(?:body|text|table|receipt|field|slice|diff|listing|output|message|line|row|screen|tree|commit|signature|id)\W{0,3}(?:sha\w*\W{0,3})?$")
+CLAIM_FIRST_LINES = re.compile(r"first\s+([0-9]{1,9}|[a-z]+)\s+lines?", re.I)
+CLAIM_LINE_RANGE = re.compile(r"(?:lines\s+([0-9]{1,9})\s*[-–]\s*([0-9]{1,9})|L([0-9]{1,9})\s*[-–]\s*L([0-9]{1,9}))", re.I)
+CLAIM_LINE_HINT = re.compile(r"\bfirst\b.*\bline(?:s)?\b|\blines?\s+[0-9]|(?<![#\w])L[0-9]+\b", re.I)
+CLAIM_LINE_WORDS = dict(zip("two three four five six seven eight nine ten".split(), range(2, 11)))
 CLAIM_TIGHT = re.compile(r"(?i)^[\s`'\"(\[:=,\-]*(?:(?:is|has|at|now)\s+)?(?:sha(?:-?256)?(?:-?16)?|sha16|hash|checksum|digest)?[\s`'\"(\[:=]*$")
+# P7 rule A: a bare file name (no folder) written right before the hash: "test-result.txt <h>", "a.json unchanged <h>"
+CLAIM_NAME_BEFORE = re.compile(r"(?<![A-Za-z0-9_.$/~\-])(?P<n>[A-Za-z0-9_.\-]+\.[A-Za-z0-9]{1,8})[`'\"]?\s*(?:(?:unchanged|sha16|sha-?256|sha|is|now|=|:)\s*)*\(?$")
 CLAIM_MAX_FILE = 64 << 20       # a file above this is never hashed (as before)
 CLAIM_PART_CAP = 8 << 20        # part hashes read at most this much of a file
 CLAIM_MAX_DIR = 400             # entries taken from one folder as candidates
@@ -1027,8 +1088,12 @@ CLAIM_RECORD_MAX = 64 << 20     # a session record larger than this is not scann
 _claim_sha_cache = {}
 
 
+def _claim_stamp(st):
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
 def sha256_file(path, budget=None):
-    """(sha256 hex, mtime, size) of a regular local file, or None: under a cloud-managed root, evicted (SF_DATALESS, by stat
+    """(sha256 hex, mtime, size, mtime_ns) of a regular local file, or None: under a cloud-managed root, evicted (SF_DATALESS, by stat
     and again on the opened descriptor), not a regular file, larger than CLAIM_MAX_FILE, an open that fails, or beyond the
     per-line byte budget (a one-element list, decremented)."""
     if cloud_managed(path) or _dataless(path):
@@ -1039,19 +1104,25 @@ def sha256_file(path, budget=None):
         return None
     if not stat.S_ISREG(st.st_mode) or st.st_size > CLAIM_MAX_FILE:
         return None
-    key = (path, st.st_mtime_ns, st.st_size)
+    expected = _claim_stamp(st)
+    key = (path, expected)
     if key in _claim_sha_cache:
         return _claim_sha_cache[key]
     if budget is not None:
         if budget[0] < st.st_size:
             return None
         budget[0] -= st.st_size
-    digest = h16_file(path, full=True)
+    try:
+        digest = h16_file(os.path.realpath(path), full=True, expected=expected)
+        if _claim_stamp(os.stat(path)) != expected:
+            return None
+    except OSError:
+        return None
     if digest is None:
         return None
     if len(_claim_sha_cache) > 4096:
         _claim_sha_cache.clear()
-    _claim_sha_cache[key] = (digest, st.st_mtime, st.st_size)
+    _claim_sha_cache[key] = (digest, st.st_mtime, st.st_size, st.st_mtime_ns)
     return _claim_sha_cache[key]
 
 
@@ -1066,8 +1137,52 @@ def _claim_read(path, cap):
         return None
     if not stat.S_ISREG(st.st_mode) or st.st_size > cap:
         return None
-    data = read_tail(os.path.realpath(path), cap + 1)      # more than cap = it grew: its end is not its beginning
-    return None if data is None or len(data) > cap else data
+    expected = _claim_stamp(st)
+    try:
+        data = read_tail(os.path.realpath(path), cap + 1, expected=expected)
+        if _claim_stamp(os.stat(path)) != expected:
+            return None
+    except OSError:
+        return None
+    return data if data is not None and len(data) == st.st_size else None
+
+
+def _claim_scope(qualifier):
+    """A whole file (None), body section, one-based inclusive range, or unsupported scope."""
+    qualifier = qualifier.strip(" \t`'\"*()[]:=").lower()
+    if qualifier == "body":
+        return "body"
+    if qualifier == "first line":
+        return (1, 1)
+    first = CLAIM_FIRST_LINES.fullmatch(qualifier)
+    if first:
+        word = first.group(1)
+        count = int(word) if word.isascii() and word.isdecimal() else CLAIM_LINE_WORDS.get(word, 0)
+        return (1, count) if count else "unsupported"
+    span = CLAIM_LINE_RANGE.fullmatch(qualifier)
+    if span:
+        return tuple(int(n) for n in span.groups() if n is not None)
+    if CLAIM_LINE_HINT.search(qualifier) or CLAIM_PART_WORD.search(qualifier + " sha"):
+        return "unsupported"
+    return None
+
+
+def _claim_scoped_digest(data, scope):
+    if scope == "body":
+        marker = re.search(rb"(?m)^## ", data)
+        if marker:
+            return hashlib.sha256(data[marker.start():]).hexdigest(), "from the first '## ' to the end"
+    elif isinstance(scope, tuple):
+        start, stop = scope
+        lines = data.split(b"\n")
+        if lines[-1] == b"":
+            lines.pop()
+        if 1 <= start <= stop <= len(lines):
+            payload = b"\n".join(lines[start - 1:stop])
+            if stop < len(lines) or data.endswith(b"\n"):
+                payload += b"\n"
+            return hashlib.sha256(payload).hexdigest(), f"lines {start}–{stop}"
+    return None
 
 
 def claim_part_hashes(path, want):
@@ -1271,10 +1386,291 @@ def claim_named_paths(body, roots, variables=None):
     return res
 
 
+
+_RECALL_VAR = r"[A-Za-z_][A-Za-z0-9_]*"
+_RECALL_ALIAS = re.compile(r"^\$(?:\{(" + _RECALL_VAR + r")\}|(" + _RECALL_VAR + r"))/(.+)$")
+_RECALL_ALIAS_LABELS = ("Map:", "RED:", "GREEN:", "script hashes:")
+_RECALL_EVIDENCE_LABELS = ()
+_RECALL_BARE_LABELS = ("suite",)
+_RECALL_RECEIPT_ROUTES = (
+    "dept-2 head -> CEO", "dept-3 head -> CEO", "dept-7 head -> CEO",
+    "dept-12 head -> CEO", "dept-14 head -> CEO", "worker-2 -> head",
+)
+
+
+def _recall_options(values):
+    return "|".join(map(re.escape, values))
+
+
+_RECALL_LABELS = _recall_options(_RECALL_ALIAS_LABELS + _RECALL_EVIDENCE_LABELS + _RECALL_BARE_LABELS)
+_RECALL_COMPONENT = r"[A-Za-z0-9_.-]+"
+_RECALL_RELATIVE = _RECALL_COMPONENT + r"(?:/" + _RECALL_COMPONENT + r")*"
+_RECALL_DIGEST = r"[0-9a-f]{16}(?:[0-9a-f]{48})?"
+_RECALL_SHA = r"(?:sha16|sha256|sha-256)"
+_RECALL_FILE_ITEM = re.compile(
+    r"(?:(?P<label>" + _RECALL_LABELS + r")[ \t]+)?(?P<name>(?:\$(?:\{"
+    + _RECALL_VAR + r"\}|" + _RECALL_VAR + r")/)?" + _RECALL_RELATIVE
+    + r")[ \t]+(?P<algorithm>" + _RECALL_SHA + r")(?:[ \t]*[:=][ \t]*|[ \t]+)"
+    + r"(?P<digest>" + _RECALL_DIGEST + r")", re.IGNORECASE | re.ASCII
+)
+_RECALL_RECEIPT_ID = r"(?:A|r)[0-9]{1,8}"
+_RECALL_ROUTE = r"(?:\[(?:" + _recall_options(_RECALL_RECEIPT_ROUTES) + r")\][ \t]+)?"
+_RECALL_RECEIPT_TAIL = (
+    r"(?:[ \t]+offset=[0-9]+(?:[ \t]+\(derived\))?"
+    r"|,[ \t]+first (?:heading|\^##) at byte (?:offset )?[0-9]+"
+    r"(?:[ \t]+\(derived(?:[,;][ \t]+body [0-9]+ B)?\))?)?"
+)
+_RECALL_RECEIPT = re.compile(
+    _RECALL_ROUTE + r"(?:(?P<a>" + _RECALL_RECEIPT_ID + r")[ \t]+(?:receipt|received)"
+    + r"|receipt[ \t]+(?P<b>" + _RECALL_RECEIPT_ID + r")(?:-[A-Za-z0-9]+)*)"
+    + r":[ \t]+body[ _-]+(?P<algorithm>" + _RECALL_SHA + r")(?:[ \t]*[:=][ \t]*|[ \t]+)"
+    + r"(?P<digest>" + _RECALL_DIGEST + r")" + _RECALL_RECEIPT_TAIL,
+    re.IGNORECASE | re.ASCII
+)
+_RECALL_RECEIPT_AFTER = re.compile(
+    _RECALL_ROUTE + r"receipt[ \t]+(?P<digest>" + _RECALL_DIGEST + r")[ \t]+"
+    + r"\((?P<a>" + _RECALL_RECEIPT_ID + r")[ \t]+body[ \t]+(?P<algorithm>" + _RECALL_SHA
+    + r")(?:,[ \t]+[0-9]+ B)?\)", re.IGNORECASE | re.ASCII
+)
+
+
+def _recall_is_local(path):
+    return not (cloud_managed(path) or _dataless(path)) and os.path.realpath(path) == path
+
+
+def _recall_own_file(path, pack):
+    return path.startswith(pack + os.sep) and _recall_is_local(path) and os.path.isfile(path)
+
+
+def _recall_candidates(name, roots):
+    """Count refused names as competing candidates as well as readable files."""
+    paths = {os.path.normpath(os.path.join(root, name)) for root in roots}
+    return {path for path in paths if cloud_managed(path) or os.path.lexists(path)}
+
+
+def _recall_groups(body):
+    """Separate complete document items without splitting quotes or parentheticals."""
+    if "```" in body or "``" in body:
+        return []
+    groups, items = [], []
+    start, depth, quote, escaped = 0, 0, None, False
+    for i, ch in enumerate(body):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\":
+            escaped = True
+            continue
+        if quote:
+            if ch == quote:
+                quote = None
+            continue
+        if ch in "\"`" or (ch == "'" and (i == 0 or not body[i - 1].isalnum())):
+            quote = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth < 0:
+                return []
+        elif depth == 0 and (ch in ";\n" or (ch in ".!?" and
+                                                   (i + 1 == len(body) or body[i + 1].isspace()))):
+            items.append(body[start:i].strip())
+            start = i + 1
+            if ch != ";":
+                if any(items):
+                    groups.append(items)
+                items = []
+    if quote or depth or escaped:
+        return []
+    items.append(body[start:].strip())
+    if any(items):
+        groups.append(items)
+    return groups
+
+
+def _recall_digest(match):
+    digest = match["digest"]
+    width = 16 if match["algorithm"].lower() == "sha16" else 64
+    return digest if len(digest) == width and digest == digest.lower() else None
+
+
+def _recall_file_item(item):
+    match = _RECALL_FILE_ITEM.fullmatch(item)
+    if match is None or not _recall_digest(match):
+        return None
+    name = match["name"]
+    alias = _RECALL_ALIAS.fullmatch(name)
+    path = alias[3] if alias else name
+    if any(component in (".", "..", "") for component in path.split("/")):
+        return None
+    return match
+
+
+def _recall_receipt_index(folder):
+    if not _recall_is_local(folder):
+        return ()
+    try:
+        before = _claim_stamp(os.stat(folder))
+        names = []
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                if len(names) >= CLAIM_MAX_DIR:
+                    return ()
+                names.append(entry.name)
+        if _claim_stamp(os.stat(folder)) != before or not _recall_is_local(folder):
+            return ()
+        return names
+    except OSError:
+        return ()
+
+
+def _recall_receipt_body(receipt, token, lane_round, index, budget):
+    name = re.compile(r"CEO-HANDDOWN-[0-9]{8}-" + re.escape(receipt) + r"(?:-[A-Za-z0-9_.-]+)?\.md\Z")
+    matches = [entry for entry in index if name.fullmatch(entry)]
+    if len(matches) != 1:
+        return None
+    path = os.path.join(lane_round, matches[0])
+    if not _recall_own_file(path, lane_round):
+        return None
+    data = _claim_read(path, min(CLAIM_PART_CAP, budget[0]))
+    if data is None:
+        return None
+    budget[0] -= len(data)
+    scoped = _claim_scoped_digest(data, "body")
+    if scoped and scoped[0].startswith(token):
+        return path, "%s has this SHA-256 for the hand-down body %s" % (path, scoped[1])
+    return None
+
+
+def _recall_anchor(items, current, pack, roots):
+    if any(item is None for item in items):
+        return None
+    qualified = [item for item in items if item is not current and "/" in item["name"]]
+    if len(qualified) != 1 or qualified[0]["label"] or qualified[0]["name"].startswith("$"):
+        return None
+    paths = _recall_candidates(qualified[0]["name"], roots)
+    if len(paths) == 1:
+        path = next(iter(paths))
+        if _recall_own_file(path, pack):
+            return path
+    return None
+
+
+def _recall_target(item, items, pack, roots, evidence):
+    name = item["name"]
+    label = (item["label"] or "").lower()
+    if name.startswith("$"):
+        return None
+    ordinary = _recall_candidates(name, roots)
+    expected = os.path.join(evidence, name)
+    added = _recall_candidates(name, [evidence])
+    if ordinary - {expected}:
+        return None
+    anchor = _recall_anchor(items, item, pack, [*roots, evidence]) if "/" not in name else None
+    neighbor = os.path.join(os.path.dirname(anchor), name) if anchor else None
+    if not label or label in _RECALL_EVIDENCE_LABELS:
+        if (ordinary | added) == {expected} and (
+                not neighbor or neighbor == expected or not _recall_candidates(name, [os.path.dirname(anchor)])):
+            return "R-C", expected, name
+    return None
+
+
+_VERSION_PATH = r"(?P<tree>[0-9a-f]{40}):(?P<path>" + _RECALL_RELATIVE + r")"
+_VERSION_HASH = r"(?P<algorithm>sha16|sha-?256)[ \t]+(?P<digest>[0-9a-f]{16}(?:[0-9a-f]{48})?)"
+_VERSION_FORMS = tuple(re.compile(pattern, re.ASCII) for pattern in (
+    _VERSION_PATH + r"[ \t]+" + _VERSION_HASH,
+    _VERSION_HASH + r"[ \t]+\(" + _VERSION_PATH + r"\)",
+    _VERSION_HASH + r"[ \t]+with path[ \t]+" + _VERSION_PATH,
+    r"(?:R-[0-9]+[ \t]+)?target[ \t]+" + _VERSION_PATH + r",[ \t]+live[ \t]+" + _VERSION_HASH,
+))
+# Only messages in a complete file-claim form may consult a historical mention.
+# A past token can explain a hold; it never supplies a path, version, or verdict.
+_PLAIN_FILE_CLAIMS = tuple(re.compile(form.pattern.replace(_VERSION_PATH, r"(?P<path>" + _RECALL_RELATIVE + r")"), re.ASCII)
+                           for form in _VERSION_FORMS)
+
+
+def _add_claim_recall(out, body, send_ns, record, roots, variables, budget):
+    pack = os.path.normpath(pack_dir())
+    bindings = {}
+    if not os.path.isabs(pack) or not _recall_is_local(pack):
+        return bindings
+    lane_round = os.path.join(pack, "round")
+    evidence = os.path.join(lane_round, "_evidence")
+    groups = _recall_groups(body)
+    eligible = {tok for tok, (verdict, _, _) in out.items()
+                if tok not in bindings and verdict == "NO_VERDICT" and body.count(tok) == 1}
+    index = None
+    for group in groups:
+        files = [_recall_file_item(item) for item in group]
+        for text, item in zip(group, files):
+            receipt = _RECALL_RECEIPT.fullmatch(text) or _RECALL_RECEIPT_AFTER.fullmatch(text)
+            if receipt:
+                token = _recall_digest(receipt)
+                if token not in eligible:
+                    continue
+                if index is None:
+                    index = _recall_receipt_index(lane_round)
+                receipt_id = receipt["a"] or receipt.groupdict().get("b")
+                hit = _recall_receipt_body(receipt_id, token, lane_round, index, budget)
+                if hit:
+                    out[token] = "VERIFIED", hit[1], "match"
+                    bindings[token] = ("R-A", hit[0], receipt_id)
+                continue
+            if item is None:
+                continue
+            token = item["digest"]
+            if token not in eligible or out[token][2] not in ("unresolved", "missing", "unbound"):
+                continue
+            binding = _recall_target(item, files, pack, roots, evidence)
+            if binding is None or not _recall_own_file(binding[1], pack):
+                continue
+            _, path, _ = binding
+            probe = sha256_file(path, budget)
+            if probe is None:
+                continue
+            name = item["name"]
+            if probe[0].startswith(token):
+                out[token] = "VERIFIED", "%s has this SHA-256 for %s" % (path, name), "match"
+            elif probe[3] < send_ns:
+                out[token] = ("ALARM", "the line names %s with digest %s, but %s has sha16 %s and last changed %s before this send"
+                              % (name, token, path, probe[0][:16], iso(probe[1])), "alarm")
+            else:
+                continue
+            bindings[token] = binding
+    for group in groups:
+        for text in group:
+            item = next((m for form in _PLAIN_FILE_CLAIMS if (m := form.fullmatch(text))), None)
+            if item is None:
+                continue
+            token = _recall_digest(item)
+            if (token not in out or token in bindings or body.count(token) != 1 or
+                    out[token][0] not in ("NO_VERDICT", "FOUND_ELSEWHERE")):
+                continue
+            # Each hold prints its own reason. A legacy hold (cloud, unresolved, changed, ...) keeps its text.
+            previous, explanation, kind = out[token]
+            if (previous == "NO_VERDICT" and kind == "unbound" and record is not None and
+                    record.last_seen(token) is not None and record.ok):
+                # No file binds the hash: the seat's record was the only would-be witness.
+                out[token] = ("NO_VERDICT", "no recorder-owned attestation", "undecided")
+                bindings[token] = ("receipt-held", "", "")
+            elif previous == "FOUND_ELSEWHERE":
+                # The route's own hold: the path names one own-lane file, and no immutable pre-send version of it exists.
+                paths = _recall_candidates(item["path"], roots)
+                if len(paths) == 1 and _recall_own_file(next(iter(paths)), pack):
+                    reason = "no sealed pre-send version for this path"
+                    out[token] = (previous, f"{reason}: {item['path']}. {explanation}", kind)
+                    bindings[token] = ("unversioned-held", item["path"], "")
+    return bindings
+
+
 def claim_verdicts(body, t, record=None, roots=None, variables=None):
     """{token: (verdict, why, kind)} for every hash the line quotes; t = when the line was sent (epoch). kind names the
-    reason of a NO_VERDICT: cloud, changed, unbound, unreadable, missing, unresolved (a relative name the twin cannot see),
+    reason of a NO_VERDICT: cloud, changed, unbound, unreadable, missing, unresolved (a relative name the twin cannot see), unrooted (a relative name found outside the own pack),
     ambiguous, undecided. Read-only; nothing here is written or sent."""
+    from decimal import Decimal
+
+    send_ns = Decimal(str(t)) * 1_000_000_000
     toks, seen_tok = [], set()
     for m in CLAIM_HEX.finditer(body):
         if m.group(1) not in seen_tok:
@@ -1338,7 +1734,14 @@ def claim_verdicts(body, t, record=None, roots=None, variables=None):
         c0, c1 = clause_of(pos)
         inside = [x for x in ents if c0 <= x[0] < c1]
         before = [x for x in inside if x[1] <= pos and pos - x[1] <= 120]
+        # W-28f7 (defect bd0ef4a97d7b, F0019): a hash pairs only with the path DIRECTLY before it - never across a ')' or
+        # across another path the line names (resolved or not): "a.zsh 17ec..) rc 0 -> s12/x.txt sha16 e7bf.." gave e7bf to a.zsh
+        before = [x for x in before if ")" not in body[x[1]:pos] and not any(x[1] <= y[0] < pos for y in named)]
+        # INT3 R12 (F0181, dept-5): nor across another hash the line quotes - "BRIEF.md 289a.., the owner original (cc7a..)" gave
+        # cc7a to BRIEF.md; and a path AFTER the hash obeys the same three rules, or that hash would go to the next file instead
+        before = [x for x in before if not any(x[1] <= p < pos for p, _ in toks)]
         after = [x for x in inside if pos < x[0] <= pos + len(tok) + 30]
+        after = [x for x in after if ")" not in body[pos:x[0]] and not any(pos < y[0] < x[0] for y in named) and not any(pos < p < x[0] for p, _ in toks)]
         if reading == "A":              # path, then its hash (the nearest path before; else one right after)
             return (before[-1] if before else (after[0] if after else None)), before
         return (after[0] if after else (before[-1] if before else None)), before     # B: hash, then its path
@@ -1376,18 +1779,46 @@ def claim_verdicts(body, t, record=None, roots=None, variables=None):
         c0, c1 = clause_of(pos)
         tight = bool(before) and bound is before[-1] and pos - bound[1] <= 24 and bool(CLAIM_TIGHT.match(body[bound[1]:pos]))
         fh = sha256_file(f, budget) if f else None
-        as_it_was = fh is not None and fh[1] <= t   # P7-FIX1 M2: no post-send allowance (matches base f470ade4)
+        as_it_was = fh is not None and fh[3] < send_ns
         nh = named_hit.get(tok, [])
         ph = part_hit.get(tok, [])
-        if bound is not None and bound[4]:
-            out[tok] = ("NO_VERDICT", "not checked: cloud-managed path", "cloud")
-            continue
         pre = body[max(0, pos - 48):pos]
         stripped = pre.rstrip("`'\"([ :=")
         hw = CLAIM_HASH_WORD.search(stripped)
         qual = stripped[:hw.start()] if hw else stripped
-        part_named = bool(CLAIM_PART_WORD.search(qual + " sha"))
-        other = bool(CLAIM_NOT_CURRENT.search(qual + " sha")) or part_named
+        # Keep comma-separated items independent. A present scope must never fall through to a whole-file verdict.
+        item_start = max(c0, body.rfind(",", c0, pos) + 1)
+        token_end = pos + len(tok)
+        comma = body.find(",", token_end, c1)
+        item_end = c1 if comma == -1 else comma
+        scoped_ent = before[-1] if before and before[-1][0] >= item_start else None
+        scope_start = scoped_ent[1] if scoped_ent else max(item_start, pos - 120)
+        scoped_text = body[scope_start:pos].rstrip("`'\"([ :=")
+        hash_word = CLAIM_HASH_WORD.search(scoped_text)
+        scope = _claim_scope(scoped_text[:hash_word.start()] if hash_word else scoped_text)
+        if scope is not None:
+            item_paths = [path for path in named if item_start <= path[0] < item_end]
+            if scoped_ent is None or len(item_paths) != 1 or scope == "unsupported":
+                out[tok] = ("NO_VERDICT", "the scope is unsupported or lacks an unambiguous preceding path", "scope")
+                continue
+            if scoped_ent[4]:
+                out[tok] = ("NO_VERDICT", "not checked: cloud-managed path", "cloud")
+                continue
+            if len(scoped_ent[3]) == 1:
+                scoped_file = scoped_ent[3][0]
+                data = _claim_read(scoped_file, min(CLAIM_PART_CAP, budget[0]))
+                if data is not None:
+                    budget[0] -= len(data)
+                    scoped = _claim_scoped_digest(data, scope)
+                    if scoped is not None and scoped[0].startswith(tok):
+                        out[tok] = ("VERIFIED", "%s has this SHA-256 for %s" % (scoped_file, scoped[1]), "match")
+            if tok not in out:
+                out[tok] = ("NO_VERDICT", "the stated scope of %s could not be verified" % scoped_ent[2], "scope")
+            continue
+        if bound is not None and bound[4]:
+            out[tok] = ("NO_VERDICT", "not checked: cloud-managed path", "cloud")
+            continue
+        other = bool(CLAIM_NOT_CURRENT.search(qual + " sha") or CLAIM_PART_WORD.search(qual + " sha"))
         own = carries(tok, bound)
         if own and rd != "?":
             out[tok] = ("VERIFIED", next(how for p, how in nh if p in fs), "match")
@@ -1395,10 +1826,7 @@ def claim_verdicts(body, t, record=None, roots=None, variables=None):
         own_part = carries_part(tok, bound)
         if own_part and rd != "?":
             how_part = next(how for p, how in ph if p in fs)
-            if part_named:
-                out[tok] = ("VERIFIED", how_part, "match")
-            else:
-                out[tok] = ("NO_VERDICT", "only a part of %s matches (%s); whole-file claim is not verified" % (f, how_part), "undecided")
+            out[tok] = ("NO_VERDICT", "only a part of %s matches (%s); whole-file claim is not verified" % (f, how_part), "undecided")
             continue
         single = len(fs) == 1                                   # (c) a name that resolves to two copies is never alarmed
         firm = single and tight and as_it_was and not other     # written right after the file, and the file is as it was at the send
@@ -1436,6 +1864,9 @@ def claim_verdicts(body, t, record=None, roots=None, variables=None):
         if bound is None and any(e[4] and e[1] <= pos for e in named):
             out[tok] = ("NO_VERDICT", "not checked: the line names a cloud-managed path", "cloud")
             continue
+        if bound is None and refused:   # W-28f7: unbound, and a path the read boundary refused could be the one meant (suite 19b T1)
+            out[tok] = ("NO_VERDICT", "a path the read boundary refused could be the one meant", "cloud")
+            continue
         if bound is None:
             near = [(p0, p1, tk, ex, cl) for p0, p1, tk, ex, cl in named if not ex and not cl and c0 <= p0 < c1 and p1 <= pos and pos - p1 <= 120]
             if near and CLAIM_HASH_WORD.search(stripped):
@@ -1454,7 +1885,7 @@ def claim_verdicts(body, t, record=None, roots=None, variables=None):
             out[tok] = ("NO_VERDICT", "%s could not be read" % f, "unreadable")
             continue
         if not as_it_was:
-            out[tok] = ("NO_VERDICT", "%s was changed after the line was sent; its state then cannot be read" % f, "changed")
+            out[tok] = ("NO_VERDICT", "%s has a timestamp at or after the send; its state at send time is unproven" % f, "changed")
             continue
         seen = record.last_seen(tok) if record is not None else None
         if seen is not None and record.ok and seen >= fh[1] - 2 and not tight:
@@ -1469,6 +1900,60 @@ def claim_verdicts(body, t, record=None, roots=None, variables=None):
                     else " (the record shows this hash, but the line writes it right after this file)")
         out[tok] = ("ALARM", "the line names %s with %s %s; the file is %s (sha16 %s, last changed %s, before the send %s)%s"
                     % (bound[2], lab, tok, f, fh[0][:16], iso(fh[1]), iso(t), note), "alarm")
+    # P7-FIX3: a relative name proves its root only inside the lane's own pack. A file it reaches elsewhere (the shared
+    # pack, home, a working folder) may be another department's file of the same name: its hash is held, never judged.
+    own = os.path.join(pack_dir(), "")
+    aliases = set(variables or {}) | {m.group(1) for m in re.finditer(r"(?<![\w/])([A-Za-z][A-Za-z0-9_]{0,11})\s*=\s*(?:~|/)", body)}
+
+    def rooted(tk):              # a full path, or a name under a variable set to a full path (E=<dir>, E/a.md)
+        return tk.startswith(("/", "~/")) or ("/" in tk and tk.split("/", 1)[0].lstrip("$").strip("{}") in aliases)
+    unproven = {}
+    for _, _, tk, ex, _ in named:
+        if rooted(tk):
+            continue
+        for p in ex:
+            for q in [p] + listing(p if os.path.isdir(p) else os.path.dirname(p)):
+                if not q.startswith(own):
+                    unproven.setdefault(q, tk)
+    for _, _, tk, ex, _ in named:                     # a file the line also names by its full path, or one inside a folder it so names, is rooted
+        if rooted(tk):
+            for p in ex:
+                unproven.pop(p, None)
+                if os.path.isdir(p):
+                    for q in [q for q in unproven if q.startswith(os.path.join(p, ""))]:
+                        unproven.pop(q)
+    for tok, (verdict, why, _) in list(out.items()):
+        if verdict in ("VERIFIED", "ALARM"):
+            hit = next((tk for p, tk in unproven.items() if why.startswith(p + " ") or ("; the file is %s (" % p) in why), None)
+            if hit is not None:
+                out[tok] = ("NO_VERDICT", "root not proven: %s" % hit, "unrooted")
+    # P7 rule A: a bare file name written right before its hash, found under no root, means the ONE file of that name in the
+    # folder of another path the same line names with a proven root (a full path, a variable path, or a name inside the own
+    # pack). A hash left unbound is judged against it; a hash found only "elsewhere" in exactly that file is confirmed.
+    folders = {p if os.path.isdir(p) else os.path.dirname(p)
+               for _, _, tk, ex, _ in named for p in ex if rooted(tk) or p.startswith(own)}
+    for tok, (verdict, why, kind) in list(out.items()):
+        if kind not in ("unbound", "other") or body.count(tok) != 1:
+            continue
+        i = body.index(tok)
+        m = CLAIM_NAME_BEFORE.search(body[max(0, i - 60):i])
+        hits = {os.path.join(d, m.group("n")) for d in folders} if m else set()
+        hits = {f for f in hits if os.path.isfile(f) and not cloud_managed(f)}
+        if len(hits) != 1:
+            continue
+        f = hits.pop()
+        if kind == "other" and not why.startswith("not on a file the line names: %s has this SHA-256" % f):
+            continue
+        fh = sha256_file(f, budget)
+        if fh is None:
+            continue
+        where = "rule A: %s, written right before the hash, is the one file of that name in a folder the line names" % m.group("n")
+        if fh[0].startswith(tok):
+            out[tok] = ("VERIFIED", "%s has this SHA-256 (%s)" % (f, where), "match")
+        elif kind == "unbound" and fh[3] < send_ns:
+            out[tok] = ("ALARM", "the line names %s with %s %s; the file is %s (sha16 %s, last changed %s, before the send %s) (%s)"
+                        % (m.group("n"), "sha16" if len(tok) == 16 else "sha256", tok, f, fh[0][:16], iso(fh[1]), iso(t), where), "alarm")
+    _add_claim_recall(out, body, send_ns, record, roots, variables, budget)
     return out
 
 
@@ -1505,6 +1990,69 @@ def erased_rows(cmd):
     return out
 
 
+def live_rows(status, role):
+    return [s for s in status if isinstance(s, dict) and s.get("role") == role and s.get("exited") is not True
+            and s.get("agent_alive") is not False]
+
+
+def own_file(s):
+    """S8: the seat's current transcript as the daemon binds it - usage.session_file whose stem is the session the seat's
+    own SessionStart hook registered (registered_session_id), from an exact source only: "statusline" or "transcript"; a
+    guess (any ':' label) or no source is UNKNOWN (codex M2). (path, None) or (None, why)."""
+    u = s.get("usage") if isinstance(s.get("usage"), dict) else {}
+    sf, sid, ref = u.get("session_file"), s.get("registered_session_id"), s.get("surface_ref")
+    if not isinstance(sf, str) or not sf or "\0" in sf:
+        return None, "%s: no usable usage.session_file in its status" % ref
+    if u.get("source") not in ("statusline", "transcript"):
+        return None, "%s: its usage file is not a bound one (source %s)" % (ref, u.get("source"))
+    if not isinstance(sid, str) or not sid or os.path.basename(sf) != sid + ".jsonl":
+        return None, "%s: usage.session_file %s is not its registered session %s" % (ref, sf, sid)
+    return sf, None
+
+
+def graded_session(rec, role, t, status, live):
+    """S8 (A4578 addendum-2 S8, head rulings 4 point 8 and 5): the ONE session a role is graded from - never a merge of its
+    sessions. (records, None) = grade from these; (None, why) = UNKNOWN, never STOPPED; (None, None) = closed, no grade.
+    Live round: the role's one live surface in the status and its own file (own_file); no live surface = closed
+    (close-surface removes the surface); an unreadable or empty status, or no key for the seat = UNKNOWN, also with one
+    session; the HEAD is never closed (head H1); a status row of no known seat (read_status) leaves no role closed.
+    Replay (no status by design): the role's sessions with analytics events in the read window at t - counted from
+    analytics.db by (role, session), so a live session in an unglobbed folder counts too; exactly one is graded from its own
+    file, none or several are UNKNOWN - never the merged records (codex M5, gemini M1). A session that also has events
+    under ANOTHER role in that window is UNKNOWN too (codex r2 F5, head final ruling): no ownership intervals; the price, a
+    real stall of the later role shown as UNKNOWN in a replay, is accepted - a replay sends nothing to a seat."""
+    if live:
+        if not status:
+            return None, "no seat facts: status %s" % ("unreadable" if status is None else "empty")
+        mine = live_rows(status, role)
+        if not mine:
+            if role == CFG["head_role"]:
+                return None, "the head has no live surface in the status"
+            return None, ("a status row belongs to no known seat" if any(s.get("unusable") for s in status) else None)
+        if len(mine) > 1:
+            return None, "%d live surfaces share the role (%s)" % (len(mine), ", ".join(str(s.get("surface_ref")) for s in mine))
+        sf, why = own_file(mine[0])
+        if sf is None:
+            return None, why
+        sid = mine[0]["registered_session_id"]
+    else:
+        t0 = t - CFG["lookback_secs"]
+        sids = sorted(x for (r, x), ev in rec.sev.items() if r == role and any(t0 < e <= t for e in ev))
+        if len(sids) != 1:
+            return None, "%d sessions of the role in the read window (%s) and no seat facts to tell the live one" % (
+                len(sids), ", ".join(x[:8] for x in sids))
+        sid, sf = sids[0], rec.idx.get(sids[0])
+        shared = sorted({r for (r, x), ev in rec.sev.items() if x == sid and r != role and any(t0 < e <= t for e in ev)})
+        if shared:
+            return None, "its one session %s is shared with %s in the read window" % (sid[:8], ", ".join(shared))
+        if sf is None:
+            return None, "the transcript of its one session %s was not found" % sid
+    if cloud_managed(sf):             # gemini m1: as at the other reads, never opened under a cloud-managed root
+        return None, "its transcript %s is under a cloud-managed root" % sf
+    g = rec.view(role, sid, sf)
+    return (g, None) if g is not None else (None, "its transcript %s was not read" % sf)
+
+
 def decide(rec, t, t_prev, live, live_queue, status, st):
     """One round's observations at time t: conditions (episodes), one-shot findings, counts, rows, stats."""
     cfg, th = CFG, CFG["thresholds_secs"]
@@ -1518,6 +2066,10 @@ def decide(rec, t, t_prev, live, live_queue, status, st):
     roles = sorted({r for r in set(rec.roles()) | named if isinstance(r, str) and r and not role_in(r, [seat_role + "*"])})
     act_roles = [r for r in roles if not role_in(r, cfg["not_activity_roles"])]
     stats["seats"] = len(roles)
+    src = {r: graded_session(rec, r, t, status, live) for r in roles}       # S8: the one session each role is graded from
+    # a live seat the twin could not grade this round (a transcript seat: records, or a claude row in the status)
+    stats["unknown"] = {r: w for r, (g, w) in src.items() if live and g is None and w and (
+        rec.recs.get(r) or any(x.get("agent") == "claude" for x in live_rows(status or [], r)))}
     last_lane = max([x for x in (rec.last_act(r, t) for r in act_roles) if x] or [0])
     lane_quiet = t - last_lane >= th["lane"]
     pend = {r: pending_items(rec, r, t, live_queue) for r in set(roles) | {head}}
@@ -1535,19 +2087,30 @@ def decide(rec, t, t_prev, live, live_queue, status, st):
         # S1 deaf
         waiting = [p for p in pend.get(r, []) if t - p[0] >= th["deaf"]]
         if waiting and (la is None or t - la >= th["deaf"]):      # no activity on record at all is deaf too (codex r1 M5)
-            if key not in cond and not (key != "lane" and "lane" in cond):
+            if src[r] == (None, None):        # S8: a closed seat is not graded STOPPED; what waits for it is a row
+                rows.append({"seat": r, "check": "S1?", "dkey": "closed:%s:%.0f" % (r, min(p[0] for p in waiting)),
+                             "detail": "closed seat (no live surface in the status); %d item(s) waiting since %s"
+                                       % (len(waiting), iso(min(p[0] for p in waiting)))})
+            elif key not in cond and not (key != "lane" and "lane" in cond):
                 cond[key] = {"seat": r, "check": "S1", "grade": "STOPPED", "start": la if la is not None else min(p[0] for p in waiting),
                              "m": t - min(p[0] for p in waiting),
                              "T": th["deaf"], "detail": [("last activity %s" % iso(la)) if la is not None else "no activity on record"] +
                              ["item waiting since %s (%s): %s" % (iso(p[0]), p[2], norm(p[1])[:160]) for p in waiting[:10]]}
-        # S2 mid-turn stall: the turn is open and no record of any kind moves for the stall threshold
-        last = rec.last_rec(r, t)
-        lx = rec.last_any(r, t)
+        # S2 mid-turn stall: the turn is open and no record of any kind moves for the stall threshold. S8: read from the ONE
+        # session the role is graded from; a closed seat is not graded; an unknown session is a row, never STOPPED
+        g, why = src[r]
+        v = g or rec
+        last = v.last_rec(r, t)
+        lx = v.last_any(r, t)
         # a foreground tool that declared a timeout may run until then: the stall clock starts at that deadline, so a
         # requested long operation is not STOPPED before it (codex r1 M6); past it, the records decide as before
         due = max(lx, last[0] + last[2].get("timeout_s", 0)) if last and lx is not None and last[1] == "TOOL" else lx
-        if last and lx is not None and t - due >= th["stall"] and (last[1] == "RESULT" or (last[1] == "TOOL" and not last[2]["bg"])):
-            if key not in cond and not (key != "lane" and "lane" in cond):
+        if (g or why) and last and lx is not None and t - due >= th["stall"] and (last[1] == "RESULT" or (last[1] == "TOOL" and not last[2]["bg"])):
+            if g is None:
+                rows.append({"seat": r, "check": "S2?", "dkey": "s2-unknown:%s:%.0f" % (r, lx),
+                             "detail": "UNKNOWN, not graded: %s. A merge of the role's sessions would read a turn open, "
+                                       "no record since %s" % (why, iso(lx))})
+            elif key not in cond and not (key != "lane" and "lane" in cond):
                 cond[key] = {"seat": r, "check": "S2", "grade": "STOPPED", "start": lx, "m": t - lx, "T": th["stall"],
                              "detail": ["turn open: last record %s at %s (%s:%d), no record since" % (last[1], iso(last[0]), last[3], last[4])]}
         # episodes that opened and closed between two ticks (found closed -> DAILY): (a) a deaf gap that ended in
@@ -1582,14 +2145,15 @@ def decide(rec, t, t_prev, live, live_queue, status, st):
                     start = parse_ts(o["start"]) if o else t
                     cond[key] = {"seat": r, "check": "S4", "grade": "STOPPED", "start": start, "m": t - start + th["dead"],
                                  "T": th["dead"], "origin": "status", "detail": ["status: %s agent_alive=%s exited=%s" % (s.get("surface_ref"), s.get("agent_alive"), s.get("exited"))]}
-    # the overseer seat's model (RULING-S1-SUPERVISOR-03 BAR 2; live: status only): the newest assistant record's message.model
+    # the model of the overseer seats and of every CSO seat (RULING-S1-SUPERVISOR-03 BAR 2; absolute rules 4.1 and 9, A6175;
+    # live: status only): the newest assistant record's message.model
     # in its transcript (usage.session_file) - `cys status --json` has no model field. Not the data file's seat_model: ONE Up
     # line, once per transcript and model; no transcript / no model: UNKNOWN, one row, not an alarm.
     if status is not None:
         want = cfg.get("seat_model") or ""
         for s in status:
             r = s.get("role") if isinstance(s, dict) else None
-            if not (r and role_in(r, [seat_role + "*"])) or s.get("agent_alive") is False or s.get("exited") is True:
+            if not (r and role_in(r, [seat_role + "*", "cso*"])) or s.get("agent_alive") is False or s.get("exited") is True:
                 continue
             u = s.get("usage") if isinstance(s.get("usage"), dict) else {}
             sf = u.get("session_file") if isinstance(u.get("session_file"), str) else None
@@ -1608,21 +2172,23 @@ def decide(rec, t, t_prev, live, live_queue, status, st):
                     continue
                 rows.append({"seat": r, "check": "M0", "dkey": "model-unknown:%s:%s" % (
                                  r, ("%.0f" % s["created_at"]) if isinstance(s.get("created_at"), (int, float)) else (sf or "-")),
-                             "detail": "the overseer seat's model is UNKNOWN: %s" % (why or (
+                             "detail": "the %s seat's model is UNKNOWN: %s" % (r, why or (
                                  "no transcript in its status" if not sf else "no assistant record with a model in %s" % sf))})
             elif want and not model.startswith(want):
                 fkey = "model:%s:%s" % (sf, model)
                 if fkey not in st.found_keys:
                     shots.append({"seat": r, "check": "M1", "grade": "WRONG_MODEL", "start": t, "fkey": fkey,
-                                  "text": "overseer not on Haiku: %s" % model,
+                                  "text": "%s not on Haiku: %s" % (r, model),
                                   "detail": ["status %s: the newest assistant record of %s says model %s; the seat runs on %s "
-                                             "(owner's absolute rule (2), RULING-S1-SUPERVISOR-03)" % (s.get("surface_ref"), sf, model, want)]})
+                                             "(owner's absolute rules 4.1 and 9, RULING-S1-SUPERVISOR-03)" % (s.get("surface_ref"), sf, model, want)]})
     # the overseer seat: rows not graded within N ticks of the wake (live, seat on)
-    w = st.last_rows_wake
+    # counted from the FIRST wake the seat has not answered: a later wake (a retry, or new rows sent one level up) never
+    # restarts the time, so the stop stays the same episode until the seat's own line, also one opened from the status
+    said = max([x for x in st.seat_lines if x] or [0])
+    w = next((x for x in st.rows_wakes if (parse_ts(x["t"]) or 0) > said), None)
     if w is not None and SEAT_ON:
         wt = parse_ts(w["t"])
-        answered = any(x >= wt for x in st.seat_lines)
-        if not answered and t - wt >= cfg["seat_grade_within_ticks"] * cfg["tick_secs"]:
+        if t - wt >= cfg["seat_grade_within_ticks"] * cfg["tick_secs"]:
             cond["overseer"] = {"seat": seat_role, "check": "S4", "grade": "STOPPED", "start": wt, "m": t - wt, "T": cfg["seat_grade_within_ticks"] * cfg["tick_secs"],
                                 "origin": "rows", "detail": ["wake at %s (round %s, %s rows), no seat ledger line since" % (w["t"], w.get("r"), w.get("rows"))]}
     # lines sent in (t_prev, t]: done-lines (F1 / F2), English (L5), report kind (L6)
@@ -1671,31 +2237,36 @@ def decide(rec, t, t_prev, live, live_queue, status, st):
     for r in roles:
         if r == head or role_in(r, cfg["event_driven_roles"]) or r in cond or pend.get(r) or lane_quiet:
             continue
-        la = rec.last_act(r, t, anchor=False)      # idleness is read in the window only: the anchor is for stops
+        g, why = src[r]                            # S8: the one session; a closed seat is not graded
+        if g is None and why is None:
+            continue
+        v = g or rec
+        unk = "" if g is not None else "UNKNOWN, not graded: %s. A merge of the role's sessions reads: " % why
+        la = v.last_act(r, t, anchor=False)        # idleness is read in the window only: the anchor is for stops
         if la is None:
             continue
-        dkey = "idle:%s:%.0f" % (r, la)
+        dkey = ("idle:%s:%.0f" if g is not None else "idle?:%s:%.0f") % (r, la)    # codex M4: a provisional row, own key
         if dkey in st.rowkeys:
             continue
-        ins = [x for x in rec.cut(r, t - cfg["lookback_secs"], t) if x[1] == "IN" and not re.match(pats["machine_label"], x[2])]
-        ev = rec.ev.get(r, [])
+        ins = [x for x in v.cut(r, t - cfg["lookback_secs"], t) if x[1] == "IN" and not re.match(pats["machine_label"], x[2])]
+        ev = v.ev.get(r, [])
         a_in = [x for x in ins if re.match(pats["assignment_label"], x[2])]
         if a_in:
             d = a_in[-1]
-            ended = any(x[1] == "END" for x in rec.cut(r, d[0], t))
+            ended = any(x[1] == "END" for x in v.cut(r, d[0], t))
             no_tool = bisect.bisect_right(ev, t) == bisect.bisect_left(ev, d[0])
             if t - d[0] >= th["no_start"] and no_tool and ended:
-                rows.append({"seat": r, "check": "I1", "dkey": dkey,
-                             "detail": "assignment delivered %s (%s:%d), no tool call since, turn ended: %s"
+                rows.append({"seat": r, "check": "I1" if g is not None else "I1?", "dkey": dkey,
+                             "detail": unk + "assignment delivered %s (%s:%d), no tool call since, turn ended: %s"
                                        % (iso(d[0]), d[3], d[4], norm(d[2])[:300])})
                 continue
         if t - la < th["idle"]:
             continue
-        txt = rec.last_rec(r, t, ("TEXT",))
-        mine = [s for s in rec.sends if s["from"] == r and s["t"] <= t]
-        bgs = [x for x in rec.cut(r, t - cfg["lookback_secs"], t) if x[1] == "TOOL" and x[2]["bg"]]
-        notes = [x for x in rec.cut(r, t - cfg["lookback_secs"], t) if x[1] == "NOTE"]
-        sched = [x for x in rec.cut(r, (ins[-1][0] if ins else t - cfg["lookback_secs"]), t)
+        txt = v.last_rec(r, t, ("TEXT",))
+        mine = [s for s in v.sends if s["from"] == r and s["t"] <= t]
+        bgs = [x for x in v.cut(r, t - cfg["lookback_secs"], t) if x[1] == "TOOL" and x[2]["bg"]]
+        notes = [x for x in v.cut(r, t - cfg["lookback_secs"], t) if x[1] == "NOTE"]
+        sched = [x for x in v.cut(r, (ins[-1][0] if ins else t - cfg["lookback_secs"]), t)
                  if x[1] == "TOOL" and "cys" in x[2]["cmd"] and "schedule add" in x[2]["cmd"]]
         if txt and re.search(pats["wait_words"], txt[2][-600:]):
             continue
@@ -1707,8 +2278,8 @@ def decide(rec, t, t_prev, live, live_queue, status, st):
             continue
         if sched:
             continue
-        rows.append({"seat": r, "check": "I2", "dkey": dkey,
-                     "detail": "no activity since %s; no wait words, background job or own wake-up found. Last words: %s"
+        rows.append({"seat": r, "check": "I2" if g is not None else "I2?", "dkey": dkey,
+                     "detail": unk + "no activity since %s; no wait words, background job or own wake-up found. Last words: %s"
                                % (iso(la), norm(txt[2])[-300:] if txt else "(none in the records)")})
     return cond, shots, counts, rows, found, stats
 
@@ -1754,8 +2325,8 @@ def recovered(rec, t, live_queue, status, key, o, seat_lines=()):
     if key == "overseer":
         # codex-2 r2 R2-M2: never closed without evidence that it ended. A stop opened on unanswered rows closes only on the
         # seat's own new ledger line since the wake; any other (a status-derived S4, or an episode written before "origin"
-        # was kept) only on an AFFIRMATIVE live status of the overseer seat. Missing / invalid status keeps it open - and
-        # while it is open the seat is not woken: its lines go one level up (the deaf() check of run_round).
+        # was kept) only on an AFFIRMATIVE live status of the overseer seat. Missing / invalid status keeps it open.
+        # Routing a recovery wake is not evidence that the seat answered.
         if o.get("origin") == "rows":
             w0 = parse_ts(o.get("start")) or 0
             return any(x >= w0 for x in seat_lines)
@@ -1772,6 +2343,33 @@ def recovered(rec, t, live_queue, status, key, o, seat_lines=()):
                    if isinstance(x, str) for p in pending_items(rec, x, t, live_queue) if t - p[0] >= cfg["thresholds_secs"]["deaf"]]
         return any((rec.last_act(x, t) or 0) > s0 for x in movers) or not waiting
     return (rec.last_act(seat, t) or 0) > s0 or not pending_items(rec, seat, t, live_queue)
+
+
+def seats_due(status, live_queue, st, t, rows, said):
+    """THE wake rule (CEO A6690), judged afresh each round: every living overseer seat that can take a line now and has had no
+    wake line DELIVERED to it within its retry time is due. Nothing that did not reach the seat moves its clock. Retry time:
+    the seat wake gap; the slow proof-of-life gap once a retry also went unanswered and no newer row is open."""
+    role, gap = CFG["seat_role"], CFG["seat_wake_min_gap_secs"]
+    queued = [x for x in (live_queue or []) if x.get("role") == role and not x.get("expired_at")]
+    due = []
+    for s in status or []:
+        if not (isinstance(s, dict) and s.get("role") == role and s.get("agent_alive") is True and s.get("exited") is not True):
+            continue
+        ref = s.get("surface_ref")
+        if (not ref or s.get("turn_running") is True or s.get("queue_depth") or s.get("queue_paused") or s.get("queue_blocked_by")
+                or s.get("pending_input_bytes") or s.get("pending_input_human_bytes") or s.get("input_paste_open")
+                or s.get("needs_owner") or s.get("gate_pending")
+                or any(str(x.get("surface_id", ref)).split(":")[-1] == ref.split(":")[-1] for x in queued)):
+            continue
+        w = st.reached.get(ref)
+        unanswered = w is not None and parse_ts(w["t"]) > said
+        if w is not None:
+            new = any(x["row"] > w.get("max_row", 0) for x in rows)
+            slow = unanswered and w.get("n", 1) >= 2 and not new
+            if t - parse_ts(w["t"]) < (max(gap, CFG["proof_of_life_secs"]) if slow else gap):
+                continue
+        due.append((ref, w.get("n", 1) + 1 if unanswered else 1))
+    return due
 
 
 def run_round(rec, t, t_prev, live, live_queue, status, st, qfile, plants_note, started=None, load_secs=0.0):
@@ -1840,7 +2438,7 @@ def run_round(rec, t, t_prev, live, live_queue, status, st, qfile, plants_note, 
         ev = {"ev": "open", "id": fid, "key": key, "seat": f["seat"], "check": f["check"], "grade": f["grade"], "cls": "NOW",
               "start": iso(f["start"]), "t": iso(t), "r": r, "to": to, "file": rel(path)}
         if f.get("text"):
-            ev["text"] = f["text"]                     # the line says it in words (M1: "overseer not on Haiku: <model>")
+            ev["text"] = f["text"]                     # the line says it in words (M1: "<role> not on Haiku: <model>")
         st.emit(ev)
         if f.get("fkey"):
             st.emit({"ev": "found", "fkey": f["fkey"], "t": iso(t), "r": r})   # raised once (M1: per transcript and model)
@@ -1917,12 +2515,19 @@ def run_round(rec, t, t_prev, live, live_queue, status, st, qfile, plants_note, 
         active = any(a is not None and t - a <= cfg["activity_window_secs"] for a in acts)
         if t - lw >= cfg["proof_of_life_secs"] and active:
             wake = "pol"
+    said = max([x for x in st.seat_lines if x] or [0])
+    # ONE gate: in a live round every line to an overseer seat (rows, or proof-of-life when no row is open) leaves by surface
+    # through seats_due; the older branches below say when the twin asks and only ever send ONE LEVEL UP while a stop is open
+    stopped = st.open.get("overseer", {}).get("grade") == "STOPPED"
+    pol = wake == "pol" and not pending_rows and not stopped
+    due = seats_due(status, live_queue, st, t, pending_rows, said) if live and SEAT_ON and (pending_rows or pol) else []
     if wake:
         if wake == "rows":
             text = "[overseer-twin %s] rows to read: round %d, %d row(s) - %s sha16 %s" % (dept_label(), r, len(pending_rows), rel(rf), h16_file(rf))
         else:
             text = "[overseer-twin %s] proof-of-life: round %d - write your line: javis_overseer.py grade --round %d --checkin" % (dept_label(), r, r)
-        msgs.append(["seat", "WAKE", {"text": text}, 0])
+        if not live or (stopped and not due):
+            msgs.append(["seat", "WAKE", {"text": text}, 0])
         st.emit({"ev": "wake", "kind": wake, "t": iso(t), "r": r, "rows": len(pending_rows),
                  "max_row": max([x["row"] for x in pending_rows] or [0])})
     # DAILY: one line per receiver per day, at the daily hour
@@ -1955,7 +2560,8 @@ def run_round(rec, t, t_prev, live, live_queue, status, st, qfile, plants_note, 
                 daily_n += 1
             st.emit({"ev": "daily", "to": to, "date": loc.strftime("%Y-%m-%d"), "n": n, "t": iso(t), "r": r,
                      "file": rel(path) if path else None})
-    # delivery: a receiver with an open STOPPED episode gets nothing; its lines go one level up as ONE combined line.
+    # delivery: a receiver with an open STOPPED episode gets nothing from here (the overseer seat's rows wake is the rule's, below);
+    # its lines go one level up as ONE combined line.
     # EVERY destination is checked against its own episode (codex r1 M2 / gemini 3(1)): the head by the lane key, the
     # overseer seat by its own key - a WAKE is never queued to a seat that cannot hear (F1b)
     deaf_key = {"head": "lane", "seat": "overseer"}
@@ -2013,6 +2619,20 @@ def run_round(rec, t, t_prev, live, live_queue, status, st, qfile, plants_note, 
             for o, n in refs:
                 st.emit({"ev": "msg", "id": o["id"], "key": o["key"], "n": n, "t": iso(t), "r": r, "to": dest, "result": res,
                          "age": round(t - parse_ts(o["start"]))})
+    if due:
+        if pending_rows:
+            text = "[overseer-twin %s] rows to read: round %d, %d row(s) - %s sha16 %s" % (dept_label(), r, len(pending_rows), rel(rf), h16_file(rf))
+        else:
+            text = "[overseer-twin %s] proof-of-life: round %d - write your line: javis_overseer.py grade --round %d --checkin" % (dept_label(), r, r)
+        top = max([x["row"] for x in pending_rows] or [0])
+        for ref, count in due:
+            res = deliver("seat", "WAKE", text, t, qfile, surface=ref)
+            if not delivered(res):
+                continue                # refused or failed: the clock is not touched, the next round tries again
+            sent["WAKE"] += 1
+            st.emit({"ev": "reached", "seat": ref, "n": count if pending_rows else 0, "t": iso(t), "r": r, "max_row": top, "result": res})
+            if pending_rows and not any((parse_ts(w["t"]) or 0) > said for w in st.rows_wakes):   # the stop timer needs an ask to count from
+                st.emit({"ev": "wake", "kind": "rows", "t": iso(t), "r": r, "rows": len(pending_rows), "max_row": top})
     secs = round(time.time() - t0, 3)
     line = {"v": 1, "t": iso(t), "by": "twin", "r": r, "mode": "live" if live else "replay", "seats": stats["seats"],
             "files": rec.files, "lines": rec.lines, "new": newf, "open": len([o for o in st.open.values() if o.get("cls") == "NOW"]),
@@ -2022,6 +2642,16 @@ def run_round(rec, t, t_prev, live, live_queue, status, st, qfile, plants_note, 
             "rc": 0, "off": off}
     if plants_note:
         line["plants"] = plants_note
+    # S8: the live seats this round could not grade; the same seat in 3 rounds in a row = one note here, no message
+    unknown = stats.get("unknown") or {}
+    if unknown:
+        line["unknown"] = sorted(unknown)
+        prev = [x for x in st.ledger if x.get("by") == "twin" and x.get("mode") == "live" and x.get("rc") == 0][-3:]
+        blind = [{"seat": s, "rounds": 3, "why": w} for s, w in sorted(unknown.items())
+                 if len(prev) >= 2 and all(s in (x.get("unknown") or []) for x in prev[-2:])
+                 and not (len(prev) == 3 and s in (prev[0].get("unknown") or []))]
+        if blind:
+            line["blind"] = blind
     append_jsonl(os.path.join(ov_dir(), "ledger.jsonl"), line)
     st.ledger.append(line)
     st.last_twin_t = t
@@ -2030,7 +2660,11 @@ def run_round(rec, t, t_prev, live, live_queue, status, st, qfile, plants_note, 
     return line
 
 
-def deliver(dest, cls, text, t, qfile):
+def delivered(res):
+    return res == "queue-file" or res.startswith("rc 0")
+
+
+def deliver(dest, cls, text, t, qfile, surface=None):
     """The ONE send path: the queue verb (cys send --queued --file), or the replay's queue file. Never a key, never a Return."""
     text = " ".join(text.split())
     rt = route(dest)
@@ -2041,12 +2675,14 @@ def deliver(dest, cls, text, t, qfile):
     sock, role = rt
     if qfile:
         with open(qfile, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps({"t": iso(t), "socket": sock, "to": role, "class": cls, "line": text}, ensure_ascii=False) + "\n")
+            fh.write(json.dumps(dict({"t": iso(t), "socket": sock, "to": role, "class": cls, "line": text},
+                                     **({"surface": surface} if surface else {})), ensure_ascii=False) + "\n")
         return "queue-file"
     mf = os.path.join(ov_dir(), "outbox", ymd(t), "%s-%s-%s.txt" % (dt.datetime.fromtimestamp(t).strftime("%H%M%S"), cls, h16_text(text)))
     write_text(mf, text + "\n")
     try:
-        p = subprocess.run(["cys", "--socket", sock, "send", "--queued", "--to", role, "--file", mf], capture_output=True,
+        p = subprocess.run(["cys", "--socket", sock, "send", "--queued"] + (["--surface", surface] if surface else ["--to", role])
+                           + ["--file", mf], capture_output=True,
                            text=True, timeout=30)
         return "rc %d %s" % (p.returncode, (p.stdout or p.stderr).strip()[:80])
     except (OSError, subprocess.TimeoutExpired) as e:
@@ -2056,9 +2692,16 @@ def deliver(dest, cls, text, t, qfile):
 def read_status():
     try:
         p = subprocess.run(["cys", "--socket", lane_socket(), "status", "--json"], capture_output=True, text=True, timeout=30)
-        return json.loads(p.stdout).get("surfaces") or []
+        s = json.loads(p.stdout).get("surfaces")
     except (OSError, ValueError, subprocess.TimeoutExpired, AttributeError):
         return None
+    if not isinstance(s, list):       # S8 (codex M6, gemini M2): surfaces of a wrong type = the status is unreadable
+        return [] if s is None else None
+    # a row that is no object, has no key "role" or a role that is no string or null, or an exited / agent_alive that is not
+    # true, false or null (a missing key = null) belongs to no known seat: no check trips over it, no role is called closed
+    # or graded from it while it is there (graded_session; codex r2 F6, head final ruling)
+    return [x if isinstance(x, dict) and isinstance(x.get("role", 0), (str, type(None))) and all(
+        isinstance(x.get(k), (bool, type(None))) for k in ("exited", "agent_alive")) else {"unusable": True} for x in s]
 
 
 def load_plants(path):

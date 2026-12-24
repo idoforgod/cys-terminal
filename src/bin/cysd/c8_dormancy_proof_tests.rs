@@ -100,20 +100,24 @@ fn c8_dormancy_production_surfaces_keep_pass_through_proof() {
     assert_c8_pass_through(first, "cleared");
 }
 
-// ★R-C8DORM-1 #1/#2 lexical pin: outside test code, receiver_proof has exactly four known shapes in the cysd
-// production modules - the state.rs field, its constructor init to None, the agent_proof read, and the governance.rs
-// reconciliation read - each pinned as its whole statement. A production writer added later anywhere (a handler, a
-// second constructor path, the observed-agent branch of finalize_agent_meta_after_role_change, a cfg(windows) block,
-// or a mutating call on an existing read) changes a shape or adds one and turns this red without re-running the
-// census. Tokens come from c8_sampler_tokens (comments and literals skipped); items attributed #[cfg(test)] or
-// #[cfg(all(test, ..))] are cut by bracket balance; modules are followed from main.rs, and a production #[path] module
-// not in the table, a #[cfg_attr(.., path ..)] module, a file module in a non-main file or inside a block or inline
-// module, and an include! fail closed (R-C8DORM-2 #4). NAMED LIMITS (holes this pin has; also in its failure message):
+// ★R-C8DORM-1 #1/#2 lexical pin: outside test code, receiver_proof has exactly six known shapes in the cysd
+// production modules - the state.rs field, its constructor init to None, the agent_proof read, the governance.rs
+// reconciliation read, and the two is_none() reads of emergency_cycle_guard's probe (cfg(unix) and cfg(windows),
+// 4a759c73: no proof and no agent in the foreground stops the cycle; reads only) - each pinned as its whole
+// statement. A production writer added later anywhere (a handler, a second constructor path, the observed-agent
+// branch of finalize_agent_meta_after_role_change, a cfg(windows) block, or a mutating call on an existing read)
+// changes a shape or adds one and turns this red without re-running the census. Tokens come from c8_sampler_tokens
+// (comments and literals skipped); items attributed #[cfg(test)] or #[cfg(all(test, ..))] are cut by bracket
+// balance; modules are followed from main.rs, and a production #[path] module
+// not in the table, a #[cfg_attr(.., path ..)] module, a file module outside the known main/Claude slot layout or
+// inside a block or inline module, and an include! fail closed (R-C8DORM-2 #4). NAMED LIMITS:
 // a field name built by a macro from strings (concat_idents!/paste!-style) is not seen; code outside src/bin/cysd is
 // not scanned (the field is private to the daemon). Other cfg forms (cfg(any(test, ..)), cfg_attr) are scanned as
 // production - a false red, never a hidden writer.
 const C8_RECEIVER_PROOF_SHAPES: &[(&str, &str)] = &[
     ("governance.rs", ". lock ( ) . unwrap ( ) . is_some ( )"),
+    ("governance.rs", ". lock ( ) . unwrap_or_else ( | e | e . into_inner ( ) ) . is_none ( ) & & ! foreground_is_agent ( s . foreground_pgid_now ( ) , s . agent_fg_pgid . load ( Ordering : : Acquire ) , )"),
+    ("governance.rs", ". lock ( ) . unwrap_or_else ( | e | e . into_inner ( ) ) . is_none ( ) & & ! s . agent_seen . load ( Ordering : : Acquire )"),
     ("state.rs", ". lock ( ) . unwrap_or_else ( | e | e . into_inner ( ) ) . clone ( ) . unwrap_or_else ( | | Arc : : new ( crate : : agent_write : : PassThrough ) )"),
     ("state.rs", ": Mutex < Option < Arc < dyn crate : : agent_write : : Proof > > >"),
     ("state.rs", ": Mutex : : new ( None )"),
@@ -198,7 +202,12 @@ fn c8_in_angle_list(out: &[&str]) -> bool {
 /// (file, statement after the token) for every production receiver_proof token, following modules from main.rs.
 fn c8_receiver_proof_shapes(read: &dyn Fn(&str) -> Result<String, String>) -> Result<Vec<(String, String)>, String> {
     // Production #[path] modules present today: (parent file, module, file). Anything else fails closed.
-    const PATHED: &[(&str, &str, &str)] = &[("pending_requests.rs", "attempts", "pending_attempts.rs")];
+    const PATHED: &[(&str, &str, &str)] = &[
+        ("pending_requests.rs", "attempts", "pending_attempts.rs"),
+        ("queue_quarantine.rs", "native", "queue_quarantine_native.rs"),
+        ("repair.rs", "rules_verbs", "repair_rules.rs"),
+        ("repair.rs", "typed_line", "repair_typed_line.rs"),
+    ];
     let (mut queue, mut seen, mut shapes) = (vec!["main.rs".to_string()], std::collections::BTreeSet::new(), Vec::new());
     while let Some(file) = queue.pop() {
         if !seen.insert(file.clone()) { continue; }
@@ -240,7 +249,11 @@ fn c8_receiver_proof_shapes(read: &dyn Fn(&str) -> Result<String, String>) -> Re
                 if cfg_attr_path {
                     return Err(format!("{file}: module {name} with #[cfg_attr(.., path ..)] is not scanned"));
                 }
-                if pathed {
+                if pathed && file == "claude_slot.rs" && matches!(name,
+                    "create" | "delivery" | "identity" | "observer" | "profile" | "readiness"
+                    | "recovery" | "windows_registry_acl" | "wire") {
+                    queue.push(format!("claude_slot_{name}.rs"));
+                } else if pathed {
                     match PATHED.iter().find(|(parent, m, _)| *parent == file && *m == name) {
                         Some((_, _, path)) => queue.push((*path).to_string()),
                         None => return Err(format!("{file}: production #[path] module {name} is not in the scan table")),
@@ -308,6 +321,15 @@ fn c8_dormancy_receiver_proof_pin_sees_added_writers_and_fails_closed() {
     // Routes the scan cannot follow fail closed.
     assert!(run("mod a;", "include!(\"x.rs\");").is_err(), "production include! accepted");
     assert!(run("mod a;", "mod q;").is_err(), "nested file module accepted");
+    let slot_writer = |f: &str| match f {
+        "main.rs" => Ok("mod claude_slot;".into()),
+        "claude_slot.rs" => Ok("#[path = \"claude_slot_delivery.rs\"] pub(crate) mod delivery;".into()),
+        "claude_slot_delivery.rs" => Ok("fn added(s: &S) { *s.receiver_proof.lock().unwrap() = Some(p); }".into()),
+        other => Err(format!("missing {other}")),
+    };
+    assert_eq!(c8_receiver_proof_shapes(&slot_writer), Ok(vec![(
+        "claude_slot_delivery.rs".into(), ". lock ( ) . unwrap ( ) = Some ( p )".into(),
+    )]));
     assert!(run("#[path = \"z.rs\"] mod a;", "").is_err(), "unknown #[path] module accepted");
     // #[path] is found among all of the item's attributes and behind any visibility (R-C8DORM-1 reflection R1-1).
     assert_eq!([run("#[path = \"z.rs\"] #[cfg(unix)] mod a;", "").is_err(), run("#[path = \"z.rs\"] pub(in crate::q) mod a;", "").is_err()],
@@ -327,4 +349,22 @@ fn c8_dormancy_receiver_proof_pin_sees_added_writers_and_fails_closed() {
     assert_eq!([run("mod a;", "fn f<#[cfg(test)] T>(s: &S) { *s.receiver_proof.lock().unwrap() = Some(p); }").is_err(),
                 run("mod a;", "fn f<A: X<u8>, #[cfg(test)] B>(s: &S) { *s.receiver_proof.lock().unwrap() = Some(p); }").is_err()],
         [true, true], "cut accepted a cfg(test) generic parameter (the item's body would be hidden)");
+}
+
+#[test]
+fn c8_dormancy_quarantine_native_route_is_scanned_for_writers() {
+    let read = |file: &str| match file {
+        "main.rs" => Ok("mod queue_quarantine;".to_owned()),
+        "queue_quarantine.rs" => Ok(r#"#[path = "queue_quarantine_native.rs"] mod native;"#.to_owned()),
+        "queue_quarantine_native.rs" => {
+            Ok("fn planted(s: &Surface) { s.receiver_proof.lock().unwrap().take(); }".to_owned())
+        }
+        other => Err(format!("unexpected module: {other}")),
+    };
+    let shapes = c8_receiver_proof_shapes(&read).expect("the approved native route must be scanned");
+    assert_eq!(
+        shapes,
+        vec![("queue_quarantine_native.rs".into(), ". lock ( ) . unwrap ( ) . take ( )".into())],
+        "an added writer in the native module must change the production shapes"
+    );
 }

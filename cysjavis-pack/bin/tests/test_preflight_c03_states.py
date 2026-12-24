@@ -598,6 +598,9 @@ class FingerprintAndContracts(Base):
         os.makedirs(os.path.join(other, "directives"), exist_ok=True)
         os.environ["CYS_PACK_DIR"] = other
         res = self.run_c03()
+        # R3: 승인된 판과의 비교(C03.approved)는 부서도 받는다 — 면제는 표준 핀·승격 판정이다.
+        self.assertNotEqual(self.row(res, "C03.approved")["status"], FAIL)
+        res = [r for r in res if r["id"] != "C03.approved"]
         self.assertEqual(len(res), 1, "면제는 단일 행: %r" % res)
         self.assertEqual(res[0]["id"], "C03.pin")
         self.assertEqual(res[0]["status"], WARN)
@@ -792,6 +795,102 @@ class SoulC04(Base):
         src = inspect.getsource(pf.Preflight.c04_soul)
         for bad in ('open(p, "w"', "open(p,'w'", ".write(", "SOUL_APPEND", "주인님"):
             self.assertNotIn(bad, src, "c04_soul 에 %r 가 돌아왔다" % bad)
+
+
+class SilentCys(Base):
+    """0156-GUARDMARK, second cure: the approved new sheets do not hold the sentences of 0.15.5. When `cys rules check` gives no answer the
+    start check says "not measured"; it does not look for the old sentences and call a healthy pack broken."""
+
+    def setUp(self):
+        super().setUp()
+        for f in ("MASTER_DIRECTIVE.md", "CEO_TEMPLATE.md") + ROLE_FILES:
+            self.wf(f, "a new sheet without one old sentence\n")
+        self.asked, self.answers = [], []
+        self.real = real = pf._cys_local_json
+
+        def cys(args, timeout=pf.TOMBSTONE_QUERY_TIMEOUT_S):
+            if args[:2] != ["rules", "check"]:
+                return real(args, timeout)
+            self.asked.append(timeout)
+            return self.answers.pop(0) if self.answers else None
+        for name, value in (("_cys_local_json", cys), ("_RULES_SILENT_RUN", []), ("_CYS_UNKNOWN", set())):
+            kept = getattr(pf, name, None)
+            setattr(pf, name, value)
+            self.addCleanup(setattr, pf, name, kept)
+
+    def approve(self):
+        with open(os.path.join(self.pack, ".rules-approved.json"), "w", encoding="utf-8") as f:
+            f.write("{}")
+
+    def pins(self, results):
+        return {r["id"]: r for r in results if r["id"].startswith("C03.pin.")}
+
+    def test_no_answer_is_not_measured_and_no_failure(self):
+        self.approve()
+        res = self.run_c03()
+        self.assertEqual([r for r in res if r["status"] == FAIL], [], "a silent cys is no broken rule file")
+        rows = self.pins(res)
+        self.assertEqual(set(rows), {"C03.pin.%s" % f.split("_")[0].lower() for f in pf.CONTENT_PINS})
+        for row in list(rows.values()) + [self.row(res, "C03.approved")]:
+            self.assertEqual((row["status"], row.get("unmeasured")), (WARN, True), row)
+        self.assertEqual(len(self.asked), 2, "asked once more, no third time")
+        self.assertGreater(self.asked[1], self.asked[0], "the second time with a longer wait")
+        p = pf.Preflight(fix=False, skips=[])
+        p.c02_directives(), p.c03_content_pins(), p.c04_soul()
+        self.assertEqual(len(self.asked), 2, "one run waits only once")
+
+    def test_the_second_answer_counts(self):
+        self.approve()
+        self.answers = [None, {"state": "approved", "line": "ok"}]
+        res = self.run_c03()
+        self.assertEqual((self.pins(res), self.row(res, "C03.approved")["status"]), ({}, PASS))
+
+    def test_without_an_approved_set_the_old_sentences_are_looked_for_as_before(self):
+        res = self.run_c03()
+        self.assertEqual(self.row(res, "C03.pin.worker")["status"], FAIL)
+        self.assertEqual(len(self.asked), 1, "nothing to wait for")
+
+    def test_a_department_that_reads_the_base_is_not_called_empty(self):
+        """It has no rule file of its own. Without an answer the check would miss them all and start a repair."""
+        self.approve()
+        self.wf("../soul.md", "soul\n")
+        for f in pf.DIRECTIVES:
+            self.wf(f, "a new sheet\n")
+        dept = os.path.join(self.home, ".cys", "pack-dept-x")
+        os.makedirs(os.path.join(dept, "directives"))
+        os.environ["CYS_PACK_DIR"] = dept
+        p = pf.Preflight(fix=False, skips=[])
+        p.c02_directives(), p.c04_soul()
+        self.assertEqual([r for r in p.results if r["status"] == FAIL], [])
+        # 0156-SILENTPASS: nobody said that the four are there, so the check looks: a real loss in the base is named, and only that one
+        os.remove(os.path.join(self.pack, "directives", "WORKER_DIRECTIVE.md"))
+        p = pf.Preflight(fix=False, skips=[])
+        p.c02_directives()
+        r = self.row(p.results, "C02.directives")
+        self.assertEqual((r["status"], [f for f in pf.DIRECTIVES if f in r["detail"]]), (FAIL, ["WORKER_DIRECTIVE.md"]), r)
+
+    @unittest.skipIf(os.name == "nt", "the stand-in is a shell script")
+    def test_an_older_cys_that_does_not_know_the_question_is_not_silent(self):
+        """0156-SILENTPASS: 0.15.5 answers at once that there is no such command. It reads no shared rules, so the check looks in the
+        department itself; the old sentences stay "not measured"."""
+        self.approve()
+        for f in pf.DIRECTIVES:
+            self.wf(f, "a new sheet\n")
+        dept, older = os.path.join(self.home, ".cys", "pack-dept-x"), os.path.join(self.home, "older")
+        os.makedirs(os.path.join(dept, "directives")), os.makedirs(older)
+        with open(os.path.join(older, "cys"), "w", encoding="utf-8") as f:
+            f.write("#!/bin/sh\necho \"error: unrecognized subcommand 'rules'\" >&2\nexit 2\n")
+        os.chmod(os.path.join(older, "cys"), 0o700)
+        pf._cys_local_json = self.real
+        path = os.environ["PATH"]
+        self.addCleanup(os.environ.__setitem__, "PATH", path)
+        os.environ["PATH"] = older + os.pathsep + path
+        os.environ["CYS_PACK_DIR"] = dept
+        p = pf.Preflight(fix=False, skips=[])
+        p.c02_directives()
+        r = self.row(p.results, "C02.directives")
+        self.assertEqual((r["status"], [f for f in pf.DIRECTIVES if f in r["detail"]]), (FAIL, list(pf.DIRECTIVES)), r)
+        self.assertEqual(pf.rules_check()["state"], "silent", "the approved sheets are still not judged by the old sentences")
 
 
 if __name__ == "__main__":

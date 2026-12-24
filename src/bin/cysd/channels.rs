@@ -302,7 +302,7 @@ fn tier_mirrorable(tier: Option<&str>) -> bool {
 /// 패턴(deny-by-shape): Slack/GitHub/OpenAI/AWS 토큰 접두·장문 opaque(hex 32+·base64류 40+)·
 /// bearer·홈 경로(/Users/·/home/·C:\Users\). 오탐(정상 문장 스크럽)보다 누출이 위험하므로
 /// fail-closed 측(넓게 잡음)이되 일반 단어·짧은 토큰은 보존한다(길이 하한으로 구분).
-fn redact(s: &str) -> (String, bool) {
+pub(crate) fn redact(s: &str) -> (String, bool) {
     static PATS: OnceLock<Vec<Regex>> = OnceLock::new();
     let pats = PATS.get_or_init(|| {
         [
@@ -634,11 +634,11 @@ fn meta_get(conn: &Connection, key: &str) -> Option<String> {
         .ok()
         .flatten()
 }
-fn meta_set(conn: &Connection, key: &str, val: &str) {
-    let _ = conn.execute(
+fn meta_set(conn: &Connection, key: &str, val: &str) -> rusqlite::Result<usize> {
+    conn.execute(
         "INSERT INTO meta(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=?2",
         params![key, val],
-    );
+    )
 }
 fn lockdown_active(conn: &Connection) -> bool {
     meta_get(conn, "lockdown").as_deref() == Some("1")
@@ -748,10 +748,17 @@ fn stop(daemon: &Arc<Daemon>, conn: &mut Connection, params: &Value, id: &Value)
         crate::governance::kill_group_or_pid(pid as u32, pgid.unwrap_or(pid) as i32);
         daemon.ledger.lock().unwrap().remove(&(pid as u32));
     }
-    let _ = conn.execute(
+    // CEO A6789 row 8: "stopped" is said only when the row reads back as stopped (a write can be skipped without an error).
+    let written = conn.execute(
         "UPDATE channels SET enabled=0, registered=0, scoped_pid=NULL, scoped_pgid=NULL, updated_ts=?2 WHERE channel=?1",
         params![channel, now()],
     );
+    let left_on = written.and_then(|_| {
+        conn.query_row("SELECT COUNT(*) FROM channels WHERE channel=?1 AND (enabled<>0 OR registered<>0)", params![channel], |r| r.get::<_, i64>(0))
+    });
+    if !matches!(left_on, Ok(0)) {
+        return err_response(id, "db_error", &format!("stop not recorded, the channel is still enabled: {left_on:?}"));
+    }
     ok_response(id, json!({"channel": channel, "stopped": true}))
 }
 
@@ -1316,27 +1323,27 @@ fn attempt_cooldown_until(conn: &Connection, channel: &str, sender_id: &str) -> 
     .unwrap_or(0.0)
 }
 
-/// V7: 로컬 날짜 day의 성공 원격 allow 건수(없으면 0). 상한 대조에 쓴다.
-fn daily_allow_count(conn: &Connection, day: &str) -> u64 {
+/// V7: 로컬 날짜 day의 원격 allow 건수(행이 없으면 0). 읽지 못하면 Err — 호출자는 거부한다(CEO A6789 row 9).
+fn daily_allow_count(conn: &Connection, day: &str) -> rusqlite::Result<u64> {
     conn.query_row(
         "SELECT allow_count FROM remote_approve_daily WHERE day=?1",
         params![day],
         |r| r.get::<_, i64>(0),
     )
     .optional()
-    .ok()
-    .flatten()
-    .unwrap_or(0)
-    .max(0) as u64
+    .and_then(|n| match n {
+        None => Ok(0),
+        Some(n) => u64::try_from(n).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, n)),
+    })
 }
 
-/// V7: 로컬 날짜 day의 성공 원격 allow 건수 +1(성공 allow 해소 직후 호출).
-fn bump_daily_allow(conn: &Connection, day: &str, now: f64) {
-    let _ = conn.execute(
+/// V7: 로컬 날짜 day의 원격 allow 건수 +1. 결정을 적용하기 **전에** 자리를 잡는다: 못 쓰면 거부, 재기동해도 상한이 늘지 않는다.
+fn bump_daily_allow(conn: &Connection, day: &str, now: f64) -> rusqlite::Result<usize> {
+    conn.execute(
         "INSERT INTO remote_approve_daily(day, allow_count, updated_ts) VALUES(?1,1,?2)
          ON CONFLICT(day) DO UPDATE SET allow_count=allow_count+1, updated_ts=?2",
         params![day, now],
-    );
+    )
 }
 
 // ── 승인 버튼 interaction 검증(§2.4-4) — nonce 3중 + 게이트 + allow-once ─────────
@@ -1443,8 +1450,19 @@ fn verify_interaction(daemon: &Arc<Daemon>, conn: &Connection, channel: &str, pa
     }
     // ★V7 일일 원격 allow 상한 — nonce 소각 前 검사(초과 시 소각·해소 없이 pending 유지=로컬 강등).
     // allow만 계수·검사(deny 해소는 안전측이라 상한 비적용). soft_deny(정당 owner·비계수).
-    if decision == "allow" && cap_reached(daily_allow_count(conn, &local_date(now_ts)), REMOTE_APPROVE_DAILY_CAP) {
-        return soft_deny("daily_cap");
+    if decision == "allow" {
+        let day = local_date(now_ts);
+        let n = match daily_allow_count(conn, &day) {
+            Err(_) => return soft_deny("daily_cap_unreadable"),
+            Ok(n) if cap_reached(n, REMOTE_APPROVE_DAILY_CAP) => return soft_deny("daily_cap"),
+            Ok(n) => n,
+        };
+        // The slot is taken before the nonce is burned or the item resolved, and must read back one higher; a later
+        // refusal leaves it counted.
+        let booked = bump_daily_allow(conn, &day, now_ts).and_then(|_| daily_allow_count(conn, &day));
+        if !matches!(booked, Ok(m) if m == n + 1) {
+            return soft_deny("daily_cap_unwritable");
+        }
     }
     // ⑤ nonce 원자 소각(WHERE used=0 → 0행이면 동시 재생이 이미 태움 = 재생 차단).
     let burned = conn
@@ -1462,9 +1480,6 @@ fn verify_interaction(daemon: &Arc<Daemon>, conn: &Connection, channel: &str, pa
             // 성공 = brute 의심 해제 → V4 카운터 리셋. allow면 V7 일일 상한 +1(소각~bump 사이 동시
             // allow 경합의 off-by-one 초과는 허용 — 상한은 soft 폭발반경 제한이라 정밀 원자성 불요).
             reset_attempt(conn, channel, &sender_id, now_ts);
-            if decision == "allow" {
-                bump_daily_allow(conn, &local_date(now_ts), now_ts);
-            }
             daemon.bus.publish(
                 "channel.approval.resolved",
                 "channel",
@@ -2336,11 +2351,17 @@ fn allow(conn: &mut Connection, params: &Value, id: &Value) -> Value {
 fn allow_remote_approve(conn: &mut Connection, params: &Value, id: &Value) -> Value {
     let secs = p_f64(params, "duration_secs").unwrap_or(0.0);
     if secs <= 0.0 {
-        meta_set(conn, "allow_remote_approve_until", "0");
+        // CEO A6789 row 8: "off" is said only when the closed gate reads back.
+        let stored = meta_set(conn, "allow_remote_approve_until", "0").and_then(|_| {
+            conn.query_row("SELECT value FROM meta WHERE key='allow_remote_approve_until'", [], |r| r.get::<_, String>(0))
+        });
+        if !matches!(&stored, Ok(v) if v == "0") {
+            return err_response(id, "db_error", &format!("remote approve NOT switched off: {stored:?}"));
+        }
         return ok_response(id, json!({"allow_remote_approve": false, "until": 0.0}));
     }
     let until = now() + secs;
-    meta_set(conn, "allow_remote_approve_until", &until.to_string());
+    let _ = meta_set(conn, "allow_remote_approve_until", &until.to_string());
     ok_response(id, json!({"allow_remote_approve": true, "until": until, "for_secs": secs}))
 }
 
@@ -2375,11 +2396,17 @@ fn lockdown(daemon: &Arc<Daemon>, conn: &mut Connection, id: &Value) -> Value {
             killed += 1;
         }
     }
-    let _ = conn.execute(
+    let disabled = conn.execute(
         "UPDATE channels SET enabled=0, registered=0, scoped_pid=NULL, scoped_pgid=NULL, updated_ts=?1",
         params![now()],
     );
-    meta_set(conn, "lockdown", "1");
+    // CEO A6789 row 8: both writes are tried; "lockdown" is said only when both read back.
+    let locked = meta_set(conn, "lockdown", "1");
+    let left_on = conn.query_row("SELECT COUNT(*) FROM channels WHERE enabled<>0 OR registered<>0", [], |r| r.get::<_, i64>(0));
+    if disabled.is_err() || locked.is_err() || !matches!(left_on, Ok(0)) || !lockdown_active(conn) {
+        let why = format!("{disabled:?} {locked:?} channels_left_on={left_on:?}");
+        return err_response(id, "db_error", &format!("lockdown not fully recorded ({killed} bridges killed), do not rely on it: {why}"));
+    }
     daemon.bus.publish(
         "channel.lockdown",
         "channel",
@@ -2400,7 +2427,7 @@ fn lockdown(daemon: &Arc<Daemon>, conn: &mut Connection, id: &Value) -> Value {
 /// 되돌리지 않는다(enabled는 그대로 0) — 채널 재개는 `cys channel start`로 명시한다(안전측).
 fn unlock(daemon: &Arc<Daemon>, conn: &mut Connection, id: &Value) -> Value {
     let was = lockdown_active(conn);
-    meta_set(conn, "lockdown", "0");
+    let _ = meta_set(conn, "lockdown", "0");
     daemon.bus.publish(
         "channel.unlocked",
         "channel",
@@ -2611,11 +2638,11 @@ fn prune_retention(conn: &Connection, now: f64, retain_secs: f64) -> usize {
 fn bump_respawn_failure(conn: &Connection, channel: &str, threshold: u64) -> Option<u64> {
     let fk = format!("respawn_fails:{channel}");
     let fails = meta_get(conn, &fk).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0) + 1;
-    meta_set(conn, &fk, &fails.to_string());
+    let _ = meta_set(conn, &fk, &fails.to_string());
     let ak = format!("respawn_alerted:{channel}");
     let already = meta_get(conn, &ak).as_deref() == Some("1");
     if fails >= threshold && !already {
-        meta_set(conn, &ak, "1");
+        let _ = meta_set(conn, &ak, "1");
         Some(fails)
     } else {
         None
@@ -2626,8 +2653,8 @@ fn bump_respawn_failure(conn: &Connection, channel: &str, threshold: u64) -> Opt
 /// ★리셋 기준은 '스폰 성공'이 아니라 '스폰 후 RESPAWN_MIN_SURVIVAL_SECS 이상 생존 관측'이다
 /// — 스폰 성공은 브리지가 일을 한다는 증거가 아니다(즉사 루프가 정확히 그 모양).
 fn reset_respawn_failure(conn: &Connection, channel: &str) {
-    meta_set(conn, &format!("respawn_fails:{channel}"), "0");
-    meta_set(conn, &format!("respawn_alerted:{channel}"), "0");
+    let _ = meta_set(conn, &format!("respawn_fails:{channel}"), "0");
+    let _ = meta_set(conn, &format!("respawn_alerted:{channel}"), "0");
 }
 
 /// 현재 연속 재스폰 실패 수(관측용 · 백오프 산정 입력).
@@ -3323,7 +3350,7 @@ mod tests {
         call(&d, "allow", json!({"channel": "slack", "sender_id": "U1"}), None);
         {
             let mut g = d.channels.lock().unwrap();
-            meta_set(g.as_mut().unwrap(), "lockdown", "1"); // 직접 set(브리지 kill 회피).
+            let _ = meta_set(g.as_mut().unwrap(), "lockdown", "1"); // 직접 set(브리지 kill 회피).
         }
         let r = call(&d, "outbound", json!({"channel": "slack", "target": "U1", "body": "x", "idempotency_key": "o1"}), None);
         assert_eq!(r["ok"], json!(false), "{r}");
@@ -4066,7 +4093,7 @@ mod tests {
         {
             let mut g = d.channels.lock().unwrap();
             let conn = g.as_mut().unwrap();
-            meta_set(conn, "allow_remote_approve_until", &(now() - 10.0).to_string());
+            let _ = meta_set(conn, "allow_remote_approve_until", &(now() - 10.0).to_string());
         }
         let r = call(&d, "inbound", interaction_params("slack", "U1", "feed1", &nonce, "allow"), own_pid());
         assert_eq!(r["result"]["action"], json!("interaction_denied"), "{r}");
@@ -4083,7 +4110,7 @@ mod tests {
         {
             let mut g = d.channels.lock().unwrap();
             let conn = g.as_mut().unwrap();
-            meta_set(conn, "allow_remote_approve_until", &(now() - 10.0).to_string());
+            let _ = meta_set(conn, "allow_remote_approve_until", &(now() - 10.0).to_string());
         }
         mirror_approval(&d, "feedLate", "t", "b", Some("c"));
         assert_eq!(count_approval_prompts(&d, "slack", "feedLate"), 0, "만료 후엔 미러 금지");
@@ -4106,7 +4133,7 @@ mod tests {
     fn read_daily(d: &Arc<Daemon>) -> u64 {
         let g = d.channels.lock().unwrap();
         let conn = g.as_ref().unwrap();
-        daily_allow_count(conn, &local_date(now()))
+        daily_allow_count(conn, &local_date(now())).unwrap()
     }
 
     fn nonce_used_flag(d: &Arc<Daemon>, channel: &str, nonce: &str) -> i64 {
@@ -4205,6 +4232,140 @@ mod tests {
         let r = call(&d, "inbound", interaction_params("slack", "U1", "feed1", &nonce, "allow"), own_pid());
         assert_eq!(r["result"]["action"], json!("approval_resolved"), "{r}");
         assert_eq!(read_daily(&d), REMOTE_APPROVE_DAILY_CAP, "성공 allow는 상한 카운터 +1(19→20)");
+    }
+
+    // ── CEO A6789 row 9: a daily counter that cannot be read or written refuses the approval ──
+    fn approve_with_broken_counter(name: &str, break_it: &str) -> (Arc<Daemon>, String, Value) {
+        let d = tmp_daemon(name);
+        seed_registered(&d, "slack", "t");
+        call(&d, "allow", json!({"channel": "slack", "sender_id": "U1"}), None);
+        call(&d, "allow-remote-approve", json!({"duration_secs": 3600}), None);
+        push_pending_feed(&d, "feed1");
+        mirror_approval(&d, "feed1", "t", "b", Some("c"));
+        let nonce = mirror_nonce(&d, "slack", "feed1", "U1").unwrap();
+        seed_daily_allow(&d, 1);
+        d.channels.lock().unwrap().as_ref().unwrap().execute_batch(break_it).unwrap();
+        let r = call(&d, "inbound", interaction_params("slack", "U1", "feed1", &nonce, "allow"), own_pid());
+        (d, nonce, r)
+    }
+
+    #[test]
+    fn r9_unreadable_daily_counter_refuses() {
+        let (d, nonce, r) = approve_with_broken_counter("r9_read", "UPDATE remote_approve_daily SET allow_count='broken';");
+        assert_eq!(r["result"]["action"], json!("interaction_denied"), "{r}");
+        assert_eq!(r["result"]["reason"], json!("daily_cap_unreadable"), "{r}");
+        assert_eq!(nonce_used_flag(&d, "slack", &nonce), 0);
+        assert_eq!(feed_status(&d, "feed1").as_deref(), Some("pending"));
+    }
+
+    #[test]
+    fn r9_unwritable_daily_counter_refuses() {
+        let (d, nonce, r) = approve_with_broken_counter(
+            "r9_write",
+            "CREATE TRIGGER no_i BEFORE INSERT ON remote_approve_daily BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        );
+        assert_eq!(r["result"]["action"], json!("interaction_denied"), "{r}");
+        assert_eq!(r["result"]["reason"], json!("daily_cap_unwritable"), "{r}");
+        assert_eq!(nonce_used_flag(&d, "slack", &nonce), 0);
+        assert_eq!(feed_status(&d, "feed1").as_deref(), Some("pending"));
+    }
+
+    // codex rv-033711: a write that is skipped without an SQL error is not a write either
+    fn skip_writes(d: &Arc<Daemon>, table: &str) {
+        d.channels.lock().unwrap().as_ref().unwrap().execute("UPDATE channels SET scoped_pid=NULL, scoped_pgid=NULL", []).unwrap();
+        let g = d.channels.lock().unwrap();
+        for op in ["INSERT", "UPDATE"] {
+            g.as_ref()
+                .unwrap()
+                .execute_batch(&format!("CREATE TRIGGER skip_{op}_{table} BEFORE {op} ON {table} BEGIN SELECT RAISE(IGNORE); END;"))
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn r8_stop_lockdown_off_skipped_without_an_error_are_not_reported_done() {
+        for (tag, table, method, params) in [
+            ("r8s_stop", "channels", "stop", json!({"channel": "slack"})),
+            ("r8s_lock", "channels", "lockdown", json!({})),
+            ("r8s_flag", "meta", "lockdown", json!({})),
+            ("r8s_off", "meta", "allow-remote-approve", json!({"duration_secs": 0})),
+        ] {
+            let d = tmp_daemon(tag);
+            seed_registered(&d, "slack", "tok");
+            if method == "allow-remote-approve" {
+                call(&d, method, json!({"duration_secs": 600}), None);
+            }
+            skip_writes(&d, table);
+            let r = call(&d, method, params, None);
+            assert_eq!(r["error"]["code"], json!("db_error"), "{tag}: {r}");
+        }
+    }
+
+    #[test]
+    fn r9_a_skipped_reservation_refuses() {
+        let (d, nonce, r) = approve_with_broken_counter(
+            "r9_skip",
+            "CREATE TRIGGER sk BEFORE INSERT ON remote_approve_daily BEGIN SELECT RAISE(IGNORE); END;",
+        );
+        assert_eq!(r["result"]["reason"], json!("daily_cap_unwritable"), "{r}");
+        assert_eq!(nonce_used_flag(&d, "slack", &nonce), 0);
+        assert_eq!(feed_status(&d, "feed1").as_deref(), Some("pending"));
+    }
+
+    #[test]
+    fn r9_a_negative_counter_refuses() {
+        let (d, nonce, r) = approve_with_broken_counter(
+            "r9_neg",
+            "UPDATE remote_approve_daily SET allow_count=-1;",
+        );
+        assert_eq!(r["result"]["reason"], json!("daily_cap_unreadable"), "{r}");
+        assert_eq!(nonce_used_flag(&d, "slack", &nonce), 0);
+        assert_eq!(feed_status(&d, "feed1").as_deref(), Some("pending"));
+    }
+
+    // ── CEO A6789 row 8 (B-142): an "off" that was not written is not reported as done ──
+    fn refuse_writes(d: &Arc<Daemon>, table: &str) {
+        // seed_registered records this test run as the bridge: unbind it, or stop/lockdown kill the run itself.
+        d.channels.lock().unwrap().as_ref().unwrap().execute("UPDATE channels SET scoped_pid=NULL, scoped_pgid=NULL", []).unwrap();
+        let g = d.channels.lock().unwrap();
+        for op in ["INSERT", "UPDATE"] {
+            g.as_ref()
+                .unwrap()
+                .execute_batch(&format!("CREATE TRIGGER no_{op}_{table} BEFORE {op} ON {table} BEGIN SELECT RAISE(ABORT, 'refused'); END;"))
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn r8_stop_that_is_not_written_is_not_reported_stopped() {
+        let d = tmp_daemon("r8_stop");
+        seed_registered(&d, "slack", "t");
+        refuse_writes(&d, "channels");
+        let r = call(&d, "stop", json!({"channel": "slack"}), None);
+        assert_eq!(r["ok"], json!(false), "{r}");
+        assert_eq!(r["error"]["code"], json!("db_error"), "{r}");
+    }
+
+    #[test]
+    fn r8_lockdown_that_is_not_written_is_not_reported_locked() {
+        for table in ["channels", "meta"] {
+            let d = tmp_daemon(&format!("r8_lock_{table}"));
+            seed_registered(&d, "slack", "t");
+            refuse_writes(&d, table);
+            let r = call(&d, "lockdown", json!({}), None);
+            assert_eq!(r["ok"], json!(false), "{table}: {r}");
+            assert_eq!(r["error"]["code"], json!("db_error"), "{table}: {r}");
+        }
+    }
+
+    #[test]
+    fn r8_remote_approve_off_that_is_not_written_is_not_reported_off() {
+        let d = tmp_daemon("r8_off");
+        call(&d, "allow-remote-approve", json!({"duration_secs": 3600}), None);
+        refuse_writes(&d, "meta");
+        let r = call(&d, "allow-remote-approve", json!({"duration_secs": 0}), None);
+        assert_eq!(r["ok"], json!(false), "{r}");
+        assert_eq!(r["error"]["code"], json!("db_error"), "{r}");
     }
 
     #[test]

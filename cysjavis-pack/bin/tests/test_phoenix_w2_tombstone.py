@@ -39,6 +39,11 @@ def _run(td, name, prev_desired, topo, epoch="sa:E1"):
     return json.load(open(os.path.join(ph, "desired_roster.json")))
 
 
+def _view(td, name, prev_desired, topo):
+    d = _run(td, name, prev_desired, topo)            # existing helper: observe_and_persist_roster on a stubbed topology
+    return d.get("roster") or {}, set(d.get("tombstones") or [])
+
+
 def main():
     td = tempfile.mkdtemp(prefix="phoenix-w2-")
 
@@ -134,6 +139,17 @@ def main():
     check("⑩ ambiguous 부활 보류(tombstones+엔트리 보존)·ephemeral 제거·normal 보존",
           "worker-freshx" in r10 and "worker-freshx" in t10 and "worker-fresh-9" not in r10 and "cso" in r10,
           "roster=%s tombstones=%s" % (sorted(r10), sorted(t10)))
+
+    # ⑥ A4578 S1 H5: worker-1 has a decided and a held record -> NOT held, roster keeps the decided row; worker-5 (held
+    #    only) is held. 88e6e022 holds by role (javis_phoenix.py:1963) and keeps the last row (1948).
+    prev = {"roster": {}, "tombstones": [], "tombstones_rev": 1, "daemon_epoch": "sa:E1"}
+    topo6 = {"schema_version": 1, "tombstones_rev": 1, "tombstones": [], "entries": [
+        {"role": "worker-1", "agent": "claude", "session_id": "s-b", "claude_config_dir": "/x/lane"},
+        {"role": "worker-1", "agent": "claude", "session_id": "s-a", "claude_config_dir": "/x/default", "unknown_kept": True},
+        {"role": "worker-5", "agent": "claude", "session_id": "s-5", "claude_config_dir": "/x/default", "unknown_kept": True}]}
+    roster, tombs = _view(td, "s6", prev, topo6)
+    check("⑥ H5: a role is held only if no decided record is left", "worker-1" not in tombs and "worker-5" in tombs, "tombs=%s" % sorted(tombs))
+    check("⑥b H5: the roster row of worker-1 is the decided record", (roster.get("worker-1") or {}).get("session_id") == "s-b", "%r" % roster.get("worker-1"))
 
     import shutil; shutil.rmtree(td, ignore_errors=True)
     npass = sum(1 for c in _results if c)

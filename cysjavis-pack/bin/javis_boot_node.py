@@ -71,6 +71,7 @@ javis_boot_node.py — 결정론 단일 노드 부트 헬퍼 (부트스트랩 �
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 sys.dont_write_bytecode = True  # SEAL-1 층4: 호출자 env 와 무관하게 형제 import 의 __pycache__ 기록 차단(D-pyc 2026-09-21)
@@ -1233,22 +1234,43 @@ def main():
         sys.stderr.flush()
 
     # 1) PRE-CHECK — 이미 각성?(awake_ready=프로세스 제외)
+    #   0156-DEADSHELL (A57): not when every pane of this role is a bare shell (the daemon's `bare_shell`): text reaches nobody there.
+    seats = [s for s in status.get("surfaces", []) if role_matches_requirement(a.role, s.get("role") or "") and not s.get("exited")]
+    bare = bool(seats) and all(s.get("bare_shell") is True for s in seats)
     ready, why = awake_ready(status, a.role)
-    if ready:
+    if ready and not bare:
         row = role_surface_row(a.role)
         emit("precheck", "이미 각성 — %s (%s). 재기동 생략." % (row["surface_ref"] if row else "?", why))
         return done("already_up", why, row["surface_ref"] if row else None)
 
     # 2) LAUNCH — role 보유 surface 가 없을 때만(F2: 허위 실패보고 무시·재조회)
     row = role_surface_row(a.role)
-    if row is None:
+    if row is None or bare:
         cmd = ["cys", "launch-agent", "--role", a.role, "--agent", a.agent]
         if a.cwd:
             cmd += ["--cwd", a.cwd]
         launch_cap = deadline_capped(budget("BOOT_NODE_LAUNCH_SUBPROC_S", 80))
         heartbeat("launch", "launch-agent 기동(상한 %.0fs)" % launch_cap)
-        rc, _, _ = run(cmd, timeout=launch_cap)
+        rc, _, err = run(cmd, timeout=launch_cap)
         emit("launch", "launch-agent rc=%d (실패 텍스트 무시·cys list 재조회)" % rc)
+        # A4578 S1 R1: the daemon refused a held seat (login folder unknown) - held, not failed: no poll, no retry.
+        #   92 = cys::EXIT_HELD_LOGIN_FOLDER; an older CLI exits 1 with the daemon's code on stderr.
+        if rc == 92 or "held_login_folder" in (err or ""):
+            return done("held", "held_login_folder", code=3)
+        # 0156-DEADSHELL-2 (CEO A7667): a head started anew is a new conversation and is told so, once. Only in a department (the
+        #   base lane has no CEO above it), and only when the new pane holds the name: nothing goes into the old shell.
+        lane = re.search(r"cys-dept-([^/\\]+)", os.environ.get("CYS_SOCKET") or "")
+        if bare and rc == 0 and a.role == "master" and lane:
+            row, old = role_surface_row(a.role), ", ".join(s["registered_session_id"] for s in seats if s.get("registered_session_id"))
+            if row and row["surface_ref"] not in [s.get("surface_ref") for s in seats]:
+                emit("newhead", inject(a.role, (
+                    "[boot_node -> head] You are a NEW conversation: the head seat of %s was a bare shell and was started anew. "
+                    "Old conversation: %s. 1) before any ruling read your restore card whole: %s 2) then send the CEO ONE line: "
+                    "the head of %s was a bare shell and was started anew, old conversation %s.") % (
+                    lane.group(1), old or "not known", os.path.expanduser("~/.cys/pack-dept-%s/round/SESSION_STATE.md" % lane.group(1)),
+                    lane.group(1), old or "not known"))[1])
+        if bare:   # the old pane can keep its name (a worker gets the next one): launch-agent's own exit code is the answer
+            return done("launched", "bare_shell") if rc == 0 else done("no_surface", "launch_failed", code=1)
         for _ in range(3):
             time.sleep(2)
             row = role_surface_row(a.role)

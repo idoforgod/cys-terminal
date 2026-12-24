@@ -120,6 +120,8 @@ pub struct Spec {
     pub priority: bool,
     /// 차단점까지 여유 = C − 통보 퍼센트(작을수록 먼저 · 모르면 최대).
     pub headroom: i32,
+    /// 0156-FLOORDIP: the alert is the standing emergency one of a seat at its ceiling.
+    pub emergency: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -186,7 +188,11 @@ impl CycleJobs {
                     && d.fire.as_deref() == Some(f)
                     && now - d.at <= REPEAT_WINDOW_SECS
             }) {
-                if d.rc != Some(88) {
+                // An emergency alert is not used up by a try that sent nothing (no save, seat busy, his draft, no code: stopped or never
+                // up; a clear that was written has spent the permit and does not come here). The second try comes with the alert
+                // told again, every later one ten minutes after the last: no loop.
+                let tries = self.recent.iter().filter(|x| x.target == spec.target && x.fire.as_deref() == Some(f)).count();
+                if d.rc != Some(88) && !(spec.emergency && matches!(d.rc, Some(1 | 84 | 85) | None) && (tries == 1 || now - d.at >= 600.0)) {
                     return Admit::Repeat { job: d.id, rc: d.rc };
                 }
             }
@@ -281,7 +287,7 @@ pub fn rc_meaning(rc: Option<i32>) -> &'static str {
         Some(85) => "사람 초안 보호(clear 송신 0건)",
         Some(86) => "clear 발효 · 재주입 보류(손으로 다시 clear 하지 마라)",
         Some(87) => "건너뜀 — 그 통보 뒤 사이클이 이미 끝났다(송신 0건)",
-        Some(88) => "다른 집행자의 사이클이 진행 중(송신 0건 · 재배달을 기다린다)",
+        Some(88) => "다른 집행자의 사이클이 진행 중이거나 좌석의 새 보고를 기다린다(clear 송신 0건 · 재배달을 기다린다)",
         Some(1) => "실패(저장 검증 실패·검증자 응답 없음 등 — clear 미실행 여부는 사유 참조)",
         Some(_) => "실패(사유 참조)",
         None => "시한 초과·신호로 종료 또는 띄우지 못함(사유 참조)",
@@ -423,6 +429,14 @@ fn start(daemon: &Arc<Daemon>, job: Job) {
     // 벽시계 시각은 표시(`since`)용 · 시한·경과는 단조 시각으로만(R1R3-1·R4W-1).
     let started = crate::state::now_epoch();
     let started_mono = std::time::Instant::now();
+    if let Some(s)=daemon.get_surface(job.spec.target) {
+        s.clear_floor.refresh(daemon,&s,crate::usage::ctx_guard_now(daemon));
+        let seq=job.spec.fire.as_deref().and_then(|f|crate::handlers::ctx_guard_fire_seq(daemon,s.id,f));
+        if !s.clear_floor.allows(seq,crate::usage::ctx_guard_now(daemon)) {
+            finish(daemon,&job,Some(87),0.0,"context floor veto before child start".into());
+            return;
+        }
+    }
     let spawned = std::process::Command::new(crate::state::sibling_cli_path())
         .args(child_args(&job.spec, job.id))
         .env(cys::ENV_SOCKET, daemon.socket_path.to_string_lossy().as_ref())
@@ -667,6 +681,7 @@ mod tests {
             resume_text: None,
             priority,
             headroom,
+            emergency: false,
         }
     }
 
@@ -861,6 +876,106 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn row37_detached_revocation() {
+        use crate::state::HideConsole;
+        use std::os::unix::fs::PermissionsExt;
+        const ROOT: &str = "CYS_TEST_ROW37_DETACH_ROOT";
+        if let Some(root) = std::env::var_os(ROOT) {
+            let root = std::path::PathBuf::from(root);
+            assert_eq!(crate::state::sibling_cli_path(), root.join("cys"));
+            let s = crate::handlers::Row37TestSeat::new("worker");
+            let other = s
+                .daemon
+                .create_surface(
+                    None,
+                    Some("sleep 30".into()),
+                    None,
+                    Some("worker-2".into()),
+                    24,
+                    80,
+                )
+                .unwrap();
+            let requester = s.daemon.roles.lock().unwrap()["master"];
+            let t = s.capture(
+                248_874,
+                "confirmed",
+                |seat, _| {
+                    // The jobs are already pending before the completion proves the high floor.
+                    for target in [seat.target.id, other.id] {
+                        let mut job = spec(target, false, 10, None);
+                        job.fire = None;
+                        job.requester = requester;
+                        let a = seat
+                            .daemon
+                            .cycle_jobs
+                            .lock()
+                            .unwrap()
+                            .submit(job, crate::state::now_epoch());
+                        assert!(matches!(a, Admit::Accepted { .. }));
+                    }
+                },
+                |seat| seat.report(248_874, &seat.transcript),
+            );
+            s.grow(70, t + 1.0);
+            pump(&s.daemon);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+            while !s.daemon.cycle_jobs.lock().unwrap().jobs.is_empty()
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let remaining = s.daemon.cycle_jobs.lock().unwrap().jobs.len();
+            let started = std::fs::read_to_string(root.join("started")).unwrap_or_default();
+            assert_eq!(remaining, 0, "a revoked job retained a slot");
+            assert_eq!(
+                started
+                    .lines()
+                    .filter(|line| *line == cys::surface_ref(other.id))
+                    .count(),
+                1,
+                "unrelated job: {started}"
+            );
+            assert!(
+                !started
+                    .lines()
+                    .any(|line| line == cys::surface_ref(s.target.id)),
+                "revoked child started: {started}"
+            );
+            return;
+        }
+        // Copy the test binary to give sibling_cli_path a private, unambiguous CLI.
+        let root = std::env::temp_dir().join(format!(
+            "row37-job-{}-{}",
+            std::process::id(),
+            crate::state::now_epoch().to_bits()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let child = root.join("row37-job-test");
+        std::fs::copy(std::env::current_exe().unwrap(), &child).unwrap();
+        let cli = root.join("cys");
+        std::fs::write(&cli,b"#!/bin/sh\nprintf '%s\\n' \"$3\" >> \"$CYS_TEST_ROW37_DETACH_ROOT/started\"\nread -r go\nexit 0\n").unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let result = std::process::Command::new(child)
+            .hide_console()
+            .args([
+                "--exact",
+                "cycle_jobs::tests::row37_detached_revocation",
+                "--nocapture",
+            ])
+            .env(ROOT, &root)
+            .output()
+            .unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed; 0 failed"));
+    }
+
     #[test]
     fn result_text_and_summary() {
         let d = Done { id: 3, target: 7, requester: 9, fire: Some("1:7:2".into()), rc: Some(1), at: 0.0, secs: 121.4, summary: summarize_stderr(&[
@@ -869,6 +984,6 @@ mod tests {
         assert!(t.starts_with("[cycle-result] surface:7(master) fire=1:7:2 rc=1 — "), "{t}");
         assert!(t.contains("job 3 · 121초 · 요청 surface:9 · 사유: 저장 검증 실패"), "{t}");
         assert_eq!(GO_TOKEN, "go", "CLI(cys.rs cycle_job_go_ok)와 같은 값");
-        assert_eq!(rc_meaning(Some(88)), "다른 집행자의 사이클이 진행 중(송신 0건 · 재배달을 기다린다)");
+        assert_eq!(rc_meaning(Some(88)), "다른 집행자의 사이클이 진행 중이거나 좌석의 새 보고를 기다린다(clear 송신 0건 · 재배달을 기다린다)");
     }
 }

@@ -6,6 +6,7 @@ use winapi::shared::minwindef::DWORD;
 use winapi::um::processthreadsapi::*;
 
 const PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: usize = 0x00020016;
+const PROC_THREAD_ATTRIBUTE_JOB_LIST: usize = 0x0002000d;
 
 pub struct ProcThreadAttributeList {
     data: Vec<u8>,
@@ -61,6 +62,23 @@ impl ProcThreadAttributeList {
             "UpdateProcThreadAttribute failed: {}",
             IoError::last_os_error()
         );
+        Ok(())
+    }
+
+    /// The caller keeps this storage alive through DeleteProcThreadAttributeList.
+    pub fn set_jobs(&mut self, jobs: &mut [winapi::um::winnt::HANDLE]) -> Result<(), Error> {
+        let result = unsafe {
+            UpdateProcThreadAttribute(
+                self.as_mut_ptr(),
+                0,
+                PROC_THREAD_ATTRIBUTE_JOB_LIST,
+                jobs.as_mut_ptr().cast(),
+                mem::size_of_val(jobs),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        };
+        ensure!(result != 0, "job list: {}", IoError::last_os_error());
         Ok(())
     }
 }

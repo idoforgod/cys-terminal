@@ -94,14 +94,14 @@ def main():
                 mock.patch.object(jf, "_installed_clis", return_value=set(jf.REQUIRED_CLIS)), \
                 mock.patch.object(jf, "_live_roles", return_value=roles), \
                 mock.patch.object(jf.time, "strftime", return_value="2001-02-03T04:05:06"), \
-                mock.patch.object(jf.time, "time", return_value=1000.0):
+                mock.patch.object(jf.time, "time", return_value=5000.0):   # more than FORMATION_PROVEN_S after last_at=123
             state, detail = jf.ensure(socket=sock)
         normal = jf._read_state_obj(sock)
         expected = {
             "_doc": "파생 캐시 — 복원 정본 아님(정본=depts.json)",
             "state": "complete", "kind": "complete", "socket": sock,
             "detail": "라이브 로스터 이미 완결(5역할 생존) — 신규 기동 0 · 자원 게이트 무관",
-            "roles_booted": sorted(roles), "updated_at": "2001-02-03T04:05:06", "updated_epoch": 1000.0,
+            "roles_booted": sorted(roles), "updated_at": "2001-02-03T04:05:06", "updated_epoch": 5000.0,
         }
         check("3a 정상 complete는 last_tick·빈 선택 키를 넣지 않는다",
               state == "complete" and set(normal) == set(expected) and not tick_keys.intersection(normal))

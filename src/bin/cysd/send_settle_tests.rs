@@ -1393,3 +1393,425 @@ fn c7d_withheld_return_is_not_resubmitted_after_a_foreign_count_write() {
     assert_eq!(settle_obs(&t).since_written_ms, None, "resubmitted over a foreign count write");
     assert!(named(&fx, "queue.submit_resubmitted").is_empty());
 }
+
+// ═══════════ Row 78 (0.15.6 · WITHHELD-RETURN): a key that answers a window is not typing in the box ═══════════
+//
+// A Return is withheld because a window rose; then somebody answers the window with a key. The key was charged to the box (or
+// moved its generation), so the withheld Return no longer matched and was never sent: the text stood in the box for up to six
+// hours, the seat's whole queue behind it, and nobody was told.
+
+/// The seat whose Return was withheld ([`withheld_seat`] sends as worker-2).
+fn withheld_sender(fx: &Fx) -> Arc<Surface> {
+    let all: Vec<Arc<Surface>> = fx.daemon.surfaces.lock().unwrap().values().cloned().collect();
+    all.into_iter().find(|s| s.role.lock().unwrap().as_deref() == Some("worker-2")).expect("the sender's seat")
+}
+
+/// The owner's key in the app: `surface.send_text` with `human` and the owner's token.
+fn owner_types(fx: &Fx, t: &Arc<Surface>, text: &str) {
+    let r = rpc(fx, None, "surface.send_text", json!({
+        "surface_id": t.id, "text": text, "human": true, "quiet": true, "operator_token": fx.daemon.operator_token,
+    }));
+    assert_eq!(r["ok"], json!(true), "{text:?}: {r}");
+}
+
+/// Waits until all that was written to the pane has come back as its echo and the writer is idle: a mark goes out behind it (a
+/// recorder barrier: no key, not counted, no gap after it) and is waited for on the screen. The pane (`sleep 30`) prints nothing of
+/// its own, so what is painted after this stays as painted, however slow the machine is.
+fn echo_is_in(t: &Arc<Surface>) {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mark = format!("Zq{}z", N.fetch_add(1, Ordering::Relaxed));
+    t.write_tx.send(crate::state::WriteReq::P1ReceiverBarrier(mark.clone().into_bytes())).unwrap();
+    let end = Instant::now() + Duration::from_secs(20);
+    loop {
+        let seen = t.parser.lock().unwrap().screen().contents().contains(&mark);
+        // even = the reader is through with the chunk that held the mark; 0 = the writer has let go of the mark's own turn
+        if seen && t.output_gen.load(Ordering::Acquire) % 2 == 0 && t.write_tx.gate().pending() == 0 {
+            return;
+        }
+        assert!(Instant::now() < end, "the pane's echo did not come back: mark {mark}, on the screen: {seen}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The window is on the screen, and it is answered in one of the ways (a) to (f) of the ticket. It still stands there afterwards.
+fn answer_window(fx: &Fx, t: &Arc<Surface>, way: &str) {
+    echo_is_in(t);
+    paint(t, &DIALOG, 1, 8);
+    let key = |key: &str, bound: bool| {
+        let mut p = json!({"surface_id": t.id, "key": key});
+        if bound {
+            p["expect_output_gen"] = json!(t.output_gen.load(Ordering::Acquire));
+        }
+        let r = rpc(fx, None, "surface.send_key", p);
+        assert_eq!(r["ok"], json!(true), "{way}: {r}");
+    };
+    match way {
+        "a bound Escape" => key("Escape", true),
+        "b bound 1" => key("1", true),
+        "c bound Return" => key("Return", true),
+        "d owner's Escape, app" => owner_types(fx, t, "\x1b"),
+        "d owner's 1, app" => owner_types(fx, t, "1"),
+        "d owner's Return, app" => owner_types(fx, t, "\r"),
+        "d owner only clicks, app" => owner_types(fx, t, "\x1b[I"),
+        "e Escape, plain terminal" => key("Escape", false),
+        "e 1, plain terminal" => key("1", false),
+        "f nobody" => {}
+        other => panic!("unknown way {other}"),
+    }
+    echo_is_in(t);
+    paint(t, &DIALOG, 1, 8);
+}
+
+/// The table of the ticket: however the window was answered, exactly one Return goes after it, and the box is counted empty.
+#[test]
+#[cfg(unix)]
+fn w78_the_withheld_return_is_sent_once_however_the_window_was_answered() {
+    let ways = [
+        "a bound Escape", "b bound 1", "c bound Return", "d owner's Escape, app", "d owner's 1, app", "d owner's Return, app",
+        "d owner only clicks, app", "e Escape, plain terminal", "e 1, plain terminal", "f nobody",
+    ];
+    let mut wrong = Vec::new();
+    for (i, way) in ways.into_iter().enumerate() {
+        let fx = fx("w78-answered");
+        let t = withheld_seat(&fx, P + 600 + 2 * i as u32);
+        answer_window(&fx, &t, way);
+        for _ in 0..2 {
+            paint_own_composer(&t); // the window is gone; the second round: the seat swallowed the Return - still only one
+            tick(&fx);
+            wait_submit_consumed(&t);
+        }
+        let sent = named(&fx, "queue.submit_resubmitted").len();
+        let (left, drops) = (t.pending_input_bytes.load(Ordering::Relaxed), dropped(&fx));
+        let why: Vec<&Value> = drops.iter().map(|d| &d["payload"]["reason"]).collect();
+        println!("W78 {way:<26} returns={sent} left_in_box={left} dropped={why:?} waits={}", t.inject_track.withheld().is_some());
+        if (sent, left, drops.len()) != (1, 0, 0) {
+            wrong.push(way);
+        }
+    }
+    assert!(wrong.is_empty(), "the withheld Return was not sent exactly once after: {wrong:?}");
+}
+
+/// Controls: whatever else changed the box means no Return - and the record goes at once, with its event and one line to the
+/// sender. `a late word`: typed before the screen showed that the window had closed, so it looked like an answer.
+#[test]
+#[cfg(unix)]
+fn w78_a_changed_box_gets_no_return_and_its_sender_is_told_at_once() {
+    let mut wrong = Vec::new();
+    for (i, (what, why)) in
+        [("the owner's word", "human"), ("another key", "box_moved"), ("a late word", "box_moved")].into_iter().enumerate()
+    {
+        let fx = fx("w78-changed");
+        let t = withheld_seat(&fx, P + 640 + 2 * i as u32);
+        let mut shown = "❯ M|x|AAA";
+        match what {
+            "a late word" => {
+                paint(&t, &DIALOG, 1, 8);
+                owner_types(&fx, &t, " wait");
+                shown = "❯ M|x|AAA wait";
+            }
+            "the owner's word" => {
+                paint_own_composer(&t);
+                owner_types(&fx, &t, " wait");
+                shown = "❯ M|x|AAA wait";
+            }
+            _ => {
+                paint_own_composer(&t);
+                let r = rpc(&fx, None, "surface.send_key", json!({"surface_id": t.id, "key": "Down"}));
+                assert_eq!(r["ok"], json!(true), "{r}");
+            }
+        }
+        echo_is_in(&t);
+        paint(&t, &["────────", shown, "────────"], 1, shown.chars().count() as u16);
+        tick(&fx);
+        assert_eq!(settle_obs(&t).since_written_ms, None, "{what}: a Return was written over a changed box");
+        assert!(named(&fx, "queue.submit_resubmitted").is_empty(), "{what}");
+        let reasons: Vec<Value> = dropped(&fx).iter().map(|d| d["payload"]["reason"].clone()).collect();
+        let lines: Vec<String> = withheld_sender(&fx).pending_queue.lock().unwrap().iter().map(|e| e.text.clone()).collect();
+        println!("W78 {what:<18} dropped={reasons:?} lines_to_sender={}", lines.len());
+        let told = lines.len() == 1 && lines[0].contains(&cys::surface_ref(t.id));
+        if reasons != [json!(why)] || !told || t.inject_track.withheld().is_some() {
+            wrong.push(what);
+        }
+    }
+    assert!(wrong.is_empty(), "kept waiting in silence, or the sender was not told: {wrong:?}");
+}
+
+/// Two windows one after the other, both answered: still one Return.
+#[test]
+#[cfg(unix)]
+fn w78_two_windows_one_after_the_other_are_still_one_return() {
+    let fx = fx("w78-two");
+    let t = withheld_seat(&fx, P + 650);
+    answer_window(&fx, &t, "a bound Escape");
+    tick(&fx);
+    answer_window(&fx, &t, "b bound 1"); // the second window
+    for _ in 0..2 {
+        paint_own_composer(&t);
+        tick(&fx);
+        wait_submit_consumed(&t);
+    }
+    assert_eq!(named(&fx, "queue.submit_resubmitted").len(), 1);
+    assert!(dropped(&fx).is_empty(), "{:?}", dropped(&fx));
+    assert_eq!(t.pending_input_bytes.load(Ordering::Relaxed), 0);
+}
+
+/// A window that rises again while the Return is on its way: withheld again, and after its answer sent once.
+#[test]
+#[cfg(unix)]
+fn w78_a_window_that_rises_while_the_return_goes_withholds_it_again() {
+    let fx = fx("w78-again");
+    let t = withheld_seat(&fx, P + 652);
+    answer_window(&fx, &t, "a bound Escape");
+    paint_own_composer(&t);
+    let hold = crate::agent_queue_tests::p1_hold_writer(&t);
+    tick_now(&fx);
+    assert_eq!(named(&fx, "queue.submit_resubmitted").len(), 1, "handed to the writer");
+    paint(&t, &DIALOG, 1, 8);
+    hold.release();
+    let o = wait_submit_consumed(&t);
+    assert_eq!(o.since_written_ms, None, "the Return pressed the second window: {o:?}");
+    assert_eq!(withheld(&fx).len(), 2, "withheld again");
+    answer_window(&fx, &t, "b bound 1");
+    paint_own_composer(&t);
+    tick_now(&fx);
+    let o = wait_submit_consumed(&t);
+    assert!(o.since_written_ms.is_some(), "not sent after the second window: {o:?} {:?}", dropped(&fx));
+    assert!(dropped(&fx).is_empty(), "{:?}", dropped(&fx));
+    assert_eq!(t.pending_input_bytes.load(Ordering::Relaxed), 0);
+}
+
+/// Codex 1 on 148b04ba1: a key let through by the look at the screen alone (app, plain terminal) can be a late one that edited
+/// the box after the window had closed. Its record is sent only when the box shows the whole body; the tail alone, enough for
+/// every other reader, or text left behind the cursor ends the record with its line. A bound answer is proven: the tail stays
+/// enough.
+#[test]
+#[cfg(unix)]
+fn w78_an_unproven_answer_needs_the_whole_body_in_the_box() {
+    let mut wrong = Vec::new();
+    for (i, (way, shown, behind, sends)) in [
+        ("d owner's Escape, app", "❯ |x|AAA", "", false),
+        ("e Escape, plain terminal", "❯ |x|AAA", "", false),
+        ("d owner's Escape, app", "❯ M|x|AAA", " wait", false),
+        ("a bound Escape", "❯ |x|AAA", "", true),
+        ("d owner's Escape, app", "❯ M|x|AAA", "", true),
+        ("e Escape, plain terminal", "❯ M|x|AAA", "", true),
+        ("d owner only clicks, app", "❯ |x|AAA", "", true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let fx = fx("w78-whole");
+        let t = withheld_seat(&fx, P + 660 + 2 * i as u32);
+        answer_window(&fx, &t, way);
+        let row = format!("{shown}{behind}");
+        paint(&t, &["────────", &row, "────────"], 1, shown.chars().count() as u16);
+        tick(&fx);
+        wait_submit_consumed(&t);
+        let sent = named(&fx, "queue.submit_resubmitted").len();
+        let reasons: Vec<Value> = dropped(&fx).iter().map(|d| d["payload"]["reason"].clone()).collect();
+        let told = withheld_sender(&fx).pending_queue.lock().unwrap().len();
+        println!("W78 {way:<26} shown={row:<15} returns={sent} dropped={reasons:?} lines_to_sender={told}");
+        let want = if sends { (1, vec![], 0) } else { (0, vec![json!("box_moved")], 1) };
+        if (sent, reasons, told) != want {
+            wrong.push((way, row));
+        }
+    }
+    assert!(wrong.is_empty(), "sent over an edited box, or not sent over a whole one: {wrong:?}");
+}
+
+/// Codex 3 on 148b04ba1: a payment form that appears after the withheld Return was handed to the writer again refuses it with
+/// zero bytes, at the Return's turn or after its gap. The record stands again: no Return under the form, one after it.
+#[test]
+#[cfg(unix)]
+fn w78_a_return_refused_by_a_payment_form_leaves_its_record() {
+    for (i, place) in ["at its turn", "after the gap"].into_iter().enumerate() {
+        let fx = fx("w78-form");
+        let t = withheld_seat(&fx, P + 680 + 2 * i as u32);
+        answer_window(&fx, &t, "a bound Escape");
+        paint_own_composer(&t);
+        let hold = crate::agent_queue_tests::p1_hold_writer(&t);
+        if place == "after the gap" {
+            t.write_tx.send(crate::state::WriteReq::Program(b"x".to_vec())).unwrap(); // the Return behind it waits out the gap
+            *t.inject_track.limit_gap_frame.lock().unwrap() = Some(Arc::downgrade(&t));
+        }
+        tick_now(&fx);
+        assert_eq!(named(&fx, "queue.submit_resubmitted").len(), 1, "{place}: premise: handed to the writer");
+        if place == "at its turn" {
+            crate::d9_tests::limit_frame(&t, "❯ Adjust monthly spend limit: …");
+        }
+        hold.release();
+        let o = wait_submit_consumed(&t);
+        assert!(crate::governance::seat_limit_form(&t), "{place}: premise: the form is on the screen");
+        assert_eq!(o.since_written_ms, None, "{place}: a Return was written into the payment form: {o:?}");
+        assert!(
+            t.inject_track.withheld().is_some() || !dropped(&fx).is_empty(),
+            "{place}: refused with zero bytes, and neither a record nor a line to the sender is left"
+        );
+        for _ in 0..2 {
+            tick(&fx);
+        }
+        assert_eq!(named(&fx, "queue.submit_resubmitted").len(), 1, "{place}: handed out again under the form");
+        assert_eq!(settle_obs(&t).since_written_ms, None, "{place}: a Return was written into the payment form");
+        for _ in 0..2 {
+            paint_own_composer(&t); // the form is gone; the second round: still only one Return
+            tick(&fx);
+            wait_submit_consumed(&t);
+        }
+        assert!(settle_obs(&t).since_written_ms.is_some(), "{place}: not sent after the form: {:?}", dropped(&fx));
+        assert_eq!(named(&fx, "queue.submit_resubmitted").len(), 2, "{place}: one refused hand-off, one written");
+        assert!(dropped(&fx).is_empty(), "{place}: {:?}", dropped(&fx));
+        assert_eq!(t.pending_input_bytes.load(Ordering::Relaxed), 0, "{place}");
+    }
+}
+
+/// The owner answers the payment form itself in the app, over a withheld Return: the form is a window like any other.
+#[test]
+#[cfg(unix)]
+fn w78_the_owners_key_on_a_payment_form_is_not_typing_in_the_box() {
+    let fx = fx("w78-form-owner");
+    let t = withheld_seat(&fx, P + 690);
+    crate::d9_tests::limit_frame(&t, "❯ Adjust monthly spend limit: …");
+    owner_types(&fx, &t, "\x1b");
+    echo_is_in(&t);
+    paint_own_composer(&t);
+    tick(&fx);
+    wait_submit_consumed(&t);
+    assert_eq!(named(&fx, "queue.submit_resubmitted").len(), 1, "{:?}", dropped(&fx));
+    assert!(dropped(&fx).is_empty(), "{:?}", dropped(&fx));
+}
+
+/// Head, on cafd70478: the FIRST Return of a direct send meets a payment form that rose after its body. On an ordinary seat the
+/// Return's own probe takes the form for a window. On a seat in its first seconds (the cache still says empty, no agent seen
+/// yet) the probe looks for a numbered choice only: the writer refused the Return and nobody knew. Both are withheld alike.
+#[test]
+#[cfg(unix)]
+fn w78_a_first_return_refused_by_a_payment_form_is_withheld_too() {
+    for (i, seat) in ["an ordinary seat", "a seat in its first seconds"].into_iter().enumerate() {
+        let fx = fx("w78-form-first");
+        let pid = P + 694 + 2 * i as u32;
+        let t = agent_pane_settled(&fx, "worker-1", pid);
+        let _x = pane(&fx, "worker-2", pid + 1);
+        let known = (t.seat_cache.load(Ordering::Relaxed), t.agent_seen.load(Ordering::Relaxed));
+        if i == 1 {
+            t.seat_cache.store(crate::governance::SeatState::Empty.as_u8(), Ordering::Relaxed);
+            t.agent_seen.store(false, Ordering::Relaxed);
+        }
+        paint_at_submit(&t, &["❯ Adjust monthly spend limit: …", "enter to confirm · esc to cancel"], 1, 32);
+        assert_eq!(direct(&fx, Some(pid + 1), &t, "M|x|AAA")["ok"], json!(true), "{seat}");
+        let r = pair_return(&fx, Some(pid + 1), &t);
+        let o = wait_submit_consumed(&t);
+        println!("W78 first Return, {seat}: record={} {o:?}", t.inject_track.withheld().is_some());
+        assert!(crate::governance::seat_limit_form(&t), "{seat}: premise: the form is on the screen");
+        assert_eq!(o.since_written_ms, None, "{seat}: a Return was written into the payment form: {r}");
+        assert!(t.inject_track.withheld().is_some(), "{seat}: refused with zero bytes, and nobody knows: {r}");
+        assert_eq!(withheld(&fx).len(), 1, "{seat}: one event");
+        for _ in 0..2 {
+            tick(&fx);
+        }
+        assert!(named(&fx, "queue.submit_resubmitted").is_empty(), "{seat}: handed out under the form");
+        t.seat_cache.store(known.0, Ordering::Relaxed); // the next watchdog tick has seen the agent
+        t.agent_seen.store(known.1, Ordering::Relaxed);
+        for _ in 0..2 {
+            paint_own_composer(&t); // the form is gone; the second round: still only one Return
+            tick(&fx);
+            wait_submit_consumed(&t);
+        }
+        assert_eq!(named(&fx, "queue.submit_resubmitted").len(), 1, "{seat}: {:?}", dropped(&fx));
+        assert!(settle_obs(&t).since_written_ms.is_some() && dropped(&fx).is_empty(), "{seat}: {:?}", dropped(&fx));
+        assert_eq!(t.pending_input_bytes.load(Ordering::Relaxed), 0, "{seat}");
+    }
+}
+
+// ═══════════ FINDS 2.9 case 5 (0.15.6) ═══════════
+//
+// A machine text and its Return were written, the program did not take the Return, and no window held it back: nobody sent it
+// again. The text stood in the box, every queued message waited behind it (two seats for about 6 hours on 12-22), and the hint
+// called it a person's draft.
+
+/// The box shows `text` and has been quiet for 5 s.
+fn still_in_the_box(t: &Arc<Surface>, text: &str) {
+    std::thread::sleep(Duration::from_millis(200)); // wallclock: pacing - the pane's own echo of the last write
+    let row = format!("❯ {text}");
+    paint(t, &["────────", &row, "────────"], 1, row.chars().count() as u16);
+    *t.last_output.lock().unwrap() = Instant::now() - Duration::from_secs(5);
+}
+
+/// worker-2 sent `text` with its Return, both were written, and the text still stands in the box of worker-1.
+fn swallowed_seat(fx: &Fx, pid: u32, text: &str) -> Arc<Surface> {
+    let t = agent_pane_settled(fx, "worker-1", pid);
+    let _x = pane(fx, "worker-2", pid + 1);
+    let row = format!("❯ {text}");
+    paint_at_submit(&t, &["────────", &row, "────────"], 1, row.chars().count() as u16);
+    assert_eq!(direct(fx, Some(pid + 1), &t, text)["ok"], json!(true));
+    assert_eq!(pair_return(fx, Some(pid + 1), &t)["result"]["sent"], json!(true));
+    let o = wait_submit_consumed(&t);
+    assert!(o.since_written_ms.is_some(), "premise: the Return was written: {o:?}");
+    assert_eq!(t.pending_input_bytes.load(Ordering::Relaxed), 0, "premise: nothing is counted");
+    still_in_the_box(&t, text);
+    t
+}
+
+/// `n` ticks, `secs` apart, over a box that keeps showing `text`.
+fn ticks_over(fx: &Fx, t: &Arc<Surface>, text: &str, n: u32, secs: u64) -> usize {
+    for _ in 0..n {
+        elapse(fx, Duration::from_secs(secs));
+        still_in_the_box(t, text);
+        tick(fx);
+        wait_submit_consumed(t);
+    }
+    named(fx, "queue.submit_resubmitted").len()
+}
+
+/// Red before: nobody sends it. One more Return after 15 s, by the second look, and never a third.
+#[test]
+#[cfg(unix)]
+fn a7372_a_swallowed_return_is_sent_once_more() {
+    let fx = fx("a7372-swallowed");
+    let t = swallowed_seat(&fx, P + 700, "M|x|AAA");
+    assert_eq!(ticks_over(&fx, &t, "M|x|AAA", 2, 5), 0, "10 s: the program may still take it");
+    let epoch = t.inject_track.resume_write_epoch();
+    assert_eq!(ticks_over(&fx, &t, "M|x|AAA", 3, 5), 1, "the text stands in the box and nobody sends it: {:?}", dropped(&fx));
+    assert_eq!(named(&fx, "queue.submit_resubmitted")[0]["payload"]["swallowed"], json!(true));
+    assert_eq!(ticks_over(&fx, &t, "M|x|AAA", 6, 60), 1, "swallowed again: a third Return");
+    assert_eq!(t.inject_track.resume_write_epoch(), epoch + 1, "exactly one write");
+    assert!(dropped(&fx).is_empty(), "{:?}", dropped(&fx));
+}
+
+/// Green before too: what is not proven to be an untaken text of ours stays as it is. (The guards were each taken out once: evidence s29-401.)
+#[test]
+#[cfg(unix)]
+fn a7372_a_text_that_may_have_been_taken_gets_no_second_return() {
+    for (i, what) in ["Escape by a machine", "the owner's key", "more text in the box", "a slash command", "taken, then back in the box"].into_iter().enumerate() {
+        let fx = fx("a7372-not-ours");
+        let text = if what == "a slash command" { "/clear" } else { "M|x|AAA" };
+        let t = swallowed_seat(&fx, P + 710 + 2 * i as u32, text);
+        match what {
+            // Claude puts a stopped message back into its box: that order must not start again.
+            "Escape by a machine" => {
+                let r = rpc(&fx, None, "surface.send_key", json!({"surface_id": t.id, "key": "Escape"}));
+                assert_eq!(r["ok"], json!(true), "{r}");
+            }
+            "the owner's key" => owner_types(&fx, &t, "\x1b"),
+            "taken, then back in the box" => assert_eq!(ticks_over(&fx, &t, "", 2, 10), 0, "{what}"),
+            _ => {}
+        }
+        let shown = if what == "more text in the box" { "and also M|x|AAA" } else { text };
+        assert_eq!(ticks_over(&fx, &t, shown, 6, 10), 0, "{what}");
+    }
+}
+
+/// Red before: "human_draft" for our own text, because its Return had set the count to 0.
+#[test]
+#[cfg(unix)]
+fn a7372_the_hint_calls_our_own_text_a_machine_text() {
+    use crate::governance::{queue_block_diag, queue_remedy, BLOCKED_INPUT_PENDING};
+    let fx = fx("a7372-hint");
+    let t = swallowed_seat(&fx, P + 720, "M|x|AAA");
+    let hint = || queue_remedy(BLOCKED_INPUT_PENDING, &queue_block_diag(&fx.daemon, &t)).0;
+    assert_eq!(hint(), "machine_residue");
+    still_in_the_box(&t, "my own words");
+    assert_eq!(hint(), "human_draft", "another text is not ours");
+    still_in_the_box(&t, "M|x|AAA");
+    *t.last_human_input.lock().unwrap() = Some(Instant::now());
+    assert_eq!(hint(), "human_draft", "a person typed since");
+}

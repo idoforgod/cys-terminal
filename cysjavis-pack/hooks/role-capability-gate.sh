@@ -6,7 +6,8 @@
 #       **툴 실행 전** deny(producer≠evaluator: 리뷰어 산출물 자기수정 reward-hack 차단).
 #   (b) cso*(0.14.31 신설) — CSO 본연(좌석 건강·자원 게이트·컨텍스트 사이클) 밖의 도구·명령을 deny.
 #       정본은 `directives/CSO_DIRECTIVE.md` §1-1 이고 이 훅은 그 조항의 **집행부**다.
-#   master/worker 는 통과(full-trust).
+#   master/worker 는 통과(full-trust) — 연결 도구(`mcp__*`)만 예외다: 모든 역할이 `cys connector gate` 에 묻는다
+#       (0.15.6 · CEO A5963 · 표는 Rust 한 곳 src/connector_gate.rs · 답이 없으면 거부).
 #
 # ★두 hook 클래스 (cys-hook.sh:6 불변 narrowing — 위반이 아니라 정밀화):
 #   (a) OBSERVABILITY hook (cys-hook.sh) = **절대 차단 금지·항상 exit 0** — 텔레메트리가
@@ -889,6 +890,12 @@ CSO_DENY_TOOLS = {
     "Agent", "Task", "WebSearch", "WebFetch",
 }
 MCP_COMPUTER_USE_PREFIX = "mcp__computer-use__"
+# 0.15.6, CEO A5963: the built-in tools a CSO uses beside the ones judged below (30 days of real calls). Any other name is refused: a new
+# tool of the harness that sends something outside (RemoteTrigger, SendToProject, SendFeedback ...) is not open by itself.
+CSO_PASS_TOOLS = {
+    "Read", "NotebookRead", "Grep", "Glob", "LS", "TodoWrite", "TodoRead", "TaskCreate", "TaskGet", "TaskList", "TaskUpdate", "TaskStop",
+    "ToolSearch", "ListAgents", "ReadNotifications", "ScheduleWakeup", "BashOutput", "KillShell", "KillBash",
+}
 CSO_SKILL_ALLOW = {"hallucination-guard"}
 
 # 도구 호출 예산(`tool_calls` — 턴이 아니라 **도구 호출 수**).
@@ -2746,6 +2753,16 @@ def restore_card_form(command, ctx, role):
     return "restore card %s (own card %s)" % (verb, own)
 
 
+def restore_card_hint(text):
+    """What to run instead, for a refused command that names the card tool ('' otherwise). A seat that only reads 'not on the
+    list' takes its own ordered save for blocked (defect 6911f90e4240)."""
+    if RESTORE_CARD_TOOL not in (text or ""):
+        return ""
+    return (" — the restore-card tool is NOT blocked, it runs in exactly these forms: `template` (prints the save command to copy), "
+            "`save --file <your own card> <<'CARD'` + card text + a line CARD as the LAST line (no `echo rc`, no `<`, no pipe, no `--card`), "
+            "`check --file <your own card>`; or Edit your own card file directly")
+
+
 def restore_card_misuse(tokens, i, ctx):
     """why|None - a reviewer / planner command runs the installed card tool's `save` or `check` in a spelling that
     restore_card_form did not accept (save writes whatever file --file names, so every other spelling is a write)."""
@@ -2807,7 +2824,7 @@ def _py_segment_verdict(tokens, ctx):
         return ok, why, False
     base = os.path.basename(resolved.replace("\\", "/"))
     if base not in CSO_PY_TOOLS:
-        return False, "판정 도구 목록 밖 스크립트: %s" % base, False
+        return False, "판정 도구 목록 밖 스크립트: %s%s" % (base, restore_card_hint(base)), False
     # ★basename 신뢰 금지(codex P0): 허용된 scratchpad 에 같은 이름을 써 두고 부르는 경로를
     #   막는다 — 실제 경로가 **설치 팩의 bin/** 아래여야 한다.
     bin_root = os.path.join(ctx.pack, "bin")
@@ -3107,7 +3124,7 @@ def cso_bash_verdict(command, ti, ctx, _form_cut=False, role="cso"):
             return cso_bash_verdict(_core, ti, ctx, _form_cut=True, role=role)
     segs, redirects, err = cso_split(command, ctx)
     if err:
-        return True, err, False
+        return True, err + restore_card_hint(command), False
     for op, target in redirects:
         if _txt(target) in NULL_SINKS:
             continue
@@ -3222,6 +3239,40 @@ def approval_allows(command, ctx=None, timeout=5.0):
         return False
     _APPROVAL_MEMO[command] = (r.returncode == 0)
     return _APPROVAL_MEMO[command]
+
+
+def is_connector(tool):
+    return tool.strip().lower().startswith("mcp__")
+
+
+def connector_deny_reason(tool, roles):
+    """0.15.6, CEO A5963 / A5975: a connector tool runs only when the one table (src/connector_gate.rs) says "pass".
+    Every other answer, and none, is a refusal. Not asked: a window without a role (the owner's own)."""
+    if not is_connector(tool):
+        return None
+    cys = os.environ.get("CYS_BIN") or _which("cys")
+    for role in roles:
+        line = ""
+        left = _deadline_left()
+        if cys and left > 0.5:
+            try:
+                r = subprocess.run([cys, "connector", "gate", "--role", role, "--tool", tool],
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, timeout=min(5.0, left))
+                line = r.stdout.decode("utf-8", "replace").strip()
+                if r.returncode == 0 and line == "pass":
+                    continue
+                if r.returncode == 2:   # the program does not know the verb: it is older than this pack (0.15.5 and before)
+                    line = ("이 창의 cys 프로그램이 규칙 파일보다 옛 버전이라 연결 도구 %s 를 막았습니다. 앱을 업데이트하면 풀립니다. "
+                            "지금 버전을 그대로 쓰려면 주인이 앱의 이 탭에서 새 창을 열고 cys init-pack --force 를 실행하세요. "
+                            "PACK_CHANNEL_PRESERVED 라고 나오면 규칙 파일이 바뀌지 않은 것이니, 그때는 앱을 업데이트해야 합니다." % tool)
+                elif r.returncode != 1:
+                    line = ""
+            except Exception:
+                line = ""
+        return line or ("연결 도구 %s 를 써도 되는지 확인하지 못해 막았습니다. 다른 일을 계속하고, 꼭 필요하면 "
+                        "부서장에게 한 줄로 알리세요." % tool)
+    return None
 
 
 def _which(name):
@@ -3480,12 +3531,22 @@ def _cso_verdict(tool, tool_input, ctx, role="cso"):
                           "`~/.cys/state/cso/logs/` 로 이관하고 다시 시도하라" % detail), False
         essential = is_cso_state_file(path, ctx.home)
     elif tool == "Bash":
-        deny, why, essential = cso_bash_verdict(ti.get("command"), ti, ctx, role=role)
+        command = ti.get("command")
+        deny, why, essential = cso_bash_verdict(command, ti, ctx, role=role)
         if deny:
+            if why == "`cys-dept` 는 CSO 허용 접두 목록 밖이다" and re.fullmatch(
+                r"""[ \t]*cys-dept[ \t]+rotate[ \t]+(["']?)[A-Za-z0-9][A-Za-z0-9_-]{0,39}\1[ \t]*""",
+                command,
+            ):
+                return True, ("작업을 저장하고 대기 중인 메시지가 모두 전달된 뒤, 앱 상단의 [↻ 재시작]을 눌러 "
+                              "메인 데몬과 연결 가능한 등록 부서 데몬을 순서대로 다시 시작하세요."), False
             return True, ("%s — 게이트 deny 는 고장이 아니라 **승인 요청 신호**다: 보류하고 "
                           "master 에 사유 1줄을 상신하라(§1-1)" % why), False
-    else:
+    elif tool in CSO_PASS_TOOLS or is_connector(tool):      # a connector name is judged in main()
         essential = _read_tool_essential(tool, ti, ctx)
+    else:
+        return True, ("CSO 가 쓰는 도구가 아니다: `%s`. 다른 일을 계속하고, 꼭 필요하면 master 에 사유 1줄을 "
+                      "상신하라" % tool), False
     if (ctx.tool_calls is not None and ctx.tool_calls >= BUDGET_DENY and not essential):
         return True, ("도구 호출 예산 소진(tool_calls=%d ≥ %d) — 비필수 도구 deny. 예산 소진은 "
                       "고장이 아니라 **사이클 신호**다: SESSION_STATE·CSO_TODO 를 저장하고 §2 "
@@ -4238,8 +4299,9 @@ def _bc_own_pack():
     return os.path.join(os.path.expanduser("~"), ".cys", "pack")
 
 
-def _bc_text(seat, rel, lane_pack):
-    """RULINGS AI5 — what THIS role can do, and which lane's pack the file is in."""
+def _bc_text(seat, rel, lane_pack, worker_way=None):
+    """RULINGS AI5 — what THIS role can do, and which lane's pack the file is in. A5795 (rule 0 · CEO A5840): the worker's
+    sentence comes in the same answer of `cys` (src/pack.rs script_guide, "gate-worker") and is printed as it came."""
     head = ("[기동 필수 파일 — 직접 쓰기 보류] `%s` 은(는) 본체에 컴파일된 기동 필수 목록에 든 파일이다"
             "(망가지면 제품이 켜지지 않거나, 훅이 하는 필수 기능이 꺼질 수 있다)." % rel)
     lane = ""
@@ -4248,11 +4310,9 @@ def _bc_text(seat, rel, lane_pack):
         lane = (" 이 파일은 다른 레인의 팩 `%s` 에 있다 — 그 레인의 수리로 그 레인의 워커가 다룬다."
                 % lane_pack)
     if seat.startswith("worker"):
-        what = (" 살아 있는 기동 필수 파일은 직접 고치지 않는다: `cys repair begin --files %s --trigger "
-                "<계기>`(계기는 `owner-order` · `grant` · `update` 중 하나 — 주인의 지시 · 자동 수리 권한 · "
-                "업데이트 충돌 중 해당하는 것)로 수리를 열고, begin 이 알려 주는 작업 사본을 고친 뒤 예행 · 리뷰어1 검증 · 리뷰어2 감사 "
-                "서명을 받아 `cys repair submit <R-번호>` 로 제출하라. 주인의 수정 최종 승인 뒤 데몬이 "
-                "적용한다." % rel)
+        what = worker_way if isinstance(worker_way, str) and worker_way else (
+            " 살아 있는 기동 필수 파일은 직접 고치지 않는다: `cys repair begin --files %s --trigger <계기>` 로 수리를 열고, begin 이 "
+            "알려 주는 작업 사본을 고친다 — 그다음 할 일은 `cys repair status <R-번호>` 가 말한다." % rel)
     elif seat.startswith(("master", "ceo")):
         what = (" 마스터 · CEO 는 begin · submit 을 쓰지 않는다 — 이 레인의 워커에게 이 파일의 수리 "
                 "티켓을 내라(워커가 수리를 열고 작업 사본에서 고친다).")
@@ -4289,7 +4349,7 @@ def boot_critical_deny_reason(tool, tool_input, cwd=None, runner=None, roles=Non
         if not isinstance(ans, dict) or ans.get("decision") != "yes":
             return None
         rel = ans.get("rel") if isinstance(ans.get("rel"), str) and ans.get("rel") else cand
-        return _bc_text(seat, rel, ans.get("lane_pack"))
+        return _bc_text(seat, rel, ans.get("lane_pack"), ans.get("worker_way"))
     except Exception:
         return None
 
@@ -4457,6 +4517,10 @@ def main():
     # ★T5a(0.15.0 · C4 4.8): 기동 필수 파일 조언 관문 — 역할 정책이 허용한 호출만 · fail-open.
     bc_reason = None if block else boot_critical_deny_reason(tool, tool_input, data.get("cwd"),
                                                              roles=roles)
+    if not (block or bc_reason):
+        bc_reason = shared_store_deny_reason(tool, tool_input, data.get("cwd"), roles)
+    if not (block or bc_reason):
+        bc_reason = connector_deny_reason(tool, roles)
     if bc_reason:
         block, reason = True, bc_reason
     # ★경고 표시(.warned)는 **실제로 전달할 때만** 소비한다(R1 major · codex 실증):
@@ -6275,7 +6339,9 @@ def _self_test_boot_critical(fails, shutil):
             return answer
         return _r
 
-    yes = {"decision": "yes", "rel": "hooks/inject-context.sh"}
+    yes = {"decision": "yes", "rel": "hooks/inject-context.sh",
+           "worker_way": " [cys 의 문장] `cys repair begin --files hooks/inject-context.sh --trigger <계기>` "
+                         "`owner-order` · `grant` · `update` · cys repair submit"}
 
     def deny(tool, ti, answer=yes, cwd=pk, roles=("worker",)):
         del calls[:]
@@ -6434,6 +6500,340 @@ def _self_test_boot_critical(fails, shutil):
             shutil.rmtree(tdir, ignore_errors=True)
 
 
+# ── Shared stores: a seat does not empty what running programs use ──────────────────────────────────────────
+#   `uv cache prune --force`, run after uv itself has refused, takes the program folder from running
+#   helpers. For every seat this refuses: a forced uv / npm cache clean, `rm -r` on a store of the home folder or on a
+#   whole project in ~/dev, and `cargo clean` (or `rm -r` inside a project) when a running program uses the folder.
+#   Temporary folders are free. A session without a role (the user's own) is not judged.
+#   ★Cost: one regular expression for every other call. The look asks the kernel directly (about 1 s; lsof needs 5 to
+#     17 s, and a hook over its 15 s lets the call pass). A look that fails or misses this very process refuses.
+#   ★Not seen: commands inside a script file, variables set elsewhere, deletions by other programs (find -delete,
+#     python), libraries a program has only mapped, processes of other users, and any use on Linux and Windows.
+_SS_STORES = (".cache", ".cargo", ".rustup", ".npm", ".codex")
+_SS_WORDS = re.compile(r"\b(?:rm|prune|clean|clear)\b")
+_SS_HEADS = {"uv", "npm", "cargo", "rm", "cd", "eval"}
+_SS_KEYWORDS = {"then", "do", "else", "elif", "if", "while", "until", "!", "{", "(", "export"}
+_SS_HEREDOC = re.compile(r"<<-?[ \t]*(['\"]?)([A-Za-z_]\w*)\1([^\n]*)\n.*?^[ \t]*\2[ \t]*$", re.S | re.M)
+_SS_LOOK_S = 8.0
+
+
+def _ss_under(p, root):
+    p, root = p.lower().rstrip("/"), root.lower().rstrip("/")
+    return p == root or p.startswith(root + "/")
+
+
+def _ss_real(p):
+    """The place a delete would hit: folders on the way are followed, a link at the end only with a closing slash."""
+    if p.endswith("/"):
+        return os.path.realpath(p)
+    d, b = os.path.split(p)
+    return os.path.normpath(p) if b in ("", ".", "..") else os.path.join(os.path.realpath(d), b)
+
+
+def _ss_users(path):
+    """Running programs with their working folder, program or an open file under `path`: ["pid name (how)"].
+    Raises when the look is not whole; it must find this process through a file it opened there itself."""
+    if sys.platform != "darwin":
+        return []
+    import ctypes, errno, struct
+    lib = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+    end, me, seen_me, out = time.time() + _SS_LOOK_S, os.getpid(), False, []
+    root = os.path.realpath(path)
+    buf, fds = ctypes.create_string_buffer(4096), ctypes.create_string_buffer(8 * 65536)
+    text = lambda at: buf.raw[at:at + 1024].split(b"\0", 1)[0].decode("utf-8", "replace")
+    control = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)   # a folder only: a pipe put there would hang the open
+    try:
+        pids = (ctypes.c_int * 65536)()
+        n = lib.proc_listallpids(pids, ctypes.sizeof(pids))
+        if not 0 < n < 65536:
+            raise OSError("no list of processes")
+        for pid in pids[:n]:
+            if time.time() > end:
+                raise OSError("not finished in %d s" % _SS_LOOK_S)
+            if pid <= 0:
+                continue
+            if lib.proc_pidinfo(pid, 9, ctypes.c_uint64(0), buf, 2352) <= 0:      # 9: working folder
+                # not readable: ended, or it runs as another user (`ps` and `sudo` run as root); ours must be readable
+                if ctypes.get_errno() == errno.EPERM and lib.proc_pidinfo(pid, 13, ctypes.c_uint64(0), buf, 64) > 0 \
+                        and struct.unpack_from("I", buf, 36)[0] == os.geteuid():      # 13: short facts, 36: its user
+                    raise OSError("process %d cannot be read" % pid)
+                continue
+            how = "working folder" if _ss_under(text(152), root) else None
+            exe = text(0) if lib.proc_pidpath(pid, buf, 4096) > 0 else ""
+            if exe and _ss_under(exe, root):
+                how = "program"
+            k = 0 if how and pid != me else lib.proc_pidinfo(pid, 1, ctypes.c_uint64(0), fds, len(fds))   # 1: open files
+            for at in range(0, max(k, 0), 8):
+                fd, kind = struct.unpack_from("iI", fds, at)
+                if kind == 1 and lib.proc_pidfdinfo(pid, fd, 2, buf, 1200) > 0 and _ss_under(text(176), root):
+                    if pid == me:
+                        seen_me = True
+                    how = how or "open file"
+            if how and pid != me:
+                out.append("%d %s (%s)" % (pid, os.path.basename(exe) or "?", how))
+    finally:
+        os.close(control)
+    if not seen_me:
+        raise OSError("it did not find this process itself")
+    return out
+
+
+def _ss_deny(what, path, always, users):
+    """The one line for the seat, or None. `always`: a store is refused unasked - the look does not see every kind of use."""
+    if always:
+        state = "it empties %s, which running programs may use" % path
+    else:
+        try:
+            who = users(path) if os.path.isdir(path) else []
+            state = "%s is in use by %d: %s" % (path, len(who), "; ".join(who[:5])) if who else None
+        except Exception as e:
+            state = "who uses %s could not be seen (%s)" % (path, e)
+    return "[shared store] `%s` refused: %s. Stop, name the users, ask your head/master." % (what, state) if state else None
+
+
+def _ss_braces(w):
+    """`~/{a,b}` -> `~/a`, `~/b`, as the shell does it."""
+    m = re.match(r"(.*?)\{([^{}]*,[^{}]*)\}(.*)$", w, re.S)
+    return [x for b in m.group(2).split(",") for x in _ss_braces(m.group(1) + b + m.group(3))] if m and w.count("{") < 5 else [w]
+
+
+def _ss_rm(args, full, users):
+    home = os.path.realpath(os.path.expanduser("~"))
+    opts = args[:args.index("--")] if "--" in args else args
+    if not any(a == "--recursive" or re.match(r"-[A-Za-z]*[rR]", a) for a in opts):
+        return None
+    paths = [a for i, a in enumerate(args) if not a.startswith("-") or "--" in args[:i]]
+    for a in [b for a in paths for b in _ss_braces(a)]:
+        p = full(a)
+        if not p:
+            continue
+        hits = [p]
+        if any(c in p for c in "*?["):
+            import glob
+            hits = [h + ("/" if p.endswith("/") and not h.endswith("/") else "") for h, _ in zip(glob.iglob(p), range(500))]
+        for h in hits:
+            r = _ss_real(h)
+            if any(_ss_under(r, os.path.join(home, s)) or _ss_under(os.path.join(home, s), r) for s in _SS_STORES) \
+                    or _ss_under(home + "/dev", r) or os.path.dirname(r).lower() == (home + "/dev").lower():
+                return _ss_deny("rm -r", r, True, users)
+            if _ss_under(r, home + "/dev"):
+                why = _ss_deny("rm -r", r, False, users)
+                if why:
+                    return why
+    return None
+
+
+def _ss_cargo(args, env, cur, full, users):
+    val = {}
+    for i, a in enumerate(args):
+        for o in ("--target-dir", "--manifest-path"):
+            if a == o and i + 1 < len(args):
+                val[o] = args[i + 1]
+            elif a.startswith(o + "="):
+                val[o] = a[len(o) + 1:]
+    t = val.get("--target-dir") or env.get("CARGO_TARGET_DIR") or env.get("CARGO_BUILD_TARGET_DIR")
+    if t:
+        dirs = [full(t)]
+    else:
+        m = full(val["--manifest-path"]) if "--manifest-path" in val else None
+        d, dirs = (os.path.dirname(m) if m else cur), []
+        while d and d != os.path.dirname(d):          # the package's folder or that of its workspace
+            if os.path.isfile(os.path.join(d, "Cargo.toml")):
+                dirs.append(os.path.join(d, "target"))
+            d = os.path.dirname(d)
+    for d in dirs:
+        why = _ss_deny("cargo clean", os.path.realpath(d), False, users) if d and os.path.isdir(d) and not _ss_temp(d) else None
+        if why:
+            return why
+    return None
+
+
+def _ss_temp(p):
+    r = os.path.realpath(p) + "/"
+    return any(r.startswith(os.path.realpath(t) + "/") for t in ALLOW_PATH_PREFIXES + (os.environ.get("TMPDIR") or "/tmp",))
+
+
+def _ss_command(command, cur, env, users, depth=0):
+    prepared, err = cso_prepare(_SS_HEREDOC.sub(lambda m: m.group(3) + "\n", command))
+    tokens = None if err else _tokenize(prepared)
+    segs, seg, skip = [], [], False
+    for t in (tokens or []) + [";"]:
+        if skip or _is_redirect_op(t):                # `2> file`: neither the number nor the file is an argument
+            if not skip and seg and seg[-1].isdigit():
+                seg.pop()
+            skip = not skip
+        elif is_separator(t) or t in ("(", ")"):
+            segs.append(seg)
+            seg = []
+        else:
+            seg.append(t)
+    var = re.compile(r"\$(?:\{(\w+)\}|(\w+))")
+    say = lambda t: var.sub(lambda m: env.get(m.group(1) or m.group(2), m.group(0)), _txt(t))
+
+    def full(p):
+        p = re.sub(r"(?i)^/system/volumes/data(?=/)", "", os.path.expanduser(p) if p.startswith("~") else p)
+        if p.startswith("$") or not (os.path.isabs(p) or cur):
+            return None                               # not known from here
+        return p if os.path.isabs(p) else os.path.join(cur, p)
+
+    for seg in segs:
+        i, here = 0, dict(env)
+        while i < len(seg):
+            t = say(seg[i])
+            name, eq, v = t.partition("=")
+            if eq and re.match(r"[A-Za-z_]\w*$", name):
+                here[name] = v
+            elif _wrapper_name(seg[i]) is not None:   # `timeout 30 rm`, `env -u X rm`: on to the first known command
+                while i + 1 < len(seg) and os.path.basename(say(seg[i + 1])) not in _SS_HEADS \
+                        and _shell_exec_name(seg[i + 1]) is None and "=" not in say(seg[i + 1]):
+                    i += 1
+            elif t not in _SS_KEYWORDS:
+                break
+            i += 1
+        if i >= len(seg):
+            env = here                                # `D=~/x` alone, or export: known to what follows
+            continue
+        head, args = os.path.basename(say(seg[i])), [say(a) for a in seg[i + 1:]]
+        words = [a for a in args if not a.startswith(("-", "+"))]
+        why = None
+        if head == "for" and "in" in args[1:2]:
+            env = dict(here, **{args[0]: "{%s,}" % ",".join(args[2:])})          # the loop's name stands for each of them
+        elif head == "cd":
+            cur = full(words[0]) if words else os.path.expanduser("~")
+            cur = cur if cur and os.path.isdir(cur) else None
+        elif head == "rm":
+            why = _ss_rm(args, full, users)
+        elif head in ("uv", "npm") and "cache" in words and {"prune", "clean", "clear", "rm"} & set(words) \
+                and any(a.startswith("--fo") or (a == "-f" and head == "npm") for a in args):
+            opt = "--cache-dir" if head == "uv" else "--cache"
+            d = next((b for a, b in zip(args, args[1:]) if a == opt), None) or next(
+                (a[len(opt) + 1:] for a in args if a.startswith(opt + "=")), None) or here.get(
+                "UV_CACHE_DIR" if head == "uv" else "npm_config_cache") or ("~/.cache/uv" if head == "uv" else "~/.npm")
+            d = full(d) or d
+            why = None if _ss_temp(d) else _ss_deny(" ".join([head] + args), d, True, users)
+        elif head == "cargo" and "clean" in words and not {"-n", "--dry-run"} & set(args):
+            why = _ss_cargo(args, here, cur, full, users)
+        elif depth < NESTED_SHELL_MAX_DEPTH and (head == "eval" or _shell_exec_name(seg[i]) is not None):
+            inner = " ".join(args) if head == "eval" else _nested_shell_script(seg, i)[0]
+            why = _ss_command(inner, cur, here, users, depth + 1) if inner else None
+        if why:
+            return why
+    return None
+
+
+def shared_store_deny_reason(tool, tool_input, cwd=None, roles=None, users=None):
+    """Why this call may not run, or None. Trouble in reading the COMMAND passes, as everywhere in this gate for a
+    full-trust seat; trouble in the LOOK for users refuses."""
+    command = tool_input.get("command") if isinstance(tool_input, dict) else None
+    if tool != "Bash" or not any(roles or ()) or not isinstance(command, str) or not _SS_WORDS.search(command):
+        return None
+    try:
+        return _ss_command(command, cwd if isinstance(cwd, str) and cwd else os.getcwd(), dict(os.environ), users or _ss_users)
+    except Exception as e:
+        print("role-capability-gate: shared-store check not possible (%s)" % type(e).__name__, file=sys.stderr)
+        return None
+
+
+def self_test_shared_store(fails):
+    """A made-up home; who uses a folder is told by `users`, except for the last two lines."""
+    import shutil
+    top = os.path.realpath(tempfile.mkdtemp(prefix="cys-capgate-ss-"))
+    old = {k: os.environ.get(k) for k in ("HOME", "TMPDIR", "CARGO_TARGET_DIR", "UV_CACHE_DIR")}
+    global ALLOW_PATH_PREFIXES
+    prefixes = ALLOW_PATH_PREFIXES
+    try:
+        h = top + "/home"
+        for d in (".cache/uv/a", ".npm", "dev/app/src", "dev/app/target/debug", "dev/app/out", "docs"):
+            os.makedirs(h + "/" + d)
+        os.makedirs(top + "/tmp/work")
+        open(h + "/dev/app/Cargo.toml", "w").close()
+        for k in old:
+            os.environ.pop(k, None)
+        os.environ["HOME"], os.environ["TMPDIR"] = h, top + "/tmp"
+        ALLOW_PATH_PREFIXES = (top + "/tmp/",)
+        nobody, used = (lambda p: []), (lambda p: ["7 tool (program)"])
+
+        def broken(p):
+            raise OSError("no answer")
+        ask = lambda c, u=nobody, role="worker", cwd=h + "/dev/app": shared_store_deny_reason("Bash", {"command": c}, cwd, [role], u)
+        for c in ("uv cache prune --force", "uv cache clean --force", "npm cache clean --force", "npm cache clean -f",
+                  "rm -rf ~/.cache", "rm -r $HOME/.cache/uv", "rm -fr ~/.cache/*", "cd ~/.cache && rm -rf uv", "D=~/.npm; rm -rf \"$D\"",
+                  "rm -rf ~/dev/app", "rm -rf ~/dev/*/", "rm -rf ~", "rm -rf ~/dev", "rm -rf ~/dev/", "rm -rf ~/.cache/../dev", "rm -rf ~/DEV", "rm -rf ~/.NPM/", "rm -rf ~/{docs,dev}",
+                  "rm -rf ~/.{cache,npm}", "for d in .cache .npm; do rm -rf ~/$d; done", "rm -rf /System/Volumes/Data" + h + "/.cargo", "timeout 30 uv cache prune --force", "sh -c 'rm -rf ~/.cargo'",
+                  "echo a\nrm -R ~/.codex/x", "if true; then rm -rf ~/.rustup; fi", "rm -rf -- ~/.npm", "rm -rf ../../.cache", "ls > /dev/null 2>&1; rm -rf ~/.npm",
+                  "(uv cache prune --force) 2>&1 | tail -1"):
+            if not ask(c):
+                fails.append("SHARED STORE: passed: %r" % c)
+        for c in ("cargo clean", "cd src && cargo clean", "cargo +nightly clean -p x", "cargo clean --target-dir ~/dev/app/out",
+                  "CARGO_TARGET_DIR=~/dev/app/out cargo clean", "rm -rf target", "rm -rf ~/dev/app/target"):
+            if ask(c) or not ask(c, used) or "7 tool (program)" not in ask(c, used) or "no answer" not in (ask(c, broken) or ""):
+                fails.append("SHARED STORE: use of the folder not judged rightly: %r" % c)
+        for c in ("uv cache prune", "uv cache dir", "npm cache verify", "npm ci --force", "rm ~/.cache/x", "rm -rf ~/docs/a", "cargo clean -n",
+                  "rm -rf $TMPDIR/work", "cargo clean --target-dir $TMPDIR/work", "uv --cache-dir $TMPDIR/c cache prune --force",
+                  "echo 'rm -rf ~/.cache'", "grep -rn 'uv cache prune --force' .", "cat > x.sh <<'E'\nrm -rf ~/.cache\nE", "ls ~/.cache", "cargo build", "rm -rf ~/docs/{a,b}", "for d in a b; do rm -rf ~/docs/$d; done",
+                  "rm -rf ~/docs/a > ~/.cache/log 2>&1", "cd ~/dev && rm -rf ~/docs/a 2>/dev/null"):
+            if ask(c, used):
+                fails.append("SHARED STORE: refused: %r: %s" % (c, ask(c, used)))
+        if ask("rm -rf ~/.cache", role="") or not ask("rm -rf ~/.cache", role="worker-6"):
+            fails.append("SHARED STORE: a session without a role is judged, or a seat is not")
+        # the whole way through main(): the gate really asks this check and answers with a deny
+        import io
+        env, out = dict(os.environ), sys.stdout
+        for k in ("CAPGATE_INPUT_FILE", "CAPGATE_INPUT_TMP", "CAPGATE_ROLE_ALT"):
+            os.environ.pop(k, None)
+        os.environ["CYS_SURFACE_ROLE"] = "worker"
+        os.environ["CAPGATE_INPUT"] = json.dumps({"tool_name": "Bash", "tool_input": {"command": "uv cache prune --force"}, "cwd": h})
+        err, sys.stdout, sys.stderr = sys.stderr, io.StringIO(), io.StringIO()
+        try:
+            main()
+        except SystemExit:
+            pass
+        finally:
+            text, sys.stdout, sys.stderr = sys.stdout.getvalue(), out, err
+            os.environ.clear()
+            os.environ.update(env)
+        if '"permissionDecision":"deny"' not in text or "[shared store]" not in text:
+            fails.append("SHARED STORE: the gate did not ask this check")
+        if sys.platform == "darwin":                  # the real look: blind, nobody, then a program that works there
+            global _ss_under
+            see = _ss_under
+            try:
+                _ss_under = lambda p, root: False
+                _ss_users(h + "/dev/app/target")
+                fails.append("SHARED STORE: a look that does not find itself was believed")
+            except OSError:
+                pass
+            finally:
+                _ss_under = see
+            if _ss_users(h + "/dev/app/target"):
+                fails.append("SHARED STORE: a user was found where there is none")
+            # the folder is swapped after its real path was taken: a link, a device, a pipe are refused at once, never waited for
+            real = os.path.realpath
+            os.symlink(h + "/dev/app/target", h + "/link")
+            os.mkfifo(h + "/pipe")
+            for swap in (h + "/link", "/dev/null", h + "/pipe"):
+                try:
+                    os.path.realpath = lambda p: swap
+                    _ss_users(h + "/dev/app/target")
+                    fails.append("SHARED STORE: the look opened what is no folder: %r" % swap)
+                except OSError:
+                    pass
+                finally:
+                    os.path.realpath = real
+            p = subprocess.Popen(["/bin/sleep", "30"], cwd=h + "/dev/app/target/debug")
+            try:
+                if not any(x.startswith("%d sleep (working folder" % p.pid) for x in _ss_users(h + "/dev/app/target")):
+                    fails.append("SHARED STORE: a running user was not found")
+            finally:
+                p.kill()
+                p.wait()
+    finally:
+        ALLOW_PATH_PREFIXES = prefixes
+        for k, v in old.items():
+            os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+        shutil.rmtree(top, ignore_errors=True)
+
+
 def run_self_test():
     # ★실행 위치와 무관하게(0.15.0 T10 후속 · 리뷰 지적 10): 검체 일부의 입력은 **상대 경로**다 — POSIX
     #   호스트의 윈도우 철자(`C:\\Users\\…`)·인용된 `~`(`"~/.cys/…"`). 상대 경로는 cwd 아래로 풀리므로
@@ -6453,6 +6853,7 @@ def run_self_test():
     self_test_r2(fails)
     self_test_print_rc_form(fails)
     self_test_boot_critical(fails)
+    self_test_shared_store(fails)
 
     # ★API 계약 검증: deny 경로는 permissionDecision==deny JSON을 내는가 / 허용은 무출력인가.
     emitted = deny_payload("reviewer-codex surface는 producer 산출물 수정 금지 (producer != evaluator)")

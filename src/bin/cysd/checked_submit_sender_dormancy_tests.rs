@@ -1,7 +1,7 @@
 // Source pin for the currently private sampler in this single handlers module.
 // This lexer is intentionally not a Rust parser or macro-expansion/whole-program proof.
 // It ignores comments/literals, checks the cfg(test) tests module boundary (only further
-// cfg(test) modules may follow it), and
+// cfg(test) modules and cfg(test) plain-path use items may follow it), and
 // fails closed if production submodules/include! would move callers outside its scan.
 fn c8_sampler_tokens(source: &str) -> Result<Vec<&str>, String> {
     let b = source.as_bytes(); let mut i = 0; let mut tokens = Vec::new();
@@ -118,9 +118,12 @@ fn c8_sampler_dormancy(source: &str) -> Result<(), String> {
 // Items after the tests module may only be further #[cfg(test)] modules (`mod m;` or `mod m { .. }`, other attributes
 // such as #[path] after the cfg) - e.g. A-ID's pty_allocator_busy_tests (R-C8DORM-1 batch, integration merge c00575b6).
 // Anything else there would be unscanned production code and fails closed.
+// A #[cfg(test)] re-export of a plain path (`use a::b as c;`, bare, `pub` or `pub(crate)`) holds no code and is
+// accepted too - Row 37's `pub(crate) use tests::row37_floor::Seat as Row37TestSeat;` (85d640c8). A use tree with
+// braces, a call, or any other visibility still fails closed.
 fn c8_sampler_test_suffix(tokens: &[&str]) -> Result<(), String> {
     const CFG_TEST: [&str; 7] = ["#", "[", "cfg", "(", "test", ")", "]"];
-    let refuse = || Err::<(), String>("only #[cfg(test)] modules may follow the tests module; unscanned suffix".into());
+    let refuse = || Err::<(), String>("only #[cfg(test)] modules and use items may follow the tests module; unscanned suffix".into());
     let mut i = 0;
     while i < tokens.len() {
         if tokens.get(i..i + CFG_TEST.len()) != Some(&CFG_TEST[..]) { return refuse(); }
@@ -137,6 +140,18 @@ fn c8_sampler_test_suffix(tokens: &[&str]) -> Result<(), String> {
                 i += 1;
             }
             i += 1;
+        }
+        let mut u = i;
+        if tokens.get(u) == Some(&"pub") {
+            u += 1;
+            if tokens.get(u..u + 3) == Some(&["(", "crate", ")"][..]) { u += 3; }
+        }
+        if tokens.get(u) == Some(&"use") {
+            let path = tokens[u + 1..].iter()
+                .take_while(|t| **t == ":" || t.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')).count();
+            if path == 0 || tokens.get(u + 1 + path) != Some(&";") { return refuse(); }
+            i = u + 1 + path + 1;
+            continue;
         }
         let named = matches!(tokens.get(i + 1), Some(t) if t.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_'));
         if tokens.get(i) != Some(&"mod") || !named { return refuse(); }
@@ -198,17 +213,26 @@ fn c8_sampler_dormancy_pin_distinguishes_code_from_literals_and_tests() {
     // Further #[cfg(test)] modules may follow the tests module (A-ID's pty_allocator_busy_tests shape); any other
     // item after them, or a non-module / other-cfg item there, still fails closed.
     for trailing in ["#[cfg(test)]\n#[path = \"pty_allocator_busy_tests.rs\"]\nmod pty_allocator_busy_tests;",
-                     "#[cfg(test)] mod more { fn t() { checked_submit_sender(); } }\n#[cfg(test)] mod last;"] {
-        assert!(c8_sampler_dormancy(&format!("{allowed}\n{trailing}")).is_ok(), "pin refused a trailing test module: {trailing}");
+                     "#[cfg(test)] mod more { fn t() { checked_submit_sender(); } }\n#[cfg(test)] mod last;",
+                     // A #[cfg(test)] plain-path re-export (Row 37, 85d640c8), bare or pub(crate), before or after a module.
+                     "#[cfg(test)]\npub(crate) use tests::row37_floor::Seat as Row37TestSeat;",
+                     "#[cfg(test)] use a::b;\n#[cfg(test)] mod last;"] {
+        assert!(c8_sampler_dormancy(&format!("{allowed}\n{trailing}")).is_ok(), "pin refused a trailing test module or use: {trailing}");
     }
     for trailing in ["#[cfg(test)] #[path = \"x.rs\"] mod x;\nfn after() {}",
                      "#[cfg(test)] mod x;\nfn after() { checked_submit_sender(); }",
                      "#[cfg(test)] mod a;\nfn hidden() { checked_submit_sender(); }\n#[cfg(test)] mod b;", // R-C8DORM-2 #2
                      "#[cfg(test)] fn helper() {}",
                      "#[cfg(not(test))] mod z;",
-                     "#[cfg(test)] mod open {"] {
+                     "#[cfg(test)] mod open {",
+                     "#[cfg(test)] pub(crate) use tests::S as T;\nfn after() { checked_submit_sender(); }",
+                     "#[cfg(test)] use a::{b, c};",
+                     "#[cfg(test)] use a::f();",
+                     "#[cfg(test)] pub(super) use a::b;",
+                     "#[cfg(test)] use a::b",
+                     "pub(crate) use a::b;"] {
         assert_eq!(c8_sampler_dormancy(&format!("{allowed}\n{trailing}")),
-            Err("only #[cfg(test)] modules may follow the tests module; unscanned suffix".to_string()),
+            Err("only #[cfg(test)] modules and use items may follow the tests module; unscanned suffix".to_string()),
             "pin accepted a non-test suffix item: {trailing}");
     }
 }

@@ -765,7 +765,7 @@ describe("★바꾼 이름은 앱의 다른 화면에서도 그 이름이다 —
   });
   it("관제 센터 「작업」 머리와 승인 Feed 의 부서 구획이 그 함수를 거친다", () => {
     expect(MAIN.includes('ccEsc(ownerNamedDept(d.socket, d.display_name ?? d.name ?? ""))')).toBe(true);
-    expect(MAIN.includes('label: x.dept === null ? "본부" : ownerNamedDept(x.socket, x.display_name || x.dept),')).toBe(true);
+    expect(MAIN.includes('ownerNamedDept(row.socket, row.display_name || row.dept)')).toBe(true);
   });
 });
 

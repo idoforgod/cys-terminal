@@ -134,7 +134,18 @@ def _work_folder():
 
 
 JAVIS_ROOT = os.environ.get("JAVIS_ROOT") or _work_folder()
-TASKS_DIR = os.path.join(JAVIS_ROOT, "_round", "tasks")
+
+
+def _tasks_root():
+    """태스크 보드의 루트 — 쓰는 쪽(javis_task)의 정의 하나. 그 정의가 없는 옛 javis_task 면 종전 자리."""
+    try:
+        import javis_task
+        return javis_task.task_root()
+    except (Exception, SystemExit):
+        return JAVIS_ROOT
+
+
+TASKS_DIR = os.path.join(_tasks_root(), "_round", "tasks")
 ROUND_DIR = os.path.join(JAVIS_ROOT, "_round")
 TRANSCRIPTS_DB = os.path.expanduser("~/.cys/transcripts.db")
 # (0.14.56 X-8 CARRIER) The spool is no longer under STATE_DIR: each lane's spool is spool_path_for_pack(<lane pack>)

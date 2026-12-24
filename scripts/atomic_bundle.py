@@ -22,7 +22,7 @@
 
   ① 같은 파일시스템의 임시 위치에 **완본**을 만든다. 비트랜잭션 복사는 **여기서만** 허용한다
      (실패해도 더럽혀지는 건 스크래치뿐이다).
-  ② 그 완본을 **검증**한다(Info.plist + 필수 실행물 + codesign --verify --strict).
+  ② 그 완본을 **검증**한다(Info.plist + 필수 실행물 + codesign --verify --deep --strict).
   ③ 통과했을 때만 교체한다. 교체는 `renamex_np(RENAME_SWAP)` **한 번의 시스템 콜**이다
      (실패하면 아무것도 바뀌지 않는다). 폴백은 rename 2단 + 실패 즉시 원복.
   ④ 교체 후 **다시 검증**한다.
@@ -107,7 +107,7 @@ def verify_bundle(path, executables=REQUIRED_EXECUTABLES, resources=REQUIRED_RES
         if not os.path.exists(os.path.join(contents, rel)):
             defects.append(f"필수 구성요소 Contents/{rel} 없음")
     if codesign:
-        r = subprocess.run(["/usr/bin/codesign", "--verify", "--strict", "--verbose", path],
+        r = subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", "--verbose", path],
                            capture_output=True, text=True)
         if r.returncode != 0:
             msg = " | ".join(

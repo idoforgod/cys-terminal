@@ -1,0 +1,18 @@
+[Task delegation 7a29d36e — includes the four absolute-emphasis rules · work management anchor]
+Task: T-PIN
+Scope (this file/area only — no unrelated files, no wandering the repo): S-PIN
+Success criteria (the completion report must include the verification result against these criteria): C-PIN
+
+Four absolute-emphasis rules (WORKER_DIRECTIVE §3 — apply to every task; do not violate):
+  - a) **품질 절대우선**: 조사의 깊이·폭·정확도가 절대 기준이다. 속도·토큰·편의는 이유가 될 수 없다.
+  - b) **할루시네이션 방지**: 출처·근거·논리오류 분석·팩트체크가 필수인 작업·판단에는 전담 sub-skill(`cys skill show hallucination-guard`)을 반드시 사용해 검증 엄밀성·평가 신뢰성·환각 안전장치를 확보한다. 과장·거짓 확신·현실감 없는 출력 금지, 몽상·망상을 촉진하는 말 절대 금지. Garbage-in 차단 — 토대가 오염되면 아무리 다듬어도 거짓만 정교해진다.
+  - c) **의도 합의**: 받은 지시의 의도 파악이 불충분하면 추측 진행 금지 — grill-me 스킬(`cys skill show grill-me`) 등으로 의뢰자(master)와 합의에 이를 때까지 질문을 반복한다.
+  - d) **요약·압축 절대 금지**: 최종 결과물은 일반인도 이해하고 읽기 편하게 첨삭하되, 모든 분석·수치·표·단서를 하나도 빠뜨리지 않는다. 전문용어·약호·내부 검증 표시만 쉬운 말로 풀고 길이는 원문 수준을 유지한다.
+  - **게이트**: 충돌 시 상위 기준 절대 우선. ②(b 할루시네이션 방지·검증)가 흔들리면 ①③(그 위에 쌓는 나머지 실행)을 중단하고 master에 보고한다 — 토대 오염 위에 쌓지 마라.
+
+todo 영속: 이 작업을 **`cys todo-path`** 가 출력하는 경로에 분해하고 세부 완료마다 체크박스를 갱신하라(진행% 집계 원천). 그 경로는 발부자가 아니라 **네 좌석**이 산출한다 — 데몬에 등록된 네 역할의 파일이 네 팩에 있고, 없으면 선언 한 줄과 함께 만들어진다. 티켓이나 다른 좌석이 가리키는 파일에 쓰지 마라(같은 레인의 다른 좌석 파일과 충돌한다). `cys todo-path` 가 실패하면 파일을 손으로 만들지 말고 master 에 보고하라.
+todo 선언: 그 파일 머리말에 javis:todo 선언이 없으면 `cys todo-path --emit-decl` 이 출력하는 한 줄을 그대로 **첫 체크박스보다 위**, 머리말 첫 줄에 넣어라 — 집계기는 파일명이 아니라 이 선언으로 소유·귀속을 판정한다. 손으로 쓰거나 고치지 마라(따옴표 추가·값에 공백·키 대문자화는 전부 '미선언'으로 떨어진다). 이미 선언이 있는 파일이면 다시 넣지 마라 — 선언이 2개면 모호성으로 미선언 처리된다. 레인·스테이지가 끝나면 `status=active`를 `status=retired`로 바꿔 은퇴를 선언하라.
+todo 우회(읽기 전용): `cys todo-path` 가 `CYS_SURFACE_ID 없음` 으로 거부되면(codex 셸은 CYS_* 를 지운다) 경로를 추측하지 말고 `CYS_PACK_DIR=/nonexistent-golden/pack-dept-dept-G cys todo-path --role worker` 로 경로를, `CYS_PACK_DIR=/nonexistent-golden/pack-dept-dept-G cys todo-path --role worker --emit-decl` 로 선언을 읽어라 — 둘 다 아무것도 만들지 않는다. 그 경로에 파일이 없으면 그 선언 한 줄을 첫 줄로 하여 만들어라. 역할 `worker` 는 발부 시점에 이 데몬의 surface:7 행에서 읽은 값이다.
+Reporting channel: push completion, questions, conflicts and blocks directly with `cys send --queued --to master "[보고] ..."` (--queued delivers with an automatic Return — no send-key needed; safe against the typing guard). Only an urgent report that must interrupt at once is sent directly, followed by `cys send-key --to master Return` (if the guard blocks it, switch to --queued).
+Done evidence gate (P3): the `--evidence` text must contain either ① a negative-case (fault-input verification) or ② a real-data (not synthetic fixture) verification result. If you ran a probe, state the token `probe:<name>` in `--evidence` (the probe receipt is checked automatically at the done transition). ※E1 below is the verification-artifact **file** (`--evidence-artifact`) channel — the two are separate and complementary.
+Completion evidence (E1 evidence-artifact gate · strict): when you mark the task done, create a verification artifact file (test log, build output, etc.; recommended location `_round/evidence/<task-id>/`) and submit it with `javis_task.py set-status <id> done --evidence-artifact <path>`. The file is machine-checked for existence, non-emptiness and freshness after task start (if verification is impossible, use --skip-reason, recorded in skip_audit.jsonl).

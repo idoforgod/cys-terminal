@@ -259,6 +259,12 @@ impl Decision {
 ///   [`confirm_denied`] 하나가 소유한다. 구 배선의 진리표는 검체의 계측 타당성 대조군
 ///   (`tests::legacy_decide_allowing`)에만 남아 있다.
 pub fn decide(o: &Observed) -> Decision {
+    decide_for(o, &[])
+}
+
+/// The same for a seat whose program draws its choice cursor with another sign than `❯` (0.15.6 S13: Codex `›`): `markers` are the signs its adapter
+/// names. Without them a window of Codex that the corpus does not know yet is no window for this net.
+pub fn decide_for(o: &Observed, markers: &[String]) -> Decision {
     // ★생애 창 상한 — 창이 닫혔거나(각성 완료) 재지 못했으면 스캔 자체를 하지 않는다.
     //   여기서 일찍 반환하는 것이 비용 방어이기도 하다(호출부가 화면 RPC 를 아예 생략한다).
     if o.awakened != Some(false) {
@@ -266,7 +272,8 @@ pub fn decide(o: &Observed) -> Decision {
     }
     // ★(0.14.31 · WP-1 H-1) 모달 어휘는 **readiness 와 같은 함수**로 본다(판정 분리 금지 — 두 판정기가
     //   갈리면 "부트 폴링은 보류인데 주입 가드는 통과" 라는 반쪽 그물이 된다).
-    let modal = crate::readiness::modal_signature(o.screen);
+    let of_seat = || markers.iter().filter(|m| !m.trim().is_empty()).find_map(|m| crate::readiness::modal_signature_with_marker(o.screen, Some(m)));
+    let modal = crate::readiness::modal_signature(o.screen).or_else(of_seat);
     let hit = match first_run_gates::identify(o.gates, o.screen) {
         // 관문이 떠 있다 = 보류. 커서 위치·액션 라벨은 여기서 보지 않는다 — 그 벨트들은 **확인 경계**
         // ([`confirm_denied`] ②·④)의 것이고, 주입 가드에는 통과시킬 관문이 없다(성찰 R7).
@@ -759,6 +766,7 @@ mod tests {
         ("feature-announce-fullscreen", fixtures::FEATURE_FULLSCREEN),
         ("codex-signin-method", fixtures::CODEX_SIGNIN_METHOD),
         ("codex-browser-signin", fixtures::CODEX_BROWSER_SIGNIN),
+        ("codex-update-question", fixtures::CODEX_UPDATE_QUESTION),
     ];
 
     // ── U-14 진리표 ────────────────────────────────────────────────────────
@@ -1531,6 +1539,27 @@ mod tests {
         );
         assert!(legacy_belt(true, false).blocks(), "계측: 구 구멍도 readiness 롤백에는 닫혀 있었다");
         assert!(matches!(legacy_belt(false, true), Decision::SendObserved(_)), "계측: 구 구멍은 마스터 롤백에 관측 강등됐다");
+    }
+
+    /// 0.15.6 S13: a window of Codex that nobody has met yet. Its cursor is `›`, and the net looked for `❯` alone.
+    #[test]
+    fn a7372_codex_cursor_holds_a_window_the_corpus_does_not_know() {
+        let (gs, codex) = (gates(), ["›".to_string(), "»".to_string()]);
+        let new = "  Codex has something new to ask\n\n› 1. Do it now\n  2. Later\n\n  enter continue · esc skip\n";
+        assert!(first_run_gates::identify(&gs, new).is_none(), "the corpus knows it: this test shows nothing");
+        assert_eq!(decide(&obs(new, &gs)), Decision::Send, "without the sign of its cursor");
+        let held = decide_for(&obs(new, &gs), &codex);
+        assert!(held.blocks() && held.hit().is_some_and(|h| h.id == crate::readiness::MODAL_UNKNOWN_ID), "{held:?}");
+        assert!(decide_for(&obs(fixtures::CODEX_UPDATE_QUESTION, &gs), &codex).hit().is_some_and(|h| h.id == "codex-update-question"));
+        let pasted = "› [Pasted Content 148973 chars]\n\n  gpt-5 default · ~/work\n";
+        for screen in [fixtures::CODEX_SETS_UP, fixtures::CODEX_SET_UP, fixtures::CODEX_UPDATE_BOX, fixtures::DOC_MENTIONING_CODEX_UPDATE, pasted] {
+            assert_eq!(decide_for(&obs(screen, &gs), &codex), Decision::Send, "an open input line of Codex: {screen:?}");
+        }
+        // the switches and the end of the first minutes hold for it too
+        let o = obs(new, &gs);
+        assert_eq!(decide_for(&Observed { readiness_legacy: true, ..o.clone() }, &codex), Decision::Send);
+        assert_eq!(decide_for(&Observed { awakened: Some(true), ..o.clone() }, &codex), Decision::Send);
+        assert!(matches!(decide_for(&Observed { guard_off: true, ..o }, &codex), Decision::SendObserved(_)));
     }
 
     /// 확인 에코·정상 프롬프트는 모달 폴백에도 걸리지 않는다(2026-07-29 킬체인 역방향 · 부트 창 안에서도).

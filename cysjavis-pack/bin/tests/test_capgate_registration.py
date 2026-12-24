@@ -1602,6 +1602,104 @@ class HookExpandingLegacy(_CapgateEnv):
             self.assertEqual((new, n), (obj, 0))
 
 
+class ShippedCsoSheetKeepsTheGuard(_CapgateEnv):
+    """0156-GUARDMARK: the living rules write their own CSO sheet over the pack's at the first start after an update. C28 keeps the role
+    guard only while the sheet on disk carries the mark, so a shipped sheet without it takes the guard away from every user."""
+
+    def setUp(self):
+        super().setUp()
+        sheet = PACK.parent / "src" / "living_rules" / "defaults" / "directives" / "CSO_DIRECTIVE.md"
+        if not sheet.is_file():
+            self.skipTest("installed pack: the Rust source is not shipped")
+        self.sheet = sheet.read_text(encoding="utf-8")
+
+    def test_the_mark_and_what_it_promises_stand_together(self):
+        self.assertEqual(pf.capgate_marker_ok(self.sheet), "Only through the daemon inbox; never subscribe" in self.sheet,
+                         "the mark says that the sheet sends the CSO to the daemon inbox: both or neither")
+
+    def test_the_start_check_keeps_the_guard_and_gives_it_to_a_fresh_install(self):
+        for ends in ("\n", "\r\n"):
+            for before in (1, 0):
+                with self.subTest(line_ends=ends, guard_before=before):
+                    sp = self._profile_with_capgate()
+                    doc = json.loads(sp.read_text(encoding="utf-8"))
+                    if not before:
+                        doc["hooks"]["PreToolUse"] = doc["hooks"]["PreToolUse"][1:]
+                        sp.write_text(json.dumps(doc), encoding="utf-8")
+                    self.assertEqual(len(self._capgate_cmds(doc)), before, "control: the state before the check")
+                    self.directive.write_bytes(self.sheet.replace("\n", ends).encode("utf-8"))
+                    res, after = self._run_c28(sp, fix=True, status=self.good_status)
+                    self.assertEqual(len(self._capgate_cmds(after)), 1, res["detail"])
+
+    def _department(self, base_sheet):
+        """A department beside the head office pack, without one rule file of its own: it reads the head office's (living rules)."""
+        self.directive.write_text(base_sheet, encoding="utf-8")
+        self.pack = self.root / "pack-dept-x"
+        (self.pack / "directives").mkdir(parents=True)
+        os.environ["CYS_PACK_DIR"] = str(self.pack)
+
+    def _guards_after(self, before, status):
+        sp = self._profile_with_capgate()
+        doc = json.loads(sp.read_text(encoding="utf-8"))
+        if not before:
+            doc["hooks"]["PreToolUse"] = doc["hooks"]["PreToolUse"][1:]
+            sp.write_text(json.dumps(doc), encoding="utf-8")
+        self.assertEqual(len(self._capgate_cmds(doc)), before, "control: the state before the check")
+        res, after = self._run_c28(sp, fix=True, status=status)
+        return len(self._capgate_cmds(after)), res["detail"]
+
+    def test_a_department_without_its_own_sheet_gets_the_guard_by_the_head_offices_sheet(self):
+        self._department(self.sheet)
+        for before in (1, 0):
+            with self.subTest(guard_before=before):
+                n, said = self._guards_after(before, self.good_status)
+                self.assertEqual(n, 1, said)
+        n, said = self._guards_after(1, None)
+        self.assertEqual(n, 1, "no answer from cys takes nothing away: " + said)
+        missing = [w for w in gr._capgate_eligibility(str(self.pack))[1].split(" · ") if "CSO_DIRECTIVE" in w]
+        self.assertEqual(missing, [], "the second road that registers must read the same sheet")
+
+    def test_the_head_offices_old_sheet_takes_no_guard_from_a_department_and_gives_none(self):
+        self._department("# CSO\nan old sheet without the mark\n")
+        for before in (1, 0):
+            with self.subTest(guard_before=before):
+                n, said = self._guards_after(before, self.good_status)
+                self.assertEqual(n, before, "as before this cure: " + said)
+
+    def test_after_the_start_check_the_guard_holds_all_four_roles(self):
+        """What the check left in the settings is run with the real hook, once per role of the hook's own table; the worker is the control."""
+        shell = shutil.which("bash")
+        if not shell:
+            self.skipTest("no bash: the hook cannot be run")
+        for status in (self.good_status, None):  # None: `cys` gives no answer to anything
+            with self.subTest(cys_answers=status is not None):
+                self._four_roles_are_held(shell, status)
+
+    def _four_roles_are_held(self, shell, status):
+        sp = self._profile_with_capgate()
+        before = json.loads(sp.read_text(encoding="utf-8"))
+        self.directive.write_text(self.sheet, encoding="utf-8")
+        res, after = self._run_c28(sp, fix=True, status=status)
+        commands = self._capgate_cmds(after)
+        self.assertEqual(len(commands), 1, "no guard is left, so no role is held: " + res["detail"])
+        kept = [h["command"] for b in after["hooks"]["PreToolUse"] for h in b["hooks"]]
+        for b in before["hooks"]["PreToolUse"]:
+            for h in b["hooks"]:
+                self.assertIn(h["command"], kept, "a hook that stood before the check is gone")
+        for name in (pf.CAPGATE_HOOK[0], "_lib.sh"):
+            shutil.copy(PACK / "hooks" / name, self.pack / "hooks" / name)
+        call = json.dumps({"session_id": "s-1", "tool_name": "Edit",
+                           "tool_input": {"file_path": "/nonexistent-repo/a.rs", "old_string": "a", "new_string": "b"}})
+        path = os.pathsep.join([os.environ["PATH"], "/usr/bin", "/bin"])  # the hook needs cat and its like; no `cys` lives there
+        for role, held in (("cso", True), ("reviewer-gemini", True), ("reviewer-codex", True), ("overseer", True), ("worker", False)):
+            with self.subTest(role=role):
+                r = subprocess.run([shell, pf._sh_words(commands[0])[-1]], input=call, capture_output=True, text=True, timeout=90,
+                                   env=dict(os.environ, CYS_ROLE=role, CYS_PY=sys.executable, PATH=path))
+                self.assertIn(r.returncode, (0, 2), r.stderr[-300:])
+                verdict = (json.loads(r.stdout or "{}").get("hookSpecificOutput") or {}).get("permissionDecision")
+                self.assertEqual(r.returncode == 2 or verdict == "deny", held, "%s: rc=%d %s %s" % (role, r.returncode, r.stdout[:200], r.stderr[-300:]))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 

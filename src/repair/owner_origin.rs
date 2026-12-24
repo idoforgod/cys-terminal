@@ -43,6 +43,37 @@ pub const AFFIRMATIVE_WORDS: &[&str] = &[
     "고쳐", "고쳐줘", "고쳐라", "고치세요", "고쳐주세요", "승인", "승인해", "승인한다", "승인합니다",
 ];
 
+/// The words that approve the text of a rule document (0156-OWNERMARK, ruling G2): not one word that orders a repair.
+pub const APPROVAL_WORDS: &[&str] = &["승인", "승인해", "승인한다", "승인합니다", "approve"];
+
+/// A line of his that decides something by itself, in the head's window, once. Nothing else stands in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HisLine {
+    /// lets the head switch the rules off (A7372, ruling D2)
+    RulesOff,
+    /// may the renewal of the rules use his Claude login? (row 82)
+    Fitting(bool),
+}
+
+pub const HIS_LINES: [(&[&str], HisLine); 6] = [
+    (&["규칙", "끄기"], HisLine::RulesOff),
+    (&["rules", "off"], HisLine::RulesOff),
+    (&["규칙", "다듬기", "허락"], HisLine::Fitting(true)),
+    (&["rules", "fitting", "yes"], HisLine::Fitting(true)),
+    (&["규칙", "다듬기", "중지"], HisLine::Fitting(false)),
+    (&["rules", "fitting", "no"], HisLine::Fitting(false)),
+];
+
+pub fn his_line(text: &str) -> Option<HisLine> {
+    let said = text.to_lowercase();
+    let said: Vec<&str> = said.split_whitespace().collect();
+    HIS_LINES.iter().find(|(line, _)| *line == &said[..]).map(|(_, what)| *what)
+}
+
+pub fn is_approval_word(word: &str) -> bool {
+    APPROVAL_WORDS.contains(&word.to_lowercase().as_str())
+}
+
 /// Words an affirmative answer may hold (CI2: one to three).
 pub const AFFIRMATIVE_MAX_WORDS: usize = 3;
 
@@ -55,8 +86,8 @@ pub struct QuestionView<'a> {
     pub asked_at: f64,
     /// `None` = the grant question; `Some(rel)` = a token question for that rule document.
     pub path: Option<&'a str>,
-    /// The first owner-typed prompt after the question: (digest, excerpt, at).
-    pub first_human: Option<(&'a str, &'a str, f64)>,
+    /// The first owner-typed prompt after the question: (digest, was it a yes, at).
+    pub first_human: Option<(&'a str, bool, f64)>,
     pub machine_seen: bool,
 }
 
@@ -80,7 +111,10 @@ pub struct PromptView<'a> {
     pub named_numbers: &'a [u32],
 }
 
-/// The owner-typed prompt a decision rests on (kept as provenance: digest, short excerpt, time).
+/// What a decision keeps of a yes of the owner, in place of his words.
+pub const ANSWERED_YES: &str = "answered: yes";
+
+/// The owner-typed prompt a decision rests on (kept as provenance: digest, what it was, never his words, time).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Answer {
     pub digest: String,
@@ -111,29 +145,13 @@ pub fn is_affirmative(text: &str) -> bool {
         && words.iter().all(|w| AFFIRMATIVE_WORDS.contains(&w.as_str()))
 }
 
-/// RULINGS CJ2 — a seat's typing mark is good for this long after it was armed (the one window of
-/// this feature: the question lapse).
+/// RULINGS CJ2 — a line the owner typed and entered is good for this long (the one window of this
+/// feature: the question lapse).
 pub const TYPING_MARK_SECS: u64 = QUESTION_LAPSE_SECS;
 
 /// The bracketed-paste wrappers a terminal puts around pasted text (mode 2004).
 pub const BRACKETED_PASTE_START: &str = "\u{1b}[200~";
 pub const BRACKETED_PASTE_END: &str = "\u{1b}[201~";
-
-/// RULINGS CJ1 — whether an operator-verified send (token not from a pane) ARMS the seat's typing
-/// mark: its text, after removing the bracketed-paste wrappers, is non-empty, holds at least one
-/// non-whitespace character, and consists ENTIRELY of printable characters plus CR, LF and TAB.
-/// Any other control character (C0, DEL, C1 — `char::is_control`) or any ESC anywhere → no mark.
-/// A closed positive rule: typed and pasted text arms it; a control key, Alt+key, an arrow key, a
-/// focus or mouse report and every answer of the terminal to a query (all hold ESC or a control
-/// character) do not — whatever reply a terminal invents later. NOT a list of known replies.
-pub fn arms_typing_mark(text: &str) -> bool {
-    let t = text
-        .replace(BRACKETED_PASTE_START, "")
-        .replace(BRACKETED_PASTE_END, "");
-    !t.is_empty()
-        && t.chars().any(|c| !c.is_whitespace())
-        && t.chars().all(|c| matches!(c, '\r' | '\n' | '\t') || !c.is_control())
-}
 
 /// Contract 9.1's question (the master asks it in chat after the update).
 pub const GRANT_QUESTION_KO: &str = "자비스가 발견한 명백한 버그·오류를 스스로 고쳐도 될까요?";
@@ -213,17 +231,17 @@ pub fn judge_grant_on(p: Option<&PromptView<'_>>, now: f64) -> Result<Answer, St
     if q.machine_seen {
         return Err("질문 뒤 주인의 답보다 먼저 기계가 넣은 글(또는 판정할 수 없는 글)이 들어왔습니다 — 확실하지 않으므로 세지 않습니다. `cys repair grant ask`로 다시 등록하고 물으세요".into());
     }
-    let Some((digest, excerpt, at)) = q.first_human else {
+    let Some((digest, yes, at)) = q.first_human else {
         return Err(
             "질문 뒤에 주인이 직접 친 답이 아직 없습니다 — 주인의 답을 기다린 뒤 다시 하세요".into(),
         );
     };
-    if !is_affirmative(excerpt) {
+    if !yes {
         return Err("주인의 답이 허락(예·네·응·좋아·허락·켜·yes·ok …)이 아닙니다 — 허락은 그대로입니다(다시 물으려면 `cys repair grant ask`)".into());
     }
     Ok(Answer {
         digest: digest.to_string(),
-        excerpt: excerpt.to_string(),
+        excerpt: ANSWERED_YES.to_string(),
         at,
     })
 }
@@ -251,11 +269,11 @@ pub fn judge_grant_off(p: Option<&PromptView<'_>>, decided_at: Option<f64>) -> R
                 at: p.at,
             });
         }
-        if let Some((digest, excerpt, at)) = p.question.and_then(|q| q.first_human) {
+        if let Some((digest, _, at)) = p.question.and_then(|q| q.first_human) {
             if after(at) {
                 return Ok(Answer {
                     digest: digest.to_string(),
-                    excerpt: excerpt.to_string(),
+                    excerpt: String::new(),
                     at,
                 });
             }
@@ -346,17 +364,17 @@ pub fn judge_owner_token(
                 if q.machine_seen {
                     return Err(format!("질문 뒤 주인의 답보다 먼저 기계가 넣은 글(또는 판정할 수 없는 글)이 들어왔습니다 — 확실하지 않으므로 세지 않습니다. `cys repair owner-token ask --path {doc_rel}`로 다시 물으세요"));
                 }
-                let Some((digest, excerpt, at)) = q.first_human else {
+                let Some((digest, yes, at)) = q.first_human else {
                     return Err("질문 뒤에 주인이 직접 친 답이 아직 없습니다 — 주인의 답을 기다린 뒤 다시 하세요".into());
                 };
-                if !is_affirmative(excerpt) {
+                if !yes {
                     return Err("주인의 답이 허락(예·네·응·좋아·허락 …)이 아닙니다 — 표를 만들지 않습니다".into());
                 }
                 return Ok((
                     TokenBasis::AnsweredQuestion,
                     Answer {
                         digest: digest.to_string(),
-                        excerpt: excerpt.to_string(),
+                        excerpt: ANSWERED_YES.to_string(),
                         at,
                     },
                 ));
@@ -370,7 +388,7 @@ pub fn judge_owner_token(
     if named {
         return Err(stale_naming());
     }
-    Err(format!("주인이 직접 친 마지막 입력이 이 문서({base})를 이름으로 부르지 않았습니다 — 주인이 '고쳐라 {base}'처럼 문서를 말하거나, `cys repair owner-token ask --path {doc_rel}` 뒤 주인이 직접 허락해야 합니다"))
+    Err(format!("주인이 직접 친 마지막 입력이 이 문서({base})를 이름으로 부르지 않았습니다(화살표로 고친 줄, 지난 글에서 불러온 줄, 자동 완성이나 끌어다 놓은 이름은 세지 않습니다) — 주인이 '고쳐라 {base}'처럼 문서 이름을 처음부터 다시 쳐서 말하거나, `cys repair owner-token ask --path {doc_rel}` 뒤 주인이 직접 허락해야 합니다"))
 }
 
 // ───────────────────────────── the token (O-C10-2 · F10 · F11) ─────────────────────────────
@@ -412,10 +430,23 @@ pub fn token_sha256(token: &str) -> String {
     format!("{:x}", Sha256::digest(token.as_bytes()))
 }
 
+/// What an owner token is good for (ruling G2). The daemon writes it from the owner's words; one of the one kind is worth nothing for
+/// the other.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenPurpose {
+    #[default]
+    Repair,
+    Approve,
+}
+
 /// `repairs/owner-tokens/<token_sha256>.json` (N-5 / F11) — written only by the issuing lane's daemon,
 /// never an `R-*` record (F10).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OwnerToken {
+    /// what his words were for; a token from before 0.15.6 has no such line and is for a repair
+    #[serde(default)]
+    pub purpose: TokenPurpose,
     pub schema: u32,
     pub token_sha256: String,
     pub lane_key: LaneKey,
@@ -427,6 +458,11 @@ pub struct OwnerToken {
     pub issued_at: f64,
     pub expires_at: f64,
     pub used_by_repair: Option<RepairId>,
+    /// an approval: the digest of the text that stood in the file at his Enter, and when it was used
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_at: Option<f64>,
 }
 
 /// `<root>/owner-tokens/<sha>.json` (= `paths::owner_token_path` under that root).
@@ -496,6 +532,24 @@ pub fn token_covers(t: &OwnerToken, rel: &str) -> bool {
     t.paths.iter().any(|p| same_rel(p, rel))
 }
 
+/// The checks of a token at `cys rules approve`: his word for an approval, given in this lane, not used and not older than a day.
+pub fn check_token_for_approval(t: &OwnerToken, lane: &LaneKey, now: f64) -> Result<(), String> {
+    let what = t.paths.join(", ");
+    if t.purpose != TokenPurpose::Approve {
+        return Err(format!("이 주인 지시 표는 {what} 을 고치라는 표입니다 — 승인에는 쓸 수 없습니다. 주인이 '{what} 승인'이라고 말한 뒤 새 표를 받으세요"));
+    }
+    if t.lane_key != *lane {
+        return Err(format!("이 주인 지시 표는 부서 {} 에서 발급됐습니다 — 그 부서에서만 쓸 수 있습니다", t.lane_key.0));
+    }
+    if t.used_at.is_some() {
+        return Err(format!("이 주인 지시 표는 이미 승인에 썼습니다 — 주인이 다시 '{what} 승인'이라고 말해야 합니다"));
+    }
+    if now >= t.expires_at {
+        return Err(format!("주인 지시 표의 유효 기간(24시간)이 지났습니다 — 주인이 다시 '{what} 승인'이라고 말해야 합니다"));
+    }
+    Ok(())
+}
+
 /// The checks of a token at `begin` (C10 10.6): this lane (tokens are usable only by worker seats of
 /// the issuing lane — F11), not expired, covering every target; single repair — once bound, only
 /// that repair may use it (`bound_to` = the repair the begin will pick up, if any).
@@ -506,6 +560,9 @@ pub fn check_token_for_begin(
     now: f64,
     bound_to: Option<&RepairId>,
 ) -> Result<(), String> {
+    if t.purpose != TokenPurpose::Repair {
+        return Err("이 주인 지시 표는 규칙 글을 승인하는 표입니다 — 수리에는 쓸 수 없습니다. 주인이 '고쳐라 <문서>'라고 말한 뒤 새 표를 받으세요".into());
+    }
     if t.lane_key != *lane {
         return Err(format!(
             "이 주인 지시 표는 부서 {} 에서 발급됐습니다 — 그 부서의 워커만 쓸 수 있습니다",
@@ -563,7 +620,7 @@ pub fn cso_marker_refusal_ko(rel: &str) -> String {
 mod tests {
     use super::*;
 
-    fn q<'a>(asked_at: f64, path: Option<&'a str>, first: Option<(&'a str, &'a str, f64)>, machine: bool) -> QuestionView<'a> {
+    fn q<'a>(asked_at: f64, path: Option<&'a str>, first: Option<(&'a str, bool, f64)>, machine: bool) -> QuestionView<'a> {
         QuestionView {
             asked_at,
             path,
@@ -631,60 +688,6 @@ mod tests {
         }
     }
 
-    /// RULINGS CJ1: what arms the typing mark — the ruling's pins, then the edges.
-    #[test]
-    fn typing_mark_rule() {
-        let esc = "\u{1b}";
-        let no: Vec<String> = vec![
-            format!("{esc}[I"),                                   // focus in
-            format!("{esc}[O"),                                   // focus out
-            format!("{esc}[<0;10;5M"),                            // SGR mouse press
-            format!("{esc}[<0;10;5m"),                            // SGR mouse release
-            format!("{esc}[M !!"),                                // X10 mouse: ESC[M + three bytes
-            format!("{esc}[M#5("),                                // X10 mouse, printable payload
-            format!("{esc}[12;40R"),                              // cursor-position answer
-            format!("{esc}[?1;2c"),                               // DA1 answer
-            format!("{esc}[>0;276;0c"),                           // DA2 answer
-            format!("{esc}[0n"),                                  // status answer
-            format!("{esc}]11;rgb:0000/0000/0000\u{7}"),          // OSC 11 answer ended by BEL
-            format!("{esc}]11;rgb:ffff/ffff/ffff{esc}\\"),        // OSC 11 answer ended by ST
-            format!("{esc}P1$r0m{esc}\\"),                        // DCS answer (DECRQSS)
-            format!("{esc}b"),                                    // ESC + a letter (Alt+b)
-            format!("{esc}[A"),                                   // an arrow key
-            format!("{esc}OA"),                                   // an arrow key, application mode
-            esc.to_string(),                                      // a lone ESC
-            "\u{7f}".to_string(),                                 // a lone backspace (DEL)
-            "\u{8}".to_string(),                                  // a lone backspace (BS)
-            "\r".to_string(),                                     // a lone CR
-            String::new(),                                        // empty
-            "   ".to_string(),                                    // spaces only
-            "\u{3000}\t\r\n".to_string(),                         // whitespace only
-            "\u{3}".to_string(),                                  // Ctrl-C
-            "\u{9b}A".to_string(),                                // a C1 CSI + a letter
-            format!("예{esc}[A"),                                 // text with an ESC in it
-            "예\u{0}".to_string(),                                 // text with a NUL
-            "예\u{85}".to_string(),                                // text with a C1 (NEL)
-            format!("{BRACKETED_PASTE_START}{BRACKETED_PASTE_END}"), // an empty paste
-            format!("{BRACKETED_PASTE_START}예{esc}[31m빨강{BRACKETED_PASTE_END}"), // a paste holding ESC
-        ];
-        for t in &no {
-            assert!(!arms_typing_mark(t), "no mark: {t:?}");
-        }
-        let yes: Vec<String> = vec![
-            "예".to_string(),
-            "예\r".to_string(),
-            "자비스가 찾은 오류를 고쳐도 좋다".to_string(),
-            "Please fix the bug in the parser.".to_string(),
-            format!("{BRACKETED_PASTE_START}붙여 넣은 글\n둘째 줄\t끝{BRACKETED_PASTE_END}"),
-            "예\t켜줘\r\n".to_string(),
-            "a".to_string(),
-            "😀".to_string(),
-        ];
-        for t in &yes {
-            assert!(arms_typing_mark(t), "mark: {t:?}");
-        }
-    }
-
     /// CJ5: the question shows the limit.
     #[test]
     fn grant_question_shows_the_limit() {
@@ -730,22 +733,22 @@ mod tests {
         assert_eq!(judge_grant_on(None, 10.0).unwrap_err(), ASK_FIRST_KO);
         let p = view("human", 5.0, None, &none);
         assert_eq!(judge_grant_on(Some(&p), 10.0).unwrap_err(), ASK_FIRST_KO, "no question registered");
-        let p = view("human", 5.0, Some(q(1.0, Some("soul.md"), Some(("d", "예", 2.0)), false)), &none);
+        let p = view("human", 5.0, Some(q(1.0, Some("soul.md"), Some(("d", true, 2.0)), false)), &none);
         assert!(judge_grant_on(Some(&p), 10.0).unwrap_err().contains("규칙 문서 표 질문"), "U4(b)");
-        let p = view("human", 5.0, Some(q(1.0, None, Some(("d", "예", 2.0)), false)), &none);
+        let p = view("human", 5.0, Some(q(1.0, None, Some(("d", true, 2.0)), false)), &none);
         assert!(judge_grant_on(Some(&p), 1.0 + 1_801.0).unwrap_err().contains("만료"), "31 minutes");
-        let p = view("human", 5.0, Some(q(1.0, None, Some(("d", "예", 2.0)), true)), &none);
+        let p = view("human", 5.0, Some(q(1.0, None, Some(("d", true, 2.0)), true)), &none);
         assert!(judge_grant_on(Some(&p), 10.0).unwrap_err().contains("기계"), "machine between");
         let p = view("machine", 5.0, Some(q(1.0, None, None, true)), &none);
         assert!(judge_grant_on(Some(&p), 10.0).unwrap_err().contains("기계"), "a machine 예 only");
         let p = view("human", 5.0, Some(q(1.0, None, None, false)), &none);
         assert!(judge_grant_on(Some(&p), 10.0).unwrap_err().contains("아직 없습니다"));
-        let p = view("human", 5.0, Some(q(1.0, None, Some(("d", "오늘 날씨 어때", 2.0)), false)), &none);
+        let p = view("human", 5.0, Some(q(1.0, None, Some(("d", false, 2.0)), false)), &none);
         assert!(judge_grant_on(Some(&p), 10.0).unwrap_err().contains("허락"), "unrelated line");
-        let p = view("human", 5.0, Some(q(1.0, None, Some(("dg2", "네", 2.0)), false)), &none);
+        let p = view("human", 5.0, Some(q(1.0, None, Some(("dg2", true, 2.0)), false)), &none);
         assert_eq!(
             judge_grant_on(Some(&p), 10.0).unwrap(),
-            Answer { digest: "dg2".into(), excerpt: "네".into(), at: 2.0 }
+            Answer { digest: "dg2".into(), excerpt: ANSWERED_YES.into(), at: 2.0 }
         );
     }
 
@@ -762,7 +765,7 @@ mod tests {
             let p = view(o, 50.0, None, &none);
             assert!(judge_grant_off(Some(&p), Some(40.0)).is_err(), "{o}");
         }
-        let p = view("machine", 50.0, Some(q(41.0, None, Some(("d", "아무 말", 45.0)), false)), &none);
+        let p = view("machine", 50.0, Some(q(41.0, None, Some(("d", false, 45.0)), false)), &none);
         assert!(judge_grant_off(Some(&p), Some(40.0)).is_ok(), "the question's owner-typed answer");
         // CH4: the owner's "끄라" at 45, then a machine prompt at 50 — still accepted
         let mut p = view("machine", 50.0, None, &none);
@@ -798,20 +801,20 @@ mod tests {
         assert!(judge_owner_token(Some(&p), "soul.md", 10.0).unwrap_err().contains("이름으로 부르지"));
         assert!(judge_owner_token(None, "soul.md", 10.0).is_err());
         // (b)
-        let p = view("human", 5.0, Some(q(1.0, Some("soul.md"), Some(("d", "네", 2.0)), false)), &none);
+        let p = view("human", 5.0, Some(q(1.0, Some("soul.md"), Some(("d", true, 2.0)), false)), &none);
         assert_eq!(judge_owner_token(Some(&p), "soul.md", 10.0).unwrap().0, TokenBasis::AnsweredQuestion);
         assert!(judge_owner_token(Some(&p), "directives/MASTER_DIRECTIVE.md", 10.0).unwrap_err().contains("다른 문서"));
-        let p = view("human", 5.0, Some(q(1.0, Some("soul.md"), Some(("d", "네", 2.0)), true)), &none);
+        let p = view("human", 5.0, Some(q(1.0, Some("soul.md"), Some(("d", true, 2.0)), true)), &none);
         assert!(judge_owner_token(Some(&p), "soul.md", 10.0).is_err(), "machine_seen");
-        let p = view("human", 5.0, Some(q(1.0, Some("soul.md"), Some(("d", "글쎄", 2.0)), false)), &none);
+        let p = view("human", 5.0, Some(q(1.0, Some("soul.md"), Some(("d", false, 2.0)), false)), &none);
         assert!(judge_owner_token(Some(&p), "soul.md", 10.0).is_err(), "not affirmative");
-        let p = view("human", 5.0, Some(q(1.0, Some("soul.md"), Some(("d", "네", 2.0)), false)), &none);
+        let p = view("human", 5.0, Some(q(1.0, Some("soul.md"), Some(("d", true, 2.0)), false)), &none);
         assert!(judge_owner_token(Some(&p), "soul.md", 1_900.0).is_err(), "lapsed");
         // the grant question does not issue tokens
-        let p = view("human", 5.0, Some(q(1.0, None, Some(("d", "네", 2.0)), false)), &none);
+        let p = view("human", 5.0, Some(q(1.0, None, Some(("d", true, 2.0)), false)), &none);
         assert!(judge_owner_token(Some(&p), "soul.md", 10.0).is_err());
         // a stale naming does not hide an answered token question for the same document (Q2 (b))
-        let mut p = view("human", 5.0, Some(q(2_000.0, Some("soul.md"), Some(("d", "네", 2_001.0)), false)), &soul);
+        let mut p = view("human", 5.0, Some(q(2_000.0, Some("soul.md"), Some(("d", true, 2_001.0)), false)), &soul);
         p.last_typed = Some(("named-digest", 5.0));
         assert_eq!(judge_owner_token(Some(&p), "soul.md", 2_010.0).unwrap().0, TokenBasis::AnsweredQuestion);
         // … nor a fresh naming an open question about another document
@@ -850,6 +853,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("cys-t4-tok-{}-{}", std::process::id(), line!()));
         let _ = std::fs::remove_dir_all(&root);
         let tok = OwnerToken {
+            purpose: TokenPurpose::Repair,
             schema: 1,
             token_sha256: token_sha256("ot-x"),
             lane_key: LaneKey("base".into()),
@@ -861,6 +865,8 @@ mod tests {
             issued_at: 100.0,
             expires_at: 100.0 + TOKEN_TTL_SECS as f64,
             used_by_repair: None,
+            text_sha256: None,
+            used_at: None,
         };
         create_token_in(&root, &tok).unwrap();
         assert!(create_token_in(&root, &tok).is_err(), "create-new never replaces");
@@ -870,6 +876,8 @@ mod tests {
         let lane = LaneKey("base".into());
         let soul = vec!["soul.md".to_string()];
         assert!(check_token_for_begin(&tok, &lane, &soul, 200.0, None).is_ok());
+        let approval = OwnerToken { purpose: TokenPurpose::Approve, ..tok.clone() };
+        assert!(check_token_for_begin(&approval, &lane, &soul, 200.0, None).unwrap_err().contains("승인"));
         assert!(check_token_for_begin(&tok, &lane, &["SOUL.md".to_string()], 200.0, None).is_ok());
         assert!(check_token_for_begin(&tok, &LaneKey("dept-2".into()), &soul, 200.0, None).unwrap_err().contains("부서"));
         assert!(check_token_for_begin(&tok, &lane, &soul, tok.expires_at, None).unwrap_err().contains("유효 기간"));

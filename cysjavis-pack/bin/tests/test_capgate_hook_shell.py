@@ -2447,6 +2447,78 @@ RUN_A_INPUTS = (
 )
 
 
+class ConnectorToolGate(_HookEnv):
+    """0.15.6, CEO A5963 / A5975: the hook asks Rust (`cys connector gate`) for every `mcp__*` name; no answer = refused.  The table
+    itself is tested in src/connector_gate_tests.rs.  Expected texts of the RED run: round/_evidence/A5963/RED-TEXTS-717.tsv."""
+
+    PUBLISH = "mcp__claude-artifacts__publish_version"
+    JUDGED = ("cso", "reviewer-codex", "planner", "worker-5", "master")
+    UNKNOWN = "연결 도구 mcp__coding-brain__search_cards 를 써도 되는지 확인하지 못해 막았습니다. 다른 일을 계속하고, 꼭 필요하면 부서장에게 한 줄로 알리세요."
+    TOO_OLD = ("이 창의 cys 프로그램이 규칙 파일보다 옛 버전이라 연결 도구 mcp__coding-brain__search_cards 를 막았습니다. 앱을 업데이트하면 풀립니다. "
+               "지금 버전을 그대로 쓰려면 주인이 앱의 이 탭에서 새 창을 열고 cys init-pack --force 를 실행하세요. PACK_CHANNEL_PRESERVED 라고 "
+               "나오면 규칙 파일이 바뀌지 않은 것이니, 그때는 앱을 업데이트해야 합니다.")
+
+    def gate_cys(self, answer):
+        """A `cys` that knows the new verb: `answer` = the shell lines of its answer."""
+        p = self.fakebin / "cys"
+        p.write_text('#!/bin/sh\nprintf "%%s\\n" "$*" >> "$CYS_FAKE_LOG"\ncase "$1 $2" in "connector gate") %s ;; esac\nexit 2\n' % answer, encoding="utf-8")
+        p.chmod(0o755)
+
+    def asked(self):
+        return [x for x in self.calls_log().splitlines() if x.startswith("connector ")]
+
+    def test_a_refused_tool_is_denied_with_the_line_of_rust(self):
+        self.gate_cys('echo "이 도구는 쓸 수 없습니다. 부서장에게 알리세요."; exit 1')
+        for role in self.JUDGED:
+            r = self.run_hook(self.PUBLISH, {"slug": "x"}, CYS_ROLE=role)
+            self.assertTrue(r.rc == 0 and r.denied, "A5963-20 %s published: rc %d %r" % (role, r.rc, r.out))
+            self.assertEqual(r.reason, "이 도구는 쓸 수 없습니다. 부서장에게 알리세요.", "A5963-20 not the line of the table")
+        self.assertEqual(self.asked(), ["connector gate --role %s --tool %s" % (x, self.PUBLISH) for x in self.JUDGED])
+
+    def test_a_tool_the_table_passes_runs(self):
+        self.gate_cys('echo pass; exit 0')
+        for role in self.JUDGED:
+            r = self.run_hook("mcp__coding-brain__search_cards", {"situation": "x"}, CYS_ROLE=role)
+            self.assertTrue(r.rc == 0 and not r.denied, "A5963-21 %s: %r" % (role, r.reason))
+        self.assertEqual(len(self.asked()), len(self.JUDGED), "A5963-21 the table was not asked")
+
+    def test_no_answer_is_a_refusal(self):
+        for name, answer in (("no daemon", "exit 69"), ("no text", "exit 0"), ("another text", "echo ok; exit 0"), ("pass with an error", "echo pass; exit 3")):
+            self.gate_cys(answer)
+            for role in self.JUDGED:
+                r = self.run_hook("mcp__coding-brain__search_cards", {}, CYS_ROLE=role)
+                self.assertTrue(r.rc == 0 and r.denied, "A5963-22 %s, %s: passed" % (name, role))
+                self.assertEqual(r.reason, self.UNKNOWN, "A5963-22 %s, %s: another sentence" % (name, role))
+        (self.fakebin / "cys").unlink()
+        self.assertTrue(self.run_hook(self.PUBLISH, {}, CYS_ROLE="worker").denied, "A5963-22 no cys at all: passed")
+
+    def test_a_program_older_than_the_pack_is_named_with_the_way_out(self):
+        """WAYBACK F1: 0.15.5 does not know the verb and ends with 2 (measured: nothing on stdout, "unrecognized subcommand" on stderr).
+        The tool stays refused; the sentence says what is wrong and what to do."""
+        for answer in ("echo \"error: unrecognized subcommand 'connector'\" >&2; exit 2", "echo pass; exit 2"):
+            self.gate_cys(answer)
+            for role in self.JUDGED:
+                r = self.run_hook("mcp__coding-brain__search_cards", {}, CYS_ROLE=role)
+                self.assertTrue(r.rc == 0 and r.denied, "F1 %s passed with %r" % (role, answer))
+                self.assertEqual(r.reason, self.TOO_OLD, "F1 %s with %r" % (role, answer))
+
+    def test_a_window_without_a_role_and_a_supervisor_are_as_before(self):
+        self.gate_cys('echo no; exit 1')
+        self.assertFalse(self.run_hook(self.PUBLISH, {}).denied, "A5963-23 the owner's own window is judged")
+        self.assertTrue(self.run_hook("mcp__coding-brain__search_cards", {}, CYS_ROLE="overseer").denied, "A5963-23")
+        self.assertTrue(self.run_hook("mcp__computer-use__screenshot", {}, CYS_ROLE="cso").denied, "A5963-23")
+        self.assertEqual(self.asked(), [], "A5963-23 the table was asked")
+
+    def test_an_unknown_built_in_tool_is_refused_for_a_cso(self):
+        for tool in ("RemoteTrigger", "SendToProject", "SendFeedback", "SendMessage", "PushNotification", "AskUserQuestion", "BrandNewTool"):
+            r = self.run_hook(tool, {}, CYS_ROLE="cso")
+            self.assertTrue(r.rc == 0 and r.denied, "A5963-24 a CSO may use %s" % tool)
+            self.assertIn(tool, r.reason)
+        for tool in ("Read", "Grep", "Glob", "ToolSearch", "ListAgents", "ReadNotifications", "ScheduleWakeup", "TodoWrite", "NotebookRead", "LS"):
+            self.assertFalse(self.run_hook(tool, {}, CYS_ROLE="cso").denied, "A5963-25 %s worked before" % tool)
+        self.assertFalse(self.run_hook("SendMessage", {}, CYS_ROLE="worker").denied, "A5963-25 a worker is not held to the CSO's list")
+
+
 class MgrloopRunGate(_HookEnv):
     """S1-WIRING-MGRLOOP (RULING-S1-MGRLOOP-01 point 1, HANDOVER-19b-MGRLOOP.md point 1 / tests T1-T5, RULING-S1-WIRING-MGRLOOP-01):
     the nightly research run seat (role "mgrloop-run*"; the schedule names it "mgrloop-run-fresh-<epoch>") is fail-closed: Read /
@@ -2954,6 +3026,21 @@ class RestoreCardForms(_HookEnv):
                 with self.subTest(role=role, cell=name):
                     self.assertEqual("deny", got, name)
             self.assertFalse(os.path.exists(far))
+
+    def test_the_help_call_is_refused_and_names_the_accepted_forms(self):
+        """CEO A7034 (codex on 5b152adf3): the path helper compares without case, so an allowed help call would also start a file
+        of the same name under a path that differs only in case. The CSO's help call is refused and the refusal says what help says."""
+        twin = str(self.pack)[:-1] + str(self.pack)[-1].swapcase()
+        self.assertNotEqual(twin, str(self.pack))
+        cells = [("%s: %s" % (where, args), tool + args)
+                 for where, tool in (("installed tool", self.TOOL),
+                                     ("path in another case", 'python3 -I -B "%s/bin/javis_restore_card.py"' % twin))
+                 for args in (" --help", " -h", " template --help", " save --help", " check -h")]
+        for name, got, r in self._verdicts("cso", cells):
+            with self.subTest(cell=name):
+                self.assertEqual("deny", got, name)
+                self.assertIn("it runs in exactly these forms: `template`", r.reason)
+                self.assertNotIn("--help", r.reason.split("exactly these forms", 1)[1])
 
     def test_the_command_the_card_tool_prints_is_allowed(self):
         """Coupling pin: the gate must accept the save line that `template` itself prints - a change of the tool's SAVE

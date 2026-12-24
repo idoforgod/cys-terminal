@@ -2160,6 +2160,9 @@ def postverify_decide(pre, row, nonce_hits, save_mtimes, start_ts):
     선결 조건 = **측정 유효성**: source=="statusline" AND updated_at > 개시시각.
       그게 아니면 세션 교체 여부 자체를 말할 수 없다 → indeterminate. (성공으로도 실패로도
       세지 않는다. 자식 exit code 를 성공 신호로 쓰던 종전 오류의 정확한 처방이다.)
+    usage.session_file 은 source=="statusline" 일 때만 **세션 식별**로 읽는다. rollout(codex)·transcript 등은
+      clear 뒤에도 옛 thread 를 가리킬 수 있어(신규 thread 는 나중에 열린다) 그 경로를 신규 세션으로 기록하거나 nonce 를 세는 근거로
+      쓰지 않는다 — 판정 불능(indeterminate)이고, 읽은 경로는 detail.new_session_file_untrusted 로만 남긴다.
     실효 확인(cleared_verified) = ⓐ 신규 session_file + ctx_tokens **상대 급락**
       (절대 하한 금지 — 복원 재주입 baseline 이 노드마다 다르다)
       AND ⓑ **신규** 세션 jsonl 에 nonce 도착 AND ⓓ 복구 읽기 파일 **전건** 재기록.
@@ -2173,12 +2176,15 @@ def postverify_decide(pre, row, nonce_hits, save_mtimes, start_ts):
     res = {"measurement_valid": False, "a_effective": False, "b_nonce": False,
            "d_recovery": False, "queue_depth": (row or {}).get("queue_depth"),
            "stale_recovery": [], "detail": {}}
-    new_sf, new_upd = u.get("session_file"), u.get("updated_at")
+    raw_sf, new_upd = u.get("session_file"), u.get("updated_at")
+    new_sf = raw_sf if u.get("source") == "statusline" else None       # 출처가 statusline 일 때만 세션 식별
     new_tok = u.get("ctx_tokens")
     old_sf, old_tok = (pre or {}).get("session_file"), (pre or {}).get("ctx_tokens")
     res["detail"] = {"old_session_file": old_sf, "new_session_file": new_sf,
                      "old_ctx_tokens": old_tok, "new_ctx_tokens": new_tok,
                      "usage_source": u.get("source"), "usage_updated_at": new_upd}
+    if raw_sf and new_sf is None:
+        res["detail"]["new_session_file_untrusted"] = raw_sf
     res["measurement_valid"] = bool(
         u.get("source") == "statusline" and isinstance(new_upd, (int, float))
         and new_upd > start_ts)
@@ -2199,7 +2205,11 @@ def postverify_decide(pre, row, nonce_hits, save_mtimes, start_ts):
 
     if not res["measurement_valid"]:
         res["verdict"] = "indeterminate"
-        res["reason"] = "측정 무효(source=%s, updated_at 이 개시 이후 아님) — 판정 불능" % u.get("source")
+        if u.get("source") != "statusline":
+            res["reason"] = ("측정 무효(source=%s: session_file 은 statusline 출처만 세션 식별로 쓴다 — 이 출처는 clear 뒤에도 옛 thread 를 "
+                             "가리킬 수 있어 교체 여부를 말할 수 없다) — 판정 불능" % u.get("source"))
+        else:
+            res["reason"] = "측정 무효(source=%s, updated_at 이 개시 이후 아님) — 판정 불능" % u.get("source")
     elif res["a_effective"] and res["b_nonce"] and res["d_recovery"]:
         res["verdict"] = SUCCESS_PHASE
         res["reason"] = "실효 확인(ⓐⓑⓓ 전건)"
@@ -2249,7 +2259,8 @@ def post_verify(role, cycle_id, lease, takeover=False):
     files = (lease or {}).get("save_files") or []   # [R2-A] 단일 출처 — 재파생 금지
     status = fetch_status()
     row = surface_row(status, role)
-    new_sf = ((row or {}).get("usage") or {}).get("session_file")
+    _u = (row or {}).get("usage") or {}
+    new_sf = _u.get("session_file") if _u.get("source") == "statusline" else None       # 출처 필터
     old_sf = pre.get("session_file")
     # [R2-B] nonce 는 **신규 세션 파일에서만** 센다. 세션이 그대로면 그 파일에 찍힌 문양은
     #   stage5 도착 증거가 아니라 구 세션의 로그 열람 흔적(argv·도구 출력)일 뿐이다
@@ -2263,6 +2274,9 @@ def post_verify(role, cycle_id, lease, takeover=False):
     v["nonce_hits"] = hits
     v["nonce_hits_raw"] = hits_raw            # 오염 관측용(판정 미투입)
     v["nonce_counted_from"] = new_sf if session_changed else None
+    v["session_file_source"] = _u.get("source")
+    if _u.get("session_file") and new_sf is None:
+        v["session_file_untrusted"] = _u.get("session_file")          # 읽은 경로는 보고용으로만 — 세션 식별·nonce 근거 아님
     if not files:
         v["save_files_missing"] = True
     v["save_mtimes"] = {os.path.basename(f): mtimes[f] for f in mtimes}
@@ -3455,6 +3469,39 @@ def cmd_self_test(args):
     src_pv = _insp.getsource(post_verify)
     t.check("post_verify 도 신규 세션에서만 카운트(원시값은 관측용 보존)",
             "session_changed" in src_pv and "nonce_hits_raw" in src_pv)
+    # 8-a3) session_file 은 source==statusline 일 때만 세션 식별이다
+    print("[8-a3] session_file 출처 필터 (codex·rollout 좌석)")
+    for lab, sf in (("옛 thread 를 그대로 가리킴", "/a/old.jsonl"), ("새 thread 를 가리킴", "/a/new.jsonl")):
+        r = postverify_decide(pre, prow(sf, 20000, 1200.0, src="rollout"), 3, {"/f/a": 1100.0}, st0)
+        t.check("source=rollout, session_file %s → 세션 식별로 쓰지 않는다" % lab,
+                r["detail"]["new_session_file"] is None and r["detail"].get("new_session_file_untrusted") == sf
+                and r["session_changed"] is False and r["b_nonce"] is False, str(r))
+        t.check("  판정은 indeterminate · 사유가 source 와 session_file 을 말한다",
+                r["verdict"] == "indeterminate" and "source=rollout" in r["reason"] and "session_file" in r["reason"], r.get("reason", ""))
+    r = postverify_decide(pre, prow("/a/new.jsonl", 20000, 1200.0), 3, {"/f/a": 1100.0}, st0)
+    t.check("statusline(claude) 좌석은 종전과 같다: 신규 세션 → cleared_verified · 불신 경로 없음",
+            r["verdict"] == SUCCESS_PHASE and r["detail"]["new_session_file"] == "/a/new.jsonl"
+            and "new_session_file_untrusted" not in r["detail"], str(r))
+    from unittest.mock import patch as _patch
+    nonce_f = os.path.join(tmpd, "rollout_new_thread.jsonl")
+    open(nonce_f, "w", encoding="utf-8").write("[RESUME] (nonce=%s)\n" % nonce_for(4242))
+    pvl = {"fired_at": 1000.0, "pre": {"session_file": "/a/old.jsonl", "ctx_tokens": 700000}, "save_files": [], "surface": "surface:9"}
+    for lab, sf, src_ in (("codex rollout, 옛 thread", "/a/old.jsonl", "rollout"), ("codex rollout, 새 thread(문양 있음)", nonce_f, "rollout"),
+                          ("claude statusline, 새 세션(문양 있음)", nonce_f, "statusline")):
+        seen = {}
+        deps = {"fetch_status": (lambda sf=sf, src_=src_: {"surfaces": [{"role": "rr", "surface_ref": "surface:9", "queue_depth": 0,
+                                                                          "usage": {"source": src_, "session_file": sf, "ctx_tokens": 20000, "updated_at": 1200.0}}]}),
+                "_finalize": (lambda cid, role, surface, verdict, detail: seen.update(verdict=verdict)),
+                "ledger_append": (lambda *a, **k: None), "escalate": (lambda *a, **k: None)}
+        with _patch.dict(globals(), deps):
+            v = post_verify("rr", 4242, pvl)
+        if src_ == "rollout":
+            t.check("post_verify %s: 문양을 세지 않고 경로를 세션으로 기록하지 않는다 · 판정 불능" % lab,
+                    v["nonce_hits"] == 0 and v["nonce_counted_from"] is None and v.get("session_file_source") == "rollout"
+                    and v.get("session_file_untrusted") == sf and v["verdict"] == "indeterminate" and seen.get("verdict") == "indeterminate", str(v))
+        else:
+            t.check("post_verify %s: 종전과 같다(문양 1 · 신규 세션 기록 · 불신 경로 없음)" % lab,
+                    v["nonce_hits"] == 1 and v["nonce_counted_from"] == sf and "session_file_untrusted" not in v, str(v))
     # 정확 문양 계약(구 cycle-<id> 부분일치 오염 차단)
     nf = os.path.join(tmpd, "sess_nonce.jsonl")
     open(nf, "w", encoding="utf-8").write(

@@ -13,7 +13,6 @@ const js = new Bun.Transpiler({ loader: "ts" }).transformSync(main.slice(begin, 
 type Call = { cmd: string; args?: Record<string, unknown> };
 type Api = {
   checkVersionSkew(): Promise<void>;
-  manualRotateSkewed(v: string, main: boolean, depts: { name: string; socket: string }[]): Promise<void>;
   manualRestartAllDaemons(): Promise<void>;
   restartAllDaemons(skip: boolean): Promise<unknown>;
   rotateMainDaemon(force: boolean): Promise<string>;
@@ -61,7 +60,7 @@ function rig(options: { mainSkew?: boolean; fail?: (call: Call) => unknown; dela
     drainVerifyFallbackToast: () => ({ title: "fallback", body: "fallback" }),
     drainVerifyUnresponsiveLines: () => [],
   };
-  const api = new Function("scope", `with (scope) { ${js}\nreturn {checkVersionSkew, manualRotateSkewed, manualRestartAllDaemons, restartAllDaemons, rotateMainDaemon, rotateDeptDaemon}; }`)(scope) as Api;
+  const api = new Function("scope", `with (scope) { ${js}\nreturn {checkVersionSkew, manualRestartAllDaemons, restartAllDaemons, rotateMainDaemon, rotateDeptDaemon}; }`)(scope) as Api;
   const rotations = () => calls.filter((c) => c.cmd === "rotate_daemon" || c.cmd === "rotate_dept_daemon");
   return { api, calls, notices, confirmations, badges, scope, rotations,
     setVersion: (v: string) => { version = v; }, setConfirm: (v: boolean) => { confirm = v; },
@@ -134,57 +133,12 @@ describe("WP12 rotation refusal latch", () => {
     expect(r.notices.length).toBe(2);
   });
 
-  it("main-only manual rotation does not preflight or latch on the department pair", async () => {
-    const r = rig({ fail: (c) => c.cmd === "probe_rotation_binaries" && c.args?.includeDepartments === true ? shellRefusal : undefined });
-    await r.api.manualRotateSkewed("0.14.53", true, []);
-    const probe = r.calls.find((c) => c.cmd === "probe_rotation_binaries");
-    expect(probe?.args).toEqual({ includeMain: true, includeDepartments: false });
-    expect(r.rotations().map((c) => c.cmd)).toEqual(["rotate_daemon"]);
-    expect(r.scope.rotatingDaemon).toBe(false);
-  });
-
-  it("department-only manual rotation does not preflight unrelated native siblings", async () => {
-    const r = rig({ fail: (c) => c.cmd === "probe_rotation_binaries" && c.args?.includeMain === true ? shellRefusal : undefined });
-    await r.api.manualRotateSkewed("0.14.53", false, [{ name: "first", socket: "s1" }]);
-    const probe = r.calls.find((c) => c.cmd === "probe_rotation_binaries");
-    expect(probe?.args).toEqual({ includeMain: false, includeDepartments: true });
-    expect(r.rotations().map((c) => c.args?.name)).toEqual(["first"]);
-    expect(r.scope.rotatingDaemon).toBe(false);
-  });
-
-  // P4 C-08 blocker 1 — AMENDED. The original cell asserted the first probe arguments were
-  // `{ includeMain: true, includeDepartments: true }`, i.e. it pinned the WIDENING of an empty
-  // retry, and that widening is blocker 1's mechanism: a PC with zero departments probed an
-  // unrelated shell-selected pair and latched a healthy main. The cell's stated intent — an
-  // empty retry must not clear a latch without any probe — is preserved and made stricter:
-  // ZERO probe calls, no confirmation modal, and the pre-existing latch still holding after.
-  it("empty-target retry neither probes nor clears a pre-existing latch", async () => {
-    const r = rig({ fail: (c) => c.cmd === "rotate_daemon" ? shellRefusal : undefined });
-    await r.api.checkVersionSkew(); // a main refusal latches both routes (asymmetric, by design)
-    const probesBefore = r.calls.filter((c) => c.cmd === "probe_rotation_binaries").length;
-    const rotationsBefore = r.rotations().length;
-    await r.api.manualRotateSkewed("0.14.53", false, []);
-    expect(r.calls.filter((c) => c.cmd === "probe_rotation_binaries").length).toBe(probesBefore);
-    expect(r.confirmations.length).toBe(0);
-    await r.api.checkVersionSkew();
-    expect(r.rotations().length).toBe(rotationsBefore); // the latch survived the empty retry
-    expect(r.scope.rotatingDaemon).toBe(false);
-  });
-
   it("manual restart refusal happens before confirmation, drain and restart; controls stay usable", async () => {
     const r = rig({ fail: (c) => c.cmd === "probe_rotation_binaries" ? shellRefusal : undefined });
     await r.api.manualRestartAllDaemons();
     expect(r.calls.some((c) => c.cmd === "probe_rotation_binaries")).toBe(true);
     expect(r.confirmations.length).toBe(0);
     expect(r.calls.some((c) => c.cmd === "drain_verify")).toBe(false);
-    expect(r.rotations().length).toBe(0);
-    expect(r.scope.rotatingDaemon).toBe(false);
-  });
-
-  it("manual skew refusal happens before confirmation and rotation", async () => {
-    const r = rig({ fail: (c) => c.cmd === "probe_rotation_binaries" ? shellRefusal : undefined });
-    await r.api.manualRotateSkewed("0.14.53", true, [{ name: "first", socket: "s1" }]);
-    expect(r.confirmations.length).toBe(0);
     expect(r.rotations().length).toBe(0);
     expect(r.scope.rotatingDaemon).toBe(false);
   });
@@ -264,38 +218,9 @@ describe("WP12 rotation refusal latch", () => {
     const cancelled = rig();
     cancelled.setConfirm(false);
     await cancelled.api.manualRestartAllDaemons();
-    await cancelled.api.manualRotateSkewed("0.14.53", true, []);
     expect(cancelled.rotations().length).toBe(0);
     expect(cancelled.calls.some((c) => c.cmd === "drain_verify")).toBe(false);
     expect(cancelled.scope.rotatingDaemon).toBe(false);
-  });
-
-  // ★(r1 m4 · codex-3) The departments-only transition. MB5 - `if (mainSkew &&
-  // rotationIsBlocked(appVer, "main")) heldMain = true;` - was reported as a REDUNDANT guard on
-  // the reasoning that a main refusal latches depts too, so rotationAllBlocked() returns first.
-  // That reasoning misses this transition: a successful departments-only retry deletes ONLY the
-  // depts key, so main stays latched while rotationAllBlocked() is false - and the next tick
-  // reaches the guard. Without it heldMain is false, heldDepts is empty, and clearSkewBadge()
-  // wipes the one badge the user can click to retry main. MB5 is a FORMER TEST GAP, not a
-  // redundant guard; this cell is the specimen that was missing.
-  it("a departments-only retry clears only that latch, and the next tick keeps the main retry badge", async () => {
-    const r = rig({ mainSkew: true, fail: (c) => c.cmd === "rotate_daemon" ? shellRefusal : undefined });
-    // 1. the main arm refuses: BOTH routes latch (a failing native pair is evidence about this build)
-    await r.api.checkVersionSkew();
-    expect(r.rotations().map((c) => c.cmd)).toEqual(["rotate_daemon"]);
-    expect(r.badges.at(-1)?.textContent).toContain("확인 실패");
-    // 2. the badge's departments-only retry: the probe passes, so ONLY the depts key is deleted
-    await r.api.manualRotateSkewed("0.14.53", false, [{ name: "first", socket: "s1" }]);
-    expect(r.calls.filter((c) => c.cmd === "probe_rotation_binaries")
-            .some((c) => c.args?.includeDepartments === true && c.args?.includeMain === false)).toBe(true);
-    // 3. those departments are now on the new version; main is still skewed AND still latched
-    r.setDeptSkew(false);
-    await r.api.checkVersionSkew();
-    // the tick must NOT have been short-circuited by rotationAllBlocked() - main alone is blocked
-    expect(r.rotations().map((c) => c.cmd)).toEqual(["rotate_daemon", "rotate_dept_daemon"]);
-    const badge = r.badges.at(-1);
-    expect(badge?.isConnected).toBe(true);
-    expect(badge?.textContent).toBe("새 실행 파일 확인 실패 · 앱 v0.14.53 — 클릭하여 다시 확인");
   });
 
   it("Error-wrapped refusal uses its message, but mention-only errors do not latch", async () => {

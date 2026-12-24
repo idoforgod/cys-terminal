@@ -40,7 +40,6 @@ exit: 0=정상 / 1=오류 / 2=게이트 미통과(정상 skip) / 4=kill-switch /
 """
 import argparse
 import hashlib
-import io
 import json
 import os
 import re
@@ -876,40 +875,24 @@ FEED_READ_CAP = 64 * 1024 * 1024
 
 
 def read_feed_records(path=None):
-    """feed.jsonl → {request_id: 마지막 레코드}. 데몬은 push·resolve 마다 append 한다(last-wins)."""
+    """Return complete feed rows and explicit snapshot health for the verifier."""
     path = path or feed_jsonl_path()
-    out = {}
-    try:
-        # SAFEIO: a regular file only, at most FEED_READ_CAP bytes (a refusal is an OSError -> {}, as before); the text
-        #   wrapper decodes and splits lines exactly as open(path, "r", encoding="utf-8") did.
-        #   Under the lane state dir (state_socket_dir(), where the daemon writes it): a linked folder is refused.
-        raw = javis_safe_io.read_regular(path, FEED_READ_CAP, owned_dir=_safeio_owned_root(path, state_socket_dir()))
-        with io.TextIOWrapper(io.BytesIO(raw), encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    r = json.loads(line)
-                except ValueError:
-                    continue
-                rid = r.get("request_id") if isinstance(r, dict) else None
-                if rid:
-                    out[rid] = r
-    except OSError:
-        return {}
-    return out
+    return javis_safe_io.read_feed_snapshot(
+        path, FEED_READ_CAP, accept_complete_eof=True,
+        owned_dir=_safeio_owned_root(path, state_socket_dir()) or os.path.dirname(os.path.abspath(path)),
+    )
 
 
 def lookup_request(request_id, retries=FEED_LOOKUP_RETRY, sleep=0.5):
-    """feed.jsonl 반영 지연(push→append)을 흡수하며 레코드 회수."""
+    """Retry publication and return a record only from an undamaged snapshot."""
     for i in range(max(1, retries)):
-        rec = read_feed_records().get(request_id)
-        if rec is not None:
-            return rec
+        records = read_feed_records()
+        problem = records.problem_for_request(request_id)
+        if not problem and request_id in records:
+            return records[request_id], ""
         if i + 1 < retries:
             time.sleep(sleep)
-    return None
+    return None, problem
 
 
 # ── 회신·자기검증 ─────────────────────────────────────────────────────
@@ -947,15 +930,21 @@ def self_verify_resolved(request_id, decision, runner=run, retries=SELF_VERIFY_R
 def adjudicate_request(request_id, apply_reply, runner=run, wait_idle=True):
     """1건 심사 전 과정. 반환 dict(원장 기록·표준출력용)."""
     started = time.time()
-    rec = lookup_request(request_id)
+    rec, feed_problem = lookup_request(request_id)
     if rec is None:
         res = {"request_id": request_id, "verdict": V_DENY_AMBIGUOUS,
                "reason": "feed 레코드 회수 불가(%s)" % feed_jsonl_path(), "files": []}
-        _finish(res, apply_reply, runner, escalate_it=True)
+        if feed_problem:
+            res["feed_problem"] = feed_problem
+            res["reason"] = feed_problem
+        _finish(res, apply_reply, runner, escalate_it=not feed_problem)
         return res
     if rec.get("kind") != FEED_KIND:
         return {"request_id": request_id, "verdict": "skip",
                 "reason": "kind=%s (대상 아님)" % rec.get("kind")}
+    if rec["status"] != "pending":
+        return {"request_id": request_id, "verdict": "skip", "decision": None,
+                "replied": False, "reason": "feed request is already resolved"}
 
     role = role_from_title(rec.get("title"))
     entries, unparsed = parse_body(rec.get("body"))
@@ -1034,7 +1023,11 @@ def _allow_recheck(surface_id, runner=run, wait_idle=True):
 def _finish(res, apply_reply, runner, escalate_it=False):
     decision = "allow" if res["verdict"] == V_ALLOW else "deny"
     res["decision"] = decision
-    if apply_reply:
+    if res.get("feed_problem"):
+        res["decision"] = None
+        res["replied"] = False
+        res["reply_err"] = res["feed_problem"]
+    elif apply_reply:
         ok, why = send_reply(res["request_id"], decision, res.get("reason", ""), runner=runner)
         res["replied"] = ok
         res["reply_err"] = why
@@ -1120,9 +1113,10 @@ def cmd_watch(args):
             for it in items:
                 if it["kind"] != FEED_KIND or it["request_id"] in handled:
                     continue
-                handled.add(it["request_id"])
                 print("[cycle-verifier] 심사 %s %s" % (it["request_id"], it["title"]), flush=True)
                 res = adjudicate_request(it["request_id"], apply_reply=True)
+                if not res.get("feed_problem"):
+                    handled.add(it["request_id"])
                 print("[cycle-verifier]  → %s (%s)" % (res.get("decision"), res.get("reason")),
                       flush=True)
         _STOP.wait(POLL_SECS)
@@ -1378,11 +1372,12 @@ def cmd_self_test(args):
             and items[0]["title"].startswith("[CYCLE-VERIFY] worker"))
     t.check("decision 파싱", items[1]["decision"] == "allow")
     t.check("(feed empty) 무시", all(i["request_id"] != "(feed empty)" for i in items))
-    fj = os.path.join(tmpd, "feed.jsonl")
+    fj = os.path.join(os.path.realpath(tmpd), "feed.jsonl")
+    native = {"request_id": "r1", "kind": "cycle-verify", "title": "t", "created_at": 1.0}
     with open(fj, "w", encoding="utf-8") as f:
-        f.write(json.dumps({"request_id": "r1", "status": "pending", "body": "A"}) + "\n")
+        f.write(json.dumps(dict(native, status="pending", body="A")) + "\n")
         f.write("깨진 줄\n")
-        f.write(json.dumps({"request_id": "r1", "status": "resolved", "body": "B"}) + "\n")
+        f.write(json.dumps(dict(native, status="resolved", body="B", decision="allow", resolved_at=2.0)) + "\n")
     recs = read_feed_records(fj)
     t.check("feed.jsonl last-wins", recs["r1"]["status"] == "resolved" and recs["r1"]["body"] == "B")
     t.check("손상 줄 무시(부분 회수)", len(recs) == 1)

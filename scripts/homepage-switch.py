@@ -149,16 +149,19 @@ class Stop(Exception):
 
 # ---------------------------------------------------------------------------------------------------------------- primitives
 # The only three calls that change a public name. Kept as module functions so the tests can count and interrupt them.
-def _do_link(src, dst):
-    os.link(src, dst)
+def _do_link(src, dst, **descriptors):
+    os.link(src, dst, **descriptors)
 
 
-def _do_unlink(path):
-    os.unlink(path)
+def _do_unlink(path, **descriptor):
+    os.unlink(path, **descriptor)
 
 
-def _do_rename(src, dst):
-    os.rename(src, dst)
+def _do_rename(src, dst, **descriptors):
+    if descriptors:
+        os.rename(src, dst, **descriptors)
+    else:
+        os.rename(src, dst)
 
 
 def _st_dev(path):
@@ -406,10 +409,15 @@ def verify_stage(stage, ex):
 
 
 def binding(d, ver, pack_sha):
-    """Today's verify-8 pre-check, on the staged copies: latest.json -> /v<ver>/, pack-manifest.digest == pack.tar.gz."""
+    """Today's verify-8 pre-check on the staged copies."""
+    return binding_read(lambda name: _read_text(os.path.join(d, name)), ver, pack_sha)
+
+
+def binding_read(read, ver, pack_sha):
+    """Read the same two inputs through a caller's checked file boundary."""
     bad = []
     try:
-        lat = json.loads(_read_text(os.path.join(d, "latest.json")))
+        lat = json.loads(read("latest.json"))
     except (OSError, ValueError):
         return ["latest.json unreadable"]
     if lat.get("version") != ver:
@@ -421,7 +429,7 @@ def binding(d, ver, pack_sha):
         if ("/v%s/" % ver) not in ((plats[k] or {}).get("url") or ""):
             bad.append("latest.json platforms.%s url is not /v%s/" % (k, ver))
     try:
-        man = json.loads(_read_text(os.path.join(d, "pack-manifest.json")))
+        man = json.loads(read("pack-manifest.json"))
     except (OSError, ValueError):
         return bad + ["pack-manifest.json unreadable"]
     if pack_sha is None or man.get("digest") != pack_sha:
@@ -527,6 +535,28 @@ def _move_error_code(dst, src_ino, prior, linked, dev=None):
     if linked:
         return STOP_UNKNOWN
     return STOP_PARTIAL if prior else STOP_CLEAN
+
+
+def bound_forward_move(source, source_name, destination, destination_name, operation, state, after_link):
+    """One already verified move through held parent descriptors.
+
+    The caller checks the approved names, inodes and hashes before each
+    call and again before completing a half-finished link. The legacy
+    entry points still use their established pathname engine.
+    """
+    if operation == "link_unlink" and state in ("ready", "linked"):
+        if state == "ready":
+            _do_link(source_name, destination_name, src_dir_fd=source,
+                     dst_dir_fd=destination, follow_symlinks=False)
+            os.fsync(destination)
+            after_link()
+        _do_unlink(source_name, dir_fd=source)
+    elif operation == "replace" and state == "ready":
+        _do_rename(source_name, destination_name, src_dir_fd=source, dst_dir_fd=destination)
+    else:
+        raise Stop(STOP_CLEAN, "invalid descriptor-held forward operation")
+    os.fsync(destination)
+    os.fsync(source)
 
 
 def execute(items, docroot, journal, allow_already=False, label="switch", dev=None):

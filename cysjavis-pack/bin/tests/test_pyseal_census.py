@@ -275,6 +275,9 @@ REFERENCING_FILES = (  # 정렬 key=str(코드포인트 순 · LC_ALL=C sort 와
     #   row-text cells run `python3 -I -B` (-B). Not a new bundled-python entry point.
     "cysjavis-pack/bin/tests/ctxstore/test_ctx_lane_auto.py",
     "cysjavis-pack/bin/tests/run_bootstrap_health.py",
+    # INT3 R11 (0.15.6, A4578 S2b 0d548e48d): seal checked - a test harness, not a new python entry point. It sets
+    #   PYTHONDONTWRITEBYTECODE=1 for itself and every child (:138) and starts its python children with -B (:127, :401, :721).
+    "cysjavis-pack/bin/tests/test_a4578_s2b.py",
     # ★2026-09-04 W-A A2 등재 — 훅 런처/본체 분할 검체. **봉인 점검 결과(등재 = 이 선언)**:
     #   python 서브프로세스를 하나도 띄우지 않는다(스폰 대상은 전부 `sh`/`dash`/`bash` 런처다) —
     #   따라서 새 python 진입점도 강제점도 아니다. 니들을 보유하는 이유는 단 하나, 프리루드의
@@ -428,6 +431,9 @@ REFERENCING_FILES = (  # 정렬 key=str(코드포인트 순 · LC_ALL=C sort 와
     "src/repair/rehearsal_tests.rs",
     "src/repair/replay.rs",
     "src/repair/screen.rs",
+    # 2026-12-22 A6172 registration (0.15.6, 54 -> 55 files). Seal inspection result: a Rust test, no product entry point. Its one Python
+    #   child is the start check javis_preflight.py, started by `run_with`, which sets PYTHONDONTWRITEBYTECODE=1 for every child.
+    "tests/linked_department.rs",
 )
 
 
@@ -566,12 +572,14 @@ def check_bin():
 # ═══════════════════════════════════════════════════════════════════════════
 RUST_SPAWN_PIN = {  # Rust 핀 expected 와 동일 값(2026-08-26 실측 · 2026-09-03 파이썬 미러 재실측 일치)
     "src/bin/cys.rs": 1,                  # 테스트(tar escape 재현 · 호스트 python) · 층3 바닥
+    "src/bin/cys/row25_carrier_tests.rs": 1,  # 95af63eb0 fixture: python3 -I -B, env_clear; mirrors src/lib.rs
     "src/bin/cysd/boot_supervisor.rs": 1,  # run_ensure_team · .env 직봉인
     "src/bin/cysd/native_publication_transition_tests.rs": 1,  # Existing Rust mirror: sealed supervisor.
     "src/bin/cysd/main.rs": 2,             # office-bridge(tokio 직봉인) + self-test 게이트
     "src-tauri/src/main.rs": 3,            # orchestra/resource-gate/boot · inject_runtime_path
     # 0.15.3 ROTATE-STALE-ROLE moved one test spawn out of main.rs (Rust pin updated in 090a11ae; this mirror was missed)
     "src-tauri/src/stale_role_tests.rs": 1,  # test rig spawn, sealed by apply_orchestra_boot_env
+    "src/pack_update4_tests.rs": 1,        # UPDATE4 fixture: `-I -B`; mirrors src/lib.rs
 }
 _ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)  # Rust to_ascii_lowercase 동형
 
@@ -666,6 +674,7 @@ BUNDLED_RESOLVER_RE = re.compile(r'(?<![A-Za-z0-9_])bundled_python3\(')
 BUNDLED_RESOLVER_FILES = (  # 2026-09-27 실측 · 정렬 key=str · 추가 = "봉인을 확인했다" 는 선언
     "src/bin/cysd/boot_supervisor.rs",  # run_ensure_team — tokio 빌더 `.env(cys::ENV_PY_NO_BYTECODE, …)` 직봉인
     "src/bin/cysd/main.rs",             # 정의처 + auto-restore(python_command 경유 spawn) · office-bridge(직봉인)
+    "src/bin/cysd/receipts.rs",         # A5838 receipts: child javis_open_orders.py ingest - python_command factory
     "src/bin/cysd/teamtoken.rs",        # ★0.14.42 javis_teamtoken.py 판정 자식 — python_command 팩토리
 )
 SEAL_MEANS = ("python_command(", "ENV_PY_NO_BYTECODE")

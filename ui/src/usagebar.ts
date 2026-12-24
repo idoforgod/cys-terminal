@@ -515,7 +515,7 @@ function sourceErrorText(code: string): { short: string; detail: string } {
     return {
       short: "agy 상태줄 연결 필요",
       detail:
-        "agy(1.2 이후) 언어 서버가 쿼터 조회에 CSRF 토큰을 요구합니다. cys 는 그 토큰을 읽지 않습니다 — " +
+        "agy(1.2 이후) 언어 서버가 쿼터 조회에 CSRF 토큰을 요구합니다. cys 는 그 토큰을 요청하지도, 저장하거나 넘기거나 기록하지도 않습니다 — " +
         "agy 설정의 상태줄(statusLine)을 cys 로 연결하면 값이 들어옵니다(사용 설명서 「사이드바 바닥: 사용량」).",
     };
   // fatal-fix W5: RPC 경로가 구조적으로 없는 플랫폼(Windows — 언어 서버 포트를 찾을 길이 없다) — 값을 얻는 길을 가리킨다.

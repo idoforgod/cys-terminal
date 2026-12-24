@@ -100,6 +100,22 @@ pub fn screen_is_bare_shell_on(text: &str, windows: bool) -> bool {
     !screen_has_tui_render_evidence(text)
 }
 
+/// A5816 gap 4: a start failure is judged only on the new output BEFORE the agent's first screen (its `Claude Code v`
+/// banner, also folded in a narrow pane). After it the words belong to the agent: a resumed conversation reprints old tool
+/// output such as "command not found". No banner yet = the whole new output is judged, as before.
+pub fn launch_failure_before_agent(delta_text: &str) -> bool {
+    screen_shows_launch_failure(without_frame(delta_text).split("ClaudeCodev").next().unwrap_or(""))
+}
+
+/// K2 (CEO A5955): the agent's banner stands in this new output. The boot loop keeps the answer: a resumed conversation pushes the banner out again.
+pub fn agent_banner_shown(delta_text: &str) -> bool {
+    without_frame(delta_text).contains("ClaudeCodev")
+}
+
+fn without_frame(text: &str) -> String {
+    text.chars().filter(|c| !c.is_whitespace() && !matches!(c, '│' | '┃' | '║' | '|')).collect()
+}
+
 pub fn screen_shows_launch_failure(flat: &str) -> bool {
     // Unix: sh/zsh/bash "command not found" / 직접 실행 시 "No such file or directory" / "not found in PATH"
     flat.contains("commandnotfound")

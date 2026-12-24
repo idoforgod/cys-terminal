@@ -1590,6 +1590,75 @@ if __name__=='__main__':
         self.assertTrue(result['complete'],result)
         self.assertGreaterEqual(len(observed),3)
 
+    @unittest.skipUnless(os.name == 'posix', 'POSIX group with an ended, uncollected member')
+    def test_ended_uncollected_member_is_waited_for_not_a_fault(self):
+        # macOS answers EPERM, not ESRCH, for a group whose only member has ended and was not collected yet. Under load
+        # launchd collects late, and run_owned called a finished command a failure. The kernel answers here, no stand-in:
+        # a holder in a group of its own keeps one ended child in the leader's group until the test lets go of it.
+        import errno
+        from unittest.mock import patch
+        sys.path.insert(0,str(BIN));import _owned_process as owned
+        holder=self.root/'holder.py'
+        holder.write_text("""import os,subprocess,sys,time
+group,ready,release=int(sys.argv[1]),sys.argv[2],sys.argv[3]
+os.setpgid(0,0)
+r,w=os.pipe()
+child=os.fork()
+if child==0:
+ os.setpgid(0,group);os._exit(0)
+os.close(w);os.read(r,1)
+# ended and not collected = Z. ps only looks; os.waitid is missing on a Mac before Python 3.13. Too late = no ready file, a red test.
+end=time.monotonic()+20
+while not subprocess.run(['/bin/ps','-o','stat=','-p',str(child)],stdout=subprocess.PIPE,timeout=20).stdout.strip().startswith(b'Z'):
+ if time.monotonic()>end:sys.exit('the child did not end')
+ time.sleep(.01)
+open(ready,'w').close()
+for _ in range(3000):
+ if os.path.exists(release):break
+ time.sleep(.01)
+os.waitpid(child,0)
+""")
+        for mode in ('collected','held'):
+            with self.subTest(mode=mode):
+                ready=self.root/(mode+'-ready');release=self.root/(mode+'-release')
+                script=self.root/(mode+'.py')
+                script.write_text("""import os,subprocess,sys,time
+sys.path.insert(0,%r)
+from _owned_process import managed_main
+def main():
+ subprocess.Popen([sys.executable,'-B',%r,str(os.getpgid(0)),%r,%r],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+ while not os.path.exists(%r):time.sleep(.01)
+ return 0
+managed_main(main)
+"""%(str(BIN),str(holder),str(ready),str(release),str(ready)))
+                original=owned.os.killpg;answers=[]
+                def observe(pid,sig):
+                    try:
+                        value=original(pid,sig)
+                    except OSError as exc:
+                        if sig==0:answers.append(exc.errno)
+                        raise
+                    else:
+                        if sig==0:answers.append(0)
+                        return value
+                    finally:
+                        if sig==0 and mode=='collected':release.touch()
+                try:
+                    with patch.object(owned.os,'killpg',observe):
+                        result=owned.run_owned([PYTHON,'-B',str(script)],30,force=5 if mode=='collected' else .3)
+                finally:
+                    release.touch()
+                self.assertTrue(answers,result)
+                if sys.platform=='darwin':
+                    self.assertEqual(answers[0],errno.EPERM,'the kernel did not give the answer under test')
+                self.assertEqual(result['diagnostic_returncode'],0,result)
+                if mode=='collected':
+                    self.assertTrue(result['complete'],result)
+                    self.assertEqual(result['cleanup'],'verified_empty',result)
+                else:
+                    self.assertFalse(result['complete'],result)
+                    self.assertEqual(result['cleanup'],'unknown',result)
+
     def test_managed_preflight_rejects_parsed_mutation_aliases(self):
         import contextlib,io,types
         from unittest.mock import patch

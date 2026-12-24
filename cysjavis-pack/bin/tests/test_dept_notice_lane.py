@@ -123,6 +123,7 @@ class FormationLane(_Home):
                "import json, os, sys\n"
                "open(%r, 'a').write(json.dumps({'argv': sys.argv[1:],"
                " 'pack': os.environ.get('CYS_PACK_DIR', '<unset>'),"
+               " 'ordered': os.environ.get('CYS_FORMATION_ORDERED', '<unset>'),"
                " 'state': os.environ.get('CYS_STATE_DIR', '<unset>')}) + '\\n')\n"
                "print('{}')\n" % self.fmlog)
 
@@ -177,6 +178,16 @@ class FormationLane(_Home):
         self.assertEqual(rec["argv"][rec["argv"].index("--socket") + 1], self.sock)
         self.assertIn("--cwd", rec["argv"], "--cwd 계약(시드와 같은 cwd)이 깨졌다")
         self.assertIn("부서 팩", r.stderr, "착수 1줄에 레인 팩 고지가 없다")
+        self.assertEqual(rec["ordered"], "1", "0156-DEADSHELL-2: a launch somebody orders is not marked - a paused lane would hold it")
+
+    def test_1d_the_watchers_own_launch_is_not_an_ordered_start(self):
+        # 0156-DEADSHELL-2: the base's watcher starts a lane whose daemon died (lane_watch.rs, CYS_LANE_AUTO). Nobody ordered that:
+        # a lane that is paused for a recovery by hand must not get a second head this way.
+        self.install_dept_pack_bin()
+        _write(os.path.join(self.home, ".cys", "lane-intent.json"),
+               json.dumps({"lanes": {self.NAME: {"intent": "running", "generation": 0}}}))
+        _, rec = self.launch(CYS_LANE_AUTO="0 " + os.path.join(self.tmp, "no-tombstones.json"))
+        self.assertEqual(rec["ordered"], "<unset>", "the watcher's launch is marked as ordered by somebody")
 
     def test_1_state_dir_passthrough_unchanged(self):
         self.install_dept_pack_bin()

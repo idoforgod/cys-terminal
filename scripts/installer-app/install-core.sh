@@ -47,7 +47,7 @@ WRAPPER="$SCRIPT_DIR/atomic_bundle.py"
 # 없어 이 Team ID 로 서명할 수 없다 → Team ID 대조는 위조 불능 불변식이다.
 EXPECTED_TEAM_ID="Q43YA2NMF9"
 # ① 서명 무결 — 변조·반쪽 소스 차단(codesign 은 stub 세트가 아닌 실 바이너리라 stock macOS 존재).
-/usr/bin/codesign --verify --strict "$SRC" >/dev/null 2>&1 || {
+/usr/bin/codesign --verify --deep --strict "$SRC" >/dev/null 2>&1 || {
   echo "✗ 소스 서명 검증 실패(변조·손상 소스) — 설치 거부: $SRC" >&2; exit 4; }
 # ② Team ID 고정 — 다른 개발자·ad-hoc(팀 없음) 소스 차단.
 SRC_TEAM="$(/usr/bin/codesign -dv --verbose=4 "$SRC" 2>&1 | /usr/bin/sed -n 's/^TeamIdentifier=//p' | head -1)"
@@ -62,7 +62,7 @@ SRC_TEAM="$(/usr/bin/codesign -dv --verbose=4 "$SRC" 2>&1 | /usr/bin/sed -n 's/^
 # not the newly published app's path, supplies the executable for the root step.
 if [ "$MODE" = path-repair ]; then
   [ "${EUID}" -eq 0 ] && [ "$DEST" = /Applications/cys.app ] || exit 4
-  /usr/bin/codesign --verify --strict "$DEST" || exit 4
+  /usr/bin/codesign --verify --deep --strict "$DEST" || exit 4
   DEST_TEAM="$(/usr/bin/codesign -dv --verbose=4 "$DEST" 2>&1 | /usr/bin/sed -n 's/^TeamIdentifier=//p' | head -1)"
   [ "$DEST_TEAM" = "$EXPECTED_TEAM_ID" ] || exit 4
   exec "$SRC/Contents/MacOS/cys" path-repair --system install --installer-notice

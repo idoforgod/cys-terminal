@@ -54,6 +54,308 @@ permissions:
   contents: read
 
 jobs:
+  # 0.15.6 (B89, CEO A7745): the library tests of the living rules, the first start and the seat fences run on Windows.
+  #   A job of its own, so that a hang here can never cancel the checks of win-health. One step per group: it counts its tests, then runs them.
+  #   No step here stops the next one. The last step names every red test and is the only judge: a group named in BLOCKING must be
+  #   green. Trial run: BLOCKING is empty. For the tag: the groups that were green in the trial stand in it.
+  #   Not here: cli_path_bridge:: (not compiled on Windows) and the tests that are cfg(unix). Never add --ignored.
+  win-lib:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Build the library tests (blocking)
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/win-lib"
+          CYS_PACK_DIR="$(mktemp -d)" cargo test --lib --no-run
+
+      - name: win-lib living_rules
+        continue-on-error: true
+        timeout-minutes: 30
+        shell: bash
+        run: |
+          set +e
+          set -uo pipefail
+          D="$RUNNER_TEMP/win-lib/living_rules"
+          cargo_filter_count() {
+            CYS_PACK_DIR="$(mktemp -d)" cargo test "$@" -- --list > "$D.list" 2>&1 || { cat "$D.list"; echo "the list failed" > "$D.none"; exit 1; }
+            grep -c ': test$' "$D.list" > "$D.count" || { cat "$D.list"; echo "the filter finds no test" > "$D.none"; exit 1; }
+          }
+          cargo_filter_count --lib living_rules::
+          CYS_PACK_DIR="$(mktemp -d)" cargo test --lib living_rules:: -- --test-threads=1 2>&1 | tee "$D.log"
+          rc="${PIPESTATUS[0]}"
+          echo "$rc" > "$D.rc"
+          exit "$rc"
+
+      - name: win-lib autostart_run
+        continue-on-error: true
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          set +e
+          set -uo pipefail
+          D="$RUNNER_TEMP/win-lib/autostart_run"
+          cargo_filter_count() {
+            CYS_PACK_DIR="$(mktemp -d)" cargo test "$@" -- --list > "$D.list" 2>&1 || { cat "$D.list"; echo "the list failed" > "$D.none"; exit 1; }
+            grep -c ': test$' "$D.list" > "$D.count" || { cat "$D.list"; echo "the filter finds no test" > "$D.none"; exit 1; }
+          }
+          cargo_filter_count --lib autostart_run::
+          CYS_PACK_DIR="$(mktemp -d)" cargo test --lib autostart_run:: -- --test-threads=1 2>&1 | tee "$D.log"
+          rc="${PIPESTATUS[0]}"
+          echo "$rc" > "$D.rc"
+          exit "$rc"
+
+      - name: win-lib claude_autostart
+        continue-on-error: true
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          set +e
+          set -uo pipefail
+          D="$RUNNER_TEMP/win-lib/claude_autostart"
+          cargo_filter_count() {
+            CYS_PACK_DIR="$(mktemp -d)" cargo test "$@" -- --list > "$D.list" 2>&1 || { cat "$D.list"; echo "the list failed" > "$D.none"; exit 1; }
+            grep -c ': test$' "$D.list" > "$D.count" || { cat "$D.list"; echo "the filter finds no test" > "$D.none"; exit 1; }
+          }
+          cargo_filter_count --lib claude_autostart::
+          CYS_PACK_DIR="$(mktemp -d)" cargo test --lib claude_autostart:: -- --test-threads=1 2>&1 | tee "$D.log"
+          rc="${PIPESTATUS[0]}"
+          echo "$rc" > "$D.rc"
+          exit "$rc"
+
+      - name: win-lib claude_launch
+        continue-on-error: true
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          set +e
+          set -uo pipefail
+          D="$RUNNER_TEMP/win-lib/claude_launch"
+          cargo_filter_count() {
+            CYS_PACK_DIR="$(mktemp -d)" cargo test "$@" -- --list > "$D.list" 2>&1 || { cat "$D.list"; echo "the list failed" > "$D.none"; exit 1; }
+            grep -c ': test$' "$D.list" > "$D.count" || { cat "$D.list"; echo "the filter finds no test" > "$D.none"; exit 1; }
+          }
+          cargo_filter_count --lib claude_launch::
+          CYS_PACK_DIR="$(mktemp -d)" cargo test --lib claude_launch:: -- --test-threads=1 2>&1 | tee "$D.log"
+          rc="${PIPESTATUS[0]}"
+          echo "$rc" > "$D.rc"
+          exit "$rc"
+
+      - name: win-lib hidden
+        continue-on-error: true
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          set +e
+          set -uo pipefail
+          D="$RUNNER_TEMP/win-lib/hidden"
+          cargo_filter_count() {
+            CYS_PACK_DIR="$(mktemp -d)" cargo test "$@" -- --list > "$D.list" 2>&1 || { cat "$D.list"; echo "the list failed" > "$D.none"; exit 1; }
+            grep -c ': test$' "$D.list" > "$D.count" || { cat "$D.list"; echo "the filter finds no test" > "$D.none"; exit 1; }
+          }
+          cargo_filter_count --lib hidden::
+          CYS_PACK_DIR="$(mktemp -d)" cargo test --lib hidden:: -- --test-threads=1 2>&1 | tee "$D.log"
+          rc="${PIPESTATUS[0]}"
+          echo "$rc" > "$D.rc"
+          exit "$rc"
+
+      - name: win-lib owner_orders
+        continue-on-error: true
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          set +e
+          set -uo pipefail
+          D="$RUNNER_TEMP/win-lib/owner_orders"
+          cargo_filter_count() {
+            CYS_PACK_DIR="$(mktemp -d)" cargo test "$@" -- --list > "$D.list" 2>&1 || { cat "$D.list"; echo "the list failed" > "$D.none"; exit 1; }
+            grep -c ': test$' "$D.list" > "$D.count" || { cat "$D.list"; echo "the filter finds no test" > "$D.none"; exit 1; }
+          }
+          cargo_filter_count --lib owner_orders::
+          CYS_PACK_DIR="$(mktemp -d)" cargo test --lib owner_orders:: -- --test-threads=1 2>&1 | tee "$D.log"
+          rc="${PIPESTATUS[0]}"
+          echo "$rc" > "$D.rc"
+          exit "$rc"
+
+      - name: win-lib seat_fence
+        continue-on-error: true
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          set +e
+          set -uo pipefail
+          D="$RUNNER_TEMP/win-lib/seat_fence"
+          cargo_filter_count() {
+            CYS_PACK_DIR="$(mktemp -d)" cargo test "$@" -- --list > "$D.list" 2>&1 || { cat "$D.list"; echo "the list failed" > "$D.none"; exit 1; }
+            grep -c ': test$' "$D.list" > "$D.count" || { cat "$D.list"; echo "the filter finds no test" > "$D.none"; exit 1; }
+          }
+          cargo_filter_count --lib seat_fence::
+          CYS_PACK_DIR="$(mktemp -d)" cargo test --lib seat_fence:: -- --test-threads=1 2>&1 | tee "$D.log"
+          rc="${PIPESTATUS[0]}"
+          echo "$rc" > "$D.rc"
+          exit "$rc"
+
+      - name: win-lib script_gate
+        continue-on-error: true
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          set +e
+          set -uo pipefail
+          D="$RUNNER_TEMP/win-lib/script_gate"
+          cargo_filter_count() {
+            CYS_PACK_DIR="$(mktemp -d)" cargo test "$@" -- --list > "$D.list" 2>&1 || { cat "$D.list"; echo "the list failed" > "$D.none"; exit 1; }
+            grep -c ': test$' "$D.list" > "$D.count" || { cat "$D.list"; echo "the filter finds no test" > "$D.none"; exit 1; }
+          }
+          cargo_filter_count --lib script_gate::
+          CYS_PACK_DIR="$(mktemp -d)" cargo test --lib script_gate:: -- --test-threads=1 2>&1 | tee "$D.log"
+          rc="${PIPESTATUS[0]}"
+          echo "$rc" > "$D.rc"
+          exit "$rc"
+
+      - name: win-lib refusing_checks
+        continue-on-error: true
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          set +e
+          set -uo pipefail
+          D="$RUNNER_TEMP/win-lib/refusing_checks"
+          cargo_filter_count() {
+            CYS_PACK_DIR="$(mktemp -d)" cargo test "$@" -- --list > "$D.list" 2>&1 || { cat "$D.list"; echo "the list failed" > "$D.none"; exit 1; }
+            grep -c ': test$' "$D.list" > "$D.count" || { cat "$D.list"; echo "the filter finds no test" > "$D.none"; exit 1; }
+          }
+          cargo_filter_count --lib refusing_checks::
+          CYS_PACK_DIR="$(mktemp -d)" cargo test --lib refusing_checks:: -- --test-threads=1 2>&1 | tee "$D.log"
+          rc="${PIPESTATUS[0]}"
+          echo "$rc" > "$D.rc"
+          exit "$rc"
+
+      - name: win-lib pack_whole
+        continue-on-error: true
+        timeout-minutes: 20
+        shell: bash
+        run: |
+          set +e
+          set -uo pipefail
+          D="$RUNNER_TEMP/win-lib/pack_whole"
+          cargo_filter_count() {
+            CYS_PACK_DIR="$(mktemp -d)" cargo test "$@" -- --list > "$D.list" 2>&1 || { cat "$D.list"; echo "the list failed" > "$D.none"; exit 1; }
+            grep -c ': test$' "$D.list" > "$D.count" || { cat "$D.list"; echo "the filter finds no test" > "$D.none"; exit 1; }
+          }
+          cargo_filter_count --lib pack::whole
+          CYS_PACK_DIR="$(mktemp -d)" cargo test --lib pack::whole -- --test-threads=1 2>&1 | tee "$D.log"
+          rc="${PIPESTATUS[0]}"
+          echo "$rc" > "$D.rc"
+          exit "$rc"
+
+      # The switch-over as a user makes it: the real cys.exe with `rules on`, `off`, `off --machine`, `check` on a scratch home. The first of the
+      #   three builds the programs too, so it has the time for that.
+      - name: win-lib rules_switch
+        continue-on-error: true
+        timeout-minutes: 30
+        shell: bash
+        run: |
+          set +e
+          set -uo pipefail
+          D="$RUNNER_TEMP/win-lib/rules_switch"
+          cargo_filter_count() {
+            CYS_PACK_DIR="$(mktemp -d)" cargo test "$@" -- --list > "$D.list" 2>&1 || { cat "$D.list"; echo "the list failed" > "$D.none"; exit 1; }
+            grep -c ': test$' "$D.list" > "$D.count" || { cat "$D.list"; echo "the filter finds no test" > "$D.none"; exit 1; }
+          }
+          cargo_filter_count --test rules_switch
+          CYS_PACK_DIR="$(mktemp -d)" cargo test --test rules_switch -- --test-threads=1 2>&1 | tee "$D.log"
+          rc="${PIPESTATUS[0]}"
+          echo "$rc" > "$D.rc"
+          exit "$rc"
+
+      - name: win-lib rules_off_gate
+        continue-on-error: true
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          set +e
+          set -uo pipefail
+          D="$RUNNER_TEMP/win-lib/rules_off_gate"
+          cargo_filter_count() {
+            CYS_PACK_DIR="$(mktemp -d)" cargo test "$@" -- --list > "$D.list" 2>&1 || { cat "$D.list"; echo "the list failed" > "$D.none"; exit 1; }
+            grep -c ': test$' "$D.list" > "$D.count" || { cat "$D.list"; echo "the filter finds no test" > "$D.none"; exit 1; }
+          }
+          cargo_filter_count --test rules_off_gate
+          CYS_PACK_DIR="$(mktemp -d)" cargo test --test rules_off_gate -- --test-threads=1 2>&1 | tee "$D.log"
+          rc="${PIPESTATUS[0]}"
+          echo "$rc" > "$D.rc"
+          exit "$rc"
+
+      - name: win-lib rules_start_check
+        continue-on-error: true
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          set +e
+          set -uo pipefail
+          D="$RUNNER_TEMP/win-lib/rules_start_check"
+          cargo_filter_count() {
+            CYS_PACK_DIR="$(mktemp -d)" cargo test "$@" -- --list > "$D.list" 2>&1 || { cat "$D.list"; echo "the list failed" > "$D.none"; exit 1; }
+            grep -c ': test$' "$D.list" > "$D.count" || { cat "$D.list"; echo "the filter finds no test" > "$D.none"; exit 1; }
+          }
+          cargo_filter_count --test rules_start_check
+          CYS_PACK_DIR="$(mktemp -d)" cargo test --test rules_start_check -- --test-threads=1 2>&1 | tee "$D.log"
+          rc="${PIPESTATUS[0]}"
+          echo "$rc" > "$D.rc"
+          exit "$rc"
+
+      - name: win-lib verdict (blocking for the groups named in BLOCKING)
+        if: always()
+        timeout-minutes: 3
+        shell: bash
+        env:
+          BLOCKING: ""
+          GROUPS_RUN: "living_rules autostart_run claude_autostart claude_launch hidden owner_orders seat_fence script_gate refusing_checks pack_whole rules_switch rules_off_gate rules_start_check"
+        run: |
+          set +e
+          set -uo pipefail
+          D="$RUNNER_TEMP/win-lib"
+          bad=0; green=""; red=""
+          BLOCKING="$(echo ${BLOCKING:-})"  # one space between the names, however the list is written
+          esc() { printf '%s' "$1" | tr -d '\r' | sed -e 's/%/%25/g' | tr '\n' ' '; }
+          for b in $BLOCKING; do
+            case " $GROUPS_RUN " in *" $b "*) ;; *) echo "::error title=win-lib::BLOCKING names an unknown group: $b"; bad=1;; esac
+          done
+          for g in $GROUPS_RUN; do
+            rc=none; count=0; result="no result line"; names=""; why=""
+            [ -f "$D/$g.rc" ] && rc="$(cat "$D/$g.rc")"
+            [ -f "$D/$g.count" ] && count="$(cat "$D/$g.count")"
+            [ -f "$D/$g.none" ] && why="$(cat "$D/$g.none")"
+            if [ -f "$D/$g.log" ]; then
+              result="$(grep -E '^test result:' "$D/$g.log" | tail -1)"
+              names="$(awk '/^failures:$/{f=1;next} f&&/^    [a-zA-Z_]/{print $1} f&&/^$/{f=0}' "$D/$g.log" | sort -u | tr '\n' ' ')"
+              if [ "$rc" = none ]; then why="cut off, last started: $(grep -E '^test [^ ]+ \.\.\.' "$D/$g.log" | tail -1)"; fi
+            fi
+            passed="$(printf '%s' "$result" | grep -oE '[0-9]+ passed' | grep -oE '[0-9]+')"
+            text="rc=$rc, $count listed, ${result:-no result line} $why $names"
+            if [ "$rc" = 0 ] && [ "${passed:-0}" -ge 1 ]; then
+              green="$green $g"
+              echo "win-lib $g green: $text"
+              continue
+            fi
+            red="$red $g"
+            case " $BLOCKING " in
+              *" $g "*) bad=1; echo "::error title=win-lib $g RED, blocks::$(esc "$text")";;
+              *) echo "::error title=win-lib $g RED, does not block yet::$(esc "$text")";;
+            esac
+          done
+          # GitHub keeps ten messages of one kind for a step: the names stand in one, the rest is in the log.
+          echo "::notice title=win-lib groups::green:${green:- none} | red:${red:- none} | blocking: ${BLOCKING:-none}"
+          exit "$bad"
+
   # ⚠이 잡에는 `if:` 조건을 달지 마라. 조건부 Windows 검증은 "돌지 않는 초록"이 되고, 그것이
   #   부채 V4(무검증 베이스라인)의 재생산이다. 예산이 문제면 트리거(on:)를 좁혀라.
   win-health:
@@ -61,7 +363,10 @@ jobs:
     # 0.15.2 recalculation (WIN-RC1, run 46396661554; the 55/30 min figures in the tables below are the old limits): job cancelled
     #   at 55.2 min, full cysd step cut at 30 min 10 s (2663 of 3254). Estimate: that step about 33 min, job about 58 (~11 new tests
     #   unmeasured); the step at its full 45 -> job about 70. The release gate waits 45 min: tag only after the branch run ends.
-    timeout-minutes: 75
+    # 0.15.6: 0.15.5 took 50.6 min, 29.7 of them the cysd step (run 48248363068). About 700 more cysd tests run now: that step is
+    #   expected at 36 to 44 min, the job at 60 to 69. The old limits (45 and 75) would stop a release on a slow runner, so they are
+    #   75 and 120. A hang still ends, only later. The release gate reads the finished branch run, never this limit.
+    timeout-minutes: 120
     env:
       # ★Windows 러너 stdout 기본 cp1252 방어(run 31395642155): 한글 검체 title 인쇄가
       #   UnicodeEncodeError 로 죽어 실기 판정 전체가 관측 불능이 되던 결함. 러너 main 진입부
@@ -557,6 +862,11 @@ jobs:
           CYS_PACK_DIR="$(mktemp -d)" cargo test --lib mission_gate::tests::client_autocont_table_equals_the_open_orders_dict -- --test-threads=1
           cargo_filter_count --lib mission_gate::tests::mission_extract_matches_python_corpus
           CYS_PACK_DIR="$(mktemp -d)" cargo test --lib mission_gate::tests::mission_extract_matches_python_corpus -- --test-threads=1
+          # 0.15.6: the other two filters of release.yml's Windows step; until now they ran on Windows only at the tag.
+          cargo_filter_count --lib claude_alt_screen
+          CYS_PACK_DIR="$(mktemp -d)" cargo test --lib claude_alt_screen -- --test-threads=1
+          cargo_filter_count --lib merge3::
+          CYS_PACK_DIR="$(mktemp -d)" cargo test --lib merge3:: -- --test-threads=1
 
       # ★D5 env 게이트의 Windows 파이프라인 실기 검증 (v0.14 품질 라인 · 적대검증 2R major 수리).
       #
@@ -638,7 +948,7 @@ jobs:
       - name: cargo test --bin cysd 감독자 축 (Windows 실기 · IG-31 · 비차단 A10 1단계)
         id: cysd_win
         continue-on-error: true
-        timeout-minutes: 45
+        timeout-minutes: 75
         shell: bash
         run: |
           # ★-e 를 명시적으로 끈다(U4 C4-①). GitHub `shell: bash` 는 `bash -eo pipefail` 로 돌고
@@ -795,7 +1105,7 @@ jobs:
           # ★(R2F-DM · 성찰 2회차 수리 뒤 재측정 · 2026-10-05) **위 문단의 '195건이 붉다'는 bd0a0ca3 시점의 사실이다 — 196건의 분류와 수리가 끝났다.**
           #   분류(6차 진단 런의 196건): 상태 폴더 공유 154 · 경로 구분자 3 · `HOME` 전제 2 · 유닉스 전제 35 · 제품 결함 2(원인 1건 — 승인 서명이 JSON 저장 뒤 깨짐 · 윈도우 100ns 시계).
           #   수리: 시험 빌드 전용 `state_dir` 분기(제품 식 불변) · 승인 시각 양자화와 데몬 시각 원천의 마이크로초 통일 · 인계 표식 순번 · 윈도우에서 뜻이 없는 검체 44건(0.14.52 S-a C7b 에서 50건 · C7d 에서 52건)은 `ignore`+사유
-          #   (집합 핀 `r2f_dm_windows_ignore_attributes_are_exactly_the_decided_set_of_103` — 새 `ignore` 는 그 목록을 고쳐야 붉지 않다).
+          #   (집합 핀 `r2f_dm_windows_ignore_attributes_are_exactly_the_decided_set_of_109` — 새 `ignore` 는 그 목록을 고쳐야 붉지 않다).
           #   재측정(같은 명령): 커밋 5c4b2ac2 = 진단 37201047193 `1835 통과 · 15 실패 · 44 무시` / 이 스텝 37201027633 `1841 · 9 · 44`
           #     → 커밋 2bf75a12 = 진단 37249118071 **`1853 통과 · 0 실패 · 47 무시`** / 이 스텝 37249110248 `1851 · 2 · 47` / 진단 반복 37250481491 `1852 · 1 · 47`.
           #   **남은 것 = 시점 의존 검체 가족의 흔들림.** 2bf75a12 의 세 실행에서 실패가 0 · 2 · 1 건이고 매번 다른 검체다(`b1_gate_delivers_at_prompt_boundary_while_output_streams` ·
@@ -899,7 +1209,7 @@ jobs:
             msg="outcome=success 인데 rc 표지가 없다 — 스텝 구조가 바뀌었거나 표지 쓰기가 실패했다(통과로 읽지 마라)"
           else
             kind="절단"; level="error"
-            msg="rc 표지 없음(cargo 가 끝나기 전에 종료) · outcome=${outcome} · 경과 ${el}(상한 45분) · 마지막으로 시작한 검체: ${last:-판독 불가} — 비차단이라 런은 초록이다"
+            msg="rc 표지 없음(cargo 가 끝나기 전에 종료) · outcome=${outcome} · 경과 ${el}(상한 75분) · 마지막으로 시작한 검체: ${last:-판독 불가} — 비차단이라 런은 초록이다"
           fi
           # 워크플로 명령 이스케이프(% · CR · LF) — 로그에서 온 문자열이 주석을 깨지 않게.
           esc() { printf '%s' "$1" | sed -e 's/%/%25/g' | tr -d '\r' | awk 'BEGIN{ORS="%0A"}{print}' | sed -e 's/%0A$//'; }
@@ -914,7 +1224,7 @@ jobs:
             echo "|---|---|"
             echo "| 스텝 outcome / conclusion | ${outcome} / ${CYSD_CONCLUSION:-?} — continue-on-error 라 실패·절단도 conclusion 은 success |"
             echo "| cargo rc | ${rc:-없음(rc 표지 없음 — 미실행이거나 끝나기 전에 종료됨)} |"
-            echo "| 경과 | ${el} (스텝 상한 45분) |"
+            echo "| 경과 | ${el} (스텝 상한 75분) |"
             echo "| test result | ${summary:-없음} |"
             echo "| 실패 검체 | ${names:-없음} |"
             echo "| 마지막으로 시작한 검체 | ${last:-없음} |"
@@ -1289,6 +1599,70 @@ jobs:
           # This is the only lane that measures the Windows arm - the product does not re-measure
           # there, so the specimen counts for itself and prints C-14-REPORT.
           CYS_PACK_DIR="$(mktemp -d)" python cysjavis-pack/bin/tests/test_skillscan_orphan_horizon.py
+
+      # A4578 (head 684, 2026-12-16): the two cfg(windows) a4578 cys specimens. The macOS side only COMPILES them
+      #   (`cargo check --target x86_64-pc-windows-msvc --all-targets`); nothing else runs them, and this job has no full
+      #   cys test run. Both are pure (no process start). Exact names, so the a4578 specimens of slices not yet landed do
+      #   not run here. M1-5 is S1's (Windows reconnect, R10); B3-2 is S6's and stays red until S6 lands. Windows wall
+      #   time UNMEASURED; the cys test binary is the one the aid_s5 run above built.
+      - name: A4578 Windows-only cys specimens (Windows blocking)
+        timeout-minutes: 6
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo_filter_count() {
+            local list
+            list="$(mktemp)"
+            CYS_PACK_DIR="$(mktemp -d)" cargo test "$@" -- --list > "$list" 2>&1
+            cat "$list"
+            grep -q ': test$' "$list"
+            rm -f "$list"
+          }
+          cargo_filter_count --bin cys a4578_red_tests::a4578_s1_m1_5_windows_reconnect_refuses_a_pane_injected_with_another_folder
+          CYS_PACK_DIR="$(mktemp -d)" cargo test --bin cys a4578_red_tests::a4578_s1_m1_5_windows_reconnect_refuses_a_pane_injected_with_another_folder -- --exact --test-threads=1
+          cargo_filter_count --bin cys a4578_red_tests::a4578_s6_b3_windows_codex_tool_child_carries_the_lane_binding
+          CYS_PACK_DIR="$(mktemp -d)" cargo test --bin cys a4578_red_tests::a4578_s6_b3_windows_codex_tool_child_carries_the_lane_binding -- --exact --test-threads=1
+
+      # A4861 (round/tickets-0156/HEAD-RULING-A4861-FOLDER-RECORDS-ROW-J-684.md): an old record with the wrong login folder is put right
+      #   before a seat starts. a4578_s1_b2_ = 6 rows (the conversation file decides; unclear = held), a4578_s1_r5_ = 2 (later starts,
+      #   a record without a folder), a4578_s1_r6_ = 1 (what the create reply calls a launch folder). All 9 are compiled here, none is
+      #   cfg(unix). The counts are exact: a renamed or lost row is red. Full cysd is nonblocking in this job, so this cell blocks.
+      #   A run on GitHub's Windows machine, not on a user's PC. Windows wall time UNMEASURED.
+      - name: A4861 login folder records in cysd (Windows blocking)
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo_filter_count() {
+            local list
+            list="$(mktemp)"
+            CYS_PACK_DIR="$(mktemp -d)" cargo test "$@" -- --list > "$list" 2>&1
+            cat "$list"
+            grep -q ': test$' "$list"
+            rm -f "$list"
+          }
+          # the filters stand here as literals: scripts/tests/test_c8_ci_consumer.py must see that no C8 native test can run in this step
+          CYS_PACK_DIR="$(mktemp -d)"; export CYS_PACK_DIR
+          list="$(mktemp)"
+          rows_listed() {  # <filter, for the message> <rows wanted>
+            local n
+            cat "$list"
+            n="$(tr -d '\r' < "$list" | grep -c ': test$' || true)"
+            [ "$n" = "$2" ] || { echo "::error title=A4861 row count::$1 lists $n rows, wanted $2"; exit 1; }
+            CYS_PACK_DIR="$(mktemp -d)"  # a fresh one for the run that follows
+          }
+          cargo test --bin cysd a4578_s1_b2_ -- --list > "$list" 2>&1 || { cat "$list"; exit 1; }
+          rows_listed a4578_s1_b2_ 6
+          cargo_filter_count --bin cysd a4578_s1_b2_
+          cargo test --bin cysd a4578_s1_b2_ -- --test-threads=1
+          cargo test --bin cysd a4578_s1_r5_ -- --list > "$list" 2>&1 || { cat "$list"; exit 1; }
+          rows_listed a4578_s1_r5_ 2
+          cargo_filter_count --bin cysd a4578_s1_r5_
+          cargo test --bin cysd a4578_s1_r5_ -- --test-threads=1
+          cargo test --bin cysd a4578_s1_r6_ -- --list > "$list" 2>&1 || { cat "$list"; exit 1; }
+          rows_listed a4578_s1_r6_ 1
+          cargo_filter_count --bin cysd a4578_s1_r6_
+          cargo test --bin cysd a4578_s1_r6_ -- --test-threads=1
 
       # S2: shipped observer and Windows refusal mapping; native spawn evidence
       # remains separate. Full cysd is nonblocking, so this cell must be blocking.

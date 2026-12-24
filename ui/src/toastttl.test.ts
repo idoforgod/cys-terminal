@@ -171,14 +171,14 @@ describe("★(0.14.43 · J2) 업데이트 미설치 알림(update-not-installed)
     // 정의처: updatenotice.ts 에 상수가 정확히 한 번 정의된다
     const def = notice.match(/export const UPDATE_FAILED_TOAST_ID = "([^"]*)";/);
     expect(def === null ? null : def[1]).toBe(UPDATE_FAILED_TOAST_ID);
-    // toastttl.ts 의 두 정확 일치 목록은 그 값 하나씩이다
+    // toastttl.ts 의 두 정확 일치 목록은 그 값과 A6682 의 실패한 업데이트 알림(onboard-update-failed) 둘뿐이다
     const listOf = (name: string): string[] => {
       const m = ttl.match(new RegExp(`const ${name} = \\[([^\\]]*)\\] as const;`));
       expect({ 목록: name, 존재: m !== null }).toEqual({ 목록: name, 존재: true });
       return (m![1].match(/"([^"]*)"/g) ?? []).map((x) => x.slice(1, -1));
     };
-    expect(listOf("GUIDE_STICKY_IDS")).toEqual([UPDATE_FAILED_TOAST_ID]);
-    expect(listOf("BANNER_ON_EXPIRY_IDS")).toEqual([UPDATE_FAILED_TOAST_ID]);
+    expect(listOf("GUIDE_STICKY_IDS")).toEqual([UPDATE_FAILED_TOAST_ID, "onboard-update-failed"]);
+    expect(listOf("BANNER_ON_EXPIRY_IDS")).toEqual([UPDATE_FAILED_TOAST_ID, "onboard-update-failed"]);
     // 모듈 결합 금지 — toastttl.ts 는 updatenotice.ts 를 import 하지 않는다(값만 같게 둔다)
     expect(/from\s+["']\.\/updatenotice["']/.test(ttl)).toBe(false);
   });
