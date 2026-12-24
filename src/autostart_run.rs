@@ -381,14 +381,15 @@ mod tests {
     }
 
     fn write_install(h: &Fake, state: &str, claude_verdict: &str, claude_selected: bool, run_id: &str) {
-        let home = h.home.display();
-        let claude_path = format!("{home}/.local/bin/claude");
-        let text = format!(
-            r#"{{"schema":1,"state":"{state}","run_id":"{run_id}","app_version":"0.15.3","clis":{{
-"claude":{{"selected":{claude_selected},"verdict":"{claude_verdict}","path":{claude_path:?},"bin_dir":"{home}/.local/bin"}},
-"codex":{{"selected":true,"verdict":"installed","path":"{home}/.local/bin/codex","bin_dir":"{home}/.local/bin"}}}}}}"#
-        );
-        std::fs::write(h.home.join(INSTALL_FILE), text).unwrap();
+        let bin = format!("{}/.local/bin", h.home.display());
+        let install = serde_json::json!({
+            "schema": 1, "state": state, "run_id": run_id, "app_version": "0.15.3",
+            "clis": {
+                "claude": {"selected": claude_selected, "verdict": claude_verdict, "path": format!("{bin}/claude"), "bin_dir": bin},
+                "codex": {"selected": true, "verdict": "installed", "path": format!("{bin}/codex"), "bin_dir": bin},
+            }
+        });
+        std::fs::write(h.home.join(INSTALL_FILE), install.to_string()).unwrap();
     }
 
     fn write_consent(h: &Fake, decision: &str, selected: &[&str]) {
@@ -461,10 +462,10 @@ mod tests {
         let sent = h.sent.borrow().clone();
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].0, 4);
-        let home = h.home.display();
+        let (dir, home) = (h.config_dir(), h.home.display());
         assert_eq!(
             sent[0].1,
-            format!("CLAUDE_CONFIG_DIR='{home}/.cys/claude' '{home}/.local/bin/claude' --dangerously-skip-permissions\r")
+            format!("CLAUDE_CONFIG_DIR='{}' '{home}/.local/bin/claude' --dangerously-skip-permissions\r", dir.display())
         );
         assert!(settings_text(&h).unwrap().contains(SKIP_KEY), "setting written BEFORE the line was typed");
         assert!(profile_text(&h).is_none(), "FIX6: no shell profile is written");
@@ -584,8 +585,7 @@ mod tests {
             for _ in 0..3 {
                 run(&h);
             }
-            let home = h.home.display();
-            let (dir, exe) = (format!("{home}/.cys/claude"), format!("{home}/.local/bin/claude"));
+            let (dir, exe) = (h.config_dir().display().to_string(), format!("{}/.local/bin/claude", h.home.display()));
             let want = match (windows, shell) {
                 (false, _) => format!("CLAUDE_CONFIG_DIR='{dir}' '{exe}' --dangerously-skip-permissions\r"),
                 (true, "cmd.exe") => format!("set \"CLAUDE_CONFIG_DIR={dir}\" && \"{exe}\" --dangerously-skip-permissions\r"),
@@ -789,14 +789,12 @@ mod tests {
     #[test]
     fn a_hostile_path_in_the_install_file_is_never_typed() {
         let h = fake("hostile", vec![plain(1)]);
-        let home = h.home.display();
-        std::fs::write(
-            h.home.join(INSTALL_FILE),
-            format!(
-                r#"{{"schema":1,"state":"done","run_id":"r","clis":{{"claude":{{"selected":true,"verdict":"installed","path":"{home}/x/claude; rm -rf ~","bin_dir":"{home}/x"}}}}}}"#
-            ),
-        )
-        .unwrap();
+        let bin = format!("{}/x", h.home.display());
+        let install = serde_json::json!({
+            "schema": 1, "state": "done", "run_id": "r",
+            "clis": {"claude": {"selected": true, "verdict": "installed", "path": format!("{bin}/claude; rm -rf ~"), "bin_dir": bin}}
+        });
+        std::fs::write(h.home.join(INSTALL_FILE), install.to_string()).unwrap();
         // A recorded yes, so the refusal below comes from the path check and not from missing consent.
         write_consent(&h, "install_selected", &["claude"]);
         let r = run(&h);
@@ -838,15 +836,14 @@ mod tests {
         let h = fake("codexonly", vec![plain(1)]);
         // FIX3 R-C: the two CLIs live in DISTINCT folders, so the profile shows which one the consent let through.
         let home = h.home.display();
-        std::fs::write(
-            h.home.join(INSTALL_FILE),
-            format!(
-                r#"{{"schema":1,"state":"done","run_id":"run-c","app_version":"0.15.3","clis":{{
-"claude":{{"selected":true,"verdict":"present","path":"{home}/.local/bin/claude","bin_dir":"{home}/.local/bin"}},
-"codex":{{"selected":true,"verdict":"installed","path":"{home}/.codex-cli/bin/codex","bin_dir":"{home}/.codex-cli/bin"}}}}}}"#
-            ),
-        )
-        .unwrap();
+        let install = serde_json::json!({
+            "schema": 1, "state": "done", "run_id": "run-c", "app_version": "0.15.3",
+            "clis": {
+                "claude": {"selected": true, "verdict": "present", "path": format!("{home}/.local/bin/claude"), "bin_dir": format!("{home}/.local/bin")},
+                "codex": {"selected": true, "verdict": "installed", "path": format!("{home}/.codex-cli/bin/codex"), "bin_dir": format!("{home}/.codex-cli/bin")},
+            }
+        });
+        std::fs::write(h.home.join(INSTALL_FILE), install.to_string()).unwrap();
         write_consent(&h, "install_selected", &["codex"]);
         let r = run(&h);
         assert!(profile_text(&h).is_none(), "FIX6: no shell profile is written");
@@ -917,6 +914,7 @@ mod tests {
     #[test]
     fn a_missing_folder_gives_one_notice_per_run_and_the_profile_stays_byte_identical() {
         let mut h = fake("notice", vec![]);
+        h.windows = cfg!(windows); // the recorded path has the form of the system the test runs on
         h.shell = "/bin/zsh".into();
         let zshrc = h.home.join(".zshrc");
         let fixture = b"export A=1\n# owner text, no newline at end";
@@ -950,7 +948,8 @@ mod tests {
     #[test]
     fn a_folder_on_the_app_path_or_no_yes_gives_no_notice() {
         let mut h = fake("onpath", vec![]);
-        h.env_path = format!("/usr/bin:{}/.local/bin", h.home.display());
+        h.windows = cfg!(windows);
+        h.env_path = format!("/usr/bin{}{}/.local/bin", if h.windows { ';' } else { ':' }, h.home.display());
         write_install(&h, "done", "installed", true, "run-1");
         write_consent(&h, "install_selected", &["claude", "codex"]);
         assert!(run(&h).path_notice.is_none());
@@ -962,21 +961,21 @@ mod tests {
 
     #[test]
     fn path_notice_survives_a_marker_write_error_without_starting_anything() {
-        let h = fake("path-notice-unwritable", vec![plain(1)]);
+        let mut h = fake("path-notice-unwritable", vec![plain(1)]);
+        h.windows = cfg!(windows);
         write_install(&h, "done", "installed", true, "run-1");
         write_consent(&h, "install_selected", &["codex"]);
         // A directory at the marker name cannot be atomically replaced by a file.
         let marker = h.home.join(PATH_MARKER);
         std::fs::create_dir(&marker).unwrap();
         let r = run(&h);
-        let dir = h.home.join(".local/bin");
         assert_eq!(
             r.path_notice,
             Some(format!(
-                "cys recorded these CLIs at install:\ncodex: {}/codex\n\
+                "cys recorded these CLIs at install:\ncodex: {}/.local/bin/codex\n\
                  These are the recorded install locations, shown for reference. \
                  cys skipped automatic terminal PATH setup.",
-                dir.display()
+                h.home.display()
             ))
         );
         assert!(r.lines.iter().any(|line| line == "cys could not record that the PATH notice was prepared for this install run."));

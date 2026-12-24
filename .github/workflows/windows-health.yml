@@ -57,9 +57,15 @@ jobs:
   # 0.15.6 (B89, CEO A7745): the library tests of the living rules, the first start and the seat fences run on Windows.
   #   A job of its own, so that a hang here can never cancel the checks of win-health. One step per group: it counts its tests, then runs them.
   #   No step here stops the next one. The last step names every red test and is the only judge: a group named in BLOCKING must be
-  #   green. Trial run: BLOCKING is empty. For the tag: the groups that were green in the trial stand in it.
+  #   green: the five that were green in the trial (run 51518003710). The others are a trial and not judged; the NAME of the job says so, so
+  #   that nobody takes its green for more. A group that goes into BLOCKING goes out of the name. They are read by hand before a tag.
+  #   Why not yet: autostart_run, pack_whole, rules_switch, rules_off_gate: their tests are cured (rules_switch and rules_off_gate also by the
+  #   stack of cys.exe, .cargo/config.toml), but they were never green on Windows. owner_orders: nothing calls that module yet. script_gate:
+  #   its test folder begins with \\?\, where a slash is no separator. refusing_checks: one ticket named with / and with \ counts as two.
+  #   rules_start_check: its stand-in cys.bat under such a folder, and javis_safe_io.py refuses its writes on Windows, as in 0.15.5.
   #   Not here: cli_path_bridge:: (not compiled on Windows) and the tests that are cfg(unix). Never add --ignored.
   win-lib:
+    name: "win-lib (trial, not judged: autostart_run, owner_orders, script_gate, refusing_checks, pack_whole, rules_switch, rules_off_gate, rules_start_check)"
     runs-on: windows-latest
     timeout-minutes: 120
     env:
@@ -67,7 +73,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.100.1
       - name: Build the library tests (blocking)
         timeout-minutes: 15
         shell: bash
@@ -317,7 +323,7 @@ jobs:
         timeout-minutes: 3
         shell: bash
         env:
-          BLOCKING: ""
+          BLOCKING: "living_rules claude_autostart claude_launch hidden seat_fence"
           GROUPS_RUN: "living_rules autostart_run claude_autostart claude_launch hidden owner_orders seat_fence script_gate refusing_checks pack_whole rules_switch rules_off_gate rules_start_check"
         run: |
           set +e
@@ -773,7 +779,7 @@ jobs:
       #   게이트로는 출하할 수 없다. 대상을 `factory_reset::` 로 좁혀 예산을 지킨다.
       #   ⚠이 스텝에 `if:` 조건을 달지 마라 — 위 잡 주석의 근거와 동일(돌지 않는 초록 금지).
       - name: Rust 툴체인 (factory-reset Windows 계약 검증용)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.100.1
 
       - name: cargo test --lib factory_reset + readiness + inject_guard + first_run_gates + update_launch + agy_statusline + claude_tui (Windows 실기)
         shell: bash

@@ -48,7 +48,7 @@ jobs:
         uses: oven-sh/setup-bun@v2
 
       - name: Setup Rust (x86_64-pc-windows-msvc = 러너 네이티브)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.100.1
 
       - name: Rust cache
         uses: swatinem/rust-cache@v2
@@ -537,8 +537,8 @@ jobs:
       # T3 기능 스모크 (WINFIX_T3_SMOKE_PLAN.md · row별 PASS/FAIL). release 무관.
       # 행별 결과를 "T3-N RESULT: PASS|FAIL" 로 stdout에 남긴다(매트릭스 승격 판독원). 크리티컬 행만 throw.
       # ★W8 확장(2026-08-16 · 스펙 v4 §A13 ⓐ~ⓕ — 기대값은 Wave1 현행 계약): ng1~ng3(부서 이름검증
-      #   거부·usage·부작용0) · tpl(설치 팩 CEO 템플릿 == 리포 커밋본 바이트) · c03(신선 팩 preflight
-      #   C03 4종+pin.ceo 전부 PASS) · alt(status --json 의 alt_screen 관측 키). 전부 크리티컬 행 —
+      #   거부·usage·부작용0) · tpl(설치 팩 CEO 템플릿 == 리포의 생활 규칙 기본본 바이트) · c03(신선 팩 preflight
+      #   C03.approved = PASS) · alt(status --json 의 alt_screen 관측 키). 전부 크리티컬 행 —
       #   릴리스 시퀀싱 1단계 'win T3 green 증적→태그'의 판독원이다(release-lane-check.sh 가 상기).
       # ─────────────────────────────────────────────────────────────────────────
       - name: T3 기능 스모크 (온보딩·hook·env주입·부서·python3·이름검증·CEO템플릿·C03·alt_screen)
@@ -729,15 +729,18 @@ jobs:
 
           # ── tpl(ⓓ): 설치 팩의 CEO_TEMPLATE.md == 리포 커밋본 **바이트** 대조(sha256) — 설치 경로가
           #    템플릿을 변형하면(개행·인코딩 포함) 승격 표지·드리프트 게이트 전제가 무너진다 ──
+          #    0.15.6: the daemon's first start puts the living rules in force, so the pack holds their default text
+          #    (src/living_rules/defaults), no longer the one of cysjavis-pack.
           try {
-            $repoTpl = Join-Path (Get-Location) 'cysjavis-pack\directives\CEO_TEMPLATE.md'
+            $repoTpl = Join-Path (Get-Location) 'src\living_rules\defaults\directives\CEO_TEMPLATE.md'
             $instTpl = Join-Path $userHome '.cys\pack\directives\CEO_TEMPLATE.md'
             $tplOk = (Test-Path $repoTpl) -and (Test-Path $instTpl) -and ((Get-FileHash -Algorithm SHA256 $repoTpl).Hash -eq (Get-FileHash -Algorithm SHA256 $instTpl).Hash)
-            Rec 'tpl' $tplOk "설치 팩 CEO_TEMPLATE.md sha256 == 리포 커밋본 (repo=$(Test-Path $repoTpl) inst=$(Test-Path $instTpl))"
+            Rec 'tpl' $tplOk "설치 팩 CEO_TEMPLATE.md sha256 == 리포의 생활 규칙 기본본 (repo=$(Test-Path $repoTpl) inst=$(Test-Path $instTpl))"
           } catch { Rec 'tpl' $false "$_" }
 
           # ── c03(ⓔ): 신선 팩(T3-1 init-pack 산출) preflight 를 **임베디드 python**으로 전수 실행
-          #    (--safe=무변경 진단·--json) → C03 4종(master/worker/cso/reviewer)+C03.pin.ceo 전부 PASS.
+          #    (--safe=무변경 진단·--json) → C03.approved = PASS. 0.15.6: with an approved version in force the preflight
+          #    writes this one row in place of the pins (master/worker/cso/reviewer/ceo). A row that is not PASS says why.
           #    전체 exit 코드는 게이트가 아니다(러너엔 claude 등 부재 — 다른 검사의 FAIL 은 정상 소음).
           #    stdout/stderr 를 분리 캡처한다(Bx 는 병합이라 JSON 파싱이 stderr 소음에 오염됨).
           try {
@@ -748,18 +751,18 @@ jobs:
             $pp = Start-Process -FilePath $py2 -ArgumentList @($pfScript,'--safe','--json') -NoNewWindow -PassThru -RedirectStandardOutput $pfOut -RedirectStandardError $pfErr
             if (-not $pp.WaitForExit(360000)) { try{$pp.Kill($true)}catch{}; throw "preflight --safe --json 6분 타임아웃" }
             $doc = Get-Content $pfOut -Raw | ConvertFrom-Json
-            $need = @('C03.pin.master','C03.pin.worker','C03.pin.cso','C03.pin.reviewer','C03.pin.ceo')
+            $need = @('C03.approved')
             $bad = @()
             foreach ($cid in $need) {
               $rows = @($doc.checks | Where-Object { $_.id -eq $cid })
               if ($rows.Count -lt 1) { $bad += "$cid=미발화" }
-              else { foreach ($row in $rows) { if ($row.status -ne 'PASS') { $bad += "$cid=$($row.status)" } } }
+              else { foreach ($row in $rows) { if ($row.status -ne 'PASS') { $bad += "$cid=$($row.status) (" + ("$($row.detail)" -replace '\s+', ' ') + ')' } } }
             }
             if ($bad.Count -gt 0) {
               Write-Host "== C03 비-PASS 상세 =="
-              foreach ($cid in $need) { @($doc.checks | Where-Object { $_.id -eq $cid }) | ForEach-Object { Write-Host ("  [{0}] {1} - {2}" -f $_.status, $_.id, $_.detail) } }
+              @($doc.checks | Where-Object { $_.id -like 'C03*' }) | ForEach-Object { Write-Host ("  [{0}] {1} - {2}" -f $_.status, $_.id, $_.detail) }
             }
-            Rec 'c03' ($bad.Count -eq 0) ("신선 팩 C03 4종+pin.ceo: " + $(if($bad.Count -eq 0){'전부 PASS'}else{$bad -join ' / '}))
+            Rec 'c03' ($bad.Count -eq 0) ("신선 팩 C03.approved: " + $(if($bad.Count -eq 0){'PASS'}else{$bad -join ' / '}))
           } catch { Rec 'c03' $false "$_" }
 
           # ── alt(ⓕ): T3 는 데몬을 띄우므로(위 pipe 행) status --json(org.status)에 D5 관측 필드
@@ -789,6 +792,118 @@ jobs:
           Write-Host "OK: T3 크리티컬 스모크 통과 (나머지 행은 집계 로그로 승격 판독)"
 
       # ─────────────────────────────────────────────────────────────────────────
+      # SW (0.15.6): `cys rules on / off / status / check` and `cys repair gate` of the SHIPPED cys.exe, as the user types them. Every row blocks.
+      #   In the home that T3 made: on Windows a program gets the folder of its user from the system (USERPROFILE does not move it), and the
+      #   rules are in force there since the daemon of T3 started. T3 has ended every cysd: above these commands stands this shell only.
+      #   A switch is judged by three things: the exit code, the first line that it says, and the rule files themselves (one sum over all).
+      #   Its end puts the switch back as T3 left it, also after a red row. stack: the link word of .cargo/config.toml, read in the programs that ship.
+      # ─────────────────────────────────────────────────────────────────────────
+      - name: SW rules on and off, check and work gate of the shipped cys.exe
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        timeout-minutes: 16
+        run: |
+          $dir = $env:CYS_INSTALL_DIR
+          if (-not $dir) { throw "SW: CYS_INSTALL_DIR is not set - the install step failed or the order of the steps has changed" }
+          if ((Get-Content (Join-Path $dir 'cys-installed-version.txt') -Raw).Trim() -ne $env:CYS_INSTALL_VER) { throw "SW: the installed program has changed since the install step (want $env:CYS_INSTALL_VER)" }
+          $exe = Join-Path $dir 'cys.exe'
+          $pack = Join-Path $env:USERPROFILE '.cys\pack'
+          $env:CYS_NO_AUTOSTART = '1'
+          $script:fails = @(); $script:rows = 0
+          function Rec($id, $ok, $note) {
+            $script:rows++
+            Write-Host ("SW-{0} RESULT: {1}  {2}" -f $id, $(if ($ok) { 'PASS' } else { 'FAIL' }), $note)
+            if (-not $ok) { Write-Host ("::error title=SW-{0} FAIL::{1}" -f $id, ($note -replace '\s+', ' ')); $script:fails += $id }
+          }
+          # one command, 60 s at most (Code = none then); its words are read as UTF-8
+          function Say($argv) {
+            $o = [System.IO.Path]::GetTempFileName(); $e = [System.IO.Path]::GetTempFileName()
+            $p = Start-Process -FilePath $exe -ArgumentList $argv -NoNewWindow -PassThru -RedirectStandardOutput $o -RedirectStandardError $e
+            $null = $p.Handle
+            $code = 'none'
+            if ($p.WaitForExit(60000)) { $p.WaitForExit(); $code = $p.ExitCode } else { $p.Kill($true) }
+            return @{ Code = $code; Out = "$(Get-Content $o -Raw -Encoding utf8)"; Err = "$(Get-Content $e -Raw -Encoding utf8)" }
+          }
+          function Files {
+            $all = @(Get-Item (Join-Path $pack 'soul.md')) + @(Get-ChildItem (Join-Path $pack 'directives') -Filter '*.md' -File | Sort-Object Name)
+            return (($all | ForEach-Object { $_.Name + '=' + (Get-FileHash -Algorithm SHA256 $_.FullName).Hash }) -join ' ')
+          }
+
+          foreach ($name in 'cys.exe', 'cysd.exe') {
+            $b = [byte[]](Get-Content (Join-Path $dir $name) -AsByteStream -TotalCount 4096)
+            # behind the start of the PE header: 4 signature, 20 file header, 72 up to SizeOfStackReserve of a 64-bit program
+            $stack = [BitConverter]::ToUInt64($b, [BitConverter]::ToInt32($b, 0x3c) + 96)
+            Rec "stack-$name" ($stack -eq 8388608) "SizeOfStackReserve=$stack (want 8388608)"
+          }
+
+          # what is typed, then what must be true: the rules, the word of the machine, the word of the pack; for check its state
+          $plan = @(
+            @('status', 'on', 'unset', 'unset'), @('check --json', 'approved'),
+            @('off --machine', 'off', 'off', 'unset'), @('status', 'off', 'off', 'unset'),
+            @('on --machine', 'on', 'on', 'unset'), @('status', 'on', 'on', 'unset'),
+            @('on', 'on', 'on', 'on'), @('status', 'on', 'on', 'on'),
+            @('off', 'off', 'on', 'off'), @('status', 'off', 'on', 'off'), @('check --json', 'no-list'),
+            @('on', 'on', 'on', 'on'), @('status', 'on', 'on', 'on'), @('check --json', 'approved')
+          )
+          $living = Files; $first = ''; $n = 0
+          try {
+            foreach ($row in $plan) {
+              $n++
+              $r = Say (@('rules') + $row[0].Split(' '))
+              $id = "{0:d2} rules {1}" -f $n, $row[0]
+              if ($row[0] -eq 'check --json') {
+                $state = try { ($r.Out | ConvertFrom-Json).state } catch { 'no JSON' }
+                Rec $id ($r.Code -eq 0 -and $state -eq $row[1]) "exit=$($r.Code) state=$state (want 0, $($row[1])) $($r.Out) $($r.Err)"
+                continue
+              }
+              $want = "Living rules $($row[1]) (machine $($row[2]), pack $($row[3]))"
+              $now = Files
+              if ($row[1] -eq 'off' -and -not $first) { $first = $now }
+              $right = if ($row[1] -eq 'on') { $now -eq $living } else { $now -eq $first -and $now -ne $living }
+              Rec $id ($r.Code -eq 0 -and $r.Out.StartsWith($want) -and $right) "exit=$($r.Code) files as they must be=$right (want 0, True, '$want') said: $($r.Out) $($r.Err)"
+            }
+          } finally {
+            # whatever happened above: the rules go on again and both words go, so the next steps find this home as T3 left it
+            $null = Say @('rules', 'on', '--machine'); $null = Say @('rules', 'on')
+            Remove-Item (Join-Path $env:USERPROFILE '.cys\living-rules'), (Join-Path $pack '.living-rules') -Force -ErrorAction SilentlyContinue
+            $r = Say @('rules', 'status')
+            Rec 'put back' ($r.Code -eq 0 -and $r.Out.StartsWith('Living rules on (machine unset, pack unset)') -and (Files) -eq $living) "exit=$($r.Code) said: $($r.Out) $($r.Err)"
+          }
+
+          # The question every work ticket of a head asks first (javis_orchestra.py), on a machine without a repair. The gate is held as long as
+          #   ~\.cys\local is missing (known, in 0.15.5 too); in a new home the daemon's own job of every 2 minutes (cys repair tick) makes that
+          #   folder: on the Mac 160 s after the start. T3 may have ended its daemon before that. Then the shipped cysd.exe is started here as
+          #   T3 does it, the gate is asked every 3 s for 300 s at most, and this one daemon is ended by its number before T4 begins.
+          function Gate {
+            $r = Say @('repair', 'gate', '--lane', 'base', '--json')
+            $v = try { ($r.Out | ConvertFrom-Json).verdict } catch { 'no JSON' }
+            return @{ Open = ($r.Code -eq 0 -and $v -eq 'open'); Held = ($r.Code -eq 95 -and $v -eq 'held'); Said = "exit=$($r.Code) verdict=$v (want 0, open) $($r.Out) $($r.Err)" }
+          }
+          $local = Join-Path $env:USERPROFILE '.cys\local'
+          $there = Test-Path $local; $how = "folder local there before: $there"; $gone = $true
+          $g = Gate
+          if ($g.Held -and -not $there) {
+            $env:CYS_NO_AUTOSTART = $null
+            $d = Start-Process -FilePath (Join-Path $dir 'cysd.exe') -WindowStyle Hidden -PassThru; $null = $d.Handle
+            $env:CYS_NO_AUTOSTART = '1'
+            $t = [System.Diagnostics.Stopwatch]::StartNew()
+            try {
+              while (-not $g.Open -and -not $d.HasExited -and $t.Elapsed.TotalSeconds -lt 300) { Start-Sleep -Seconds 3; $g = Gate }
+              $how += "; held without it, so cysd $($d.Id) was started and asked for $([int]$t.Elapsed.TotalSeconds) s; it ended by itself: $($d.HasExited); folder there now: $(Test-Path $local)"
+              if (-not $g.Open -and -not $d.HasExited) { $x = Say @('repair', 'tick'); $how += "; repair tick by hand: exit=$($x.Code) $($x.Out) $($x.Err)" }
+            } finally {
+              Stop-Process -Id $d.Id -Force -ErrorAction SilentlyContinue
+              $gone = $d.WaitForExit(15000)
+            }
+            $how += "; that cysd is gone: $gone"
+          }
+          Rec 'gate' ($g.Open -and $gone) "$($g.Said) | $how"
+
+          if ($script:fails.Count -gt 0) { throw ("SW FAIL: " + ($script:fails -join ', ')) }
+          if ($script:rows -ne 18) { throw "SW: $($script:rows) rows judged, not 18" }
+          Write-Host "OK: SW 18 of 18 rows PASS"
+
+      # ─────────────────────────────────────────────────────────────────────────
       # T4 무중단 재설치 스모크 (W4 잠금 무관 배치 + P1b 잔해청소 — nsis-hooks.nsh의 실기기 검증).
       # 핵심 assert: 라이브 데몬+세션 위로 setup.exe /S 재설치 → 데몬 PID 불변·세션 생존·
       # 배치 증거(★2026-08-29 W4 오라클: 같은 버전 재설치는 스왑을 단락하므로 prev 미생성이 정상 —
@@ -798,6 +913,7 @@ jobs:
       # 이 기능은 "업데이트=전 세션 사망" 불안을 없애는 축이라 실기기 검증 없이 출하 금지.
       # ─────────────────────────────────────────────────────────────────────────
       - name: T4 무중단 재설치 스모크 (rename-swap 데몬 생존)
+        if: ${{ !cancelled() }}
         shell: pwsh
         timeout-minutes: 10
         run: |
@@ -964,6 +1080,7 @@ jobs:
       #   (체크리스트 P6). 이미지 잠금은 rename 이 허용되므로 성공이 정답이다.
       # ─────────────────────────────────────────────────────────────────────────
       - name: T4-14 이미지 잠금 업그레이드 회귀 (잠긴 구 cys.exe 위로 성공)
+        if: ${{ !cancelled() }}
         shell: pwsh
         timeout-minutes: 10
         run: |
@@ -1083,6 +1200,7 @@ jobs:
       #      (무사망 — 전 pane kill 금지 앵커의 이 레인 대리검체).
       # ─────────────────────────────────────────────────────────────────────────
       - name: T4-15 배타 핸들 거부 회귀 (exit 4 + 4토큰 + 구본 무손상 + 재실행 치유)
+        if: ${{ !cancelled() }}
         shell: pwsh
         timeout-minutes: 10
         run: |
@@ -1304,6 +1422,7 @@ jobs:
       # 실패 시 throw(=게이트) — T4 관용과 정합. mac unix 하네스(javis_phoenix_harness.py)는 무접촉.
       # ─────────────────────────────────────────────────────────────────────────
       - name: T5 피닉스 Windows 패리티 스모크 (무손실 복원 S1~S5 + KeepAlive)
+        if: ${{ !cancelled() }}
         shell: pwsh
         timeout-minutes: 20   # ★백스톱: 케이스⑦ RestartOnFailure 실전 재기동 지연 ~4분(예산 420s)+①~⑥ ~3분+오버헤드 → ~11-12분·여유 상향(hang은 스모크 롤링 워치독이 잡음) · ★0.14.56 ⑩/⑩b(훅) 최악 2×90s 추가 → ~15분[추정 — 윈도우 실측 전]
         env:
@@ -1349,6 +1468,7 @@ jobs:
       #   이 걸음의 `native` 조건이 이 러너의 진짜 기본 코드페이지(cp1252)이고, cp949·cp1252 끼움쇠 조건이 함께 돈다.
       #   시험이 조건마다 실제 인코딩 값을 찍는다 — 로그에서 `조건 native: stdout=cp1252` 를 확인한다.
       - name: T5b 피닉스 기본 인코딩 내성 (PYTHONUTF8 없이 — cp1252 네이티브 + cp949·cp1252 끼움쇠)
+        if: ${{ !cancelled() }}
         shell: pwsh
         timeout-minutes: 10
         run: |
@@ -1382,6 +1502,7 @@ jobs:
       #   Do not write the suite file name in the step title or comments (see the T6 note below) — the $t line is
       #   the only evidence that this lane runs it.
       - name: T5c HUD 브리지 구독 읽기 기본 인코딩 내성 (PYTHONUTF8 없이 — 러너 네이티브 코드페이지)
+        if: ${{ !cancelled() }}
         shell: pwsh
         timeout-minutes: 10
         run: |
@@ -1538,6 +1659,7 @@ jobs:
       #   b  uninstall.exe /S -> task gone
       #   c  the task absent, then uninstall.exe /S -> the uninstall completes
       - name: R2 A5248 cysd task across update and uninstall
+        if: ${{ !cancelled() }}
         shell: pwsh
         timeout-minutes: 15
         run: |
@@ -1619,4 +1741,71 @@ jobs:
           } else { Rec 'c' $false 'NOT RUN: setup.exe /S did not hold' }
           if ($script:fails.Count -gt 0) { throw ("R2 A5248 FAIL: " + ($script:fails -join ', ')) }
           Write-Host 'OK: R2 A5248 a1 a2 b c PASS'
+          exit 0
+
+      # T7 (CEO A7917, term 3): the automatic start of Claude, by the SHIPPED app. No verb of cys or cysd runs it: only the app does
+      # (src-tauri/src/main.rs:703, asked by ui/src/main.ts:11998 once its first terminal stands). So the app itself is started here, as
+      # after a first installation: clean home, the records of the install window, a stand-in claude.exe that writes down how it was called.
+      # LAST step of the job: it needs a computer without a daemon. "FAIL" = Claude was not started, or wrongly, twice, without its mark, or the
+      # app ended by itself: a hard red. "NOT MEASURED" = the way there broke, which says nothing about the app: an ::error line with that title,
+      # and the job is not failed by it. It is no PASS: the head reads the line, and the automatic start stays unmeasured.
+      - name: T7 automatic start of Claude by the shipped app (NOT MEASURED does not block, the head reads it)
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        timeout-minutes: 12
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          function Lost($why) { Write-Host "::error title=T7 NOT MEASURED::$($why -replace '\s+', ' ')"; exit 0 }
+          function Bad($why) { Write-Host "::error title=T7 FAIL::$why"; throw "T7 FAIL: $why" }
+          trap { if ("$_" -notlike 'T7 FAIL*') { Lost "line $($_.InvocationInfo.ScriptLineNumber): $_" }; break }   # what breaks unforeseen is the way, too
+          # the runner's own daemon of the steps before: ended by its number, never by name
+          foreach ($p in @(Get-Process -Name cys-app, cysd -ErrorAction SilentlyContinue)) { Write-Host "ends $($p.Id) $($p.Path)"; Stop-Process -Id $p.Id -Force }
+          Start-Sleep -Seconds 3
+          if (Get-Process -Name cys-app, cysd -ErrorAction SilentlyContinue) { Lost 'an old cysd or cys-app still runs' }
+          $cysHome = Join-Path $env:USERPROFILE '.cys'
+          $dir = Join-Path $env:LOCALAPPDATA 'cys'   # the program's folder AND the daemon's records (state.rs:7274): an old list of seats would come back
+          if (Test-Path $cysHome) { Rename-Item $cysHome '.cys-before-t7' }
+          if (Test-Path $dir) { Rename-Item $dir 'cys-before-t7' }
+          $setup = Get-ChildItem target/release/bundle/nsis/*-setup.exe | Select-Object -First 1
+          if (-not $setup) { Lost 'setup.exe is missing' }
+          $p = Start-Process -FilePath $setup.FullName -ArgumentList '/S' -PassThru -Wait
+          Start-Sleep -Seconds 6
+          $app = Join-Path $dir 'cys-app.exe'; $cys = Join-Path $dir 'cys.exe'
+          if ($p.ExitCode -ne 0 -or -not (Test-Path $app)) { Lost "setup.exe /S exit=$($p.ExitCode), cys-app.exe there=$(Test-Path $app)" }
+          # the stand-in for Claude, where the real installer puts it: one line per call beside itself
+          $bin = Join-Path $env:USERPROFILE '.local\bin'
+          New-Item -ItemType Directory -Force $bin | Out-Null
+          $claude = Join-Path $bin 'claude.exe'; $said = Join-Path $bin 't7-said.txt'
+          if (Test-Path $claude) { Lost 'a claude.exe stands there already' }
+          $src = Join-Path $env:RUNNER_TEMP 't7_claude.rs'
+          Set-Content -Path $src -Encoding utf8NoBOM -Value 'use std::io::Write; fn main() { let a: Vec<String> = std::env::args().skip(1).collect(); let p = std::env::current_exe().unwrap().with_file_name("t7-said.txt"); let mut f = std::fs::OpenOptions::new().create(true).append(true).open(p).unwrap(); writeln!(f, "{}|{}", a.join(" "), std::env::var("CLAUDE_CONFIG_DIR").unwrap_or_default()).unwrap(); }'
+          & rustc -o $claude $src
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path $claude)) { Lost 'the stand-in claude.exe was not built' }
+          # the two records of the install window (src/agent_install.rs:233 and :569)
+          New-Item -ItemType Directory -Force $cysHome | Out-Null
+          @{ schema = 1; state = 'done'; run_id = 't7'; app_version = '0.15.6'; clis = @{ claude = @{ selected = $true; verdict = 'installed'; path = $claude; bin_dir = $bin } } } |
+            ConvertTo-Json -Depth 6 | Set-Content -Encoding utf8NoBOM (Join-Path $cysHome 'agent-cli-install.json')
+          @{ schema = 1; decision = 'install_selected'; decided_at = '2026-12-23T00:00:00Z'; selected = @('claude') } |
+            ConvertTo-Json -Depth 6 | Set-Content -Encoding utf8NoBOM (Join-Path $cysHome 'agent-cli-consent.json')
+          $marker = Join-Path $cysHome '.claude-autostart.json'
+          try { $run = Start-Process -FilePath $app -PassThru; $null = $run.Handle } catch { Bad "the app could not be started: $_" }
+          $until = (Get-Date).AddSeconds(300)
+          while ((Get-Date) -lt $until -and -not (Test-Path $said)) { if ($run.HasExited) { break }; Start-Sleep -Seconds 3 }
+          Start-Sleep -Seconds 25   # a second start would come now: the app asks again up to 6 times, 3 s apart
+          $list = (& $cys list 2>&1) -join "`n"; $listRc = $LASTEXITCODE
+          Write-Host "app ended: $($run.HasExited); cys list rc=$listRc"; Write-Host $list
+          foreach ($m in [regex]::Matches($list, 'surface:\d+')) { Write-Host "== $($m.Value)"; Write-Host ((& $cys read-screen --surface $m.Value 2>&1) -join "`n") }
+          foreach ($f in $marker, (Join-Path $cysHome '.claude-autostart-failure.json'), $said) { Write-Host "$f : $(if (Test-Path $f) { Get-Content $f -Raw } else { 'not there' })" }
+          $died = $run.HasExited
+          if (-not $died) { Stop-Process -Id $run.Id -Force }
+          if ($died) { Bad "the app ended by itself, exit=$($run.ExitCode)" }
+          if ($listRc -ne 0) { Lost 'the app started no daemon' }
+          if (-not ($list -match 'surface:\d+')) { Lost 'the app opened no terminal (its page did not come up)' }
+          if (-not (Test-Path $said)) { Bad "Claude was not started; marker there=$(Test-Path $marker)" }
+          $lines = @(Get-Content $said)
+          $want = "--dangerously-skip-permissions|$(Join-Path $cysHome 'claude')"
+          if ($lines.Count -ne 1 -or $lines[0] -ne $want) { Bad "called $($lines.Count) times: $($lines -join ' / ') (want once: $want)" }
+          if (-not (Test-Path $marker)) { Bad 'started, but the mark for one start only is missing' }
+          Write-Host 'T7 PASS: the shipped app started Claude once, with its flag and its folder'
           exit 0

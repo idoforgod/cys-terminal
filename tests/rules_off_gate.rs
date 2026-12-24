@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 #[path = "support/his_terminal.rs"]
 mod his_terminal;
+#[path = "support/machine_switch.rs"]
+mod machine_switch;
 
 const SOUL: &str = "soul.md";
 const HIS: &str = "His line that waits.";
@@ -13,6 +15,7 @@ const HIS: &str = "His line that waits.";
 fn switched_on(case: &str) -> (PathBuf, PathBuf) {
     let home = std::env::temp_dir().canonicalize().unwrap().join(format!("rules-off-gate-{case}-{}", std::process::id()));
     let base = home.join(".cys/pack");
+    machine_switch::unset(&home);
     std::fs::create_dir_all(base.join("directives")).unwrap();
     for (file, text) in cys::pack::PACK_ALL.iter().filter(|(file, _)| is_rule(file)) {
         std::fs::write(base.join(file), text).unwrap();
@@ -159,6 +162,7 @@ fn r7_the_switch_of_the_machine_names_the_waiting_line_too() {
     let (code, said) = in_his_terminal(&home, &["off", "--machine"]);
     assert_eq!(code, 0, "{said}");
     assert!(said.contains("지금부터 적용") && said.contains(HIS), "the line that comes in force is not named: {said}");
+    machine_switch::unset(&home); // the next group on this runner starts as a new machine too
 }
 
 /// His typed line is good for one time. `off --machine` over two packs asks for it once, and without it writes nothing in either.

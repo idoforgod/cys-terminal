@@ -38,5 +38,8 @@ RUST_MIN_STACK = { value = "8388608", force = false }
 # 0.14.1 수리 마커. 문자열 grep 은 오검출로 부적합 판명, PE 파싱 고정).
 # UCRT(api-ms-win-crt-*)는 Windows 10+ OS 동봉이라 정적화 대상이 아니어도 안전하지만,
 # crt-static 은 vcruntime·UCRT 를 함께 정적화한다(tier-1 지원 경로).
+# 0.15.6: /STACK = 8 MiB for the main thread of every Windows program, as macOS and Linux give it. Windows gives 1 MiB, and every verb of
+# cys passes clap's command tree on that thread: 97 KB in a release build, 2.1 MB in a debug build, which overflowed at once
+# (0xC00000FD, windows-health 51518003710). RUST_MIN_STACK above does not reach the main thread. Checked in windows-build.yml (SW-stack).
 [target.'cfg(all(windows, target_env = "msvc"))']
-rustflags = ["-C", "target-feature=+crt-static"]
+rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=/STACK:8388608"]

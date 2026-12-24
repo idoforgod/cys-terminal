@@ -188,7 +188,7 @@ fn a_file_that_cannot_be_put_back_loses_no_other_file() {
     assert!(!line.contains('\n'), "one sentence: {line}");
     for (path, bytes) in &old {
         let now = fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-        let rel = path.strip_prefix(&pack).unwrap().to_string_lossy().into_owned();
+        let rel = path.strip_prefix(&pack).unwrap().to_string_lossy().replace('\\', "/");
         let new = [rewritten.to_string(), format!("{PRISTINE_DIR}/{rewritten}")].contains(&rel) && now == shipped(rewritten).as_bytes();
         assert!(&now == bytes || new, "{rel} is neither the old file nor the new one");
     }

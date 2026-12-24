@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 #[path = "support/his_terminal.rs"]
 mod his_terminal;
+#[path = "support/machine_switch.rs"]
+mod machine_switch;
 
 const SOUL: &str = "soul.md";
 const MASTER: &str = "directives/MASTER_DIRECTIVE.md";
@@ -23,6 +25,7 @@ fn switched_on(case: &str, own: &str) -> (PathBuf, PathBuf) {
 fn shipped(case: &str) -> (PathBuf, PathBuf) {
     let home = std::env::temp_dir().canonicalize().unwrap().join(format!("rules-switch-{case}-{}", std::process::id()));
     let base = home.join(".cys/pack");
+    machine_switch::unset(&home);
     std::fs::create_dir_all(base.join("directives")).unwrap();
     for (file, text) in cys::pack::PACK_ALL.iter().filter(|(file, _)| is_rule(file)) {
         std::fs::write(base.join(file), text).unwrap();
@@ -417,7 +420,7 @@ fn off_for_the_machine_brings_back_every_pack_that_it_turns_off() {
 #[test]
 fn off_in_a_lane_goes_back_when_the_machine_is_off_already() {
     let (home, base, dept) = two_packs("lane-after");
-    std::fs::write(home.join(".cys/living-rules"), "off\n").unwrap();
+    std::fs::write(machine_switch::at(&home), "off\n").unwrap();
     switch(&home, &dept.pack, "off");
     is_back(&dept, "after off in the lane");
     assert!(on_disk(&base.pack) == base.living, "the base was not asked");
@@ -435,7 +438,7 @@ fn off_in_a_lane_goes_back_when_the_machine_is_off_already() {
 #[test]
 fn off_is_not_said_where_nobody_can_tell_what_is_listed() {
     let (home, base) = switched_on("cannot-tell", "");
-    std::fs::write(home.join(".cys/living-rules"), "off\n").unwrap();
+    std::fs::write(machine_switch::at(&home), "off\n").unwrap();
     let listed: serde_json::Value = serde_json::from_str(&list(&base)).unwrap();
     let archive = base.join("round/_archive");
     std::fs::rename(archive.join(format!("rules-{}", listed["version"].as_str().unwrap())), archive.join("moved-away")).unwrap();

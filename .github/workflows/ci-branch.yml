@@ -945,7 +945,7 @@ jobs:
 
       # 2언어 파리티 하네스가 rustc 를 단독 호출한다(크레이트 의존 0 불변식의 기계 증명).
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.100.1
 
       # rustc 단독 컴파일(파리티 덤퍼)엔 캐시가 불요하지만, 말미의 `cargo test --bin cys` 리허설
       # (W8)은 전체 의존 그래프를 빌드한다 — release.yml 관례(swatinem)와 동형으로 캐시를 건다.
@@ -2232,7 +2232,7 @@ jobs:
       # CI-RUNALL (0.15.2): both PTY steps run even after a red suite step; the job still ends red. `always()` cannot skip them.
       - name: Setup Rust for Unix PTY vendor tests
         if: always()
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.100.1
 
       - name: Unix PTY allocator tests (Linux, blocking)
         if: always()
