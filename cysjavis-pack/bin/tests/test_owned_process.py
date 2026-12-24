@@ -2677,5 +2677,8 @@ if __name__ == '__main__':
         print(json.dumps({'executable': sys.executable, 'version': sys.version, 'platform': sys.platform}), flush=True)
         run=unittest.main(exit=False, testRunner=unittest.TextTestRunner(resultclass=CaseStartResult))
         if os.name == 'nt' and run.result.wasSuccessful():
-            print('C03-WINDOWS-NATIVE-OK',flush=True)
+            skipped=len(run.result.skipped); line='C03-WINDOWS-NATIVE-OK: %d ran, %d of %d skipped' % (run.result.testsRun-skipped,skipped,run.result.testsRun)
+            print(line,flush=True)
+            if os.environ.get('C03_END_LINE'):
+                Path(os.environ['C03_END_LINE']).write_text(line+'\n')
         sys.exit(0 if run.result.wasSuccessful() else 1)

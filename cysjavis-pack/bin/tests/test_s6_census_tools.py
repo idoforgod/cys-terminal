@@ -1,6 +1,7 @@
 """Public CLI controls for the optional S6 evidence tools."""
 
 import hashlib
+import importlib
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,24 @@ ENV = {"PATH": "/usr/bin:/bin", "LANG": "C", "GIT_CONFIG_NOSYSTEM": "1",
        "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0"}
 
 
+def apple_frameworks():
+    """The two framework folders the tools know (javis_census_io.py)."""
+    sys.path.insert(0, str(BIN))
+    try:
+        return importlib.import_module("javis_census_io").APPLE_FRAMEWORK_ROOTS
+    finally:
+        sys.path.remove(str(BIN))
+
+
+def python_for_the_tools():
+    """bin/python3.x of a framework is a small starter: it runs a second program, Python.app, and the tools' profile allows
+    one program only. They know Apple's pair and check its signature. The Python of any other framework (python.org: the
+    one at GitHub) is given to them as its real program, so that the profile is measured and not the starter."""
+    runtime = Path(sys.base_prefix).resolve()
+    real = runtime / "Resources/Python.app/Contents/MacOS/Python"
+    return str(real) if real.is_file() and runtime.parent not in apple_frameworks() else sys.executable
+
+
 class CensusTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(dir=Path(tempfile.gettempdir()).resolve())
@@ -22,7 +41,7 @@ class CensusTests(unittest.TestCase):
         self.root = Path(temp.name)
 
     def tool(self, name, *arguments, rc=0):
-        answer = subprocess.run([sys.executable, "-B", str(BIN / (name + ".py")),
+        answer = subprocess.run([python_for_the_tools(), "-B", str(BIN / (name + ".py")),
                                  *map(str, arguments)], cwd=self.root, env=ENV,
                                 capture_output=True, text=True)
         self.assertEqual(answer.returncode, rc, answer.stdout + answer.stderr)
@@ -430,9 +449,12 @@ class CensusTests(unittest.TestCase):
     def test_w3_framework_python_boots_inside_same_no_fork_profile(self):
         script = self.root / "version_fixture.py"
         script.write_text("print('interpreter fixture ran')\n")
+        # /usr/bin/python3 runs the Python of the selected Xcode; at GitHub that is Xcode_<number>.app, a folder the tools
+        # do not know. So it is told to take the first one they know; without any it runs as it is, and the test is red.
+        known = [str(root.parents[3]) for root in apple_frameworks() if root.is_dir() and root.resolve() == root]
         answer = subprocess.run(
             ["/usr/bin/python3", "-B", str(BIN / "javis_unit_runner.py"), "run", "--script", str(script)],
-            cwd=self.root, env=ENV, capture_output=True, text=True,
+            cwd=self.root, env=dict(ENV, DEVELOPER_DIR=known[0]) if known else ENV, capture_output=True, text=True,
         )
         self.assertEqual(answer.returncode, 0, answer.stdout + answer.stderr)
         self.assertIn("interpreter fixture ran", json.loads(answer.stdout)["stdout"])

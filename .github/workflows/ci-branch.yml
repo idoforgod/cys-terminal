@@ -32,6 +32,9 @@ permissions:
 
 jobs:
   # 잡1 — macOS: 레인 목록 대조 + 선언/유령집계 팩 스위트 회귀.
+  # K3 (0.15.6): `if: ${{ !cancelled() }}` on every step after the first check: a red step hides no later one, and the job still ends red.
+  #   "No `if:`" in a note further down means a condition that can leave a check out; this one cannot. No time limit of its own: green runs
+  #   to the end took 3 h 03 to 3 h 20 (12-05, 12-07, 12-09), GitHub ends a job after 6 h.
   macos-rust-pack:
     runs-on: macos-latest
     steps:
@@ -141,6 +144,10 @@ jobs:
                       "CI-RUNALL (0.15.2): the macOS pack steps and both Unix PTY steps run even after an earlier red step, so "
                       "one push shows every red file. `always()` cannot skip a step and the job still ends red. Only this exact "
                       "text is registered: every other condition stays refused.",
+                  "${{ !cancelled() }}":
+                      "K3 (0.15.6): in macos-rust-pack every step after the first check runs even after an earlier red step, unless "
+                      "the run is cancelled. On 12-23 one red step hid 24 later checks after 90 min. It cannot skip a step "
+                      "and the job still ends red.",
               },
               "release": {
                   "matrix.target == 'aarch64-apple-darwin'":
@@ -879,6 +886,7 @@ jobs:
       #   깨지지 않았음을 증명한다. stdlib 만 쓰므로 setup-python 앞이어도 된다(1초 안쪽).
       #   ★`if:` 를 달지 않는다(돌지 않는 초록 금지).
       - name: 레인 예행 도구 — 역방향 축(파일→등재) + 자기 검체 (D3)
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -uo pipefail
@@ -905,6 +913,7 @@ jobs:
       #   그리고 이 스텝은 **오탐도 그대로 빨강**이다 — 그게 fail-closed 의 값이다. 걸리면 스캐너를
       #   완화하지 말고 팩 콘텐츠 쪽을 placeholder 규약으로 정규화하라.
       - name: 팩 콘텐츠 발행 hard-gate (태그 레인과 동일 호출 · 브랜치 선행)
+        if: ${{ !cancelled() }}
         run: bash scripts/scan-pack-secrets.sh
 
       # ★(0.14.31 통합 · CONTRACTS E-4 ②) 이 잡의 python3 를 3.12 로 **고정**한다.
@@ -926,6 +935,7 @@ jobs:
       #   안에 알 수 있어야 한다"는 배치 근거(위 스텝 머리말)를 setup-python 설치 시간이
       #   깨서는 안 된다. 그 아래 모든 python 스텝은 이 3.12 를 쓴다.
       - name: Setup Python 3.12
+        if: ${{ !cancelled() }}
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -936,6 +946,7 @@ jobs:
       #   ①드리프트(재합성==커밋본) ②표지 핀 구·신 템플릿 공통 실존 ③템플릿 내 bash 스니펫 실행 스모크.
       #   존재-단언은 이 리포 관례(`[ -f ] || exit 1`) — 생성기 미랜딩 상태의 초록은 거짓말이다.
       - name: CEO_TEMPLATE 재합성 드리프트 게이트 (gen --check)
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -euo pipefail
@@ -945,11 +956,13 @@ jobs:
 
       # 2언어 파리티 하네스가 rustc 를 단독 호출한다(크레이트 의존 0 불변식의 기계 증명).
       - name: Setup Rust
+        if: ${{ !cancelled() }}
         uses: dtolnay/rust-toolchain@1.100.1
 
       # rustc 단독 컴파일(파리티 덤퍼)엔 캐시가 불요하지만, 말미의 `cargo test --bin cys` 리허설
       # (W8)은 전체 의존 그래프를 빌드한다 — release.yml 관례(swatinem)와 동형으로 캐시를 건다.
       - name: Rust cache
+        if: ${{ !cancelled() }}
         uses: swatinem/rust-cache@v2
         with:
           key: ci-branch
@@ -971,6 +984,7 @@ jobs:
       #   여기서 지키는 건 나머지 62종의 재현성이고, C71 은 로컬 팩 환경 검증 소관이다.
       # 예산: 1회 약 2.6s → 5회 약 13s (측정치).
       - name: 게이트 대장 회귀(test_report_gate) + flake 게이트 N=5 (macOS)
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -euo pipefail
@@ -1003,6 +1017,7 @@ jobs:
       #   의존 0 이라는 불변식의 기계 증명 — 상세는 그 파일 헤더). 러너 PATH 에 rustc 가 있다.
       # 예산: 컴파일 포함 약 1s(로컬 측정 · 조합 1024건 기준).
       - name: 선언 파서 2언어 파리티 (골든 픽스처 + 조합 1024건 · macOS)
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -euo pipefail
@@ -1043,8 +1058,16 @@ jobs:
         run: |
           set -euo pipefail
           # CI-RUNALL (0.15.2): every listed file runs; a red or missing file is counted and fails the step at its end.
+          nothing_ran() {   # $1 = what one test file printed: true if all its tests were skipped, or if it says nothing but SKIP and its closing "...-OK"
+            local n k
+            n="$(sed -nE 's/^Ran ([0-9]+) tests? in .*/\1/p' "$1" | tail -1)"
+            k="$(sed -nE 's/^OK .*skipped=([0-9]+).*/\1/p' "$1" | tail -1)"
+            if [ -n "$n" ]; then [ "$n" -le "${k:-0}" ]; else grep -q '^SKIP' "$1" && [ "$(grep -cvE -e '^SKIP' -e '^[A-Z0-9-]+-OK[[:space:]]*$' -e '^[[:space:]]*$' "$1")" = 0 ]; fi
+          }
           ran=0
           failed=0
+          unrun=""
+          out="$(mktemp)"
           # ★W8(2026-08-16): v4-repair 스위트 3종 편입 — 부서 이름검증(`launch --help` 실사고 회귀 핀)·
           #   preflight C03 두 축 상태기계·CONTENT_PINS↔디렉티브 패리티(P0 스큐 봉인). 전부 격리
           #   HOME/목 바이너리 하네스라 러너 자기완결(라이브 무접촉) — 3완전 레인 동시 등재(대칭).
@@ -1226,15 +1249,20 @@ jobs:
             [ -f "$f" ] || { echo "::error::테스트 파일 누락: $f (git add 누락 의심)" >&2; failed=$((failed+1)); continue; }
             echo "== $t (mac) =="
             rc=0
-            CYS_PACK_DIR="$(mktemp -d)" python3 "$f" || rc=$?
-            ran=$((ran+1))
+            CYS_PACK_DIR="$(mktemp -d)" python3 "$f" > "$out" 2>&1 || rc=$?
+            cat "$out"
+            if [ "$rc" -eq 0 ] && nothing_ran "$out"; then
+              unrun="$unrun $t"; failed=$((failed+1)); echo "::error::pack suite: $t skipped every test: NOT MEASURED (macOS)" >&2
+            else
+              ran=$((ran+1))
+            fi
             echo "pack suite: $t rc=$rc"
             if [ "$rc" -ne 0 ]; then
               echo "::error::pack suite: $t rc=$rc (macOS)" >&2
               failed=$((failed+1))
             fi
           done
-          echo "pack suite: ran=$ran failed=$failed"
+          echo "pack suite: ran=$ran failed=$failed skipped whole:$unrun"
           # ★0.15.2 INTEG-CIROWS: the work-context store suite of S1-CONTEXT (unit 20) - tests/ctxstore, 183 tests, run through
           #   its one binding run_inherited.py (the unit's ROWS NEEDED 8). macOS lanes only: the store swaps records with
           #   renameatx_np and copies with clonefileat (macOS calls). Not a `test_` token, so the lane gate does not see it - the
@@ -1322,6 +1350,16 @@ jobs:
       #     'fix/**']` 이고 통합 브랜치 `fix/0.14.30-bugfix` 가 `fix/**` 에 매치한다(실측).
       # CI-RUNALL (0.15.2): `if: always()` below only adds a run after an earlier red step (the job still ends red); the
       #   "no if:" rule above is about conditions that can skip a step.
+      # K3 (0.15.6): one file of the next step, and two parts of another, measure a real cysd and skip without one. The first cargo call stood
+      #   further down, so they had never run before a tag. Built here and not earlier: the steps above run as before.
+      - name: Build cysd for the next step (macOS)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          CYS_PACK_DIR="$(mktemp -d)" cargo build --bin cysd
+          [ -x target/debug/cysd ]
+
       - name: 팩 검체 — 레인·상태 격리군 (IG-35 1단계 · macOS)
         if: always()
         shell: bash
@@ -1340,6 +1378,10 @@ jobs:
               rc=$r
             fi
           done
+          # K3 (0.15.6): both files print SKIP and end 0 when there is no cysd, or when it does not start. Here that is red, not green.
+          if grep -HE '^SKIP' /tmp/ig35-test_cysd_accept_emfile.log || grep -HE '^SKIP [13] ' /tmp/ig35-test_sandbox_state_isolation.log; then
+            echo "::error::NOT MEASURED: a test of this step that needs cysd skipped (the line above names it)"; rc=1
+          fi
           exit $rc
 
       # ★WP-7 R3(0.14.31 · 독립 재유도 지적 2·5): **안 도는 검체는 게이트가 아니다** 의 재발.
@@ -1424,11 +1466,18 @@ jobs:
       # C-S9-1 (0.15.6): the suites of 0.15.6 that no lane ran (scripts/lane-parity-rehearsal.sh, part 3, named 37; the three others need
       #   the pinned parser wheels and are listed there with that reason). All run, then one verdict.
       - name: Suites of 0.15.6 (pack and release tools, macOS)
+        if: ${{ !cancelled() }}
         shell: bash
         timeout-minutes: 20
         run: |
           set -euo pipefail
-          ran=0; failed=0
+          nothing_ran() {   # $1 = what one test file printed: true if all its tests were skipped, or if it says nothing but SKIP and its closing "...-OK"
+            local n k
+            n="$(sed -nE 's/^Ran ([0-9]+) tests? in .*/\1/p' "$1" | tail -1)"
+            k="$(sed -nE 's/^OK .*skipped=([0-9]+).*/\1/p' "$1" | tail -1)"
+            if [ -n "$n" ]; then [ "$n" -le "${k:-0}" ]; else grep -q '^SKIP' "$1" && [ "$(grep -cvE -e '^SKIP' -e '^[A-Z0-9-]+-OK[[:space:]]*$' -e '^[[:space:]]*$' "$1")" = 0 ]; fi
+          }
+          ran=0; failed=0; unrun=""
           for t in test_a4578_a5 test_a4578_a5_cys_dept test_a4578_a5_f_launch test_a4578_a5_p5_remove \
                    test_a4578_m1_red test_a4578_s0_red test_a4578_s2 test_a4578_s2b test_a4578_s9_r1 test_a4578_s9_r2 \
                    test_a4578_s9_red test_binary_release_entry test_bound_release_promotion test_copy_drift_pre_tag \
@@ -1443,14 +1492,16 @@ jobs:
             rc=0
             env -u CYS_SOCKET -u CYS_GATE_LANE_SOCKET -u CYS_SOUL -u CYS_ROLE HOME="$(mktemp -d)" CYS_PACK_DIR="$(mktemp -d)" CYS_STATE_DIR="$(mktemp -d)" \
                 JAVIS_ROOT="$(mktemp -d)" python3 -B "$f" > "$RUNNER_TEMP/s9-$t.log" 2>&1 || rc=$?
-            ran=$((ran+1))
+            if [ "$rc" -eq 0 ] && nothing_ran "$RUNNER_TEMP/s9-$t.log"; then unrun="$unrun $t"; echo "SKIP $t - it skipped every test: NOT MEASURED"; else ran=$((ran+1)); fi
             tail -3 "$RUNNER_TEMP/s9-$t.log"
             [ "$rc" -eq 0 ] || { tail -60 "$RUNNER_TEMP/s9-$t.log"; echo "::error::$t rc=$rc"; failed=$((failed+1)); }
           done
-          echo "suites of 0.15.6: ran=$ran failed=$failed"
-          [ "$failed" -eq 0 ] && [ "$ran" -eq 34 ]
+          echo "suites of 0.15.6: ran=$ran failed=$failed skipped whole:$unrun"
+          # test_release_input_pins needs the saved pages (CYS_SAVED_V2_EVIDENCE), which no workflow has: it is run by hand before a tag
+          [ "$failed" -eq 0 ] && [ "$ran" -eq 33 ] && [ "$unrun" = " test_release_input_pins" ]
 
       - name: verify_win_crt 게이트 도구 밀폐 스위트 (macOS)
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -euo pipefail
@@ -1466,6 +1517,7 @@ jobs:
       #   임시 디렉터리 사본만 변조 · stdlib 전용 · 네트워크 0 · 실측 1초 미만.
       #   pack-release 미편입 사유는 위 '팩 스위트 레인 대조' ALLOWED 등재 참조.
       - name: 버전 SOT 게이트 음성 대조 (mutation · macOS)
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -euo pipefail
@@ -1478,6 +1530,7 @@ jobs:
       #   release 레인과 **같은 커밋에 동시 편입**한다(한쪽만 넣으면 그 레인의 초록이 거짓 신호).
       #   pack-release 미편입 사유는 위 '팩 스위트 레인 대조' ALLOWED 등재 참조.
       - name: 릴리스 게이트 회귀 그물 음성 대조 (test_release_postprocess_gate · macOS)
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -euo pipefail
@@ -1494,6 +1547,7 @@ jobs:
       # Rust 측은 `scripts/todo_scan_dump.rs` 를 rustc 단독 컴파일해 돌린다(크레이트 의존 0 증명).
       # 예산: 컴파일 포함 약 1s(로컬 측정).
       - name: todo 스캔 집합 2언어 파리티 (C1·C2 동일 파일 집합 · macOS)
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -euo pipefail
@@ -1533,6 +1587,7 @@ jobs:
       #   **별도 스텝**으로 분리한다. 프로세스가 아예 다르므로 러너가 앞 프로세스를 거둔
       #   경우까지 덮는다(bash trap EXIT 보다 넓다 · W-C 권고 ⓑ).
       - name: cargo test --bin cys (릴리스 승격 전 리허설 · macOS)
+        if: ${{ !cancelled() }}
         id: cys_rehearsal
         shell: bash
         run: |
@@ -1646,6 +1701,7 @@ jobs:
           exit "$gate_status"
 
       - name: cargo test --bin cysd (데몬 단위 검체 · 브랜치 레인 편입 · macOS)
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -euo pipefail
@@ -1681,7 +1737,7 @@ jobs:
           printf '%s\n' "::error title=cysd-mac 로그::$(tail -20 "$LOG" | esc)"
           exit "$rc"
 
-      - name: C8 UNMEASURED marker gate (branch macOS)
+      - name: C8 UNMEASURED marker gate (C8 python3 marker only · branch macOS)
         if: always()
         shell: bash
         run: |
@@ -1707,6 +1763,7 @@ jobs:
       #   밀폐: 임시 폴더의 가짜 cargo 와 시스템 도구(/usr/bin·/bin)만 쓴다(진짜 cargo·네트워크 무접촉 · 로컬 맥 실측 약 2초). pack-release·release 미편입 사유는 위 레인 대조 게이트의
       #   ALLOWED("test_ci_branch_cysd_step") 등재 참조. ★`if:` 를 달지 않는다(돌지 않는 초록 금지). 데몬 검체 스텝 **뒤**에 둔다 — 앞에 두면 이 검체가 붉을 때 데몬 검체가 건너뛰어진다.
       - name: 맥 데몬 검체 스텝의 실패 판독 음성 대조 (가짜 cargo · 종료 코드·annotation · macOS)
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -euo pipefail
@@ -1719,6 +1776,7 @@ jobs:
       #   import from test_ci_branch_cysd_step.py, which the D3 reverse axis (file -> registration) cannot see, so that gate was red.
       #   Branch lane only: ALLOWED("test_unix_pty_results") in the lane-parity gate above gives the reason. ★No `if:`.
       - name: Unix PTY result-gate controls (fake cargo · both Unix step bodies · macOS)
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -euo pipefail
@@ -1729,6 +1787,7 @@ jobs:
       # ★(0.14.55 P8 · H-10) 릴리스 게이트 모집단 판정자 + 결합 가드, 이름으로 등재. 두 파일을 한 스텝에서
       #   돌린다 — 판정자의 정확성이 가드의 전제에 달려 있어 둘을 떼면 드리프트가 검사 없이 지나간다.
       - name: release gate population predicate and its coupling guard
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -euo pipefail
@@ -1738,6 +1797,7 @@ jobs:
 
       # ★(0.14.55 P8 · T-H06-B) windows-health 의 failures.py 를 떼어 돌려 덤프가 잘리지 않는지 잰다.
       - name: deadman dump survives the windows-health failures parser
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -euo pipefail
@@ -1746,6 +1806,7 @@ jobs:
           PYTHONDONTWRITEBYTECODE=1 python3 "$f"
 
       - name: C8 CI reader controls (isolated logs and fake cargo)
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -euo pipefail
@@ -1760,6 +1821,7 @@ jobs:
       #   self-test before every publication; this step makes the same file a branch signal before the tag.
       #   Branch lane only: ALLOWED("test_release_verify") in the lane-parity gate above gives the reason. ★No `if:`.
       - name: release-verify.py hermetic suite (publication gate incl. Windows SAC statement)
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -euo pipefail
@@ -1772,6 +1834,7 @@ jobs:
       #   for secret-scan.sh, and plain U16TextOnlyB docstring (with planted controls). Branch lane only:
       #   ALLOWED("test_forward_scrub") in the lane-parity gate above gives the reason. ★No `if:`.
       - name: Forward-scrub guard (Q9-SCRUB regression + planted controls)
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -euo pipefail
@@ -1780,6 +1843,7 @@ jobs:
           PYTHONDONTWRITEBYTECODE=1 python3 "$f"
 
       - name: Windows --help gate step pin (release.yml + windows-build.yml)
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -euo pipefail
@@ -1792,6 +1856,7 @@ jobs:
       #   (temp folders only, no network). Branch lane only: ALLOWED("test_homepage_switch") in the lane-parity gate above gives
       #   the reason. ★No `if:`.
       - name: Homepage switch controls (staging verify, order, guards, kill/resume/rollback)
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -euo pipefail
@@ -1804,6 +1869,7 @@ jobs:
       #   network). Branch lane only: ALLOWED("test_download_page_check") in the lane-parity gate above gives the reason.
       #   ★No `if:`.
       - name: Homepage download-page check controls (profiles, closed world, advisory contract, pin CLI)
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -euo pipefail
@@ -1821,6 +1887,7 @@ jobs:
       #   ★`if:` 를 달지 않는다(돌지 않는 초록 금지) — 레인 대조 게이트의 MUST_RUN_TOKENS 가 이 실행 줄의 존재와 무조건 실행을 핀한다(R2F-PK · A4 n6). 스크립트는 맥이 아니면 '건너뜀'(통과)이지만
       #   **맥인데 otool 이 없으면 판정 불가(exit 2)** 다(R2F-PK · A4 m2 — 종전에는 이것도 건너뜀이었다). 이 잡은 macOS 전용이라 건너뜀은 일어나지 않는다.
       - name: cysd 산출물 IOReport 링크 게이트 (otool -L · macOS)
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -euo pipefail
@@ -1832,6 +1899,7 @@ jobs:
       #   늘 초록인 검사와 구별되지 않는다"). 밀폐: 임시 폴더의 가짜 uname·otool 과 도구 링크만 쓰고 PATH 를 그 폴더 하나로 한정한다(실측 약 2초 · 라이브 무접촉). pack-release·release 미편입 사유는 위
       #   레인 대조 게이트의 ALLOWED("test_check_no_ioreport_link") 등재 참조. ★`if:` 를 달지 않는다(돌지 않는 초록 금지).
       - name: IOReport 링크 게이트 스크립트 음성 대조 (가짜 otool · 0/1/2 · macOS)
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -euo pipefail
@@ -1846,12 +1914,14 @@ jobs:
       #   the list only shrinks). A reviewed `wallclock: guard <reason>` comment on the deciding line accepts one test, and every
       #   accepted one is printed and counted. Read-only stdlib Python, no build. ★No `if:` (a check that does not run is green).
       - name: Wall-clock premise ratchet (new tests must not rest on a sleep or deadline · macOS)
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -euo pipefail
           python3 scripts/check_wallclock_premise.py
 
       - name: Wall-clock premise ratchet controls (planted premises red · tree green · macOS)
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -euo pipefail
@@ -1866,6 +1936,7 @@ jobs:
       #   경보. 격리·직렬화 근거는 위 리허설 스텝과 동일(CYS_PACK_DIR mktemp = 러너 실팩·홈
       #   의존 차단 · --test-threads=1 = env 뮤텍스 스위트 직렬 실행).
       - name: cargo test --lib (팩 계약·병합 엔진 스위트 · macOS)
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -euo pipefail
@@ -1890,6 +1961,7 @@ jobs:
       #   touch 는 기존 파일을 절단하지 않아 실물 스테이징이 있는 로컬 재현과도 공존한다.
       # 예산: 콜드 시 tauri 의존 그래프 추가 빌드 수 분(위 Rust cache 가 흡수) · 웜 실측 1s 미만.
       - name: cargo test -p cys-app --bins (GUI env 대칭 핀 · macOS)
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -euo pipefail
@@ -1906,6 +1978,7 @@ jobs:
       # A5248 requires a real-template CI compile and a Windows run. CEO A5457 approved these combined pins after independent verification.
       # Check both the Git blob and CRLF checkout. Windows bundle config stays at v0.14.56.
       - name: Windows installer hook identity (0.15.6 row 6 + A5248 · D5 · macOS)
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -euo pipefail
@@ -1932,6 +2005,7 @@ jobs:
       #     이 스텝이 GitHub 러너에서 실제로 도는지는 이 스텝을 담은 커밋의 첫 push 에서 처음 확인된다
       #     (작성 시점 실측은 로컬 macOS 뿐).
       - name: 윈도우 교차 타입체크 (scripts/win-typecheck.sh · cys-app 전체 · macOS)
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -euo pipefail
@@ -2099,7 +2173,7 @@ jobs:
   #   `scripts/lane-parity-rehearsal.sh` 5단계가 두 토큰 집합의 **정확한 일치**를 잰다.
   # Scope: the existing pack Python loop is followed by R-PTY-1 Unix vendor tests.
   # Release parity (rustc), secret scans, product builds, tar and signing run elsewhere.
-  # The existing Python loop's tokens and execution body remain unchanged.
+  # The existing Python loop's tokens remain unchanged; since K3 (0.15.6) a file that skips every test does not count as run.
   # ★`if:` 없음 · `continue-on-error` 없음 — 돌지 않는 초록도, 붉어도 통과하는 초록도 금지.
   ubuntu-pack-suite:
     runs-on: ubuntu-latest
@@ -2142,8 +2216,16 @@ jobs:
           set -euo pipefail
           echo "== [pack][ubuntu] release.yml pack-artifacts 와 동일 토큰 집합 · 동일 env 격리 =="
           # CI-RUNALL (0.15.2): every listed file runs; a red or missing file is counted and fails the step at its end.
+          nothing_ran() {   # $1 = what one test file printed: true if all its tests were skipped, or if it says nothing but SKIP and its closing "...-OK"
+            local n k
+            n="$(sed -nE 's/^Ran ([0-9]+) tests? in .*/\1/p' "$1" | tail -1)"
+            k="$(sed -nE 's/^OK .*skipped=([0-9]+).*/\1/p' "$1" | tail -1)"
+            if [ -n "$n" ]; then [ "$n" -le "${k:-0}" ]; else grep -q '^SKIP' "$1" && [ "$(grep -cvE -e '^SKIP' -e '^[A-Z0-9-]+-OK[[:space:]]*$' -e '^[[:space:]]*$' "$1")" = 0 ]; fi
+          }
           ran=0
           failed=0
+          unrun=""
+          out="$(mktemp)"
           # ★0.15.2 INTEG-CIROWS3 (RULING-INTEG-DRYRUN-01 R-8/R-10) - 6 tokens on the line after the CIROWS-2 line:
           #   test_rules_13b_placed / 13c_hooks / 13c_pins / 13c_release (S1-RULES, dryrun R-8), test_inject_context_size
           #   (INTEG-INJECT-SIZE), test_mission_harness_filter (AUTOCONT check 14z; leaves lane-parity's UNREGISTERED_OK
@@ -2214,8 +2296,9 @@ jobs:
             [ -f "$f" ] || { echo "::error::선언·유령집계 테스트 파일 누락: $f (git add 누락 의심)" >&2; failed=$((failed+1)); continue; }
             echo "== [pack] declared-state test: $t =="
             rc=0
-            CYS_PACK_DIR="$(mktemp -d)" python3 "$f" || rc=$?
-            ran=$((ran+1))
+            CYS_PACK_DIR="$(mktemp -d)" python3 "$f" > "$out" 2>&1 || rc=$?
+            cat "$out"
+            if [ "$rc" -eq 0 ] && nothing_ran "$out"; then unrun="$unrun $t"; else ran=$((ran+1)); fi
             echo "pack suite: $t rc=$rc"
             if [ "$rc" -ne 0 ]; then
               echo "::error::[pack] 선언·유령집계 게이트 실패($t) — 배송 팩 회귀. 서명 전 차단." >&2
@@ -2226,7 +2309,9 @@ jobs:
           #   macOS calls (read, not measured on Linux). Said here, not left silent.
           echo "SKIP (linux) cysjavis-pack/bin/tests/ctxstore/run_inherited.py - macOS calls (renameatx_np, clonefileat); the macOS lanes run it"
           # CI-RUNALL verdict: the step fails here, after every listed file has run.
-          echo "pack suite: ran=$ran failed=$failed"
+          echo "pack suite: ran=$ran failed=$failed skipped whole:$unrun"
+          # K3 (0.15.6): a file that skips every test is not counted as run. One does so here, by design: macOS only, the macOS job runs it.
+          [ "$unrun" = " test_cysd_accept_emfile" ] || { echo "::error::pack suite: skipped whole:$unrun (expected: test_cysd_accept_emfile alone)"; exit 1; }
           [ "$failed" -eq 0 ] || exit 1
 
       # CI-RUNALL (0.15.2): both PTY steps run even after a red suite step; the job still ends red. `always()` cannot skip them.

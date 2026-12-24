@@ -453,7 +453,7 @@ def t_e2e_daemon(td, conds):
     if os.name == "nt" or not cysd or not cys or not os.path.exists(cysd) or not os.path.exists(cys) or ("locale", "cp949") not in conds:
         print("건너뜀 E(격리 데몬 끝에서 끝): 조건 미성립 — PHOENIX_HARNESS_CYSD=%s PHOENIX_CYS=%s locale:cp949=%s"
               % (bool(cysd), bool(cys), ("locale", "cp949") in conds))
-        return
+        return "PART E NOT RUN"
     root = tempfile.mkdtemp(prefix="cysE", dir="/tmp")     # 유닉스 소켓 경로 길이 한도 때문에 짧은 자리
     home = os.path.join(root, "h"); sd = os.path.join(root, "s"); ph_home = os.path.join(sd, "phoenix")
     for p in (home, ph_home, os.path.join(root, "t")):
@@ -535,11 +535,11 @@ def main():
             t_extra(td, child, cond)
         t_gen_manual_crlf(td, child)
         t_source_pins()
-        t_e2e_daemon(td, conds)
+        part_e = t_e2e_daemon(td, conds)
     finally:
         shutil.rmtree(td, ignore_errors=True)
     ok = all(_results)
-    print("\n%d/%d PASS" % (sum(_results), len(_results)))
+    print("\n%d/%d PASS%s" % (sum(_results), len(_results), ", " + part_e if part_e else ""))
     sys.exit(0 if ok else 1)
 
 

@@ -123,14 +123,16 @@ jobs:
             --app-version "$(grep -m1 '"version"' src-tauri/tauri.conf.json | sed -E 's/.*"([0-9][0-9.]*)".*/\1/')" \
             --source win-src
 
-      - name: C-03 owned process native Windows (bundled Python)
+      - name: C-03 owned process native Windows (bundled Python · 37 of 112 tests skipped)
         timeout-minutes: 10
         shell: bash
         run: |
           set -euo pipefail
           # Native Job/spawn/no-console tests; local macOS skips are not evidence.
           # -B protects the staged runtime and pack from bytecode writes.
-          C03_TEST_BASH="$(cygpath -w "$PWD/src-tauri/runtime/git/bin/bash.exe")" src-tauri/runtime/python/python.exe -B -u cysjavis-pack/bin/tests/test_owned_process.py
+          C03_END_LINE="$(cygpath -w "$RUNNER_TEMP/c03-end.txt")" C03_TEST_BASH="$(cygpath -w "$PWD/src-tauri/runtime/git/bin/bash.exe")" src-tauri/runtime/python/python.exe -B -u cysjavis-pack/bin/tests/test_owned_process.py
+          # the name of this step says 37 of 112; with another number it is red, so that the name stays true
+          grep -q '^C03-WINDOWS-NATIVE-OK: 75 ran, 37 of 112 skipped' "$RUNNER_TEMP/c03-end.txt" || { echo "::error::C-03: the step's name is wrong now: $(cat "$RUNNER_TEMP/c03-end.txt")"; exit 1; }
 
 
       - name: Build Windows x64 (Tauri → NSIS setup.exe)
@@ -1421,7 +1423,7 @@ jobs:
       # 스모크는 checkout 된 repo 경로에서 직접 실행(pack 임베드 비의존)하고 동봉 python3 + 설치된 cys/cysd 를 구동한다.
       # 실패 시 throw(=게이트) — T4 관용과 정합. mac unix 하네스(javis_phoenix_harness.py)는 무접촉.
       # ─────────────────────────────────────────────────────────────────────────
-      - name: T5 피닉스 Windows 패리티 스모크 (무손실 복원 S1~S5 + KeepAlive)
+      - name: T5 피닉스 Windows 패리티 스모크 (무손실 복원 S1~S5 + KeepAlive) · restart by the Task Scheduler only watched, NOT SEEN does not block
         if: ${{ !cancelled() }}
         shell: pwsh
         timeout-minutes: 20   # ★백스톱: 케이스⑦ RestartOnFailure 실전 재기동 지연 ~4분(예산 420s)+①~⑥ ~3분+오버헤드 → ~11-12분·여유 상향(hang은 스모크 롤링 워치독이 잡음) · ★0.14.56 ⑩/⑩b(훅) 최악 2×90s 추가 → ~15분[추정 — 윈도우 실측 전]
@@ -1467,7 +1469,7 @@ jobs:
       #   복원이 종료코드 1」을 한 번도 보지 못했다(설치된 앱의 phoenix-restore.log 에는 찍혀 있었다 — 런 37852313440).
       #   이 걸음의 `native` 조건이 이 러너의 진짜 기본 코드페이지(cp1252)이고, cp949·cp1252 끼움쇠 조건이 함께 돈다.
       #   시험이 조건마다 실제 인코딩 값을 찍는다 — 로그에서 `조건 native: stdout=cp1252` 를 확인한다.
-      - name: T5b 피닉스 기본 인코딩 내성 (PYTHONUTF8 없이 — cp1252 네이티브 + cp949·cp1252 끼움쇠)
+      - name: T5b 피닉스 기본 인코딩 내성 (PYTHONUTF8 없이 — cp1252 네이티브 + cp949·cp1252 끼움쇠 · PART E NOT RUN)
         if: ${{ !cancelled() }}
         shell: pwsh
         timeout-minutes: 10
@@ -1487,7 +1489,7 @@ jobs:
           & $py $t
           $code = $LASTEXITCODE
           if ($code -ne 0) { throw "T5b: 피닉스 기본 인코딩 내성 시험 실패 (exit=$code)" }
-          Write-Host "OK: T5b 피닉스 기본 인코딩 내성 통과"
+          Write-Host "OK: T5b 피닉스 기본 인코딩 내성 통과 · PART E NOT RUN (the restore with a real daemon: the test has it for macOS and Linux only)"
           exit 0
       # ─────────────────────────────────────────────────────────────────────────
       # ★(0.14.49 · A2) office HUD bridge — event reader under the runner's native code page, **no PYTHONUTF8**.
@@ -1746,27 +1748,81 @@ jobs:
       # T7 (CEO A7917, term 3): the automatic start of Claude, by the SHIPPED app. No verb of cys or cysd runs it: only the app does
       # (src-tauri/src/main.rs:703, asked by ui/src/main.ts:11998 once its first terminal stands). So the app itself is started here, as
       # after a first installation: clean home, the records of the install window, a stand-in claude.exe that writes down how it was called.
-      # LAST step of the job: it needs a computer without a daemon. "FAIL" = Claude was not started, or wrongly, twice, without its mark, or the
-      # app ended by itself: a hard red. "NOT MEASURED" = the way there broke, which says nothing about the app: an ::error line with that title,
-      # and the job is not failed by it. It is no PASS: the head reads the line, and the automatic start stays unmeasured.
-      - name: T7 automatic start of Claude by the shipped app (NOT MEASURED does not block, the head reads it)
+      # It needs a computer without a daemon. "FAIL" = Claude was not started, or wrongly, twice, without its mark, or the app ended by itself.
+      # "NOT MEASURED" = the way there broke, which says nothing about the app. Both are red: only "T7 PASS" is a pass.
+      # On Windows the office bridge (runtime\python\python3.exe, src/bin/cysd/main.rs:2074) and its `cys events` outlive the cysd of the steps
+      # before and keep files of the install folder open, so it could not be put aside (run 51531064796). So T7 prints every living process of
+      # ours at its start and at its end, and ends by number what runs from that folder.
+      - name: T7 automatic start of Claude by the shipped app (NOT MEASURED is red too)
         if: ${{ !cancelled() }}
         shell: pwsh
         timeout-minutes: 12
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $false
-          function Lost($why) { Write-Host "::error title=T7 NOT MEASURED::$($why -replace '\s+', ' ')"; exit 0 }
-          function Bad($why) { Write-Host "::error title=T7 FAIL::$why"; throw "T7 FAIL: $why" }
+          $script:printed = $false
+          function At-End { if (-not $script:printed) { $script:printed = $true; try { Ours 'at the end of T7' } catch { Write-Host "the list at the end broke: $_" } } }
+          function Lost($why) { At-End; Write-Host "::error title=T7 NOT MEASURED::T7 NOT MEASURED: $($why -replace '\s+', ' ')"; exit 1 }
+          function Bad($why) { At-End; Write-Host "::error title=T7 FAIL::$why"; throw "T7 FAIL: $why" }
           trap { if ("$_" -notlike 'T7 FAIL*') { Lost "line $($_.InvocationInfo.ScriptLineNumber): $_" }; break }   # what breaks unforeseen is the way, too
-          # the runner's own daemon of the steps before: ended by its number, never by name
-          foreach ($p in @(Get-Process -Name cys-app, cysd -ErrorAction SilentlyContinue)) { Write-Host "ends $($p.Id) $($p.Path)"; Stop-Process -Id $p.Id -Force }
-          Start-Sleep -Seconds 3
-          if (Get-Process -Name cys-app, cysd -ErrorAction SilentlyContinue) { Lost 'an old cysd or cys-app still runs' }
+          # --- the same lines in T7 and T8: what is ours, print it, end it by its number ---
           $cysHome = Join-Path $env:USERPROFILE '.cys'
-          $dir = Join-Path $env:LOCALAPPDATA 'cys'   # the program's folder AND the daemon's records (state.rs:7274): an old list of seats would come back
-          if (Test-Path $cysHome) { Rename-Item $cysHome '.cys-before-t7' }
-          if (Test-Path $dir) { Rename-Item $dir 'cys-before-t7' }
+          $dir = Join-Path $env:LOCALAPPDATA 'cys'   # the program's folder AND the daemon's records (state.rs:7274)
+          $root = $dir + [IO.Path]::DirectorySeparatorChar
+          function Below($path) { return "$path".StartsWith($root, [StringComparison]::OrdinalIgnoreCase) }
+          function Where-Is($p) { try { return "$($p.Path)" } catch { return '' } }
+          function Loaded($p) { return @($p.Modules | ForEach-Object { $_.FileName } | Where-Object { Below $_ } | Sort-Object -Unique) }
+          function Ours($when) {
+            Write-Host "== living processes of ours, $when. holds = its program file and what it has loaded from the install folder; a DATA file held open (office-bridge.log) cannot be seen without a tool from outside"
+            $win = @{}; if ($IsWindows) { Get-CimInstance Win32_Process | ForEach-Object { $win[[int]$_.ProcessId] = $_ } }
+            $n = 0
+            foreach ($p in Get-Process) {
+              $w = $win[$p.Id]; $line = if ($w) { "$($w.CommandLine)" } else { "$($p.CommandLine)" }
+              if (-not ((Below (Where-Is $p)) -or $p.Name -in 'cys', 'cysd', 'cys-app', 'python3', 'claude', 'msedgewebview2' -or $line -match '[\\/]\.?cys[\\/]')) { continue }
+              $n++
+              $up = if ($w) { [int]$w.ParentProcessId } else { "$($p.Parent.Id)" }
+              $upName = (Get-Process | Where-Object { "$($_.Id)" -eq "$up" }).Name; if (-not $upName) { $upName = 'gone' }
+              $since = try { $p.StartTime.ToString('HH:mm:ss') } catch { '?' }
+              $holds = try { (Loaded $p | ForEach-Object { $_.Substring($root.Length) }) -join ', ' } catch { "not readable: $_" }
+              Write-Host "  $($p.Id) $($p.Name) | started $since | parent $up ($upName) | $($line.Substring(0, [Math]::Min(400, $line.Length)))"
+              Write-Host "      holds: $(if ($holds) { $holds } else { 'no program file of the install folder' })"
+            }
+            Write-Host "  in all: $n"
+          }
+          function End-Ours {
+            # only what runs from the install folder. The handle is taken first, so the number cannot pass to another program; then the path is read again.
+            for ($i = 1; $i -le 10; $i++) {
+              $left = @(Get-Process | Where-Object { Below (Where-Is $_) })
+              if ($left.Count -eq 0) { break }
+              foreach ($p in $left) {
+                try {
+                  $null = $p.Handle; $p.Refresh(); $path = Where-Is $p
+                  if (-not (Below $path)) { continue }
+                  $p.Kill(); Write-Host "round ${i}: ended $($p.Id) $path, gone: $($p.WaitForExit(10000))"
+                } catch { Write-Host "round ${i}: $($p.Id) $_" }
+              }
+              Start-Sleep -Seconds 2
+            }
+            $left = @(Get-Process | Where-Object { Below (Where-Is $_) })
+            if ($left.Count -gt 0) { Lost "still alive in the install folder: $(($left | ForEach-Object { "$($_.Id) $(Where-Is $_)" }) -join ', ')" }
+            $old = @(Get-Process -Name cys-app, cysd -ErrorAction SilentlyContinue)
+            if ($old.Count -gt 0) { Lost "a cysd or cys-app of another folder runs: $(($old | ForEach-Object { "$($_.Id) $(Where-Is $_)" }) -join ', ')" }
+            Write-Host 'nothing runs from the install folder any more'
+          }
+          # --- end of the same lines ---
+          Ours 'at the start of T7'
+          End-Ours
+          function Aside($path, $name) {
+            for ($n = 1; Test-Path $path; $n++) {
+              try { Rename-Item $path $name; Write-Host "$path put aside at try $n" } catch {
+                $why = "$_"; Write-Host "$path, try $n of 10: $why"
+                if ($n -ge 10) { Lost "$path could not be put aside in 10 tries: $why (who may hold it: the list above)" }
+                Start-Sleep -Seconds 3
+              }
+            }
+          }
+          Aside $cysHome '.cys-before-t7'
+          Aside $dir 'cys-before-t7'   # an old list of seats would come back
           $setup = Get-ChildItem target/release/bundle/nsis/*-setup.exe | Select-Object -First 1
           if (-not $setup) { Lost 'setup.exe is missing' }
           $p = Start-Process -FilePath $setup.FullName -ArgumentList '/S' -PassThru -Wait
@@ -1797,6 +1853,7 @@ jobs:
           Write-Host "app ended: $($run.HasExited); cys list rc=$listRc"; Write-Host $list
           foreach ($m in [regex]::Matches($list, 'surface:\d+')) { Write-Host "== $($m.Value)"; Write-Host ((& $cys read-screen --surface $m.Value 2>&1) -join "`n") }
           foreach ($f in $marker, (Join-Path $cysHome '.claude-autostart-failure.json'), $said) { Write-Host "$f : $(if (Test-Path $f) { Get-Content $f -Raw } else { 'not there' })" }
+          At-End   # while the app still runs: its page (msedgewebview2), cysd and the seats are in this list
           $died = $run.HasExited
           if (-not $died) { Stop-Process -Id $run.Id -Force }
           if ($died) { Bad "the app ended by itself, exit=$($run.ExitCode)" }
@@ -1808,4 +1865,199 @@ jobs:
           if ($lines.Count -ne 1 -or $lines[0] -ne $want) { Bad "called $($lines.Count) times: $($lines -join ' / ') (want once: $want)" }
           if (-not (Test-Path $marker)) { Bad 'started, but the mark for one start only is missing' }
           Write-Host 'T7 PASS: the shipped app started Claude once, with its flag and its folder'
+          exit 0
+
+      # T8 (CEO A7958): an update and a removal while the office bridge outlives its cysd, as on a user's Windows (the app's own update ends
+      # cysd alone, src-tauri/src/main.rs:10211). Twice: cysd up, the bridge serves its port, cysd ended by force, an old cysd.exe in its
+      # place, setup.exe /S; then uninstall.exe /S. Red: the update does not go through, or a program file that the bridge held is still the
+      # old one in its place (it cannot be opened for writing then), or the office page does not come once the new cysd is up (CEO A7962; an old
+      # bridge that still answers is printed, not red). What a removal leaves is printed by name and is red only if it does not end with 0.
+      # No bridge = NOT MEASURED = red. LAST step: it removes the app.
+      - name: T8 update and removal with the office bridge alive (NOT MEASURED is red too)
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        timeout-minutes: 20
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $script:fails = @(); $script:rows = 0
+          # a row that is red stays red, also when what comes behind it could not be measured
+          function Lost($why) {
+            try { Ours 'where T8 stopped' } catch { Write-Host "the list broke: $_" }
+            $why = $why -replace '\s+', ' '
+            if ($script:fails.Count -gt 0) { Write-Host "::error title=T8 FAIL::T8 FAIL: $($script:fails -join ', ') (then it stopped: $why)" } else { Write-Host "::error title=T8 NOT MEASURED::T8 NOT MEASURED: $why" }
+            exit 1
+          }
+          function Red($more) { $m = "T8 FAIL: $($script:fails -join ', ')$more"; Write-Host "::error title=T8 FAIL::$m"; throw $m }
+          trap { if ("$_" -notlike 'T8 FAIL*') { Lost "line $($_.InvocationInfo.ScriptLineNumber): $_" }; break }
+          # --- the same lines in T7 and T8: what is ours, print it, end it by its number ---
+          $cysHome = Join-Path $env:USERPROFILE '.cys'
+          $dir = Join-Path $env:LOCALAPPDATA 'cys'   # the program's folder AND the daemon's records (state.rs:7274)
+          $root = $dir + [IO.Path]::DirectorySeparatorChar
+          function Below($path) { return "$path".StartsWith($root, [StringComparison]::OrdinalIgnoreCase) }
+          function Where-Is($p) { try { return "$($p.Path)" } catch { return '' } }
+          function Loaded($p) { return @($p.Modules | ForEach-Object { $_.FileName } | Where-Object { Below $_ } | Sort-Object -Unique) }
+          function Ours($when) {
+            Write-Host "== living processes of ours, $when. holds = its program file and what it has loaded from the install folder; a DATA file held open (office-bridge.log) cannot be seen without a tool from outside"
+            $win = @{}; if ($IsWindows) { Get-CimInstance Win32_Process | ForEach-Object { $win[[int]$_.ProcessId] = $_ } }
+            $n = 0
+            foreach ($p in Get-Process) {
+              $w = $win[$p.Id]; $line = if ($w) { "$($w.CommandLine)" } else { "$($p.CommandLine)" }
+              if (-not ((Below (Where-Is $p)) -or $p.Name -in 'cys', 'cysd', 'cys-app', 'python3', 'claude', 'msedgewebview2' -or $line -match '[\\/]\.?cys[\\/]')) { continue }
+              $n++
+              $up = if ($w) { [int]$w.ParentProcessId } else { "$($p.Parent.Id)" }
+              $upName = (Get-Process | Where-Object { "$($_.Id)" -eq "$up" }).Name; if (-not $upName) { $upName = 'gone' }
+              $since = try { $p.StartTime.ToString('HH:mm:ss') } catch { '?' }
+              $holds = try { (Loaded $p | ForEach-Object { $_.Substring($root.Length) }) -join ', ' } catch { "not readable: $_" }
+              Write-Host "  $($p.Id) $($p.Name) | started $since | parent $up ($upName) | $($line.Substring(0, [Math]::Min(400, $line.Length)))"
+              Write-Host "      holds: $(if ($holds) { $holds } else { 'no program file of the install folder' })"
+            }
+            Write-Host "  in all: $n"
+          }
+          function End-Ours {
+            # only what runs from the install folder. The handle is taken first, so the number cannot pass to another program; then the path is read again.
+            for ($i = 1; $i -le 10; $i++) {
+              $left = @(Get-Process | Where-Object { Below (Where-Is $_) })
+              if ($left.Count -eq 0) { break }
+              foreach ($p in $left) {
+                try {
+                  $null = $p.Handle; $p.Refresh(); $path = Where-Is $p
+                  if (-not (Below $path)) { continue }
+                  $p.Kill(); Write-Host "round ${i}: ended $($p.Id) $path, gone: $($p.WaitForExit(10000))"
+                } catch { Write-Host "round ${i}: $($p.Id) $_" }
+              }
+              Start-Sleep -Seconds 2
+            }
+            $left = @(Get-Process | Where-Object { Below (Where-Is $_) })
+            if ($left.Count -gt 0) { Lost "still alive in the install folder: $(($left | ForEach-Object { "$($_.Id) $(Where-Is $_)" }) -join ', ')" }
+            $old = @(Get-Process -Name cys-app, cysd -ErrorAction SilentlyContinue)
+            if ($old.Count -gt 0) { Lost "a cysd or cys-app of another folder runs: $(($old | ForEach-Object { "$($_.Id) $(Where-Is $_)" }) -join ', ')" }
+            Write-Host 'nothing runs from the install folder any more'
+          }
+          # --- end of the same lines ---
+          $cys = Join-Path $dir 'cys.exe'; $cysd = Join-Path $dir 'cysd.exe'; $un = Join-Path $dir 'uninstall.exe'
+          $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\cys'; $mark = Join-Path $dir 'cys-install-failure.txt'
+          $setup = Get-ChildItem target/release/bundle/nsis/*-setup.exe | Select-Object -First 1
+          if (-not $setup) { Lost 'setup.exe is missing' }
+          $want = "$((Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version).0"
+          $built = @{ $cys = Get-ChildItem src-tauri/binaries/cys-*.exe | Select-Object -First 1; $cysd = Get-ChildItem src-tauri/binaries/cysd-*.exe | Select-Object -First 1 }
+          function Version($f) { $v = (Get-Item $f).VersionInfo; return "$($v.FileMajorPart).$($v.FileMinorPart).$($v.FileBuildPart).$($v.FilePrivatePart)" }
+          function Sha($f) { return $(if (Test-Path $f) { (Get-FileHash -Algorithm SHA256 $f).Hash } else { 'not there' }) }
+          function Rec($id, $ok, $note) {
+            $script:rows++; Write-Host "T8-$id RESULT: $(if ($ok) { 'PASS' } else { 'FAIL' })  $note"
+            if (-not $ok) { Write-Host "::error title=T8-$id FAIL::T8-$id FAIL: $($note -replace '\s+', ' ')"; $script:fails += $id }
+          }
+          function Setup { $p = Start-Process -FilePath $setup.FullName -ArgumentList '/S' -PassThru -Wait; Start-Sleep -Seconds 3; return $p.ExitCode }
+          # one cys command, bounded; it may not start a daemon of its own
+          function Run($argv, $ms) {
+            $env:CYS_NO_AUTOSTART = '1'
+            try {
+              $p = Start-Process -FilePath $cys -ArgumentList $argv -PassThru -WindowStyle Hidden; $null = $p.Handle
+              if ($p.WaitForExit($ms)) { return $p.ExitCode } else { $p.Kill(); return -1 }
+            } finally { $env:CYS_NO_AUTOSTART = $null }
+          }
+          function Up {
+            $d = Start-Process -FilePath $cysd -PassThru -WindowStyle Hidden; $null = $d.Handle
+            for ($i = 0; $i -lt 30; $i++) {
+              Start-Sleep -Seconds 2
+              if ($d.HasExited) { Lost "cysd ended by itself, exit=$($d.ExitCode)" }
+              if ((Run @('list') 15000) -eq 0) { return $d }
+            }
+            Lost 'cysd did not answer in 60 s'
+          }
+          function Port-Owner { $c = Get-NetTCPConnection -LocalPort 8642 -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1; return $(if ($c) { [int]$c.OwningProcess } else { 0 }) }
+          function Serves { try { return (Invoke-WebRequest 'http://127.0.0.1:8642/health' -TimeoutSec 5).StatusCode -eq 200 } catch { return $false } }
+          # which program answers the office tab with the new cysd up, and does its page come
+          function Office($n) {
+            $clock = [System.Diagnostics.Stopwatch]::StartNew()
+            while (-not (Serves) -and $clock.Elapsed.TotalSeconds -lt 120) { Start-Sleep -Seconds 2 }
+            $owner = Port-Owner
+            $who = if (-not $owner) { 'NOBODY ANSWERS' } elseif ($owner -eq $bridge.Id -and -not $bridge.HasExited) { 'OLD BRIDGE ANSWERS' } else { 'NEW BRIDGE ANSWERS' }
+            $code = 0; $text = ''
+            try { $r = Invoke-WebRequest 'http://127.0.0.1:8642/' -TimeoutSec 20 -SkipHttpErrorCheck; $code = [int]$r.StatusCode; $text = "$($r.Content)" } catch { $text = "no answer: $_" }
+            try { $version = "$((Invoke-RestMethod 'http://127.0.0.1:8642/health' -TimeoutSec 20).pack_version)" } catch { $version = "no answer: $_" }
+            if (-not $version) { $version = 'none (on Windows cysd does not hand its version to the bridge)' }
+            $disk = Join-Path $cysHome 'pack' '.pack-version'; $disk = if (Test-Path $disk) { "$(Get-Content $disk -TotalCount 1)" } else { 'not there' }
+            $start = ($text.Substring(0, [Math]::Min(80, $text.Length))) -replace '\s+', ' '
+            Rec "$n-office" ($code -eq 200 -and $text -match '^\s*<(!doctype html|html)' -and $text.Length -gt 1000) "behind update ${n}: $who, port 8642 is held by $owner (the bridge before the update: $($bridge.Id)); GET / code $code (want 200), $($text.Length) characters (want more than 1000, html): $start | pack_version of /health: $version, .pack-version of the pack the page is read from: $disk"
+          }
+
+          Ours 'at the start of T8'
+          # the task `cysd` of the app that T7 started would bring a cysd back in the middle of this
+          Write-Host "schtasks /End: $((schtasks /End /TN cysd 2>&1) -join ' ')"
+          Write-Host "schtasks /Delete: $((schtasks /Delete /TN cysd /F 2>&1) -join ' ')"
+          End-Ours
+          $code = Setup
+          if ($code -ne 0 -or -not (Test-Path $cysd)) { Lost "the installation before the trial: setup.exe /S exit=$code, cysd.exe there=$(Test-Path $cysd)" }
+          $page = Join-Path $cysHome 'pack' 'bin' 'javis_hud_bridge.py'
+          if (-not (Test-Path $page)) { Write-Host "cys init-pack exit=$(Run @('init-pack') 120000)" }
+          if (-not (Test-Path $page)) { Lost "the pack holds no bridge: $page" }
+
+          $bridge = $null
+          foreach ($n in 1, 2) {
+            $d = Up
+            if ($n -gt 1) { Office ($n - 1) }
+            $was = $script:fails.Count
+            if ($bridge -and $bridge.HasExited) { Write-Host "the bridge $($bridge.Id) ENDED WITH THE UPDATE; the one that serves the port now is taken"; $bridge = $null }
+            if (-not $bridge) {
+              $clock = [System.Diagnostics.Stopwatch]::StartNew()
+              while (-not (Serves) -and $clock.Elapsed.TotalSeconds -lt 120) { Start-Sleep -Seconds 2 }
+              $owner = Port-Owner
+              if (-not $owner) { Lost "no bridge: nobody serves port 8642, $([int]$clock.Elapsed.TotalSeconds) s after cysd $($d.Id) answered" }
+              $bridge = Get-Process -Id $owner; $null = $bridge.Handle
+              if (-not (Below (Where-Is $bridge))) { Lost "port 8642 is served by $owner $(Where-Is $bridge), which is not our bridge" }
+              Write-Host "the bridge is $owner, it serves its port after $([int]$clock.Elapsed.TotalSeconds) s"
+              $held = Loaded $bridge
+              if ($held.Count -eq 0) { Lost 'the program files that the bridge holds could not be read' }
+            }
+            Ours "update ${n}: cysd $($d.Id) and the bridge $($bridge.Id) run"
+            $d.Kill(); $gone = $d.WaitForExit(15000); Start-Sleep -Seconds 5
+            if (-not $gone) { Lost "cysd $($d.Id) did not end" }
+            if ($bridge.HasExited -or -not (Serves)) { Lost "update ${n}: the bridge did not outlive its cysd (ended: $($bridge.HasExited)), so there is nothing to update over" }
+            Write-Host "update ${n}: cysd $($d.Id) ended by force; the bridge $($bridge.Id) lives on and serves its port"
+            # an old cysd.exe in its place (a copy of cmd.exe, as in T4-14), so the update has something to replace
+            for ($i = 1; ; $i++) {
+              try { Copy-Item (Join-Path $env:SystemRoot 'System32' 'cmd.exe') $cysd -Force; break } catch { if ($i -ge 10) { Lost "no old cysd.exe could be put in its place: $_" }; Start-Sleep -Seconds 1 }
+            }
+            if ((Sha $cysd) -eq (Sha $built[$cysd].FullName)) { Lost 'the old cysd.exe is the new one' }
+            $code = Setup
+            Rec "$n-exit" ($code -eq 0) "setup.exe /S over the living bridge: exit=$code (want 0)"
+            Rec "$n-failure-file" (-not (Test-Path $mark)) "cys-install-failure.txt there=$(Test-Path $mark) (want False) $(if (Test-Path $mark) { Get-Content $mark -Raw })"
+            foreach ($f in $cys, $cysd) {
+              $v = if (Test-Path $f) { Version $f } else { 'not there' }; $same = (Sha $f) -eq (Sha $built[$f].FullName)
+              Rec "$n-$(Split-Path $f -Leaf)" ($same -and $v -eq $want) "version $v (want $want), the file of this build: $same (want True)"
+            }
+            $stale = @()
+            foreach ($f in $held) {
+              if (-not (Test-Path $f)) { $stale += "$($f.Substring($root.Length)) is not there"; continue }
+              # ten tries: a scanner lets a new file go again, a program that runs from the old one does not
+              for ($i = 1; ; $i++) {
+                try { [IO.File]::Open($f, 'Open', 'ReadWrite', 'None').Close(); break } catch {
+                  if ($i -ge 10 -or $stale.Count -gt 0) { $stale += "$($f.Substring($root.Length)): $($_.Exception.InnerException.Message)"; break }
+                  Start-Sleep -Seconds 2
+                }
+              }
+            }
+            Rec "$n-files" ($stale.Count -eq 0) "$($held.Count) program files that the bridge held, still the old one in its place or missing: $($stale.Count) (want 0) $($stale -join ' / ')"
+            Write-Host "update ${n}: the bridge lives on behind it: $(-not $bridge.HasExited)"
+            if ($script:fails.Count -gt $was) { Ours "behind update $n, which failed"; Red " (what comes behind update $n was not tried)" }
+          }
+
+          $d = Up
+          Office 2
+          Ours "before the removal: cysd $($d.Id) runs"
+          $p = Start-Process -FilePath $un -ArgumentList '/S' -PassThru -Wait
+          for ($i = 0; $i -lt 90 -and ((Test-Path $un) -or (Test-Path $key)); $i++) { Start-Sleep -Seconds 2 }
+          $ended = -not (Test-Path $un) -and -not (Test-Path $key)
+          Rec 'removal' ($p.ExitCode -eq 0 -and $ended) "uninstall.exe /S exit=$($p.ExitCode) (want 0), uninstall.exe and its key gone=$ended (want True)"
+          Write-Host "behind the removal: the bridge $($bridge.Id) lives on: $(-not $bridge.HasExited), port 8642 is held by $(Port-Owner) (0 = nobody)"
+          Ours 'after the removal'
+          $files = @(if (Test-Path $dir) { Get-ChildItem $dir -Recurse -File -Force -ErrorAction SilentlyContinue -ErrorVariable went | ForEach-Object { $_.FullName.Substring($root.Length) } })
+          $prog = @($files | Where-Object { $_ -match '^(runtime|\.cys-update-trash)[\\/]' -or $_ -match '\.(exe|dll|pyd|node)(\.|$)' })
+          Write-Host "== left in the install folder after the removal: $($prog.Count) program files, $($files.Count - $prog.Count) other files (records of the daemon), $($went.Count) could not be listed, the uninstaller was still at work"
+          $prog | ForEach-Object { Write-Host "  program file: $_" }
+          $files | Where-Object { $_ -notin $prog } | ForEach-Object { ($_ -split '[\\/]')[0] } | Sort-Object -Unique | ForEach-Object { Write-Host "  other: $_" }
+          if ($script:fails.Count -eq 0 -and $script:rows -ne 13) { Lost "$($script:rows) rows judged, not 13" }
+          if ($script:fails.Count -gt 0) { Red '' }
+          Write-Host 'T8 PASS: two updates went through over a living office bridge, the office page came after each, and the removal ended with 0'
           exit 0

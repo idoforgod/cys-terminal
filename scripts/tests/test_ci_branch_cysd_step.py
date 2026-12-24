@@ -3,7 +3,7 @@
 왜 존재하는가: 그 스텝은 브랜치 push 마다 데몬 단위 검체 전량을 돌리는 **차단** 스텝이다. 실패한 검체 이름을 annotation 으로 내게 하면서(종전에는 "exit code 101" 한 줄뿐이라 러너에서만 흔들리는 검체의
 이름을 알 길이 없었다) 본문에 파이프(`| tee`)와 rc 직독·판독 코드가 들어갔다. 그 배선이 한 줄만 틀어져도 — `-e` 를 끄는 줄이 빠지거나 `PIPESTATUS` 색인이 바뀌거나 마지막 `exit` 가 사라지면 —
 **검체가 붉은데 스텝은 초록**이 되거나 판독 코드가 도달 불가가 된다. 레인 대조 게이트는 실행 줄의 존재와 `if:` 만 핀하므로 그 회귀를 보지 못한다(이 저장소의 교리: 통과만 보이는 게이트는 늘 초록인 검사와
-구별되지 않는다). 이 검체가 성공·실패·하네스 이상 갈래와 종료 코드 전달, 그리고 `continue-on-error`·`if:` 부재를 잰다.
+구별되지 않는다). 이 검체가 성공·실패·하네스 이상 갈래와 종료 코드 전달, 그리고 `continue-on-error` 부재와 `if:` 가 `${{ !cancelled() }}` 그대로인지를 잰다.
 
 재는 방식: 워크플로를 YAML 라이브러리 없이 들여쓰기로 읽어(표준 라이브러리만 — CI 의 파이썬에 PyYAML 이 없다) 그 스텝의 `run: |` 블록을 떼고, GitHub 가 `shell: bash` 를 돌리는 방식 그대로
 `bash --noprofile --norc -e -o pipefail <파일>` 로 실행한다. PATH 는 임시 폴더의 가짜 cargo + /usr/bin + /bin 뿐이다(진짜 cargo·네트워크·저장소 빌드 무접촉). 가짜 cargo 는 조각 파일을 순서대로
@@ -441,7 +441,7 @@ class CysdMacStep(unittest.TestCase):
     def test_14_the_step_stays_blocking_and_unconditional(self):
         step = self.step
         self.assertNotIn("continue-on-error", step, "이 스텝은 차단이다 — continue-on-error 를 달면 붉어도 잡이 초록이다(레인 대조 게이트는 이 키를 보지 못한다)")
-        self.assertNotIn("if", step, "이 스텝은 무조건 돈다 — if: 를 달지 않는다(돌지 않는 초록 금지)")
+        self.assertEqual(step.get("if"), "${{ !cancelled() }}", "이 스텝은 앞 스텝이 붉어도 돈다 — 이 조건 하나만 된다: 없으면 앞의 붉음이 이 스텝을 건너뛰게 하고, 다른 조건은 돌지 않는 초록이 된다")
         self.assertEqual(step.get("shell"), "bash", "판독 본문은 bash 를 전제한다(PIPESTATUS)")
         if SHOW:
             print("\n[⑭ 스텝 키] %s" % ", ".join(k for k in step if k != "run"), flush=True)

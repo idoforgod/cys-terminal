@@ -14,7 +14,7 @@ import test_download_page_v2 as replay
 class ReplayGateTests(unittest.TestCase):
     def invoke(self, *args):
         return subprocess.run([sys.executable, "-I", "-B", str(Path(replay.__file__)), *args],
-                              env={"PATH": os.defpath}, capture_output=True, text=True, timeout=20)
+                              env={"PATH": os.defpath}, capture_output=True, text=True, timeout=120)   # only against a hang; the child took 36 s at GitHub on 12-23, the guard was 20
 
     def test_real_replay_requires_an_explicit_evidence_directory(self):
         result = self.invoke("--real-evidence")

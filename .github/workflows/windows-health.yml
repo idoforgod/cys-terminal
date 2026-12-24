@@ -67,7 +67,7 @@ jobs:
   win-lib:
     name: "win-lib (trial, not judged: autostart_run, owner_orders, script_gate, refusing_checks, pack_whole, rules_switch, rules_off_gate, rules_start_check)"
     runs-on: windows-latest
-    timeout-minutes: 120
+    timeout-minutes: 135   # 120 and the 15 more of living_rules
     env:
       PYTHONUTF8: '1'
     steps:
@@ -84,7 +84,7 @@ jobs:
 
       - name: win-lib living_rules
         continue-on-error: true
-        timeout-minutes: 30
+        timeout-minutes: 45   # measured on 12-23: 1,578 s, the limit was 1,800
         shell: bash
         run: |
           set +e
@@ -100,7 +100,7 @@ jobs:
           echo "$rc" > "$D.rc"
           exit "$rc"
 
-      - name: win-lib autostart_run
+      - name: "win-lib autostart_run (trial, red does not block)"
         continue-on-error: true
         timeout-minutes: 2
         shell: bash
@@ -172,7 +172,7 @@ jobs:
           echo "$rc" > "$D.rc"
           exit "$rc"
 
-      - name: win-lib owner_orders
+      - name: "win-lib owner_orders (trial, red does not block)"
         continue-on-error: true
         timeout-minutes: 2
         shell: bash
@@ -208,7 +208,7 @@ jobs:
           echo "$rc" > "$D.rc"
           exit "$rc"
 
-      - name: win-lib script_gate
+      - name: "win-lib script_gate (trial, red does not block)"
         continue-on-error: true
         timeout-minutes: 2
         shell: bash
@@ -226,7 +226,7 @@ jobs:
           echo "$rc" > "$D.rc"
           exit "$rc"
 
-      - name: win-lib refusing_checks
+      - name: "win-lib refusing_checks (trial, red does not block)"
         continue-on-error: true
         timeout-minutes: 2
         shell: bash
@@ -244,7 +244,7 @@ jobs:
           echo "$rc" > "$D.rc"
           exit "$rc"
 
-      - name: win-lib pack_whole
+      - name: "win-lib pack_whole (trial, red does not block)"
         continue-on-error: true
         timeout-minutes: 20
         shell: bash
@@ -264,7 +264,7 @@ jobs:
 
       # The switch-over as a user makes it: the real cys.exe with `rules on`, `off`, `off --machine`, `check` on a scratch home. The first of the
       #   three builds the programs too, so it has the time for that.
-      - name: win-lib rules_switch
+      - name: "win-lib rules_switch (trial, red does not block)"
         continue-on-error: true
         timeout-minutes: 30
         shell: bash
@@ -282,7 +282,7 @@ jobs:
           echo "$rc" > "$D.rc"
           exit "$rc"
 
-      - name: win-lib rules_off_gate
+      - name: "win-lib rules_off_gate (trial, red does not block)"
         continue-on-error: true
         timeout-minutes: 10
         shell: bash
@@ -300,7 +300,7 @@ jobs:
           echo "$rc" > "$D.rc"
           exit "$rc"
 
-      - name: win-lib rules_start_check
+      - name: "win-lib rules_start_check (trial, red does not block)"
         continue-on-error: true
         timeout-minutes: 10
         shell: bash
@@ -951,7 +951,7 @@ jobs:
       #   ★(R1F-PK 후속 · 2026-10-04) 절단 지점이 특정됐다 — 앞의 두 런(9650334f·bde5e557)이 `attach_race_tests::…` 에서 멈췄다(아래 run 의 주석). 그 검체만 이 스텝에서 건너뛰어 뒤 검체의 도달 범위를 본다.
       #   ★(R2F-PK · 2026-10-04) 그 skip 의 결과가 나왔다 — 커밋 bd0a0ca3 의 런(37185687205): 이 스텝이 **끝까지 돌았다**(9분 13초) · 1681 통과 · 195 실패 · 3 무시, 런은 초록(비차단).
       #   "멈춘다 · hwmon 에 닿지 못한다"는 앞 두 커밋의 사실이었고 지금 서술은 아래 run 의 주석이 정본이다.
-      - name: cargo test --bin cysd 감독자 축 (Windows 실기 · IG-31 · 비차단 A10 1단계)
+      - name: cargo test --bin cysd 감독자 축 (Windows 실기 · IG-31 · 비차단 A10 1단계 · trial, red does not block)
         id: cysd_win
         continue-on-error: true
         timeout-minutes: 75
@@ -1399,7 +1399,7 @@ jobs:
       # Tripwire only: the marker's sole emitter, the native_transition_tests submodule of native_publication,
       #   is compiled for macOS/Linux tests only (native_publication itself is compiled on Windows), so no
       #   Windows leg can emit the marker. A green step here carries NO Windows native measurement and no coverage.
-      - name: C8 UNMEASURED marker gate (Windows full and hwmon)
+      - name: C8 UNMEASURED marker gate (C8 python3 marker only · Windows full and hwmon)
         if: always()
         shell: bash
         run: |
@@ -1768,7 +1768,13 @@ jobs:
         shell: bash
         run: |
           set -uo pipefail
-          ran=0; failed=0; skipped=0
+          nothing_ran() {   # $1 = what one test file printed: true if all its tests were skipped, or if it says nothing but SKIP and its closing "...-OK"
+            local n k
+            n="$(sed -nE 's/^Ran ([0-9]+) tests? in .*/\1/p' "$1" | tail -1)"
+            k="$(sed -nE 's/^OK .*skipped=([0-9]+).*/\1/p' "$1" | tail -1)"
+            if [ -n "$n" ]; then [ "$n" -le "${k:-0}" ]; else grep -q '^SKIP' "$1" && [ "$(grep -cvE -e '^SKIP' -e '^[A-Z0-9-]+-OK[[:space:]]*$' -e '^[[:space:]]*$' "$1")" = 0 ]; fi
+          }
+          ran=0; failed=0; skipped=0; unrun=""; out="$(mktemp)"
           # the four safe-io tests run too: test_safe_io guards its POSIX cases (the helper's Windows branch is tested on
           #   fake stat objects), test_safe_io_census is a text census, test_safeio_s1_restore prints its own named SKIP on
           #   Windows, test_safeio_s1_taskgraph skips its FIFO class (skipUnless mkfifo) - read, not measured on Windows.
@@ -1777,8 +1783,8 @@ jobs:
           #   hard link), test_mission_harness_filter (runs javis_mission.py record/path/status; no POSIX-only construct) - read,
           #   not measured on Windows. test_rules_13c_release: green on macOS at 3d658a4f (the R-14 fix is in).
           # ★WINMAP-FIX: POSIX-only cases carry a named skip, and cases whose Windows answer is designed (safe-io refuses every
-          #   write: no plan file, no ledger row, phase-plan exit 1) assert that answer. Counted as run but skipping EVERY case on
-          #   Windows, so green says nothing about Windows for them: test_capgate_cso_brain, test_safeio_s1_taskgraph,
+          #   write: no plan file, no ledger row, phase-plan exit 1) assert that answer. Started here but skipping EVERY case on
+          #   Windows, so green says nothing about Windows for them and they count as skipped, by name (K3, 0.15.6): test_capgate_cso_brain, test_safeio_s1_taskgraph,
           #   test_safeio_s1_restore, test_safeio_hotpath, test_inject_context_size. Checked only on macOS with a model of
           #   Windows; the first real measurement is this step's first run.
           for t in test_brief_lint_materials test_evalbox test_inject_budget test_smart_work_skill test_step_odds \
@@ -1789,10 +1795,15 @@ jobs:
             f="cysjavis-pack/bin/tests/$t.py"
             [ -f "$f" ] || { echo "::error::test file missing: $f"; exit 1; }
             echo "== $t (windows) =="
-            if CYS_PACK_DIR="$(mktemp -d)" python "$f"; then
-              ran=$((ran + 1))
-            else
+            rc=0
+            CYS_PACK_DIR="$(mktemp -d)" python "$f" > "$out" 2>&1 || rc=$?
+            cat "$out"
+            if [ "$rc" -ne 0 ]; then
               failed=$((failed + 1)); echo "::error title=0.15.2 Windows map::$t failed on Windows"
+            elif nothing_ran "$out"; then
+              skipped=$((skipped + 1)); unrun="$unrun $t"; echo "SKIP (windows) $t.py - it skipped every test itself: NOT MEASURED"
+            else
+              ran=$((ran + 1))
             fi
           done
           skip=(
@@ -1812,8 +1823,8 @@ jobs:
             echo "SKIP (windows) $t - $why"
             skipped=$((skipped + 1))
           done
-          echo "0.15.2 Windows map: ran=$ran failed=$failed skipped=$skipped"
-          [ $((ran + failed)) -eq 17 ] && [ "$skipped" -eq 9 ] || { echo "::error::Windows map counts changed (run $((ran + failed)) of 17, skipped $skipped of 9)"; exit 1; }
+          echo "0.15.2 Windows map: ran=$ran failed=$failed skipped=$skipped (by themselves:$unrun)"
+          [ $((ran + failed)) -eq 12 ] && [ "$skipped" -eq 14 ] && [ "$unrun" = " test_capgate_cso_brain test_safeio_s1_restore test_safeio_s1_taskgraph test_inject_context_size test_safeio_hotpath" ] || { echo "::error::Windows map counts changed (run $((ran + failed)) of 12, skipped $skipped of 14, by themselves:$unrun)"; exit 1; }
           [ "$failed" -eq 0 ]
 
       # WIN-GATE-PROBE (0.15.2): measurement only. The role gate hook under Git Bash with native python: forbidden Write inputs of

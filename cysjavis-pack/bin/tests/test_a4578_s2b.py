@@ -77,7 +77,8 @@ B9_ADDED_S = 1.0         # b9: the hook adds less than this against the same sea
 HANG_S = 30.0            # b9: the stub send sleeps this long
 B9_HOOK_MAX_S = HANG_S / 3   # b9: "long before the hang ended" = the hook returned within a third of the hang
 B12_ADDED_MIN_S = 0.9    # b12: the hook waited (head)
-B12_ADDED_MAX_S = 2.0    # b12: the hook stopped waiting (head)
+B12_ADDED_MAX_S = 4.0    # b12: the hook stopped waiting: never more than this (measured 2.36 s at GitHub on 12-23, the limit was 2.0; the stub sleeps 5 s) ...
+B12_SPARE_S = 1.0        # ... and less than this and twice what the hook's ten turns take on this machine in the same run
 TOOL_STUB = "import time\ntime.sleep(5)\n"   # b12: the pack's javis_wakeup.py - sleeps 5 s, writes nothing
 DETACHED = re.compile(r"^detached (\d+)\s*$", re.M)
 SYS_PATH = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
@@ -716,28 +717,40 @@ class S2bRows(unittest.TestCase):
         """b12, the head's words: "the 1 s timeout case (no line) = the hook returns, notice still pending". The lane's bin/
         is a real folder of symlinks to every entry of this pack's bin/ but javis_wakeup.py, which is TOOL_STUB: it sleeps
         5 s and writes nothing, so no "detached" line comes. The notice is queued by the REAL tool (lane.tool). Added time
-        = t1 - t0 as in b9 (t0 = the same seat's start before any notice was queued). The hook waited (added at least
-        B12_ADDED_MIN_S), stopped waiting (added under B12_ADDED_MAX_S), and the notice's pending file is still there,
+        = t1 - t0 (t0 = the fastest of three starts of the same seat before any notice was queued). The hook waited (added at least
+        B12_ADDED_MIN_S), stopped waiting (added under the limit, measured on this machine in the same run), and the notice's pending file is still there,
         unchanged, after the stub ends (bounded poll of the process table). Teardown (Rig.close) kills the stub."""
         rig = Rig(self)
         lane = rig.lane("b12", tool_stub=True)
-        _rc0, _out0, t0 = rig.start(lane)
+        t0 = min(rig.start(lane)[2] for _ in range(3))   # the fastest: noise only adds time, and a slow t0 hides the hook's wait
         rig.enqueue(lane, "b12-task", "b12 notice")
         names = rig.pending(lane)
         if len(names) != 1:
             raise RuntimeError("SETUP: the real enqueue did not leave one pending file: %r" % names)
         pfile = os.path.join(lane.wk, "pending", names[0])
         before = _bytes(pfile)
+        turns = _ten_turns()
         _load_line("b12")   # 0.15.6 G3 (R4 m1): the load before the timed step
         _rc1, _out1, t1 = rig.start(lane)
+        turns = max(turns, _ten_turns())
+        limit = min(B12_ADDED_MAX_S, B12_SPARE_S + 2 * turns)
+        print("b12 added %.2f s, ten turns %.2f s, limit %.2f s" % (t1 - t0, turns, limit), file=sys.stderr, flush=True)
         self.assertGreaterEqual(t1 - t0, B12_ADDED_MIN_S, "the hook did not wait: it added under 0.9 s")
-        self.assertLess(t1 - t0, B12_ADDED_MAX_S, "the hook did not stop waiting: it added 2.0 s or more")
+        self.assertLess(t1 - t0, limit, "the hook did not stop waiting: it added %.2f s or more" % limit)
         end = time.monotonic() + WAIT_S
         while _drain_pids(lane):
             if time.monotonic() >= end:
                 raise RuntimeError("SETUP: the javis_wakeup.py stub did not end within %s s" % WAIT_S)
             time.sleep(POLL_S)
         self.assertEqual(_bytes(pfile), before, "the notice's pending file is gone or changed after the stub ended")
+
+
+def _ten_turns():
+    """b12: the seconds the hook's own wait takes here and now (session-start.sh: ten turns of grep and sleep 0.1)."""
+    t = time.monotonic()
+    subprocess.run(["sh", "-c", '_i=0; while [ $_i -lt 10 ] && ! grep -qx "detached 0" /dev/null; do sleep 0.1; _i=$((_i + 1)); done'],
+                   check=True, timeout=60)
+    return time.monotonic() - t
 
 
 def _load_line(row):

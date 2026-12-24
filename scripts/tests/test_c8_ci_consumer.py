@@ -16,9 +16,9 @@ from test_ci_branch_cysd_step import extract_step
 ROOT = Path(__file__).resolve().parents[2]
 BASH = os.environ.get("CYSD_STEP_BASH") or shutil.which("bash") or "/bin/bash"
 MARKER_STEPS = [
-    ("ci-branch.yml", "C8 UNMEASURED marker gate (branch macOS)", ["cysd-mac.log"]),
+    ("ci-branch.yml", "C8 UNMEASURED marker gate (C8 python3 marker only · branch macOS)", ["cysd-mac.log"]),
     ("release.yml", "C8 UNMEASURED marker gate (release native macOS)", ["c8-release-cysd.log"]),
-    ("windows-health.yml", "C8 UNMEASURED marker gate (Windows full and hwmon)", ["cysd-win/cargo.log", "hwmon-win/cargo.log"]),
+    ("windows-health.yml", "C8 UNMEASURED marker gate (C8 python3 marker only · Windows full and hwmon)", ["cysd-win/cargo.log", "hwmon-win/cargo.log"]),
 ]
 NAME_STEPS = [
     ("ci-branch.yml", "C8 native test names (branch macOS full group)", "cysd-mac.log"),
@@ -40,7 +40,7 @@ def marker():
 GATED_CYSD_LEGS = {
     ("ci-branch.yml", "cargo test --bin cysd (데몬 단위 검체 · 브랜치 레인 편입 · macOS)"): "cysd-mac.log",
     ("release.yml", "phoenix host-level 로직 게이트 (macOS 네이티브)"): "c8-release-cysd.log",
-    ("windows-health.yml", "cargo test --bin cysd 감독자 축 (Windows 실기 · IG-31 · 비차단 A10 1단계)"): "cysd-win/cargo.log",
+    ("windows-health.yml", "cargo test --bin cysd 감독자 축 (Windows 실기 · IG-31 · 비차단 A10 1단계 · trial, red does not block)"): "cysd-win/cargo.log",
     ("windows-health.yml", "cargo test --bin cysd hwmon 검체 (Windows 실기 · 비차단 · 위 전량 스텝과 별개)"): "hwmon-win/cargo.log",
 }
 # Fail-closed flag sets: a flag missing here makes a run count as able to select a native test.
@@ -603,9 +603,9 @@ class C8WorkflowReaderTests(ReaderFixture):
 
     def test_windows_reader_runs_after_both_nonblocking_diagnostics_and_has_no_name_gate(self):
         source = (ROOT / ".github/workflows/windows-health.yml").read_text(encoding="utf-8")
-        gate = source.index("- name: C8 UNMEASURED marker gate (Windows full and hwmon)")
+        gate = source.index("- name: C8 UNMEASURED marker gate (C8 python3 marker only · Windows full and hwmon)")
         self.assertGreater(gate, source.index("- name: hwmon-win 결과 판독"))
-        for name in ["cargo test --bin cysd 감독자 축 (Windows 실기 · IG-31 · 비차단 A10 1단계)",
+        for name in ["cargo test --bin cysd 감독자 축 (Windows 실기 · IG-31 · 비차단 A10 1단계 · trial, red does not block)",
                      "cargo test --bin cysd hwmon 검체 (Windows 실기 · 비차단 · 위 전량 스텝과 별개)"]:
             start = source.index("- name: " + name)
             header = source[start:source.index("        run: |", start)]
@@ -780,7 +780,7 @@ class C8NativeNameTests(ReaderFixture):
 
 class CysdWinFailureListTests(ReaderFixture):
     """windows-health step 9 writes win-cysd-failures.json from cargo.log; run its actual body over real log lines."""
-    STEP = "cargo test --bin cysd 감독자 축 (Windows 실기 · IG-31 · 비차단 A10 1단계)"
+    STEP = "cargo test --bin cysd 감독자 축 (Windows 실기 · IG-31 · 비차단 A10 1단계 · trial, red does not block)"
     EXITED = "activity_tests::exited_seat_serializes_unknown"
     INLINE = "activity_tests::live_quiescing_window_is_reset_pending"
 

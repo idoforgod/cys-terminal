@@ -1082,9 +1082,9 @@ fn a4578_s1_r12_first_answer_wait_holds_at_the_shared_handoff_for_at_most_180s()
     use std::sync::atomic::Ordering;
     crate::delivery::tests::isolate_state_dir_for_thread("a4578-r12");
     let daemon = crate::state::Daemon::new(scratch("r12").join("cysd.sock"));
-    let s = daemon.create_surface(None, Some("sleep 30".into()), None, None, 24, 80).expect("create surface");
+    let s = daemon.create_surface(None, Some("exec sleep 30".into()), None, None, 24, 80).expect("create surface");
     daemon.surfaces.lock().unwrap().insert(s.id, s.clone()); // as force_deliver_rig (G:27893)
-    crate::state::test_panes_settled(&daemon); // the panes print nothing more
+    crate::state::test_panes_settled(&daemon); // the panes print nothing more; "exec": bash 3.2 (login shell of GitHub's Mac) starts sleep as its child, zsh turns into it
     s.pending_queue.lock().unwrap().push_back(daemon.next_queue_entry("r12 held".into(), None, "test"));
     let now = crate::state::now_epoch() as u64;
     s.await_first_answer.store(now - 179, Ordering::Relaxed);

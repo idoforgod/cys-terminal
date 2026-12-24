@@ -132,7 +132,7 @@ fn what_was_typed_while_it_was_off_stays_in_the_files_and_waits() {
     assert_eq!(sums_listed(&base), approved, "the list holds something nobody has approved");
     assert_eq!(state(&home, &base), "differs");
     for (file, lines) in [(SOUL, "1줄 추가, 1줄 빠짐"), (MASTER, "1줄 추가, 0줄 빠짐"), (TEAM, "1줄 추가, 0줄 빠짐")] {
-        assert!(said.lines().any(|l| l.contains(file) && l.contains(lines)), "{file}, {lines}: {said}");
+        assert!(said.lines().any(|l| l.replace('\\', "/").contains(file) && l.contains(lines)), "{file}, {lines}: {said}");
     }
     let start = launch::launch_text("master", &base).expect("the living rules are on");
     assert!(start.contains("The user's first line."), "the approved line does not reach the head");
