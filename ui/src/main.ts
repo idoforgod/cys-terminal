@@ -285,7 +285,7 @@ import {
 import { armDeferredPaneFocus, modalLayerOpen } from "./modalguard";
 import { activityExpiryMs, applyDotPaint, deadReason, HIDDEN_DOT, projectActivity, RoleActivityStore } from "./roleactivity"; // ★F-01 역할 점 활동 표시(순수 판정·바뀐 것만 칠하기)
 import { SurfaceListTransport, type ListArrival } from "./surfacelist"; // ★F-01 끝점별 소유 원 호출 · 응답별 독립 투영
-import { sidewaysWheel, withColumnFloor } from "./panecols"; // MINCOLS: a narrow pane does not make a narrow terminal
+import { withWholeCells } from "./panecols"; // 0157-PANES: a terminal gets exactly the cells its pane holds
 import { beginInlineRename, inlineRenameOpen, renameBlocksRebuild } from "./inlinerename"; // ★S1 수정3 이름 바꾸기는 주인이 끝낸다(순수 판정)
 
 declare global {
@@ -511,7 +511,7 @@ interface PaneRuntime {
   usageEl: HTMLElement;
   term: Terminal;
   fit: FitAddon;
-  sentSize?: string; // MINCOLS: rows x columns last sent to resize_surface
+  sentSize?: string; // rows x columns last sent to resize_surface
   unlisten: (() => void)[];
   observer: ResizeObserver;
   // 바닥 고정 재적용 — 리사이즈(fitPane) 뒤 뷰포트가 바닥에서 밀려나면 복귀시킨다.
@@ -3657,7 +3657,7 @@ async function makePane(sid: number, title: string, socket?: string): Promise<Pa
     // 전역에서 비활성화한다 — 스크롤백 복사 복구가 커서 점프보다 우선한다(오너 버그 수정 지시).
     macOptionClickForcesSelection: true,
   });
-  const fit = withColumnFloor(new FitAddon());
+  const fit = withWholeCells(new FitAddon(), term, termHost);
   term.loadAddon(fit);
   term.open(termHost);
 
@@ -3703,16 +3703,6 @@ async function makePane(sid: number, title: string, socket?: string): Promise<Pa
       });
     },
     { passive: true },
-  );
-
-  // MINCOLS: sideways over a pane with a hidden part moves the pane. xterm must not see that turn: it cancels every turn while a
-  // full-screen program has the mouse, and the hidden part could not be reached.
-  termHost.addEventListener(
-    "wheel",
-    (e: WheelEvent) => {
-      if (sidewaysWheel(e) && termHost.scrollWidth > termHost.clientWidth) e.stopPropagation();
-    },
-    { capture: true, passive: true },
   );
 
   // WKWebView IME(한글 등 CJK) 조합 가드: 조합 중 keydown(keyCode 229/isComposing)을
@@ -4172,7 +4162,7 @@ async function makePane(sid: number, title: string, socket?: string): Promise<Pa
 }
 
 /// Fit only when actually laid out — a detached/hidden pane must not shrink the PTY.
-/// MINCOLS: `onlyNew` (the observer, which fires all through a drag) sends a size only when a number changed. Every other caller
+/// `onlyNew` (the observer, which fires all through a drag) sends a size only when a number changed. Every other caller
 /// sends always: that puts back a size somebody else gave the PTY.
 function fitPane(rt: PaneRuntime, onlyNew = false) {
   if (rt.termHost.offsetWidth < 60 || rt.termHost.offsetHeight < 40) return;

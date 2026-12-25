@@ -1,28 +1,19 @@
-// 0156-MINCOLS (CEO A7430b): a narrow pane no longer makes a narrow terminal — the numbers.
+// 0157-PANES (the owner, 2026-12-24: the contexts in the panes do not fit the pane window by themselves) — the numbers.
+// Replaces the MINCOLS cases of 0.15.6 (at least 80 columns; which wheel turn moves the pane sideways): they demanded the wrong picture.
 import { describe, it, expect } from "bun:test";
 import * as panecols from "./panecols";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const m = panecols as any;
 
-describe("paneCols — at least 80 columns, whatever the pane shows", () => {
-  for (const [fitted, cols] of [[2, 80], [8, 80], [18, 80], [58, 80], [79, 80], [80, 80], [81, 81], [140, 140], [500, 500]]) {
-    it(`a pane of ${fitted} columns: a terminal of ${cols}`, () => expect(panecols.paneCols(fitted)).toBe(cols));
+describe("cellsHeld — the whole cells a length holds, no floor", () => {
+  for (const [room, cell, least, held] of [[156, 7.8125, 2, 19], [396, 7.8125, 2, 50], [64, 8, 2, 8], [464, 8, 2, 58], [632, 8, 2, 79], [640, 8, 2, 80], [1120, 8, 2, 140], [639.9, 8, 2, 79]]) {
+    it(`${room} pixels, a cell of ${cell}: ${held}`, () => expect(m.cellsHeld?.(room, cell, least)).toBe(held));
   }
-  it("no number (the pane is not laid out) stays no number: the fit addon then does nothing, as before", () => {
-    expect(Number.isNaN(panecols.paneCols(NaN))).toBe(true);
+  it("never fewer than xterm takes (2 columns, 1 row)", () => {
+    expect([m.cellsHeld?.(3, 8, 2), m.cellsHeld?.(0, 16, 1)]).toEqual([2, 1]);
   });
-  it("the floor is one constant, 80 (FLOOR-CHECK.md: every window is read right from 60 on, 40 loses the footer)", () => {
-    expect(m.PANE_MIN_COLS).toBe(80);
-  });
-});
-
-describe("sidewaysWheel — which wheel turn moves the pane sideways", () => {
-  const w = (deltaX: number, deltaY: number, shiftKey = false) => m.sidewaysWheel?.({ deltaX, deltaY, shiftKey });
-  it("a sideways push, also with a little up or down in it, and Shift with an ordinary wheel", () => {
-    expect([w(30, 0), w(-30, 0), w(-30, 4), w(0, 53, true), w(0, -53, true)]).toEqual([true, true, true, true, true]);
-  });
-  it("up and down stay with the terminal", () => {
-    expect([w(0, 53), w(0, -53), w(4, -30), w(0, 0)]).toEqual([false, false, false, false]);
+  it("the floor of 80 and the sideways wheel are gone", () => {
+    expect(["PANE_MIN_COLS", "paneCols", "withColumnFloor", "sidewaysWheel"].filter((n) => n in m)).toEqual([]);
   });
 });
