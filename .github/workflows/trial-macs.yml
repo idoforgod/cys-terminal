@@ -1,0 +1,1152 @@
+# trial-macs.yml: a measurement, not a release and never on main. Which Mac labels get a machine tonight, and are the Mac test jobs of release.yml green there?
+# Runs on its own branch only. Reads the code, holds no secret, signs nothing, uploads nothing. No large machine (they cost money).
+name: trial-macs
+on:
+  push:
+    branches: ['trial/0157-win']
+permissions:
+  contents: read
+env:
+  SRC_REPO: idoforgod/cys-terminal
+  TAURI_CLI_VERSION: "2.11.4"
+jobs:
+  probe-intel:
+    strategy:
+      fail-fast: false
+      matrix:
+        label: [macos-26-intel, macos-15-intel]
+        n: [1, 2]
+    runs-on: ${{ matrix.label }}
+    timeout-minutes: 5
+    steps:
+      - name: What is this machine
+        run: sw_vers; uname -m; sysctl -n hw.ncpu hw.memsize machdep.cpu.brand_string; xcodebuild -version
+  probe-arm:
+    strategy:
+      fail-fast: false
+      matrix:
+        label: [macos-latest, macos-15, macos-26, xcode-27]
+        n: [1, 2]
+    runs-on: ${{ matrix.label }}
+    timeout-minutes: 5
+    steps:
+      - name: What is this machine
+        run: sw_vers; uname -m; sysctl -n hw.ncpu hw.memsize machdep.cpu.brand_string; xcodebuild -version
+  intel-cysd:
+    # The whole cysd group in ONE run: the two C8 readers need all its names in one log.
+    needs: [probe-intel]
+    if: ${{ !cancelled() }}
+    strategy:
+      matrix:
+        target: [aarch64-apple-darwin]
+    runs-on: macos-26-intel
+    timeout-minutes: 150
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: cargo test --bin cysd (릴리스 macOS 네이티브 · C8 로그)
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: |
+          set -euo pipefail
+          cargo build --bin cys --bin cysd
+          export PHOENIX_HARNESS_CYSD="$PWD/target/debug/cysd"
+          export PATH="$PWD/target/debug:$PATH"
+          export PHOENIX_CYS="$PWD/target/debug/cys"
+          # Rust auto-restore 단위(재시도 seam·env 주입·B1·B3) + pack 소유권(B2).
+          # ★--skip hwmon:: — hwmon 테스트는 실 GPU 전제(gpu.cores>0 단언)라 가상 러너에서 환경 FAIL
+          #   (v0.12.21 release run 28792111282 실증 — phoenix 게이트와 무관한 host 하드웨어 의존).
+          CYSD_LOG="${RUNNER_TEMP:-/tmp}/c8-release-cysd.log"
+          rm -f "$CYSD_LOG"
+          set +e
+          CYS_PACK_DIR="$(mktemp -d)" cargo test --bin cysd -- --test-threads=1 --skip hwmon:: 2>&1 | tee "$CYSD_LOG"
+          cysd_rc="${PIPESTATUS[0]}"
+          set -e
+          if [ "$cysd_rc" -ne 0 ]; then exit "$cysd_rc"; fi
+
+      - name: C8 UNMEASURED marker gate (release native macOS)
+        if: always() && matrix.target == 'aarch64-apple-darwin'
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY=python
+          if command -v python3 >/dev/null 2>&1; then PY=python3; fi
+          PYTHONDONTWRITEBYTECODE=1 "$PY" scripts/c8_native_measurement.py "${RUNNER_TEMP:-/tmp}/c8-release-cysd.log"
+
+      - name: C8 native test names (release macOS full group)
+        if: always() && matrix.target == 'aarch64-apple-darwin'
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY=python
+          if command -v python3 >/dev/null 2>&1; then PY=python3; fi
+          PYTHONDONTWRITEBYTECODE=1 "$PY" scripts/c8_native_names.py "${RUNNER_TEMP:-/tmp}/c8-release-cysd.log"
+  intel-lib:
+    # `cargo test --lib` in two jobs, cut by one name filter: here everything WITHOUT `repair::`, in tests-mac-lib-repair
+    #   everything WITH it. The same word on both sides, so each test runs exactly once, also a new one.
+    needs: [probe-intel]
+    if: ${{ !cancelled() }}
+    strategy:
+      matrix:
+        target: [aarch64-apple-darwin]
+    runs-on: macos-26-intel
+    timeout-minutes: 150
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: cargo test --lib 1/2 (repair 모듈 밖 전부)
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: |
+          set -euo pipefail
+          cargo build --bin cys --bin cysd
+          export PHOENIX_HARNESS_CYSD="$PWD/target/debug/cysd"
+          export PATH="$PWD/target/debug:$PATH"
+          export PHOENIX_CYS="$PWD/target/debug/cys"
+          CYS_PACK_DIR="$(mktemp -d)" cargo test --lib -- --test-threads=1 --skip repair::
+  intel-todo-1:
+    needs: [probe-intel]
+    if: ${{ !cancelled() }}
+    strategy:
+      matrix:
+        target: [aarch64-apple-darwin]
+    runs-on: macos-26-intel
+    timeout-minutes: 150
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          targets: ${{ matrix.target }}
+
+      # The tests below find the two programs at target/debug (test_cysd_accept_emfile says SKIP, not red, without them).
+      - name: cys · cysd 디버그 빌드 (검체가 찾는 target/debug)
+        run: cargo build --bin cys --bin cysd
+
+      # ── ★todo 선언·유령집계 게이트(C-1 교정 · 2026-07-26) ──
+      # **왜 여기 있어야 하는가**: 이 게이트 3종은 `ci-branch.yml` 에만 있었고 그 워크플로는
+      # `push: branches: ['feat/**']` 로만 기동한다 — **태그 push 로는 한 번도 돌지 않는다.**
+      # 즉 결함이 사용자에게 도달하는 유일한 경로(태그)에는 보증이 0이었다. Rust 파서는
+      # 위 `cargo test --lib` 가 expected.json 대조로 묶는데 **실제 배송되는 Python 파서는
+      # 파리티 검증 0회로 서명·봉인**되던 비대칭을 여기서 닫는다.
+      # 존재-단언은 이 리포의 관례(`[ -f "$f" ] || exit 1`)와 동형이다(untracked 누락 = 초록 거짓말 차단).
+      # ⚠백포트 적응(0.14.2 레인) — 원 레인은 ubuntu `release-contracts` 잡의 "Release closure unit and
+      #   static tests" 스텝 말미에 이 블록을 뒀다. 이 레인에는 그 잡·스텝이 없어, 같은 역할(팩 python
+      #   스위트 + rust 단위를 태그 경로에서 실행)을 맡는 **바로 위 phoenix 게이트 직후의 독립 스텝**으로
+      #   옮겼고 레그는 macOS 네이티브 1회로 고정한다(rustc·python3 는 앞 스텝이 이미 PATH 에 올렸다).
+      - name: todo 선언·유령집계 계약 게이트 1/2 (2언어 파리티 + 소비자 회귀 앞쪽)
+        if: matrix.target == 'aarch64-apple-darwin'
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "== todo 선언 파서 2언어 파리티(골든 + 조합 1024건) =="
+          d="cysjavis-pack/bin/tests/fixtures/todo-decl"
+          h="cysjavis-pack/bin/tests/parity_todo_decl.py"
+          [ -d "$d" ] || { echo "골든 픽스처 디렉터리 누락: $d (계약 SOT 부재 = 실패)" >&2; exit 1; }
+          [ -f "$d/expected.json" ] || { echo "계약 대장 누락: $d/expected.json (git add 누락 의심)" >&2; exit 1; }
+          # `ls "$d"/*.md` 는 0건일 때 pipefail 로 메시지 없이 죽는다 — find 는 0건에서도 정상 종료.
+          n="$(find "$d" -maxdepth 1 -name '*.md' | wc -l | tr -d ' ')"
+          [ "$n" -ge 15 ] || { echo "픽스처 케이스 부족(${n}종 · 설계 P3-1 최소 15종)" >&2; exit 1; }
+          [ -f "$h" ] || { echo "파리티 하네스 누락: $h (git add 누락 의심)" >&2; exit 1; }
+          [ -f "scripts/todo_decl_dump.rs" ] || { echo "Rust 덤퍼 누락: scripts/todo_decl_dump.rs (git add 누락 의심)" >&2; exit 1; }
+          [ -f "src/todo_decl.rs" ] || { echo "Rust 파서 누락: src/todo_decl.rs (git add 누락 의심)" >&2; exit 1; }
+          # 하네스가 rustc 를 단독 호출한다(크레이트 의존 0 불변식의 기계 증명). 이 레그는 앞의
+          # `Setup Rust` 스텝이 툴체인을 깔았으므로 PATH 에 rustc 가 있다 — 없으면 하네스가 hard fail 한다.
+          if ! python3 "$h" --fuzz 1024 --list-mismatch 20; then
+            echo "::error::선언 파서 2언어 파리티 실패 — Python 정본과 Rust 구현이 갈렸다. 릴리스 차단." >&2
+            exit 1
+          fi
+          # 선언·스탬프·유령집계 소비자 회귀 7종(+D1 import 가드 잠금). 여기서만 핀되는 행동:
+          #   · orphan-scope·미선언이 nodes[] 에 남는다(빼면 false QUIET → 세션 주차)
+          #   · 완료 파일이 미완 파일을 shadow 하지 않는다 · 집계 밖 미완 존재 시 QUIET/park 금지
+          #   · 라벨은 선언 owner(role 라벨공간 하이픈 조인 파탄 차단)
+          #   · 데몬 payload verdict 선택 필드에 대한 HUD 브리지 구/신 스큐 내성(ADR-2)
+          #   · 게이트 대장 회귀 65종(javis_report_gate + javis_gate_check)
+          # CYS_PACK_DIR 을 빈 임시 디렉터리로 고정하는 이유는 위 게이트들과 같다 — 러너의 실제
+          # 팩·홈 디렉터리에 판정이 의존하면 초록이 근거가 되지 못한다.
+          echo "== todo 선언·유령집계 소비자 회귀 7종(+import 가드)+부트체인 =="
+          # ★test_bootstrap_chain 등재(2026-08-12 R3 확정): 위계 폴백(부서 자동 생성)의 유일한
+          #   회귀 핀 세트가 종전엔 CI 어느 레인에서도 돌지 않았다 — 배송 팩이 검증 0회로 서명됐다.
+          # ★W8(2026-08-16): v4-repair 스위트 3종 편입 — 부서 이름검증(`launch --help` 실사고 회귀 핀)·
+          #   preflight C03 두 축 상태기계·CONTENT_PINS↔디렉티브 패리티(P0 스큐 봉인 — 신선 설치
+          #   C03 FAIL 온보딩 오염의 재발 차단). 격리 HOME/목 바이너리 하네스(라이브 무접촉).
+          # ★repair-w3(2026-08-29 · v0.14.28): 수리 회귀 핀 2종 편입 — test_hud_bridge_backoff
+          #   (W2 replay_gap 재스폰 스톰 지수 백오프 — ★R2 라운드2에서 _reader 배선 통합 2건 추가)
+          #   · test_wakeup_liveness(★R2 라운드2 신설 — _target_alive 3값 판정+drain zombie 가드
+          #     행동 정본. 종전 유일 가드였던 rust substring 핀은 M8 변이에 초록이라 행동을 못
+          #     지킨다 — lib.rs 역할 경계 주석) · test_preflight_c11b_seal(W3c 번들 봉인
+          #   심링크 이관). 대상 javis_hud_bridge.py·javis_preflight.py 는 배송 팩 내용물인데
+          #   두 핀 모두 어느 CI 레인에서도 0회 실행이었다("안 도는 검체는 게이트가 아니다" —
+          #   W-CI 2026-08-21 동형 격차의 재발). 3완전 레인 동시·대칭 등재(release 는 양 루프) ·
+          #   격리 스크래치 하네스(라이브 무접촉) · 실측 각 ≤0.1s.
+          # ★2R-6(2026-08-31 · 0.14.29 성찰): test_preflight_c62_c68_ledger 편입 — T5 의 C62
+          #   conflicted/quarantined 신설 판정·at-rest 병기와 T3 의 C68 영속 kind 기한 제외
+          #   산식이 파이썬 검체 0건(무측정 변경)이던 격차 봉합. 픽스처 원장·뮤테이션
+          #   양방향(PASS↔WARN) 검증 · 3완전 레인 동시·대칭 등재(release 는 양 루프) ·
+          #   격리 CYS_PACK_DIR 하네스(라이브 무접촉) · 실측 0.01s.
+          # ★C1(2026-09-04 · 부트 v2 W-C): test_runtime_seal 편입 — 동봉 런타임 봉인 매니페스트
+          #   (javis_runtime_seal.py)의 회귀 핀. 대상 모듈은 배송 팩 내용물이고, Windows 는
+          #   코드서명 sealed-resource 봉인이 없어 **설치 후 runtime/** 오염을 잡을 유일한 수단**이다.
+          #   봉인 축 11개(추가·삭제·내용변경·심링크↔실복사본 양방향·실행비트·미추적·결정론·
+          #   판정불가 3종·자기제외) · 뮤테이션 5종 RED 실측으로 게이트 실효 확인 ·
+          #   3완전 레인 동시·대칭 등재(release 는 양 루프) · 격리 tempdir 하네스(라이브 무접촉) · 실측 0.9s.
+          # ★0.14.31 audit 통합(2026-09-08 · CONTRACTS B-9 · E-4 ①): 두 레인(Rust fix/0.14.31-audit ·
+          #   Pack wp/0.14.31-pack)이 bc01f43 이후 신설한 팩 검체 **16종**을 3완전 레인에 **같은
+          #   커밋으로** 등재한다. 레인 워커가 각자 자기 레인에만 넣으면 ci-branch.yml 의 '팩 스위트
+          #   레인 대조' 게이트가 비대칭으로 적색이 되므로(B-9), 등재는 통합 단계 1회다 — 레인 워커는
+          #   신규 파일 목록만 인계했다.
+          #   WP-2 test_trust_seed(폴더 신뢰 사전 주입) · WP-3A test_capgate_registration·
+          #   test_capgate_hook_shell(능력 게이트 등록조건·셸 배선) · WP-3C test_cso_directive_rev ·
+          #   P6 test_role_authority·test_role_authority_shell(역할 해소 데몬 권위 · 단조 거부)·
+          #   test_role_authority_triage(독립 판정관 회귀 핀 — 2026-09-08 통합에서 **추가 등재**:
+          #   머지 후 신규 파일 대조에서 이 1종만 3레인 어디에도 없었다) ·
+          #   WP-6 test_round_stop_reason · WP-7 test_resource_gate·test_resource_gate_fleet_cpu·
+          #   test_inject_context_role_seat · WP-1 test_carry_unproven_scope·
+          #   test_wakeup_durable_receipt·test_wakeup_park_failure · phoenix 2종.
+          #   ★test_resource_gate 는 신설이 아니라 **이관**이다 — 종전 `cysjavis-pack/tests/` 에 있어
+          #     3레인이 이름으로 열거하는 `bin/tests/` 밖이었고 그래서 **0레인 실행**이었다(480235d 가
+          #     깬 스위트가 이것인데 그때 CI 는 녹색이었다). 이관 = 등재 대상 편입.
+          #   ★phoenix 2종(test_phoenix_fresh_honest·test_phoenix_f1_production_path)은 ci-branch.yml
+          #     레인 대조 게이트의 ALLOWED `test_phoenix_` 글롭 면제에서 **빼낸다** — stdlib 만 쓰는
+          #     밀폐 검체라 그 면제의 사유(cysd 하네스 의존)에 해당하지 않는다. 나머지 13종은 그대로
+          #     release 전용이라 글롭 토큰 `test_phoenix_` 자체는 ALLOWED 에 남는다(추출 정규식이
+          #     `test_phoenix_fresh_honest` 를 통째로 한 토큰으로 잡으므로 접두 토큰과 섞이지 않는다 — 실측).
+          #   전부 격리 HOME/PATH 스텁 하네스(라이브 데몬·~/.cys·~/.local/state 무접촉).
+          #   실측 2026-09-08 14:4x KST · macOS arm64 · python 3.14.7 · **루프와 같은 env(CYS_PACK_DIR
+          #   만 주입)** 로 당시 15종 전건 rc=0: round_stop_reason 41s · role_authority_shell 24s ·
+          #   trust_seed 17s(258 테스트) · role_authority 11s · capgate_hook_shell 10s ·
+          #   capgate_registration 9s · inject_context_role_seat 8s · 나머지 8종 합계 ≤4s → 약 123s.
+          #   검체 문서가 권하는 JAVIS_ROOT 는 검체가 스스로 임시로 덮으므로 루프 주입 불요(실측).
+          #   ★16종째 test_role_authority_triage 는 통합 단계 실측(2026-09-08 18:45 KST · macOS arm64 ·
+          #     python 3.14.7 · CYS_PACK_DIR·JAVIS_ROOT·CYS_PROBE_RUNS 임시 주입): **rc=0 · 4s**.
+          #   ✅**Pack 레인 10종은 2026-09-08 통합 머지(76a83ff)로 전부 도착했다**(종전 ⚠ 해소).
+          #     머지 전에는 루프의 `[ -f ]` 단언이 그 10종에 붉었다(의도된 상태였다). 레인 대조
+          #     게이트는 **토큰 집합** 대조라 그때도 통과했다. 머지 뒤 검증: `scripts/lane-parity-rehearsal.sh --strict`
+          #     — ①레인 대조 파이썬을 ci-branch.yml 원본에서 추출해 그대로 돌리고(로직 복제 0)
+          #       ②등재 이름의 파일 존재를 PENDING(머지 대기) 목록과 대조한다.
+          #   ★(0.14.31 성찰 반영 통합 2026-09-10) **13종 추가 등재** — 8개 병렬 레인이 만든 신규
+          #     검체다. 등재는 통합 단계 1회라는 이 블록의 규율(B-9) 그대로: 레인 워커는 파일만
+          #     인계했고 등재를 하지 않았으므로, 머지 직후 이 13종은 **0레인 실행**이었다
+          #     (`lane-parity-rehearsal.sh` 는 등재→파일 방향만 보므로 그 상태로도 적색이 아니다 —
+          #     즉 자동으로는 잡히지 않는 격차다).
+          #     pack-trust-preflight 5종 · pack-rounds-gate 8종. 실측 2026-09-10 · macOS arm64 ·
+          #     루프와 같은 env(CYS_PACK_DIR·JAVIS_ROOT·CYS_PROBE_RUNS 임시 주입) · 전건 rc=0 ·
+          #     합계 약 27s(settings_fifo 10s · inject_context_role_canon 7s ·
+          #     round_lock_ownership 7s · trust_seed_reflect 2s · axis_labels 1s · 나머지 8종 <1s).
+          #   ★WP-6(2026-09-15) 4종 추가 등재 — test_report_ctx_axis(WP6-2 실측 ctx 축) ·
+          #     test_formation_tick_visibility(WP6-5 심박 흔적) · test_resource_gate_boot_anchor
+          #     (WP6-6 부트 유예 내용 앵커 · ⑧ 은 AF_UNIX 부재 시 자체 SKIP) · test_ctx_divergence
+          #     (WP6-3 괴리 임계). 실측 2026-09-15 · macOS arm64 · python 3.14.7 · 루프와 같은 env
+          #     (CYS_PACK_DIR 임시 + 격리 HOME/CYS_STATE_DIR) · 4종 전건 rc=0 · 합계 약 4s.
+          # ★0.15.2 INTEG-CIROWS3 (RULING-INTEG-DRYRUN-01 R-8/R-10) - 6 tokens on the line after the CIROWS-2 line:
+          #   test_rules_13b_placed / 13c_hooks / 13c_pins / 13c_release (S1-RULES, dryrun R-8), test_inject_context_size
+          #   (INTEG-INJECT-SIZE), test_mission_harness_filter (AUTOCONT check 14z; leaves lane-parity's UNREGISTERED_OK
+          #   baseline). test_safeio_hotpath is registered by the HOTPATH patch itself. Measured 2026-11-26 on macOS arm64,
+          #   python 3.12.14, this loop's shape, on the integrated scratch tree: 5 of 6 rc 0; test_rules_13c_release is red
+          #   there by S1-RULES' own R-14 item (7 slot lines, owner worker-3, fixed before the real run). NOT measured on Linux.
+          #   SLOT rust-safeio (INTEG-RUST-SAFEIO): any new pack test token of that unit goes on this line when it lands.
+          # ★0.15.2 INTEG-CIROWS - 9 new pack tests on the line below test_smart_work_skill: test_javis_taskgraph (S1-TASKGRAPH),
+          #   test_mgrloop (S1-MGRLOOP), test_restore_card (S1-RESTORE), test_overseer (S1-OVERSEER), test_context_invariants
+          #   (S1-CONTEXT), test_open_orders (S1-OPENITEMS), test_javis_home (S1-HOME), and the SAFE-IO specimens
+          #   test_safeio_s1_restore / test_safeio_s1_taskgraph (they come with the safe-io unit patches - apply those first;
+          #   test_safe_io and test_safe_io_census are registered by the safe-io patches themselves, on the line above).
+          #   Measured 2026-11-25 on macOS arm64, python 3.12, in this loop's shape (clean env, CYS_PACK_DIR temp, a
+          #   runner-length HOME), each on its own tip (+ the safe-io patches for the two specimens): 9/9 rc 0 (0.2-86 s).
+          #   NOT measured on Linux before this lane's first run. test_open_orders and test_restore_card print temp paths
+          #   into length-checked text: a TMPDIR much longer than a runner's turns them red. test_safe_io_census is green
+          #   only on the integrated tree (it scans every unit's files: red on any single-unit tree by design).
+          for t in test_todo_decl test_todo_stamp test_report_ghost test_hud_bridge_skew \
+                   test_report_gate test_orchestra_todo_path test_todo_shared_constants test_import_guard test_event_spool_rc test_org_dispatch_delivers test_pkg3a_tools_lane test_radio test_scrub \
+                   test_bootstrap_chain test_snapshot \
+                   test_dept_name_guard test_preflight_c03_states test_content_pins_parity test_ceo_composition \
+                   test_hud_bridge_backoff test_preflight_c11b_seal test_wakeup_liveness \
+                   test_preflight_c62_c68_ledger \
+                   test_preflight_reconcile_hooks \
+                   test_preflight_update_rules \
+                   test_schedule_writer_census \
+                   test_guard_owner_token \
+                   test_runtime_seal test_preflight_c80_runtime_seal test_runtime_manifest_parity \
+                   test_check_ack_addr_gate test_hook_launcher_split test_hook_r34 test_session_start_r31 test_mission_origin_parity \
+                   test_bootlast_golden_lock_parity test_bootv2_doc_contract test_pyseal_census test_safe_io test_safe_io_census \
+                   test_pyseal_negative_specimen \
+                   test_sandbox_state_isolation test_settings_torn_write test_state_snapshot_root test_cysd_accept_emfile \
+                   test_preflight_hook_body test_preflight_npm_prefix test_learn_digest_queue \
+                   test_trust_seed test_capgate_registration test_capgate_hook_shell \
+                   test_capgate_boot_critical test_safeio_hotpath \
+                   test_preflight_c84_repair_sweep \
+                   test_task_prompt_gate \
+                   test_boot_critical_start_replay; do
+            f="cysjavis-pack/bin/tests/$t.py"
+            [ -f "$f" ] || { echo "선언·유령집계 테스트 파일 누락: $f (git add 누락 의심)" >&2; exit 1; }
+            echo "== declared-state test: $t =="
+            if ! CYS_PACK_DIR="$(mktemp -d)" python3 "$f"; then
+              echo "::error::선언·유령집계 게이트 실패($t) — 진행률 집계 회귀. 릴리스 차단." >&2
+              exit 1
+            fi
+          done
+  intel-lib-repair:
+    needs: [probe-intel, intel-cysd]
+    if: ${{ !cancelled() }}
+    strategy:
+      matrix:
+        target: [aarch64-apple-darwin]
+    runs-on: macos-26-intel
+    timeout-minutes: 150
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: cargo test --lib 2/2 (repair 모듈)
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: |
+          set -euo pipefail
+          cargo build --bin cys --bin cysd
+          export PHOENIX_HARNESS_CYSD="$PWD/target/debug/cysd"
+          export PATH="$PWD/target/debug:$PATH"
+          export PHOENIX_CYS="$PWD/target/debug/cys"
+          CYS_PACK_DIR="$(mktemp -d)" cargo test --lib -- --test-threads=1 repair::
+  intel-todo-2:
+    needs: [probe-intel, intel-lib]
+    if: ${{ !cancelled() }}
+    strategy:
+      matrix:
+        target: [aarch64-apple-darwin]
+    runs-on: macos-26-intel
+    timeout-minutes: 150
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          targets: ${{ matrix.target }}
+
+      # The tests below find the two programs at target/debug (test_cysd_accept_emfile says SKIP, not red, without them).
+      - name: cys · cysd 디버그 빌드 (검체가 찾는 target/debug)
+        run: cargo build --bin cys --bin cysd
+
+      - name: todo 선언·유령집계 계약 게이트 2/2 (소비자 회귀 뒤쪽 + ctxstore + 스캔 집합 파리티)
+        if: matrix.target == 'aarch64-apple-darwin'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for t in test_cso_directive_rev test_role_authority test_role_authority_shell \
+                   test_role_authority_triage test_capgate_cso_brain \
+                   test_round_stop_reason test_resource_gate test_resource_gate_fleet_cpu test_resource_gate_product_cpu \
+                   test_inject_context_role_seat test_inject_context_soul_l0 test_inject_context_owned_cwd test_carry_unproven_scope \
+                   test_wp18_skillscan_failopen test_owned_process test_pkg3a_owned_tools \
+                   test_skillscan_orphan_horizon \
+                   test_wakeup_durable_receipt test_wakeup_park_failure \
+                   test_capgate_remeasure_order test_phoenix_p10_lease_split \
+                   test_preflight_only_dispatch test_preflight_settings_fifo \
+                   test_trust_seed_reflect \
+                   test_refl_axis_labels test_refl_fleet_argv_owner test_refl_fleet_latch_gen \
+                   test_refl_inject_context_role_canon test_refl_round_lock_ownership \
+                   test_refl_rsi_state_ownership test_refl_stagnation_budget_ledger \
+                   test_refl_wakeup_expiry_attribution \
+                   test_phoenix_fresh_honest test_phoenix_f1_production_path test_phoenix_g2_ack_only test_phoenix_c6_due test_reap_exited_matrix \
+                   test_phoenix_r32_restore_budget test_phoenix_encoding_default \
+                   test_phoenix_plan_cli test_phoenix_plan_certify test_phoenix_plan_identity \
+                   test_phoenix_plan_side_effect_free test_phoenix_result_file \
+                   test_report_ctx_axis test_formation_tick_visibility \
+                   test_resource_gate_boot_anchor test_ctx_divergence \
+                   test_state_rotate test_bootstrap_resource_recheck test_secret_scan_limit test_pack_guard_hooks_guidance test_silentpass_pack_c2 \
+                   test_trash_old_marking test_producer_marker \
+                   test_dept_schedule_seed test_rotate_text_u5 \
+                   test_lane_redirect \
+                   test_dept_notice_lane test_team_create_u16 \
+                   test_teamtoken test_teamtoken_hook test_dept_team_token \
+                   test_dept_create_progress \
+                   test_capgate_surrogate_deny test_hud_bridge_0144_bootjs \
+                   test_evalbox test_step_odds test_brief_lint_materials test_inject_budget test_smart_work_skill \
+                   test_javis_taskgraph test_mgrloop test_javis_review_send test_restore_card test_overseer test_overseer_r36 test_context_invariants test_open_orders test_u2_owner_orders test_javis_home test_safeio_s1_restore test_safeio_s1_taskgraph \
+                   test_rules_13b_placed test_rules_13c_hooks test_rules_13c_pins test_rules_13c_release test_inject_context_size test_mission_harness_filter \
+                   test_hud_bridge_0144_specimen test_hud_bridge_0144_unit test_intake_exit_contract test_mission_anomaly_emit test_resource_gate_bg_class test_computer_use_audit; do
+            f="cysjavis-pack/bin/tests/$t.py"
+            [ -f "$f" ] || { echo "선언·유령집계 테스트 파일 누락: $f (git add 누락 의심)" >&2; exit 1; }
+            echo "== declared-state test: $t =="
+            if ! CYS_PACK_DIR="$(mktemp -d)" python3 "$f"; then
+              echo "::error::선언·유령집계 게이트 실패($t) — 진행률 집계 회귀. 릴리스 차단." >&2
+              exit 1
+            fi
+          done
+          # ★0.15.2 INTEG-CIROWS: the work-context store suite of S1-CONTEXT (unit 20) - tests/ctxstore, 183 tests, run through
+          #   its one binding run_inherited.py (the unit's ROWS NEEDED 8). macOS lanes only: the store swaps records with
+          #   renameatx_np and copies with clonefileat (macOS calls). Not a `test_` token, so the lane gate does not see it - the
+          #   two macOS lanes + this note keep it (like the self-test steps). Measured 2026-11-25, macOS arm64, python 3.12,
+          #   clean env: 183 tests OK, 25 s. Its lane-key cases bind a unix socket under $HOME/.cys/state/worker-3/ctxstore/...:
+          #   100 bytes with HOME=/Users/runner/ against the macOS limit of 104 - a longer HOME fails them (AF_UNIX path too long).
+          g="cysjavis-pack/bin/tests/ctxstore/run_inherited.py"
+          [ -f "$g" ] || { echo "ctxstore suite missing: $g (git add?)" >&2; exit 1; }
+          echo "== ctxstore/run_inherited (mac) =="
+          CYS_PACK_DIR="$(mktemp -d)" python3 -I -B "$g"
+          # ★todo **스캔 집합** 파리티(S18) — 위 파서 파리티와 **다른 표면**이다. 그쪽은 "같은 파일을
+          # 같게 판정하는가", 여기는 "**애초에 같은 파일을 보는가**"를 묻는다. 실측 결함: 배제 정책은
+          # 이미 같았는데 데몬이 정본 위치 `${CYS_PACK_DIR}/round`를 스캔 루트에 갖고 있지 않아, 데몬에
+          # 배선한 선언 판정·유령 배제·verdict/owner payload 가 정본 todo 에는 한 번도 적용되지 않았다.
+          echo "== todo 스캔 집합 2언어 파리티(C1·C2 동일 파일 집합) =="
+          hs="cysjavis-pack/bin/tests/parity_todo_scan.py"
+          [ -f "$hs" ] || { echo "스캔 파리티 하네스 누락: $hs (git add 누락 의심)" >&2; exit 1; }
+          [ -f "scripts/todo_scan_dump.rs" ] || { echo "Rust 덤퍼 누락: scripts/todo_scan_dump.rs (git add 누락 의심)" >&2; exit 1; }
+          [ -f "src/todo_scan.rs" ] || { echo "스캔 단일 구현 누락: src/todo_scan.rs (git add 누락 의심)" >&2; exit 1; }
+          if ! python3 "$hs"; then
+            echo "::error::todo 스캔 집합 파리티 실패 — C1(보고기)과 C2(데몬)가 다른 파일을 본다. 릴리스 차단." >&2
+            exit 1
+          fi
+  intel-phoenix:
+    needs: [probe-intel, intel-todo-1]
+    if: ${{ !cancelled() }}
+    strategy:
+      matrix:
+        target: [aarch64-apple-darwin]
+    runs-on: macos-26-intel
+    timeout-minutes: 150
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          targets: ${{ matrix.target }}
+
+      # ★W6/E1 phoenix host-level 로직 게이트 (macOS 네이티브 arm64 레그 1회 · 스텝 정의 — 실 실행은 릴리스 시 확인).
+      # 실 cysd 를 격리 상태 디렉터리에서 kill→재기동해 auto-restore 부활·STRICT 주입·no-target NOOP·cross-layer
+      # 재시도·C2 sentinel·E3 GC·E2 스케줄 배선을 커밋 테스트로 실증(a07cc7f Not-tested 봉인).
+      # ★codex W6 minor: 이 게이트는 **host-아키텍처 무관 로직**(phoenix python + Rust auto-restore 단위)을
+      #   검증한다 — host debug(arm64) 바이너리로 충분하며 matrix.target 별 sidecar 는 뒤 build 스텝이 컴파일한다.
+      #   따라서 두 macOS 레그 중복 실행을 피해 **네이티브 레그(aarch64)에서 1회만** 돈다(x86_64 레그는 크로스빌드
+      #   sidecar 컴파일만 담당·동일 host arm64 재검증 무의미). target 별 실기 E2E 는 W5(Windows)·릴리스 스모크 소관.
+      - name: phoenix host-level 로직 게이트 (macOS 네이티브)
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: |
+          set -euo pipefail
+          cargo build --bin cys --bin cysd
+          export PHOENIX_HARNESS_CYSD="$PWD/target/debug/cysd"
+          export PATH="$PWD/target/debug:$PATH"
+          export PHOENIX_CYS="$PWD/target/debug/cys"
+          # ★커밋된 phoenix 테스트 전건 실행(glob) — 하드코딩 리스트는 신규 웨이브 테스트(w2/w3/c6/as3 …)를 조용히
+          #   누락시키는 위험이 있어 tests/ 디렉터리를 스캔한다(정직성: 게이트가 실제 커밋 테스트 전부를 돈다).
+          for t in cysjavis-pack/bin/tests/test_phoenix_*.py; do
+            echo "== phoenix test: $(basename "$t") =="
+            CYS_PACK_DIR="$(mktemp -d)" python3 "$t"
+          done
+          # ★A10 승격(2026-08-16): ci-branch 리허설 1사이클 green 실증(feat/v4-repair 18dc9a6 run
+          #   success — 115 passed/0 failed) 후 릴리스 레인 편입. 환경 의존 실패 발견 시 위
+          #   --skip hwmon:: 선례 패턴으로 격리하라(테스트 삭제 금지).
+          CYS_PACK_DIR="$(mktemp -d)" cargo test --bin cys -- --test-threads=1
+
+      # ★WP-7 R3(0.14.31 · 독립 재유도 지적 2·5): **안 도는 검체는 게이트가 아니다** 의 재발.
+      #   `cysjavis-pack/tests/` → `cysjavis-pack/bin/tests/` 이동은 됐는데 등재가 없어
+      #   test_resource_gate·test_resource_gate_fleet_cpu·test_inject_context_role_seat 세 스위트와
+      #   `javis_resource_gate.py --self-test` 가 **3레인 전부에서 0회 실행**이었다. 그 사각 안에
+      #   WP-7 이 R1·R2·R3 에서 고친 것들(함대CPU 소유권·보류 상한 래치·부트 유예·역할 좌석 강등)의
+      #   핀이 전부 들어 있다 — 다음 회귀는 초록으로 지나간다.
+      #   ★기존 목록에 이름만 덧붙이지 않고 **전용 스텝**으로 둔 이유(codex): 같은 꼬리 줄을 여러
+      #     레인 워커가 동시에 고치면 통합에서 충돌한다. 스텝 단위면 삽입 지점이 서로 다르다.
+      #   ★밀폐: 검체마다 임시 CYS_PACK_DIR·CYS_STATE_DIR·JAVIS_ROOT + 소켓/역할/soul env 제거
+      #     (`env -u`). 라이브 데몬·오너 홈 무접촉 — 훅 검체는 자기 HOME 도 임시로 고정한다.
+      #   ★레그 고정(R2 수렴 · 리뷰 major): 이 잡의 매트릭스는 macOS 2 + **windows-latest** 이고
+      #     `runs-on: ${{ matrix.platform }}` 다. 등재 검체 중 `test_inject_context_role_seat.py`
+      #     는 POSIX 전용이며(`bash <훅>` 실행 · `#!/bin/sh` 스텁의 `os.chmod(0o755)` · MSYS
+      #     `mktemp -d` 경로를 네이티브 python 에 넘김), `test_resource_gate.py` 의 소켓 핀은
+      #     `os.name=='nt'` 에서 게이트가 계약대로 True 를 내므로 Windows 에서 **정상 구현인데도**
+      #     적색이다. 그 적색은 `build` 실패 → `pack-artifacts` 미실행 → 팩 자산 0 →
+      #     release-verify 실패 = **공개 발행 0** 이다(막는 쪽이지만 결과가 '릴리스 불가').
+      #     그래서 이 잡의 다른 python 게이트와 같은 레그 고정 규약을 따른다. '돌지 않는 초록'
+      #     금지는 여전히 지켜진다 — 이 검체 4종은 ci-branch(macOS) · release leg1(mac arm64) ·
+      #     release pack-artifacts(ubuntu) · pack-release(ubuntu) 에서 실제로 돈다.
+      #   실측(로컬): 네 검체 합 약 1.6s + self-test 0.2s.
+      - name: 팩 검체 — 자원 게이트·함대CPU·역할 좌석 (WP-7 R3 3레인 등재 · leg1)
+        if: matrix.target == 'aarch64-apple-darwin'
+        shell: bash
+        run: |
+          set -u
+          # ★R2(수렴 · 리뷰 minor): GitHub 의 `shell: bash` 는 `bash --noprofile --norc -eo pipefail`
+          #   이다 — `-e` 때문에 **첫 실패 검체에서 스텝이 즉시 끝난다**: `r=$?` · `tail` 로그 꼬리 ·
+          #   `::error::` 주석 · 나머지 검체 · 마지막 `exit $rc` 집계가 하나도 실행되지 않는다.
+          #   레인은 여전히 적색(fail-closed)이지만 이 스텝이 존재하는 이유인 **진단**이 사라진다.
+          #   `if <명령>; then …; else r=$?; fi` 는 그 명령에 한해 `-e` 를 끈다(POSIX 셸 규약).
+          rc=0
+          for t in test_resource_gate test_resource_gate_fleet_cpu test_resource_gate_product_cpu \
+                   test_inject_context_role_seat test_wp7_gate_triage; do
+            f="cysjavis-pack/bin/tests/$t.py"
+            [ -f "$f" ] || { echo "테스트 파일 누락: $f (git add 누락 의심)" >&2; exit 1; }
+            echo "== $t =="
+            if env -u CYS_SOCKET -u CYS_GATE_LANE_SOCKET -u CYS_SOUL -u CYS_ROLE \
+                   CYS_PACK_DIR="$(mktemp -d)" CYS_STATE_DIR="$(mktemp -d)" \
+                   JAVIS_ROOT="$(mktemp -d)" python3 "$f" > "/tmp/wp7-$t.log" 2>&1
+            then r=0; else r=$?; fi
+            tail -60 "/tmp/wp7-$t.log"
+            [ $r -eq 0 ] || { echo "::error::$t rc=$r (WP-7 자원 게이트 회귀)"; rc=$r; }
+          done
+          g="cysjavis-pack/bin/javis_resource_gate.py"
+          [ -f "$g" ] || { echo "게이트 누락: $g (git add 누락 의심)" >&2; exit 1; }
+          echo "== javis_resource_gate --self-test =="
+          if env -u CYS_SOCKET -u CYS_GATE_LANE_SOCKET -u CYS_ROLE \
+                 CYS_PACK_DIR="$(mktemp -d)" CYS_STATE_DIR="$(mktemp -d)" \
+                 python3 "$g" --self-test > /tmp/wp7-selftest.log 2>&1
+          then r=0; else r=$?; fi
+          tail -20 /tmp/wp7-selftest.log
+          [ $r -eq 0 ] || { echo "::error::javis_resource_gate --self-test rc=$r"; rc=$r; }
+          exit $rc
+
+      # ★D3(반성 라운드 2026-09-10 · fix-plan directives-ci-release): 수용 검체 4종이 **3레인 전부에서
+      #   0회 실행**이었다 — WP-4 test_session_start_hook(+317 · session-start.sh 의 `reclaim-role --auto`
+      #   배선 수용) · WP-7 test_formation_gate_label(+33 · javis_formation 의 fleet_cpu_ratio 라벨 소비) ·
+      #   WP-6 test_review_prompt_verdict_path(리뷰 판정 경로) · P6 test_dept_teardown_atomicity(+17 ·
+      #   상속 env 회귀). 세 레인 **모두**에 없으면 레인 대조 게이트의 union 에 들어오지 않아 비대칭 0 으로
+      #   초록이었다 — 반례: session-start.sh 의 reclaim-role 배선을 되돌려도 3레인 전부 초록. 역방향 축
+      #   (파일→등재)은 이제 scripts/lane-parity-rehearsal.sh 3단계가 잰다.
+      #   실측(로컬 · 아래와 같은 격리 env · 2026-09-10): 14s · 0s · 1s · 4s · 전건 rc=0.
+      #   전용 스텝·격리 env·`if:` 없음(레그 고정 제외)의 근거는 위 WP-7 스텝과 같다.
+      - name: 팩 검체 — 수용 검체 4종 (D3 3레인 등재 · leg1)
+        if: matrix.target == 'aarch64-apple-darwin'
+        shell: bash
+        run: |
+          set -u
+          rc=0
+          for t in test_session_start_hook test_formation_gate_label \
+                   test_review_prompt_verdict_path test_dept_teardown_atomicity; do
+            f="cysjavis-pack/bin/tests/$t.py"
+            [ -f "$f" ] || { echo "테스트 파일 누락: $f (git add 누락 의심)" >&2; exit 1; }
+            echo "== $t =="
+            if env -u CYS_SOCKET -u CYS_GATE_LANE_SOCKET -u CYS_SOUL -u CYS_ROLE \
+                   CYS_PACK_DIR="$(mktemp -d)" CYS_STATE_DIR="$(mktemp -d)" \
+                   JAVIS_ROOT="$(mktemp -d)" python3 "$f" > "/tmp/d3-$t.log" 2>&1
+            then r=0; else r=$?; fi
+            tail -60 "/tmp/d3-$t.log"
+            [ $r -eq 0 ] || { echo "::error::$t rc=$r (D3 수용 검체 회귀)"; rc=$r; }
+          done
+          exit $rc
+  arm15-cysd:
+    # The whole cysd group in ONE run: the two C8 readers need all its names in one log.
+    needs: [probe-intel, probe-arm]
+    if: ${{ !cancelled() }}
+    strategy:
+      matrix:
+        target: [aarch64-apple-darwin]
+    runs-on: macos-15
+    timeout-minutes: 150
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: cargo test --bin cysd (릴리스 macOS 네이티브 · C8 로그)
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: |
+          set -euo pipefail
+          cargo build --bin cys --bin cysd
+          export PHOENIX_HARNESS_CYSD="$PWD/target/debug/cysd"
+          export PATH="$PWD/target/debug:$PATH"
+          export PHOENIX_CYS="$PWD/target/debug/cys"
+          # Rust auto-restore 단위(재시도 seam·env 주입·B1·B3) + pack 소유권(B2).
+          # ★--skip hwmon:: — hwmon 테스트는 실 GPU 전제(gpu.cores>0 단언)라 가상 러너에서 환경 FAIL
+          #   (v0.12.21 release run 28792111282 실증 — phoenix 게이트와 무관한 host 하드웨어 의존).
+          CYSD_LOG="${RUNNER_TEMP:-/tmp}/c8-release-cysd.log"
+          rm -f "$CYSD_LOG"
+          set +e
+          CYS_PACK_DIR="$(mktemp -d)" cargo test --bin cysd -- --test-threads=1 --skip hwmon:: 2>&1 | tee "$CYSD_LOG"
+          cysd_rc="${PIPESTATUS[0]}"
+          set -e
+          if [ "$cysd_rc" -ne 0 ]; then exit "$cysd_rc"; fi
+
+      - name: C8 UNMEASURED marker gate (release native macOS)
+        if: always() && matrix.target == 'aarch64-apple-darwin'
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY=python
+          if command -v python3 >/dev/null 2>&1; then PY=python3; fi
+          PYTHONDONTWRITEBYTECODE=1 "$PY" scripts/c8_native_measurement.py "${RUNNER_TEMP:-/tmp}/c8-release-cysd.log"
+
+      - name: C8 native test names (release macOS full group)
+        if: always() && matrix.target == 'aarch64-apple-darwin'
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY=python
+          if command -v python3 >/dev/null 2>&1; then PY=python3; fi
+          PYTHONDONTWRITEBYTECODE=1 "$PY" scripts/c8_native_names.py "${RUNNER_TEMP:-/tmp}/c8-release-cysd.log"
+  arm15-lib:
+    # `cargo test --lib` in two jobs, cut by one name filter: here everything WITHOUT `repair::`, in tests-mac-lib-repair
+    #   everything WITH it. The same word on both sides, so each test runs exactly once, also a new one.
+    needs: [arm15-cysd]
+    if: ${{ !cancelled() }}
+    strategy:
+      matrix:
+        target: [aarch64-apple-darwin]
+    runs-on: macos-15
+    timeout-minutes: 150
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: cargo test --lib 1/2 (repair 모듈 밖 전부)
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: |
+          set -euo pipefail
+          cargo build --bin cys --bin cysd
+          export PHOENIX_HARNESS_CYSD="$PWD/target/debug/cysd"
+          export PATH="$PWD/target/debug:$PATH"
+          export PHOENIX_CYS="$PWD/target/debug/cys"
+          CYS_PACK_DIR="$(mktemp -d)" cargo test --lib -- --test-threads=1 --skip repair::
+  arm15-todo-1:
+    needs: [arm15-lib]
+    if: ${{ !cancelled() }}
+    strategy:
+      matrix:
+        target: [aarch64-apple-darwin]
+    runs-on: macos-15
+    timeout-minutes: 150
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          targets: ${{ matrix.target }}
+
+      # The tests below find the two programs at target/debug (test_cysd_accept_emfile says SKIP, not red, without them).
+      - name: cys · cysd 디버그 빌드 (검체가 찾는 target/debug)
+        run: cargo build --bin cys --bin cysd
+
+      # ── ★todo 선언·유령집계 게이트(C-1 교정 · 2026-07-26) ──
+      # **왜 여기 있어야 하는가**: 이 게이트 3종은 `ci-branch.yml` 에만 있었고 그 워크플로는
+      # `push: branches: ['feat/**']` 로만 기동한다 — **태그 push 로는 한 번도 돌지 않는다.**
+      # 즉 결함이 사용자에게 도달하는 유일한 경로(태그)에는 보증이 0이었다. Rust 파서는
+      # 위 `cargo test --lib` 가 expected.json 대조로 묶는데 **실제 배송되는 Python 파서는
+      # 파리티 검증 0회로 서명·봉인**되던 비대칭을 여기서 닫는다.
+      # 존재-단언은 이 리포의 관례(`[ -f "$f" ] || exit 1`)와 동형이다(untracked 누락 = 초록 거짓말 차단).
+      # ⚠백포트 적응(0.14.2 레인) — 원 레인은 ubuntu `release-contracts` 잡의 "Release closure unit and
+      #   static tests" 스텝 말미에 이 블록을 뒀다. 이 레인에는 그 잡·스텝이 없어, 같은 역할(팩 python
+      #   스위트 + rust 단위를 태그 경로에서 실행)을 맡는 **바로 위 phoenix 게이트 직후의 독립 스텝**으로
+      #   옮겼고 레그는 macOS 네이티브 1회로 고정한다(rustc·python3 는 앞 스텝이 이미 PATH 에 올렸다).
+      - name: todo 선언·유령집계 계약 게이트 1/2 (2언어 파리티 + 소비자 회귀 앞쪽)
+        if: matrix.target == 'aarch64-apple-darwin'
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "== todo 선언 파서 2언어 파리티(골든 + 조합 1024건) =="
+          d="cysjavis-pack/bin/tests/fixtures/todo-decl"
+          h="cysjavis-pack/bin/tests/parity_todo_decl.py"
+          [ -d "$d" ] || { echo "골든 픽스처 디렉터리 누락: $d (계약 SOT 부재 = 실패)" >&2; exit 1; }
+          [ -f "$d/expected.json" ] || { echo "계약 대장 누락: $d/expected.json (git add 누락 의심)" >&2; exit 1; }
+          # `ls "$d"/*.md` 는 0건일 때 pipefail 로 메시지 없이 죽는다 — find 는 0건에서도 정상 종료.
+          n="$(find "$d" -maxdepth 1 -name '*.md' | wc -l | tr -d ' ')"
+          [ "$n" -ge 15 ] || { echo "픽스처 케이스 부족(${n}종 · 설계 P3-1 최소 15종)" >&2; exit 1; }
+          [ -f "$h" ] || { echo "파리티 하네스 누락: $h (git add 누락 의심)" >&2; exit 1; }
+          [ -f "scripts/todo_decl_dump.rs" ] || { echo "Rust 덤퍼 누락: scripts/todo_decl_dump.rs (git add 누락 의심)" >&2; exit 1; }
+          [ -f "src/todo_decl.rs" ] || { echo "Rust 파서 누락: src/todo_decl.rs (git add 누락 의심)" >&2; exit 1; }
+          # 하네스가 rustc 를 단독 호출한다(크레이트 의존 0 불변식의 기계 증명). 이 레그는 앞의
+          # `Setup Rust` 스텝이 툴체인을 깔았으므로 PATH 에 rustc 가 있다 — 없으면 하네스가 hard fail 한다.
+          if ! python3 "$h" --fuzz 1024 --list-mismatch 20; then
+            echo "::error::선언 파서 2언어 파리티 실패 — Python 정본과 Rust 구현이 갈렸다. 릴리스 차단." >&2
+            exit 1
+          fi
+          # 선언·스탬프·유령집계 소비자 회귀 7종(+D1 import 가드 잠금). 여기서만 핀되는 행동:
+          #   · orphan-scope·미선언이 nodes[] 에 남는다(빼면 false QUIET → 세션 주차)
+          #   · 완료 파일이 미완 파일을 shadow 하지 않는다 · 집계 밖 미완 존재 시 QUIET/park 금지
+          #   · 라벨은 선언 owner(role 라벨공간 하이픈 조인 파탄 차단)
+          #   · 데몬 payload verdict 선택 필드에 대한 HUD 브리지 구/신 스큐 내성(ADR-2)
+          #   · 게이트 대장 회귀 65종(javis_report_gate + javis_gate_check)
+          # CYS_PACK_DIR 을 빈 임시 디렉터리로 고정하는 이유는 위 게이트들과 같다 — 러너의 실제
+          # 팩·홈 디렉터리에 판정이 의존하면 초록이 근거가 되지 못한다.
+          echo "== todo 선언·유령집계 소비자 회귀 7종(+import 가드)+부트체인 =="
+          # ★test_bootstrap_chain 등재(2026-08-12 R3 확정): 위계 폴백(부서 자동 생성)의 유일한
+          #   회귀 핀 세트가 종전엔 CI 어느 레인에서도 돌지 않았다 — 배송 팩이 검증 0회로 서명됐다.
+          # ★W8(2026-08-16): v4-repair 스위트 3종 편입 — 부서 이름검증(`launch --help` 실사고 회귀 핀)·
+          #   preflight C03 두 축 상태기계·CONTENT_PINS↔디렉티브 패리티(P0 스큐 봉인 — 신선 설치
+          #   C03 FAIL 온보딩 오염의 재발 차단). 격리 HOME/목 바이너리 하네스(라이브 무접촉).
+          # ★repair-w3(2026-08-29 · v0.14.28): 수리 회귀 핀 2종 편입 — test_hud_bridge_backoff
+          #   (W2 replay_gap 재스폰 스톰 지수 백오프 — ★R2 라운드2에서 _reader 배선 통합 2건 추가)
+          #   · test_wakeup_liveness(★R2 라운드2 신설 — _target_alive 3값 판정+drain zombie 가드
+          #     행동 정본. 종전 유일 가드였던 rust substring 핀은 M8 변이에 초록이라 행동을 못
+          #     지킨다 — lib.rs 역할 경계 주석) · test_preflight_c11b_seal(W3c 번들 봉인
+          #   심링크 이관). 대상 javis_hud_bridge.py·javis_preflight.py 는 배송 팩 내용물인데
+          #   두 핀 모두 어느 CI 레인에서도 0회 실행이었다("안 도는 검체는 게이트가 아니다" —
+          #   W-CI 2026-08-21 동형 격차의 재발). 3완전 레인 동시·대칭 등재(release 는 양 루프) ·
+          #   격리 스크래치 하네스(라이브 무접촉) · 실측 각 ≤0.1s.
+          # ★2R-6(2026-08-31 · 0.14.29 성찰): test_preflight_c62_c68_ledger 편입 — T5 의 C62
+          #   conflicted/quarantined 신설 판정·at-rest 병기와 T3 의 C68 영속 kind 기한 제외
+          #   산식이 파이썬 검체 0건(무측정 변경)이던 격차 봉합. 픽스처 원장·뮤테이션
+          #   양방향(PASS↔WARN) 검증 · 3완전 레인 동시·대칭 등재(release 는 양 루프) ·
+          #   격리 CYS_PACK_DIR 하네스(라이브 무접촉) · 실측 0.01s.
+          # ★C1(2026-09-04 · 부트 v2 W-C): test_runtime_seal 편입 — 동봉 런타임 봉인 매니페스트
+          #   (javis_runtime_seal.py)의 회귀 핀. 대상 모듈은 배송 팩 내용물이고, Windows 는
+          #   코드서명 sealed-resource 봉인이 없어 **설치 후 runtime/** 오염을 잡을 유일한 수단**이다.
+          #   봉인 축 11개(추가·삭제·내용변경·심링크↔실복사본 양방향·실행비트·미추적·결정론·
+          #   판정불가 3종·자기제외) · 뮤테이션 5종 RED 실측으로 게이트 실효 확인 ·
+          #   3완전 레인 동시·대칭 등재(release 는 양 루프) · 격리 tempdir 하네스(라이브 무접촉) · 실측 0.9s.
+          # ★0.14.31 audit 통합(2026-09-08 · CONTRACTS B-9 · E-4 ①): 두 레인(Rust fix/0.14.31-audit ·
+          #   Pack wp/0.14.31-pack)이 bc01f43 이후 신설한 팩 검체 **16종**을 3완전 레인에 **같은
+          #   커밋으로** 등재한다. 레인 워커가 각자 자기 레인에만 넣으면 ci-branch.yml 의 '팩 스위트
+          #   레인 대조' 게이트가 비대칭으로 적색이 되므로(B-9), 등재는 통합 단계 1회다 — 레인 워커는
+          #   신규 파일 목록만 인계했다.
+          #   WP-2 test_trust_seed(폴더 신뢰 사전 주입) · WP-3A test_capgate_registration·
+          #   test_capgate_hook_shell(능력 게이트 등록조건·셸 배선) · WP-3C test_cso_directive_rev ·
+          #   P6 test_role_authority·test_role_authority_shell(역할 해소 데몬 권위 · 단조 거부)·
+          #   test_role_authority_triage(독립 판정관 회귀 핀 — 2026-09-08 통합에서 **추가 등재**:
+          #   머지 후 신규 파일 대조에서 이 1종만 3레인 어디에도 없었다) ·
+          #   WP-6 test_round_stop_reason · WP-7 test_resource_gate·test_resource_gate_fleet_cpu·
+          #   test_inject_context_role_seat · WP-1 test_carry_unproven_scope·
+          #   test_wakeup_durable_receipt·test_wakeup_park_failure · phoenix 2종.
+          #   ★test_resource_gate 는 신설이 아니라 **이관**이다 — 종전 `cysjavis-pack/tests/` 에 있어
+          #     3레인이 이름으로 열거하는 `bin/tests/` 밖이었고 그래서 **0레인 실행**이었다(480235d 가
+          #     깬 스위트가 이것인데 그때 CI 는 녹색이었다). 이관 = 등재 대상 편입.
+          #   ★phoenix 2종(test_phoenix_fresh_honest·test_phoenix_f1_production_path)은 ci-branch.yml
+          #     레인 대조 게이트의 ALLOWED `test_phoenix_` 글롭 면제에서 **빼낸다** — stdlib 만 쓰는
+          #     밀폐 검체라 그 면제의 사유(cysd 하네스 의존)에 해당하지 않는다. 나머지 13종은 그대로
+          #     release 전용이라 글롭 토큰 `test_phoenix_` 자체는 ALLOWED 에 남는다(추출 정규식이
+          #     `test_phoenix_fresh_honest` 를 통째로 한 토큰으로 잡으므로 접두 토큰과 섞이지 않는다 — 실측).
+          #   전부 격리 HOME/PATH 스텁 하네스(라이브 데몬·~/.cys·~/.local/state 무접촉).
+          #   실측 2026-09-08 14:4x KST · macOS arm64 · python 3.14.7 · **루프와 같은 env(CYS_PACK_DIR
+          #   만 주입)** 로 당시 15종 전건 rc=0: round_stop_reason 41s · role_authority_shell 24s ·
+          #   trust_seed 17s(258 테스트) · role_authority 11s · capgate_hook_shell 10s ·
+          #   capgate_registration 9s · inject_context_role_seat 8s · 나머지 8종 합계 ≤4s → 약 123s.
+          #   검체 문서가 권하는 JAVIS_ROOT 는 검체가 스스로 임시로 덮으므로 루프 주입 불요(실측).
+          #   ★16종째 test_role_authority_triage 는 통합 단계 실측(2026-09-08 18:45 KST · macOS arm64 ·
+          #     python 3.14.7 · CYS_PACK_DIR·JAVIS_ROOT·CYS_PROBE_RUNS 임시 주입): **rc=0 · 4s**.
+          #   ✅**Pack 레인 10종은 2026-09-08 통합 머지(76a83ff)로 전부 도착했다**(종전 ⚠ 해소).
+          #     머지 전에는 루프의 `[ -f ]` 단언이 그 10종에 붉었다(의도된 상태였다). 레인 대조
+          #     게이트는 **토큰 집합** 대조라 그때도 통과했다. 머지 뒤 검증: `scripts/lane-parity-rehearsal.sh --strict`
+          #     — ①레인 대조 파이썬을 ci-branch.yml 원본에서 추출해 그대로 돌리고(로직 복제 0)
+          #       ②등재 이름의 파일 존재를 PENDING(머지 대기) 목록과 대조한다.
+          #   ★(0.14.31 성찰 반영 통합 2026-09-10) **13종 추가 등재** — 8개 병렬 레인이 만든 신규
+          #     검체다. 등재는 통합 단계 1회라는 이 블록의 규율(B-9) 그대로: 레인 워커는 파일만
+          #     인계했고 등재를 하지 않았으므로, 머지 직후 이 13종은 **0레인 실행**이었다
+          #     (`lane-parity-rehearsal.sh` 는 등재→파일 방향만 보므로 그 상태로도 적색이 아니다 —
+          #     즉 자동으로는 잡히지 않는 격차다).
+          #     pack-trust-preflight 5종 · pack-rounds-gate 8종. 실측 2026-09-10 · macOS arm64 ·
+          #     루프와 같은 env(CYS_PACK_DIR·JAVIS_ROOT·CYS_PROBE_RUNS 임시 주입) · 전건 rc=0 ·
+          #     합계 약 27s(settings_fifo 10s · inject_context_role_canon 7s ·
+          #     round_lock_ownership 7s · trust_seed_reflect 2s · axis_labels 1s · 나머지 8종 <1s).
+          #   ★WP-6(2026-09-15) 4종 추가 등재 — test_report_ctx_axis(WP6-2 실측 ctx 축) ·
+          #     test_formation_tick_visibility(WP6-5 심박 흔적) · test_resource_gate_boot_anchor
+          #     (WP6-6 부트 유예 내용 앵커 · ⑧ 은 AF_UNIX 부재 시 자체 SKIP) · test_ctx_divergence
+          #     (WP6-3 괴리 임계). 실측 2026-09-15 · macOS arm64 · python 3.14.7 · 루프와 같은 env
+          #     (CYS_PACK_DIR 임시 + 격리 HOME/CYS_STATE_DIR) · 4종 전건 rc=0 · 합계 약 4s.
+          # ★0.15.2 INTEG-CIROWS3 (RULING-INTEG-DRYRUN-01 R-8/R-10) - 6 tokens on the line after the CIROWS-2 line:
+          #   test_rules_13b_placed / 13c_hooks / 13c_pins / 13c_release (S1-RULES, dryrun R-8), test_inject_context_size
+          #   (INTEG-INJECT-SIZE), test_mission_harness_filter (AUTOCONT check 14z; leaves lane-parity's UNREGISTERED_OK
+          #   baseline). test_safeio_hotpath is registered by the HOTPATH patch itself. Measured 2026-11-26 on macOS arm64,
+          #   python 3.12.14, this loop's shape, on the integrated scratch tree: 5 of 6 rc 0; test_rules_13c_release is red
+          #   there by S1-RULES' own R-14 item (7 slot lines, owner worker-3, fixed before the real run). NOT measured on Linux.
+          #   SLOT rust-safeio (INTEG-RUST-SAFEIO): any new pack test token of that unit goes on this line when it lands.
+          # ★0.15.2 INTEG-CIROWS - 9 new pack tests on the line below test_smart_work_skill: test_javis_taskgraph (S1-TASKGRAPH),
+          #   test_mgrloop (S1-MGRLOOP), test_restore_card (S1-RESTORE), test_overseer (S1-OVERSEER), test_context_invariants
+          #   (S1-CONTEXT), test_open_orders (S1-OPENITEMS), test_javis_home (S1-HOME), and the SAFE-IO specimens
+          #   test_safeio_s1_restore / test_safeio_s1_taskgraph (they come with the safe-io unit patches - apply those first;
+          #   test_safe_io and test_safe_io_census are registered by the safe-io patches themselves, on the line above).
+          #   Measured 2026-11-25 on macOS arm64, python 3.12, in this loop's shape (clean env, CYS_PACK_DIR temp, a
+          #   runner-length HOME), each on its own tip (+ the safe-io patches for the two specimens): 9/9 rc 0 (0.2-86 s).
+          #   NOT measured on Linux before this lane's first run. test_open_orders and test_restore_card print temp paths
+          #   into length-checked text: a TMPDIR much longer than a runner's turns them red. test_safe_io_census is green
+          #   only on the integrated tree (it scans every unit's files: red on any single-unit tree by design).
+          for t in test_todo_decl test_todo_stamp test_report_ghost test_hud_bridge_skew \
+                   test_report_gate test_orchestra_todo_path test_todo_shared_constants test_import_guard test_event_spool_rc test_org_dispatch_delivers test_pkg3a_tools_lane test_radio test_scrub \
+                   test_bootstrap_chain test_snapshot \
+                   test_dept_name_guard test_preflight_c03_states test_content_pins_parity test_ceo_composition \
+                   test_hud_bridge_backoff test_preflight_c11b_seal test_wakeup_liveness \
+                   test_preflight_c62_c68_ledger \
+                   test_preflight_reconcile_hooks \
+                   test_preflight_update_rules \
+                   test_schedule_writer_census \
+                   test_guard_owner_token \
+                   test_runtime_seal test_preflight_c80_runtime_seal test_runtime_manifest_parity \
+                   test_check_ack_addr_gate test_hook_launcher_split test_hook_r34 test_session_start_r31 test_mission_origin_parity \
+                   test_bootlast_golden_lock_parity test_bootv2_doc_contract test_pyseal_census test_safe_io test_safe_io_census \
+                   test_pyseal_negative_specimen \
+                   test_sandbox_state_isolation test_settings_torn_write test_state_snapshot_root test_cysd_accept_emfile \
+                   test_preflight_hook_body test_preflight_npm_prefix test_learn_digest_queue \
+                   test_trust_seed test_capgate_registration test_capgate_hook_shell \
+                   test_capgate_boot_critical test_safeio_hotpath \
+                   test_preflight_c84_repair_sweep \
+                   test_task_prompt_gate \
+                   test_boot_critical_start_replay; do
+            f="cysjavis-pack/bin/tests/$t.py"
+            [ -f "$f" ] || { echo "선언·유령집계 테스트 파일 누락: $f (git add 누락 의심)" >&2; exit 1; }
+            echo "== declared-state test: $t =="
+            if ! CYS_PACK_DIR="$(mktemp -d)" python3 "$f"; then
+              echo "::error::선언·유령집계 게이트 실패($t) — 진행률 집계 회귀. 릴리스 차단." >&2
+              exit 1
+            fi
+          done
+  arm15-lib-repair:
+    needs: [arm15-todo-1]
+    if: ${{ !cancelled() }}
+    strategy:
+      matrix:
+        target: [aarch64-apple-darwin]
+    runs-on: macos-15
+    timeout-minutes: 150
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: cargo test --lib 2/2 (repair 모듈)
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: |
+          set -euo pipefail
+          cargo build --bin cys --bin cysd
+          export PHOENIX_HARNESS_CYSD="$PWD/target/debug/cysd"
+          export PATH="$PWD/target/debug:$PATH"
+          export PHOENIX_CYS="$PWD/target/debug/cys"
+          CYS_PACK_DIR="$(mktemp -d)" cargo test --lib -- --test-threads=1 repair::
+  arm15-todo-2:
+    needs: [arm15-lib-repair]
+    if: ${{ !cancelled() }}
+    strategy:
+      matrix:
+        target: [aarch64-apple-darwin]
+    runs-on: macos-15
+    timeout-minutes: 150
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          targets: ${{ matrix.target }}
+
+      # The tests below find the two programs at target/debug (test_cysd_accept_emfile says SKIP, not red, without them).
+      - name: cys · cysd 디버그 빌드 (검체가 찾는 target/debug)
+        run: cargo build --bin cys --bin cysd
+
+      - name: todo 선언·유령집계 계약 게이트 2/2 (소비자 회귀 뒤쪽 + ctxstore + 스캔 집합 파리티)
+        if: matrix.target == 'aarch64-apple-darwin'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for t in test_cso_directive_rev test_role_authority test_role_authority_shell \
+                   test_role_authority_triage test_capgate_cso_brain \
+                   test_round_stop_reason test_resource_gate test_resource_gate_fleet_cpu test_resource_gate_product_cpu \
+                   test_inject_context_role_seat test_inject_context_soul_l0 test_inject_context_owned_cwd test_carry_unproven_scope \
+                   test_wp18_skillscan_failopen test_owned_process test_pkg3a_owned_tools \
+                   test_skillscan_orphan_horizon \
+                   test_wakeup_durable_receipt test_wakeup_park_failure \
+                   test_capgate_remeasure_order test_phoenix_p10_lease_split \
+                   test_preflight_only_dispatch test_preflight_settings_fifo \
+                   test_trust_seed_reflect \
+                   test_refl_axis_labels test_refl_fleet_argv_owner test_refl_fleet_latch_gen \
+                   test_refl_inject_context_role_canon test_refl_round_lock_ownership \
+                   test_refl_rsi_state_ownership test_refl_stagnation_budget_ledger \
+                   test_refl_wakeup_expiry_attribution \
+                   test_phoenix_fresh_honest test_phoenix_f1_production_path test_phoenix_g2_ack_only test_phoenix_c6_due test_reap_exited_matrix \
+                   test_phoenix_r32_restore_budget test_phoenix_encoding_default \
+                   test_phoenix_plan_cli test_phoenix_plan_certify test_phoenix_plan_identity \
+                   test_phoenix_plan_side_effect_free test_phoenix_result_file \
+                   test_report_ctx_axis test_formation_tick_visibility \
+                   test_resource_gate_boot_anchor test_ctx_divergence \
+                   test_state_rotate test_bootstrap_resource_recheck test_secret_scan_limit test_pack_guard_hooks_guidance test_silentpass_pack_c2 \
+                   test_trash_old_marking test_producer_marker \
+                   test_dept_schedule_seed test_rotate_text_u5 \
+                   test_lane_redirect \
+                   test_dept_notice_lane test_team_create_u16 \
+                   test_teamtoken test_teamtoken_hook test_dept_team_token \
+                   test_dept_create_progress \
+                   test_capgate_surrogate_deny test_hud_bridge_0144_bootjs \
+                   test_evalbox test_step_odds test_brief_lint_materials test_inject_budget test_smart_work_skill \
+                   test_javis_taskgraph test_mgrloop test_javis_review_send test_restore_card test_overseer test_overseer_r36 test_context_invariants test_open_orders test_u2_owner_orders test_javis_home test_safeio_s1_restore test_safeio_s1_taskgraph \
+                   test_rules_13b_placed test_rules_13c_hooks test_rules_13c_pins test_rules_13c_release test_inject_context_size test_mission_harness_filter \
+                   test_hud_bridge_0144_specimen test_hud_bridge_0144_unit test_intake_exit_contract test_mission_anomaly_emit test_resource_gate_bg_class test_computer_use_audit; do
+            f="cysjavis-pack/bin/tests/$t.py"
+            [ -f "$f" ] || { echo "선언·유령집계 테스트 파일 누락: $f (git add 누락 의심)" >&2; exit 1; }
+            echo "== declared-state test: $t =="
+            if ! CYS_PACK_DIR="$(mktemp -d)" python3 "$f"; then
+              echo "::error::선언·유령집계 게이트 실패($t) — 진행률 집계 회귀. 릴리스 차단." >&2
+              exit 1
+            fi
+          done
+          # ★0.15.2 INTEG-CIROWS: the work-context store suite of S1-CONTEXT (unit 20) - tests/ctxstore, 183 tests, run through
+          #   its one binding run_inherited.py (the unit's ROWS NEEDED 8). macOS lanes only: the store swaps records with
+          #   renameatx_np and copies with clonefileat (macOS calls). Not a `test_` token, so the lane gate does not see it - the
+          #   two macOS lanes + this note keep it (like the self-test steps). Measured 2026-11-25, macOS arm64, python 3.12,
+          #   clean env: 183 tests OK, 25 s. Its lane-key cases bind a unix socket under $HOME/.cys/state/worker-3/ctxstore/...:
+          #   100 bytes with HOME=/Users/runner/ against the macOS limit of 104 - a longer HOME fails them (AF_UNIX path too long).
+          g="cysjavis-pack/bin/tests/ctxstore/run_inherited.py"
+          [ -f "$g" ] || { echo "ctxstore suite missing: $g (git add?)" >&2; exit 1; }
+          echo "== ctxstore/run_inherited (mac) =="
+          CYS_PACK_DIR="$(mktemp -d)" python3 -I -B "$g"
+          # ★todo **스캔 집합** 파리티(S18) — 위 파서 파리티와 **다른 표면**이다. 그쪽은 "같은 파일을
+          # 같게 판정하는가", 여기는 "**애초에 같은 파일을 보는가**"를 묻는다. 실측 결함: 배제 정책은
+          # 이미 같았는데 데몬이 정본 위치 `${CYS_PACK_DIR}/round`를 스캔 루트에 갖고 있지 않아, 데몬에
+          # 배선한 선언 판정·유령 배제·verdict/owner payload 가 정본 todo 에는 한 번도 적용되지 않았다.
+          echo "== todo 스캔 집합 2언어 파리티(C1·C2 동일 파일 집합) =="
+          hs="cysjavis-pack/bin/tests/parity_todo_scan.py"
+          [ -f "$hs" ] || { echo "스캔 파리티 하네스 누락: $hs (git add 누락 의심)" >&2; exit 1; }
+          [ -f "scripts/todo_scan_dump.rs" ] || { echo "Rust 덤퍼 누락: scripts/todo_scan_dump.rs (git add 누락 의심)" >&2; exit 1; }
+          [ -f "src/todo_scan.rs" ] || { echo "스캔 단일 구현 누락: src/todo_scan.rs (git add 누락 의심)" >&2; exit 1; }
+          if ! python3 "$hs"; then
+            echo "::error::todo 스캔 집합 파리티 실패 — C1(보고기)과 C2(데몬)가 다른 파일을 본다. 릴리스 차단." >&2
+            exit 1
+          fi
+  arm15-phoenix:
+    needs: [arm15-todo-2]
+    if: ${{ !cancelled() }}
+    strategy:
+      matrix:
+        target: [aarch64-apple-darwin]
+    runs-on: macos-15
+    timeout-minutes: 150
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          targets: ${{ matrix.target }}
+
+      # ★W6/E1 phoenix host-level 로직 게이트 (macOS 네이티브 arm64 레그 1회 · 스텝 정의 — 실 실행은 릴리스 시 확인).
+      # 실 cysd 를 격리 상태 디렉터리에서 kill→재기동해 auto-restore 부활·STRICT 주입·no-target NOOP·cross-layer
+      # 재시도·C2 sentinel·E3 GC·E2 스케줄 배선을 커밋 테스트로 실증(a07cc7f Not-tested 봉인).
+      # ★codex W6 minor: 이 게이트는 **host-아키텍처 무관 로직**(phoenix python + Rust auto-restore 단위)을
+      #   검증한다 — host debug(arm64) 바이너리로 충분하며 matrix.target 별 sidecar 는 뒤 build 스텝이 컴파일한다.
+      #   따라서 두 macOS 레그 중복 실행을 피해 **네이티브 레그(aarch64)에서 1회만** 돈다(x86_64 레그는 크로스빌드
+      #   sidecar 컴파일만 담당·동일 host arm64 재검증 무의미). target 별 실기 E2E 는 W5(Windows)·릴리스 스모크 소관.
+      - name: phoenix host-level 로직 게이트 (macOS 네이티브)
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: |
+          set -euo pipefail
+          cargo build --bin cys --bin cysd
+          export PHOENIX_HARNESS_CYSD="$PWD/target/debug/cysd"
+          export PATH="$PWD/target/debug:$PATH"
+          export PHOENIX_CYS="$PWD/target/debug/cys"
+          # ★커밋된 phoenix 테스트 전건 실행(glob) — 하드코딩 리스트는 신규 웨이브 테스트(w2/w3/c6/as3 …)를 조용히
+          #   누락시키는 위험이 있어 tests/ 디렉터리를 스캔한다(정직성: 게이트가 실제 커밋 테스트 전부를 돈다).
+          for t in cysjavis-pack/bin/tests/test_phoenix_*.py; do
+            echo "== phoenix test: $(basename "$t") =="
+            CYS_PACK_DIR="$(mktemp -d)" python3 "$t"
+          done
+          # ★A10 승격(2026-08-16): ci-branch 리허설 1사이클 green 실증(feat/v4-repair 18dc9a6 run
+          #   success — 115 passed/0 failed) 후 릴리스 레인 편입. 환경 의존 실패 발견 시 위
+          #   --skip hwmon:: 선례 패턴으로 격리하라(테스트 삭제 금지).
+          CYS_PACK_DIR="$(mktemp -d)" cargo test --bin cys -- --test-threads=1
+
+      # ★WP-7 R3(0.14.31 · 독립 재유도 지적 2·5): **안 도는 검체는 게이트가 아니다** 의 재발.
+      #   `cysjavis-pack/tests/` → `cysjavis-pack/bin/tests/` 이동은 됐는데 등재가 없어
+      #   test_resource_gate·test_resource_gate_fleet_cpu·test_inject_context_role_seat 세 스위트와
+      #   `javis_resource_gate.py --self-test` 가 **3레인 전부에서 0회 실행**이었다. 그 사각 안에
+      #   WP-7 이 R1·R2·R3 에서 고친 것들(함대CPU 소유권·보류 상한 래치·부트 유예·역할 좌석 강등)의
+      #   핀이 전부 들어 있다 — 다음 회귀는 초록으로 지나간다.
+      #   ★기존 목록에 이름만 덧붙이지 않고 **전용 스텝**으로 둔 이유(codex): 같은 꼬리 줄을 여러
+      #     레인 워커가 동시에 고치면 통합에서 충돌한다. 스텝 단위면 삽입 지점이 서로 다르다.
+      #   ★밀폐: 검체마다 임시 CYS_PACK_DIR·CYS_STATE_DIR·JAVIS_ROOT + 소켓/역할/soul env 제거
+      #     (`env -u`). 라이브 데몬·오너 홈 무접촉 — 훅 검체는 자기 HOME 도 임시로 고정한다.
+      #   ★레그 고정(R2 수렴 · 리뷰 major): 이 잡의 매트릭스는 macOS 2 + **windows-latest** 이고
+      #     `runs-on: ${{ matrix.platform }}` 다. 등재 검체 중 `test_inject_context_role_seat.py`
+      #     는 POSIX 전용이며(`bash <훅>` 실행 · `#!/bin/sh` 스텁의 `os.chmod(0o755)` · MSYS
+      #     `mktemp -d` 경로를 네이티브 python 에 넘김), `test_resource_gate.py` 의 소켓 핀은
+      #     `os.name=='nt'` 에서 게이트가 계약대로 True 를 내므로 Windows 에서 **정상 구현인데도**
+      #     적색이다. 그 적색은 `build` 실패 → `pack-artifacts` 미실행 → 팩 자산 0 →
+      #     release-verify 실패 = **공개 발행 0** 이다(막는 쪽이지만 결과가 '릴리스 불가').
+      #     그래서 이 잡의 다른 python 게이트와 같은 레그 고정 규약을 따른다. '돌지 않는 초록'
+      #     금지는 여전히 지켜진다 — 이 검체 4종은 ci-branch(macOS) · release leg1(mac arm64) ·
+      #     release pack-artifacts(ubuntu) · pack-release(ubuntu) 에서 실제로 돈다.
+      #   실측(로컬): 네 검체 합 약 1.6s + self-test 0.2s.
+      - name: 팩 검체 — 자원 게이트·함대CPU·역할 좌석 (WP-7 R3 3레인 등재 · leg1)
+        if: matrix.target == 'aarch64-apple-darwin'
+        shell: bash
+        run: |
+          set -u
+          # ★R2(수렴 · 리뷰 minor): GitHub 의 `shell: bash` 는 `bash --noprofile --norc -eo pipefail`
+          #   이다 — `-e` 때문에 **첫 실패 검체에서 스텝이 즉시 끝난다**: `r=$?` · `tail` 로그 꼬리 ·
+          #   `::error::` 주석 · 나머지 검체 · 마지막 `exit $rc` 집계가 하나도 실행되지 않는다.
+          #   레인은 여전히 적색(fail-closed)이지만 이 스텝이 존재하는 이유인 **진단**이 사라진다.
+          #   `if <명령>; then …; else r=$?; fi` 는 그 명령에 한해 `-e` 를 끈다(POSIX 셸 규약).
+          rc=0
+          for t in test_resource_gate test_resource_gate_fleet_cpu test_resource_gate_product_cpu \
+                   test_inject_context_role_seat test_wp7_gate_triage; do
+            f="cysjavis-pack/bin/tests/$t.py"
+            [ -f "$f" ] || { echo "테스트 파일 누락: $f (git add 누락 의심)" >&2; exit 1; }
+            echo "== $t =="
+            if env -u CYS_SOCKET -u CYS_GATE_LANE_SOCKET -u CYS_SOUL -u CYS_ROLE \
+                   CYS_PACK_DIR="$(mktemp -d)" CYS_STATE_DIR="$(mktemp -d)" \
+                   JAVIS_ROOT="$(mktemp -d)" python3 "$f" > "/tmp/wp7-$t.log" 2>&1
+            then r=0; else r=$?; fi
+            tail -60 "/tmp/wp7-$t.log"
+            [ $r -eq 0 ] || { echo "::error::$t rc=$r (WP-7 자원 게이트 회귀)"; rc=$r; }
+          done
+          g="cysjavis-pack/bin/javis_resource_gate.py"
+          [ -f "$g" ] || { echo "게이트 누락: $g (git add 누락 의심)" >&2; exit 1; }
+          echo "== javis_resource_gate --self-test =="
+          if env -u CYS_SOCKET -u CYS_GATE_LANE_SOCKET -u CYS_ROLE \
+                 CYS_PACK_DIR="$(mktemp -d)" CYS_STATE_DIR="$(mktemp -d)" \
+                 python3 "$g" --self-test > /tmp/wp7-selftest.log 2>&1
+          then r=0; else r=$?; fi
+          tail -20 /tmp/wp7-selftest.log
+          [ $r -eq 0 ] || { echo "::error::javis_resource_gate --self-test rc=$r"; rc=$r; }
+          exit $rc
+
+      # ★D3(반성 라운드 2026-09-10 · fix-plan directives-ci-release): 수용 검체 4종이 **3레인 전부에서
+      #   0회 실행**이었다 — WP-4 test_session_start_hook(+317 · session-start.sh 의 `reclaim-role --auto`
+      #   배선 수용) · WP-7 test_formation_gate_label(+33 · javis_formation 의 fleet_cpu_ratio 라벨 소비) ·
+      #   WP-6 test_review_prompt_verdict_path(리뷰 판정 경로) · P6 test_dept_teardown_atomicity(+17 ·
+      #   상속 env 회귀). 세 레인 **모두**에 없으면 레인 대조 게이트의 union 에 들어오지 않아 비대칭 0 으로
+      #   초록이었다 — 반례: session-start.sh 의 reclaim-role 배선을 되돌려도 3레인 전부 초록. 역방향 축
+      #   (파일→등재)은 이제 scripts/lane-parity-rehearsal.sh 3단계가 잰다.
+      #   실측(로컬 · 아래와 같은 격리 env · 2026-09-10): 14s · 0s · 1s · 4s · 전건 rc=0.
+      #   전용 스텝·격리 env·`if:` 없음(레그 고정 제외)의 근거는 위 WP-7 스텝과 같다.
+      - name: 팩 검체 — 수용 검체 4종 (D3 3레인 등재 · leg1)
+        if: matrix.target == 'aarch64-apple-darwin'
+        shell: bash
+        run: |
+          set -u
+          rc=0
+          for t in test_session_start_hook test_formation_gate_label \
+                   test_review_prompt_verdict_path test_dept_teardown_atomicity; do
+            f="cysjavis-pack/bin/tests/$t.py"
+            [ -f "$f" ] || { echo "테스트 파일 누락: $f (git add 누락 의심)" >&2; exit 1; }
+            echo "== $t =="
+            if env -u CYS_SOCKET -u CYS_GATE_LANE_SOCKET -u CYS_SOUL -u CYS_ROLE \
+                   CYS_PACK_DIR="$(mktemp -d)" CYS_STATE_DIR="$(mktemp -d)" \
+                   JAVIS_ROOT="$(mktemp -d)" python3 "$f" > "/tmp/d3-$t.log" 2>&1
+            then r=0; else r=$?; fi
+            tail -60 "/tmp/d3-$t.log"
+            [ $r -eq 0 ] || { echo "::error::$t rc=$r (D3 수용 검체 회귀)"; rc=$r; }
+          done
+          exit $rc
