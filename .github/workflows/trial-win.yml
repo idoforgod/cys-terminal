@@ -1,0 +1,271 @@
+name: trial-win (the taskkill question and three test files on a real Windows)
+
+# A trial beside 0.15.6 (CEO A8015, A8030). It stands on K5 = 38a6bf8cc and adds this one file, no change of a program or a test.
+# It starts only on a push to its own branch. That name wakes no other workflow of this repository (their "on:" read on 38a6bf8cc).
+# No secret, nothing is uploaded, nothing is released. How each word is read: README.md beside this file in the department's evidence folder.
+# Every step runs by itself: the red of one stops no other. The last step prints one table and is red unless every row was measured and good.
+on:
+  push:
+    branches: ['trial/0156-win']
+
+permissions:
+  contents: read
+
+jobs:
+  trial-win:
+    name: trial-win (red = a finding or a row not measured, read the table of the last step)
+    runs-on: windows-latest
+    timeout-minutes: 45   # the limits of the steps together: 42
+    env:
+      PYTHONUTF8: '1'     # as in every window of Javis (state.rs:9235)
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        timeout-minutes: 3
+        with:
+          persist-credentials: false
+      - name: Rust toolchain
+        if: ${{ !cancelled() }}
+        timeout-minutes: 3
+        uses: dtolnay/rust-toolchain@1.100.1
+
+      # Windows keeps the number of a dead parent and gives it out again. Does taskkill /T take the child of the dead one for a child of the new one?
+      # The very call of governance.rs kill_pid: taskkill /PID <number> /T /F.
+      - name: A taskkill /T and the child of a dead parent whose number a new program has got
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        timeout-minutes: 8
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $words = Join-Path $env:RUNNER_TEMP 'trial-words'; New-Item -ItemType Directory -Force $words | Out-Null
+          $script:round = ''; $script:held = @()
+          # the end of every way out: our programs end by the file "stop"; one that does not is ended by the handle taken from it, its file read again
+          function Done($word, $note) {
+            if ($script:round) { Set-Content "$script:round/stop" 'x'; Start-Sleep -Seconds 2 }
+            foreach ($p in $script:held) { if (-not $p.HasExited -and "$($p.Path)".StartsWith($dir, [StringComparison]::OrdinalIgnoreCase)) { $p.Kill(); Write-Host "ended by its handle: $($p.Id) $($p.Path)" } }
+            $note = $note -replace '\s+', ' '
+            Set-Content -Encoding utf8NoBOM (Join-Path $words 'A.txt') "$word|$note"
+            Write-Host "A RESULT: $word  $note"
+            exit $(if ($word -eq 'CHILD LIVES') { 0 } else { 1 })
+          }
+          trap { Done 'NOT MEASURED' "line $($_.InvocationInfo.ScriptLineNumber): $_" }
+          $dir = Join-Path $env:RUNNER_TEMP "trial-a-$PID"; New-Item -ItemType Directory $dir | Out-Null
+          Set-Content -Path "$dir/a.rs" -Encoding utf8NoBOM -Value @'
+          // helper of step A. "first" starts a bystander ("other") and "middle", waits for the end of "middle" and ends: from then on both numbers are free.
+          // "middle" writes its number down, starts "orphan" and ends. "bring" starts one "owner" after the other and keeps hold of each: a number stays taken
+          // as long as somebody holds its process, so each start gets another one, until one gets the number of "middle". That one starts a child of its own
+          // ("own") and lives on. All end by themselves when the file "stop" is there, or after 300 s, and write down that they left by themselves ("<name>.left"): who is ended from outside cannot. No program here ends another one.
+          use std::{env, fs, io, process::{self, Child, Command, Stdio}, thread::sleep, time::{Duration, Instant}};
+          fn start(exe: &str, args: &[&str]) -> io::Result<Child> {
+              let exe = env::current_exe()?.with_file_name(exe);
+              Command::new(exe).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
+          }
+          fn put(dir: &str, name: &str, text: String) {
+              fs::write(format!("{dir}/{name}.new"), text).unwrap();
+              fs::rename(format!("{dir}/{name}.new"), format!("{dir}/{name}")).unwrap();
+          }
+          fn live(dir: &str, name: &str) {
+              put(dir, name, process::id().to_string());
+              for _ in 0..3000 {
+                  if fs::metadata(format!("{dir}/stop")).is_ok() { break }
+                  sleep(Duration::from_millis(100));
+              }
+              put(dir, &format!("{name}.left"), String::new());
+          }
+          fn bring(dir: &str, number: &str, hold: usize, secs: u64) {
+              sleep(Duration::from_secs(2)); // the owner of the number begins in a later second than the orphan, for whoever compares seconds
+              let (t, mut tries, mut held) = (Instant::now(), 0, vec![]);
+              let _owner = loop {
+                  if t.elapsed().as_secs() >= secs { return put(dir, "none", format!("{tries} starts in {secs} s")) }
+                  if held.len() >= hold { held.clear() } // a thread can have got the number: all are let go, once more
+                  match start("t-owner.exe", &["owner", dir, number]) {
+                      Ok(c) if c.id().to_string() == number => break c,
+                      Ok(c) => held.push(c),
+                      Err(e) => return put(dir, "none", format!("start {tries} failed: {e}")),
+                  }
+                  tries += 1;
+              };
+              put(dir, "found", format!("{} starts in {:.1} s", tries + 1, t.elapsed().as_secs_f32()));
+              live(dir, "bring");
+          }
+          fn main() {
+              let a: Vec<String> = env::args().collect();
+              let a: Vec<&str> = a.iter().map(|s| s.as_str()).collect();
+              let (me, dir) = (process::id().to_string(), a[2]);
+              match a[1] {
+                  "first" => {
+                      start("t-other.exe", &["live", dir, "other"]).unwrap();
+                      start("t-start.exe", &["middle", dir]).unwrap().wait().unwrap();
+                  }
+                  "middle" => { put(dir, "number", me); start("t-orphan.exe", &["live", dir, "orphan"]).unwrap(); }
+                  "owner" => if a[3] == me { start("t-own.exe", &["live", dir, "own"]).unwrap(); live(dir, "owner") },
+                  "bring" => bring(dir, a[3], a[4].parse().unwrap(), a[5].parse().unwrap()),
+                  _ => live(dir, a[3]),
+              }
+          }
+          '@
+          & rustc --edition 2021 -o "$dir/t-start.exe" "$dir/a.rs"
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path "$dir/t-start.exe")) { Done 'NOT MEASURED' 'the helper was not built' }
+          foreach ($n in 'other', 'orphan', 'owner', 'own') { Copy-Item "$dir/t-start.exe" "$dir/t-$n.exe" }
+          $roles = 'orphan', 'owner', 'own', 'other', 'bring'
+
+          # One round makes the case and reads it back from Windows' own process table. '' = made, else what is missing.
+          function Make($w) {
+            $p = Start-Process -FilePath "$dir/t-start.exe" -ArgumentList 'first', $w -PassThru -WindowStyle Hidden; $null = $p.Handle; $script:held += $p
+            if (-not $p.WaitForExit(30000)) { return 'the first program did not end' }
+            for ($i = 0; $i -lt 100 -and -not ((Test-Path "$w/orphan") -and (Test-Path "$w/other")); $i++) { Start-Sleep -Milliseconds 100 }
+            if (-not ((Test-Path "$w/orphan") -and (Test-Path "$w/other"))) { return 'the orphan or the bystander did not start' }
+            $script:number = [int](Get-Content "$w/number" -Raw)
+            $p = Start-Process -FilePath "$dir/t-start.exe" -ArgumentList 'bring', $w, $script:number, 1500, 60 -PassThru -WindowStyle Hidden; $null = $p.Handle; $script:held += $p
+            for ($i = 0; $i -lt 750 -and -not (Test-Path "$w/none") -and @($roles | Where-Object { -not (Test-Path "$w/$_") }).Count -gt 0; $i++) { Start-Sleep -Milliseconds 100 }
+            if (Test-Path "$w/none") { return "the number did not come round: $(Get-Content "$w/none" -Raw)" }
+            $gone = @($roles | Where-Object { -not (Test-Path "$w/$_") }); if ($gone.Count -gt 0) { return "not there after 75 s: $($gone -join ', ')" }
+            $script:id = @{}; foreach ($r in $roles) { $script:id[$r] = [int](Get-Content "$w/$r" -Raw) }
+            Write-Host "the number $script:number came round after $(Get-Content "$w/found" -Raw)"
+            $script:proc = @{}
+            foreach ($r in $roles) {
+              $q = Get-Process -Id $script:id[$r]; $null = $q.Handle; $script:held += $q; $script:proc[$r] = $q
+              $want = Join-Path $dir "t-$(if ($r -eq 'bring') { 'start' } else { $r }).exe"
+              if ("$($q.Path)" -ne $want) { return "the number $($script:id[$r]) of $r belongs to $($q.Path)" }
+            }
+            $table = @(Get-CimInstance Win32_Process); $by = @{}; foreach ($x in $table) { $by[[int]$x.ProcessId] = $x }
+            Write-Host '== Windows says: number | name | its parent''s number | started'
+            foreach ($r in $roles) { $x = $by[$script:id[$r]]; if (-not $x) { return "$r is not in the process table" }; Write-Host ('  {0} | {1} | {2} | {3:HH:mm:ss.fff}' -f $x.ProcessId, $x.Name, $x.ParentProcessId, $x.CreationDate) }
+            $o = $by[$script:id.orphan]; $n = $by[$script:id.owner]; $c = $by[$script:id.own]
+            if ($script:id.owner -ne $script:number) { return "the owner has the number $($script:id.owner), not $script:number" }
+            if ([int]$o.ParentProcessId -ne $script:number) { return "the orphan's parent number is $($o.ParentProcessId), not $script:number" }
+            if ([int]$c.ParentProcessId -ne $script:number) { return "the owner's own child has the parent number $($c.ParentProcessId), not $script:number" }
+            if (-not ($o.CreationDate -lt $n.CreationDate)) { return 'the orphan did not start before the owner of the number' }
+            # everything that hangs below the number, by number alone, has to be ours and nothing else: taskkill may end all of it
+            $below = @($script:number); do { $more = @($table | Where-Object { [int]$_.ParentProcessId -in $below -and [int]$_.ProcessId -notin $below -and [int]$_.ProcessId -gt 4 } | ForEach-Object { [int]$_.ProcessId }); $below += $more } while ($more.Count -gt 0)
+            $strange = @($below | Where-Object { $_ -notin $script:id.orphan, $script:id.owner, $script:id.own })
+            if ($strange.Count -gt 0) { return "below the number hang other programs too: $(($strange | ForEach-Object { "$_ $($by[$_].Name)" }) -join ', ')" }
+            $early = @($roles | Where-Object { $script:proc[$_].HasExited }); if ($early.Count -gt 0) { return "ended before taskkill was started: $($early -join ', ')" }
+            return ''
+          }
+          $why = ''
+          foreach ($r in 1..4) {
+            $script:round = Join-Path $dir "round$r"; New-Item -ItemType Directory $script:round | Out-Null
+            $why = @(Make $script:round)[-1]
+            if (-not $why) { break }
+            Write-Host "round ${r}: the case was not made: $why"; Set-Content "$script:round/stop" 'x'; Start-Sleep -Seconds 1
+          }
+          if ($why) { Done 'NOT MEASURED' "the case was not made in 4 rounds, taskkill was not started. The last: $why" }
+
+          Write-Host "== taskkill /PID $script:number /T /F"
+          $lines = @(& taskkill.exe /PID $script:number /T /F 2>&1 | ForEach-Object { "$_" }); $rc = $LASTEXITCODE
+          $lines | ForEach-Object { Write-Host "  $_" }; Write-Host "taskkill ended with $rc"
+          foreach ($r in 'owner', 'own') { $null = $script:proc[$r].WaitForExit(10000) }
+          Start-Sleep -Seconds 3   # an end that comes late is an end too
+          # three things for each: has it ended (by the handle), did it leave by itself (its own file), did taskkill take it (the first number of a line: "The process with PID n (child process of PID m) ...")
+          $took = @($lines | ForEach-Object { if ($_ -match '\d+') { [int]$Matches[0] } })
+          $dead = @{}; $left = @{}; $named = @{}
+          foreach ($r in $roles) {
+            $dead[$r] = $script:proc[$r].HasExited; $left[$r] = Test-Path "$script:round/$r.left"; $named[$r] = $script:id[$r] -in $took
+            Write-Host "  $r $($script:id[$r]): $(if ($dead[$r]) { 'ended' } else { 'lives' }), left by itself=$($left[$r]), named by taskkill=$($named[$r])"
+          }
+          $note = "taskkill rc=$rc; ended/left by itself/named by taskkill: the owner of the number $($dead.owner)/$($left.owner)/$($named.owner), its true child $($dead.own)/$($left.own)/$($named.own) (both want True/False/True); the bystander $($dead.other)/$($left.other)/$($named.other), the starter $($dead.bring)/$($left.bring)/$($named.bring) (both want False/False/False); the orphan $($dead.orphan)/$($left.orphan)/$($named.orphan)"
+          foreach ($r in 'owner', 'own') { if (-not $dead[$r] -or $left[$r] -or -not $named[$r]) { Done 'NOT MEASURED' "control 1 failed, it is not shown that /T ended what it has to end: $note" } }
+          foreach ($r in 'other', 'bring') { if ($dead[$r] -or $left[$r] -or $named[$r]) { Done 'NOT MEASURED' "control 2 failed, a program outside the tree was touched too: $note" } }
+          if ($dead.orphan -and $named.orphan -and -not $left.orphan) { Done 'CHILD DIED' $note }
+          if (-not $dead.orphan -and -not $named.orphan) { Done 'CHILD LIVES' $note }
+          Done 'NOT MEASURED' "the end of the orphan and the words of taskkill do not fit together: $note"
+
+      - name: B test_preflight_c03_states.py (GUARDMARK, SILENTPASS)
+        if: ${{ !cancelled() }}
+        shell: bash
+        timeout-minutes: 3
+        run: |
+          set +e; set -uo pipefail   # GitHub starts bash with -e: a red test would end the step before its word is written
+          W="$RUNNER_TEMP/trial-words"; mkdir -p "$W"
+          # The test gives every case a home folder of its own by HOME. Python on Windows asks USERPROFILE and never HOME, so without this
+          # the test would look into the real home of the machine. The test file itself is run as it is.
+          cat > "$RUNNER_TEMP/home.py" <<'EOF'
+          import os, runpy, sys
+          kind = type(os.environ); real = kind.__setitem__
+          def both(self, key, value):
+              real(self, key, value)
+              if key == "HOME":
+                  real(self, "USERPROFILE", value)
+          kind.__setitem__ = both
+          sys.argv = sys.argv[1:]
+          runpy.run_path(sys.argv[0], run_name="__main__")
+          EOF
+          python --version
+          python "$RUNNER_TEMP/home.py" cysjavis-pack/bin/tests/test_preflight_c03_states.py > "$W/B.log" 2>&1; rc=$?
+          tr -d '\r' < "$W/B.log" > "$W/B.log2"; cat "$W/B.log2"
+          ran=$(sed -n 's/^Ran \([0-9][0-9]*\) tests* in .*/\1/p' "$W/B.log2" | tail -n 1)
+          last=$(grep -E '^(OK|FAILED)( \(.*\))?$' "$W/B.log2" | tail -n 1)
+          red=$(sed -n -E 's/^(FAIL|ERROR): ([A-Za-z0-9_]+).*/\2/p' "$W/B.log2" | sort -u | tr '\n' ' ')
+          if [ -z "$ran" ] || [ -z "$last" ]; then word='NOT MEASURED'
+          elif [ "${last%% *}" = FAILED ]; then word='RED'
+          # two may be left out: the one that needs the old release tags and the one whose stand-in is a shell script
+          elif [ "$rc" -eq 0 ] && [ "$ran" -eq 39 ] && [[ "$last" =~ ^OK(\ \(skipped=[12]\))?$ ]]; then word='GREEN'
+          else word='NOT MEASURED'; fi
+          echo "$word|rc=$rc, ran ${ran:-nothing} (want 39), ${last:-no last line} (want OK, two left out at most) ${red:+red: $red}" | tee "$W/B.txt"
+          [ "$word" = GREEN ]
+
+      - name: C test_formation.py and test_formation_tick_visibility.py (DEADSHELL-2)
+        if: ${{ !cancelled() }}
+        shell: bash
+        timeout-minutes: 3
+        run: |
+          set +e; set -uo pipefail
+          W="$RUNNER_TEMP/trial-words"; mkdir -p "$W"; all=0
+          one() {   # $1 = row, $2 = file, $3 = the fewest checks of a whole run, $4 = the last line of a whole and green run (@ = its number of checks)
+            python "cysjavis-pack/bin/tests/$2" > "$W/$1.log" 2>&1; rc=$?
+            tr -d '\r' < "$W/$1.log" > "$W/$1.log2"; echo "== $2"; cat "$W/$1.log2"
+            pass=$(grep -c '^PASS ' "$W/$1.log2"); fail=$(grep -c '^FAIL ' "$W/$1.log2")
+            red=$(sed -n -E 's/^FAIL (.{1,60}).*/\1/p' "$W/$1.log2" | tr '\n' ';')
+            if [ "$rc" -eq 0 ] && [ "$fail" -eq 0 ] && [ "$pass" -ge "$3" ] && grep -qxF -- "${4//@/$pass}" "$W/$1.log2"; then word='GREEN'
+            elif [ "$fail" -gt 0 ]; then word='RED'
+            else word='NOT MEASURED'; fi
+            echo "$word|rc=$rc, $pass checks passed (want $3 or more), $fail failed ${red:+red: $red}" | tee "$W/$1.txt"
+            [ "$word" = GREEN ] || all=1
+          }
+          one C1 test_formation.py 112 '=== @/@ PASS (fails: []) ==='   # 113 elsewhere: 14y2 needs fork, Windows has none
+          one C2 test_formation_tick_visibility.py 21 'FORMATION-TICK-VISIBILITY-OK'
+          exit "$all"
+
+      - name: D cargo test --test linked_department (SILENTPASS, the neighbours)
+        if: ${{ !cancelled() }}
+        shell: bash
+        timeout-minutes: 20
+        run: |
+          set +e; set -uo pipefail
+          W="$RUNNER_TEMP/trial-words"; mkdir -p "$W"
+          CYS_PACK_DIR="$(mktemp -d)" cargo test --test linked_department -- --test-threads=1 2>&1 | tee "$W/D.log"; rc="${PIPESTATUS[0]}"
+          line=$(tr -d '\r' < "$W/D.log" | grep -E '^test result: ' | tail -n 1)
+          red=$(tr -d '\r' < "$W/D.log" | sed -n -E 's/^test ([a-z0-9_]+) .*FAILED$/\1/p' | sort -u | tr '\n' ' ')
+          case "$line" in
+            '') word='NOT MEASURED' ;;
+            'test result: FAILED'*) word='RED' ;;
+            'test result: ok. 6 passed; 0 failed; 0 ignored;'*) if [ "$rc" -eq 0 ]; then word='GREEN'; else word='NOT MEASURED'; fi ;;
+            *) word='NOT MEASURED' ;;   # another number of tests than the six
+          esac
+          echo "$word|rc=$rc, ${line:-no result line, the build or the start failed} (want 6 passed) ${red:+red: $red}" | tee "$W/D.txt"
+          [ "$word" = GREEN ]
+
+      - name: The table (red unless A says CHILD LIVES and B, C1, C2, D say GREEN)
+        if: ${{ !cancelled() }}
+        shell: bash
+        timeout-minutes: 2
+        run: |
+          set +e; set -uo pipefail
+          W="$RUNNER_TEMP/trial-words"; mkdir -p "$W"
+          {
+            echo '| row | word | what was seen |'
+            echo '|---|---|---|'
+            for r in A B C1 C2 D; do
+              if [ -s "$W/$r.txt" ]; then line=$(tr -d '\r' < "$W/$r.txt" | head -n 1)
+              else line='NOT MEASURED|the step left no word: it did not run, or its time ran out'; fi
+              word="${line%%|*}"; note="${line#*|}"
+              echo "| $r | $word | ${note//|//} |"
+            done
+          } > "$W/table.md"
+          cat "$W/table.md"; cat "$W/table.md" >> "$GITHUB_STEP_SUMMARY"
+          bad=$(grep -E '^\| (A|B|C1|C2|D) \|' "$W/table.md" | grep -vcE '^\| (A \| CHILD LIVES|(B|C1|C2|D) \| GREEN) \|')
+          rows=$(grep -cE '^\| (A|B|C1|C2|D) \|' "$W/table.md")
+          echo "TRIAL-WIN: $rows rows, $bad of them not good"
+          [ "$rows" -eq 5 ] && [ "$bad" -eq 0 ]
