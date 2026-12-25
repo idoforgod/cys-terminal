@@ -438,21 +438,23 @@ if len(ubu) != 1:
 ci_set, ci_text = loop_tokens(ci[ubu[0]][0], "ci-branch:%s" % ubu[0])
 
 rel = jobs(REL)
-if "pack-artifacts" not in rel:
-    die("release.yml 에 pack-artifacts 잡이 없다 — 대응할 태그 레인이 사라졌다")
-rel_set, rel_text = loop_tokens(rel["pack-artifacts"][0], "release:pack-artifacts")
+# 0157-SPLIT: the loop of `pack-artifacts` stands in a job of its own, which `pack-artifacts` needs.
+REL_JOB = "tests-pack-contract"
+if REL_JOB not in rel:
+    die("release.yml 에 %s 잡이 없다 — 대응할 태그 레인이 사라졌다" % REL_JOB)
+rel_set, rel_text = loop_tokens(rel[REL_JOB][0], "release:%s" % REL_JOB)
 
 ISO = 'CYS_PACK_DIR="$(mktemp -d)" python3'
-for label, body in (("ci-branch:%s" % ubu[0], ci[ubu[0]][0]), ("release:pack-artifacts", rel["pack-artifacts"][0])):
+for label, body in (("ci-branch:%s" % ubu[0], ci[ubu[0]][0]), ("release:%s" % REL_JOB, rel[REL_JOB][0])):
     if not any(ISO in l for l in body):
         print("::error::%s 의 팩 루프에 env 격리 `%s` 가 없다 — 같은 루프가 아니다(라이브 상태 "
               "오염 방향)." % (label, ISO), file=sys.stderr)
         raise SystemExit(1)
 
-print("── 5단계: 우분투 사전 레인 ⇔ release pack-artifacts 루프 동일성(A2) ────────")
+print("── 5단계: 우분투 사전 레인 ⇔ release %s 루프 동일성(A2) ────────" % REL_JOB)
 extra, miss = sorted(ci_set - rel_set), sorted(rel_set - ci_set)
-print("[우분투 레인] ci-branch:%s=%d종 · release:pack-artifacts=%d종 · env 격리 동일"
-      % (ubu[0], len(ci_set), len(rel_set)))
+print("[우분투 레인] ci-branch:%s=%d종 · release:%s=%d종 · env 격리 동일"
+      % (ubu[0], len(ci_set), REL_JOB, len(rel_set)))
 if extra or miss:
     for n in miss:
         print("::error::  %s — 태그 레인은 도는데 우분투 사전 레인은 돌지 않는다(그 검체의 리눅스 "
@@ -460,7 +462,7 @@ if extra or miss:
     for n in extra:
         print("::error::  %s — 우분투 사전 레인에만 있다(태그 레인과 다른 루프 = 사전 관문이 "
               "증명하는 명제가 달라졌다)" % n, file=sys.stderr)
-    print("::error::우분투 사전 레인이 태그 레인 pack-artifacts 와 **다른 토큰 집합**을 돈다 — "
+    print("::error::우분투 사전 레인이 태그 레인 tests-pack-contract 와 **다른 토큰 집합**을 돈다 — "
           "두 블록은 문면까지 같은 복사본이어야 한다(ci-branch.yml 잡4 머리말).", file=sys.stderr)
     raise SystemExit(1)
 print("[우분투 레인] 토큰 집합 정확히 일치 — 태그 전에 같은 루프가 리눅스에서 돈다")
