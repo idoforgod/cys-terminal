@@ -180,12 +180,12 @@ const sids = (t: LNode | null): number[] => Object.keys(picture(t, true)).map(Nu
 const fnOf = (n: string) => { const i = SRC.search(new RegExp(`\\n(async )?function ${n}\\(`)); if (i < 0) throw new Error(`main.ts has no function ${n}`); return SRC.slice(i + 1, SRC.indexOf("\n}\n", i) + 2); };
 
 /** The real lines of start() that read the saved layout, up to the counters. */
-function load(saved: Any, px = 2000): { workspaces: Any[]; activeWs: number } {
+function load(saved: Any, px = 2000): { workspaces: Any[]; activeWs: number; oldTabs?: number[] } {
   const a = SRC.indexOf('  try {\n    const saved = JSON.parse(localStorage.getItem(LAYOUT_KEY) ?? "null");');
   const b = SRC.indexOf("  // 카운터 보정:", a);
   expect([a > 0, b > a]).toEqual([true, true]);
   return new Function("SL", "localStorage", "LAYOUT_KEY", "UNTITLED", "root", "cellWidth",
-    `with (SL) {\n${TS.transformSync(`let workspaces, groups, activeWs, wsCounter, groupCounter, csoSideDone = false, layoutLoaded = false;\n${fnOf("collectSids")}\n${fnOf("normalizeWorkspaces")}\n${SRC.slice(a, b)}`)}\nreturn { workspaces, activeWs }; }`,
+    `with (SL) {\n${TS.transformSync(`let workspaces, groups, activeWs, wsCounter, groupCounter, csoSideDone = false, oldTabs, layoutLoaded = false;\n${fnOf("collectSids")}\n${fnOf("normalizeWorkspaces")}\n${SRC.slice(a, b)}`)}\nreturn { workspaces, activeWs, oldTabs }; }`,
   )(SL, { getItem: () => JSON.stringify(saved) }, "cys-layout-v2", "non title", { clientWidth: px }, () => 8);
 }
 
@@ -392,5 +392,103 @@ describe("C the master's column stays as it is at every width; the grid lives in
       const right = SL.anchorHeadSafe(row(head, row(pane(2, "worker"), pane(8, "master")), f), two);
       expect([cols, picture(right)[1], picture(right)[8], wrong(right, cols, [1, 8])]).toEqual([cols, box(0, 0, f, 0.75), box(0, 0.75, f, 0.25), []]);
     }
+  });
+});
+
+// The tabs 0.15.6 saved as arranged by hand and thin: the new shape once, at the first start (0157-OLDTABS).
+describe("H a hand-arranged tab of 0.15.6 with a pane under 60 columns gets the standard shape, once", () => {
+  const THIN = () => row(pane(1, "master"), row(pane(2, "worker"), row(pane(3, "reviewer-gemini"), row(pane(5, "reviewer-codex"), pane(4, "cso"), 0.5), 0.2), 0.2), 0.28);
+  const ok = (seats: number[]) => ({ ok: true, roles: new Map(seats.map((s) => [s, ROLE[s] ?? null])) });
+  const tab = (tree: Any, more: Any = {}): Any => ({ id: 2, name: "부서 A", socket: S, layoutManual: true, tree, ...more });
+  /** the real loop of start() over a layout: the way it is read, the loop, and what saveLayout writes */
+  //   the area of the panes is `cols` letters of 8 wide, 216 pixels less than the window; the screen has room for `most` of them
+  const boot = (saved: Any, live: Record<string, Any> = { [S]: ok([1, 2, 3, 4, 5]) }, cols = 249, most = 249): Any => {
+    const r = load(structuredClone(saved), cols * 8);
+    const a = SRC.indexOf("  // ★U3 S5("), b = SRC.indexOf("  // ★W-2-d: newSurface 직전", a);
+    let text = "";
+    new Function("SL", "workspaces", "oldTabs", "csoSideDone", "liveBySock", "root", "cellWidth", "screen", "window", "localStorage",
+      `with (SL) {\n${TS.transformSync(`const layoutLoaded = true, LAYOUT_KEY = "k", activeWs = 0, wsCounter = 9, groupCounter = 1; let groups = [];\nconst normalizeWorkspaces = (w) => w, normalizeGroups = (_n, g) => g;\n${fnOf("saveLayout")}\n${SRC.slice(a, b)}\nsaveLayout();`)}\n}`,
+    )(SL, r.workspaces, r.oldTabs, saved.csoSide === 1, new Map(Object.entries(live)), { clientWidth: cols * 8 }, () => 8, { availWidth: most * 8 + 216 }, { innerWidth: cols * 8 + 216 }, { setItem: (_k: string, v: string) => { text = v; } });
+    return JSON.parse(text);
+  };
+  const old = (...workspaces: Any[]) => ({ workspaces, active: 0, counter: 9, csoSide: 1 });
+  const drag = (saved: Any, i: number, tree: Any): Any => {
+    // the real lines of a drag: movePane marks the tab, and the divider's `up` does the same
+    const w = structuredClone(saved), ws = w.workspaces[i];
+    const line = /oldTabs = oldTabs\?\.filter\([^;]*\);/.exec(SRC.slice(SRC.indexOf("function movePane(")))?.[0] ?? "";
+    w.oldTabs = new Function("oldTabs", "ws", `${TS.transformSync(line)}\nreturn oldTabs;`)(w.oldTabs, ws);
+    ws.layoutManual = true; ws.tree = tree;
+    return w;
+  };
+  const THIN20 = () => row(pane(1, "master"), row(pane(2, "worker"), row(pane(3, "reviewer-gemini"), row(pane(5, "reviewer-codex"), pane(4, "cso"), 0.9), 0.5), 0.5), 0.2);
+  test("H1 the owner's shape (master 0.28, thin columns): the picture of 「정렬」, the mark is off, nobody lost", () => {
+    const w = boot(old(tab(THIN()))).workspaces[0];
+    expect([picture(w.tree), w.layoutManual, sids(w.tree)]).toEqual([FIVE, false, [1, 2, 3, 4, 5]]);
+  });
+  test("H2 every pane has 60 columns or more, a waiting place too: the same tree and the same mark", () => {
+    for (const t of [row(pane(1, "master"), col(pane(2, "worker"), row(pane(3, "reviewer-gemini"), pane(4, "cso"), 0.45), 0.7), 0.41), row(pane(1, "master"), row(pane(-7, "cso"), pane(2, "worker"), 0.5), 0.3)]) {
+      const w = boot(old(tab(t))).workspaces[0];
+      expect([w.tree, w.layoutManual]).toEqual([t, true]);
+    }
+    const t = row(pane(1, "master"), pane(2, "worker"), 0.41);
+    expect(SL.widenOnce(t, roleOf, 2000, 8)).toBe(t);
+    expect([0.2429, 0.2431].map((q) => { const x = row(pane(1, "master"), pane(2, "worker"), q); return SL.widenOnce(x, roleOf, 2000, 8) === x; })).toEqual([false, true]); // 60 columns and 6 pixels of 2000 = 0.243
+  });
+  test("H3 once: a tab he drags to 20 columns afterwards is left alone at the second start, also while another tab still waits for its daemon", () => {
+    const T = "/x/other.sock", first = boot(old(tab(THIN()), tab(THIN(), { id: 3, socket: T })), { [S]: ok([1, 2, 3, 4, 5]), [T]: { ok: false, roles: new Map() } });
+    expect([first.workspaces[0].layoutManual, first.workspaces[1].tree, first.workspaces[1].layoutManual, first.oldTabs]).toEqual([false, THIN(), true, [3]]);
+    const second = boot(drag(first, 0, THIN20()), { [S]: ok([1, 2, 3, 4, 5]), [T]: ok([1, 2, 3, 4, 5]) });
+    expect([second.workspaces[0].tree, second.workspaces[0].layoutManual]).toEqual([THIN20(), true]);
+    expect([picture(second.workspaces[1].tree), second.workspaces[1].layoutManual, second.oldTabs]).toEqual([FIVE, false, []]);
+    const mine = boot(drag(first, 1, THIN20()), { [S]: ok([1, 2, 3, 4, 5]), [T]: ok([1, 2, 3, 4, 5]) }); // he drags the waiting tab himself
+    expect([mine.workspaces[1].tree, mine.workspaces[1].layoutManual, mine.oldTabs]).toEqual([THIN20(), true, []]);
+  });
+  test("H4 not to be told now (the daemon silent, a role not known, no width yet): untouched and still to do", () => {
+    const bare = row(pane(1), row(pane(2), pane(3), 0.1), 0.28);
+    for (const [t, live, cols] of [[THIN(), { ok: false, roles: new Map() }, 249], [bare, ok([1, 2]), 249], [THIN(), ok([1, 2, 3, 4, 5]), 0]] as [Any, Any, number][]) {
+      const s = boot(old(tab(t)), { [S]: live }, cols);
+      expect([s.workspaces[0].tree, s.workspaces[0].layoutManual, s.oldTabs]).toEqual([t, true, [2]]);
+    }
+  });
+  test("H5 waiting places keep their memory, and the living stand as 「정렬」 puts them", () => {
+    const t = row(pane(-9, "reviewer-codex"), row(pane(1, "master"), row(pane(2, "worker"), row(pane(-8, "worker-codex"), row(pane(3, "reviewer-gemini"), pane(4, "cso"), 0.5), 0.2), 0.2), 0.3), 0.1);
+    const w = boot(old(tab(t))).workspaces[0];
+    expect([picture(w.tree), sids(w.tree), w.layoutManual]).toEqual([picture(SL.roleLayout([1, 2, 3, 4], roleOf)), [-9, -8, 1, 2, 3, 4], false]);
+  });
+  test("H8 the first start after an update, all seats still waiting: the new shape at once, every place keeps its memory, and the seats come back into it in any order", () => {
+    const thin = row(pane(-1, "master"), row(pane(-2, "worker"), row(pane(-3, "reviewer-gemini"), row(pane(-5, "reviewer-codex"), pane(-4, "cso"), 0.5), 0.2), 0.2), 0.28);
+    const s = boot(old(tab(thin)), { [S]: ok([]) }), w = s.workspaces[0];
+    expect([sids(w.tree), w.layoutManual, s.oldTabs]).toEqual([[-5, -4, -3, -2, -1], false, []]);
+    for (const order of [[4, 2, 1, 5, 3], [1, 2, 3, 4, 5], [5, 4, 3, 2, 1]]) {
+      let t = w.tree as LNode;
+      for (const x of order) t = SL.adoptSeat([{ socket: S, tree: t, layoutManual: false }], S, x, ROLE[x], roleOf)!.tree;
+      expect(picture(t)).toEqual(FIVE);
+    }
+    const some = boot(old(tab(row(pane(1, "master"), row(pane(-7, "cso"), pane(2, "worker"), 0.1), 0.3)))).workspaces[0]; // the living are wide, the waiting one would be thin
+    expect([picture(some.tree), sids(some.tree), some.layoutManual]).toEqual([{ 1: box(0, 0, f, 1), 2: box(f, 0, 2 * f, 1) }, [-7, 1, 2], false]);
+  });
+  test("H9 judged at the widest the panes can have on this screen, not in the window as it opens (1280 pixels, 1064 for the panes, on a screen of 1512)", () => {
+    for (const t of [row(pane(1, "master"), pane(2, "worker"), 0.41), row(pane(21), pane(22), 0.4)]) {
+      const s = boot(old(tab(t)), { [S]: { ok: true, roles: new Map<number, string | null>([[1, "master"], [2, "worker"], [21, null], [22, null]]) } }, 133, 162);
+      expect([s.workspaces[0].tree, s.workspaces[0].layoutManual, s.oldTabs]).toEqual([t, true, []]);
+    }
+    const w = boot(old(tab(THIN())), undefined, 133, 162).workspaces[0]; // thin on the whole screen too
+    expect([picture(w.tree)[1], w.layoutManual, sids(w.tree)]).toEqual([box(0, 0, f, 1), false, [1, 2, 3, 4, 5]]);
+  });
+  test("H10 judged as it stands after the CSO's own move: a tab that is thin only then gets the standard shape too", () => {
+    const s = boot({ ...old(tab(row(col(pane(1, "master"), pane(4, "cso"), 0.75), pane(2, "worker"), 0.55))), csoSide: undefined }, { [S]: ok([1, 2, 4]) }), w = s.workspaces[0];
+    expect([picture(w.tree)[1], w.layoutManual, sids(w.tree), s.csoSide]).toEqual([box(0, 0, f, 1), false, [1, 2, 4], 1]);
+  });
+  test("H6 the CSO's own move still happens once for a tab that stays arranged by hand", () => {
+    const t = row(col(pane(1, "master"), pane(4, "cso"), 0.75), pane(3, "reviewer-gemini"), 0.41);
+    const first = boot({ ...old(tab(t)), csoSide: undefined }, { [S]: ok([1, 3, 4]) });
+    expect([first.workspaces[0].tree, first.workspaces[0].layoutManual, first.csoSide]).toEqual([row(pane(1, "master"), col(pane(3, "reviewer-gemini"), pane(4, "cso"), 0.5), 0.41), true, 1]);
+    const back = drag(first, 0, t);
+    expect(boot(back, { [S]: ok([1, 3, 4]) }).workspaces[0].tree).toEqual(t);
+  });
+  test("H7 both places where he arranges a tab by hand take it off the list; a new layout and one of 0.15.6 have none", () => {
+    for (const [from, to] of [["function movePane(", "\n}\n"], ["      if (dragged) {", "saveLayout();"]]) { const i = SRC.indexOf(from); expect(SRC.slice(i, SRC.indexOf(to, i)).includes("oldTabs = oldTabs?.filter(")).toBe(true); }
+    expect(load(old(tab(THIN()))).oldTabs).toBe(undefined);
+    expect(load({ ...old(tab(THIN())), oldTabs: [2] }).oldTabs).toEqual([2]);
   });
 });

@@ -78,16 +78,16 @@ function runS5(
   const body = TS.transformSync(MAIN.slice(a, b));
   const liveBySock = o.liveBySock ?? new Map([[SOCK, { ok: rolesKnown, roles: ROLES }]]);
   return new Function(
-    "workspaces", "liveBySock", "anchorHeadSafe", "moveCsoToSide", "csoMovePending", "csoSideDone0",
-    `let csoSideDone = csoSideDone0;\n${body}\nreturn csoSideDone;`,
-  )(workspaces, liveBySock, anchorHeadSafe, o.move ?? moveCsoToSide, csoMovePending, csoSideDone) as boolean;
+    "workspaces", "liveBySock", "anchorHeadSafe", "moveCsoToSide", "csoMovePending", "csoSideDone0", "widenOnce", "root", "cellWidth", "screen", "window",
+    `let csoSideDone = csoSideDone0, oldTabs = []; // the thin tabs of 0.15.6 are done: panegrid.test.ts\n${body}\nreturn csoSideDone;`,
+  )(workspaces, liveBySock, anchorHeadSafe, o.move ?? moveCsoToSide, csoMovePending, csoSideDone, (t: unknown) => t, { clientWidth: 2000 }, () => 8, { availWidth: 2216 }, { innerWidth: 2216 }) as boolean;
 }
 /** main.ts 의 실제 saveLayout 이 쓴 저장본. */
 function persist(workspaces: Record<string, unknown>[], csoSideDone: boolean): Record<string, unknown> {
   let saved = "";
   const make = new Function(
     "layoutLoaded", "normalizeWorkspaces", "normalizeGroups", "workspaces", "groups", "activeWs", "wsCounter", "groupCounter",
-    "localStorage", "LAYOUT_KEY", "csoSideDone",
+    "localStorage", "LAYOUT_KEY", "csoSideDone", "oldTabs",
     `${realFunction("saveLayout")}\nreturn saveLayout;`,
   );
   (make(true, (w: unknown) => w, (_n: unknown, g: unknown) => g, workspaces, [], 0, 9, 1,

@@ -663,6 +663,30 @@ export function isAnchored(tree: unknown, roleOf: RoleOf): boolean {
   }
 }
 
+/** The width of the narrowest pane in a tab of `w` pixels. A waiting place counts with the width it has when its seat is back: an update closes the seats and opens them again. */
+function narrowest(t: LNode, w: number): number {
+  if (t.type === "pane") return w;
+  const q = t.ratio ?? 0.5, row = t.dir === "row";
+  return Math.min(narrowest(t.a, row ? w * q : w), narrowest(t.b, row ? w * (1 - q) : w));
+}
+/**
+ * 0157-PANES: a tab that 0.15.6 saved as arranged by hand, `width` pixels wide, letters of `cell` pixels. A pane or a waiting place under 60 columns: the standard
+ * shape of 「정렬」, the waiting places in it with their memory. All have 60: the tree itself. null = not to be told now (no width, a role not known, a failure): the
+ * tab stays as it is and the next start asks again.
+ */
+export function widenOnce(tree: LNode, roleOf: RoleOf, width: number, cell: number): LNode | null {
+  try {
+    if (!(width > 0) || !(cell > 0) || !isValidTree(tree)) return null;
+    const ps = panesOf(tree);
+    if (ps.some((p) => p.sid > 0 && effRole(p, roleOf) === undefined)) return null;
+    if (narrowest(tree, width) >= 60 * cell + PANE_PX) return tree;
+    const out = arrange(ps, roleOf);
+    return sameMembers(tree, out) ? out : null;
+  } catch {
+    return null;
+  }
+}
+
 /** `정렬`: 산 좌석을 표준 격자(arrange)로 새로 짠다. sids 가 비면 null. */
 export function roleLayout(sids: readonly number[], roleOf: RoleOf): LNode | null {
   const uniq = sids.filter((s, i) => Number.isSafeInteger(s) && s > 0 && sids.indexOf(s) === i);

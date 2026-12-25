@@ -121,6 +121,7 @@ import {
   sanitizeRole,
   seatPriority,
   tidyHoles,
+  widenOnce,
   type DaemonIdent,
   type LNode,
   type RoleOf,
@@ -450,6 +451,9 @@ let layoutLoaded = false;
 //   실패 방향: false 로 잘못 남으면 수동 탭의 CSO 가 다음 기동에 한 번 더 옮겨진다(주인의 재배치 1회 무시).
 //             true 로 잘못 서면 구버전 수동 탭이 옛 모양으로 남는다(`정렬` 로 복구 가능).
 let csoSideDone = false;
+// 0157-PANES: the ids of the tabs 0.15.6 saved as arranged by hand that the start has still to look at (widenOnce, once per tab). Saved as `oldTabs`;
+//   undefined = a layout of 0.15.6, or none. A tab the user arranges himself leaves the list: the app never takes it out of his hand again.
+let oldTabs: number[] | undefined;
 
 // pane 식별 복합키 — 서로 다른 데몬이 같은 surface_id를 독립 발급하므로 (socket, sid)로 구분한다.
 const paneKey = (sid: number, socket?: string): string => `${socket ?? ""}#${sid}`;
@@ -3117,7 +3121,7 @@ function saveLayout() {
   localStorage.setItem(
     LAYOUT_KEY,
     // ★S1 수정1: csoSide — 수동 탭의 CSO 1회 이관을 마친 저장본인가(미완이면 키 자체를 싣지 않는다 = 다음 기동이 한다).
-    JSON.stringify({ workspaces: persisted, groups: normG, active: a, counter: wsCounter, groupCounter, csoSide: csoSideDone ? 1 : undefined }),
+    JSON.stringify({ workspaces: persisted, groups: normG, active: a, counter: wsCounter, groupCounter, csoSide: csoSideDone ? 1 : undefined, oldTabs }),
   );
 }
 
@@ -4749,6 +4753,7 @@ function movePane(sid: number, targetSid: number, side: DropSide) {
     return null;
   });
   ws.layoutManual = true; // ★U3: pane 드래그 이동 = 사용자가 손댄 탭(대표를 다른 곳으로 옮겨도 자동이 끌어오지 않는다)
+  oldTabs = oldTabs?.filter((id) => id !== ws.id);
   if (!ws.tree) {
     ws.tree = moved;
   } else {
@@ -5177,6 +5182,7 @@ function attachDividerDrag(
         // 이 탭은 이제 자동 배치가 비율을 리셋·재배치하지 않는다(대표 폭은 새 좌석으로 줄지 않는다). `정렬` 이 끈다.
         const cw = current();
         if (cw) cw.layoutManual = true;
+        oldTabs = oldTabs?.filter((id) => id !== cw?.id);
       }
       saveLayout();
       for (const sid of collectSids(node)) {
@@ -11299,6 +11305,7 @@ async function start() {
       wsCounter = saved.counter ?? 1;
       groupCounter = saved.groupCounter ?? 1; // 06
       csoSideDone = saved.csoSide === 1; // ★S1 수정1: 표식 없는 저장본 = 아직 옮기지 않았다
+      oldTabs = Array.isArray(saved.oldTabs) ? saved.oldTabs : undefined;
     }
   } catch {
     workspaces = [];
@@ -11784,11 +11791,24 @@ async function start() {
   //   끌어 둔 비율은 그대로). 한 번 했다는 표식(csoSideDone)은 saveLayout 이 저장본에 남긴다.
   // ★S1 M3(R6): 표식은 이관이 남은 수동 탭이 **하나도 없을 때만** 선다 — 남았는지는 csoMovePending 이 답한다(seatlayout.ts).
   let csoSideLeft = false;
+  // 0157-PANES: a hand-arranged tab of 0.15.6 with a pane under 60 columns gets the standard shape, once. Its daemon must have answered; else it stays on the list.
+  //   The window opens at 1280 pixels, so the measure is the widest the panes can have on this screen; no width yet = not judged.
+  const widest = root.clientWidth && Math.max(root.clientWidth, root.clientWidth + screen.availWidth - window.innerWidth);
+  const cell = cellWidth(), still: number[] = [];
   for (const ws of workspaces) {
     if (!ws.tree) continue;
     const lb = liveBySock.get(ws.socket);
     const roles = lb && lb.ok ? lb.roles : null;
     const roleOf: RoleOf = (x) => (roles && roles.has(x) ? roles.get(x) : undefined);
+    if (ws.layoutManual && (!oldTabs || oldTabs.includes(ws.id))) {
+      const moved = csoSideDone ? ws.tree : (moveCsoToSide(ws.tree, roleOf) ?? ws.tree); // as it stands after the CSO's own move below
+      const wide = roles ? widenOnce(moved, roleOf, widest, cell) : null;
+      if (!wide) still.push(ws.id);
+      else if (wide !== moved) {
+        ws.tree = wide;
+        ws.layoutManual = false;
+      }
+    }
     if (ws.layoutManual) {
       if (!csoSideDone) ws.tree = moveCsoToSide(ws.tree, roleOf);
       if (csoMovePending(ws.tree, roleOf)) csoSideLeft = true;
@@ -11797,6 +11817,7 @@ async function start() {
     ws.tree = anchorHeadSafe(ws.tree, roleOf);
   }
   if (!csoSideLeft) csoSideDone = true;
+  oldTabs = still;
   // ★W-2-d: newSurface 직전 — 초기화가 끝난 앱의 죽은 데몬에 surface 를 만들지 않는다.
   if (startHaltedByReset(info)) return;
   // master 자동기동 제거 후: 데몬은 살아있으나(ok===true) 입양할 surface가 0개인 부서 ws(비활성 부서가

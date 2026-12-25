@@ -246,7 +246,7 @@ function chipHarness(workspaces: Any[], activeWs = 0, groups: Any[] = [], realFn
   };
   const fns = ["buildTab", "closePane", "confirmDeleteGroup", "markClosing", "isClosingSid", "detachPane", "destroyPaneRuntime",
     "collectSids", "replaceNode", "normalizeWorkspaces", "normalizeGroups", "saveLayout", ...realFns];
-  const decls = ["paneKey", "closingSids", "groupDeleteArm", "LAYOUT_KEY", "csoSideDone", "current", "bareSeat"];
+  const decls = ["paneKey", "closingSids", "groupDeleteArm", "LAYOUT_KEY", "csoSideDone", "oldTabs", "current", "bareSeat"];
   const { api, target, missing } = build(target0, fns, decls, "armGroup: (id) => { groupDeleteArm = id; }");
   return {
     api, target, missing, calls, toasts, menus, storage, runtimes,

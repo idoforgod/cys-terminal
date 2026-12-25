@@ -336,7 +336,7 @@ describe("★판정 02 — 주인이 정한 이름은 저장되고, 기동의 �
     let saved = "";
     const make = new Function(
       "layoutLoaded", "normalizeWorkspaces", "normalizeGroups", "workspaces", "groups", "activeWs", "wsCounter", "groupCounter",
-      "localStorage", "LAYOUT_KEY", "csoSideDone",
+      "localStorage", "LAYOUT_KEY", "csoSideDone", "oldTabs",
       `${realFunction("saveLayout")}\nreturn saveLayout;`,
     );
     (make(true, (w: unknown) => w, (_n: unknown, g: unknown) => g, workspaces, [], 0, 9, 1,
