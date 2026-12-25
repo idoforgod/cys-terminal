@@ -14,6 +14,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWrite
 // ★S1 수정2: 걷어낸 기능이 사용자 홈에 남긴 폴더의 정리(그 폴더 하나 · 정확한 경로). 계약은 모듈 머리말.
 mod retired_feedback;
 mod init_pack_words;
+mod cys_gone;
 mod p12rest;
 #[cfg(target_os = "macos")]
 mod dept_recovery;
@@ -1276,8 +1277,43 @@ fn merge_integrity_pull(
 //   호출부(`bundle_integrity` 안의 들여쓴 `#[cfg(windows)]` 블록)는 **함수 안**이라 핀의 대상이
 //   아니므로 그대로 둔다 — 그래서 비 Windows 빌드에서는 호출자가 없어져 dead_code 가 되고,
 //   같은 파일의 macOS 전용 헬퍼들이 쓰는 관용구(`cfg_attr(not(...), allow(dead_code))`)를 맞춘다.
+/// 0157-CYSEXE: `None` = cys.exe is there, or was put back just now; else what the user is told.
+fn cys_exe_gone() -> Option<String> {
+    static TRIED: Mutex<bool> = Mutex::new(false);
+    let exe = std::env::current_exe().ok()?;
+    cys_gone::look(exe.parent()?, std::env::consts::OS, &TRIED, |copy| {
+        let run = binprobe_run(copy, std::time::Duration::from_secs(20), std::time::Duration::from_secs(2));
+        binprobe_decide("cys", &run, env!("CARGO_PKG_VERSION")).is_ok()
+    })
+}
+
+/// 0157-CYSEXE: shows the steps, and waits for the file (one wait at a time): when it is back, the pack of the update and the
+/// seats come by themselves.
+fn tell_cys_exe_gone(app: &AppHandle, said: String) {
+    static WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    eprintln!("[cys-app] cys.exe is gone\n{said}");
+    let _ = app.emit("bundle-damaged", said);
+    if !WAITING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        apply_when_cys_is_back(app.clone(), &WAITING);
+    }
+}
+
+fn apply_when_cys_is_back(app: AppHandle, waiting: &'static std::sync::atomic::AtomicBool) {
+    std::thread::spawn(move || {
+        let there = || {
+            std::env::current_exe().is_ok_and(|exe| exe.parent().is_some_and(|dir| !cys_gone::gone(dir, std::env::consts::OS)))
+        };
+        cys_gone::wait_until_back(there, || std::thread::sleep(std::time::Duration::from_secs(5)));
+        waiting.store(false, std::sync::atomic::Ordering::SeqCst); // before the pack: if the file goes again, the next wait may begin
+        maybe_apply_pending_update(&app);
+    });
+}
+
 #[cfg_attr(not(windows), allow(dead_code))]
 fn windows_runtime_integrity_guidance() -> Option<String> {
+    if let Some(said) = cys_exe_gone() {
+        return Some(said);
+    }
     let exe = std::env::current_exe().ok()?;
     let exe_dir = exe.parent()?;
     let missing = cys::windows_runtime_missing_for(exe_dir, std::env::consts::OS)?;
@@ -1289,7 +1325,7 @@ fn windows_runtime_integrity_guidance() -> Option<String> {
 /// 합산해 돌려준다. Windows(P4-2): 동봉 runtime 4좌표 결손을 pull 시 직접 stat 판정한다
 /// (프론트는 이 값을 무조건 이중 pull + push listen 으로 소비 중이라 UI 변경 0 으로 점등).
 /// 정상 설치본·번들 밖 실행·그 외 OS 는 None.
-#[tauri::command]
+#[tauri::command(async)] // off the window's thread: cys_exe_gone may start a copy of cys.exe to ask its version
 fn bundle_integrity() -> Option<String> {
     #[cfg(target_os = "macos")]
     {
@@ -4406,6 +4442,14 @@ fn tell_update_withheld(app: &impl init_pack_words::StartWindow, said: Option<St
 fn maybe_apply_pending_update(app: &AppHandle) {
     // ★W-2 결정 A: 팩 반영(init-pack)이 도는 동안 초기화 관문을 닫는다 — setup 밖 호출(rotate_daemon)도 같은 관문.
     let _boot_guard = BootWorkGuard::enter();
+    // 0157-CYSEXE: the boot and the wait for cys.exe may both come here: the second one then finds the update applied.
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    // Without cys.exe there is nothing to apply with. Marker and stamp stay, the wait begins.
+    if let Some(said) = cys_exe_gone() {
+        tell_cys_exe_gone(app, said);
+        return;
+    }
     let marker = pending_restore_path();
     let stamp_path = last_app_version_path();
     let current = env!("CARGO_PKG_VERSION");
@@ -9801,6 +9845,11 @@ async fn install_pack_update(
     manifest_url: Option<String>,
     from: Option<String>,
 ) -> Result<String, String> {
+    // 0157-CYSEXE: the user read "program not found" here.
+    if let Some(said) = cys_exe_gone() {
+        tell_cys_exe_gone(&app, said);
+        return Err("cys.exe 파일이 없어 팩을 반영하지 못했습니다. 방금 뜬 안내의 순서대로 cys.exe 를 되살려 주세요.".into());
+    }
     let _ = app.emit("pack-progress", json!({"phase": "start"}));
     let cys = resolve_sidecar(if cfg!(windows) { "cys.exe" } else { "cys" });
     let mut cmd = std::process::Command::new(&cys);
@@ -10456,6 +10505,10 @@ fn main() {
                     // ★U15(0.14.41): 개발자 도구(CLT) 없는 맥 안내 — 버전당 1회 · onboard-notice 채널(pull 회수).
                     //   stat 몇 번(셔임 실행 0)이라 부트를 기다리게 하지 않는다. CLT 가 있으면 아무 말도 없다.
                     maybe_push_devtools_notice(&handle);
+                }
+                // 0157-CYSEXE: before the daemon and the onboarding, which need cys.exe. The boot goes on either way.
+                if let Some(said) = cys_exe_gone() {
+                    tell_cys_exe_gone(&handle, said);
                 }
                 // ★온보딩 게이트(v4) — GUI 전용 완료 마커(.gui-onboarded) 기준. 팩 마커(.pack-version)
                 // 기준이던 v3는 CLI autostart·잔존 schtasks 등으로 cysd가 GUI보다 먼저 돈 머신에서
