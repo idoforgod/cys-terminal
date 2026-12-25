@@ -19391,6 +19391,34 @@ fn print_gate_pending_prescription(sid: u64, role: &str, agent: &str, gate: &str
     );
 }
 
+/// A8728: what is typed for a start `line` that stands in `file`. None = the line itself: it is short enough, or the path is not fit to be typed.
+#[cfg(unix)]
+fn typed_for_long_line(line: &str, file: &std::path::Path) -> Option<String> {
+    let path = file.to_str().filter(|p| file.is_absolute() && !p.contains(char::is_control))?;
+    let short = format!(". {}", cys::claude_launch::sh_quote(path));
+    (line.len() > 1000 && short.len() <= 1000).then_some(short)
+}
+
+/// A8728: a terminal of macOS keeps 1,024 bytes of a line that is typed before its shell reads and drops the rest (the line of a Codex seat has
+/// 1,898: its shell stood at `braceparam>`). So a long line goes into a file of the `window`, and the window gets a short one that reads it. The name
+/// carries the line's fingerprint: of two starts that overlap in one window none reads the line of the other. Never refuses a start.
+#[cfg(unix)]
+fn start_line_through_file(line: String, dir: &std::path::Path, window: &str) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let file = dir.join(format!("{window}-{}.sh", &sha256_hex(&line)[..16]));
+    let Some(short) = typed_for_long_line(&line, &file) else { return line };
+    let put = std::fs::create_dir_all(dir)
+        .and_then(|()| std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)))
+        .and_then(|()| cys::pack::write_atomic_mode_exact(&file, format!("{line}\n").as_bytes(), Some(0o600)));
+    match put {
+        Ok(()) => short,
+        Err(e) => {
+            eprintln!("[launch-agent] {}: {e} - the start line is typed whole ({} bytes)", file.display(), line.len());
+            line
+        }
+    }
+}
+
 /// launch-agent(새 surface)와 node-recover(기존 surface 재기동)가 공유한다.
 fn boot_agent_on_surface(
     sid: u64,
@@ -19554,6 +19582,9 @@ fn boot_agent_on_surface(
             send = told;
         }
     }
+    // `send` stays what is typed: `never_came_up` looks for it on the screen
+    #[cfg(unix)]
+    let send = start_line_through_file(send, &cys::lane::state_dir().join("start-line"), &format!("{}-{sid}", cys::lane::lane_key(&cys::socket_path())));
     // ★(W2 · B4) **기동 send 직전 line_count 스냅샷** — readiness 판정의 시간 귀속 기준선.
     //
     // 종전 판정은 화면 **전체**를 봤다. claude 의 ready_marker 는 `❯`(agents.json)이고 그건
@@ -66672,3 +66703,4 @@ fn windows_reconnect_accepts(env_injected: bool, injected_folder: Option<&str>, 
 #[cfg(test)] #[path = "cys/a5816_p2_tests.rs"] mod a5816_p2_tests;
 #[cfg(test)] #[path = "cys/seat_fence_cli_tests.rs"] mod seat_fence_cli_tests;
 #[cfg(all(test, unix))] #[path = "cys/a7372_codex_start_tests.rs"] mod a7372_codex_start_tests;
+#[cfg(all(test, unix))] #[path = "cys/a8728_start_line_tests.rs"] mod a8728_start_line_tests;
