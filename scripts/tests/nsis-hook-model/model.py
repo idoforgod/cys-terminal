@@ -107,7 +107,7 @@ EXPECTED_MACROS = {
 # sha256 over the sorted census the mirrors depend on: anchors/tokens + the
 # normalized BODY hashes of the modeled macros/callbacks + POSTINSTALL order
 # (see hook_guard)
-GUARD_PIN = "546f7c354e0bc3ca4461230aefb1177a1e5355f30a1d0df786c2eb6e0c00f0a5"
+GUARD_PIN = "83ee9f99268827a750151b7913abc1dbe4858de6b6e98ac3cdbb3de723de61b2"
 
 
 def hook_path():
@@ -588,13 +588,18 @@ def slot_cleanup(run, b):
 
 def lastditch(run, b):
     """CYS_LASTDITCH — the final floor check (R1 enforcement, both paths).
-    anchors: cys_ld_bad_ / cys_ld_nsus_ / cys_ld_nbad_ / cys_ld_p1..p3_ /
+    anchors: cys_ld_look_ / cys_ld_size_ / cys_ld_bad_ / cys_ld_nsus_ / cys_ld_nbad_ / cys_ld_p1..p3_ /
     cys_ld_mark_ / cys_ld_rolled_ / cys_ld_fatal_.
     Size-only probes on the old-build lanes; size+oracle on the .new lane
     (CONTRACT §9-3 — the honest probe-strength split)."""
     n, new = b + ".exe", b + ".new.exe"
-    if run.size_probe(n) is True:
+    sp = run.size_probe(n)
+    if sp is True and not run.fault("ld-open:" + b):
         return                                 # working floor met — done
+    if n in run.files and sp is not False:     # there, but not to be opened (a scanner): never deleted
+        run.events.append("LD-SHUT " + b)
+        run.R["unrec"].append(b)
+        return
     run.events.append("EMERGENCY " + b)
     run.op_delete(n, "ld-clear:" + b)          # may fail (locked) — flag ignored
     # `.new` promotion lane — this-build claim ⇒ size AND oracle re-check
@@ -984,7 +989,7 @@ def coverage_of(run):
             hit.add(key)
     for ev in run.events:
         for tag in ("UNDO-STUCK", "UNDO-KEEPNEW", "UNDO-LOST-BOTH",
-                    "LD-KEEP-SUSPECT", "RESTORE-FATAL", "EMERGENCY"):
+                    "LD-KEEP-SUSPECT", "RESTORE-FATAL", "EMERGENCY", "LD-SHUT"):
             if ev.startswith(tag):
                 hit.add("lane:" + tag)
     for b in BINS:
@@ -1039,7 +1044,7 @@ COVERAGE_PINS = (
     + ["token:unrecoverable", "token:rolled-back", "token:not-updated",
        "token:placement-refused",
        "lane:UNDO-STUCK", "lane:UNDO-KEEPNEW", "lane:UNDO-LOST-BOTH",
-       "lane:LD-KEEP-SUSPECT", "lane:RESTORE-FATAL", "lane:EMERGENCY",
+       "lane:LD-KEEP-SUSPECT", "lane:RESTORE-FATAL", "lane:EMERGENCY", "lane:LD-SHUT",
        "lane:torn-size-passing-canonical", "lane:hold-truncated-canonical",
        "lane:tick-slot", "lane:template-tear", "lane:generation-split-loud",
        "lane:D11-torn-canonical-exit4", "lane:D11-ld-split-exit4",

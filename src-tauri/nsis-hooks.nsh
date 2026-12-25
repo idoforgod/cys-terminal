@@ -404,10 +404,21 @@ cys_sc_done_${TAG}:
 ;     (exit-0 분할 0건 · 상시 핀 lane:D11-ld-split-exit4)이고 설치기 재실행이 치유하며,
 ;     근본 봉합(PREINSTALL `.old` 대피)은 D9-b 로 Release B 이월. NSIS-CONTRACT §9-3.
 ;   기대값 ${EXPHIGH}/${EXPLOW} = 이 바이너리의 컴파일 상수(호출부가 CYS_V_* 를 넘긴다).
+;   ★0157-CYSEXE: '열 수 없다'는 '없다·절단'이 아니다. 성공 경로에서는 prev 슬롯이 이미 정리돼 있어, 백신이 검사하느라
+;     잠깐 쥔 정식을 여기서 지우면 남는 사본이 없다. 있는데 열리지 않으면 1초 간격으로 다시 보고, 끝내 안 열리면
+;     지우지 않고 unrecoverable 로 크게 알린다(share-none 잠금의 종단은 종전과 같다: exit 3 · 파일 그대로).
 !macro CYS_LASTDITCH BIN TAG EXPHIGH EXPLOW
+  StrCpy $9 0
+cys_ld_look_${TAG}:
   ClearErrors
   FileOpen $R9 "$INSTDIR\${BIN}.exe" r
-  IfErrors cys_ld_bad_${TAG}
+  IfErrors 0 cys_ld_size_${TAG}
+  IfFileExists "$INSTDIR\${BIN}.exe" 0 cys_ld_bad_${TAG}
+  IntOp $9 $9 + 1
+  IntCmp $9 10 cys_ld_fatal_${TAG} 0 cys_ld_fatal_${TAG}
+  Sleep 1000
+  Goto cys_ld_look_${TAG}
+cys_ld_size_${TAG}:
   FileSeek $R9 0 END $R5
   FileClose $R9
   IntCmp $R5 65536 cys_ld_done_${TAG} cys_ld_bad_${TAG} cys_ld_done_${TAG}
