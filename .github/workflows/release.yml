@@ -1398,26 +1398,22 @@ jobs:
           releaseBody: |
             cys 터미널 ${{ github.ref_name }}. macOS 는 .dmg, Windows 는 -setup.exe 를 내려받아 설치하세요. 이미 쓰고 계시면 앱 안의 알림에서 "설치"를 누르시면 됩니다.
 
-            이번 판에서 가장 중요한 것은 살아 있는 규칙입니다.
-            - 살아 있는 규칙: 좌석이 켜질 때마다 승인된 규칙 글을 번호를 붙여 나누어 전합니다. Claude 좌석에서는 모두 도착했는지 확인해 빠진 부분을 다시 전합니다.
-            - 꺼져 있는 것: 규칙을 새 모델에 맞추어 스스로 다듬는 일은 허락하시기 전에는 꺼져 있습니다.
+            0.15.7 은 0.15.6 에 고친 것 세 가지를 더한 판입니다. 그 밖에는 0.15.6 과 같습니다.
+            - 창 안의 글이 창 너비에 맞습니다. 0.15.6 에서는 좁은 창의 글이 오른쪽에서 잘려 보였습니다.
+            - Codex 직원이 제 부서의 워크스페이스 안에서, 위아래로 긴 칸 하나를 혼자 씁니다. 0.15.6 은 Codex 직원을 워크스페이스 목록에 따로 띄웠습니다. 그렇게 떠 있던 창은 처음 켤 때 제 부서로 돌아갑니다.
+            - Windows 에서 cys.exe 가 없어지면 앱이 알려 주고, 곁에 온전한 사본이 있으면 한 번 되돌려 놓습니다. 0.15.6 에서는 "program not found" 라고만 나왔습니다.
 
-            그 밖에 들어간 것:
-            - 좌석: 되살아날 때 제 대화로 돌아옵니다. 업데이트가 확인하다가 다른 대화로 돌아갈 좌석을 찾으면 열지 않고 멈춰 두며, `cys status` 가 다시 여는 명령을 알려 줍니다. 저장된 대화를 찾지 못한 좌석은 새 대화로 시작할 수 있습니다.
-            - 부서: 작업 목록의 「다시 시작」 단추로 부서 하나만 다시 켤 수 있습니다.
-            - 안전장치: 밖으로 보내거나 함께 쓰는 저장소를 지우는 셸 스크립트와, 메일이나 캘린더 같은 연결 도구로 보내는 일은 멈추고 먼저 묻습니다.
-            - 꺼진 데몬: 일반 `cys` 명령은 더는 꺼진 데몬을 스스로 켜지 않습니다. 한 줄로 알려 주고 종료 코드 69 로 끝나니, 앱을 열거나 `cys daemon start` 를 치세요. `CYS_NO_AUTOSTART` 는 이제 효과가 없습니다.
+            Windows 에서 "cys pack-update 실행 실패 (cys.exe): program not found" 가 나오신 분: 아래의 -setup.exe 를 받아 실행하고, 설치 창에서 "Do not uninstall" 을 고르세요. 처음에는 "Uninstall before installing" 이 골라져 있으니 꼭 바꾸세요. 설정과 대화 기록은 다른 폴더에 있어 지워지지 않습니다. 그다음 순서는 릴리스 노트에 있습니다.
 
-            이번 판에 없는 것: 3D 사무실 앱, 새 지시 목록, 퇴근시킨 자리를 자동으로 다시 부르지 않게 하는 기능.
+            알아 두실 것:
+            - 창이 아주 좁으면(한 줄에 60칸 아래) 자비스가 그 창에 뜬 질문이나 상태를 잘못 읽을 수 있습니다. 일을 맡긴 직원의 창은 넓게 두세요.
+            - 실제 Windows PC 에서는 해 보지 않았습니다. GitHub 의 Windows 컴퓨터에서 자동 시험만 돌렸습니다.
+            - 이 글을 쓸 때까지, 앱의 업데이트 단추로 0.15.6 을 0.15.7 로 올려 보지 못했습니다.
+            - 0.15.5 나 그 전 판에서 올리시면 0.15.6 릴리스 노트도 읽어 주세요. 위의 세 가지 말고는 0.15.6 의 알려진 결함과 한계가 이 판에도 그대로입니다.
 
-            해 보지 않은 것:
-            - 새 맥이나 새 사용자 계정에 처음 설치하는 것과, 앱의 업데이트 단추로 여러 번 이어서 업데이트하는 것은 시험하지 않았습니다.
-            - 이 글을 쓸 때까지, 부서가 있는 실제 맥에서 0.15.5 를 0.15.6 으로 올려 보지 못했습니다.
-            - 실제 Windows PC 에서 설치, 업데이트, 컴퓨터 다시 시작을 해 보지 못했습니다. GitHub 의 Windows 컴퓨터에서 자동 시험만 돌렸습니다.
-
-            측정 결과: 자동 시험의 결과는 GitHub 에 있는 이 판의 실행 기록(Actions)에서 보실 수 있습니다. Windows 시험 가운데 일부는 실패해도 출시를 막지 않습니다. 실패하면 그 기록에 나옵니다.
-
-            되돌리기: 문제가 있으면 0.15.5 로 돌아갈 수 있습니다. 순서는 docs/RELEASE_NOTES_0.15.6.md 의 "되돌리기" 에 있습니다. 이 글을 쓸 때까지, 그 순서 전체를 실제 0.15.6 에서 해 보지는 못했습니다. 빠진 것과 한계도 그 글에 있고, 알려진 결함의 전체 목록은 docs/KNOWN-FAULTS-0.15.6.md 에 있습니다.
+            릴리스 노트: https://github.com/idoforgod/cys-terminal/blob/main/docs/RELEASE_NOTES_0.15.7.md
+            0.15.6 릴리스 노트: https://github.com/idoforgod/cys-terminal/blob/main/docs/RELEASE_NOTES_0.15.6.md
+            알려진 결함: https://github.com/idoforgod/cys-terminal/blob/main/docs/KNOWN-FAULTS-0.15.6.md
 
             <!-- cys-win-sac: unsigned -->
             **Windows 스마트 앱 컨트롤(SAC):** 이 판의 cys 설치 파일과 cys 실행파일은 코드 서명이 없습니다. 스마트 앱 컨트롤이 켜진 PC에서는 실행이 막힐 수 있으며, 이 판은 스마트 앱 컨트롤 적용 PC에서 검증하지 않았습니다.
@@ -1427,26 +1423,22 @@ jobs:
 
             cys terminal ${{ github.ref_name }}. Download the .dmg for macOS or the -setup.exe for Windows. If you already use it, press "설치" (install) in the notice inside the app.
 
-            The most important thing in this release is the living rules.
-            - Living rules: at every start a seat gets the approved rules in numbered parts. For Claude seats Javis checks that all of them arrived and gives a missing part again.
-            - Switched off: Fitting the rules to a new model by itself is off until you allow it.
+            0.15.7 is 0.15.6 plus three repairs. Everything else is the same as in 0.15.6.
+            - The text fits the pane. In 0.15.6 the text of a narrow pane was cut off on the right.
+            - The Codex worker has one full-height column to itself inside the workspace of its department. 0.15.6 put it into the list of workspaces as an entry of its own. Panes put outside that way go back into their department at the first start.
+            - On Windows the app tells you when cys.exe is gone, and puts it back once if a whole copy lies beside it. 0.15.6 only said "program not found".
 
-            Also in this release:
-            - Seats: they come back in their own conversation. If the check during the update finds a seat that would go back to another conversation, that seat is held, not opened, and `cys status` gives the command that opens it. A seat whose saved conversation is not found can start with a new one.
-            - Departments: the button 「다시 시작」 (restart) in the task list restarts one department alone.
-            - Safety: shell scripts that send something out or delete a shared store or a whole project folder, and connected tools such as mail or calendar that send, stop and ask first.
-            - A stopped daemon: ordinary `cys` commands no longer start it. They say so in one line and end with exit code 69; open the app or type `cys daemon start`. `CYS_NO_AUTOSTART` has no effect any more.
+            If you see "cys pack-update 실행 실패 (cys.exe): program not found" on Windows: download the -setup.exe below, run it and choose "Do not uninstall" in the setup window. "Uninstall before installing" is chosen at first, so be sure to change it. Your settings and conversations are in another folder and are not deleted. The next steps stand in the release notes.
 
-            Not in this release: the 3D office app, the new list of orders, keeping a seat that was sent home from being called back by an automatic path.
+            Good to know:
+            - In a very narrow pane (under 60 characters a line) Javis can misread a question or a state shown there. Keep the pane of a worker that has work wide.
+            - Not tried on a real Windows PC. Only the automatic tests ran, on Windows machines at GitHub.
+            - When this was written, the update from 0.15.6 to 0.15.7 with the button in the app had not been tried.
+            - If you come from 0.15.5 or older, please read the notes of 0.15.6 as well. Apart from these three, the known faults and limits of 0.15.6 hold for this version too.
 
-            Not tried:
-            - Not tried on a fresh Mac or in a new user account: a first installation, and repeated updates with the button in the app.
-            - When this was written, the update from 0.15.5 to 0.15.6 had not been tried on a real Mac with departments.
-            - Install, update and a restart of the computer were not tried on a real Windows PC. Only the automatic tests ran, on Windows machines at GitHub.
-
-            Measurements: the results of the automatic tests stand in the run records of this version on GitHub (Actions). Some of the Windows tests do not stop a release when they fail; a failure stands in those records.
-
-            Going back: if there is a problem you can return to 0.15.5. The steps stand in docs/RELEASE_NOTES_0.15.6.md under "Going Back". When this was written, the whole way had not been tried with a real 0.15.6. What is missing and the limits stand there as well; the whole list of known faults is in docs/KNOWN-FAULTS-0.15.6.md.
+            Release notes: https://github.com/idoforgod/cys-terminal/blob/main/docs/RELEASE_NOTES_0.15.7.md
+            Release notes of 0.15.6: https://github.com/idoforgod/cys-terminal/blob/main/docs/RELEASE_NOTES_0.15.6.md
+            Known faults: https://github.com/idoforgod/cys-terminal/blob/main/docs/KNOWN-FAULTS-0.15.6.md
           releaseDraft: true      # ★v0.14.0(2026-07-28): draft 생성까지만 — 공개 발행·latest 마킹은 오너 승인 후
                                   #   별도 집행(발행=외부 공개 denylist). 구 'false 자동발행'은 승인 게이트와 충돌.
           prerelease: false
