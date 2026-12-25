@@ -121,6 +121,7 @@ fn a8728_a_codex_line_typed_before_the_shell_reads_arrives_whole() {
 }
 
 /// Up to 1,000 bytes the line is typed byte for byte and no file is made; from 1,001 on a short line is typed that a shell reads as the long one.
+#[cfg(unix)]
 #[test]
 fn a8728_only_a_line_over_1000_bytes_goes_through_the_file() {
     let d = folder("short");
