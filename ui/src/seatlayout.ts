@@ -457,12 +457,6 @@ function sameShape(a: LNode, b: LNode): boolean {
   if (a.type === "pane" || b.type === "pane") return a.type === b.type && (a as LPane).sid === (b as LPane).sid;
   return a.dir === b.dir && Math.abs((a.ratio ?? 0.5) - (b.ratio ?? 0.5)) < 1e-9 && sameShape(a.a, b.a) && sameShape(a.b, b.b);
 }
-/** The share of the width that the narrowest pane has. */
-function thinnest(t: LNode, w = 1): number {
-  if (t.type === "pane") return w;
-  const q = t.dir === "row" ? (t.ratio ?? 0.5) : null;
-  return Math.min(thinnest(t.a, q === null ? w : w * q), thinnest(t.b, q === null ? w : w * (1 - q)));
-}
 /** The pane with the largest area among `among`; a place that is folded counts as nothing, its neighbour has the room. */
 function largest(t: LNode, among: ReadonlySet<number>): LPane | null {
   let best: LPane | null = null, size = -1;
@@ -509,8 +503,8 @@ function insertPane(tree: LNode, p: LPane, roleOf: RoleOf): LNode {
 function anchorHeadCore(t: LNode, roleOf: RoleOf): LNode {
   const ps = panesOf(t);
   if (ps.every((p) => isHeadRole(effRole(p, roleOf)))) return t; // master 만 있는 탭 — 전체 폭
-  // The owner's own shells (no master): how he split them stays as long as every one is wide enough.
-  if (!hasMasterIn(t, roleOf) && thinnest(t) >= 1 / across.n - 1e-6) return t;
+  // A tab without a master (the owner's own shells) stays as he split it, whatever the width. Only a new shell goes by the grid (placeSeat).
+  if (!hasMasterIn(t, roleOf)) return t;
   const out = arrange(ps, roleOf);
   return sameShape(t, out) ? t : out;
 }

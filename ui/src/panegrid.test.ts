@@ -139,14 +139,16 @@ describe("O layouts of 0.15.5 and 0.15.6 at the first start", () => {
     expect(SL.looksManual(old)).toBe(false);
     expect(picture(SL.anchorHeadSafe(old, () => undefined))).toEqual(FIVE);
   });
-  test("O2 a chain of halves of plain shells (New pressed five times): the grid", () => {
+  test("O2 a chain of halves of plain shells (New pressed five times): the same object comes back, as in 0.15.6", () => {
     let t: LNode = pane(21);
     for (const s of [22, 23, 24, 25]) t = SL.legacyAppend(t, s);
-    expect(thinnest(SL.anchorHeadSafe(t, () => null))).toBe(round(f));
-  });
-  test("O3 plain shells the owner split himself, all wide enough: the same object comes back", () => {
-    const t = row(pane(21), col(pane(22), pane(23)));
     expect(SL.anchorHeadSafe(t, () => null)).toBe(t);
+  });
+  test("O3 plain shells the owner split himself: the same object comes back, however many stand side by side at the start", () => {
+    for (const t of [row(pane(21), pane(22)), row(pane(21), col(pane(22), pane(23)))]) for (const n of [3, 2, 1]) {
+      sl.setAcross(n);
+      expect(SL.anchorHeadSafe(t, () => null)).toBe(t);
+    }
   });
 });
 
@@ -282,6 +284,16 @@ describe("W the wiring in main.ts", () => {
     w.root.clientWidth = 2000;
     w.api();
     expect(picture(w.tabs[0].tree)).toEqual(FIVE);
+  });
+  test("W3b wide, narrow, wide again: a tab of plain shells keeps the split the owner made (Cmd-D)", () => {
+    const w = world(2000), two = row(pane(21), pane(22)), three = row(pane(31), col(pane(32), pane(33)));
+    w.tabs.push({ id: 4, layoutManual: false, tree: two }, { id: 5, layoutManual: false, tree: three });
+    for (const [px, master] of [[900, 1], [1400, 0.5], [900, 1], [2000, round(f)]]) {
+      w.root.clientWidth = px;
+      w.api();
+      expect(picture(w.tabs[0].tree)[1].w).toBe(master); // the pass did run: the department follows the width
+      expect([w.tabs[2].tree, w.tabs[3].tree]).toEqual([two, three]);
+    }
   });
   test("W4 the number is the same, or the window has no width: nothing is drawn", () => {
     for (const px of [2000, 2400, 0]) { const w = world(px); w.api(); expect(w.drawn).toEqual([]); }
