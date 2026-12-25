@@ -967,7 +967,26 @@ jobs:
         with:
           key: ci-branch
 
-      # 0157: the next two steps are the only ones of this job that compile the app; they stood at its end (minute 241 to 249).
+      # 0157: the next three steps check what 0.15.7 changed (the installer hook, the app); they stood at the end of this job (minute 241 to 249).
+      # D5 checks the 0.15.6 row 6 PATH hook plus A5248 real-uninstall task cleanup.
+      # A5248 requires a real-template CI compile and a Windows run. CEO A5457 approved these combined pins after independent verification.
+      # Check both the Git blob and CRLF checkout. Windows bundle config stays at v0.14.56.
+      - name: Windows installer hook identity (0.15.6 row 6 + A5248 · D5 · macOS)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          want_nsh=90a1beb05af0840eb136dbdd8ee02efa5e0e588e
+          want_win=3ba81752b26ee9ba34eb8e757efb0dd6dd070d5fd5d49ec516f2ce0101ec1953
+          want_nsh_tree=e943b236b7d0961341c29fe17440ca0a744eada449d697358f97767b68406e31
+          got_nsh="$(git rev-parse HEAD:src-tauri/nsis-hooks.nsh)"
+          got_nsh_tree="$(shasum -a 256 src-tauri/nsis-hooks.nsh | cut -d' ' -f1)"
+          got_win="$(git show HEAD:src-tauri/tauri.windows.conf.json | shasum -a 256 | cut -d' ' -f1)"
+          echo "nsis-hooks.nsh blob=$got_nsh (want $want_nsh) · tauri.windows.conf.json sha256=$got_win (want $want_win)"
+          [ "$got_nsh" = "$want_nsh" ] || { echo "::error::D5 permits only the combined 0.15.6 row 6 + A5248 NSIS hook at the pinned blob" >&2; exit 1; }
+          [ "$got_nsh_tree" = "$want_nsh_tree" ] || { echo "::error::D5 hook checkout differs from the combined 0.15.6 row 6 + A5248 CRLF bytes (sha256 $got_nsh_tree)" >&2; exit 1; }
+          [ "$got_win" = "$want_win" ] || { echo "::error::D5 Windows bundle configuration differs from the v0.14.56 pin" >&2; exit 1; }
+
       # ★W-CI2(2026-08-21 · Wave 2): `cargo test -p cys-app --bins` — GUI env 대칭 핀 편입.
       #   전수 실측(cargo test grep): cys-app(src-tauri) 크레이트 테스트를 돌리는 CI 레인이
       #   **0곳**이었다 — release.yml 은 루트 크레이트만(--bin cysd·--lib·--bin cys ×2잡),
@@ -1993,25 +2012,6 @@ jobs:
         run: |
           set -euo pipefail
           CYS_PACK_DIR="$(mktemp -d)" cargo test --lib -- --test-threads=1
-
-      # D5 checks the 0.15.6 row 6 PATH hook plus A5248 real-uninstall task cleanup.
-      # A5248 requires a real-template CI compile and a Windows run. CEO A5457 approved these combined pins after independent verification.
-      # Check both the Git blob and CRLF checkout. Windows bundle config stays at v0.14.56.
-      - name: Windows installer hook identity (0.15.6 row 6 + A5248 · D5 · macOS)
-        if: ${{ !cancelled() }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          want_nsh=90a1beb05af0840eb136dbdd8ee02efa5e0e588e
-          want_win=3ba81752b26ee9ba34eb8e757efb0dd6dd070d5fd5d49ec516f2ce0101ec1953
-          want_nsh_tree=e943b236b7d0961341c29fe17440ca0a744eada449d697358f97767b68406e31
-          got_nsh="$(git rev-parse HEAD:src-tauri/nsis-hooks.nsh)"
-          got_nsh_tree="$(shasum -a 256 src-tauri/nsis-hooks.nsh | cut -d' ' -f1)"
-          got_win="$(git show HEAD:src-tauri/tauri.windows.conf.json | shasum -a 256 | cut -d' ' -f1)"
-          echo "nsis-hooks.nsh blob=$got_nsh (want $want_nsh) · tauri.windows.conf.json sha256=$got_win (want $want_win)"
-          [ "$got_nsh" = "$want_nsh" ] || { echo "::error::D5 permits only the combined 0.15.6 row 6 + A5248 NSIS hook at the pinned blob" >&2; exit 1; }
-          [ "$got_nsh_tree" = "$want_nsh_tree" ] || { echo "::error::D5 hook checkout differs from the combined 0.15.6 row 6 + A5248 CRLF bytes (sha256 $got_nsh_tree)" >&2; exit 1; }
-          [ "$got_win" = "$want_win" ] || { echo "::error::D5 Windows bundle configuration differs from the v0.14.56 pin" >&2; exit 1; }
 
   # ═══════════════════════════════════════════════════════════════════════════
   # 잡2 — 부트스트랩 건강성 러너 **전량**(macos-latest · 2026-08-24 M4)
