@@ -1982,9 +1982,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          want_nsh=74dbc2cf150082eb2bf65ea5001b21c427098ca2
+          want_nsh=6932542c9a3bc117f6aa1951962f988f7966f6e2
           want_win=3ba81752b26ee9ba34eb8e757efb0dd6dd070d5fd5d49ec516f2ce0101ec1953
-          want_nsh_tree=1371e79f158b74f2e7f6a2af8e85523d324175c605d49b9a076eb597a2f9160f
+          want_nsh_tree=2941ca265c6ff2ba56cccf058b29533ee26a82c39e0d63acd3fc3bf60da06720
           got_nsh="$(git rev-parse HEAD:src-tauri/nsis-hooks.nsh)"
           got_nsh_tree="$(shasum -a 256 src-tauri/nsis-hooks.nsh | cut -d' ' -f1)"
           got_win="$(git show HEAD:src-tauri/tauri.windows.conf.json | shasum -a 256 | cut -d' ' -f1)"
