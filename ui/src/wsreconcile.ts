@@ -43,8 +43,6 @@ export interface ReconcileWs {
   socket?: string;
   tree: unknown | null;
   pending?: boolean;
-  /** ★P17: a seat tab (one Codex seat). It is never the owner of a socket - only ordinary tabs count. */
-  seat?: boolean;
 }
 
 /**
@@ -94,7 +92,7 @@ export function missingKnownWorkspaces(
   const out: MissingWsSpec[] = [];
   // pending(부서 런칭 중 placeholder)은 socket 미정이라 본부로 세지 않는다.
   // 본부는 묘비 개념이 없다(기본 데몬은 삭제할 수 없다) — 아래 fail-closed 의 영향을 받지 않는다.
-  if (!list.some((w) => !w.pending && !w.seat && w.socket == null)) out.push({});
+  if (!list.some((w) => !w.pending && w.socket == null)) out.push({});
   // ★결측은 값이 아니다(fail-closed): 묘비 조회에 **실패**했으면(null) 부서를 하나도 만들지 않는다.
   // 종전에는 null 을 '제약 없음'으로 읽었는데, 그 실패 방향이 재앙 쪽이다 —
   //   묘비 RPC 한 번의 지연·실패 → 삭제한 부서의 탭이 생김 → 그 탭이 데몬 확보 루프를 타
@@ -106,7 +104,7 @@ export function missingKnownWorkspaces(
   for (const d of depts) {
     const dn = deptNameOf(d.socket);
     if (dn && tombs.has(dn)) continue; // 삭제-의도 부서는 되살리지 않는다(묘비 계약)
-    if (list.some((w) => !w.seat && sameSocket(w.socket, d.socket))) continue;
+    if (list.some((w) => sameSocket(w.socket, d.socket))) continue;
     if (out.some((s) => sameSocket(s.socket, d.socket))) continue; // 레지스트리 중복 등재 방어
     out.push({ socket: d.socket, name: d.label || dn || undefined });
   }

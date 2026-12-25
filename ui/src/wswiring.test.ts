@@ -569,7 +569,7 @@ describe("부서 삭제 — 탭은 종료가 확인된 뒤에 지운다(F3)", ()
     expect((seg.match(/workspaces\.splice\(/g) ?? []).length).toBe(1); // 낙관적 splice 가 되살아나면 red
     expect(seg).toContain("if (!verdict.removeTab) {"); // 실패 → 탭 유지
     expect(seg).toContain("ws.tree = null;"); // 닫아 버린 pane 의 죽은 트리는 남기지 않는다
-    expect(seg).toContain("(w) => w !== ws && !w.seat && w.socket === socket"); // 자기 자신은 아직 목록에 있다 (P17: 주인 = 일반 탭만 — seat 탭은 데몬을 붙잡지 않는다)
+    expect(seg).toContain("(w) => w !== ws && w.socket === socket"); // 자기 자신은 아직 목록에 있다
   });
 
   it("★그룹 삭제도 같은 계약 — 실패한 부서만 탭을 남기고 사유는 모아서 1회", () => {
@@ -637,7 +637,7 @@ describe("복원 보류 — 탭은 유지하고 트리만 비운다(F2)", () => 
   it("★기본 데몬 폴백은 본부 탭에만 — 부서 탭에 붙인 셸은 pane 키가 어긋나 보이지 않는다", () => {
     // ★U2(0.14.41): 조건이 '트리 없음' 에서 '산 칸 0개' 로 넓어졌다(구멍만 남은 탭도 셸을 받는다 — 반박 U2 major ⓑ).
     //   이 핀이 지키는 계약(부서 탭엔 기본 데몬 셸을 붙이지 않는다)은 그대로다.
-    const i = code.indexOf("if (!current().seat && !collectSids(current().tree).length) {"); // P17: seat 탭에는 셸을 붙이지 않는다 — 계약(부서 탭엔 기본 데몬 셸 금지)은 그대로
+    const i = code.indexOf("if (!collectSids(current().tree).length) {");
     expect(i).toBeGreaterThan(0);
     const seg = code.slice(i, code.indexOf("\n  render();", i));
     expect(seg).toContain("newSurface(null, current().socket, T_NEW)");
@@ -781,7 +781,7 @@ describe("삭제 중 탭 — 입양 금지 + 진행 표시(G4)", () => {
     const seg = code.slice(c, code.indexOf("return tab;", c));
     const ok = seg.indexOf("if (!ok) return;");
     const set = seg.indexOf("ws.deleting = true;");
-    const sids = seg.indexOf("for (const sid of [...collectSids(ws.tree), ...seats.flatMap((t) => collectSids(t.tree))])"); // P17: 마지막 일반 탭은 부서의 seat 탭 pane 도 함께 닫는다
+    const sids = seg.indexOf("for (const sid of collectSids(ws.tree))");
     const tomb = seg.indexOf('invoke("dept_tombstone_by_socket"');
     const stop = seg.indexOf('invoke("stop_dept_daemon_by_socket"');
     const fin = seg.indexOf("} finally {");
@@ -801,9 +801,9 @@ describe("삭제 중 탭 — 입양 금지 + 진행 표시(G4)", () => {
     const g = code.indexOf("async function confirmDeleteGroup(");
     expect(g).toBeGreaterThan(0);
     const seg = code.slice(g, code.indexOf("const UNTITLED", g));
-    const mem = seg.indexOf("const members = workspaces.filter((w) => w.groupId === g.id && !w.seat);"); // P17: seat 탭은 삭제할 그룹 멤버가 아니다
+    const mem = seg.indexOf("const members = workspaces.filter((w) => w.groupId === g.id);");
     const set = seg.indexOf("for (const ws of members) ws.deleting = true;");
-    const sids = seg.indexOf("for (const sid of [...collectSids(ws.tree), ...seatsOfWs.flatMap((t) => collectSids(t.tree))])"); // P17: 멤버가 부서의 마지막 일반 탭이면 그 seat 탭 pane 도 함께
+    const sids = seg.indexOf("for (const sid of collectSids(ws.tree))");
     const tomb = seg.indexOf('invoke("dept_tombstone_by_socket"');
     const stop = seg.indexOf('invoke("stop_dept_daemon_by_socket"');
     const fin = seg.indexOf("} finally {");
@@ -913,7 +913,7 @@ describe("U2+U3 좌석 배치 배선 — 대표 1/3 · 역할 자리 기억(seat
   it("★(W1) 빈 탭 충전 조건은 `collectSids(ws.tree).length`(구멍만 남은 탭도 셸을 받는다 · 반박 U2 major ⓑ)", () => {
     const s = startSlice();
     expect(s).toContain(
-      "if (ws.seat || collectSids(ws.tree).length || liveBySock.get(ws.socket)?.ok !== true) continue;", // P17: seat 탭은 셸을 받지 않는다 — 조건 본체는 그대로
+      "if (collectSids(ws.tree).length || liveBySock.get(ws.socket)?.ok !== true) continue;",
     );
   });
 

@@ -265,7 +265,7 @@ interface FakeRt {
   termHost: { scrollTop: number };
   el: Record<string, never>;
 }
-const FNS = ["collectSids", "setRoleDot", "paintRoleDot", "paintUnknownSafely", "sweepRoleDots", "projectListArrival", "pumpRoleActivity", "onVisibilityReturn", "refreshPaneTitles", "isCodexRow", "extractCodexToSeatTabs"]; // P17: isCodexRow is real code the adoption loop now calls; U1: so is extractCodexToSeatTabs (the tick)
+const FNS = ["collectSids", "setRoleDot", "paintRoleDot", "paintUnknownSafely", "sweepRoleDots", "projectListArrival", "pumpRoleActivity", "onVisibilityReturn", "refreshPaneTitles"];
 
 function harness() {
   const mono = { t: 50_000 };
@@ -317,7 +317,7 @@ function harness() {
     },
     adoptSeat: (cands: { tree: unknown }[], _sk: string, sid: number) => ({ idx: 0, tree: { type: "split", dir: "row", ratio: 0.5, a: cands[0].tree, b: { type: "pane", sid } }, boundHole: null }),
     holeUntil: new Map<string, number>(), pruneHoleUntil: nothing, Date: { now: () => 9_000_000 },
-    render: () => void renders.push("render"), refreshSidebarStatus: () => Promise.resolve(), setFocus: (sid: number) => void focus.push(sid),
+    render: () => void renders.push("render"), renderWsTabs: () => void renders.push("tabs"), refreshSidebarStatus: () => Promise.resolve(), setFocus: (sid: number) => void focus.push(sid),
     saveLayout: nothing, updateFtRoot: nothing, checkDeptFormationNotices: nothing,
     cwdBlockedNotices: () => ({ seen: new Set<string>(), notices: [] }), cwdBlockedSeen: new Set<string>(), openPrivacySettings: nothing, stickyToast: nothing,
     // ── F-01
@@ -383,7 +383,7 @@ describe("★F-01 U-F05/U-F06 — 실제 refreshPaneTitles 본문: 활동 패스
     expect({ threw }).toEqual({ threw: false });
     expect([h.rt(1, "/a.sock").titleEl.textContent, h.rt(3, "/b.sock").titleEl.textContent]).toEqual(["[1] t1", "[3] t3"]); // ★WP13 번호 접두
     expect(h.panes.has("/b.sock#4")).toBe(true); // 입양도 돌았다
-    expect(h.renders.length).toBe(1);
+    expect(h.renders).toEqual(["tabs"]); // the worker came into tab B, tab A is on screen: the list is drawn, tab A is not mounted anew (0157-PANES)
   });
 
   it("first-pane paint throw: the per-pane catch lets every sibling age (Working → stale) on the local sweep", async () => {

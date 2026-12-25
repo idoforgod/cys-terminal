@@ -3,7 +3,7 @@
 // 모양의 규칙은 seatlayout.ts 가 정하고 seatlayout.test.ts·seatbind.test.ts 가 잰다. 여기는 그 규칙이 **앱 시작**에
 // 실제로 걸려 있는가를 잰다 — 소스 문자열 핀이 아니라 main.ts 의 **실제 기동 S5 루프**와 **실제 saveLayout** 을 그대로
 // 떼어 실행한다:
-//   · 자동(비수동) 탭: 구버전 모양으로 저장된 탭이 기동에서 새 표준 모양으로 선다(매 기동).
+//   · 자동(비수동) 탭: 구버전 모양으로 저장된 탭이 기동에서 새 표준 모양(0157-PANES: 격자)으로 선다(매 기동).
 //   · 수동 탭: 다시 짜지 않는다. 다만 이 판 이전의 저장본이면 CSO 한 칸만 **한 번** 리뷰어 열 맨 아래로 옮긴다.
 //     한 번 옮긴 저장본(csoSide: 1)은 다음 기동이 다시 옮기지 않는다 — 주인이 그 뒤에 끌어 둔 배치를 지킨다.
 //   · 그 「한 번 했다」는 저장본에 남는다(saveLayout) · 못 했으면 남지 않는다(다음 기동이 한다).
@@ -96,20 +96,20 @@ function persist(workspaces: Record<string, unknown>[], csoSideDone: boolean): R
 }
 
 describe("★S1 수정1 배선 — 앱 시작이 CSO 를 리뷰어 열 맨 아래에 세운다(실제 기동 S5 루프)", () => {
-  it("자동 탭: 구버전 모양(master 위·CSO 아래)으로 저장된 탭이 기동에서 새 표준 모양이 된다 — master 혼자 1/3 · 리뷰어 둘 + CSO 각 1/3 높이", () => {
+  it("자동 탭: 구버전 모양(master 위·CSO 아래)으로 저장된 탭이 기동에서 새 표준 모양이 된다 — master 혼자 1/3 · 나머지 넷은 두 줄에 둘씩(0157-PANES)", () => {
     const ws = [{ id: 1, name: "본부", socket: SOCK, layoutManual: false, tree: oldAuto() }];
     runS5(ws, false);
     const t = ws[0].tree as LNode;
     expect(box(t, 1)).toEqual({ x: 0, y: 0, w: r3(MASTER_FRAC), h: 1 }); // master: 왼쪽 1/3 을 위아래 전부 혼자
-    expect(box(t, 3)).toEqual({ x: 0.333, y: 0, w: 0.333, h: 1 }); // worker: 가운데 한 컬럼
-    expect(box(t, 4)).toEqual({ x: 0.667, y: 0, w: 0.333, h: 0.333 }); // agy
-    expect(box(t, 5)).toEqual({ x: 0.667, y: 0.333, w: 0.333, h: 0.333 }); // codex
-    expect(box(t, 2)).toEqual({ x: 0.667, y: 0.667, w: 0.333, h: 0.333 }); // CSO: 리뷰어 열 맨 아래
+    expect(box(t, 3)).toEqual({ x: 0.333, y: 0, w: 0.333, h: 0.5 }); // worker | agy
+    expect(box(t, 4)).toEqual({ x: 0.667, y: 0, w: 0.333, h: 0.5 });
+    expect(box(t, 5)).toEqual({ x: 0.333, y: 0.5, w: 0.333, h: 0.5 }); // codex | CSO: 맨 끝 칸
+    expect(box(t, 2)).toEqual({ x: 0.667, y: 0.5, w: 0.333, h: 0.5 });
   });
   it("자동 탭은 표식(csoSideDone)과 무관하게 매 기동 표준 모양이다", () => {
     const ws = [{ id: 1, name: "본부", socket: SOCK, layoutManual: false, tree: oldAuto() }];
     runS5(ws, true);
-    expect(box(ws[0].tree as LNode, 2)).toEqual({ x: 0.667, y: 0.667, w: 0.333, h: 0.333 });
+    expect(box(ws[0].tree as LNode, 2)).toEqual({ x: 0.667, y: 0.5, w: 0.333, h: 0.5 });
     expect(box(ws[0].tree as LNode, 1)).toEqual({ x: 0, y: 0, w: 0.333, h: 1 });
   });
   it("수동 탭 · 표식 없는 저장본: CSO 한 칸만 리뷰어 열 맨 아래로 옮긴다 — master 는 대표 칸을 혼자 쓰고, 주인이 끈 폭(0.41 · 0.37)은 그대로다", () => {
@@ -283,11 +283,11 @@ describe("★S1 M3(R6) — 표식은 수동 탭의 이관이 정말 끝났거나
 });
 
 describe("★S1 수정1 — 화면의 말이 새 배치와 같다", () => {
-  it("`정렬` 버튼 설명: master 는 좌 1/3 단독 · CSO 는 리뷰어와 같은 열 맨 아래(옛 문구 'master·CSO(좌 1/3)' 는 없다)", () => {
+  it("`정렬` 버튼 설명: master 는 왼쪽 단독 · 나머지는 같은 높이의 줄 · 옆으로는 창 폭에 따라 많아야 3개(옛 문구 '리뷰어·CSO(우 한 열' 은 없다)", () => {
     const tip = /id="btn-equalize" title="([^"]*)"/.exec(HTML)?.[1] ?? "";
-    expect(tip).toContain("master(좌 1/3 단독)");
-    expect(tip).toContain("리뷰어·CSO(우 한 열, 같은 높이 · CSO 맨 아래)");
-    expect(tip.includes("master·CSO(좌 1/3)")).toBe(false);
+    expect(tip).toContain("master(왼쪽 단독)");
+    expect(tip).toContain("나머지는 같은 높이의 줄로: 워커 → 리뷰어 → CSO · 옆으로 나란한 칸은 창 폭에 따라 많아야 3개");
+    expect(tip.includes("리뷰어·CSO(우 한 열")).toBe(false);
   });
 });
 
@@ -298,7 +298,7 @@ describe("★S1 수정1 — isAnchored: 새 표준 모양만 '이미 섰다'고 
     expect(isAnchored(oldAuto(), roleOf)).toBe(false);
     expect(isAnchored(anchorHeadSafe(oldAuto(), roleOf), roleOf)).toBe(true);
   });
-  it("대표 칸은 master 혼자인데 CSO 가 리뷰어 열 밖(가운데 컬럼)에 있으면 선 것이 아니다", () => {
+  it("대표 칸은 master 혼자여도 나머지가 얇은 컬럼들로 서 있으면(0.15.6 의 모양) 선 것이 아니다", () => {
     const stray: LNode = {
       type: "split", dir: "row", ratio: 1 / 3, a: P(1, "master"),
       b: { type: "split", dir: "row", ratio: 1 / 3, a: P(2, "cso"), b: { type: "split", dir: "row", ratio: 1 / 2, a: P(3, "worker"), b: { type: "split", dir: "col", ratio: 1 / 2, a: P(4, "reviewer-gemini"), b: P(5, "reviewer-codex") } } },
@@ -306,7 +306,7 @@ describe("★S1 수정1 — isAnchored: 새 표준 모양만 '이미 섰다'고 
     expect(isAnchored(stray, roleOf)).toBe(false);
     const fixed = anchorHeadSafe(stray, roleOf) as LNode;
     expect(isAnchored(fixed, roleOf)).toBe(true);
-    expect(box(fixed, 2)).toEqual({ x: 0.667, y: 0.667, w: 0.333, h: 0.333 });
+    expect(box(fixed, 2)).toEqual({ x: 0.667, y: 0.5, w: 0.333, h: 0.5 });
   });
 });
 

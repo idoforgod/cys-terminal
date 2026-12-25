@@ -23,6 +23,10 @@
 //   · ★S1 수정1(오너 2026-11-22): CSO 는 대표 칸을 떠나 **리뷰어 열의 맨 아래**에 선다. 대표 칸은 master
 //     혼자 쓰고, 리뷰어들과 CSO 는 오른쪽 끝 한 열을 **같은 높이**로 나눈다(리뷰어 2 → 1/3 씩 · 1 → 1/2 ·
 //     3 → 1/4). 자동 배치·`정렬`·앱 기동이 같은 모양을 만든다(sideColumn 이 유일한 정의처).
+//   · ★0157-PANES(오너 2026-12-24): 위의 리뷰어 열은 **더 이상 자동 배치의 모양이 아니다**(수동 탭 1회 이관 moveCsoToSide 만 쓴다).
+//     자동 배치·`정렬`·앱 기동은 arrange 하나가 만든다: 옆으로 나란한 칸은 많아야 셋(탭 폭이 글자 240칸부터 셋 · 120칸부터 둘 · 그 아래는 하나) ·
+//     master 는 왼쪽 컬럼을 혼자 · 나머지는 왼쪽부터 오른쪽으로, 줄마다 같은 높이. 좌석마다 제 칸이 있으므로 Codex 는 누구와도
+//     칸을 나누지 않고 제 부서 탭 안에 선다 — 0.15.6 이 만들던 「좌석 탭」(P17)은 mergeSeatTabs 가 부서로 되돌린다.
 //
 // ★불변식(이 모듈이 틀리면 무엇이 깨지는가 — 오너 4대 위험 ④ pane 전멸 · ③ 자가치유 전멸)
 //   1. **전역(total)**: 어떤 JSON 을 넣어도 던지지 않는다. 손상 저장본 하나가 3초 입양 틱을 매번
@@ -368,29 +372,8 @@ function addToSide(b: LNode, p: LPane, roleOf: RoleOf): LNode {
     return spineInsert(col, "col", at, p);
   });
 }
-/**
- * 모아 세운 리뷰어 열을 오른쪽 끝에 붙인다. 폭은 여기서 정하지 않는다 — 유일한 호출부(anchorHeadCore)가 곧바로 오른쪽
- * 2/3 전체를 다시 나눈다(산 칸이 있으면 rebalanceRow · 기다리는 자리뿐이면 evenRow).
- */
-function appendSideColumn(others: LNode, col: LNode): LNode {
-  return { type: "split", dir: "row", a: others, b: col };
-}
-/** row 척추의 컬럼을 **개수 기준**으로 균등히(구멍만 있는 트리용 — rebalanceRow 는 보이는 컬럼만 센다). */
-function evenRow(t: LNode): LNode {
-  return evenComb(spineCells(t, "row", 1, []).map((c) => c.n), "row");
-}
-/** 리뷰어 열이 아닌 새 컬럼 — 리뷰어 열이 오른쪽 끝에 있으면 그 **앞**에, 없으면 오른쪽 끝에. */
-function addColumn(b: LNode, p: LNode, roleOf: RoleOf): LNode {
-  if (!sideColumnLike(lastCol(b), roleOf)) return appendColumn(b, p);
-  return spineInsert(b, "row", spineCells(b, "row", 1, []).length - 1, p);
-}
-
 function hasMasterIn(t: LNode, roleOf: RoleOf): boolean {
   return panesOf(t).some((p) => isMasterRole(effRole(p, roleOf)));
-}
-function allHead(t: LNode, roleOf: RoleOf): boolean {
-  const ps = panesOf(t);
-  return ps.length > 0 && ps.every((p) => isHeadRole(effRole(p, roleOf)));
 }
 /** 대표 컬럼이 될 수 있는 부분 트리: 대표 역할이 1개 이상이고 나머지는 대표 역할이거나 역할 없는 셸. */
 function headColumnLike(t: LNode, roleOf: RoleOf): boolean {
@@ -407,27 +390,6 @@ function headColumnLike(t: LNode, roleOf: RoleOf): boolean {
 function headSide(t: LNode | null, roleOf: RoleOf): t is LSplit {
   return !!t && t.type === "split" && t.dir === "row" && hasMasterIn(t.a, roleOf);
 }
-/** 리뷰어 열이 제자리인가: 리뷰어·CSO 가 하나도 없거나, 전부 오른쪽 끝 컬럼에 세로로만 쌓여 있다. */
-function sidePlaced(b: LNode, roleOf: RoleOf): boolean {
-  const n = panesOf(b).filter((p) => isSideRole(effRole(p, roleOf))).length;
-  if (n === 0) return true;
-  const col = lastCol(b);
-  return sideColumnLike(col, roleOf) && panesOf(col).length === n;
-}
-/**
- * 앵커(자리가 제자리): 루트 row 분할의 왼쪽에 master 가 있고, master 는 **전부** 왼쪽에 있으며, 왼쪽에는
- * master 와 역할 없는 셸만 있고(★S1 수정1: CSO 가 왼쪽에 있으면 제자리가 아니다), 리뷰어·CSO 는 전부
- * 오른쪽 끝의 한 열에 있다.
- * ★'전부' 조건이 없으면 master 만 왼쪽에 있어도 참이 되어 흩어진 좌석을 모으지 않는다(반박 U3 D1).
- * ★역할 없는 셸을 허용하는 이유: master 옆에서 ⌘D 를 한 탭(대표 칸에 셸이 섞임)을 '앵커 아님' 으로
- *   보면 새 좌석이 루트에 붙어 대표가 1/n 씩 끝없이 준다(반박 U3 D2).
- */
-function anchoredCore(t: LNode, roleOf: RoleOf): t is LSplit {
-  if (!headSide(t, roleOf)) return false;
-  if (!headColumnLike(t.a, roleOf) || panesOf(t.b).some((p) => isHeadRole(effRole(p, roleOf)))) return false;
-  return sidePlaced(t.b, roleOf);
-}
-
 /** 대표 컬럼: 첫 master 가 위(3/4), 추가 master 가 아래를 균등히 — master 가 하나면 그 칸 혼자다. masters 는 1개 이상. */
 function headColumn(masters: LNode[]): LNode {
   const top = masters[0];
@@ -436,18 +398,85 @@ function headColumn(masters: LNode[]): LNode {
   return { type: "split", dir: "col", ratio: HEAD_COL_MASTER, a: top, b: evenComb(rest, "col") };
 }
 
+// ---------- 0157-PANES: the grid ----------
+
+/** Never more panes than this stand side by side (the owner, 2026-12-24). */
+export const ACROSS_MAX = 3;
+/** The columns each of k panes side by side must hold: three only with 80 each, two with 60 each. */
+const colsFor = (k: number): number => (k > 2 ? 80 : 60);
+/** A pane's own pixels beside its text: 2 px of padding on both sides, its share of the dividers, and less than one pixel of rounding. */
+const PANE_PX = 6;
+/** How many panes stand side by side now. The screen tells it (setAcross); every arrangement below reads it. */
+const across = { n: ACROSS_MAX };
+
+/** How many terminals of colsFor columns fit side by side in `width` pixels with letters of `cell` pixels: 1 to ACROSS_MAX. 0 = no width yet. */
+export function acrossFor(width: number, cell: number): number {
+  if (!(width > 0) || !(cell > 0)) return 0;
+  let k = ACROSS_MAX;
+  while (k > 1 && width / k - PANE_PX < colsFor(k) * cell) k--;
+  return k;
+}
+/** True when the number is a new one. A number out of range (0 = no width yet) changes nothing. */
+export function setAcross(n: number): boolean {
+  if (!Number.isInteger(n) || n < 1 || n > ACROSS_MAX || n === across.n) return false;
+  across.n = n;
+  return true;
+}
+
+/** Waiting places borrow half of the cell before them, so the living seats stand right when a place is folded. Only waiting places: a cell each. */
+function cellsOf(ps: readonly LPane[]): LNode[] {
+  const first = ps.findIndex((p) => p.sid > 0);
+  if (first < 0) return [...ps];
+  const out: LNode[] = [];
+  for (const p of ps.slice(first)) {
+    if (p.sid > 0) out.push(p);
+    else out.push({ type: "split", dir: "col", ratio: 0.5, a: out.pop() as LNode, b: p });
+  }
+  for (const p of ps.slice(0, first).reverse()) out[0] = { type: "split", dir: "col", ratio: 0.5, a: p, b: out[0] };
+  return out;
+}
 /**
- * row 척추의 비율을 **보이는 컬럼 수** 기준 균등으로 다시 맞춘다(컬럼 하위 트리는 보존).
- * 맨 끝이 아닌 컬럼이 빠지거나 유령 sid 가 섞인 틱에 입양되면 한쪽으로 쏠리던 폭(반박 U3 D7)을 편다.
+ * The one arrangement: the masters in the left column, everybody else in rows of equal height beside it, left to right (a row that is not full spreads).
+ * Order: workers and shells as they stand, then gemini, codex, the other reviewers, the CSO. One across: one column. ps: 1 or more.
  */
-function rebalanceRow(t: LNode): LNode {
-  if (t.type !== "split" || t.dir !== "row") return t;
-  const a = rebalanceRow(t.a);
-  const b = rebalanceRow(t.b);
-  const ca = colsVis(a);
-  const cb = colsVis(b);
-  if (ca > 0 && cb > 0) return { ...t, ratio: ca / (ca + cb), a, b };
-  return a === t.a && b === t.b ? t : { ...t, a, b };
+function arrange(ps: readonly LPane[], roleOf: RoleOf): LNode {
+  const masters = ps.filter((p) => isMasterRole(effRole(p, roleOf)));
+  const head = [...masters.filter((p) => p.sid > 0), ...masters.filter((p) => p.sid < 0)]; // a living master on top
+  const rank = (p: LPane): number => (isSideRole(effRole(p, roleOf)) ? 1 + sideRank(effRole(p, roleOf)) : 0);
+  const rest = ps.filter((p) => !masters.includes(p)).sort((a, b) => rank(a) - rank(b));
+  if (!rest.length) return headColumn(head);
+  const cells = cellsOf(rest);
+  if (across.n < 2) return evenComb([...head, ...cells], "col");
+  const wide = head.length ? across.n - 1 : across.n;
+  const rows: LNode[] = [];
+  for (let i = 0; i < cells.length; i += wide) rows.push(evenComb(cells.slice(i, i + wide), "row"));
+  const grid = evenComb(rows, "col");
+  return head.length ? { type: "split", dir: "row", ratio: 1 / across.n, a: headColumn(head), b: grid } : grid;
+}
+function sameShape(a: LNode, b: LNode): boolean {
+  if (a.type === "pane" || b.type === "pane") return a.type === b.type && (a as LPane).sid === (b as LPane).sid;
+  return a.dir === b.dir && Math.abs((a.ratio ?? 0.5) - (b.ratio ?? 0.5)) < 1e-9 && sameShape(a.a, b.a) && sameShape(a.b, b.b);
+}
+/** The share of the width that the narrowest pane has. */
+function thinnest(t: LNode, w = 1): number {
+  if (t.type === "pane") return w;
+  const q = t.dir === "row" ? (t.ratio ?? 0.5) : null;
+  return Math.min(thinnest(t.a, q === null ? w : w * q), thinnest(t.b, q === null ? w : w * (1 - q)));
+}
+/** The pane with the largest area among `among`; a place that is folded counts as nothing, its neighbour has the room. */
+function largest(t: LNode, among: ReadonlySet<number>): LPane | null {
+  let best: LPane | null = null, size = -1;
+  const walk = (n: LNode, area: number): void => {
+    if (n.type === "pane") {
+      if (among.has(n.sid) && area > size) [best, size] = [n, area];
+      return;
+    }
+    const [a, b, q] = [hasLive(n.a), hasLive(n.b), n.ratio ?? 0.5];
+    walk(n.a, a === b ? area * q : a ? area : 0);
+    walk(n.b, a === b ? area * (1 - q) : b ? area : 0);
+  };
+  walk(t, 1);
+  return best;
 }
 
 // ---------- U3 배치 ----------
@@ -459,12 +488,12 @@ export function legacyAppend(tree: LNode | null, sid: number, role?: unknown): L
   return tree ? { type: "split", dir: "row", a: tree, b: p } : p;
 }
 
-/** 보수적 삽입 — 대표 컬럼이 제자리면 폭을 건드리지 않는다. */
-function insertSeat(tree: LNode | null, sid: number, roleOf: RoleOf): LNode {
-  const role = roleOf(sid);
-  const p = mkPane(sid, role);
-  if (!tree) return p;
-  if (isMasterRole(role)) {
+/**
+ * A tab the owner arranged himself (수동 탭): nobody gets narrower. A new seat takes the lower half of the largest pane that is no master; a master
+ * that comes back goes on top of what is left of the master's column, else it gets a new left column.
+ */
+function insertPane(tree: LNode, p: LPane, roleOf: RoleOf): LNode {
+  if (isMasterRole(effRole(p, roleOf))) {
     // 대표 컬럼(master 구멍·추가 master·셸)이 이미 왼쪽에 있으면 그 **위**로 — master 재기동이 제자리로 돌아온다.
     if (tree.type === "split" && tree.dir === "row" && headColumnLike(tree.a, roleOf)) {
       return { ...tree, a: { type: "split", dir: "col", ratio: HEAD_COL_MASTER, a: p, b: tree.a } };
@@ -472,71 +501,35 @@ function insertSeat(tree: LNode | null, sid: number, roleOf: RoleOf): LNode {
     if (headColumnLike(tree, roleOf)) return { type: "split", dir: "col", ratio: HEAD_COL_MASTER, a: p, b: tree };
     return { type: "split", dir: "row", ratio: MASTER_FRAC, a: p, b: tree };
   }
-  // ★S1 수정1: 리뷰어·CSO 는 오른쪽 끝의 리뷰어 열로(등급 자리에), 그 밖의 좌석은 그 열 **앞**의 새 컬럼으로.
-  //   대표 폭은 어느 쪽이든 건드리지 않는다(수동 탭 포함 — 새 좌석은 항상 root.b 로만 간다).
-  if (headSide(tree, roleOf)) {
-    return { ...tree, b: isSideRole(role) ? addToSide(tree.b, p, roleOf) : addColumn(tree.b, p, roleOf) };
-  }
-  if (allHead(tree, roleOf) && hasMasterIn(tree, roleOf)) return { type: "split", dir: "row", ratio: MASTER_FRAC, a: tree, b: p };
-  // 대표가 없는 탭은 **종전 규칙 그대로**(반박 U3 D12 — 오너 지시 범위는 대표 자리 · 놀람 최소화).
-  if (!hasMasterIn(tree, roleOf)) return { type: "split", dir: "row", a: tree, b: p };
-  // master 가 왼쪽이 아닌 곳에 있다(사용자가 옮긴 수동 탭) — 절반이 아니라 균등 몫으로.
-  return appendColumn(tree, p);
+  const spot = largest(tree, new Set(panesOf(tree).filter((x) => !isMasterRole(effRole(x, roleOf))).map((x) => x.sid)));
+  if (!spot) return { type: "split", dir: across.n > 1 ? "row" : "col", ratio: across.n > 1 ? 1 / across.n : 0.5, a: tree, b: p };
+  return replacePane(tree, spot.sid, { type: "split", dir: "col", ratio: 0.5, a: spot, b: p });
 }
 
 function anchorHeadCore(t: LNode, roleOf: RoleOf): LNode {
   const ps = panesOf(t);
-  const masters = ps.filter((p) => isMasterRole(effRole(p, roleOf)));
-  if (!masters.length) return t; // 대표 없는 탭 — 1/3 규칙 미적용
   if (ps.every((p) => isHeadRole(effRole(p, roleOf)))) return t; // master 만 있는 탭 — 전체 폭
-  const sides = ps.filter((p) => isSideRole(effRole(p, roleOf)));
-  const strip = (n: LNode | null): LNode | null => {
-    let o = n;
-    for (const p of sides) o = o ? removeSid(o, p.sid) : null;
-    return o;
-  };
-  // ① 대표 칸: 왼쪽에 이미 서 있으면(리뷰어·CSO 를 뺀 나머지가 master 와 셸뿐) 그 모양을 지킨다 — 구버전
-  //    저장본의 master 아래 CSO 는 여기서 빠진다. 흩어져 있으면 master 만 빼서 왼쪽 1/3 컬럼으로 세운다.
-  let head: LNode;
-  let rest: LNode | null;
-  const kept = headSide(t, roleOf) ? strip(t.a) : null;
-  if (headSide(t, roleOf) && kept && headColumnLike(kept, roleOf) && !panesOf(t.b).some((p) => isHeadRole(effRole(p, roleOf)))) {
-    head = kept;
-    rest = t.b;
-  } else {
-    const ordered = [...masters.filter((p) => p.sid > 0), ...masters.filter((p) => p.sid < 0)]; // 산 master 가 위
-    rest = t;
-    for (const p of ordered) rest = rest ? removeSid(rest, p.sid) : null;
-    head = headColumn(ordered);
-  }
-  // ② 리뷰어 열: 전부 오른쪽 끝 열에 서 있으면 순서·높이만 다시 맞추고, 아니면 모아서 오른쪽 끝에 세운다.
-  if (sides.length) {
-    const inRest = rest ? panesOf(rest).filter((p) => isSideRole(effRole(p, roleOf))).length : 0;
-    if (rest && inRest === sides.length && sidePlaced(rest, roleOf)) {
-      rest = mapLastCol(rest, (col) => sideColumn(panesOf(col), roleOf));
-    } else {
-      const others = strip(rest);
-      const col = sideColumn(sides, roleOf);
-      rest = others ? appendSideColumn(others, col) : col;
-    }
-  }
-  if (!rest) return head;
-  // 산 칸이 하나도 없는 오른쪽(데몬 재기동 직후 — 전부 복원을 기다리는 자리)은 컬럼 수 기준으로 편다.
-  return { type: "split", dir: "row", ratio: MASTER_FRAC, a: head, b: colsVis(rest) > 0 ? rebalanceRow(rest) : evenRow(rest) };
+  // The owner's own shells (no master): how he split them stays as long as every one is wide enough.
+  if (!hasMasterIn(t, roleOf) && thinnest(t) >= 1 / across.n - 1e-6) return t;
+  const out = arrange(ps, roleOf);
+  return sameShape(t, out) ? t : out;
 }
 
 /**
  * 모든 자동 경로(3초 입양·기동 병합·+New·전출 런처 셸)의 단일 진입점.
- * manual=true(사용자가 분할선·pane 을 끈 탭)는 **재배치·비율 리셋 금지**만 뜻한다 — 그래도 새 좌석은
- * 대표 컬럼 밖(root.b)으로 가서 대표 폭이 줄지 않는다.
+ * manual=true(사용자가 분할선·pane 을 끈 탭)는 **재배치·비율 리셋 금지**다 — 새 좌석은 대표가 아닌 가장 큰 칸의
+ * 아래 절반으로 가서 아무의 폭도 줄지 않는다(insertPane).
  */
 export function placeSeat(tree: LNode | null, sid: number, roleOf: RoleOf, manual: boolean): LNode {
   if (!Number.isSafeInteger(sid) || sid <= 0 || (tree !== null && !isValidTree(tree))) {
     return legacyAppend(tree, sid, safeRole(roleOf, sid));
   }
   if (tree && panesOf(tree).some((p) => p.sid === sid)) return tree; // 멱등 — 중복 sid 는 DOM 한 칸을 비운다(④)
-  const t1 = insertSeat(tree, sid, roleOf);
-  return manual ? t1 : anchorHeadCore(t1, roleOf);
+  return joinCore(tree, mkPane(sid, roleOf(sid)), roleOf, manual);
+}
+function joinCore(tree: LNode | null, p: LPane, roleOf: RoleOf, manual: boolean): LNode {
+  if (!tree) return p;
+  return manual ? insertPane(tree, p, roleOf) : arrange([...panesOf(tree), p], roleOf);
 }
 
 function sameMembers(before: LNode | null, after: unknown, added?: number): boolean {
@@ -573,7 +566,7 @@ export function placeSeatSafe(tree: LNode | null, sid: number, roleOf: RoleOf, m
   return legacyAppend(tree, sid, safeRole(roleOf, sid));
 }
 
-/** 대표 칸을 왼쪽 1/3 로 세운다(수동 탭에는 부르지 않는다). 대표가 없거나 대표만 있으면 그대로. 전역. */
+/** 탭을 표준 격자(arrange)로 세운다(수동 탭에는 부르지 않는다). 이미 그 모양이면 받은 객체 그대로. 전역. */
 export function anchorHead(tree: LNode | null, roleOf: RoleOf): LNode | null {
   if (!tree || !isValidTree(tree)) return tree;
   return anchorHeadCore(tree, roleOf);
@@ -655,35 +648,22 @@ export function csoMovePending(tree: LNode | null, roleOf: RoleOf): boolean {
     return true;
   }
 }
-/** 대표 칸이 제자리인가(테스트·배선 판독용). 전역. */
+/** master 가 있는 탭이 표준 격자로 서 있는가(테스트·배선 판독용). 전역. */
 export function isAnchored(tree: unknown, roleOf: RoleOf): boolean {
   if (!isValidTree(tree)) return false;
   try {
-    return anchoredCore(tree, roleOf);
+    return hasMasterIn(tree, roleOf) && sameShape(tree, arrange(panesOf(tree), roleOf));
   } catch {
     return false;
   }
 }
 
-/**
- * `정렬`: 대표 컬럼(master 혼자) 1/3 · 가운데 worker·미분류 균등 · 오른쪽 끝 **리뷰어 열**(리뷰어들 위 —
- * agy·codex·그 밖 — / CSO 맨 아래, 같은 높이). ★S1 수정1: CSO 는 대표 칸이 아니라 리뷰어 열에 선다.
- * master 가 없으면 모든 컬럼 균등(리뷰어 열은 그대로 한 열). sids 가 비면 null.
- */
+/** `정렬`: 산 좌석을 표준 격자(arrange)로 새로 짠다. sids 가 비면 null. */
 export function roleLayout(sids: readonly number[], roleOf: RoleOf): LNode | null {
   const uniq = sids.filter((s, i) => Number.isSafeInteger(s) && s > 0 && sids.indexOf(s) === i);
   if (!uniq.length) return null;
   const r = (s: number) => safeRole(roleOf, s);
-  const pane = (s: number): LPane => mkPane(s, r(s));
-  const masters = uniq.filter((s) => isMasterRole(r(s)));
-  const sides = uniq.filter((s) => isSideRole(r(s)));
-  const placed = new Set<number>([...masters, ...sides]);
-  const head = masters.length ? headColumn(masters.map(pane)) : null;
-  const rest: LNode[] = uniq.filter((s) => !placed.has(s)).map(pane);
-  if (sides.length) rest.push(sideColumn(sides.map(pane), (s) => r(s)));
-  if (!head) return evenComb(rest, "row");
-  if (!rest.length) return head;
-  return { type: "split", dir: "row", ratio: MASTER_FRAC, a: head, b: evenComb(rest, "row") };
+  return arrange(uniq.map((s) => mkPane(s, r(s))), r);
 }
 
 // ---------- 수동 탭 추정(구버전 저장본 1회 이관) ----------
@@ -856,7 +836,7 @@ export interface AdoptPlan {
 
 /**
  * 좌석 하나의 입양 계획: ① 같은 역할 구멍(대상 탭 먼저, 이어 탭 순서·DFS 순)에 **결속**(칸·비율 그대로 ·
- * 비수동 탭이면 결속 뒤 대표 1/3 재정렬) → ② 없으면 대상 탭에 placeSeatSafe. 입양 가능 탭이 없으면 null.
+ * 비수동 탭이면 결속 뒤 격자 재정렬) → ② 없으면 대상 탭에 placeSeatSafe. 입양 가능 탭이 없으면 null.
  * 순수 — wss 를 바꾸지 않는다(호출측이 결과 트리를 대입). 어떤 실패도 **종전 오른쪽 부착**으로 떨어진다.
  */
 export function adoptSeat(
@@ -939,6 +919,66 @@ export function tidyHoles(trees: readonly (LNode | null)[], roleOf: RoleOf): (LN
     for (const s of drop) out = out ? removeSid(out, s) : null;
     return out;
   });
+}
+
+// ---------- 0.15.6 저장본의 좌석 탭 되돌리기 (0157-PANES) ----------
+
+/** 저장본의 탭. seat = 0.15.6(P17)이 Codex 좌석마다 만들던 목록 항목 — 이 판은 만들지 않는다. */
+export interface SavedWs extends WsView {
+  name: string;
+  nameByUser?: boolean;
+  seat?: boolean;
+}
+
+/**
+ * 0.15.6 저장본의 좌석 탭을 목록에서 빼고 그 칸을 **같은 소켓의 보통 탭**(master 가 있는 탭 먼저)에 넣는다.
+ * 이미 그 소켓의 탭에 있는 sid 는 두 번 넣지 않고, 번호가 겹치는 구멍은 새 번호를 받는다. 그 소켓에 보통 탭이 하나도
+ * 없으면 첫 좌석 탭이 보통 탭이 된다(좌석을 잃지 않는다 — 이름은 주인이 지은 것이 아니면 untitled 로 두어 부서 이름 복원이 채운다).
+ * 고르고 있던 좌석 탭은 그 칸이 간 탭이 이어받는다. 좌석 탭이 없으면 받은 목록 그대로. 순수.
+ */
+export function mergeSeatTabs<W extends SavedWs>(list: W[], active: number, untitled: string): { list: W[]; active: number } {
+  if (!list.some((w) => w.seat === true)) return { list, active };
+  const noRole: RoleOf = () => undefined; // 데몬에 아직 묻지 않았다 — 칸의 기억으로만 본다
+  const out: W[] = [];
+  const to = new Map<W, W>(); // 옛 탭 → 그 칸이 있는 탭
+  const plain = (w: W): W => {
+    const c = { ...w };
+    delete c.seat;
+    return c;
+  };
+  for (const w of list) {
+    if (w.seat === true) {
+      const owned = [...list.filter((o) => o.seat !== true), ...out].some((o) => !o.pending && !o.deleting && sameSock(o.socket, w.socket));
+      if (owned || !walkSids(w.tree, [], 0).length) continue;
+    }
+    const c = plain(w);
+    if (w.seat === true && !w.nameByUser) c.name = untitled;
+    out.push(c);
+    to.set(w, c);
+  }
+  for (const w of list) {
+    if (to.has(w)) continue;
+    const home = out[pickAdoptIndex(out, w.socket, noRole)];
+    if (!home) continue; // 빈 좌석 탭이고 그 소켓의 탭도 없다
+    to.set(w, home);
+    const panes = w.tree && isValidTree(w.tree) ? panesOf(w.tree) : liveSidsOf(w.tree).map((sid) => mkPane(sid));
+    for (const p of panes) {
+      const here = out.filter((o) => p.sid < 0 || sameSock(o.socket, home.socket)).some((o) => walkSids(o.tree, [], 0).indexOf(p.sid) >= 0);
+      if (here && p.sid > 0) continue;
+      const seat = mkPane(here ? nextHoleSid(out.map((o) => o.tree)) : p.sid, p.role);
+      home.tree = joinPane(home.tree, seat, noRole, !!home.layoutManual);
+    }
+  }
+  const cur = list[active] && to.get(list[active]);
+  return { list: out, active: cur ? out.indexOf(cur) : Math.max(0, Math.min(active, out.length - 1)) };
+}
+/** 칸 하나를 배치 규칙대로 넣는다. 손상 트리·불변식 위반이면 종전 오른쪽 부착 — 칸을 잃지 않는다. */
+function joinPane(tree: LNode | null, p: LPane, roleOf: RoleOf, manual: boolean): LNode {
+  if (tree === null || isValidTree(tree)) {
+    const out = joinCore(tree, p, roleOf, manual);
+    if (sameMembers(tree, out, p.sid)) return out;
+  }
+  return tree ? { type: "split", dir: "row", a: tree, b: p } : p;
 }
 
 // ---------- 데몬 세대 · 보류 기한 ----------

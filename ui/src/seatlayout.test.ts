@@ -1,9 +1,9 @@
 // U3(대표 자리 1/3 유지) — 좌석 배치 순수부 seatlayout.ts 의 동작 핀.
 // (U2 역할 결속은 seatbind.test.ts · main.ts 배선은 wswiring.test.ts)
 //
-// ★무엇을 고정하나: 좌석이 몇 개가 어떤 순서로 와도 대표(master) 컬럼은 pane 영역의 1/3 이고, 대표 칸은
-//   master(위)/cso(아래) 모양이며, 나머지는 2/3 를 균등히 나눈다. 사용자가 끈 탭(수동)은 재배치하지 않되
-//   새 좌석 때문에 대표가 줄지는 않는다. 어떤 입력에도 던지지 않고 sid 를 잃거나 겹치게 하지 않는다.
+// ★무엇을 고정하나: 좌석이 몇 개가 어떤 순서로 와도 대표(master)는 왼쪽 컬럼을 혼자 쓰고(옆으로 셋이면 1/3), 나머지는
+//   오른쪽을 같은 높이의 줄로 채운다(0157-PANES · 격자의 규칙과 칸 폭은 panegrid.test.ts). 사용자가 끈 탭(수동)은
+//   재배치하지 않고, 새 좌석 때문에 아무도 좁아지지 않는다. 어떤 입력에도 던지지 않고 sid 를 잃거나 겹치게 하지 않는다.
 // 반박 보고서(phase1/U3-master-width-third.refute.md)의 반례 R1~R9 · D1~D12 를 여기서 검체로 박제한다.
 import { describe, it, expect } from "bun:test";
 import {
@@ -102,24 +102,31 @@ function rect(t: LNode, sid: number, hs: (s: number) => boolean = () => false, r
 }
 const near = (a: number, b: number) => Math.abs(a - b) < 1e-9;
 /**
- * 새 표준 모양인가: master 는 왼쪽 1/3 을 위아래 전부 **혼자** 쓰고, side(위→아래 순서 · 맨 아래가 CSO)는 **오른쪽 끝
- * 한 열**을 같은 높이로 나누며, mids(가운데 좌석)는 각자 한 컬럼 전체 높이이고, 오른쪽 2/3 의 컬럼 폭은 전부 같다.
+ * 표준 격자인가(0157-PANES · 옆으로 셋): master 는 왼쪽 1/3 을 위아래 전부 **혼자** 쓰고, 나머지는 오른쪽 2/3 를 한 줄에 둘씩 같은 높이의
+ * 줄로 채운다(덜 찬 마지막 줄은 2/3 를 다 쓴다). 순서 = mids(가운데 좌석 · 저희끼리의 순서는 묻지 않는다) 다음에 side(리뷰어 … CSO).
  * 맞으면 "" · 어긋나면 어긋난 첫 칸과 그 사각형.
  */
 function stdShape(t: LNode, master: number, side: number[], mids: number[], hs: (s: number) => boolean = () => false): string {
+  const same = (a: Rect | null, b: Rect) => !!a && near(a.x, b.x) && near(a.y, b.y) && near(a.w, b.w) && near(a.h, b.h);
   const m = rect(t, master, hs);
-  if (!m || !near(m.x, 0) || !near(m.y, 0) || !near(m.w, MASTER_FRAC) || !near(m.h, 1)) return "master " + JSON.stringify(m);
-  const cols = mids.length + (side.length ? 1 : 0);
-  const cw = cols ? (1 - MASTER_FRAC) / cols : 0;
+  if (!same(m, { x: 0, y: 0, w: MASTER_FRAC, h: 1 })) return "master " + JSON.stringify(m);
+  const n = mids.length + side.length;
+  const rows = Math.ceil(n / 2);
+  const cell = (i: number): Rect => {
+    const r = Math.floor(i / 2);
+    const w = (1 - MASTER_FRAC) / (r === rows - 1 && n % 2 ? 1 : 2);
+    return { x: MASTER_FRAC + (i % 2) * w, y: r / rows, w, h: 1 / rows };
+  };
+  const free = mids.map((_, i) => cell(i));
   for (const s of mids) {
     const r = rect(t, s, hs);
-    if (!r || !near(r.w, cw) || !near(r.h, 1) || !near(r.y, 0)) return "mid " + s + " " + JSON.stringify(r);
+    const at = free.findIndex((c) => same(r, c));
+    if (at < 0) return "mid " + s + " " + JSON.stringify(r);
+    free.splice(at, 1);
   }
   for (let i = 0; i < side.length; i++) {
     const r = rect(t, side[i], hs);
-    if (!r || !near(r.x, 1 - cw) || !near(r.w, cw) || !near(r.h, 1 / side.length) || !near(r.y, i / side.length)) {
-      return "side " + side[i] + " " + JSON.stringify(r);
-    }
+    if (!same(r, cell(mids.length + i))) return "side " + side[i] + " " + JSON.stringify(r);
   }
   return "";
 }
@@ -173,9 +180,9 @@ describe("역할 술어 — 대표 칸 소속은 하나의 술어다(반박 D5·
 });
 
 // ────────────────────────────────────────────────────────────────────────────
-describe("정렬(roleLayout) — 대표 컬럼 1/3 · 나머지 2/3 균등", () => {
+describe("정렬(roleLayout) — 대표 컬럼 1/3 · 나머지는 한 줄에 둘씩 같은 높이", () => {
   for (let w = 0; w <= 8; w++) {
-    it(`worker ${w}명 + 리뷰어 2 + CSO → master 혼자 1/3 · 나머지 컬럼 (2/3)/${w + 1} · 오른쪽 끝 열 = agy·codex·CSO 1/3 씩`, () => {
+    it(`worker ${w}명 + 리뷰어 2 + CSO → master 혼자 1/3 · 나머지 ${w + 3}석 = ${Math.ceil((w + 3) / 2)}줄 · 끝이 agy·codex·CSO`, () => {
       const role = new Map<number, string | null>([[1, "master"], [2, "cso"], [90, "reviewer-gemini"], [91, "reviewer-codex"]]);
       const mids: number[] = [];
       for (let k = 0; k < w; k++) {
@@ -192,9 +199,11 @@ describe("정렬(roleLayout) — 대표 컬럼 1/3 · 나머지 2/3 균등", () 
     const t = roleLayout([1, 2], mapRole(r)) as LNode;
     expect(stdShape(t, 1, [2], [])).toBe("");
   });
-  it("역할이 하나도 없으면 종전과 같다(모든 컬럼 균등)", () => {
+  it("역할이 하나도 없으면 탭 전체가 한 줄에 셋까지인 격자다(4석 = 셋 + 하나)", () => {
     const t = roleLayout([1, 2, 3, 4], () => null) as LNode;
-    for (const s of [1, 2, 3, 4]) close(W(t, s), 1 / 4);
+    for (const s of [1, 2, 3]) close(W(t, s), 1 / 3);
+    close(W(t, 4), 1);
+    for (const s of [1, 2, 3, 4]) close(H(t, s), 1 / 2);
   });
   it("cso-fresh-* 는 대표 칸이 아니라 가운데 — master 높이는 전체", () => {
     const r = new Map<number, string | null>([[1, "master"], [2, "cso-fresh-1790000000"], [3, "worker"]]);
@@ -241,7 +250,7 @@ describe("자동 배치 — 표준 6석의 도착 순서 720가지 전수(비수
     }
     expect(checked).toBeGreaterThan(2000); // 오라클이 실제로 돌았다
   });
-  it(`${all.length}가지 최종 모양(★S1 수정1): master 혼자 왼쪽 1/3 · worker 2컬럼 · 오른쪽 끝 열 = agy·codex·CSO 1/3 씩`, () => {
+  it(`${all.length}가지 최종 모양: master 혼자 왼쪽 1/3 · 줄마다 둘씩 worker·worker-2 / agy·codex / CSO`, () => {
     let bad = "";
     for (const order of all) {
       const { t } = build(order.map((r, i) => [i + 1, r] as [number, string]));
@@ -294,27 +303,24 @@ describe("수동 탭(layoutManual) — 재배치하지 않되 대표는 줄지 �
       t = placeSeat(t, s, mapRole(role), true);
       close(W(t, 1), before);
     }
-    // 비수동이어도 셸은 대표 칸에 남고(역할 없는 셸 허용) 대표 컬럼은 1/3
     let u = rep(build([[1, "master"], [2, "cso"], [3, "worker"]]).t);
     for (const s of [4, 5]) u = placeSeat(u, s, mapRole(role), false);
     expect(isAnchored(u, mapRole(role))).toBe(true);
-    close((W(u, 1) as number) + (W(u, 50) as number), MASTER_FRAC);
+    close(W(u, 1), MASTER_FRAC); // 자동 탭: 셸도 제 칸을 받는다 — 대표 컬럼은 master 혼자
+    close(W(u, 50), MASTER_FRAC);
   });
-  it("사용자가 master 를 오른쪽으로 옮긴 수동 탭 — 첫 좌석만 균등 몫(×3/4)으로 줄고 그 뒤로는 불변(절반 연쇄 없음)", () => {
-    // 루트 a 쪽에 master 가 없으면(사용자가 옮김) 첫 좌석은 루트에 균등 몫으로 붙는다. 그 순간부터 master 는
-    // 루트 a 쪽에 있으므로 이후 좌석은 root.b 로만 간다 — 설계서 §3 "새 좌석은 항상 root.b로(대표 폭 불변)".
+  it("사용자가 master 를 오른쪽으로 옮긴 수동 탭 — 새 좌석이 몇이 와도 master 도 다른 칸도 좁아지지 않는다", () => {
     const role = new Map<number, string | null>([[1, "master"], [2, "worker"], [3, "worker-2"]]);
     let t: LNode = { type: "split", dir: "row", ratio: 0.5, a: { type: "pane", sid: 2 }, b: { type: "split", dir: "row", ratio: 0.5, a: { type: "pane", sid: 3 }, b: { type: "pane", sid: 1 } } };
-    const start = W(t, 1) as number;
-    role.set(4, "worker-4");
-    t = placeSeat(t, 4, mapRole(role), true);
-    close(W(t, 1), (start * 3) / 4); // 보이는 컬럼 3 → 새 컬럼 1/4
-    for (const s of [5, 6, 7]) {
+    for (const s of [4, 5, 6, 7]) {
       role.set(s, "worker-" + s);
       t = placeSeat(t, s, mapRole(role), true);
-      close(W(t, 1), (start * 3) / 4);
+      close(W(t, 1), 0.25);
+      close(H(t, 1), 1);
+      close(W(t, 2), 0.5);
+      close(W(t, 3), 0.25);
+      expect(W(t, s) as number).toBeGreaterThanOrEqual(0.25);
     }
-    close(W(t, 2), 0.5 * 0.75); // 사용자가 둔 다른 컬럼 비율도 그대로
   });
 });
 
@@ -343,20 +349,18 @@ describe("재기동 — master·cso 가 새 sid 로 돌아온다(반박 D1·D2)"
     [2, 3, 4].forEach((s, i) => close(W(t, s), before[i] * (1 - MASTER_FRAC)));
     expect(t.type === "split" && inSub(t.a, 9) && inSub(t.b, 2)).toBe(true);
   });
-  it("cso 재기동 → 리뷰어 열로(비수동·수동 모두 · ★S1 수정1: master 아래가 아니다)", () => {
+  it("cso 재기동 — 비수동: 다시 표준 격자의 맨 끝 · 수동: master 와 다른 칸의 폭은 그대로", () => {
     for (const manual of [false, true]) {
       const { t: t0, role } = build([[1, "master"], [2, "cso"], [3, "worker"], [5, "reviewer-codex"]], manual);
       let t = rm(t0, 2) as LNode;
+      const before = [1, 3, 5].map((s) => W(t, s) as number);
       role.delete(2);
       role.set(8, "cso");
       t = placeSeat(t, 8, mapRole(role), manual);
       expect(t.type === "split" && inSub(t.b, 8) && t.a.type === "pane" && t.a.sid === 1).toBe(true);
       close(H(t, 1), 1);
-      const codex = rect(t, 5) as Rect;
-      const cso = rect(t, 8) as Rect;
-      expect(near(cso.x, codex.x) && near(cso.w, codex.w) && cso.y > codex.y).toBe(true); // 같은 열 · codex 아래
-      close(cso.h, 1 / 2);
-      close(codex.h, 1 / 2);
+      if (manual) [1, 3, 5].forEach((s, i) => close(W(t, s), before[i]));
+      else expect(stdShape(t, 1, [5, 8], [3])).toBe("");
     }
   });
   it("종료된 옛 master(역할 맵에서 null)는 대표로 세지 않는다 — 대표 칸에 master 가 둘이 되지 않는다(반박 D4)", () => {
@@ -391,25 +395,22 @@ describe("일회용·캐시 공백·대표 없는 탭", () => {
           b: { type: "split", dir: "col", ratio: 0.5, a: { type: "pane", sid: 19 }, b: { type: "pane", sid: 15 } } } },
     };
     const t = placeSeat(live, 30, mapRole(role), false);
-    close(W(t, 18), MASTER_FRAC);
-    for (const s of [14, 16, 19, 30]) close(W(t, s), 2 / 3 / 4);
+    expect(stdShape(t, 18, [19, 15, 17], [14, 16, 30])).toBe("");
     const back = anchorHead(rm(t, 30), mapRole(role)) as LNode;
-    close(W(back, 18), MASTER_FRAC);
+    expect(stdShape(back, 18, [19, 15, 17], [14, 16])).toBe("");
   });
   it("+New 직후 역할 캐시가 비어도 칸의 기억(role)으로 대표를 알아본다(반박 D10 개선)", () => {
     const { t } = build([[1, "master"], [2, "cso"], [3, "worker"], [4, "worker-2"]]);
     const t2 = placeSeat(t, 20, (s) => (s === 20 ? null : undefined), false); // 기존 칸은 '모름'
     expect(stdShape(t2, 1, [2], [3, 4, 20])).toBe(""); // 기억한 역할로 master·CSO 를 알아본다 — 새 셸은 CSO 열 앞 컬럼
   });
-  it("대표가 없는 탭은 종전 규칙 그대로 — +New 5회가 옛 오른쪽 부착과 **동일 트리**(반박 D12)", () => {
+  it("대표가 없는 탭 — +New 5회: 절반씩 줄어드는 사슬이 아니라 한 줄에 셋까지(종전: 첫 칸이 1/16)", () => {
     let t: LNode | null = null;
-    let legacy: LNode | null = null;
-    for (const s of [1, 2, 3, 4, 5]) {
-      t = placeSeat(t, s, () => null, false);
-      legacy = legacyAppend(legacy, s);
-    }
-    expect(t).toEqual(legacy as LNode);
-    close(W(t as LNode, 1), 1 / 16);
+    for (const s of [1, 2, 3, 4, 5]) t = placeSeat(t, s, () => null, false);
+    expect(sids(t)).toEqual([1, 2, 3, 4, 5]);
+    for (const s of [1, 2, 3]) close(W(t as LNode, s), 1 / 3);
+    for (const s of [4, 5]) close(W(t as LNode, s), 1 / 2);
+    for (const s of [1, 2, 3, 4, 5]) close(H(t as LNode, s), 1 / 2);
   });
   it("master+cso 뿐인 탭 → master 왼쪽 1/3(전체 높이) | CSO 오른쪽 열(★S1 수정1: master 아래가 아니다)", () => {
     for (const order of [["master", "cso"], ["cso", "master"]]) {
@@ -434,11 +435,10 @@ describe("구버전 저장본 — 기동 즉시 1/3(S5) · 수동 추정 시드(
         b: { type: "split", dir: "col", ratio: 0.5, a: { type: "pane", sid: 19 }, b: { type: "pane", sid: 15 } } } },
   };
   const ROLE = new Map<number, string | null>([[18, "master"], [17, "cso"], [14, "worker"], [16, "worker-2"], [19, "reviewer-gemini"], [15, "reviewer-codex"]]);
-  it("★오너 CEO 탭(0.25·0.75·1/3·0.5·0.5)은 전부 자동값 → 수동 아님 → 기동 즉시 master 1/3 · 오른쪽 3컬럼 각 2/9", () => {
+  it("★오너 CEO 탭(0.25·0.75·1/3·0.5·0.5)은 전부 자동값 → 수동 아님 → 기동 즉시 표준 격자", () => {
     expect(looksManual(CEO)).toBe(false);
     const t = anchorHeadSafe(CEO, mapRole(ROLE)) as LNode;
-    close(W(t, 18), MASTER_FRAC);
-    for (const s of [14, 16, 19]) close(W(t, s), 2 / 9);
+    expect(stdShape(t, 18, [19, 15, 17], [14, 16])).toBe("");
     expect(sids(t).sort()).toEqual(sids(CEO).sort());
   });
   it("종전 반감 사슬(1/8) → anchorHead → 1/3 · cso 는 대표 칸 · sid 보존", () => {
@@ -460,7 +460,7 @@ describe("구버전 저장본 — 기동 즉시 1/3(S5) · 수동 추정 시드(
 });
 
 // ────────────────────────────────────────────────────────────────────────────
-describe("유령 sid 가 섞인 틱 — 정리 뒤에도 오른쪽 균등(반박 D7·r9)", () => {
+describe("유령 sid 가 섞인 틱 — 정리 뒤에도 표준 격자(반박 D7·r9)", () => {
   it("데몬 재기동: 옛 1..5 가 남은 채 새 11..15 입양 → 옛 것 제거 → 재정렬하면 master 1/3 · 나머지 균등", () => {
     const role = new Map<number, string | null>([[11, "master"], [12, "cso"], [13, "worker"], [14, "worker-2"], [15, "reviewer-codex"]]);
     const old = new Map<number, string | null>([[1, "master"], [2, "cso"], [3, "worker"], [4, "worker-2"], [5, "reviewer-codex"]]);
@@ -469,21 +469,21 @@ describe("유령 sid 가 섞인 틱 — 정리 뒤에도 오른쪽 균등(반박
     for (const s of [11, 12, 13, 14, 15]) t = placeSeat(t, s, mapRole(role), false); // 옛 sid 는 '모름' → 칸의 기억
     for (const s of [1, 2, 3, 4, 5]) t = rm(t as LNode, s);
     const u = anchorHeadSafe(t, mapRole(role)) as LNode;
-    expect(stdShape(u, 11, [15, 12], [13, 14])).toBe(""); // master 1/3 · 나머지 균등 · 오른쪽 끝 열 = codex 위 / CSO 아래
+    expect(stdShape(u, 11, [15, 12], [13, 14])).toBe(""); // master 1/3 · worker 둘 / codex · CSO
   });
 });
 
 // ────────────────────────────────────────────────────────────────────────────
 // ★S1 수정1(오너 2026-11-22 · 합의 나-15): 본부(CEO) 탭을 포함한 모든 탭에서 CSO 는 master 아래를 떠나 리뷰어 열의
-//   맨 아래에 선다. 리뷰어들과 CSO 는 그 열을 똑같이 나누고(리뷰어 2 → 1/3 씩 · 1 → 1/2 씩 · 3 → 1/4 씩) master 는
+//   맨 아래에 섰다. 0157-PANES(오너 2026-12-24) 뒤로 리뷰어 열은 없다 — 좌석마다 제 칸이고 CSO 는 맨 끝 칸이다. master 는
 //   제 열을 혼자 쓴다. 자동 배치 · 정렬 버튼 · 앱 기동이 전부 이 모양을 만들고, 옛 모양으로 저장된 탭은 업데이트 뒤
 //   첫 기동에 사용자가 할 일 없이 옮겨진다.
-describe("★S1 수정1 — CSO 는 리뷰어 열 맨 아래 · 리뷰어와 CSO 는 같은 높이 · master 는 제 열을 혼자", () => {
+describe("★S1 수정1 · 0157-PANES — CSO 는 master 아래가 아니라 맨 끝 칸 · 모두 같은 높이의 줄 · master 는 제 열을 혼자", () => {
   const CASES: { name: string; reviewers: string[] }[] = [
-    { name: "리뷰어 2명 → 1/3 씩", reviewers: ["reviewer-gemini", "reviewer-codex"] },
-    { name: "리뷰어 1명 → 1/2 씩", reviewers: ["reviewer-codex"] },
-    { name: "리뷰어 3명 → 1/4 씩", reviewers: ["reviewer-gemini", "reviewer-codex", "reviewer-grok"] },
-    { name: "리뷰어 0명 → CSO 혼자 한 열", reviewers: [] },
+    { name: "리뷰어 2명", reviewers: ["reviewer-gemini", "reviewer-codex"] },
+    { name: "리뷰어 1명", reviewers: ["reviewer-codex"] },
+    { name: "리뷰어 3명", reviewers: ["reviewer-gemini", "reviewer-codex", "reviewer-grok"] },
+    { name: "리뷰어 0명", reviewers: [] },
   ];
   for (const c of CASES) {
     // sid: master 1 · cso 2 · worker 3 · worker-2 4 · 리뷰어 11..
@@ -540,65 +540,55 @@ describe("★S1 수정1 — CSO 는 리뷰어 열 맨 아래 · 리뷰어와 CSO
     expect(stdShape(t, 18, [19, 15, 17], [14, 16])).toBe("");
     expect(looksManual(t)).toBe(false); // 새 모양의 비율도 전부 자동값 — 다음 기동이 수동 탭으로 오인하지 않는다
   });
-  it("살아 있는 칸끼리 같은 높이 — 끝난 리뷰어의 자리(구멍)가 접혀도 남은 리뷰어와 CSO 는 1/2 씩, 구멍이 보이는 동안은 이웃 몫을 빌린다", () => {
+  it("끝난 리뷰어의 자리(구멍)가 접히면 산 칸만의 격자 · 구멍이 보이는 동안은 앞 칸의 절반을 빌린다 · 돌아온 codex 는 제자리에 선다", () => {
     const seats: [number, string][] = [[1, "master"], [2, "cso"], [3, "worker"], [11, "reviewer-gemini"], [12, "reviewer-codex"]];
     const role = new Map<number, string | null>(seats);
     const held = holdPane(build(seats).t, 12, -7) as LNode; // codex 가 끝났다 — 자리는 기억으로 남는다
     role.delete(12);
     const t = anchorHeadSafe(held, mapRole(role)) as LNode;
-    expect(stdShape(t, 1, [11, 2], [3])).toBe(""); // 구멍이 접힌 화면: agy 1/2 · CSO 1/2
+    expect(stdShape(t, 1, [11, 2], [3])).toBe(""); // 구멍이 접힌 화면
     const shownHole = (s: number) => s === -7;
-    close(H(t, 11), 1 / 2);
-    close((rect(t, -7, shownHole) as Rect).h + (rect(t, 2, shownHole) as Rect).h, 1 / 2); // 보류 스피너는 CSO 몫을 나눠 쓴다
-    // 돌아온 codex 는 그 자리(agy 아래 · CSO 위)에 다시 선다
+    const [g, h, c] = [11, -7, 2].map((x) => rect(t, x, shownHole) as Rect);
+    expect(near(h.x, g.x) && near(h.w, g.w) && near(h.h, g.h) && near(g.h + h.h, 1 / 2)).toBe(true); // agy 의 칸을 반씩
+    close(c.h, 1 / 2);
     const back = anchorHeadSafe(SL.fillHole(t, -7, 13, "reviewer-codex"), mapRole(new Map<number, string | null>([...role, [13, "reviewer-codex"]]))) as LNode;
     expect(stdShape(back, 1, [11, 13, 2], [3])).toBe("");
   });
-  it("그 밖의 리뷰어(reviewer-claude-2 등)·같은 역할 둘도 리뷰어 열에 서고 CSO 가 맨 아래다 · 일회용 리뷰어는 제 컬럼", () => {
+  it("그 밖의 리뷰어(reviewer-claude-2 등)·같은 역할 둘는 agy·codex 다음에 서고 CSO 가 맨 끝이다 · 일회용 리뷰어는 worker 쪽", () => {
     const seats: [number, string][] = [[1, "master"], [2, "cso"], [3, "worker"], [11, "reviewer-claude-2"], [12, "reviewer-gemini"], [13, "reviewer-gemini"], [14, "reviewer-codex"]];
     expect(stdShape(build(seats).t, 1, [12, 13, 14, 11, 2], [3])).toBe("");
     const fresh: [number, string][] = [[1, "master"], [2, "cso"], [3, "worker"], [12, "reviewer-gemini"], [20, "reviewer-codex-fresh-1790000000"]];
     expect(stdShape(build(fresh).t, 1, [12, 2], [3, 20])).toBe("");
   });
-  it("master 가 없는 탭은 손대지 않는다(자동 배치 · 기동) — 정렬 버튼만 리뷰어 열을 세운다", () => {
+  it("master 가 없는 탭 — 좌석은 같은 격자에 순서대로 서고, 그 모양이면 기동도 그대로 둔다", () => {
     const seats: [number, string][] = [[2, "cso"], [3, "worker"], [11, "reviewer-gemini"]];
     const role = new Map<number, string | null>(seats);
-    let legacy: LNode | null = null;
-    for (const [s] of seats) legacy = legacyAppend(legacy, s);
     const got = build(seats).t;
-    expect(JSON.parse(JSON.stringify(got, (k, v) => (k === "role" ? undefined : v)))).toEqual(legacy as LNode);
+    expect(sids(got)).toEqual([3, 11, 2]);
+    for (const s of [2, 3, 11]) close(W(got, s), 1 / 3);
     expect(anchorHeadSafe(got, mapRole(role))).toBe(got);
-    const t = roleLayout([2, 3, 11], mapRole(role)) as LNode;
-    close(W(t, 3), 1 / 2);
-    close((rect(t, 11) as Rect).h, 1 / 2);
-    close((rect(t, 2) as Rect).y, 1 / 2);
+    expect(roleLayout([2, 3, 11], mapRole(role))).toEqual(got);
   });
-  it("수동 탭 — 새 좌석: 리뷰어·CSO 는 오른쪽 끝 열에 끼고(CSO 가 맨 아래 · 기존 칸의 상대 비율 유지) 그 밖의 좌석은 그 열 앞 컬럼 · 대표 폭 불변", () => {
+  it("수동 탭 — 새 좌석(CSO · 리뷰어 · worker)은 가장 큰 칸의 아래 절반 · 다른 칸은 자리도 크기도 그대로 · 대표 폭 불변", () => {
     const role = new Map<number, string | null>([[1, "master"], [3, "worker"], [11, "reviewer-gemini"], [12, "reviewer-codex"]]);
-    // 사용자가 끈 탭: 대표 0.4 · worker 0.55 · 리뷰어 열 안 agy:codex = 3:7
+    // 사용자가 끈 탭: 대표 0.4 · worker 0.55 · 오른쪽 열 안 agy:codex = 3:7
     let t: LNode = {
       type: "split", dir: "row", ratio: 0.4, a: P(1, "master"),
       b: { type: "split", dir: "row", ratio: 0.55, a: P(3, "worker"), b: { type: "split", dir: "col", ratio: 0.3, a: P(11, "reviewer-gemini"), b: P(12, "reviewer-codex") } },
     };
-    role.set(2, "cso");
-    t = placeSeat(t, 2, mapRole(role), true);
+    const spots: [number, string, number][] = [[2, "cso", 3], [13, "reviewer-grok", 12], [4, "worker-2", 3]]; // 새 좌석 · 역할 · 그 자리를 내주는 가장 큰 칸
+    for (const [sid, r, from] of spots) {
+      const before = sids(t).map((s) => [s, rect(t, s) as Rect] as const);
+      role.set(sid, r);
+      t = placeSeat(t, sid, mapRole(role), true);
+      for (const [s, b] of before) {
+        const now = rect(t, s) as Rect;
+        expect([s, near(now.x, b.x), near(now.y, b.y), near(now.w, b.w), near(now.h, s === from ? b.h / 2 : b.h)]).toEqual([s, true, true, true, true]);
+      }
+      const [n, f] = [rect(t, sid) as Rect, rect(t, from) as Rect];
+      expect(near(n.x, f.x) && near(n.w, f.w) && near(n.h, f.h) && near(n.y, f.y + f.h)).toBe(true);
+    }
     close(W(t, 1), 0.4);
-    close(W(t, 3), 0.6 * 0.55);
-    const [g, c, s] = [11, 12, 2].map((x) => rect(t, x) as Rect);
-    expect(near(g.x, c.x) && near(c.x, s.x) && near(s.w, 0.6 * 0.45)).toBe(true);
-    close(g.h, (0.3 * 2) / 3);
-    close(c.h, (0.7 * 2) / 3);
-    close(s.h, 1 / 3);
-    close(s.y, 2 / 3); // CSO 가 맨 아래
-    role.set(13, "reviewer-grok");
-    t = placeSeat(t, 13, mapRole(role), true);
-    expect((rect(t, 13) as Rect).y < (rect(t, 2) as Rect).y && (rect(t, 13) as Rect).y > (rect(t, 12) as Rect).y).toBe(true); // 늦게 온 리뷰어도 CSO 위
-    close(W(t, 1), 0.4);
-    role.set(4, "worker-2");
-    t = placeSeat(t, 4, mapRole(role), true);
-    close(W(t, 1), 0.4);
-    expect((rect(t, 4) as Rect).x < (rect(t, 2) as Rect).x && (rect(t, 4) as Rect).x > (rect(t, 3) as Rect).x).toBe(true); // 리뷰어 열 앞
-    close((rect(t, 2) as Rect).x + (rect(t, 2) as Rect).w, 1); // 리뷰어 열은 계속 오른쪽 끝
   });
   it("수동 탭 1회 이관(moveCsoToSide) — CSO 만 리뷰어 열 맨 아래로 · 대표·가운데 폭은 사용자가 끈 그대로 · 리뷰어 열은 같은 높이(★S1 M3) · 두 번째는 아무것도 안 한다", () => {
     const role = mapRole(new Map<number, string | null>([[1, "master"], [2, "cso"], [3, "worker"], [11, "reviewer-gemini"], [12, "reviewer-codex"]]));
@@ -740,15 +730,14 @@ describe("★S1 M3 — 수동 탭 1회 이관: 리뷰어 열의 산 칸은 같�
     close((rect(t, -5, hole) as Rect).h + (rect(t, 2, hole) as Rect).h, 1 / 2); // 구멍은 CSO 몫을 나눠 쓴다
     expect((rect(t, -5, hole) as Rect).y < (rect(t, 2, hole) as Rect).y).toBe(true); // 자리(순서)는 그대로 — agy · codex 자리 · CSO
     expect(sids(t).sort((a, b) => a - b)).toEqual([-5, 1, 2, 3, 4]);
-    // `정렬`·자동 배치가 쓰는 정의처(sideColumn)가 같은 칸들로 세운 열과 높이가 같다 — 규칙은 하나다
-    const std = anchorHeadSafe(t0, role) as LNode;
-    for (const s of [4, -5, 2]) close((rect(t, s, hole) as Rect).h, (rect(std, s, hole) as Rect).h);
   });
 
-  it("R4 · 대조 — 나중에 오는 좌석(수동 탭의 placeSeat → addToSide)은 주인의 비율을 그대로 둔다: 같은 0.8 : 0.2 열에 CSO 가 오면 0.5333 / 0.1333 / 0.3333", () => {
+  it("R4 · 대조 — 나중에 오는 좌석(수동 탭의 placeSeat)은 주인의 비율을 그대로 둔다: 0.8 : 0.2 열은 그대로이고 CSO 는 가장 큰 칸(worker)의 아래 절반", () => {
     const noCso = row(0.41, P(1, "master"), row(0.5, P(3, "worker"), col(0.8, P(4, "reviewer-gemini"), P(5, "reviewer-codex"))));
     const t = placeSeat(noCso, 2, role, true);
-    expect(heights(t)).toEqual([[4, 0.5333], [5, 0.1333], [2, 0.3333]]);
+    expect(heights(t)).toEqual([[4, 0.8], [5, 0.2]]);
+    close(H(t, 2), 1 / 2);
+    close(W(t, 2), W(noCso, 3) as number);
     close(W(t, 1), 0.41);
   });
 
@@ -920,38 +909,30 @@ describe("리뷰1 F8 — 생존 뮤테이션 보강", () => {
     expect(out.dir).toBe("row");
   });
 
-  it("colsVis 는 구멍만 있는 컬럼을 보이는 컬럼으로 세지 않는다(rebalanceRow 가 폭을 뭉개지 않는다 · P15)", () => {
+  it("접힌 구멍은 칸으로 세지 않는다 — 산 worker 하나는 오른쪽을 다 쓰고, 구멍은 그 칸의 절반을 빌릴 뿐이다(P15)", () => {
     const roleOf = mapRole(new Map<number, string | null>([[1, "master"], [5, "worker"]]));
     const t: LNode = {
       type: "split", dir: "row", ratio: 0.5,
-      a: { type: "pane", sid: 1, role: "master" }, // 대표 컬럼 — anchoredCore 가 참이 되게 한다
-      b: {
-        type: "split", dir: "row", ratio: 0.9, // 의도적으로 균등이 아닌 값 — 재분배되면 값이 바뀐다
-        a: { type: "pane", sid: 5, role: "worker" }, // 산 칸 — 보이는 컬럼 1
-        b: { type: "pane", sid: -7, role: "worker-2" }, // 구멍뿐인 컬럼 — 보이는 컬럼 0 이어야 한다
-      },
+      a: { type: "pane", sid: 1, role: "master" },
+      b: { type: "split", dir: "row", ratio: 0.9, a: { type: "pane", sid: 5, role: "worker" }, b: { type: "pane", sid: -7, role: "worker-2" } },
     };
-    const out = anchorHeadSafe(t, roleOf) as any;
-    // 구멍뿐인 컬럼을 1로 세면(P15) ca=cb=1 → 균등(0.5)으로 재분배돼 0.9 가 사라진다.
-    expect(out.b.ratio).toBe(0.9);
+    const out = anchorHeadSafe(t, roleOf) as LNode;
+    expect(stdShape(out, 1, [], [5])).toBe("");
+    close(W(out, 5), 2 / 3);
+    expect(rect(out, -7, () => true)).toEqual({ x: MASTER_FRAC, y: 1 / 2, w: 1 - MASTER_FRAC, h: 1 / 2 });
   });
 
-  it("appendColumn: 오른쪽이 구멍뿐이면(n=0) 절반을 주지 않는다 — 기억한 비율을 짓누르지 않는다(리뷰1 F4)", () => {
+  it("수동 탭의 칸이 전부 구멍이면 빈 셸은 그중 하나의 아래 절반만 쓴다 — 기억한 폭을 짓누르지 않는다(리뷰1 F4)", () => {
     // probe M(review1-probe-out.txt) 축소판 — 수동 탭이 경로 B(복원 중 앱 시작)로 재기동한 모양.
     const tree: LNode = {
       type: "split", dir: "row", ratio: 0.25,
       a: { type: "pane", sid: -1, role: "master" },
-      b: {
-        type: "split", dir: "row", ratio: 0.5,
-        a: { type: "pane", sid: -2, role: "worker" },
-        b: { type: "pane", sid: -3, role: "worker-2" },
-      },
+      b: { type: "split", dir: "row", ratio: 0.5, a: { type: "pane", sid: -2, role: "worker" }, b: { type: "pane", sid: -3, role: "worker-2" } },
     };
-    const roleOf = mapRole(new Map<number, string | null>([[99, null]]));
-    const out = placeSeat(tree, 99, roleOf, true) as any; // manual=true — 충전 셸이 한 칸 곁에 붙는다
-    // 고쳐지기 전(0.5)엔 방금 붙는 빈 셸이 보류 구멍들의 자리를 절반이나 가져간다(probe M: worker
-    // 0.25→0.125). 구멍 쪽(기존)이 0.85, 셸이 0.15 — 결속되면 제 비율로 돌아온다.
-    expect(out.b.ratio).toBeCloseTo(0.85, 9);
+    const all = () => true;
+    const out = placeSeat(tree, 99, mapRole(new Map<number, string | null>([[99, null]])), true);
+    for (const s of [-1, -2, -3]) close((rect(out, s, all) as Rect).w, (rect(tree, s, all) as Rect).w); // 고쳐지기 전엔 worker 0.25 → 0.125
+    close((rect(out, 99, all) as Rect).h, 1 / 2);
   });
 
   it("손상 트리 → legacyAppend 폴백은 조용히 지나가지 않는다 — 진단 카운터가 오른다(리뷰1 F6)", () => {

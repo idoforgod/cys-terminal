@@ -1,7 +1,8 @@
-// P17 seat tab (0156-P17-SEAT-TAB-CODE, STAGE 1: tests first).
+// Codex seats, tabs and late answers (0.15.6 P17, turned round by 0157-PANES part 2).
 //
-// Owner's two sentences, and nothing else: a Codex seat (daemon label agent === "codex") is not in the shared split;
-// it has a seat tab that is the whole terminal area.
+// 0.15.6 gave every Codex seat a tab of its own (a "seat tab"). The owner, 2026-12-24: wrong - a Codex seat is apart from gemini and the CSO, but
+// inside the workspace of its own department. The seat tab is gone; the picture is tested in panegrid.test.ts. What stays here: the tick puts a
+// Codex seat into its department's tab, and the general guards P17 brought with it (a late shell never lands on, re-mounts or focuses the wrong tab).
 //
 // Method (same seam as closecallbacks.test.ts / csosidewiring.test.ts): the REAL function text of main.ts is cut out by
 // name, transpiled and run against a small fake world. No second copy of any algorithm lives here. Names that are absent
@@ -50,12 +51,8 @@ function declaration(name: string): string {
   return SRC.slice(m.index, end + 1);
 }
 
-/** The unit's own helper functions. At the base commit none exists, so every harness is unchanged there; once a helper exists
- *  in main.ts it is cut out with the rest (a helper is real code under test, never a stub). Added in the second tests-only commit. */
-const SEAT_HELPERS = ["seatTabsOf", "isCodexRow", "placeCodexSeat", "extractCodexToSeatTabs", "pruneEmptySeatTabs", "dropOrphanSeatTabs",
-  "shellHome", "takeSeatTabs", "dropSeatTabs",
-  // Owner repair for both close paths and the visible-only render of New/Split.
-  "defaultOwnerLost", "restoreDefaultOwner", "showNewShell"];
+/** Helpers of main.ts that the cut-out functions call: real code, never a stub. */
+const SEAT_HELPERS = ["showNewShell"];
 function hasFn(name: string): boolean {
   return new RegExp(`^(?:async )?function ${name}\\(`, "m").test(SRC);
 }
@@ -85,8 +82,11 @@ function build(defs: Record<string, unknown>, fns0: string[], decls: string[] = 
 const pane = (sid: number, role?: string): Any => (role ? { type: "pane", sid, role } : { type: "pane", sid });
 const split = (a: Any, b: Any, dir: "row" | "col" = "row"): Any => ({ type: "split", dir, a, b });
 const dept = (id: number, socket: string | undefined, tree: Any, extra: Any = {}): Any => ({ id, name: `dept-${id}`, socket, tree, ...extra });
-const seat = (id: number, socket: string | undefined, sid: number, extra: Any = {}): Any =>
-  ({ id, name: "reviewer-codex", socket, seat: true, tree: pane(sid, "reviewer-codex"), ...extra });
+/** a tab that holds one Codex seat */
+const codexTab = (id: number, socket: string | undefined, sid: number, extra: Any = {}): Any =>
+  ({ id, name: "Codex", socket, tree: pane(sid, "reviewer-codex"), ...extra });
+/** the columns of the tab, left to right: a sid = one pane with the full height, a list = what stands beside it in rows */
+const columns = (t: Any): Any[] => (t.type === "split" && t.dir === "row" ? [...columns(t.a), ...columns(t.b)] : [t.type === "pane" ? t.sid : sidsOf(t)]);
 const sidsOf = (t: Any, out: number[] = []): number[] => {
   if (!t) return out;
   if (t.type === "pane") { if (t.sid > 0) out.push(t.sid); } else { sidsOf(t.a, out); sidsOf(t.b, out); }
@@ -294,78 +294,9 @@ function actionHarness(workspaces: Any[], activeWs: number, focusedSid: number |
   };
 }
 
-// ================================================================ F1 — D major 1: group deletion must not reach a seat's department
-describe("F1 group deletion with a seat tab (D major 1)", () => {
-  test("F1a [R] a seat tab whose ordinary owner is OUTSIDE the group: zero tombstone/stop/close RPCs for the seat's department, the seat survives", async () => {
-    const owner = dept(1, X, split(pane(11, "master"), pane(12, "worker")));
-    // the reader's scenario: the seat tab is (wrongly) a member of group 7 — a stale groupId, as D's reviewer injected it
-    const seatTab = seat(2, X, 13, { groupId: 7 });
-    const other = dept(3, Y, pane(31, "master"), { groupId: 7 });
-    const h = chipHarness([owner, seatTab, other], 0, [{ id: 7, name: "G" }]);
-    h.api.armGroup(7);
-    await h.api.confirmDeleteGroup({ id: 7, name: "G" });
-    h.noSetupFaults();
-    expect(h.count("dept_tombstone_by_socket", (a) => a.socket === X)).toBe(0);
-    expect(h.count("stop_dept_daemon_by_socket", (a) => a.socket === X)).toBe(0);
-    expect(h.count("close_surface", (a) => a.socket === X)).toBe(0);
-    expect(h.ws().includes(seatTab)).toBe(true);
-    expect(sidsOf(seatTab.tree)).toEqual([13]);
-    expect(h.runtimes.has(key(13, X))).toBe(true);
-    expect(h.ws().includes(owner)).toBe(true);
-    // the group's genuine ordinary member is still deleted (the wall is not a switch-off)
-    expect(h.count("dept_tombstone_by_socket", (a) => a.socket === Y)).toBe(1);
-  });
-
-  test("F1b [R] deleting a department by its group takes its seat tab down with it and still stops the daemon (stillUsed counts ordinary tabs only)", async () => {
-    const owner = dept(1, X, split(pane(11, "master"), pane(12, "worker")), { groupId: 7 });
-    const seatTab = seat(2, X, 13);
-    const keep = dept(3, Y, pane(31, "master"));
-    const h = chipHarness([owner, seatTab, keep], 0, [{ id: 7, name: "G" }]);
-    h.api.armGroup(7);
-    await h.api.confirmDeleteGroup({ id: 7, name: "G" });
-    h.noSetupFaults();
-    expect(h.count("dept_tombstone_by_socket", (a) => a.socket === X)).toBe(1);
-    expect(h.count("stop_dept_daemon_by_socket", (a) => a.socket === X)).toBe(1);
-    expect(h.count("close_surface", (a) => a.socket === X && a.surfaceId === 13)).toBe(1);
-    expect(h.ws().some((w) => w.socket === X)).toBe(false);
-    expect(h.runtimes.has(key(13, X))).toBe(false); // no terminal is left behind without a tab
-    expect(h.ws().includes(keep)).toBe(true);
-    expect(h.count("stop_dept_daemon_by_socket", (a) => a.socket === Y)).toBe(0);
-  });
-
-  test("F1b2 [R] closing the department chip takes its seat tab with it and still stops the daemon", async () => {
-    const owner = dept(1, X, split(pane(11, "master"), pane(12, "worker")));
-    const seatTab = seat(2, X, 13);
-    const keep = dept(3, Y, pane(31, "master"));
-    const h = chipHarness([owner, seatTab, keep], 0);
-    const { close } = h.chip(owner);
-    expect(close).not.toBeUndefined();
-    await close!.fire("click");
-    h.noSetupFaults();
-    expect(h.count("dept_tombstone_by_socket", (a) => a.socket === X)).toBe(1);
-    expect(h.count("stop_dept_daemon_by_socket", (a) => a.socket === X)).toBe(1);
-    expect(h.count("close_surface", (a) => a.socket === X && a.surfaceId === 13)).toBe(1);
-    expect(h.ws().some((w) => w.socket === X)).toBe(false);
-  });
-
-  test("F1c1 [R] a seat chip has no close control (its click handler is the department tombstone + stop + close chain)", () => {
-    const h = chipHarness([dept(1, X, pane(11, "master")), seat(2, X, 13)], 0);
-    const { close } = h.chip(h.ws()[1]);
-    h.noSetupFaults();
-    expect(close).toBeUndefined();
-  });
-
-  test("F1c2 [R] a seat chip's right-click menu offers rename only: no purge of the department", async () => {
-    const h = chipHarness([dept(1, X, pane(11, "master")), seat(2, X, 13)], 0);
-    const { tab } = h.chip(h.ws()[1]);
-    await tab.fire("contextmenu", { preventDefault() {}, clientX: 1, clientY: 2 });
-    h.noSetupFaults();
-    expect(h.menus.length).toBe(1);
-    expect(h.menus[0].map((i) => i.label)).toEqual(["이름 변경"]);
-  });
-
+describe("F1 the department chip", () => {
   test("F1c3 [G] an ordinary department chip keeps its close control and its purge entry", async () => {
-    const h = chipHarness([dept(1, X, pane(11, "master")), seat(2, X, 13)], 0);
+    const h = chipHarness([dept(1, X, pane(11, "master")), codexTab(2, X, 13)], 0);
     const { tab, close } = h.chip(h.ws()[0]);
     await tab.fire("contextmenu", { preventDefault() {}, clientX: 1, clientY: 2 });
     h.noSetupFaults();
@@ -399,7 +330,7 @@ describe("F2 no End-seat control (D major 2, closed by absence)", () => {
     expect(callers(/\bclosePane\(/g).filter((n) => n !== "closePane")).toEqual(
       ["actionClose", "awaitHandoffAck", "buildTab", "confirmDeleteGroup", "makePane", "transferCrossDept"]);
   });
-  test("F2d [G tripwire] the department-ending commands (tombstone, daemon stop, purge) are invoked only from the base's department-root functions: a seat tab adds no root", () => {
+  test("F2d [G tripwire] the department-ending commands (tombstone, daemon stop, purge) are invoked only from the base's department-root functions", () => {
     expect(callers(/invoke\(\s*["']dept_tombstone_by_socket["']/g)).toEqual(["buildTab", "confirmDeleteGroup"]);
     expect(callers(/invoke\(\s*["']stop_dept_daemon_by_socket["']/g)).toEqual(["addDeptWorkspace", "buildTab", "confirmDeleteGroup", "start"]);
     expect(callers(/invoke\(\s*["']purge_dept_daemon_by_socket["']/g)).toEqual(["purgeDept"]);
@@ -413,46 +344,13 @@ describe("F2 no End-seat control (D major 2, closed by absence)", () => {
   });
 });
 
-// ================================================================ F3 — DM major 1: the emptied selected seat tab and what is mounted
-describe("F3 an emptied selected seat tab leaves, and the mounted host follows (DM major 1)", () => {
+describe("F3 no tab leaves the list by itself", () => {
   const D = () => dept(1, X, split(pane(11, "master"), pane(12, "worker")));
-  const holeSeat = () => ({ id: 2, name: "reviewer-codex", socket: X, seat: true, tree: pane(-1, "reviewer-codex") });
+  const holeTab = () => ({ id: 2, name: "Codex", socket: X, tree: pane(-1, "reviewer-codex") });
   const rows = (): Record<string, Row[]> => ({ [X]: [row(11, "master", "claude"), row(12, "worker", "claude")] });
 
-  const expiry = async () => {
-    const d = D(), sTab = holeSeat();
-    const h = tickHarness([d, sTab], 1, rows());
-    h.api.holeUntil.set(key(-1, X), Date.now() - 1000); // the hole's deadline is over
-    await h.api.refreshPaneTitles(); // the real tick: list, hole hygiene, render
-    h.noSetupFaults();
-    return { d, sTab, h };
-  };
-  test("F3a1 [R] the hole of the SELECTED seat tab expires in the tick: the emptied seat tab is gone from the list", async () => {
-    const { sTab, h } = await expiry();
-    expect(h.ws().includes(sTab)).toBe(false);
-  });
-  test("F3a2 [R] ... and the active tab is the department tab", async () => {
-    const { d, h } = await expiry();
-    expect(h.active()).toBe(d);
-  });
-  test("F3a3 [R] ... and the mounted terminal host is that tab's (selection and mount agree after the event)", async () => {
-    const { d, h } = await expiry();
-    expect(h.mountedKind()).toBe("tree");
-    expect(h.mounted()).toBe(d.id);
-  });
-
-  test("F3b [R] the selected seat tab's only pane exits (deliberate close, no hole kept): same end state, through removeDeadPane", () => {
-    const d = D(), s = seat(2, X, 13);
-    const h = tickHarness([d, s], 1, rows());
-    h.api.removeDeadPane(13, X, false);
-    h.noSetupFaults();
-    expect(h.ws().includes(s)).toBe(false);
-    expect(h.active()).toBe(d);
-    expect(h.mounted()).toBe(d.id);
-  });
-
-  test("F3c [G] a hole that has NOT expired keeps the seat tab selected and mounted", async () => {
-    const d = D(), s = holeSeat();
+  test("F3c [G] a tab with nothing but a waiting place stays selected and mounted while the wait lasts", async () => {
+    const d = D(), s = holeTab();
     const h = tickHarness([d, s], 1, rows());
     h.api.holeUntil.set(key(-1, X), Date.now() + 60_000);
     await h.api.refreshPaneTitles();
@@ -464,19 +362,8 @@ describe("F3 an emptied selected seat tab leaves, and the mounted host follows (
     expect(h.mounted()).toBe(s.id); // fix round (carry): the name says "mounted", so the mounted host is asserted
   });
 
-  test("F3d [G] a seat tab with a live pane is never removed by the tick or render", async () => {
-    const d = D(), s = seat(2, X, 13);
-    const h = tickHarness([d, s], 1, { [X]: [row(11, "master", "claude"), row(12, "worker", "claude"), row(13, "reviewer-codex", "codex")] });
-    await h.api.refreshPaneTitles();
-    h.api.render();
-    h.noSetupFaults();
-    expect(h.ws().includes(s)).toBe(true);
-    expect(h.active()).toBe(s);
-    expect(h.mounted()).toBe(s.id);
-  });
-
-  test("F3f [G] the tab-bar-only path (renderWsTabs) never removes a tab and never moves the selection (R1: removal happens before the render decision, not after it)", () => {
-    const d = D(), s = holeSeat();
+  test("F3f [G] the tab-bar-only path (renderWsTabs) never removes a tab and never moves the selection", () => {
+    const d = D(), s = holeTab();
     const bar = new FakeEl("div");
     const defs: Record<string, unknown> = {
       workspaces: [d, s], activeWs: 1, groups: [], wsAcctIdxForRender: null, wsAcctIndex: () => null,
@@ -490,8 +377,8 @@ describe("F3 an emptied selected seat tab leaves, and the mounted host follows (
     expect(target.activeWs).toBe(1);
   });
 
-  test("F3e [G] an ordinary tab that lost its only pane stays (only SEAT tabs remove themselves)", () => {
-    const d = D(), s = seat(2, X, 13), o = dept(3, undefined, pane(21));
+  test("F3e [G] a tab that lost its only pane stays", () => {
+    const d = D(), s = codexTab(2, X, 13), o = dept(3, undefined, pane(21));
     const h = tickHarness([d, s, o], 2, { [X]: rows()[X], "": [] });
     h.api.removeDeadPane(21, undefined, false);
     h.noSetupFaults();
@@ -499,151 +386,38 @@ describe("F3 an emptied selected seat tab leaves, and the mounted host follows (
   });
 });
 
-// ================================================================ F4 — DM major 2: the default daemon's last ordinary tab, beside a seat tab
-describe("F4 default daemon: last ordinary tab closed beside a live Codex seat tab (DM major 2)", () => {
-  const scenario = () => {
-    const ord = { id: 1, name: "hq", socket: undefined, tree: pane(21) };
-    const st = { id: 2, name: "reviewer-codex", socket: undefined, seat: true, tree: pane(22, "reviewer-codex") };
-    return { ord, st };
-  };
-  test("F4a [R] close the last ordinary tab beside the seat tab, save, reload: the seat tab keeps id, name, order and flag, and an ordinary tab exists", async () => {
-    const { ord, st } = scenario();
-    const h = chipHarness([ord, st], 0);
-    const { close } = h.chip(ord);
-    await close!.fire("click");
-    expect(h.count("dept_tombstone_by_socket")).toBe(0);
-    expect(h.count("stop_dept_daemon_by_socket")).toBe(0);
-    expect(h.count("close_surface", (a) => a.surfaceId === 22)).toBe(0);
-    expect(h.ws().includes(st)).toBe(true);
-    expect(h.ws().some((w) => !w.seat)).toBe(true); // the baseline adds a tab only when the whole list is empty
-    const liveOrder = h.ws().map((w) => w.id);
-    h.api.saveLayout();
-    const reloaded = h.api.normalizeWorkspaces(JSON.parse([...h.storage.values()][0]).workspaces) as Any[];
-    h.noSetupFaults();
-    expect(reloaded.map((w) => w.id)).toEqual(liveOrder);
-    const s2 = reloaded.find((w) => w.id === 2);
-    expect(s2.name).toBe("reviewer-codex");
-    expect(s2.seat).toBe(true);
-    expect(reloaded.some((w) => !w.seat)).toBe(true);
-  });
-
-  test("F4c [G] an orphan seat tab (no ordinary tab of its socket) is NOT demoted by the normalizer: it keeps id, name, seat flag", () => {
-    const { st } = scenario();
-    const h = chipHarness([st], 0);
-    const out = h.api.normalizeWorkspaces([st]) as Any[];
-    h.noSetupFaults();
-    expect(out.length).toBe(1);
-    expect(out[0].id).toBe(2);
-    expect(out[0].seat).toBe(true);
-    expect(out[0].name).toBe("reviewer-codex");
-  });
-
-  test("F4c2 [G] the same for a seat tab of a department socket whose department tab is gone: not demoted, flag and id kept", () => {
-    const st = { id: 5, name: "reviewer-codex", socket: X, seat: true, tree: pane(22, "reviewer-codex") };
-    const h = chipHarness([st], 0);
-    const out = h.api.normalizeWorkspaces([st]) as Any[];
-    h.noSetupFaults();
-    expect(out.length).toBe(1);
-    expect(out[0].seat).toBe(true);
-    expect(out[0].id).toBe(5);
-  });
-
-  test("F4d [R] the startup presence check counts ORDINARY tabs only: a seat tab alone does not satisfy the default daemon", () => {
-    const { st } = scenario();
-    const missing = missingKnownWorkspaces([st as Any], [], new Set(), () => null);
-    expect(missing).toEqual([{}]); // the head tab (socket undefined) is missing and must be created
-  });
-
-  test("F4e [R] the same for a department: a seat tab alone does not satisfy a registered department", () => {
-    const st = { id: 2, name: "reviewer-codex", socket: X, seat: true, tree: pane(22) };
-    const hq = { id: 1, name: "hq", socket: undefined, tree: null };
-    const missing = missingKnownWorkspaces([hq as Any, st as Any], [{ socket: X, label: "dept-x" }], new Set(), () => "dept-x");
-    expect(missing.map((m) => m.socket)).toEqual([X]);
-  });
-});
-
-// ================================================================ P — the unit itself (positive tests)
-describe("P the unit: a Codex seat is not in the split; it has its own seat tab", () => {
+describe("P a Codex seat stands in its department's tab, in a cell of its own", () => {
   const dTree = () => split(pane(11, "master"), split(pane(12, "worker"), pane(14, "reviewer-gemini")));
 
-  test("P1 [R] a new labelled Codex row lands in its own seat tab, the department split is not touched, the selection stays", async () => {
-    const d = dept(1, X, dTree());
-    const h = tickHarness([d], 0, { [X]: [row(11, "master", "claude"), row(12, "worker", "claude"), row(14, "reviewer-gemini", "gemini"), row(13, "reviewer-codex", "codex")] });
+  test("P1 [R] a new Codex row lands in the department's tab, in a cell of its own like every seat; the list of tabs and the selection stay", async () => {
+    const d = dept(1, X, split(pane(11, "master"), split(pane(12, "worker"), split(pane(14, "reviewer-gemini"), pane(15, "cso"), "col"))));
+    const h = tickHarness([d], 0, { [X]: [row(11, "master", "claude"), row(12, "worker", "claude"), row(14, "reviewer-gemini", "gemini"), row(15, "cso", "claude"), row(13, "reviewer-codex", "codex")] });
     await h.api.refreshPaneTitles();
     h.noSetupFaults();
-    expect(sidsOf(d.tree).sort((a, b) => a - b)).toEqual([11, 12, 14]); // the split holds exactly the seats it held
-    const st = h.ws().find((w) => w !== d);
-    expect(st).not.toBeUndefined();
-    expect(st.seat).toBe(true);
-    expect(st.socket).toBe(X);
-    expect(sidsOf(st.tree)).toEqual([13]);
-    expect(st.groupId).toBeUndefined();
+    expect(h.ws()).toEqual([d]);
+    expect(columns(d.tree)).toEqual([11, [12, 14, 13, 15]]);
+    expect(d.tree).toEqual(SL.roleLayout([11, 12, 13, 14, 15], (x) => ({ 11: "master", 12: "worker", 13: "reviewer-codex", 14: "reviewer-gemini", 15: "cso" })[x])); // the picture of 「정렬」
     expect(h.active()).toBe(d);
   });
 
-  test("P2 [R, carried from D r3 major 3; head may strike] a labelled Codex row WITHOUT a role also gets a seat tab (the rule is the label, not the role)", async () => {
+  test("P2 [R] two Codex seats that are no reviewers - a worker, and one WITHOUT a role (taken in because of its label): two more cells in the same tab", async () => {
     const d = dept(1, X, dTree());
-    const h = tickHarness([d], 0, { [X]: [row(11, "master", "claude"), row(12, "worker", "claude"), row(14, "reviewer-gemini", "gemini"), row(15, null, "codex")] });
+    const h = tickHarness([d], 0, { [X]: [row(11, "master", "claude"), row(12, "worker", "claude"), row(14, "reviewer-gemini", "gemini"), row(16, "worker-codex", "codex"), row(15, null, "codex")] });
     await h.api.refreshPaneTitles();
     h.noSetupFaults();
-    const st = h.ws().find((w) => w !== d);
-    expect(st).not.toBeUndefined();
-    expect(st.seat).toBe(true);
-    expect(sidsOf(st.tree)).toEqual([15]);
-    expect(sidsOf(d.tree).includes(15)).toBe(false);
+    expect(h.ws()).toEqual([d]);
+    expect(columns(d.tree)).toEqual([11, [12, 16, 15, 14]]);
   });
 
-  test("P3 [G] a row that is not exactly agent === codex stays where the base puts it (no seat tab)", async () => {
+  test("P3 [G] a worker with any other label, or none, stands in the same place; a row with neither role nor the label codex is not taken in", async () => {
     for (const agent of ["claude", "gemini", "Codex", "codex-cli", null]) {
       const d = dept(1, X, dTree());
-      const h = tickHarness([d], 0, { [X]: [row(11, "master", "claude"), row(12, "worker", "claude"), row(14, "reviewer-gemini", "gemini"), row(16, "worker", agent as string | null)] });
+      const h = tickHarness([d], 0, { [X]: [row(11, "master", "claude"), row(12, "worker", "claude"), row(14, "reviewer-gemini", "gemini"), row(16, "worker", agent as string | null), row(17, null, agent as string | null)] });
       await h.api.refreshPaneTitles();
       h.noSetupFaults();
       expect(h.ws().length).toBe(1);
-      expect(sidsOf(d.tree).includes(16)).toBe(true);
+      expect(columns(d.tree)).toEqual([11, [12, 16, 14]]);
     }
-  });
-
-  test("P4 [R] a second pane never enters a seat tab: a new worker goes to the department tab even when the seat tab comes first and the department has no master", async () => {
-    const s = seat(2, X, 13);
-    const d = dept(1, X, split(pane(12, "worker"), pane(14, "reviewer-gemini")));
-    const h = tickHarness([s, d], 0, { [X]: [row(13, "reviewer-codex", "codex"), row(12, "worker", "claude"), row(14, "reviewer-gemini", "gemini"), row(17, "worker", "claude")] });
-    await h.api.refreshPaneTitles();
-    h.noSetupFaults();
-    expect(sidsOf(s.tree)).toEqual([13]);
-    expect(sidsOf(d.tree).includes(17)).toBe(true);
-  });
-
-  test("P5 [R] save/load keeps a seat tab beside its department tab (one-per-socket applies to ordinary tabs only)", () => {
-    const d = dept(1, X, dTree());
-    const s = seat(2, X, 13);
-    const h = chipHarness([d, s], 0);
-    const out = h.api.normalizeWorkspaces([d, s]) as Any[];
-    h.noSetupFaults();
-    expect(out.map((w) => w.id)).toEqual([1, 2]);
-    expect(out[1].seat).toBe(true);
-  });
-
-  test("P6 [R] New with a seat tab selected puts the new shell in the department tab and selects it; the seat tab keeps exactly its one pane", async () => {
-    const d = dept(1, X, pane(11, "master"));
-    const s = seat(2, X, 13);
-    const h = actionHarness([d, s], 1, 13);
-    await h.api.actionNew();
-    h.noSetupFaults();
-    expect(h.calls.find((c) => c.command === "newSurface")!.args.socket).toBe(X);
-    expect(sidsOf(s.tree)).toEqual([13]);
-    expect(sidsOf(d.tree).includes(90)).toBe(true);
-    expect(h.ws()[h.target.activeWs as number]).toBe(d);
-  });
-
-  test("P7 [R] Split with a seat pane focused does the same: no second pane in the seat tab", async () => {
-    const d = dept(1, X, pane(11, "master"));
-    const s = seat(2, X, 13);
-    const h = actionHarness([d, s], 1, 13);
-    await h.api.actionSplit("row");
-    h.noSetupFaults();
-    expect(sidsOf(s.tree)).toEqual([13]);
-    expect(sidsOf(d.tree).includes(90)).toBe(true);
   });
 
   test("P8 [R] placement is bound to the INITIATING socket: a selection change during the await cannot move the new pane to another daemon's tab", async () => {
@@ -663,178 +437,8 @@ describe("P the unit: a Codex seat is not in the split; it has its own seat tab"
   });
 });
 
-// ================================================================ ADDENDUM 1 (second tests-only commit)
-// harness 4: the pure tree edits on the workspace list (startup move, orphan sweep). Every runtime function is a counted stub:
-// a call to one of them is a failure of the "no runtime function is called" rule, not a silent success.
-function listHarness(workspaces: Any[], activeWs: number, need: string[]) {
-  const calls: { command: string; args: Any }[] = [];
-  const rec = (command: string) => (...a: unknown[]) => { calls.push({ command, args: a }); };
-  const defs: Record<string, unknown> = {
-    ...SL, workspaces, activeWs, wsCounter: 100, focusedSid: null, holeUntil: new Map<string, number>(),
-    makePane: rec("makePane"), destroyPaneRuntime: rec("destroyPaneRuntime"), detachPane: rec("detachPane"), closePane: rec("closePane"),
-    invoke: rec("invoke"), setFocus: rec("setFocus"), render: rec("render"), saveLayout: rec("saveLayout"),
-  };
-  const { api, target, missing } = build(defs, ["collectSids", "replaceNode", ...need], ["paneKey", "current"]);
-  return { api, target, missing, calls, ws: () => target.workspaces as Any[], active: () => (target.workspaces as Any[])[target.activeWs as number] };
-}
-
-describe("S startup move of a Codex seat that already sits in a saved split (head ADDENDUM 1, answer 2)", () => {
-  const savedDept = () => dept(1, X, split(pane(11, "master"), split(pane(12, "worker"), pane(13, "reviewer-codex"))));
-  const liveRows = (agent13: string | null = "codex", extra: Partial<Row> = {}) =>
-    new Map<string | undefined, Row[]>([[X, [row(11, "master", "claude"), row(12, "worker", "claude"), row(13, "reviewer-codex", agent13, extra)]]]);
-
-  test("S1a [N] a saved split holding a live agent === 'codex' sid: after the start pass the sid is in a seat tab and the split keeps its other seats", () => {
-    const d = savedDept();
-    const h = listHarness([d], 0, ["extractCodexToSeatTabs"]);
-    const moved = h.api.extractCodexToSeatTabs(liveRows());
-    expect(h.missing).toEqual([]);
-    expect(moved).toBe(1);
-    expect(h.ws().length).toBe(2);
-    expect(h.ws()[0]).toBe(d);
-    const st = h.ws()[1];
-    expect(st.seat).toBe(true);
-    expect(st.socket).toBe(X);
-    expect(st.groupId).toBeUndefined();
-    expect(sidsOf(st.tree)).toEqual([13]);
-    expect(sidsOf(d.tree).sort((a, b) => a - b)).toEqual([11, 12]);
-  });
-
-  test("S1b [N] ... no runtime function is called (makePane / destroy / detach / close counted 0), no invoke is sent, the selection is unchanged", () => {
-    const d = savedDept(), other = dept(2, Y, pane(31, "master"));
-    const h = listHarness([d, other], 1, ["extractCodexToSeatTabs"]); // the owner had the OTHER department selected
-    h.api.extractCodexToSeatTabs(liveRows());
-    expect(h.missing).toEqual([]);
-    expect(h.calls).toEqual([]); // not one runtime function, not one invoke, not one render or focus change
-    expect(h.active()).toBe(other); // the new tab went in between; the selection followed the tab, not the index
-    expect(h.ws().map((w) => w.id)).toEqual([1, 100, 2]); // right after the department tab block
-  });
-
-  test("S2 [N] a second run changes nothing (the sid already sits in a seat tab)", () => {
-    const d = savedDept();
-    const h = listHarness([d], 0, ["extractCodexToSeatTabs"]);
-    h.api.extractCodexToSeatTabs(liveRows());
-    const after = JSON.stringify(h.ws());
-    const again = h.api.extractCodexToSeatTabs(liveRows());
-    expect(h.missing).toEqual([]);
-    expect(again).toBe(0);
-    expect(JSON.stringify(h.ws())).toBe(after);
-    expect(h.calls).toEqual([]);
-  });
-
-  test("S3a [N] a sid that is not exactly agent === 'codex' (claude, gemini, 'Codex', 'codex-cli', none) is not moved", () => {
-    for (const agent of ["claude", "gemini", "Codex", "codex-cli", null]) {
-      const d = savedDept();
-      const before = JSON.stringify([d]);
-      const h = listHarness([d], 0, ["extractCodexToSeatTabs"]);
-      const moved = h.api.extractCodexToSeatTabs(liveRows(agent));
-      expect(h.missing).toEqual([]);
-      expect(moved).toBe(0);
-      expect(JSON.stringify(h.ws())).toBe(before);
-    }
-  });
-
-  test("S3b [N] an exited Codex row is not moved", () => {
-    const d = savedDept();
-    const before = JSON.stringify([d]);
-    const h = listHarness([d], 0, ["extractCodexToSeatTabs"]);
-    const moved = h.api.extractCodexToSeatTabs(liveRows("codex", { exited: true }));
-    expect(h.missing).toEqual([]);
-    expect(moved).toBe(0);
-    expect(JSON.stringify(h.ws())).toBe(before);
-  });
-
-  test("S3c [N] a Codex row of ANOTHER socket never moves a pane of this department's split (pane keys are socket-bound)", () => {
-    const d = savedDept();
-    const before = JSON.stringify([d]);
-    const h = listHarness([d], 0, ["extractCodexToSeatTabs"]);
-    const moved = h.api.extractCodexToSeatTabs(new Map<string | undefined, Row[]>([[Y, [row(13, "reviewer-codex", "codex")]]]));
-    expect(h.missing).toEqual([]);
-    expect(moved).toBe(0);
-    expect(JSON.stringify(h.ws())).toBe(before);
-  });
-});
-
-describe("W start() wiring of the unit (source pins: start() is one 800-line function and cannot be cut out)", () => {
-  const startText = SRC.slice(SRC.indexOf("async function start() {"), SRC.indexOf("async function pullUpdateAttemptReport"));
-  test("W1 [N] the startup move runs after the merge loop and before the layout pass and the first render", () => {
-    const merge = startText.indexOf("for (const sk of sockets) {\n    const lb = liveBySock.get(sk);");
-    const call = startText.indexOf("extractCodexToSeatTabs(");
-    const cso = startText.indexOf("let csoSideLeft");
-    const render = startText.indexOf("  render();\n  const first = collectSids(current().tree)[0];");
-    expect(merge).toBeGreaterThan(0);
-    expect(call).toBeGreaterThan(merge);
-    expect(call).toBeLessThan(cso);
-    expect(cso).toBeLessThan(render);
-  });
-  test("W2 [N] the merge loop adopts only into ordinary tabs (a seat tab never receives an adopted row)", () => {
-    expect(/const cands = [^;\n]*\.filter\(\(w\) => !w\.seat\)[^;\n]*;/.test(startText)).toBe(true);
-  });
-  test("W3 [N] the empty-tab fill and the fallback shell skip a seat tab (a hole-only seat tab never gets a plain shell)", () => {
-    expect(startText.includes("if (ws.seat || collectSids(ws.tree).length")).toBe(true);
-    expect(startText.includes("if (!current().seat && !collectSids(current().tree).length)")).toBe(true);
-  });
-  test("W4 [N] the daemon-ensure loop walks ordinary department tabs only (a seat tab never starts a second launch of its socket)", () => {
-    expect(startText.includes("const deptWsList = workspaces.filter((w) => w.socket && !w.seat);")).toBe(true);
-  });
-  test("W5 [N] after the ghost department drop, seat tabs left without any ordinary tab of their socket are swept", () => {
-    const ghost = startText.indexOf("if (ghosts.size) workspaces = workspaces.filter((w) => !ghosts.has(w.id));");
-    const sweep = startText.indexOf("dropOrphanSeatTabs();");
-    expect(ghost).toBeGreaterThan(0);
-    expect(sweep).toBeGreaterThan(ghost);
-  });
-});
-
-describe("O seat tabs whose socket has no ordinary tab (item 3 of the addendum)", () => {
-  test("O1 [N] the sweep removes a seat tab of a socket with no ordinary tab, keeps every other tab, and keeps the selection on the same tab", () => {
-    const hq = { id: 1, name: "hq", socket: undefined, tree: pane(21) };
-    const seatDefault = { id: 2, name: "reviewer-codex", socket: undefined, seat: true, tree: pane(22, "reviewer-codex") };
-    const d = dept(3, X, pane(11, "master"));
-    const seatX = seat(4, X, 13);
-    const orphan = seat(5, Y, 41); // department Y has no ordinary tab
-    const h = listHarness([hq, seatDefault, d, seatX, orphan], 2, ["dropOrphanSeatTabs"]);
-    const n = h.api.dropOrphanSeatTabs();
-    expect(h.missing).toEqual([]);
-    expect(n).toBe(1);
-    expect(h.ws().map((w) => w.id)).toEqual([1, 2, 3, 4]);
-    expect(h.active()).toBe(d);
-    expect(h.calls.map((c) => c.command)).toEqual(["detachPane"]); // the runtime of the removed tab's pane goes through the one existing helper
-    expect(h.calls[0].args).toEqual([41, Y]);
-  });
-  test("O2 [N] ... and when the selected tab is the orphan, the selection falls to a tab that exists", () => {
-    const d = dept(3, X, pane(11, "master"));
-    const orphan = seat(5, Y, 41);
-    const h = listHarness([d, orphan], 1, ["dropOrphanSeatTabs"]);
-    h.api.dropOrphanSeatTabs();
-    expect(h.missing).toEqual([]);
-    expect(h.ws()).toEqual([d]);
-    expect(h.target.activeWs).toBe(0);
-  });
-  test("O3 [N] the sweep never removes an ordinary tab, even an empty one", () => {
-    const d = dept(3, X, null);
-    const e = { id: 6, name: "non title", socket: Y, tree: null };
-    const h = listHarness([d, e], 0, ["dropOrphanSeatTabs"]);
-    const n = h.api.dropOrphanSeatTabs();
-    expect(h.missing).toEqual([]);
-    expect(n).toBe(0);
-    expect(h.ws()).toEqual([d, e]);
-  });
-});
-
-describe("X cascade and guards added with the second tests-only commit", () => {
-  test("X1 [R] purging a department takes its seat tab with it (the base removes the department tab only and leaves the seat tab on a stopped daemon)", async () => {
-    const owner = dept(1, X, split(pane(11, "master"), pane(12, "worker")));
-    const seatTab = seat(2, X, 13);
-    const keep = dept(3, Y, pane(31, "master"));
-    const h = chipHarness([owner, seatTab, keep], 0, [], ["purgeDept"]);
-    await h.api.purgeDept(owner);
-    expect(h.missing).toEqual([]);
-    expect(h.count("purge_dept_daemon_by_socket", (a) => a.socket === X)).toBe(1);
-    expect(h.ws().some((w) => w.socket === X)).toBe(false);
-    expect(h.runtimes.has(key(13, X))).toBe(false);
-    expect(h.ws().includes(keep)).toBe(true);
-    expect(h.count("close_surface")).toBe(0); // purge itself ends the daemon: no close RPC to a stopped daemon
-  });
-  test("X2 [G] closing the head tab while a department tab and NO seat tab remain adds nothing (the base adds a tab only for an empty list)", async () => {
+describe("X closing a tab, and a shell that comes late", () => {
+  test("X2 [G] closing the head tab while a department tab remains adds nothing (the base adds a tab only for an empty list)", async () => {
     const hq = { id: 1, name: "hq", socket: undefined, tree: pane(21) };
     const d = dept(2, X, pane(11, "master"));
     const h = chipHarness([hq, d], 0);
@@ -843,20 +447,6 @@ describe("X cascade and guards added with the second tests-only commit", () => {
     expect(h.missing).toEqual([]);
     expect(h.count("addWorkspace")).toBe(0);
     expect(h.ws()).toEqual([d]);
-  });
-  test("X3 [R] a failed stop keeps the department tab AND its seat tab out of 'deleting' afterwards, and no seat tab is removed while the daemon still runs", async () => {
-    const owner = dept(1, X, pane(11, "master"));
-    const seatTab = seat(2, X, 13);
-    const h = chipHarness([owner, seatTab], 0);
-    h.script((c) => (c === "stop_dept_daemon_by_socket" ? new Error("stop refused") : undefined));
-    const { close } = h.chip(owner);
-    await close!.fire("click");
-    expect(h.missing).toEqual([]);
-    expect(h.count("stop_dept_daemon_by_socket", (a) => a.socket === X)).toBe(1); // the base never tries: the seat tab counts as a user of the daemon
-    expect(h.ws().includes(owner)).toBe(true); // the tab stays as the retry handle
-    expect(h.ws().includes(seatTab)).toBe(true); // its seat tab is not removed before the daemon is confirmed stopped
-    expect(owner.deleting).toBeUndefined();
-    expect(seatTab.deleting).toBeUndefined(); // the guard flag the cascade sets is released on every exit
   });
   test("P8b [R] the owner moved to another department during the await: the new shell is in the INITIATING tab, and the owner's selection is not pulled back", async () => {
     const a = dept(1, X, pane(11, "master"));
@@ -872,22 +462,6 @@ describe("X cascade and guards added with the second tests-only commit", () => {
     expect(sidsOf(a.tree).includes(90)).toBe(true);
     expect(sidsOf(b.tree)).toEqual([31]);
     expect(h.target.activeWs).toBe(1);
-  });
-});
-
-describe("X4 drag onto a tab chip (the base's own transfer path) respects the seat tab", () => {
-  test("X4 [R] a pane is never transferred INTO a seat tab, and a seat tab's pane never leaves it", async () => {
-    const d = dept(1, X, split(pane(11, "master"), pane(12, "worker")));
-    const st = seat(2, X, 13);
-    const h = chipHarness([d, st], 0, [], ["transferPaneToWs"], { ...TR });
-    await h.api.transferPaneToWs(12, 2); // department pane dropped on the seat chip
-    expect(h.missing).toEqual([]);
-    expect(sidsOf(st.tree)).toEqual([13]);
-    expect(sidsOf(d.tree).sort((a, b) => a - b)).toEqual([11, 12]);
-    h.target.activeWs = 1; // the seat tab is selected; its pane dropped on the department chip
-    await h.api.transferPaneToWs(13, 1);
-    expect(sidsOf(st.tree)).toEqual([13]);
-    expect(sidsOf(d.tree).sort((a, b) => a - b)).toEqual([11, 12]);
   });
 });
 
@@ -910,33 +484,29 @@ function slotWorld(workspaces: Any[], activeWs: number, rows: Record<string, Row
   return { h, gates };
 }
 
-describe("M1 the waiting-role panel (renderRoleSlot) on a seat tab (verdict major 1)", () => {
-  const waitingSeat = () => ({ id: 2, name: "reviewer-codex", socket: X, seat: true, tree: pane(-1, "reviewer-codex") });
-  const deptRows = (): Row[] => [row(11, "master", "claude"), row(12, "worker", "claude")];
-
-  test("M1a [R] a seat tab's waiting panel draws NO 'new shell' button; the 'clear slot' button stays", () => {
-    const d = dept(1, X, split(pane(11, "master"), pane(12, "worker"))), st = waitingSeat();
-    const { h } = slotWorld([d, st], 1, { [X]: deptRows() });
+describe("M1 the waiting-role panel (renderRoleSlot)", () => {
+  test("M1a [R] the waiting place of a Codex seat offers both buttons, as every waiting place does", () => {
+    const d = dept(1, X, split(pane(11, "master"), pane(-1, "reviewer-codex")));
+    const { h } = slotWorld([d], 0, { [X]: [row(11, "master", "claude")] });
     const slot = h.api.renderRoleSlot({ sid: -1, role: "reviewer-codex" }) as FakeEl;
     expect(h.missing).toEqual([]);
-    expect(btnOf(slot, SHELL_BTN)).toBeUndefined();
+    expect(btnOf(slot, SHELL_BTN)).not.toBeUndefined();
     expect(btnOf(slot, CLEAR_BTN)).not.toBeUndefined();
   });
 
-  test("M1b [R] the reviewer's race: click, await pending, the tick binds the relaunched Codex to the hole, the shell resumes: the seat tab ends with exactly ONE pane", async () => {
-    const d = dept(1, X, split(pane(11, "master"), pane(12, "worker"))), st = waitingSeat();
-    const { h, gates } = slotWorld([d, st], 1, { [X]: [...deptRows(), row(13, "reviewer-codex", "codex")] });
+  test("M1b [R] click on a waiting Codex place, the tick binds the relaunched Codex to it, the shell resumes: Codex keeps its column, the shell gets one of its own before it", async () => {
+    const d = dept(1, X, split(pane(11, "master"), pane(-1, "reviewer-codex")));
+    const { h, gates } = slotWorld([d], 0, { [X]: [row(11, "master", "claude"), row(13, "reviewer-codex", "codex")] });
     h.api.holeUntil.set(key(-1, X), Date.now() + 60_000);
     const slot = h.api.renderRoleSlot({ sid: -1, role: "reviewer-codex" }) as FakeEl;
-    const shell = btnOf(slot, SHELL_BTN);
-    const clicking = shell ? shell.fire("click") : Promise.resolve(); // the real click handler, if the panel offers one
+    const clicking = btnOf(slot, SHELL_BTN)!.fire("click");
     await Promise.resolve();
-    await h.api.refreshPaneTitles(); // the real tick binds the relaunched Codex to the seat tab's hole
-    expect(sidsOf(st.tree)).toEqual([13]); // the scenario happened: the hole is the live Codex now
-    gates[0]?.resolve(90); // the shell request resumes
+    await h.api.refreshPaneTitles();
+    expect(columns(d.tree)).toEqual([11, 13]); // the scenario happened: the place is the live Codex now
+    gates[0].resolve(90);
     await clicking;
     expect(h.missing).toEqual([]);
-    expect(sidsOf(st.tree)).toEqual([13]);
+    expect(columns(d.tree)).toEqual([11, 90, 13]);
   });
 
   const holeOrdinary = () => dept(1, X, split(pane(11, "master"), pane(-1, "worker")));
@@ -984,87 +554,7 @@ describe("M1 the waiting-role panel (renderRoleSlot) on a seat tab (verdict majo
   });
 });
 
-describe("M2 the default daemon's owner repair on the group-delete route, and the repair never takes the selection (verdict major 2)", () => {
-  const world = (activeIdx: number, ...extraTabs: Any[]) => {
-    const o = { id: 1, name: "hq", socket: undefined, tree: pane(21), groupId: 7 }; // the LAST ordinary default-daemon tab, in the group
-    const st = { id: 2, name: "reviewer-codex", socket: undefined, seat: true, tree: pane(22, "reviewer-codex") }; // default-daemon seat tab, outside it
-    const d = dept(3, X, pane(31, "master")); // the tab the owner is working in
-    let n = 500;
-    const h = chipHarness([o, st, d, ...extraTabs], activeIdx, [{ id: 7, name: "G" }], ["addWorkspace", "actionNew"], { ...SL, newSurface: async () => n++ });
-    return { o, st, d, h };
-  };
-  const ordinaryDefault = (h: ReturnType<typeof chipHarness>) => h.ws().filter((w) => !w.pending && !w.seat && w.socket == null);
-  const deleteGroup = async (h: ReturnType<typeof chipHarness>) => { h.api.armGroup(7); await h.api.confirmDeleteGroup({ id: 7, name: "G" }); };
-
-  test("M2a [R] the real confirmDeleteGroup on the group holding the last ordinary default tab: afterwards an ordinary default tab exists and the seat tab keeps id, name and flag", async () => {
-    const { st, h } = world(2);
-    await deleteGroup(h);
-    expect(h.missing).toEqual([]);
-    expect(ordinaryDefault(h).length).toBe(1);
-    expect(h.ws().includes(st)).toBe(true);
-    expect([st.id, st.name, st.seat]).toEqual([2, "reviewer-codex", true]);
-    expect(sidsOf(st.tree)).toEqual([22]);
-  });
-  test("M2b [R] ... and the owner, who is on another live tab, keeps selection and focus (the repair tab joins the list silently)", async () => {
-    const { d, h } = world(2);
-    await deleteGroup(h);
-    expect(ordinaryDefault(h).length).toBe(1);
-    expect(h.ws()[h.target.activeWs as number]).toBe(d);
-    expect(h.count("setFocus")).toBe(0);
-  });
-  test("M2c [R] ... and New from the seat tab works afterwards: the shell goes to the repaired ordinary default tab, the seat tab keeps its one pane", async () => {
-    const { st, h } = world(2);
-    await deleteGroup(h);
-    h.target.activeWs = h.ws().indexOf(st);
-    await h.api.actionNew();
-    expect(h.missing).toEqual([]);
-    const repaired = ordinaryDefault(h)[0];
-    expect(repaired).not.toBeUndefined();
-    expect(sidsOf(repaired.tree).length).toBe(2); // the repair tab's own shell + the new one
-    expect(sidsOf(st.tree)).toEqual([22]);
-  });
-  test("M2d [R] the chip-close route: closing the last ordinary default tab from another selected tab: the repair tab exists, the seat tab is intact, and the owner's selection and focus do not move", async () => {
-    const { o, st, d, h } = world(2);
-    const { close } = h.chip(o);
-    await close!.fire("click");
-    expect(h.missing).toEqual([]);
-    expect(ordinaryDefault(h).length).toBe(1);
-    expect(h.ws().includes(st)).toBe(true);
-    expect(h.ws()[h.target.activeWs as number]).toBe(d);
-    expect(h.count("setFocus")).toBe(0);
-  });
-  for (const route of ["chip close", "group delete"] as const) {
-    test(`M2f [R] a pending department launch cannot stand in for the last default-daemon owner (${route})`, async () => {
-      const pending = { id: 4, name: "…", tree: null, pending: true };
-      const { o, st, d, h } = world(2, pending);
-      if (route === "chip close") await h.chip(o).close!.fire("click");
-      else await deleteGroup(h);
-      h.noSetupFaults();
-      expect(h.ws()).not.toContain(o);
-      expect(h.ws()).toContain(pending);
-      expect(pending.pending).toBe(true);
-      expect(h.ws()[h.target.activeWs as number]).toBe(d);
-      expect(h.count("setFocus")).toBe(0);
-      expect(h.ws()).toContain(st);
-      expect([st.id, st.seat, ...sidsOf(st.tree)]).toEqual([2, true, 22]);
-      expect(ordinaryDefault(h)).toHaveLength(1);
-
-      const [repaired] = ordinaryDefault(h);
-      expect(sidsOf(repaired.tree)).toEqual([500]);
-      await h.chip(st).tab.fire("mousedown", { button: 0 });
-      await h.api.actionNew();
-      h.noSetupFaults();
-      expect(sidsOf(repaired.tree)).toEqual([500, 501]);
-      expect(sidsOf(st.tree)).toEqual([22]);
-    });
-  }
-  test("M2g [G] a genuine surviving ordinary default owner needs no repair", async () => {
-    const survivor = dept(4, undefined, pane(41));
-    const { h } = world(2, survivor);
-    await deleteGroup(h);
-    h.noSetupFaults();
-    expect(ordinaryDefault(h)).toEqual([survivor]);
-  });
+describe("M2 closing the only tab", () => {
   test("M2e [G] closing the ONLY tab (nothing left to select) still creates the new tab AND selects and focuses it (the base's rule: the list had no selected live tab)", async () => {
     const o = { id: 1, name: "hq", socket: undefined, tree: pane(21) };
     let n = 500;
@@ -1090,31 +580,53 @@ describe("M3 a hidden arrival or a finished New/Split never re-mounts the tab th
     h.calls.length = 0;
     return { host: h.root.children[0], clears: h.root.clears };
   };
-  const hiddenArrival = async (codexRow: Row, activeIsOther: boolean) => {
+  const hiddenArrival = async (codexRow: Row) => {
     const d = dX(), e = eY();
-    const h = tickHarness([d, e], activeIsOther ? 1 : 0, { [X]: [...base(), codexRow], [Y]: [row(31, "master", "claude")] });
-    h.target.focusedSid = activeIsOther ? 31 : 11; // the owner's pane has a valid focus
+    const h = tickHarness([d, e], 1, { [X]: [...base(), codexRow], [Y]: [row(31, "master", "claude")] });
+    h.target.focusedSid = 31; // the owner's pane has a valid focus
     const m = mountThenReset(h);
     await h.api.refreshPaneTitles();
     expect(h.missing).toEqual([]);
-    expect(h.ws().some((w) => w.seat && sidsOf(w.tree).includes(codexRow.surface_id))).toBe(true); // the arrival happened
-    const activeSid = activeIsOther ? 31 : 11, activeSock = activeIsOther ? Y : X;
+    expect(columns(d.tree)).toContain(codexRow.surface_id); // the arrival happened
     expect(h.root.children[0]).toBe(m.host); // the very same mounted host object
     expect(h.root.clears).toBe(m.clears); // render() was not called
-    expect(h.panes.get(key(activeSid, activeSock)).el.removed).toBe(false); // the owner's terminal element was not detached
+    expect(h.panes.get(key(31, Y)).el.removed).toBe(false); // the owner's terminal element was not detached
     expect(h.calls.some((c) => c.command === "setFocus")).toBe(false);
     expect(h.calls.some((c) => c.command === "renderWsTabs")).toBe(true); // tab bar + save only
     expect(h.calls.some((c) => c.command === "saveLayout")).toBe(true);
   };
   test("M3a [R] a role-less Codex row arrives on the tick while ANOTHER department's tab is active: same mounted host, no render(), tab bar + save only", async () => {
-    await hiddenArrival(row(15, null, "codex"), true);
+    await hiddenArrival(row(15, null, "codex"));
   });
   test("M3a2 [R] the same for a labelled Codex row (role reviewer-codex)", async () => {
-    await hiddenArrival(row(13, "reviewer-codex", "codex"), true);
+    await hiddenArrival(row(13, "reviewer-codex", "codex"));
   });
-  test("M3a3 [R] the same when the active tab is the department's own ordinary tab (the Codex pane is not in its split)", async () => {
-    await hiddenArrival(row(15, null, "codex"), false);
+  test("M3a3 [R] the department's own tab is on screen: the arriving Codex seat is drawn at once, and the owner's focus stays", async () => {
+    const d = dX(), e = eY();
+    const h = tickHarness([d, e], 0, { [X]: [...base(), row(15, null, "codex")], [Y]: [row(31, "master", "claude")] });
+    h.target.focusedSid = 11;
+    const m = mountThenReset(h);
+    await h.api.refreshPaneTitles();
+    expect(h.missing).toEqual([]);
+    expect(columns(d.tree)).toEqual([11, 12, 15]);
+    expect(h.root.clears).toBeGreaterThan(m.clears);
+    expect(h.mounted()).toBe(d.id);
+    expect(h.target.focusedSid).toBe(11);
   });
+
+  test("M3a4 [R] an ordinary row that arrives in a tab the owner is not looking at does not re-mount his tab either", async () => {
+    const d = dX(), e = eY();
+    const h = tickHarness([d, e], 1, { [X]: [...base(), row(18, "worker", "claude")], [Y]: [row(31, "master", "claude")] });
+    h.target.focusedSid = 31;
+    const m = mountThenReset(h);
+    await h.api.refreshPaneTitles();
+    expect(h.missing).toEqual([]);
+    expect(columns(d.tree)).toEqual([11, 12, 18]);
+    expect(h.root.clears).toBe(m.clears);
+    expect(h.calls.some((c) => c.command === "renderWsTabs")).toBe(true);
+    expect(h.calls.some((c) => c.command === "saveLayout")).toBe(true);
+  });
+
   test("M3g [R] hidden Codex arrival during an A-to-B tab switch keeps B's mounted terminal", async () => {
     const a = dX();
     const b = eY();
@@ -1162,9 +674,8 @@ describe("M3 a hidden arrival or a finished New/Split never re-mounts the tab th
     reply.resolve();
     await tick;
     h.noSetupFaults();
-    const arrivingTabs = h.ws().filter((w) => w.seat && w.socket === X);
-    expect(arrivingTabs).toHaveLength(1);
-    expect(sidsOf(arrivingTabs[0].tree)).toEqual([15]);
+    expect(h.ws()).toEqual([a, b]);
+    expect(columns(a.tree)).toEqual([11, 12, 15]);
     expect(h.panes.has(key(15, X))).toBe(true);
     expect(h.active()).toBe(b);
     expect(h.root.clears).toBe(clears);
@@ -1184,17 +695,17 @@ describe("M3 a hidden arrival or a finished New/Split never re-mounts the tab th
     expect(sidsOf(d.tree).includes(18)).toBe(true);
     expect(h.root.clears).toBeGreaterThan(m.clears);
   });
-  test("M3b2 [G] control: the relaunched Codex binding the hole of the ACTIVE seat tab still renders (the active tab's tree changed)", async () => {
-    const d = dX(), st = { id: 2, name: "reviewer-codex", socket: X, seat: true, tree: pane(-1, "reviewer-codex") };
-    const h = tickHarness([d, st], 1, { [X]: [...base(), row(13, "reviewer-codex", "codex")] });
+  test("M3b2 [G] control: the relaunched Codex binding its waiting place in the tab on screen renders (that tab's tree changed)", async () => {
+    const d = dept(1, X, split(pane(11, "master"), split(pane(12, "worker"), pane(-1, "reviewer-codex"))));
+    const h = tickHarness([d], 0, { [X]: [...base(), row(13, "reviewer-codex", "codex")] });
     h.api.holeUntil.set(key(-1, X), Date.now() + 60_000);
     const m = mountThenReset(h);
     await h.api.refreshPaneTitles();
     expect(h.missing).toEqual([]);
-    expect(sidsOf(st.tree)).toEqual([13]);
+    expect(columns(d.tree)).toEqual([11, 12, 13]);
     expect(h.root.clears).toBeGreaterThan(m.clears);
-    expect(h.mounted()).toBe(st.id);
   });
+
   test("M3c [R] actionNew finishing after the owner left the initiating tab: the shell is in the initiating tab, the owner's tab is NOT re-mounted (no render(); tab bar + save only)", async () => {
     const a = dept(1, X, pane(11, "master")), b = dept(2, Y, pane(31, "master"));
     const h = actionHarness([a, b], 0, 11);
@@ -1311,16 +822,6 @@ describe("C carries: New / Split re-check their destination after the await with
 });
 
 describe("S sibling entry points (verdict: look for the SAME class at every other writer of a tab's tree)", () => {
-  test("X4b [G] a pane dropped on a seat chip of ANOTHER department is refused before the cross-department route starts", async () => {
-    const d = dept(1, X, split(pane(11, "master"), pane(12, "worker")));
-    const st = seat(2, Y, 41);
-    const h = chipHarness([d, st], 0, [], ["transferPaneToWs"], { ...TR });
-    await h.api.transferPaneToWs(12, 2);
-    expect(h.missing).toEqual([]); // transferCrossDept (not in the harness) was never reached
-    expect(sidsOf(st.tree)).toEqual([41]);
-    expect(sidsOf(d.tree).sort((a, b) => a - b)).toEqual([11, 12]);
-  });
-
   const code = SRC.split("\n").filter((l) => !/^\s*\/\//.test(l)).join("\n");
   const enclosing = (idx: number): string => {
     const re = /^(?:async )?function (\w+)\(/gm;
@@ -1334,14 +835,14 @@ describe("S sibling entry points (verdict: look for the SAME class at every othe
     out.delete(self);
     return [...out].sort();
   };
-  test("F5a [G tripwire] a daemon surface is created only by these functions; a new one must be checked against the seat tab before this list changes", () => {
+  test("F5a [G tripwire] a daemon surface is created only by these functions", () => {
     expect(callers(/\bnewSurface\(/g, "newSurface")).toEqual(
       ["actionNew", "actionSplit", "addWorkspace", "renderIdleWorkspace", "renderRoleSlot", "start", "transferCrossDept"]);
   });
   test("F5b [G tripwire] a pane is added to a tab's tree only by these functions (placeSeatSafe / adoptSeat / fillHole callers)", () => {
     expect(callers(/\bplaceSeatSafe\(/g, "placeSeatSafe")).toEqual(["actionNew", "renderIdleWorkspace", "renderRoleSlot", "start", "transferCrossDept"]);
     expect(callers(/\badoptSeat\(/g, "adoptSeat")).toEqual(["refreshPaneTitles", "start"]);
-    expect(callers(/\bfillHole\(/g, "fillHole")).toEqual(["placeCodexSeat", "renderRoleSlot"]);
+    expect(callers(/\bfillHole\(/g, "fillHole")).toEqual(["renderRoleSlot"]);
   });
 });
 
@@ -1369,7 +870,7 @@ describe("M3f the role-slot click is a third finisher of the same class (found i
 });
 
 // ================================================================ P17 merged UI, round 1 (head ruling HEAD-RULING-P17-MERGED-UI-684.md, U1-U4)
-describe("U1 a pane that turns Codex after it was attached leaves the split in the tick (codex major 2)", () => {
+describe("U1 the agent label that comes late changes nothing: the seat has its cell already", () => {
   /** focus as the real setFocus keeps it: the focused sid is the one the harness records here */
   const world = (tree: Any, rows: Record<string, Row[]>) => {
     const ref: { t?: Any } = {};
@@ -1379,39 +880,30 @@ describe("U1 a pane that turns Codex after it was attached leaves the split in t
     return { d, h };
   };
 
-  test("U1a [R] a reviewer row listed first with agent null joins the split; when a later list says agent codex, the tick moves it to its own seat tab: same runtime object, the split keeps the others", async () => {
-    const rows = { [X]: [row(11, "master", "claude"), row(12, "worker", "claude"), row(13, "reviewer-codex", null)] };
-    const { d, h } = world(split(pane(11, "master"), pane(12, "worker")), rows);
+  test("U1a [R] a worker row listed first with agent null, then with codex; and codex typed in an open shell: the tree is the same object, nothing is drawn or saved", async () => {
+    const rows = { [X]: [row(11, "master", "claude"), row(13, "worker-2", null), row(20, null, null)] };
+    const { d, h } = world(split(pane(11, "master"), split(pane(13, "worker-2"), pane(20), "col")), rows);
     await h.api.refreshPaneTitles();
-    expect(sidsOf(d.tree).includes(13)).toBe(true); // the base: a role row without the Codex label joins the split
-    const rt = h.panes.get(key(13, X));
-    expect(rt).not.toBeUndefined();
-    rows[X][2] = row(13, "reviewer-codex", "codex"); // the agent label arrives with the next list
+    const tree = d.tree, rt = h.panes.get(key(13, X)), clears = h.root.clears;
+    h.calls.length = 0;
+    rows[X][1] = row(13, "worker-2", "codex");
+    rows[X][2] = row(20, null, "codex");
     await h.api.refreshPaneTitles();
     h.noSetupFaults();
-    const st = h.ws().find((w) => w.seat);
-    expect(st).not.toBeUndefined();
-    expect(st.socket).toBe(X);
-    expect(sidsOf(st.tree)).toEqual([13]);
-    expect(h.panes.get(key(13, X))).toBe(rt); // the same terminal: moved, not made again
-    expect(sidsOf(d.tree).sort((a, b) => a - b)).toEqual([11, 12]);
-    expect(h.active()).toBe(d); // the selection stays
+    expect(h.ws()).toEqual([d]);
+    expect(d.tree).toBe(tree);
+    expect(h.panes.get(key(13, X))).toBe(rt);
+    expect([h.root.clears, h.calls.filter((c) => c.command === "saveLayout").length]).toEqual([clears, 0]);
   });
 
-  test("U1b [R] Codex started in a plain shell that is already in the split: the tick moves that pane to its own seat tab, same runtime object", async () => {
-    const rows = { [X]: [row(11, "master", "claude"), row(20, null, null)] };
-    const { d, h } = world(split(pane(11, "master"), pane(20)), rows);
-    const rt = h.panes.get(key(20, X));
+  test("U1b3 [G] a Codex pane the owner drags into another column stays there: the tick does not pull it back", async () => {
+    const rows = { [X]: [row(11, "master", "claude"), row(12, "worker", "claude"), row(13, "reviewer-codex", "codex")] };
+    const { d, h } = world(split(pane(11, "master"), split(pane(12, "worker"), pane(13, "reviewer-codex"), "col")), rows);
+    d.layoutManual = true;
     await h.api.refreshPaneTitles();
-    expect(sidsOf(d.tree).sort((a, b) => a - b)).toEqual([11, 20]); // a plain shell stays where it is
-    rows[X][1] = row(20, null, "codex"); // the owner typed codex in that shell
     await h.api.refreshPaneTitles();
     h.noSetupFaults();
-    const st = h.ws().find((w) => w.seat);
-    expect(st).not.toBeUndefined();
-    expect(sidsOf(st.tree)).toEqual([20]);
-    expect(h.panes.get(key(20, X))).toBe(rt);
-    expect(sidsOf(d.tree)).toEqual([11]);
+    expect(columns(d.tree)).toEqual([11, [12, 13]]);
   });
 
   test("U1c [G] the owner's focus was in the pane that moved: afterwards the focused pane is a pane of the MOUNTED tab", async () => {
@@ -1426,20 +918,20 @@ describe("U1 a pane that turns Codex after it was attached leaves the split in t
     expect(sidsOf(d.tree).includes(h.target.focusedSid as number)).toBe(true);
   });
 
-  test("U1d [G] only a pane that has a runtime is moved by the tick (a saved leaf without a runtime is LATE-LIST-NO-PANE, carried to 0.15.8)", async () => {
+  test("U1d [G] a saved Codex pane without a runtime stays in its tab, once (LATE-LIST-NO-PANE, carried to 0.15.8)", async () => {
     const { d, h } = world(split(pane(11, "master"), pane(13, "reviewer-codex")), { [X]: [row(11, "master", "claude"), row(13, "reviewer-codex", "codex")] });
     h.panes.delete(key(13, X));
     await h.api.refreshPaneTitles();
     h.noSetupFaults();
-    expect(h.ws().some((w) => w.seat)).toBe(false);
+    expect(h.ws()).toEqual([d]);
     expect(sidsOf(d.tree).sort((a, b) => a - b)).toEqual([11, 13]);
   });
 });
 
-describe("U2 a waiting seat tab holds no focus: close and the file tree's insertion reach no hidden pane (codex major 3)", () => {
+describe("U2 a tab with nothing but a waiting place holds no focus: close and the file tree's insertion reach no hidden pane (codex major 3)", () => {
   const world = () => {
     const d = dept(1, X, pane(11, "master"));
-    const st = { id: 2, name: "reviewer-codex", socket: X, seat: true, tree: pane(-1, "reviewer-codex") }; // Codex 13 exited: a waiting slot
+    const st = { id: 2, name: "Codex", socket: X, tree: pane(-1, "reviewer-codex") }; // Codex 13 exited: a waiting slot
     const closed: Any[] = [], sent: Any[] = [], toasts: string[] = [], menus: Any[][] = [];
     const h = tickHarness([d, st], 0, { [X]: [row(11, "master", "claude")] }, {
       fns: ["actionClose", "ftContextMenu"],
@@ -1552,7 +1044,7 @@ describe("R2-M1 the idle panel's 'new shell' ends on a tab nobody looks at (code
   const baseTab = (id: number, tree: Any = null): Any => ({ id, name: "non title", tree });
 
   test("R2-M1a [R] base tab A shows its idle panel, 'new shell' is clicked, the owner selects the Codex tab B before the shell exists: the shell is in A, focus stays on B's pane, Cmd-W and the insertion reach nothing of A", async () => {
-    const a = baseTab(1), b = seat(2, undefined, 13);
+    const a = baseTab(1), b = codexTab(2, undefined, 13);
     const w = world([a, b], 0, { "": [row(13, "reviewer-codex", "codex"), row(90, null)] });
     const clicking = w.click(a);
     await Promise.resolve();
@@ -1591,7 +1083,7 @@ describe("R2-M1 the idle panel's 'new shell' ends on a tab nobody looks at (code
   });
 
   test("R2-M1c [R] a focus that names a pane outside the shown tab, however it came there: Cmd-W closes nothing and the insertion sends nothing", async () => {
-    const a = baseTab(1, pane(90)), b = seat(2, undefined, 13);
+    const a = baseTab(1, pane(90)), b = codexTab(2, undefined, 13);
     const w = world([a, b], 1, { "": [row(13, "reviewer-codex", "codex"), row(90, null)] });
     w.h.api.render(); // the Codex tab B is shown
     w.h.target.focusedSid = 90; // a later write of the focus, after render() checked it
@@ -1602,18 +1094,6 @@ describe("R2-M1 the idle panel's 'new shell' ends on a tab nobody looks at (code
     expect(w.sent).toEqual([]);
   });
 
-  test("R2-M1d [R] the idle panel of a seat tab (drawn only when every tab is a seat tab): its 'new shell' puts no shell into the seat tab", async () => {
-    const st = { id: 2, name: "reviewer-codex", seat: true, tree: null };
-    const w = world([st], 0, { "": [row(90, null)] });
-    const clicking = w.click(st);
-    await Promise.resolve();
-    w.gates[0]?.resolve(90); // a create may not even be asked for
-    await clicking;
-    await w.settle();
-    w.h.noSetupFaults();
-    expect(sidsOf(st.tree)).toEqual([]);
-    expect(w.focus).not.toContain(90);
-  });
 });
 
 describe("U3 the start's fallback shell goes to the tab it was made for (codex major 4)", () => {
@@ -1621,7 +1101,7 @@ describe("U3 the start's fallback shell goes to the tab it was made for (codex m
    *  by two text anchors and run as its own async function, so the real code runs with a delayed create. */
   const startText = SRC.slice(SRC.indexOf("async function start() {"), SRC.indexOf("async function pullUpdateAttemptReport"));
   const fallbackSrc = () => {
-    const fill = startText.indexOf("if (ws.seat || collectSids(ws.tree).length");
+    const fill = startText.indexOf("if (collectSids(ws.tree).length || liveBySock");
     const from = fill < 0 ? -1 : startText.indexOf("\n  }\n", fill);
     const to = startText.indexOf("\n  render();\n  const first = collectSids(current().tree)[0];");
     if (fill < 0 || from < 0 || to < from) throw new Error("SETUP: the fallback block of start() is not where the anchors say");
@@ -1646,12 +1126,12 @@ describe("U3 the start's fallback shell goes to the tab it was made for (codex m
     return { api, target, missing, created, gates, until };
   };
 
-  test("U3a [R] the create for the empty department tab A is pending, the owner selects Codex seat tab B, the create ends: the shell is in A, B keeps exactly its one pane, B stays selected", async () => {
-    const a = dept(1, undefined, null), b = seat(2, X, 13);
+  test("U3a [R] the create for the empty department tab A is pending, the owner selects the Codex tab B, the create ends: the shell is in A, B keeps exactly its one pane, B stays selected", async () => {
+    const a = dept(1, undefined, null), b = codexTab(2, X, 13);
     const w = world([a, b], 0);
     const run = w.api.__startFallback({});
     await w.until(() => w.gates.length === 1);
-    w.target.activeWs = 1; // the owner clicked the seat tab while the shell was being made
+    w.target.activeWs = 1; // the owner clicked the Codex tab while the shell was being made
     w.gates[0].resolve(90);
     await run;
     expect(w.missing).toEqual([]);
@@ -1661,7 +1141,7 @@ describe("U3 the start's fallback shell goes to the tab it was made for (codex m
   });
 
   test("U3b [R] the same with B holding the SAME number as the new shell: B's pane is not doubled", async () => {
-    const a = dept(1, undefined, null), b = seat(2, X, 13);
+    const a = dept(1, undefined, null), b = codexTab(2, X, 13);
     const w = world([a, b], 0);
     const run = w.api.__startFallback({});
     await w.until(() => w.gates.length === 1);
@@ -1674,7 +1154,7 @@ describe("U3 the start's fallback shell goes to the tab it was made for (codex m
   });
 
   test("U3c [R] tab A left the list during the create: the shell is attached to no other tab", async () => {
-    const a = dept(1, undefined, null), b = seat(2, X, 13);
+    const a = dept(1, undefined, null), b = codexTab(2, X, 13);
     const w = world([a, b], 0);
     const run = w.api.__startFallback({});
     await w.until(() => w.gates.length === 1);
@@ -1687,7 +1167,7 @@ describe("U3 the start's fallback shell goes to the tab it was made for (codex m
   });
 
   test("U3d [R] the default daemon's second try (the first create failed) is bound to A the same way", async () => {
-    const a = dept(1, undefined, null), b = seat(2, X, 13);
+    const a = dept(1, undefined, null), b = codexTab(2, X, 13);
     const w = world([a, b], 0, true);
     const run = w.api.__startFallback({});
     await w.until(() => w.gates.length === 1);
@@ -1701,7 +1181,7 @@ describe("U3 the start's fallback shell goes to the tab it was made for (codex m
   });
 
   test("U3e [G] no tab change: the shell is in A (the base's own path)", async () => {
-    const a = dept(1, undefined, null), b = seat(2, X, 13);
+    const a = dept(1, undefined, null), b = codexTab(2, X, 13);
     const w = world([a, b], 0);
     const run = w.api.__startFallback({});
     await w.until(() => w.gates.length === 1);
@@ -1713,7 +1193,7 @@ describe("U3 the start's fallback shell goes to the tab it was made for (codex m
   });
 });
 
-describe("U4 the department's name never comes from a renamed seat tab (codex major 6)", () => {
+describe("U4 the name of a department", () => {
   const nameOf = (workspaces: Any[], socket: string, registry: string) => {
     const { api, missing } = build({ ...WR, workspaces }, ["ownerNamedDept"]);
     const out = api.ownerNamedDept(socket, registry);
@@ -1721,18 +1201,8 @@ describe("U4 the department's name never comes from a renamed seat tab (codex ma
     return out;
   };
 
-  test("U4a [R] the owner renamed only the Codex seat tab, which comes first: the department keeps its registry name", () => {
-    const s = seat(2, X, 13, { name: "Night review", nameByUser: true }), d = dept(1, X, pane(11, "master"));
-    expect(nameOf([s, d], X, "dept-x")).toBe("dept-x");
-  });
-
-  test("U4b [R] both renamed, seat tab first: the department's own name", () => {
-    const s = seat(2, X, 13, { name: "Night review", nameByUser: true }), d = dept(1, X, pane(11, "master"), { name: "Ops", nameByUser: true });
-    expect(nameOf([s, d], X, "dept-x")).toBe("Ops");
-  });
-
   test("U4c [G] the department tab renamed alone: its name (the base's rule)", () => {
-    const d = dept(1, X, pane(11, "master"), { name: "Ops", nameByUser: true }), s = seat(2, X, 13);
+    const d = dept(1, X, pane(11, "master"), { name: "Ops", nameByUser: true }), s = codexTab(2, X, 13);
     expect(nameOf([d, s], X, "dept-x")).toBe("Ops");
   });
 });

@@ -51,7 +51,6 @@ export const DEFAULT_SOCKET_KEY = "";
 export interface DeptWsRef {
   socket?: string;
   pending?: boolean;
-  seat?: boolean;
   deleting?: boolean;
 }
 
@@ -77,9 +76,9 @@ export function deptWsSocketKey(ws: DeptWsRef): string {
 // "missing"(= "탭이 이미 닫혔습니다")으로 오안내했다. 실제로는 탭이 있고 기동 중일 뿐이다.
 // 그래서 비-pending 을 **우선** 채택하되(정상 탭이 있으면 그쪽), 없으면 pending 도 받는다.
 export function pickDeptWorkspace(list: readonly DeptWsRef[], socket: string): DeptWsPick {
-  const ready = list.findIndex((w) => !w.seat && !w.deleting && !w.pending && deptWsSocketKey(w) === socket);
+  const ready = list.findIndex((w) => !w.deleting && !w.pending && deptWsSocketKey(w) === socket);
   if (ready >= 0) return { outcome: "switched", index: ready };
-  const pending = list.findIndex((w) => !w.seat && !w.deleting && deptWsSocketKey(w) === socket);
+  const pending = list.findIndex((w) => !w.deleting && deptWsSocketKey(w) === socket);
   return pending < 0 ? { outcome: "missing", index: -1 } : { outcome: "pending", index: pending };
 }
 

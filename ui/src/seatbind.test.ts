@@ -139,13 +139,14 @@ describe("★재부팅 실측 재현 — 새 sid 로 되살아난 6석이 원래
           expect(shape(t, (s) => ROLE_BY_NEW.get(s))).toEqual(shape(CEO_SAVED(), () => undefined));
           close(W(t, 30), 0.25);
         } else {
-          // ★S1 수정1: 왼쪽 열 = master(30) 혼자 · 전체 높이 / 오른쪽 끝 열 = agy(31)·codex(27)·CSO(29) 가 1/3 씩
+          // 0157-PANES: 왼쪽 열 = master(30) 혼자 · 전체 높이 / 나머지는 한 줄에 둘씩 — worker 둘 · agy(31) codex(27) · CSO(29)
           expect(t.type === "split" && t.a.type === "pane" && t.a.sid === 30).toBe(true);
           close(W(t, 30), MASTER_FRAC); // U2↔U3 충돌은 1/3 한 상수로 해소
           close(H(t, 30), 1);
-          for (const s of [26, 28, 31, 27, 29]) close(W(t, s), 2 / 9);
-          for (const s of [31, 27, 29]) close(H(t, s), 1 / 3);
-          expect(t.type === "split" ? sids(t.b).slice(-3) : []).toEqual([31, 27, 29]); // 위→아래: agy · codex · CSO
+          for (const s of [26, 28, 31, 27]) close(W(t, s), 1 / 3);
+          close(W(t, 29), 2 / 3); // 덜 찬 마지막 줄
+          for (const s of [26, 28, 31, 27, 29]) close(H(t, s), 1 / 3);
+          expect(t.type === "split" ? sids(t.b).slice(-3) : []).toEqual([31, 27, 29]); // agy · codex · CSO
         }
       }
     });
@@ -177,7 +178,7 @@ describe("★재부팅 실측 재현 — 새 sid 로 되살아난 6석이 원래
 
 // ────────────────────────────────────────────────────────────────────────────
 describe("기억이 없는 경우 · 부분 복원 · 1:1", () => {
-  it("옛 저장본(역할 없음) → 구멍 0 · U3 배치로 master 왼쪽 1/3 · cso 는 오른쪽 끝 열(업그레이드 첫 기동 = 폴백 · ★S1 수정1)", () => {
+  it("옛 저장본(역할 없음) → 구멍 0 · U3 배치로 master 왼쪽 1/3 · cso 는 맨 끝 칸(업그레이드 첫 기동 = 폴백)", () => {
     const legacy: LNode = JSON.parse(JSON.stringify(CEO_SAVED()).replace(/,"role":"[^"]+"/g, ""));
     const [ws] = simulateStart([{ tree: legacy }], REBOOT_LIVE, { genChanged: false, roleConflictIsDead: true });
     const t = ws.tree as LNode;
