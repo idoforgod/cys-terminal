@@ -885,6 +885,22 @@ cys_post_nomarker:
   ; 모드는 스킵, 기존 .lnk는 타겟만 갱신(멱등 — silent/passive의 템플릿 자체 호출과 중복돼도 무해).
   ; 제거는 템플릿 uninstaller가 "$DESKTOP\<제품명>.lnk"를 지우므로 별도 처리 불요.
   Call CreateOrUpdateDesktopShortcut
+
+  ; 0157-CYSEXE: the last look, behind the last step: cys.exe may go after CYS_LASTDITCH has seen it. It only reports (exit 3,
+  ; the failure file, a window), it deletes and restores nothing; no Abort: the app starts and shows the steps to get it back.
+  IfFileExists "$INSTDIR\cys.exe" cys_post_there 0
+  ClearErrors
+  FileOpen $4 "$INSTDIR\cys-install-failure.txt" w
+  IfErrors cys_post_lost
+  FileWrite $4 "cys installer: cys.exe was placed and is gone after the last step (exit 3)$\r$\nunrecoverable: cys.exe$\r$\nrolled-back-to-previous:$\r$\nnot-updated:$\r$\nplacement-refused:$\r$\n"
+  FileClose $4
+cys_post_lost:
+  DetailPrint "cys: FATAL - cys.exe is gone after the last step"
+  SetErrorLevel 3
+  IfSilent cys_post_there 0
+  MessageBox MB_ICONSTOP "cys.exe is missing from the install folder. It was there a moment ago: a virus scanner may have taken it.$\r$\n$\r$\nStart cys: it shows the steps to get the file back. Do NOT uninstall."
+cys_post_there:
+  ClearErrors
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL

@@ -107,7 +107,7 @@ EXPECTED_MACROS = {
 # sha256 over the sorted census the mirrors depend on: anchors/tokens + the
 # normalized BODY hashes of the modeled macros/callbacks + POSTINSTALL order
 # (see hook_guard)
-GUARD_PIN = "83ee9f99268827a750151b7913abc1dbe4858de6b6e98ac3cdbb3de723de61b2"
+GUARD_PIN = "57517d9a963b5987d16ff8afc4447a3e12f2ef02775e7b86a353112f76e5484e"
 
 
 def hook_path():
@@ -274,6 +274,7 @@ class Run:
         self.failfile = False
         self.marker = False
         self.path_repair = None
+        self.taken_late = False
         self.error_flag = False
         self.exit = None         # 0|3|4|"cancel"|"kill"
         self.events = []
@@ -677,7 +678,7 @@ def postinstall(run):
     """NSIS_HOOK_POSTINSTALL driver — transaction, reverse undo with
     stop-at-undofail, commit cleanup, LASTDITCH ×3, frozen classification.
     anchors: cys_txn_undo / cys_txn_commit / cys_txn_after / cys_post_fail /
-    cys_post_lvl / cys_post_ok."""
+    cys_post_lvl / cys_post_ok / cys_post_lost / cys_post_there."""
     failed = False
     for b in BINS:
         if place(run, b) == "fail":
@@ -708,6 +709,15 @@ def postinstall(run):
     run.path_repair = ("ok", "nonzero", "launch-error")[status]
     run.error_flag = status == 2
     run.error_flag = False
+    # 0157-CYSEXE: somebody outside (a scanner) takes cys.exe behind LASTDITCH.
+    if run.fault("taken-late"):
+        run.files.pop("cys.exe")
+        run.taken_late = True
+    if "cys.exe" not in run.files:             # the last look only reports: no Abort (no callback), no file touched, marker too
+        run.events.append("LAST-LOOK cys")
+        run.R["unrec"].append("cys")
+        run.failfile, run.exit = True, 3
+        return
     run.exit = 0
 
 
@@ -749,7 +759,7 @@ def check(run):
 
     # PATH is attempted only after verified success, and its outcome never
     # changes the error flag or the completed installer classification.
-    if completed and ((run.path_repair is not None) != (run.exit == 0) or run.error_flag):
+    if completed and ((run.path_repair is not None) != (run.exit == 0 or run.taken_late) or run.error_flag):
         raise Violation("the optional PATH repair affected the installer outcome")
 
     # exit classification self-check (frozen §4)
@@ -778,7 +788,8 @@ def check(run):
             if run.exit == 3 and b not in run.R["unrec"]:
                 raise Violation("I1: %s absent on exit 3 but not named in "
                                 "unrecoverable: — silent loss" % n)
-            if start[b] in ("OLD", "NEW") and not working_copy_somewhere(b):
+            if start[b] in ("OLD", "NEW") and not working_copy_somewhere(b) \
+                    and not (run.taken_late and b == "cys"):   # taken by somebody outside, and named above
                 raise Violation("I1: %s absent and NO working copy left in its "
                                 "family — silent total loss (started %s)"
                                 % (n, start[b]))
@@ -857,7 +868,7 @@ def check(run):
         if not run.failfile:
             raise Violation("I4: failing exit %r without the failure file"
                             % run.exit)
-        if run.marker:
+        if run.marker and not run.taken_late:  # taken after all gates had passed: the marker was right when it was written
             raise Violation("I4: version marker written on failing exit %r"
                             % run.exit)
     if run.exit == 0 and (run.failfile or not run.marker):
@@ -989,7 +1000,7 @@ def coverage_of(run):
             hit.add(key)
     for ev in run.events:
         for tag in ("UNDO-STUCK", "UNDO-KEEPNEW", "UNDO-LOST-BOTH",
-                    "LD-KEEP-SUSPECT", "RESTORE-FATAL", "EMERGENCY", "LD-SHUT"):
+                    "LD-KEEP-SUSPECT", "RESTORE-FATAL", "EMERGENCY", "LD-SHUT", "LAST-LOOK"):
             if ev.startswith(tag):
                 hit.add("lane:" + tag)
     for b in BINS:
@@ -1044,7 +1055,7 @@ COVERAGE_PINS = (
     + ["token:unrecoverable", "token:rolled-back", "token:not-updated",
        "token:placement-refused",
        "lane:UNDO-STUCK", "lane:UNDO-KEEPNEW", "lane:UNDO-LOST-BOTH",
-       "lane:LD-KEEP-SUSPECT", "lane:RESTORE-FATAL", "lane:EMERGENCY", "lane:LD-SHUT",
+       "lane:LD-KEEP-SUSPECT", "lane:RESTORE-FATAL", "lane:EMERGENCY", "lane:LD-SHUT", "lane:LAST-LOOK",
        "lane:torn-size-passing-canonical", "lane:hold-truncated-canonical",
        "lane:tick-slot", "lane:template-tear", "lane:generation-split-loud",
        "lane:D11-torn-canonical-exit4", "lane:D11-ld-split-exit4",
