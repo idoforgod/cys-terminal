@@ -281,7 +281,7 @@ cys feed reply <request_id> allow                            # CLI로 응답 (UI
 ### 6.2 승인 서명 — 반복 위험 명령의 사전 허가
 
 ```bash
-cys approval sign   # (master 전용) 위험 명령 prefix를 HMAC 서명 — 이후 guard 훅 자동 통과
+cys approval sign   # (master 전용) 위험 명령 prefix를 HMAC 서명 — 이후 guard 훅 자동 통과(이 훅은 팩에 있지만 보통 설치에서는 켜져 있지 않음)
 cys approval check  # 서명 유효성 확인
 ```
 

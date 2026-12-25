@@ -137,8 +137,9 @@ master는 판단(분해·브리프·검증·승인)에 집중하고 구현 노�
 
 이 자율주행 권한은 오너가 soul.md에 명시적으로 부여할 때만 발생하며("이 절이 없으면
 master는 자율주행하지 않는다"), 자율화되는 것은 '전환을 누가 누르냐'뿐 — **품질 게이트의
-엄격성은 불변**이다. 집행은 산문이 아니라 PreToolUse 훅(`hooks/guard.sh`, deny-by-default
-allowlist·fail-closed)과 데몬 kill-switch(`cys pause` — 큐 배달·스케줄 발화 동결)가 맡는다.
+엄격성은 불변**이다. 집행은 산문이 아니라 데몬 kill-switch(`cys pause` —
+큐 배달·스케줄 발화 동결)가 맡는다. PreToolUse 훅 `hooks/guard.sh`(deny-by-default allowlist·fail-closed)는
+팩에 들어 있지만 보통 설치에서는 켜져 있지 않다.
 
 ---
 
@@ -252,7 +253,7 @@ RPC는 60여 개 + `channel.*` 13종, 이벤트는 90여 종이 흐른다(전수
 ```
 
 훅(`hooks/`, 31종)은 두 계급으로 명시 분리된다 — **OBSERVABILITY**(절대 차단 금지·항상
-exit 0: 사용량 관측, statusline)와 **GATE**(deny-by-default·차단이 목적: 자율주행 guard,
+exit 0: 사용량 관측, statusline)와 **GATE**(deny-by-default·차단이 목적: 자율주행 guard(팩에 들어 있지만 보통 설치에서는 켜져 있지 않다),
 역할 능력 게이트, 기획 선행 게이트). 보안 스캐너(`javis_skillscan.py` — 46 규칙, 스킬
 정적 스캔 + 복원 주입 경로의 메모리 포이즌 스캔)와 MCP 거버넌스 게이트(`javis_mcpgate.py`
 — tool-poisoning·rug-pull 감지)가 공급망 방향을 지킨다.
@@ -312,7 +313,7 @@ pro 콘텐츠를 내장 free 팩으로 덮지 않도록 보호된다(강등은 �
    deny). 타이핑 가드는 사람 입력 직후의 기계 주입 충돌을 막는다.
 3. **능력 게이트** — deny-by-default. 알 수 없는 역할은 능력 0.
 4. **승인은 사람 또는 서명** — 화면의 승인 프롬프트에 자동 응답하는 코드는 없다(HITL).
-   반복 위험 명령은 master가 HMAC-SHA256 signed-prefix로 1회 서명하면 guard 훅이 통과시킨다
+   반복 위험 명령은 master가 HMAC-SHA256 signed-prefix로 1회 서명하면, 팩에 들어 있지만 보통 설치에서는 켜져 있지 않은 guard 훅이 통과시킨다
    (`cys approval sign` — master surface 전용, 상수시간 비교, 시크릿 0600 파일).
 5. **자기결재 차단** — 승인 요청을 올린 노드가 스스로 승인할 수 없다(pid/pgid/surface 각인).
 6. **공급망** — 앱은 Tauri updater 서명, 팩은 minisign 핀. 발행 전 비밀/PII 게이트

@@ -398,7 +398,7 @@ cys-terminal은 자비스 온보딩 없이 **그냥 claude만 연결해도** 전
 | 자동 주입 지침 | ✕ | ○ cys 치트시트+4대 지침+품질 게이트 | ◎ 디렉티브+soul 전문 |
 | 시작 주입량 | 0 | ~1.4KB [실측] | ~134KB [실측] |
 | 등록 훅 수 | 0 | 2개 [실측] | 10개+ [실측] |
-| 권한 모드 | 사용자 선택 | 사용자 선택 | bypass + guard 짝 |
+| 권한 모드 | 사용자 선택 | 사용자 선택 | bypass + role-capability-gate(역할이 있는 Claude 좌석) |
 
 ### C. 에이전트 능력 — claude가 할 수 있는 것
 
@@ -442,7 +442,7 @@ cys-terminal은 자비스 온보딩 없이 **그냥 claude만 연결해도** 전
 | 노드 간 발견 공유(radio) | ✕ | ✕ | ○ 병렬 티켓 발견 채널(결정 트래픽 제외) |
 | 세션 간 작업 복원 | ✕ | △ pane 수준만 | ○ SESSION_STATE·RECOVERY |
 | 자율주행 | ✕ | ✕ | ○ 4자 수렴·denylist 경계 |
-| 안전 게이트 | △ Claude 기본 | △ 기본 (+실행물만 워커 규율) | ◎ guard·grill·skillscan |
+| 안전 게이트 | △ Claude 기본 | △ 기본 (+실행물만 워커 규율) | ◎ role-capability-gate·grill |
 | 진행 보고·관제 | ✕ | ✕ | ○ report·HUD·Feed |
 
 > **F1** = Claude Code 자체 첫기동 다이얼로그 5단(Enter→보안 노트→터미널 설정→폴더 신뢰→bypass 경고)에서
@@ -483,7 +483,7 @@ tracing + pack-number re-measurement):
 | Auto-injected instructions | ✕ | ○ cys cheat sheet + the 4 core guidelines + quality gate | ◎ directives + the full soul |
 | Startup injection size | 0 | ~1.4KB [measured] | ~134KB [measured] |
 | Registered hooks | 0 | 2 [measured] | 10+ [measured] |
-| Permission mode | user's choice | user's choice | bypass + guard pair |
+| Permission mode | user's choice | user's choice | bypass + role-capability-gate (Claude seats with a role) |
 
 ### C. Agent capabilities — what claude can do
 
@@ -527,7 +527,7 @@ tracing + pack-number re-measurement):
 | Finding-sharing between nodes (radio) | ✕ | ✕ | ○ discovery channel for parallel tickets (no decision traffic) |
 | Cross-session work recovery | ✕ | △ pane level only | ○ SESSION_STATE · RECOVERY |
 | Autonomous piloting | ✕ | ✕ | ○ 4-way convergence · denylist boundary |
-| Safety gates | △ Claude defaults | △ defaults (+ worker discipline for executables only) | ◎ guard · grill · skillscan |
+| Safety gates | △ Claude defaults | △ defaults (+ worker discipline for executables only) | ◎ role-capability-gate · grill |
 | Progress reports · monitoring | ✕ | ✕ | ○ report · HUD · Feed |
 
 The **①→②** gap is what you get **from installation alone** — auto-deployment of the
@@ -862,7 +862,7 @@ reconciled against measurement right after recovery).
 | 1 | Messaging channels | 26 channels + duplicate suppression across the delivery path / Jarvis has 2 | Half choice, half time — the owner locked the scope ("exclude Telegram, Slack and Discord only", 2026-07-04) and two is what one person can maintain. The inconvenience is real: **if you only use Telegram, you cannot approve from your phone.** On duplicates, **23 of their 26 channels (88%) are in the same position as Jarvis** |
 | 2 | Tests & CI | ~120,000 test calls · 86 CI lanes / Jarvis has 1,664 · 5 | Mostly a size difference — our production code is 1/86th, so per thousand lines it is 41 vs 27 (1.6×). But **having zero tooling to measure which code never runs** is homework with no excuse |
 | 3 | Feature breadth | 152 extensions · iOS/Android apps · UI in 21 languages / Jarvis has 114+ skills · macOS and Windows | Mostly choice — **83 of their 149 manifests (56%) are per-vendor adapters**, so the two sides count different things. Having no marketplace is also a choice (our installer rejects any file absent from the signed manifest, which cannot coexist with an open one) — the cost is that **you cannot install someone else's add-on**. No Linux, however, is homework: the code is ready and only the release matrix has no slot |
-| 4 | Users & community | 386k stars · hundreds of contributors · major press / Jarvis has 28 stars · 53 forks | Mostly direction and time — **publishing externally is blocked without owner approval**, so going public is the exception (the repo and releases are public; 20,624 asset downloads across the last 12 releases). But **not having proven "is this better than a single AI?"** is homework — we ran the same tasks and our pipeline lost 2–0 to a single agent (raw evidence was summarized away between stages) |
+| 4 | Users & community | 386k stars · hundreds of contributors · major press / Jarvis has 28 stars · 53 forks | Mostly direction and time — **publishing externally is forbidden without owner approval**, so going public is the exception (the repo and releases are public; 20,624 asset downloads across the last 12 releases). But **not having proven "is this better than a single AI?"** is homework — we ran the same tasks and our pipeline lost 2–0 to a single agent (raw evidence was summarized away between stages) |
 | 5 | Documentation | 770 documents · auto-translated into 20 languages / Jarvis has 254, Korean | Choice — the primary readers of those documents are **programs, not people** (directives are injected into each agent, and a failed injection stops it from starting). An English README exists. Having **no documentation site** is homework |
 
 ### Where the differences come from — one paragraph
