@@ -1,6 +1,9 @@
 //! Real files under an isolated pack. No live daemon or real seat is started.
 use super::*;
 
+/// The number of this build: the status looks an attempt up under it, so a fixed one fails with the next release.
+const V: &str = env!("CARGO_PKG_VERSION");
+
 fn pack_at(case: &str) -> PathBuf {
     let root = std::env::temp_dir()
         .join(format!("living-{case}-{}", std::process::id()))
@@ -9,12 +12,12 @@ fn pack_at(case: &str) -> PathBuf {
     for &(rel, text) in pack::PACK_ALL.iter().filter(|(p, _)| is_rule(p)) {
         fs::write(root.join(rel), text).unwrap();
     }
-    fs::write(root.join(".pack-version"), "0.15.6").unwrap();
+    fs::write(root.join(".pack-version"), V).unwrap();
     root
 }
 
 fn first_start(root: &Path) {
-    activation::after_install(root, "0.15.6");
+    activation::after_install(root, V);
 }
 
 #[test]
@@ -89,14 +92,14 @@ fn off_before_upgrade_blocks_every_rule_write() {
     stage_defaults(
         &root,
         pack::PackScope::Base,
-        "0.15.6",
+        V,
         &[("soul.md", "different")],
     )
     .unwrap();
     first_start(&root);
     assert_eq!(active(&root).unwrap(), before);
     assert!(!root.join(APPROVED).exists());
-    assert!(!root.join("round/_incoming/rules-0.15.6.json").exists());
+    assert!(!root.join(format!("round/_incoming/rules-{V}.json")).exists());
     assert_eq!(read(&root, ".living-rules").unwrap(), "off\n");
 }
 
@@ -237,14 +240,14 @@ fn update_keeps_existing_approved_source_and_queues_new_defaults() {
     stage_defaults(
         &root,
         pack::PackScope::Base,
-        "0.15.6",
+        V,
         &[("soul.md", "next")],
     )
     .unwrap();
     first_start(&root);
     assert_eq!(read(&root, APPROVED).unwrap(), proof);
     assert_eq!(for_delivery(&root).unwrap(), files);
-    assert_eq!(incoming(&root, "0.15.6").unwrap()["soul.md"], "next");
+    assert_eq!(incoming(&root, V).unwrap()["soul.md"], "next");
     fs::write(root.join("soul.md"), "damaged").unwrap();
     assert_eq!(
         for_delivery(&root).unwrap()["soul.md"],
@@ -500,7 +503,7 @@ fn actfix_first_seed_and_held_upgrade() {
         for p in old.keys() {
             assert!(preserve(&root, scope, p));
         }
-        stage_defaults(&root, scope, "0.15.6", pack::PACK_ALL).unwrap();
+        stage_defaults(&root, scope, V, pack::PACK_ALL).unwrap();
         first_start(&root);
         assert_eq!(sums(&active(&root).unwrap()), sums(&old));
         assert!(!root.join(APPROVED).exists());
