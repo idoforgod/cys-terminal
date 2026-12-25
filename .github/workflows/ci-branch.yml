@@ -107,13 +107,15 @@ jobs:
           #   CI 에서는 미설정(= 리포 루트). 판정 로직은 루트와 무관하다.
           ROOT = os.environ.get("LANE_GATE_ROOT", ".")
 
+          # 0157: a lane may stand in two files ("a + b"): they are read as one text. The six macOS test jobs of the tag lane
+          #   run in mac-tests.yml, and mac-tests-gate in release.yml asks for their green.
           def _read(path):
-              return open(os.path.join(ROOT, path), encoding="utf-8").read()
+              return "\n".join(open(os.path.join(ROOT, p), encoding="utf-8").read() for p in path.split(" + "))
 
           # 팩 테스트를 실행하는 **모든** 레인. 여기 없는 워크플로우는 대조 밖이다(한계 6).
           LANES = {
               "ci-branch":    ".github/workflows/ci-branch.yml",
-              "release":      ".github/workflows/release.yml",
+              "release":      ".github/workflows/release.yml + .github/workflows/mac-tests.yml",
               "pack-release": ".github/workflows/pack-release.yml",
           }
 
@@ -409,6 +411,12 @@ jobs:
                   "release 레인에 넣지 않는 이유: 그 게이트 잡은 태그 push 때만 돌고 checkout 이 없다(permissions: contents/actions "
                   "read) — 검체를 돌릴 체크아웃이 없고, 태그 전에 붉어져야 쓸모가 있는 검체를 태그 레인에 두면 늦다. "
                   "pack-release 에는 그 스텝이 없다 — 편입하면 잴 대상이 없는 근거 없는 목록이 된다.",
+              ),
+              "test_mac_tests_gate": (
+                  {"ci-branch"},
+                  "scripts/tests/ suite, not a pack suite (0157-OWNRUN). It cuts the judge of mac-tests-gate out of release.yml, runs it "
+                  "on 15 groups of answers and compares its six names with the jobs of mac-tests.yml. The release lane has no checkout "
+                  "in that gate, and a red there would come after the tag; pack-release has no such gate.",
               ),
               # ★0.14.55 P8 T-H06-B — 덤프가 windows-health 의 실패 파서를 끊지 않는지, 실제 파서로 잰다.
               "test_h06_dump_survives_failures_parser": (
@@ -1864,6 +1872,15 @@ jobs:
           set -euo pipefail
           f="scripts/tests/test_release_gate_pop.py"
           [ -f "$f" ] || { echo "Missing release gate population controls: $f" >&2; exit 1; }
+          PYTHONDONTWRITEBYTECODE=1 python3 "$f"
+
+      - name: judge of the Mac tests gate (0157-OWNRUN)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          f="scripts/tests/test_mac_tests_gate.py"
+          [ -f "$f" ] || { echo "Missing Mac tests gate controls: $f" >&2; exit 1; }
           PYTHONDONTWRITEBYTECODE=1 python3 "$f"
 
       # ★(0.14.55 P8 · T-H06-B) windows-health 의 failures.py 를 떼어 돌려 덤프가 잘리지 않는지 잰다.

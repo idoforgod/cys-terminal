@@ -17,12 +17,12 @@ ROOT = Path(__file__).resolve().parents[2]
 BASH = os.environ.get("CYSD_STEP_BASH") or shutil.which("bash") or "/bin/bash"
 MARKER_STEPS = [
     ("ci-branch.yml", "C8 UNMEASURED marker gate (C8 python3 marker only · branch macOS)", ["cysd-mac.log"]),
-    ("release.yml", "C8 UNMEASURED marker gate (release native macOS)", ["c8-release-cysd.log"]),
+    ("mac-tests.yml", "C8 UNMEASURED marker gate (release native macOS)", ["c8-release-cysd.log"]),
     ("windows-health.yml", "C8 UNMEASURED marker gate (C8 python3 marker only · Windows full and hwmon)", ["cysd-win/cargo.log", "hwmon-win/cargo.log"]),
 ]
 NAME_STEPS = [
     ("ci-branch.yml", "C8 native test names (branch macOS full group)", "cysd-mac.log"),
-    ("release.yml", "C8 native test names (release macOS full group)", "c8-release-cysd.log"),
+    ("mac-tests.yml", "C8 native test names (release macOS full group)", "c8-release-cysd.log"),
 ]
 
 def import_script(name):
@@ -39,7 +39,7 @@ def marker():
 # Any other cysd test run must use filters that cannot select a C8 native test (native_selection below).
 GATED_CYSD_LEGS = {
     ("ci-branch.yml", "cargo test --bin cysd (데몬 단위 검체 · 브랜치 레인 편입 · macOS)"): "cysd-mac.log",
-    ("release.yml", "cargo test --bin cysd (릴리스 macOS 네이티브 · C8 로그)"): "c8-release-cysd.log",
+    ("mac-tests.yml", "cargo test --bin cysd (릴리스 macOS 네이티브 · C8 로그)"): "c8-release-cysd.log",
     ("windows-health.yml", "cargo test --bin cysd 감독자 축 (Windows 실기 · IG-31 · 비차단 A10 1단계 · trial, red does not block)"): "cysd-win/cargo.log",
     ("windows-health.yml", "cargo test --bin cysd hwmon 검체 (Windows 실기 · 비차단 · 위 전량 스텝과 별개)"): "hwmon-win/cargo.log",
 }
@@ -413,7 +413,7 @@ class ReaderFixture(unittest.TestCase):
         step = extract_step(str(ROOT / ".github" / "workflows" / workflow), step_name)
         self.assertNotIn("continue-on-error", step, "marker/name gate must remain blocking")
         self.assertIn("always()", step.get("if", ""), "reader must survive cargo failure/continue-on-error")
-        if workflow == "release.yml":
+        if workflow == "mac-tests.yml":
             self.assertEqual(step["if"], "always() && matrix.target == 'aarch64-apple-darwin'")
         else:
             self.assertEqual(step["if"], "always()")
@@ -640,7 +640,7 @@ class C8WorkflowReaderTests(ReaderFixture):
         self.assertLess(body.index(line), body.index("schtasks"))
 
     def test_release_cargo_capture_keeps_its_exit(self):
-        step = extract_step(str(ROOT / ".github/workflows/release.yml"), "cargo test --bin cysd (릴리스 macOS 네이티브 · C8 로그)")
+        step = extract_step(str(ROOT / ".github/workflows/mac-tests.yml"), "cargo test --bin cysd (릴리스 macOS 네이티브 · C8 로그)")
         phoenix = self.root / "cysjavis-pack/bin/tests"
         phoenix.mkdir(parents=True)
         (phoenix / "test_phoenix_fixture.py").write_text("# isolated successful prerequisite\n", encoding="utf-8")
@@ -664,9 +664,12 @@ class C8WorkflowReaderTests(ReaderFixture):
             self.assertEqual([x for x in invoked if x.startswith("test")], ["test --bin cysd -- --test-threads=1 --skip hwmon::"])
 
 class ReleaseTestJobs(unittest.TestCase):
-    """0157-SPLIT: the long tests stand beside the build. What still holds the release is `needs` of pack-artifacts."""
-    def jobs(self):
-        lines = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8").splitlines()
+    """0157: the long tests stand beside the build, the six macOS ones in a run of their own (mac-tests.yml).
+    What still holds the release is `needs` of pack-artifacts, and mac-tests-gate in it asks for that run."""
+    MAC = {"tests-mac-" + name for name in ("cysd", "lib", "lib-repair", "phoenix", "todo-1", "todo-2")}
+
+    def jobs(self, workflow="release.yml"):
+        lines = (ROOT / ".github/workflows" / workflow).read_text(encoding="utf-8").splitlines()
         heads = [i for i, line in enumerate(lines) if re.match(r"^  [A-Za-z0-9_-]+:\s*$", line) and i > lines.index("jobs:")]
         return {lines[i].strip()[:-1]: [line for line in lines[i + 1:end] if not line.lstrip().startswith("#")]
                 for i, end in zip(heads, heads[1:] + [len(lines)])}
@@ -678,23 +681,30 @@ class ReleaseTestJobs(unittest.TestCase):
     def test_the_pack_job_waits_for_every_other_job(self):
         jobs = self.jobs()
         self.assertIn("build", jobs)
-        self.assertGreaterEqual(len([name for name in jobs if name.startswith("tests-")]), 7)
+        self.assertIn("mac-tests-gate", jobs)
+        self.assertEqual(set(self.jobs("mac-tests.yml")), self.MAC, "a macOS test job is lost, or a job stands here that nobody asks for")
+        self.assertFalse(self.MAC & set(jobs), "a macOS test job stands in both files")
+        self.assertGreaterEqual(len([name for name in jobs if name.startswith("tests-")]) + len(self.MAC), 7)
         self.assertEqual(self.needs(jobs["pack-artifacts"]), set(jobs) - {"pack-artifacts"},
                          "a job that pack-artifacts does not need can be red while the draft is finished")
 
     def test_no_test_job_is_optional_or_waits_for_the_build(self):
-        for name, body in self.jobs().items():
+        for name, body in [*self.jobs().items(), *self.jobs("mac-tests.yml").items()]:
             if not name.startswith("tests-"):
                 continue
             with self.subTest(job=name):
                 self.assertFalse([line for line in body if "continue-on-error" in line], "a red test must stay red")
                 self.assertFalse([line for line in body if re.match(r"^    if:", line)], "a job condition can switch the tests off")
+                if name in self.MAC:   # a run of its own: it can wait for another of the six and for nothing else
+                    self.assertEqual(any(line.startswith("    needs:") for line in body), bool(self.needs(body)), "needs in a form this test cannot read")
+                    self.assertTrue(self.needs(body) <= self.MAC)
+                    continue
                 self.assertTrue({"windows-health-gate", "copy-drift-gate"} <= self.needs(body))
                 self.assertNotIn("build", self.needs(body))
 
     def test_the_two_lib_jobs_are_exact_complements(self):
         runs = [line.split("cargo test --lib -- ", 1)[1].strip()
-                for name, body in self.jobs().items() if name.startswith("tests-")
+                for name, body in [*self.jobs().items(), *self.jobs("mac-tests.yml").items()] if name.startswith("tests-")
                 for line in body if "cargo test --lib -- " in line]
         self.assertEqual(sorted(runs), ["--test-threads=1 --skip repair::", "--test-threads=1 repair::"])
 

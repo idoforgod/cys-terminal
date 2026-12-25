@@ -246,6 +246,8 @@ REFERENCING_FILES = (  # 정렬 key=str(코드포인트 순 · LC_ALL=C sort 와
     #   대조 스텝은 step-level `env:` 로 건다. 봉인이 필요한 이유가 이 레인에서는 특히 구체적이다:
     #   검증 대상이 **동봉 런타임 트리 자신**이라, 판독기가 그 트리 안에 __pycache__ 를 새로 쓰면
     #   자기가 검사할 대상을 오염시켜 '추가 파일' 오탐을 만든다(SEAL-1 과 같은 계급).
+    # 0157-OWNRUN: the six Mac jobs of release.yml, moved with their sealed python calls. No new python entry point.
+    ".github/workflows/mac-tests.yml",
     ".github/workflows/release.yml",
     ".github/workflows/windows-build.yml",
     # 0.14.52 seal audit: New C8 marker reader sets the seal on its selected Python child.

@@ -109,7 +109,7 @@ import os, re, sys
 STRICT = sys.argv[1] == "1"
 LANES = {
     "ci-branch":    ".github/workflows/ci-branch.yml",
-    "release":      ".github/workflows/release.yml",
+    "release":      ".github/workflows/release.yml + .github/workflows/mac-tests.yml",
     "pack-release": ".github/workflows/pack-release.yml",
 }
 DIRS = tuple(d for d in os.environ.get(
@@ -177,7 +177,7 @@ SB, SE = "LANE-GATE-SELF-BEGIN", "LANE-GATE-SELF-END"
 
 def names(path):
     found, skip = set(), False
-    for line in open(path, encoding="utf-8").read().splitlines():
+    for line in "\n".join(open(p, encoding="utf-8").read() for p in path.split(" + ")).splitlines():   # "a + b" = one lane in two files
         if SB in line:
             skip = True; continue
         if SE in line:
@@ -565,7 +565,7 @@ DOC_OK_EOF
   MUT_ROOT="$SELF_TMP/mut"
   mut_reset() {
     rm -rf "$MUT_ROOT"; mkdir -p "$MUT_ROOT/.github/workflows"
-    for w in ci-branch release pack-release windows-build windows-health; do
+    for w in ci-branch release mac-tests pack-release windows-build windows-health; do
       cp ".github/workflows/$w.yml" "$MUT_ROOT/.github/workflows/$w.yml"
     done
   }
@@ -593,6 +593,15 @@ t = t.replace("test_pyseal_census", "test_pyseal_censux")     # 한 레인에서
 open(p, "w", encoding="utf-8", newline="").write(t)
 PYM
   mut_expect 1 "이름 변조(pack-release 만 test_pyseal_censux)" "test_pyseal_census"
+  # 0157: the second file of the tag lane is really read: a test name taken out of mac-tests.yml alone turns the gate red.
+  mut_reset; python3 - "$MUT_ROOT/.github/workflows/mac-tests.yml" <<'PYM'
+import sys
+p = sys.argv[1]; t = open(p, encoding="utf-8").read()
+assert t.count("test_ceo_composition") >= 1, "변이 앵커 부재(mac-tests test_ceo_composition)"
+t = t.replace("test_ceo_composition", "")
+open(p, "w", encoding="utf-8", newline="").write(t)
+PYM
+  mut_expect 1 "이름 소거(mac-tests 의 test_ceo_composition)" "test_ceo_composition"
   mut_reset; python3 - "$MUT_ROOT/.github/workflows/pack-release.yml" <<'PYM'
 import sys
 p = sys.argv[1]; t = open(p, encoding="utf-8").read()

@@ -131,11 +131,15 @@ _LANES = {
     "release": os.path.join(ROOT, ".github/workflows/release.yml"),
     "pack-release": os.path.join(ROOT, ".github/workflows/pack-release.yml"),
 }
+# 0157: the tag lane stands in two files; mac-tests-gate in release.yml asks for the run of mac-tests.yml.
+_MAC = os.path.join(ROOT, ".github/workflows/mac-tests.yml")
+def _lane_read(lane):
+    return "\n".join(open(p, encoding="utf-8").read() for p in ([_LANES[lane], _MAC] if lane == "release" else [_LANES[lane]]))
 _lane_txt = {}
 for lane, p in _LANES.items():
     try:
         _lane_txt[lane] = "".join(re.sub(r"#.*$", "", ln) for ln in
-                                  open(p, encoding="utf-8").read().splitlines(True))
+                                  _lane_read(lane).splitlines(True))
     except OSError as e:
         _lane_txt[lane] = ""
         check("3-레인파일판독:%s" % lane, False, str(e))
@@ -280,7 +284,7 @@ G._fleet_hard_hold("below", now=99000.0, thr=7.0)
 # ── ⑧ 레인 배선(reviewer-claude major · reviewer-codex minor) ────────────────
 # ⓐ release.yml `build` 잡은 매트릭스에 windows-latest 를 포함한다 — POSIX 전용 검체를 `if:`
 #    없이 걸면 그 레그가 적색 → pack-artifacts 미실행 → 팩 자산 0 → **공개 발행 0**.
-_rel = open(_LANES["release"], encoding="utf-8").read() if os.path.isfile(_LANES["release"]) else ""
+_rel = _lane_read("release") if os.path.isfile(_LANES["release"]) else ""
 _leg1 = re.search(r"- name: 팩 검체 — 자원 게이트[^\n]*leg1\)\n((?:\s+\S[^\n]*\n)+?)\s+run:", _rel)
 check("8a-leg1레그고정", bool(_leg1) and "matrix.target == 'aarch64-apple-darwin'" in _leg1.group(1),
       "leg1 스텝 머리말=%r" % (_leg1.group(1) if _leg1 else None))
@@ -292,7 +296,7 @@ check("8b-훅검체해석기가bash", '["sh", HOOK]' not in _seat and "[BASH, HO
 # ⓒ GitHub 의 `shell: bash` 는 `-e` 다 — `python3 …` 뒤에 맨 `r=$?` 를 두면 첫 실패에서 스텝이
 #    즉시 끝나 로그 꼬리·::error::·나머지 검체·`exit $rc` 집계가 하나도 안 돈다.
 for lane, p in _LANES.items():
-    txt = open(p, encoding="utf-8").read() if os.path.isfile(p) else ""
+    txt = _lane_read(lane) if os.path.isfile(p) else ""
     blocks = re.findall(r"- name: 팩 검체 — 자원 게이트[^\n]*\n(?:.*?\n)*?          exit \$rc\n", txt)
     check("8c-%s:스텝존재" % lane, len(blocks) >= 1, "발견 %d" % len(blocks))
     bad = [b for b in blocks if re.search(r'python3 "\$[fg]"[^\n]*\n\s+r=\$\?', b)]
