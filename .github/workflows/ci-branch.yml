@@ -967,6 +967,58 @@ jobs:
         with:
           key: ci-branch
 
+      # 0157: the next two steps are the only ones of this job that compile the app; they stood at its end (minute 241 to 249).
+      # ★W-CI2(2026-08-21 · Wave 2): `cargo test -p cys-app --bins` — GUI env 대칭 핀 편입.
+      #   전수 실측(cargo test grep): cys-app(src-tauri) 크레이트 테스트를 돌리는 CI 레인이
+      #   **0곳**이었다 — release.yml 은 루트 크레이트만(--bin cysd·--lib·--bin cys ×2잡),
+      #   windows-health 도 루트만, pack-release 는 cargo test 자체가 없다. 그래서 f524e92 의
+      #   회귀 핀 gui_spawn_env_matches_pane_spawn_env(GUI 직스폰 env 키집합 ⊇ pane 공용 규약
+      #   cys::spawn_env_pairs — cp949 Windows 부트 즉사·HOME 붕괴 재발 차단)를 포함한 bin
+      #   테스트 43종 전부가 CI 밖이었다. 크레이트명 cys-app 은 src-tauri/Cargo.toml 실측값.
+      #   위 리허설과 같은 A10 순서를 따라 릴리스 레인 직행은 하지 않는다 — 이 스텝 1사이클
+      #   green 후 release.yml 승격 검토. pack-release(ubuntu) 편입은 부적격: tauri 스택이
+      #   시스템 webkit 계 의존을 요구하고 그 레인은 manifest emit 용 `cys` 만 빌드한다.
+      # ⚠스텁 스테이징 근거(실측 2026-08-21): tauri-build 2.6.2 는 bundle 자원(externalBin
+      #   사이드카·resources·frontendDist)의 **실존만** 검사하고 이 잡은 번들·webview 를 만들지
+      #   않는다. ui/dist·binaries·resources·runtime 은 전부 .gitignore 라 신선 체크아웃에 없고,
+      #   없으면 빌드 스크립트가 "resource path … doesn't exist" 로 즉사한다(실측). bundle-prep
+      #   전체 실행(UI bun 빌드+release 빌드)은 이 레인 범위 밖(파일 머리 주석)이라 빈 스텁으로
+      #   존재 계약만 충족한다 — 스텁 환경 신선 체크아웃에서 43/43 통과 실측(자원 내용 무의존).
+      #   touch 는 기존 파일을 절단하지 않아 실물 스테이징이 있는 로컬 재현과도 공존한다.
+      # 예산: 콜드 시 tauri 의존 그래프 추가 빌드 수 분(위 Rust cache 가 흡수) · 웜 실측 1s 미만.
+      - name: cargo test -p cys-app --bins (GUI env 대칭 핀 · macOS)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # 핀 실존 단언(이 리포 관례) — cargo test 필터는 0매치도 초록이라 존재를 먼저 못박는다.
+          grep -q "fn gui_spawn_env_matches_pane_spawn_env" src-tauri/src/main.rs \
+            || { echo "GUI env 대칭 핀 부재: src-tauri/src/main.rs (f524e92 회귀·git add 누락 의심)" >&2; exit 1; }
+          mkdir -p ui/dist src-tauri/binaries src-tauri/resources src-tauri/runtime
+          triple="$(rustc -vV | sed -n 's/^host: //p')"
+          touch "src-tauri/binaries/cys-$triple" "src-tauri/binaries/cysd-$triple" \
+                src-tauri/resources/pack.tar.gz src-tauri/resources/pack-manifest.json
+          CYS_PACK_DIR="$(mktemp -d)" cargo test -p cys-app --bins -- --test-threads=1
+
+      # ★윈도우 교차 타입체크(2026-09-11 · v0.14.34 윈도우 빌드 파손 재발 방지 · W-2-e/P1 · CEO 승인).
+      #   왜: 이 레인은 macOS 만 컴파일해 윈도우 cfg 파손(v0.14.34 — src-tauri/src/main.rs 의 유닉스 전용
+      #   dev/ino 가 cfg 밖)을 원리적으로 못 봤다. 태그 전 점검(docs/RELEASE.md §0-C · scripts/pre-tag-ci-check.py)이
+      #   같은 SHA 의 ci-branch 초록을 태그 조건으로 요구하므로, 여기 얹으면 윈도우 컴파일이 사람의 규율이 아니라
+      #   기계로 태그 전에 집행된다. 윈도우 러너 불요 — 맥에서 x86_64-pc-windows-msvc cfg 로 cargo check 한다
+      #   (네이티브 산출물 우회 4곳은 스크립트 머리말).
+      #   ★실패 = 잡 실패(경고로 흘리지 않는다) · 조용한 skip 없음: 스크립트 exit 2(판정 불가 — 타깃·도구 부재·
+      #     우회 실패·cys-app 미검사)도 실패다. `if:`·continue-on-error 를 달지 않는다(돌지 않는 초록 금지).
+      #   ⚠정직한 한계: 타입체크·린트만 증명한다 — 링크·NSIS·런타임은 windows-build·release 레인 몫이다.
+      #     이 스텝이 GitHub 러너에서 실제로 도는지는 이 스텝을 담은 커밋의 첫 push 에서 처음 확인된다
+      #     (작성 시점 실측은 로컬 macOS 뿐).
+      - name: 윈도우 교차 타입체크 (scripts/win-typecheck.sh · cys-app 전체 · macOS)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup target add x86_64-pc-windows-msvc
+          sh scripts/win-typecheck.sh
+
       # 게이트 대장 회귀 65종(javis_report_gate + javis_gate_check). v0.13.17 까지 이 스위트는
       # CI 에도 릴리스 게이트 문서에도 편입돼 있지 않았다(실측) — 게이트 코어를 고치면서 자동
       # 검증이 전무했다는 뜻이라 여기서 편입한다. 파리티 목록과 동형으로 파일 존재도 게이트한다.
@@ -1942,38 +1994,6 @@ jobs:
           set -euo pipefail
           CYS_PACK_DIR="$(mktemp -d)" cargo test --lib -- --test-threads=1
 
-      # ★W-CI2(2026-08-21 · Wave 2): `cargo test -p cys-app --bins` — GUI env 대칭 핀 편입.
-      #   전수 실측(cargo test grep): cys-app(src-tauri) 크레이트 테스트를 돌리는 CI 레인이
-      #   **0곳**이었다 — release.yml 은 루트 크레이트만(--bin cysd·--lib·--bin cys ×2잡),
-      #   windows-health 도 루트만, pack-release 는 cargo test 자체가 없다. 그래서 f524e92 의
-      #   회귀 핀 gui_spawn_env_matches_pane_spawn_env(GUI 직스폰 env 키집합 ⊇ pane 공용 규약
-      #   cys::spawn_env_pairs — cp949 Windows 부트 즉사·HOME 붕괴 재발 차단)를 포함한 bin
-      #   테스트 43종 전부가 CI 밖이었다. 크레이트명 cys-app 은 src-tauri/Cargo.toml 실측값.
-      #   위 리허설과 같은 A10 순서를 따라 릴리스 레인 직행은 하지 않는다 — 이 스텝 1사이클
-      #   green 후 release.yml 승격 검토. pack-release(ubuntu) 편입은 부적격: tauri 스택이
-      #   시스템 webkit 계 의존을 요구하고 그 레인은 manifest emit 용 `cys` 만 빌드한다.
-      # ⚠스텁 스테이징 근거(실측 2026-08-21): tauri-build 2.6.2 는 bundle 자원(externalBin
-      #   사이드카·resources·frontendDist)의 **실존만** 검사하고 이 잡은 번들·webview 를 만들지
-      #   않는다. ui/dist·binaries·resources·runtime 은 전부 .gitignore 라 신선 체크아웃에 없고,
-      #   없으면 빌드 스크립트가 "resource path … doesn't exist" 로 즉사한다(실측). bundle-prep
-      #   전체 실행(UI bun 빌드+release 빌드)은 이 레인 범위 밖(파일 머리 주석)이라 빈 스텁으로
-      #   존재 계약만 충족한다 — 스텁 환경 신선 체크아웃에서 43/43 통과 실측(자원 내용 무의존).
-      #   touch 는 기존 파일을 절단하지 않아 실물 스테이징이 있는 로컬 재현과도 공존한다.
-      # 예산: 콜드 시 tauri 의존 그래프 추가 빌드 수 분(위 Rust cache 가 흡수) · 웜 실측 1s 미만.
-      - name: cargo test -p cys-app --bins (GUI env 대칭 핀 · macOS)
-        if: ${{ !cancelled() }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          # 핀 실존 단언(이 리포 관례) — cargo test 필터는 0매치도 초록이라 존재를 먼저 못박는다.
-          grep -q "fn gui_spawn_env_matches_pane_spawn_env" src-tauri/src/main.rs \
-            || { echo "GUI env 대칭 핀 부재: src-tauri/src/main.rs (f524e92 회귀·git add 누락 의심)" >&2; exit 1; }
-          mkdir -p ui/dist src-tauri/binaries src-tauri/resources src-tauri/runtime
-          triple="$(rustc -vV | sed -n 's/^host: //p')"
-          touch "src-tauri/binaries/cys-$triple" "src-tauri/binaries/cysd-$triple" \
-                src-tauri/resources/pack.tar.gz src-tauri/resources/pack-manifest.json
-          CYS_PACK_DIR="$(mktemp -d)" cargo test -p cys-app --bins -- --test-threads=1
-
       # D5 checks the 0.15.6 row 6 PATH hook plus A5248 real-uninstall task cleanup.
       # A5248 requires a real-template CI compile and a Windows run. CEO A5457 approved these combined pins after independent verification.
       # Check both the Git blob and CRLF checkout. Windows bundle config stays at v0.14.56.
@@ -1992,25 +2012,6 @@ jobs:
           [ "$got_nsh" = "$want_nsh" ] || { echo "::error::D5 permits only the combined 0.15.6 row 6 + A5248 NSIS hook at the pinned blob" >&2; exit 1; }
           [ "$got_nsh_tree" = "$want_nsh_tree" ] || { echo "::error::D5 hook checkout differs from the combined 0.15.6 row 6 + A5248 CRLF bytes (sha256 $got_nsh_tree)" >&2; exit 1; }
           [ "$got_win" = "$want_win" ] || { echo "::error::D5 Windows bundle configuration differs from the v0.14.56 pin" >&2; exit 1; }
-
-      # ★윈도우 교차 타입체크(2026-09-11 · v0.14.34 윈도우 빌드 파손 재발 방지 · W-2-e/P1 · CEO 승인).
-      #   왜: 이 레인은 macOS 만 컴파일해 윈도우 cfg 파손(v0.14.34 — src-tauri/src/main.rs 의 유닉스 전용
-      #   dev/ino 가 cfg 밖)을 원리적으로 못 봤다. 태그 전 점검(docs/RELEASE.md §0-C · scripts/pre-tag-ci-check.py)이
-      #   같은 SHA 의 ci-branch 초록을 태그 조건으로 요구하므로, 여기 얹으면 윈도우 컴파일이 사람의 규율이 아니라
-      #   기계로 태그 전에 집행된다. 윈도우 러너 불요 — 맥에서 x86_64-pc-windows-msvc cfg 로 cargo check 한다
-      #   (네이티브 산출물 우회 4곳은 스크립트 머리말).
-      #   ★실패 = 잡 실패(경고로 흘리지 않는다) · 조용한 skip 없음: 스크립트 exit 2(판정 불가 — 타깃·도구 부재·
-      #     우회 실패·cys-app 미검사)도 실패다. `if:`·continue-on-error 를 달지 않는다(돌지 않는 초록 금지).
-      #   ⚠정직한 한계: 타입체크·린트만 증명한다 — 링크·NSIS·런타임은 windows-build·release 레인 몫이다.
-      #     이 스텝이 GitHub 러너에서 실제로 도는지는 이 스텝을 담은 커밋의 첫 push 에서 처음 확인된다
-      #     (작성 시점 실측은 로컬 macOS 뿐).
-      - name: 윈도우 교차 타입체크 (scripts/win-typecheck.sh · cys-app 전체 · macOS)
-        if: ${{ !cancelled() }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          rustup target add x86_64-pc-windows-msvc
-          sh scripts/win-typecheck.sh
 
   # ═══════════════════════════════════════════════════════════════════════════
   # 잡2 — 부트스트랩 건강성 러너 **전량**(macos-latest · 2026-08-24 M4)
