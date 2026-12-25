@@ -61,13 +61,14 @@ describe("G the grid", () => {
     const wrong = perms([1, 2, 3, 4, 5]).filter((o) => JSON.stringify(picture(arrive(o))) !== JSON.stringify(FIVE));
     expect(wrong).toEqual([]);
   });
-  test("G3 two across: the master's half and one column for all others, equal heights", () => {
+  test("G3 two across: the master's third and one column for all others, equal heights", () => {
     sl.setAcross(2);
-    expect(picture(SL.roleLayout([4, 1, 3, 5, 2], roleOf))).toEqual({ 1: box(0, 0, 0.5, 1), 2: box(0.5, 0, 0.5, 0.25), 3: box(0.5, 0.25, 0.5, 0.25), 5: box(0.5, 0.5, 0.5, 0.25), 4: box(0.5, 0.75, 0.5, 0.25) });
+    expect(picture(SL.roleLayout([4, 1, 3, 5, 2], roleOf))).toEqual({ 1: box(0, 0, f, 1), 2: box(f, 0, 2 * f, 0.25), 3: box(f, 0.25, 2 * f, 0.25), 5: box(f, 0.5, 2 * f, 0.25), 4: box(f, 0.75, 2 * f, 0.25) });
   });
-  test("G4 one across: one column, everybody the full width, the master on top", () => {
+  test("G4 one across: the master's third and one column beside it; without a master one column, everybody the full width", () => {
     sl.setAcross(1);
-    expect(picture(SL.roleLayout([4, 1, 3], roleOf))).toEqual({ 1: box(0, 0, 1, f), 3: box(0, f, 1, f), 4: box(0, 2 * f, 1, f) });
+    expect(picture(SL.roleLayout([4, 1, 3], roleOf))).toEqual({ 1: box(0, 0, f, 1), 3: box(f, 0, 2 * f, 0.5), 4: box(f, 0.5, 2 * f, 0.5) });
+    expect(picture(SL.roleLayout([4, 2, 3], roleOf))).toEqual({ 2: box(0, 0, 1, f), 3: box(0, f, 1, f), 4: box(0, 2 * f, 1, f) });
   });
   test("G5 a department of eleven: five rows of equal height, nobody under one third, the master still alone", () => {
     const p = picture(arrive([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]));
@@ -129,7 +130,7 @@ describe("N how many stand side by side: three with 80 columns each, two with 60
   test("N3 no width yet (a hidden window, no font): no answer, and what was known stays", () => {
     for (const [px, cell] of [[0, 7.8], [900, 0], [NaN, 7.8], [900, NaN]]) expect(sl.acrossFor(px, cell)).toBe(0);
     expect([sl.setAcross(2), sl.setAcross(2), sl.setAcross(0), sl.setAcross(7)]).toEqual([true, false, false, false]);
-    expect(picture(SL.roleLayout([1, 2], roleOf))[1].w).toBe(0.5);
+    expect(picture(SL.roleLayout([2, 3, 5], roleOf))[2].w).toBe(0.5); // two across, a tab without a master
   });
 });
 
@@ -179,13 +180,13 @@ const sids = (t: LNode | null): number[] => Object.keys(picture(t, true)).map(Nu
 const fnOf = (n: string) => { const i = SRC.search(new RegExp(`\\n(async )?function ${n}\\(`)); if (i < 0) throw new Error(`main.ts has no function ${n}`); return SRC.slice(i + 1, SRC.indexOf("\n}\n", i) + 2); };
 
 /** The real lines of start() that read the saved layout, up to the counters. */
-function load(saved: Any): { workspaces: Any[]; activeWs: number } {
+function load(saved: Any, px = 2000): { workspaces: Any[]; activeWs: number } {
   const a = SRC.indexOf('  try {\n    const saved = JSON.parse(localStorage.getItem(LAYOUT_KEY) ?? "null");');
   const b = SRC.indexOf("  // 카운터 보정:", a);
   expect([a > 0, b > a]).toEqual([true, true]);
   return new Function("SL", "localStorage", "LAYOUT_KEY", "UNTITLED", "root", "cellWidth",
     `with (SL) {\n${TS.transformSync(`let workspaces, groups, activeWs, wsCounter, groupCounter, csoSideDone = false, layoutLoaded = false;\n${fnOf("collectSids")}\n${fnOf("normalizeWorkspaces")}\n${SRC.slice(a, b)}`)}\nreturn { workspaces, activeWs }; }`,
-  )(SL, { getItem: () => JSON.stringify(saved) }, "cys-layout-v2", "non title", { clientWidth: 2000 }, () => 8);
+  )(SL, { getItem: () => JSON.stringify(saved) }, "cys-layout-v2", "non title", { clientWidth: px }, () => 8);
 }
 
 describe("M a layout saved by 0.15.6 (seat tabs) goes back into its department at the first start", () => {
@@ -251,6 +252,19 @@ describe("M a layout saved by 0.15.6 (seat tabs) goes back into its department a
   });
 });
 
+/** the real updateAcross and reanchorAuto over a workspace of `px` pixels and a cell of 8 */
+const world = (px: number, started = true) => {
+  const tabs: Any[] = [
+    { id: 2, socket: S, layoutManual: false, tree: SL.roleLayout([1, 2, 3, 4, 5], roleOf) },
+    { id: 3, socket: S, layoutManual: true, tree: row(pane(1, "master"), pane(2, "worker"), 0.41) },
+  ];
+  const root = { clientWidth: px, contains: () => true }, drawn: string[] = [];
+  const api = new Function("SL", "root", "workspaces", "started", "cellWidth", "render", "focusedSid", "setFocus", "document",
+    `with (SL) {\n${TS.transformSync(`${fnOf("reanchorAuto")}\n${fnOf("updateAcross")}`)}\nreturn updateAcross; }`,
+  )(SL, root, tabs, started, () => 8, () => drawn.push("render"), 2, () => drawn.push("focus"), { activeElement: null });
+  return { tabs, root, drawn, api };
+};
+
 describe("W the wiring in main.ts", () => {
   test("W1 there is no seat tab any more: no code makes one, asks for one or takes one away", () => {
     const code = SRC.split("\n").filter((l) => !/^\s*(\/\/|\/?\*)/.test(l)).map((l) => l.replace(/\s\/\/ .*$/, "")).join("\n");
@@ -264,22 +278,10 @@ describe("W the wiring in main.ts", () => {
     await run();
     expect([picture(ws.tree), ws.layoutManual]).toEqual([FIVE, false]);
   });
-  /** the real updateAcross and reanchorAuto over a workspace of `px` pixels and a cell of 8 */
-  const world = (px: number, started = true) => {
-    const tabs: Any[] = [
-      { id: 2, socket: S, layoutManual: false, tree: SL.roleLayout([1, 2, 3, 4, 5], roleOf) },
-      { id: 3, socket: S, layoutManual: true, tree: row(pane(1, "master"), pane(2, "worker"), 0.41) },
-    ];
-    const root = { clientWidth: px, contains: () => true }, drawn: string[] = [];
-    const api = new Function("SL", "root", "workspaces", "started", "cellWidth", "render", "focusedSid", "setFocus", "document",
-      `with (SL) {\n${TS.transformSync(`${fnOf("reanchorAuto")}\n${fnOf("updateAcross")}`)}\nreturn updateAcross; }`,
-    )(SL, root, tabs, started, () => 8, () => drawn.push("render"), 2, () => drawn.push("focus"), { activeElement: null });
-    return { tabs, root, drawn, api };
-  };
   test("W3 the window gets narrower, or the file list opens: two across; the tab the owner arranged stays; the focused pane keeps the focus", () => {
     const w = world(1400), mine = JSON.stringify(w.tabs[1].tree);
     w.api();
-    expect([picture(w.tabs[0].tree)[1].w, picture(w.tabs[0].tree)[2].h, JSON.stringify(w.tabs[1].tree) === mine]).toEqual([0.5, 0.25, true]);
+    expect([picture(w.tabs[0].tree)[1].w, picture(w.tabs[0].tree)[2].h, JSON.stringify(w.tabs[1].tree) === mine]).toEqual([round(f), 0.25, true]);
     expect(w.drawn).toEqual(["render", "focus"]);
     w.root.clientWidth = 2000;
     w.api();
@@ -288,10 +290,10 @@ describe("W the wiring in main.ts", () => {
   test("W3b wide, narrow, wide again: a tab of plain shells keeps the split the owner made (Cmd-D)", () => {
     const w = world(2000), two = row(pane(21), pane(22)), three = row(pane(31), col(pane(32), pane(33)));
     w.tabs.push({ id: 4, layoutManual: false, tree: two }, { id: 5, layoutManual: false, tree: three });
-    for (const [px, master] of [[900, 1], [1400, 0.5], [900, 1], [2000, round(f)]]) {
+    for (const [px, height] of [[900, 0.25], [1400, 0.25], [900, 0.25], [2000, 0.5]]) {
       w.root.clientWidth = px;
       w.api();
-      expect(picture(w.tabs[0].tree)[1].w).toBe(master); // the pass did run: the department follows the width
+      expect(picture(w.tabs[0].tree)[2].h).toBe(height); // the pass did run: the department follows the width
       expect([w.tabs[2].tree, w.tabs[3].tree]).toEqual([two, three]);
     }
   });
@@ -309,5 +311,86 @@ describe("W the wiring in main.ts", () => {
   test("W6 it is asked again when the workspace changes its width and when the letters change", () => {
     for (const fn of ["applyZoom", "applyFontFace"]) expect(fnOf(fn)).toContain("updateAcross();");
     expect(/new ResizeObserver\(\(\) => \{[^}]*updateAcross[^}]*\}\)\.observe\(root\);/.test(SRC)).toBe(true);
+  });
+});
+
+// The owner, 2026-12-24 23:38: 「현재 마스터 창은 손대지 말라. 마스터 창의 자리를 제외하고 나머지 영역에서 좁은 창 대안을 적용해야 한다.」
+describe("C the master's column stays as it is at every width; the grid lives in the rest", () => {
+  const HIS = box(0, 0, f, 1), WIDTHS = [90, 130, 150, 200, 249, 400]; // columns of the whole area, a letter of 8 px
+  /** what is wrong in the right part: outside the right two thirds, an overlap, a gap, or two side by side under 80 columns */
+  const wrong = (t: LNode | null, cols: number, head: number[] = [1]): string[] => {
+    const all = Object.entries(picture(t)).filter(([s]) => !head.includes(Number(s))).map(([s, r]) => ({ s, ...r }));
+    const bad = all.filter((r) => r.x < round(f) || r.x + r.w > 1.001 || r.y + r.h > 1.001).map((r) => `${r.s} is outside`);
+    if (Math.abs(all.reduce((n, r) => n + r.w * r.h, 0) - 2 * f) > 0.001) bad.push("a gap or an overlap");
+    for (const a of all) for (const b of all) {
+      const beside = a.s !== b.s && a.y < b.y + b.h - 0.001 && b.y < a.y + a.h - 0.001;
+      if (beside && a.x < b.x + b.w - 0.001 && b.x < a.x + a.w - 0.001) bad.push(`${a.s} over ${b.s}`);
+      if (beside && a.w * cols < 80) bad.push(`${a.s} beside ${b.s} with ${Math.floor(a.w * cols)} columns`);
+    }
+    return bad;
+  };
+  const resize = (w: ReturnType<typeof world>, cols: number) => { w.root.clientWidth = cols * 8; w.api(); };
+  test("C1 every width: his box is the left third, whole height; the others fill the right two thirds, nobody side by side under 80 columns", () => {
+    for (const cols of WIDTHS) {
+      const w = world(2400);
+      resize(w, cols);
+      expect([cols, picture(w.tabs[0].tree)[1], wrong(w.tabs[0].tree, cols)]).toEqual([cols, HIS, []]);
+    }
+  });
+  test("C2 wide, narrow, wide again: his box never moves, and the end is the picture of the beginning", () => {
+    const w = world(2400);
+    for (const cols of [90, 249, 130, 400, 200, 90, 249]) { resize(w, cols); expect([cols, picture(w.tabs[0].tree)[1]]).toEqual([cols, HIS]); }
+    expect(picture(w.tabs[0].tree)).toEqual(FIVE);
+  });
+  test("C3 a shell in his column (Cmd-D, beside him or below him): the column is the same object at every width, also when a seat arrives", () => {
+    for (const head of [row(pane(1, "master"), pane(21)), col(pane(1, "master"), pane(21), 0.6)]) {
+      const w = world(2400);
+      w.tabs[0].tree = row(head, SL.roleLayout([2, 3, 5, 4], roleOf), f);
+      for (const cols of [...WIDTHS, 90, 249]) {
+        resize(w, cols);
+        expect([w.tabs[0].tree.a === head, w.tabs[0].tree.ratio, wrong(w.tabs[0].tree, cols, [1, 21])]).toEqual([true, f, []]);
+        const more = SL.placeSeatSafe(w.tabs[0].tree, 7, (x) => (x === 7 ? "worker-7" : roleOf(x)), false) as Any;
+        expect([more.a === head, more.ratio, wrong(more, cols, [1, 21])]).toEqual([true, f, []]);
+      }
+    }
+  });
+  test("C4 the master comes back, into his waiting place or into a tab without one: the same box", () => {
+    for (const cols of WIDTHS) {
+      const w = world(2400);
+      w.tabs[0].tree = SL.holdPane(w.tabs[0].tree, 1, -1);
+      resize(w, cols);
+      const back: RoleOf = (x) => (x === 11 ? "master" : roleOf(x));
+      const plan = SL.adoptSeat([{ socket: S, tree: w.tabs[0].tree, layoutManual: false }], S, 11, "master", back)!;
+      expect([cols, plan.boundHole, picture(plan.tree)[11], wrong(plan.tree, cols, [11])]).toEqual([cols, -1, HIS, []]);
+      const fresh = arrive([2, 3, 4, 1]);
+      expect([cols, picture(fresh)[1], wrong(fresh, cols)]).toEqual([cols, HIS, []]);
+    }
+  });
+  test("C5 the first start from a layout of 0.15.6 with seat tabs, and one with the CSO in his column: the same box at every width", () => {
+    const under = row(col(pane(1, "master"), pane(4, "cso"), 0.75), row(pane(2, "worker"), pane(3, "reviewer-gemini")), f);
+    for (const cols of WIDTHS) for (const tree of [deptTree(), under]) {
+      const r = load({ workspaces: [{ id: 1, name: "본부", tree: pane(9, "master") }, dept({ tree }), seatTab(3, 5), seatTab(4, 6)], active: 0 }, cols * 8);
+      const t = SL.anchorHeadSafe(r.workspaces[1].tree, () => undefined);
+      expect([cols, picture(t)[1], sids(t), wrong(t, cols)]).toEqual([cols, HIS, [1, 2, 3, 4, 5, 6], []]);
+    }
+  });
+  test("C6 「정렬」 at every width, and a new seat in a tab he arranged where only the master stands: the same box", () => {
+    for (const n of [3, 2, 1]) {
+      sl.setAcross(n);
+      expect([n, picture(SL.roleLayout([4, 1, 3, 5, 2], roleOf))[1]]).toEqual([n, HIS]);
+      expect([n, picture(arrive([2], true, pane(1, "master")))]).toEqual([n, { 1: HIS, 2: box(f, 0, 2 * f, 1) }]);
+    }
+  });
+  test("C7 his column with a shell: a second master stands on top of it, the CSO is taken out of it, and a master on the right comes to the left", () => {
+    const head = row(pane(1, "master"), pane(21)), two: RoleOf = (x) => (x === 8 ? "master" : roleOf(x));
+    for (const cols of WIDTHS) {
+      sl.setAcross(sl.acrossFor(cols * 8, 8));
+      const more = SL.placeSeatSafe(row(head, SL.roleLayout([2, 3, 5, 4], roleOf), f), 8, two, false) as Any;
+      expect([cols, more.a.b === head, picture(more)[8], wrong(more, cols, [1, 8, 21])]).toEqual([cols, true, box(0, 0, f, 0.75), []]);
+      const under = SL.anchorHeadSafe(row(col(head, pane(4, "cso"), 0.75), row(pane(2, "worker"), pane(3, "reviewer-gemini")), f), roleOf) as Any;
+      expect([cols, under.a, sids(under), wrong(under, cols, [1, 21])]).toEqual([cols, head, [1, 2, 3, 4, 21], []]);
+      const right = SL.anchorHeadSafe(row(head, row(pane(2, "worker"), pane(8, "master")), f), two);
+      expect([cols, picture(right)[1], picture(right)[8], wrong(right, cols, [1, 8])]).toEqual([cols, box(0, 0, f, 0.75), box(0, 0.75, f, 0.25), []]);
+    }
   });
 });

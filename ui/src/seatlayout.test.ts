@@ -303,11 +303,11 @@ describe("수동 탭(layoutManual) — 재배치하지 않되 대표는 줄지 �
       t = placeSeat(t, s, mapRole(role), true);
       close(W(t, 1), before);
     }
+    // 비수동이어도 셸은 대표 칸에 남고(역할 없는 셸 허용) 대표 컬럼은 1/3
     let u = rep(build([[1, "master"], [2, "cso"], [3, "worker"]]).t);
     for (const s of [4, 5]) u = placeSeat(u, s, mapRole(role), false);
     expect(isAnchored(u, mapRole(role))).toBe(true);
-    close(W(u, 1), MASTER_FRAC); // 자동 탭: 셸도 제 칸을 받는다 — 대표 컬럼은 master 혼자
-    close(W(u, 50), MASTER_FRAC);
+    close((W(u, 1) as number) + (W(u, 50) as number), MASTER_FRAC);
   });
   it("사용자가 master 를 오른쪽으로 옮긴 수동 탭 — 새 좌석이 몇이 와도 master 도 다른 칸도 좁아지지 않는다", () => {
     const role = new Map<number, string | null>([[1, "master"], [2, "worker"], [3, "worker-2"]]);

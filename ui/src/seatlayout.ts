@@ -435,23 +435,30 @@ function cellsOf(ps: readonly LPane[]): LNode[] {
   for (const p of ps.slice(0, first).reverse()) out[0] = { type: "split", dir: "col", ratio: 0.5, a: p, b: out[0] };
   return out;
 }
+/** The master's column as it stands, by the rule of 0.15.6: on the left, masters and shells only (a reviewer or the CSO in it is taken out), no master on the right. Else null. */
+function keptHead(t: LNode | null, roleOf: RoleOf): LNode | null {
+  if (!headSide(t, roleOf) || panesOf(t.b).some((p) => isHeadRole(effRole(p, roleOf)))) return null;
+  let head: LNode | null = t.a;
+  for (const p of panesOf(t.a)) if (head && isSideRole(effRole(p, roleOf))) head = removeSid(head, p.sid);
+  return head && headColumnLike(head, roleOf) ? head : null;
+}
 /**
- * The one arrangement: the masters in the left column, everybody else in rows of equal height beside it, left to right (a row that is not full spreads).
- * Order: workers and shells as they stand, then gemini, codex, the other reviewers, the CSO. One across: one column. ps: 1 or more.
+ * The one arrangement. The master's column (`kept`: as it stands, else the masters alone) has the left third at every width: the owner, 2026-12-24.
+ * Only the rest is a grid: rows of equal height, left to right (a row that is not full spreads); beside a master two in a row when three fit side by side, else one.
+ * Order: workers and shells as they stand, then gemini, codex, the other reviewers, the CSO. ps: 1 or more.
  */
-function arrange(ps: readonly LPane[], roleOf: RoleOf): LNode {
-  const masters = ps.filter((p) => isMasterRole(effRole(p, roleOf)));
-  const head = [...masters.filter((p) => p.sid > 0), ...masters.filter((p) => p.sid < 0)]; // a living master on top
+function arrange(ps: readonly LPane[], roleOf: RoleOf, kept: LNode | null = null): LNode {
+  const masters = kept ? panesOf(kept) : ps.filter((p) => isMasterRole(effRole(p, roleOf)));
+  const head = kept ?? (masters.length ? headColumn([...masters.filter((p) => p.sid > 0), ...masters.filter((p) => p.sid < 0)]) : null); // a living master on top
   const rank = (p: LPane): number => (isSideRole(effRole(p, roleOf)) ? 1 + sideRank(effRole(p, roleOf)) : 0);
-  const rest = ps.filter((p) => !masters.includes(p)).sort((a, b) => rank(a) - rank(b));
-  if (!rest.length) return headColumn(head);
+  const rest = ps.filter((p) => !masters.some((m) => m.sid === p.sid)).sort((a, b) => rank(a) - rank(b));
+  if (head && !rest.length) return head;
   const cells = cellsOf(rest);
-  if (across.n < 2) return evenComb([...head, ...cells], "col");
-  const wide = head.length ? across.n - 1 : across.n;
+  const wide = head ? Math.max(1, across.n - 1) : across.n;
   const rows: LNode[] = [];
   for (let i = 0; i < cells.length; i += wide) rows.push(evenComb(cells.slice(i, i + wide), "row"));
   const grid = evenComb(rows, "col");
-  return head.length ? { type: "split", dir: "row", ratio: 1 / across.n, a: headColumn(head), b: grid } : grid;
+  return head ? { type: "split", dir: "row", ratio: MASTER_FRAC, a: head, b: grid } : grid;
 }
 function sameShape(a: LNode, b: LNode): boolean {
   if (a.type === "pane" || b.type === "pane") return a.type === b.type && (a as LPane).sid === (b as LPane).sid;
@@ -496,7 +503,7 @@ function insertPane(tree: LNode, p: LPane, roleOf: RoleOf): LNode {
     return { type: "split", dir: "row", ratio: MASTER_FRAC, a: p, b: tree };
   }
   const spot = largest(tree, new Set(panesOf(tree).filter((x) => !isMasterRole(effRole(x, roleOf))).map((x) => x.sid)));
-  if (!spot) return { type: "split", dir: across.n > 1 ? "row" : "col", ratio: across.n > 1 ? 1 / across.n : 0.5, a: tree, b: p };
+  if (!spot) return { type: "split", dir: "row", ratio: MASTER_FRAC, a: tree, b: p }; // only the master stands there
   return replacePane(tree, spot.sid, { type: "split", dir: "col", ratio: 0.5, a: spot, b: p });
 }
 
@@ -505,7 +512,7 @@ function anchorHeadCore(t: LNode, roleOf: RoleOf): LNode {
   if (ps.every((p) => isHeadRole(effRole(p, roleOf)))) return t; // master 만 있는 탭 — 전체 폭
   // A tab without a master (the owner's own shells) stays as he split it, whatever the width. Only a new shell goes by the grid (placeSeat).
   if (!hasMasterIn(t, roleOf)) return t;
-  const out = arrange(ps, roleOf);
+  const out = arrange(ps, roleOf, keptHead(t, roleOf));
   return sameShape(t, out) ? t : out;
 }
 
@@ -523,7 +530,11 @@ export function placeSeat(tree: LNode | null, sid: number, roleOf: RoleOf, manua
 }
 function joinCore(tree: LNode | null, p: LPane, roleOf: RoleOf, manual: boolean): LNode {
   if (!tree) return p;
-  return manual ? insertPane(tree, p, roleOf) : arrange([...panesOf(tree), p], roleOf);
+  if (manual) return insertPane(tree, p, roleOf);
+  const kept = keptHead(tree, roleOf);
+  // one more master goes on top of the column that stands (0.15.6)
+  const head: LNode | null = kept && isMasterRole(effRole(p, roleOf)) ? { type: "split", dir: "col", ratio: HEAD_COL_MASTER, a: p, b: kept } : kept;
+  return arrange([...panesOf(tree), p], roleOf, head);
 }
 
 function sameMembers(before: LNode | null, after: unknown, added?: number): boolean {
@@ -646,7 +657,7 @@ export function csoMovePending(tree: LNode | null, roleOf: RoleOf): boolean {
 export function isAnchored(tree: unknown, roleOf: RoleOf): boolean {
   if (!isValidTree(tree)) return false;
   try {
-    return hasMasterIn(tree, roleOf) && sameShape(tree, arrange(panesOf(tree), roleOf));
+    return hasMasterIn(tree, roleOf) && sameShape(tree, arrange(panesOf(tree), roleOf, keptHead(tree, roleOf)));
   } catch {
     return false;
   }
