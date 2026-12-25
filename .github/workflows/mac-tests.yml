@@ -15,7 +15,7 @@ name: mac-tests
 #     ci-branch.yml or the macOS leg of `build` needs one at the same time.
 on:
   push:
-    branches: ['fix/0157-one']
+    branches: ['fix/0158-one']
 
 permissions:
   contents: read
