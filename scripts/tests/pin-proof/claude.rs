@@ -40,6 +40,7 @@ fn main() {
     let resume = a.iter().position(|x| x == "--resume").and_then(|i| a.get(i + 1)).cloned();
     match &resume { Some(i) => c.id = i.clone(), None => c.fresh() }
     if resume.is_some() && !c.file().exists() { println!("No conversation found with session ID: {}", c.id); c.note("REFUSED", &c.id.clone()); std::process::exit(1) }
+    ready(); // the prompt stands first, as with the real one: a slow start hook must not look like a program that never came up
     c.run("hook", if resume.is_some() { "resume" } else { "startup" });
     if resume.is_none() { c.talk("made up") }
     c.run("status", "status"); c.note("READY", &c.id.clone()); ready();

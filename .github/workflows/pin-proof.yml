@@ -44,10 +44,9 @@ jobs:
         shell: pwsh
         env:
           CASE: ${{ matrix.case }}
-          PYTHONUTF8: '1'
           PYTHONDONTWRITEBYTECODE: '1'
         run: |
-          python -I -B scripts/tests/pin-proof/pinwin.py $env:CASE
+          python -X utf8 -I -B scripts/tests/pin-proof/pinwin.py $env:CASE
           exit $LASTEXITCODE
       - uses: actions/upload-artifact@v4
         if: always()
