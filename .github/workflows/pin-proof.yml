@@ -2,9 +2,9 @@ name: pin-proof (trial branch only)
 
 # Does the saved conversation of a seat follow /clear on Windows? Measured on the PUBLISHED setup of 0.15.8, with the real service and the real Git Bash it brings.
 # The Claude in it is a stand-in (claude.rs): no account, no network. It goes into no release and publishes nothing.
-# red = the released hook; cand and direct = the same with one of two other ways to make the same call; late = the new way comes to a seat that is already wrong;
-# status = the service's own correction by the status line; probe = the parents of a command in each way, the exit codes, the hook's other calls.
-# A job is red only when it could not measure. What it found stands in the notice and in the file.
+# red = the released hook; final = the hook file of the mend, byte for byte; user and user-direct = a real Windows user with Hangul and a blank in the name, the mended
+# hook and the direct call; hangul and hangul-direct = the same, only the folders have such a name; codes = exit codes and times, the limit, the second call, the hook's
+# other calls. A job is red only when it could not measure. What it found stands in the notice and in the file.
 
 on:
   push:
@@ -17,42 +17,43 @@ jobs:
   pin:
     name: ${{ matrix.case }}
     runs-on: windows-latest
-    timeout-minutes: 25
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
-        case: [red, cand, direct, late, status, probe]
+        case: [red, final, user, user-direct, hangul, hangul-direct, codes]
     steps:
       - uses: actions/checkout@v4
-      - name: The published setup of 0.15.8, by its sum, installed
+      - name: The published setup of 0.15.8, by its sum
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release download v0.15.8 --repo $env:GITHUB_REPOSITORY --pattern cys_0.15.8_x64-setup.exe --dir setup
+          gh release download v0.15.8 --repo $env:GITHUB_REPOSITORY --pattern cys_0.15.8_x64-setup.exe --dir C:\setup
           if ($LASTEXITCODE -ne 0) { throw 'the setup did not come' }
-          $sum = (Get-FileHash setup/cys_0.15.8_x64-setup.exe -Algorithm SHA256).Hash.ToLower()
+          $sum = (Get-FileHash C:\setup\cys_0.15.8_x64-setup.exe -Algorithm SHA256).Hash.ToLower()
           if ($sum -ne '685267a65b7b917000d6dae486a080470dbfd51647e8ca987815ce061588b0a8') { throw "another file: $sum" }
-          $p = Start-Process -FilePath (Resolve-Path setup/cys_0.15.8_x64-setup.exe) -ArgumentList '/S' -PassThru -Wait
-          "setup rc $($p.ExitCode), marker $((Get-Content "$env:LOCALAPPDATA\cys\cys-installed-version.txt" -Raw).Trim())"
-      - name: The stand-in
+      - name: The two stand-ins
         shell: pwsh
         run: |
-          rustc -O --edition 2024 -o scripts/tests/pin-proof/claude.exe scripts/tests/pin-proof/claude.rs
-          if ($LASTEXITCODE -ne 0) { throw 'the stand-in does not compile' }
+          $d = 'scripts/tests/pin-proof'
+          $null = New-Item -ItemType Directory -Force $d/stub
+          rustc -O --edition 2024 -o $d/claude.exe $d/claude.rs
+          if ($LASTEXITCODE -ne 0) { throw 'claude.rs does not compile' }
+          rustc -O --edition 2024 -o $d/stub/cys.exe $d/cysstub.rs
+          if ($LASTEXITCODE -ne 0) { throw 'cysstub.rs does not compile' }
       - name: Measure
         shell: pwsh
         env:
           CASE: ${{ matrix.case }}
-          PYTHONDONTWRITEBYTECODE: '1'
         run: |
-          python -X utf8 -I -B scripts/tests/pin-proof/pinwin.py $env:CASE
+          $python = (Get-Command python).Source
+          $null = New-Item -ItemType Directory -Force C:\a9421
+          ./scripts/tests/pin-proof/measure.ps1 -Case $env:CASE -Setup C:\setup\cys_0.15.8_x64-setup.exe -Python $python -Out C:\a9421
           exit $LASTEXITCODE
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: proof-${{ matrix.case }}
-          path: |
-            proof-*.txt
-            ~/got
+          path: C:\a9421\proof-*.txt
           if-no-files-found: error

@@ -17,7 +17,10 @@ impl C {
         let shell = if cfg!(windows) { env::var("CLAUDE_CODE_GIT_BASH_PATH").unwrap_or("NO-GIT-BASH-PATH".into()) } else { "/bin/sh".into() };
         let out = fs::OpenOptions::new().create(true).append(true).open(self.got.join(format!("{what}.out"))).unwrap();
         let there = f.exists(); let t = Instant::now();
-        let r = Command::new(&shell).arg("-c").arg(cmd.trim()).stdin(Stdio::from(fs::File::open(&input).unwrap())).stdout(out.try_clone().unwrap()).stderr(out).status();
+        let mut p = Command::new(&shell); p.arg("-c").arg(cmd.trim()).stdin(Stdio::from(fs::File::open(&input).unwrap()));
+        let r = if what == "probe" { // through a pipe: on Windows the shell and a native program overwrite each other in one open file (run 51948170104)
+            p.stderr(Stdio::inherit()).output().map(|o| { (&out).write_all(&o.stdout).unwrap(); o.status })
+        } else { p.stdout(out.try_clone().unwrap()).stderr(out).status() };
         self.note("RAN", &format!("{what} source={src} conversation={} file there={there} rc={:?} {:.1}s shell={shell}", self.id, r.map(|s| s.code()), t.elapsed().as_secs_f32()));
     }
     fn talk(&self, what: &str) {
@@ -55,7 +58,7 @@ fn main() {
             k.pop(); let line = String::from_utf8_lossy(&k).trim().to_string(); k.clear();
             match line.as_str() {
                 "/exit" => { c.note("EXIT", &c.id.clone()); return }
-                "/clear" => { c.fresh(); c.note("CLEAR", &c.id.clone()); c.run("hook", "clear"); c.talk("after the clear"); c.run("status", "status"); c.note("CLEARED", &c.id.clone()) }
+                "/clear" => { c.fresh(); c.note("CLEAR", &c.id.clone()); c.note("FILE", &c.file().to_string_lossy()); c.run("hook", "clear"); c.talk("after the clear"); c.run("status", "status"); c.note("CLEARED", &c.id.clone()) }
                 "/report" => { c.talk("more"); c.run("status", "status") }
                 "/probe" => { c.run("probe", "probe"); c.note("PROBED", "") }
                 "" => continue,
