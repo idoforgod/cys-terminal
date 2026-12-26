@@ -2,12 +2,14 @@
 # is the newer one still there? And what opens at a SECOND restart, when the user has not run the command cys names? The helpers (service, seat, /clear, events, pin) are those of pinwin.py, taken over by its own text up to the start of the cases.
 #   update-window = the real app; its page is read and its buttons are pressed through the local test port of its window
 #   update-calls  = the calls the app makes at the same places (src-tauri/src/main.rs: install_update, rotate_daemon, maybe_apply_pending_update), without the window
+#   update-window-1, -2, -3 = the same as update-window, on three machines: does a start record name the OTHER seat's conversation, as once in run 6, when each stand-in has an input file of its own?
+#   update-control = as update-calls up to the first restart; then both seats are started by their kept commands with the OLD input file for all, the second one on purpose inside the first hook's wait (control below)
 # TWO seats, both wrong, both held at the first restart. worker gets the command there; a second restart. worker-2 gets it only AFTER the second restart, when its old conversation is open: window closed,
 # command typed into another window of cys; a third restart. No /clear before the last one. So neither part spoils the other. Each seat has its own folder and its own conversations.
 # Windows: pinupd.py <case> <out> <setup of 0.15.9>   Mac, rehearsal: pinupd.py <case> <new HOME>; no second setup there, only the mended hook is laid in.
 import base64, hashlib, os, socket, struct, sys, urllib.request
 here = os.path.dirname(os.path.abspath(__file__)); _t = open(os.path.join(here, "pinwin.py"), encoding="utf-8").read(); exec(compile(_t[:_t.index("D = None\ntry:\n")], "pinwin.py", "exec"))
-window = case == "update-window"; END = time.time() + 1750; PORT = 9333; SETUP = sys.argv[3] if WIN else None; NEWHOOK = open(os.path.join(here, "session-start.final.sh"), "rb").read()
+window = flow == "update-window"; END = time.time() + 1750; PORT = 9333; SETUP = sys.argv[3] if WIN else None; NEWHOOK = open(os.path.join(here, "session-start.final.sh"), "rb").read()
 REG = WIN and window and os.environ.get("GITHUB_ACTIONS") == "true"  # CEO A9494: ONLY then is the registry written (two places, both under `if REG:`); anywhere else the script writes nothing there
 AE = {k: v for k, v in E.items() if k not in ("CYS_NO_AUTOSTART", "CYS_SOCKET") and not k.startswith("WEBVIEW2_")} if WIN else dict(E)  # app, setup and service: as at a user's, no name of ours
 E["CYS_SOCKET"] = SOCK  # only the script's own calls name the target (run 4 did not: code 93)
@@ -86,10 +88,22 @@ def opened(m, who):  # what the restart itself did with the seat; asked before t
 def files(ids): return {i: open(p, "rb").read() for i in ids for p in [next((os.path.join(d, i + ".jsonl") for d, _, fs in os.walk(os.path.join(HOME, ".cys")) if i + ".jsonl" in fs), None)] if p}
 def brief(d): return {i: (hashlib.sha256(b).hexdigest()[:16], len(b)) for i, b in d.items()}
 def state(when): say(when, "| cys", cys("--version")[1], "| service (version, number)", service(), "| hook file", {hashlib.sha256(RELEASED).hexdigest(): "released", hashlib.sha256(NEWHOOK).hexdigest(): "mended"}.get(hashlib.sha256(open(HOOK, "rb").read()).hexdigest(), "ANOTHER")); c, o = cys("list", t=30); say("    list:", o[:500].replace("\n", " / "))
-def pinned(when):  # what the record says about the seat: a hold counts only while the pin is the one that was listed (governance.rs b2_migrate_listed_in)
+CROSSED = []  # every sight of a start record that names the other seat's conversation
+def pinned(when):  # what the record says about the seat: a hold counts only while the pin is the one that was listed (governance.rs b2_migrate_listed_in). Gives back seat -> whose conversation the start record names
+    told = {}
     roots = [os.path.join(os.environ["LOCALAPPDATA"], "cys")] if WIN else [ST]; at = [os.path.join(r, "topology.json") for r in roots if os.path.exists(os.path.join(r, "topology.json"))]
     for e in (json.load(open(at[0], encoding="utf-8"))["entries"] if at else []):
-        if e.get("role") in ("worker", "worker-2"): say("record of", e["role"], when, "| pin", e.get("session_id"), "| start record", (e.get("launch_witness") or {}).get("session_id"), "| held", e.get("unknown_kept"), "| listed", bool(e.get("update_listed")))
+        if e.get("role") in ("worker", "worker-2"):
+            w, raw = e["role"], e.get("launch_witness"); i = (raw or {}).get("session_id"); word = "NONE" if not i else next(("OWN" if o == w else "OTHERS" for o in IDS if i in IDS[o]), "NEITHER"); told[w] = "%s(%s)" % (word, i)
+            say("record of", w, when, "| pin", e.get("session_id"), "| start record", i, "| held", e.get("unknown_kept"), "| listed", bool(e.get("update_listed")), "| record=" + word, "| raw:", json.dumps(raw, ensure_ascii=False)); word == "OTHERS" and CROSSED.append("%s %s" % (w, when))
+    return told
+def met(n):  # the closest two seats came since line n of the log: did one write its input while the hook of the other ran, and before that hook had read? Times of the log, in ms
+    rows = [(int(r[0]), *r[1:]) for r in log()[n:]]; found = {"NO"}
+    for t, who, _, _, _ in [r for r in rows if r[3] == "BEGIN" and r[4].startswith("hook")]:
+        end, read = (min([r[0] for r in rows if r[1] == who and r[3] == k and r[0] >= t and r[4].startswith("hook")] or [None]) for k in ("RAN", "READ"))
+        for r in rows:
+            if r[1] != who and r[3] == "BEGIN" and t < r[0] < (end or 1e15): found.add("READ-NOT-SEEN" if read is None else "BEFORE-ITS-READ" if r[0] < read else "AFTER-ITS-READ")
+    return next(k for k in ("BEFORE-ITS-READ", "READ-NOT-SEEN", "AFTER-ITS-READ", "NO") if k in found)
 def lines(o): return [l for l in o.splitlines() if "hold" in l or "bring back" in l]
 def grown(old, new, who):
     i = IDS[who][1]; return "GONE" if i not in new else "THERE,unchanged" if new[i] == old.get(i) else "THERE,whole,grown" if i in old and new[i].startswith(old[i]) else "THERE,BUT-NOT-THE-SAME"
@@ -115,9 +129,10 @@ def again(tag):  # one restart, the way the app does it; returns the lines cys g
         if WIN: D = subprocess.Popen([CYSD], env=AE, cwd=HOME, stdin=subprocess.DEVNULL, stdout=open(os.path.join(GOT, "cysd.log"), "ab"), stderr=subprocess.STDOUT, creationflags=0x08000000); until(lambda: cys("list", t=30)[0] == 0, 90) or lost("the new service does not answer"); say("init-pack rc", cys("init-pack", "--no-install-hook", t=180)[0])
         else: D = start()
         time.sleep(6); c, o = cys("restore", "--include-master", CYS_RESTORE_AUTO="1"); say("restore rc", c, "|", o[:1800].replace("\n", " / ")); time.sleep(15); got = {w: opened(m, w) for w in IDS}
-    held = lines(o); now = files(sum(IDS.values(), ())); state("AFTER " + tag); pinned("after " + tag); say("the files of the conversations now", brief(now))
+    held = lines(o); now = files(sum(IDS.values(), ())); state("AFTER " + tag); told = pinned("after " + tag); say("the files of the conversations now", brief(now))
     for w in IDS: FOUND.append("%s:%s=%s,newer-file-%s" % (tag, w, got[w] or ("HELD" if any(w + ": hold" in l for l in held) else "NOT-STARTED"), grown(was, now, w)))
-    check(); return held
+    for w in IDS: FOUND.append("%s:%s:record=%s" % (tag, w, told[w])) if w in told else missed("%s:%s:record" % (tag, w), "topology.json has no entry of this seat")
+    FOUND.append("%s:a-seat-wrote-its-input-during-another-hook=%s" % (tag, met(m))); check(); return held
 def shown(tag):  # what is there to see of a held seat: in the window the cards and the alarm list of the Control Center, else the cards the service keeps
     if window:
         W.js("(()=>{if(document.getElementById('cc-panel').hidden)document.getElementById('btn-cc').click()})()", press=True); text = ""
@@ -128,6 +143,32 @@ def shown(tag):  # what is there to see of a held seat: in the window the cards 
         c, o = cys("feed", "list"); say(tag, "| feed list rc", c, "|", o[:1500].replace("\n", " / ")); p = os.path.join(os.environ["LOCALAPPDATA"], "cys", "feed.jsonl") if WIN else ST + "/feed.jsonl"
         text = o + "\n" + "\n".join(d.get("title", "") + "\n" + d.get("body", "") for d in map(json.loads, open(p, encoding="utf-8")) if d.get("status") == "pending") if os.path.exists(p) else o
     for w in IDS: FOUND.append("%s:card-of-%s=%s" % (tag, w, "NAMES-THE-NEWER-AND-THE-COMMAND" if "--session " + IDS[w][1] in text else "TITLE-ONLY" if re.search("Seat held: %s(?![-\\w])" % w, text) else "NONE"))
+def control(way):  # the OLD way on purpose: one input file for all, and the second seat writes it after the first hook has begun and before that hook reads. No byte of the service or of the hook is changed: the wait stands in front of the hook, in the shell the stand-in starts it with
+    n, G = len(log()), GOT.replace("\\", "/"); say("CONTROL: from here on all stand-ins write into got/in.json"); open(os.path.join(GOT, "shared"), "w").close(); c = os.path.join(GOT, "cmd-hook"); hook = open(c, encoding="utf-8").read()
+    open(c, "w", encoding="utf-8", newline="\n").write('for i in %s; do if test -e "%s/go"; then break; fi; sleep 1; done; date +%%s%%3N > "%s/passed-$CYS_SURFACE_ID"; exec %s' % (" ".join(map(str, range(90))), G, G, hook)); P = []
+    # CYS_BOOT_LOCK_HELD: cys' own word for "the start lock is held above me": without it the second start waits 10 s for the first one and then goes on all the same (cys.rs launch_lock_within)
+    def go(who): P.append(subprocess.Popen(["powershell", "-NoProfile", "-Command", way[who]] if WIN else ["/bin/sh", "-c", way[who]], env=dict(E, CYS_BOOT_LOCK_HELD="1"), cwd=WD, stdin=subprocess.DEVNULL, stdout=open(os.path.join(GOT, "start-" + who), "wb"), stderr=subprocess.STDOUT)); say("kept command for", who, "given, number", P[-1].pid); return until(lambda: next((r for r in has("BEGIN", n) if r[4].startswith("hook") and IDS[who][1] in r[4]), None), 80)
+    a = go("worker"); b = a and go("worker-2"); open(os.path.join(GOT, "go"), "w").close()  # the first hook goes on only now
+    for who, p in zip(IDS, P):
+        try: say("command for", who, "rc", p.wait(200))
+        except subprocess.TimeoutExpired: p.terminate(); say("command for", who, "did not end in 200 s: my child", p.pid, "ended by its number")
+        say("   ", open(os.path.join(GOT, "start-" + who), encoding="utf-8", errors="replace").read()[-700:].replace("\n", " / "))
+    if not a or not b: return missed("control", "a seat's hook did not begin: first %s, second %s" % (a, b))
+    until(lambda: {a[1], b[1]} <= {r[1] for r in has("READY", n)}, 120); told = {}
+    for s in (0, 5, 10, 15): time.sleep(s); told = pinned("%d s more after both starts of the control" % s)  # looked at four times: a crossing that is put right again counts too
+    rows = log()[n:]
+    for s, k, p in events(): say("    EVENT seq", s, k, json.dumps(p, ensure_ascii=False))
+    f = os.path.join(GOT, "passed-" + a[2].split(":")[1]); passed = int(open(f).read()) if os.path.exists(f) else None; read = next((r for r in rows if r[1] == a[1] and r[3] == "READ"), None); start = next(int(r[0]) for r in rows if r[1] == b[1] and r[3] == "START")
+    t0, wrote = int(a[0]), int(b[0]); say("THE CONTROL, ms since the first hook began: second seat started", start - t0, "| it wrote the one input file", wrote - t0, "| the first hook's wait ended", passed and passed - t0, "| the first hook read", read and int(read[0]) - t0, "| what it read:", read and read[4])
+    if not passed or not t0 < start <= wrote < passed: return missed("control", "the two starts did not overlap as they should, so this says nothing about crossing")
+    FOUND.append("control:second-seat-wrote-inside-the-first-hook's-wait=YES,%d<%d<%d ms" % (0, wrote - t0, passed - t0)); FOUND.append("control:first-hook-read=" + ("NOT-SEEN" if not read else "THE-OTHERS" if IDS["worker-2"][1] in read[4] else "ITS-OWN" if IDS["worker"][1] in read[4] else read[4]))
+    if set(IDS) - set(told) or told["worker"].startswith("NONE"): return missed("control", "there is no start record of the first seat, or no entry of a seat, in topology.json: %s" % told)
+    FOUND.extend("control:%s:record=%s" % (w, told[w]) for w in IDS); FOUND.append("control=" + ("CROSSED" if any(c.startswith("worker ") for c in CROSSED) else "OVERLAPPED,DID-NOT-CROSS"))
+def result():
+    FOUND.append("a-record-named-the-other-seat=" + (" and ".join(CROSSED) or "NEVER")); say("RESULT", case, "|", " | ".join(FOUND)); print("::notice title=%s::%s" % (case, " | ".join(FOUND)))
+    if MISSED: print("::error title=%s NOT MEASURED::%s" % (case, ", ".join(MISSED))); raise SystemExit(1)
+def seatlog():  # the seats' whole log, at the end of every job, green or red
+    p = os.path.join(GOT, "log"); t = open(p, encoding="utf-8", errors="replace").read() if os.path.exists(p) else "NOT THERE\n"; print("::group::the seats' log: ms | number | seat | what"); print(t); print("::endgroup::"); open(os.path.join(OUTDIR, "proof-%s-seats.txt" % case), "w", encoding="utf-8").write(t)
 D = None
 try:
     say("CASE", case, time.strftime("%m-%d %H:%M:%S"), sys.platform)
@@ -202,6 +243,9 @@ try:
         if not r: return missed("opened-by-the-command:" + who, "no seat came up")
         FOUND.append("opened-by-the-command:%s=%s" % (who, "THE-NEWER" if r[-1][4] == IDS[who][1] else "THE-OLD" if r[-1][4] == IDS[who][0] else r[-1][4])); pinned("at once after the command for " + who); say("restore-check", cys("restore-check")[1][:300])
         time.sleep(60); m = len(log()); typed(r[-1][2], "one more question"); until(lambda: has("TYPED", m), 30); time.sleep(5); pinned("60 s and one turn after the command for " + who); check()
+    if flow == "update-control":
+        if set(way) != {"worker", "worker-2"} or not all(way.values()): lost("no kept command for both seats: %s" % way)
+        control(way); result(); raise SystemExit(0)
     kept("worker", False); say("SECOND RESTART: worker has had the command and one turn, no /clear; worker-2 never got the command"); say("THE LINES THE USER GETS:", again("second-restart")); shown("second-restart")
     if "worker-2" in IDS:
         n = len(log())
@@ -211,11 +255,11 @@ try:
         say("THIRD RESTART: worker-2 has had its window closed, the command in another window of cys, 60 s, one turn"); say("THE LINES THE USER GETS:", again("third-restart"))
         if seat("worker-2"):
             if not WIN and open(HOOK, "rb").read() != TRIAL: put_trial()
-            clear(seat("worker-2"), "worker-2-clear-at-the-end"); check(); pinned("after one more /clear in worker-2")
-    say("RESULT", case, "|", " | ".join(FOUND)); print("::notice title=%s::%s" % (case, " | ".join(FOUND)))
-    if MISSED: print("::error title=%s NOT MEASURED::%s" % (case, ", ".join(MISSED))); raise SystemExit(1)
+            IDS["worker-2"] += (clear(seat("worker-2"), "worker-2-clear-at-the-end"),); check(); pinned("after one more /clear in worker-2")
+    result()
 except Exception:
     import traceback; say("NOT MEASURED: the script stopped"); say(traceback.format_exc()[-1500:]); dump(); print("::error title=%s NOT MEASURED::the script stopped" % case); raise SystemExit(1)
 finally:
+    seatlog()
     if window and not WIN: A.terminate(); say("stand-in page", A.pid, "ended by its number:", A.wait(20))
     if D and D.poll() is None: D.terminate(); D.wait(120); say("service", D.pid, "ended by its number:", D.returncode)

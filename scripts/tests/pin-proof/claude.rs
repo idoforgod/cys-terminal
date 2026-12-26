@@ -1,9 +1,12 @@
 // Stand-in for Claude Code (A9421, trial only): no network, no account. It runs the SessionStart hook and the status line by the very commands the service
 // registered (got/cmd-hook, got/cmd-status), through the shell Claude uses: CLAUDE_CODE_GIT_BASH_PATH -c on Windows, /bin/sh -c elsewhere; one JSON line on stdin.
+// Each running stand-in writes that line into a file of its OWN, got/in-<pid>.json. Only where got/shared exists do all write into the ONE got/in.json, as they did up to run 6 (the control of run 7).
+// got/log, times in ms: START, BEGIN (the input is written, the command starts now), READ (the hook has read its input, seen by the place in the file both hold), RAN (it has ended); each names the conversation the input named then.
 // /clear = a new conversation whose file is not there yet when the hook runs. /report = one more answer with its status line. /probe = the probe script. /exit ends.
-use std::{env, fs, io::{Read, Write}, path::{Path, PathBuf}, process::{Command, Stdio}, time::{Instant, SystemTime, UNIX_EPOCH}};
+use std::{env, fs, io::{Read, Seek, Write}, path::{Path, PathBuf}, process::{Command, Stdio}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 struct C { got: PathBuf, dir: PathBuf, cwd: String, id: String, n: u32 }
-fn now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() }
+fn now() -> u128 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() }
+fn named(p: &Path) -> String { fs::read_to_string(p).ok().and_then(|s| s.split("\"session_id\":\"").nth(1).and_then(|r| r.split('"').next()).map(String::from)).unwrap_or("NOTHING".into()) }
 fn put(p: &Path, s: &str) { fs::OpenOptions::new().create(true).append(true).open(p).unwrap().write_all(s.as_bytes()).unwrap() }
 fn esc(s: &str) -> String { s.replace('\\', "\\\\").replace('"', "\\\"") }
 impl C {
@@ -12,16 +15,28 @@ impl C {
     fn fresh(&mut self) { self.n += 1; self.id = format!("c1ea{:04}-0000-4000-8000-{:012}", self.n, std::process::id()) }
     fn run(&self, what: &str, src: &str) {
         let cmd = fs::read_to_string(self.got.join(format!("cmd-{what}"))).unwrap_or_default();
-        let f = self.file(); let input = self.got.join("in.json");
+        let f = self.file(); let input = self.got.join(if self.got.join("shared").exists() { "in.json".into() } else { format!("in-{}.json", std::process::id()) });
         fs::write(&input, format!("{{\"session_id\":\"{}\",\"transcript_path\":\"{}\",\"cwd\":\"{}\",\"hook_event_name\":\"SessionStart\",\"source\":\"{}\",\"model\":{{\"id\":\"claude-haiku-5-5\",\"display_name\":\"Haiku\"}},\"workspace\":{{\"current_dir\":\"{}\"}},\"context_window\":{{\"used_percentage\":3}}}}\n", self.id, esc(&f.to_string_lossy()), esc(&self.cwd), src, esc(&self.cwd))).unwrap();
         let shell = if cfg!(windows) { env::var("CLAUDE_CODE_GIT_BASH_PATH").unwrap_or("NO-GIT-BASH-PATH".into()) } else { "/bin/sh".into() };
         let out = fs::OpenOptions::new().create(true).append(true).open(self.got.join(format!("{what}.out"))).unwrap();
-        let there = f.exists(); let t = Instant::now();
-        let mut p = Command::new(&shell); p.arg("-c").arg(cmd.trim()).stdin(Stdio::from(fs::File::open(&input).unwrap()));
+        let there = f.exists(); let t = Instant::now(); let place = input.file_name().unwrap().to_string_lossy().into_owned();
+        let mut eye = fs::File::open(&input).unwrap(); // the command gets a second handle of the same open file: when it reads, the place moves for both
+        let mut p = Command::new(&shell); p.arg("-c").arg(cmd.trim()).stdin(Stdio::from(eye.try_clone().unwrap()));
+        self.note("BEGIN", &format!("{what} source={src} input={place} names={}", self.id));
         let r = if what == "probe" { // through a pipe: on Windows the shell and a native program overwrite each other in one open file (run 51948170104)
             p.stderr(Stdio::inherit()).output().map(|o| { (&out).write_all(&o.stdout).unwrap(); o.status })
-        } else { p.stdout(out.try_clone().unwrap()).stderr(out).status() };
-        self.note("RAN", &format!("{what} source={src} conversation={} file there={there} rc={:?} {:.1}s shell={shell}", self.id, r.map(|s| s.code()), t.elapsed().as_secs_f32()));
+        } else {
+            p.stdout(out.try_clone().unwrap()).stderr(out).spawn().and_then(|mut child| {
+                let mut unread = what == "hook";
+                loop {
+                    let end = child.try_wait()?;
+                    if unread && eye.stream_position()? > 0 { unread = false; self.note("READ", &format!("{what} source={src} input={place} names={}", named(&input))) }
+                    if let Some(s) = end { break Ok(s) }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            })
+        };
+        self.note("RAN", &format!("{what} source={src} conversation={} file there={there} rc={:?} {:.1}s input={place} names={} shell={shell}", self.id, r.map(|s| s.code()), t.elapsed().as_secs_f32(), named(&input)));
     }
     fn talk(&self, what: &str) {
         let c = esc(&self.cwd); let ts = "2026-12-26T12:00:00.000Z";

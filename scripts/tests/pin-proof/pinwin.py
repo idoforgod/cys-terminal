@@ -9,7 +9,7 @@
 #   codes  = no /clear: exit codes, the limit and their times in each of the three ways, the hook's other calls, and the released and the mended hook with a stand-in `cys` (which program starts it?)
 # Every line is a measurement or says NOT MEASURED. The script ends red only when it could not measure; the finding stands in the line RESULT.
 import json, os, re, shutil, subprocess, sys, threading, time
-case, here = sys.argv[1], os.path.dirname(os.path.abspath(__file__)); flow = {"user": "final", "hangul": "final", "user-direct": "direct", "hangul-direct": "direct"}.get(case, case); assert flow in ("red", "final", "direct", "late", "status", "codes", "hold", "update-window", "update-calls")
+case, here = sys.argv[1], os.path.dirname(os.path.abspath(__file__)); flow = {"user": "final", "hangul": "final", "user-direct": "direct", "hangul-direct": "direct"}.get(case, re.sub(r"-\d$", "", case)); assert flow in ("red", "final", "direct", "late", "status", "codes", "hold", "update-window", "update-calls", "update-control")
 for o in (sys.stdout, sys.stderr): o.reconfigure(encoding="utf-8", errors="replace")  # -I ignores PYTHONUTF8; the runner's console is cp1252 (run 1 died of it)
 WIN = os.name == "nt"; END = time.time() + 1080; T0 = time.time()
 if WIN:

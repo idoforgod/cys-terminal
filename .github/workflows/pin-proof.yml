@@ -2,7 +2,8 @@ name: pin-proof (trial branch only)
 
 # What does a user see whose seat is ALREADY wrong on 0.15.8 when the app updates him to 0.15.9? Measured with the PUBLISHED setup of 0.15.8 and the setup of the DRAFT.
 # The Claude in it is a stand-in (claude.rs): no account, no network. It goes into no release, publishes nothing and changes no release.
-# update-window = the real app, read and pressed through the local test port of its window; update-calls = the calls the app makes, without the window.
+# update-window = the real app, read and pressed through the local test port of its window. Run 7: three times side by side; each stand-in has an input file of its own.
+# update-control = the OLD input file for all seats and the second seat started on purpose inside the first hook's wait: does the start record of one seat then name the other's conversation, as once in run 6?
 # A job is red only when it could not measure. What it found stands in the notice and in the file. The setup of the draft is NOT kept as a result.
 
 on:
@@ -20,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        case: [update-window, update-calls]
+        case: [update-window-1, update-window-2, update-window-3, update-control]
     steps:
       - uses: actions/checkout@v4
         with:
