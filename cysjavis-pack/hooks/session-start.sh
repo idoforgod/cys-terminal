@@ -85,6 +85,8 @@ except Exception:
   TP=${SS#*|}
   if [ -n "$TP" ]; then
     if [ "$SS_SRC" = clear ]; then
+      # ★(0.15.9 · A9421) Windows: MSYS `timeout.exe` 는 cys 의 부모 사슬을 끊어 데몬이 핀 교체를 거부한다(caller_unbound) — 아래 두 호출만 `cys_timeout_run` 의 Python 경로로 보낸다(상한·rc 동일).
+      case "${OSTYPE:-}" in msys*|cygwin*) timeout() { return 1; }; gtimeout() { return 1; } ;; esac
       ( CYS_NO_AUTOSTART=1; export CYS_NO_AUTOSTART
         cys_timeout_run 10 cys usage-register --transcript "$TP" --source clear </dev/null >/dev/null 2>&1 )
       CYS_UR_RC=$?
@@ -92,6 +94,7 @@ except Exception:
         ( CYS_NO_AUTOSTART=1; export CYS_NO_AUTOSTART
           cys_timeout_run 10 cys usage-register --transcript "$TP" </dev/null >/dev/null 2>&1 )
       fi
+      case "${OSTYPE:-}" in msys*|cygwin*) unset -f timeout gtimeout ;; esac
     else
       cys usage-register --transcript "$TP" >/dev/null 2>&1
     fi
@@ -206,7 +209,9 @@ if [ -n "${CYS_SURFACE_ID:-}" ] && [ -n "${PWD:-}" ] && command -v cys >/dev/nul
         cys_ss_note "■ 고지: 데몬 응답이 느려 역할 자동 복구를 건너뛴다(역할 조회 예산 ${CYS_SS_ROLE_BUDGET_S}s 중 ${CYS_SS_ELAPSED}s 소진 · reclaim 최소 ${CYS_SS_RECLAIM_MIN_S}s 미확보) — 다음 세션 시작에서 다시 시도한다."
       fi
     else
+    # ★(0.15.10 · A9421) Windows: 위 /clear 두 호출과 같은 이유 — `timeout.exe` 를 거치면 데몬이 좌석을 못 찾는다(caller_unresolved). Python 이 없으면 상한을 지키려고 종전대로 둔다. 괄호 안이라 되돌릴 것이 없다.
     CYS_RECLAIM_OUT="$( CYS_NO_AUTOSTART=1; export CYS_NO_AUTOSTART
+      [ -z "${CYS_PY:-}" ] || case "${OSTYPE:-}" in (msys*|cygwin*) timeout() { return 1; }; gtimeout() { return 1; } ;; esac
       cys_timeout_run "$CYS_SS_RECLAIM_DEADLINE" cys reclaim-role --auto \
       --config "$(cys_native_path "${CLAUDE_CONFIG_DIR:-}")" \
       --cwd "$(cys_native_path "$PWD")" \

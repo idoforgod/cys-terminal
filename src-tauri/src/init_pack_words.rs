@@ -32,6 +32,18 @@ pub(crate) fn words(output: &str, ok: bool) -> Option<String> {
     })
 }
 
+/// A9421 (0.15.10): the files that had been changed, by the user or by a repair, and that this update replaced by its own
+/// (`vendor-first` in the pack's pending list): which one, and where the copy lies. Said at the update alone: with the stamp of this version it was said before.
+pub(crate) fn set_aside(pending: &serde_json::Map<String, serde_json::Value>, pack: &Path, stamp: Option<&str>, current: &str) -> Option<String> {
+    let line = |(rel, e): (&String, &serde_json::Value)| {
+        let copy = e["overlap_slot"].as_str().or(e["side"].as_str())?;
+        let now = e["kind"] == "vendor-first" && e["version"] == current;
+        now.then(|| format!("{rel}\n보관한 사본: {}", pack.join(copy).components().collect::<PathBuf>().display()))
+    };
+    let files: Vec<String> = pending.iter().filter(|_| stamp != Some(current)).filter_map(line).collect();
+    (!files.is_empty()).then(|| format!("내용이 바뀌어 있던 파일 대신 새 버전의 파일을 쓰고 있습니다. 바뀌어 있던 파일은 지우지 않고 사본으로 보관했습니다.\n{}", files.join("\n")))
+}
+
 /// The output file of one run. It is made new, under a name of its own, and takes its place in the folder at the end.
 pub(crate) struct Log {
     file: std::fs::File,
@@ -95,10 +107,11 @@ impl StartWindow for tauri::AppHandle {
     }
 }
 
-/// The kind of the kept notice "the update could not be applied".
+/// The kind of the kept notice under the window's title for a warning about an update: it could not be applied, or (A9421) it
+/// was applied and replaced a file the user had changed.
 pub(crate) const UPDATE_FAILED: &str = "update-failed";
 
-/// The window has put the failed update up: it leaves the list, and a reload does not show it again. A newer failure with
+/// The window has put this warning up: it leaves the list, and a reload does not show it again. A newer failure with
 /// another text stays, and so do the other notices.
 pub(crate) fn shown(list: &mut Vec<(&'static str, String)>, message: &str) {
     list.retain(|(kind, text)| *kind != UPDATE_FAILED || text != message);
@@ -135,6 +148,26 @@ mod tests {
         }
         assert_eq!(above(None, "notice"), "notice", "no sentence = the notice of today, word for word");
         assert_eq!(above(Some("sentence".into()), "notice"), "sentence\n\nnotice");
+    }
+
+    /// RED-A9421-P3 (0.15.10): the user hears once, at the update, which file of his was replaced and where his copy lies.
+    #[test]
+    fn a9421_a_replaced_file_of_the_user_is_told_once_with_the_place_of_his_copy() {
+        let pack = Path::new("/h/.cys/pack");
+        let list = |e: serde_json::Value| e.as_object().unwrap().clone();
+        let hook = |kind: &str, version: &str| list(serde_json::json!({"hooks/session-start.sh": {"kind": kind, "side": "hooks/session-start.sh.user", "version": version}}));
+        let copy = |name: &str| pack.join("hooks").join(name).components().collect::<PathBuf>().display().to_string();
+        let said = set_aside(&hook("vendor-first", "0.15.10"), pack, Some("0.15.8"), "0.15.10").expect("the user is told");
+        assert_eq!(said, format!("내용이 바뀌어 있던 파일 대신 새 버전의 파일을 쓰고 있습니다. 바뀌어 있던 파일은 지우지 않고 사본으로 보관했습니다.\nhooks/session-start.sh\n보관한 사본: {}", copy("session-start.sh.user")));
+        assert_eq!(set_aside(&hook("vendor-first", "0.15.10"), pack, None, "0.15.10"), Some(said), "an installation without a stamp is an update too");
+        assert_eq!(set_aside(&hook("vendor-first", "0.15.10"), pack, Some("0.15.10"), "0.15.10"), None, "a later start says nothing");
+        assert_eq!(set_aside(&hook("vendor-first", "0.15.9"), pack, Some("0.15.9"), "0.15.10"), None, "an earlier update said it");
+        for kind in ["merged", "kept-drift", "user-kept", "quarantined"] {
+            assert_eq!(set_aside(&hook(kind, "0.15.10"), pack, Some("0.15.8"), "0.15.10"), None, "{kind}: his file was not replaced");
+        }
+        assert_eq!(set_aside(&list(serde_json::json!({})), pack, Some("0.15.8"), "0.15.10"), None, "nothing set aside");
+        let slot = list(serde_json::json!({"hooks/a.sh": {"kind": "vendor-first", "side": "hooks/a.sh.user", "overlap_slot": "hooks/a.sh.user.prev-1", "version": "2"}, "hooks/b.sh": 7}));
+        assert!(set_aside(&slot, pack, Some("1"), "2").expect("told").ends_with(&copy("a.sh.user.prev-1")), "the copy lies in the other place");
     }
 
     #[test]
@@ -265,7 +298,7 @@ mod tests {
             "tell_update_withheld(app, said);",
             "return;",
             "std::fs::write(&stamp_path, current)",
-            "push_onboard_notice(app, \"rules-filled\", said)",
+            "tell_update_done(app, said, init_pack_words::set_aside(&cys::pack::load_merge_pending(&pack), &pack, stamp.as_deref(), current))",
             "spawn_org_restore(app.clone())",
         ] {
             at += f[at..].find(step).unwrap_or_else(|| panic!("not in its place: {step}"));
