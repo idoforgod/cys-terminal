@@ -32,8 +32,8 @@ pub(crate) fn words(output: &str, ok: bool) -> Option<String> {
     })
 }
 
-/// A9421 (0.15.10): the files the user had changed himself and this update replaced by its own (`vendor-first` in the pack's
-/// pending list): which one, and where his copy lies. Said at the update alone: with the stamp of this version it was said before.
+/// A9421 (0.15.10): the files that had been changed, by the user or by a repair, and that this update replaced by its own
+/// (`vendor-first` in the pack's pending list): which one, and where the copy lies. Said at the update alone: with the stamp of this version it was said before.
 pub(crate) fn set_aside(pending: &serde_json::Map<String, serde_json::Value>, pack: &Path, stamp: Option<&str>, current: &str) -> Option<String> {
     let line = |(rel, e): (&String, &serde_json::Value)| {
         let copy = e["overlap_slot"].as_str().or(e["side"].as_str())?;
@@ -41,7 +41,7 @@ pub(crate) fn set_aside(pending: &serde_json::Map<String, serde_json::Value>, pa
         now.then(|| format!("{rel}\n보관한 사본: {}", pack.join(copy).components().collect::<PathBuf>().display()))
     };
     let files: Vec<String> = pending.iter().filter(|_| stamp != Some(current)).filter_map(line).collect();
-    (!files.is_empty()).then(|| format!("직접 고치신 파일 대신 새 버전의 파일을 쓰고 있습니다. 고치신 파일은 지우지 않고 사본으로 보관했습니다.\n{}", files.join("\n")))
+    (!files.is_empty()).then(|| format!("내용이 바뀌어 있던 파일 대신 새 버전의 파일을 쓰고 있습니다. 바뀌어 있던 파일은 지우지 않고 사본으로 보관했습니다.\n{}", files.join("\n")))
 }
 
 /// The output file of one run. It is made new, under a name of its own, and takes its place in the folder at the end.
@@ -158,7 +158,7 @@ mod tests {
         let hook = |kind: &str, version: &str| list(serde_json::json!({"hooks/session-start.sh": {"kind": kind, "side": "hooks/session-start.sh.user", "version": version}}));
         let copy = |name: &str| pack.join("hooks").join(name).components().collect::<PathBuf>().display().to_string();
         let said = set_aside(&hook("vendor-first", "0.15.10"), pack, Some("0.15.8"), "0.15.10").expect("the user is told");
-        assert_eq!(said, format!("직접 고치신 파일 대신 새 버전의 파일을 쓰고 있습니다. 고치신 파일은 지우지 않고 사본으로 보관했습니다.\nhooks/session-start.sh\n보관한 사본: {}", copy("session-start.sh.user")));
+        assert_eq!(said, format!("내용이 바뀌어 있던 파일 대신 새 버전의 파일을 쓰고 있습니다. 바뀌어 있던 파일은 지우지 않고 사본으로 보관했습니다.\nhooks/session-start.sh\n보관한 사본: {}", copy("session-start.sh.user")));
         assert_eq!(set_aside(&hook("vendor-first", "0.15.10"), pack, None, "0.15.10"), Some(said), "an installation without a stamp is an update too");
         assert_eq!(set_aside(&hook("vendor-first", "0.15.10"), pack, Some("0.15.10"), "0.15.10"), None, "a later start says nothing");
         assert_eq!(set_aside(&hook("vendor-first", "0.15.9"), pack, Some("0.15.9"), "0.15.10"), None, "an earlier update said it");
