@@ -1,12 +1,15 @@
 # A9421 step 6, trial only (goes into no release): a seat that is ALREADY wrong on 0.15.8, updated to 0.15.9. What is asked, what is held, which conversation opens,
-# is the newer one still there? The helpers (service, seat, /clear, events, pin) are those of pinwin.py, taken over by its own text up to the start of the cases.
+# is the newer one still there? And what opens at a SECOND restart, when the user has not run the command cys names? The helpers (service, seat, /clear, events, pin) are those of pinwin.py, taken over by its own text up to the start of the cases.
 #   update-window = the real app; its page is read and its buttons are pressed through the local test port of its window
 #   update-calls  = the calls the app makes at the same places (src-tauri/src/main.rs: install_update, rotate_daemon, maybe_apply_pending_update), without the window
+# TWO seats, both wrong, both held at the first restart. worker gets the command there; a second restart. worker-2 gets it only AFTER the second restart, when its old conversation is open: window closed,
+# command typed into another window of cys; a third restart. No /clear before the last one. So neither part spoils the other. Each seat has its own folder and its own conversations.
 # Windows: pinupd.py <case> <out> <setup of 0.15.9>   Mac, rehearsal: pinupd.py <case> <new HOME>; no second setup there, only the mended hook is laid in.
 import base64, hashlib, os, socket, struct, sys, urllib.request
 here = os.path.dirname(os.path.abspath(__file__)); _t = open(os.path.join(here, "pinwin.py"), encoding="utf-8").read(); exec(compile(_t[:_t.index("D = None\ntry:\n")], "pinwin.py", "exec"))
-window = case == "update-window"; END = time.time() + 1500; PORT = 9333; SETUP = sys.argv[3] if WIN else None; NEWHOOK = open(os.path.join(here, "session-start.final.sh"), "rb").read()
-AE = {k: v for k, v in E.items() if k not in ("CYS_NO_AUTOSTART", "CYS_SOCKET")} if WIN else dict(E)  # app, setup and service: as at a user's, no name of ours
+window = case == "update-window"; END = time.time() + 1750; PORT = 9333; SETUP = sys.argv[3] if WIN else None; NEWHOOK = open(os.path.join(here, "session-start.final.sh"), "rb").read()
+REG = WIN and window and os.environ.get("GITHUB_ACTIONS") == "true"  # CEO A9494: ONLY then is the registry written (two places, both under `if REG:`); anywhere else the script writes nothing there
+AE = {k: v for k, v in E.items() if k not in ("CYS_NO_AUTOSTART", "CYS_SOCKET") and not k.startswith("WEBVIEW2_")} if WIN else dict(E)  # app, setup and service: as at a user's, no name of ours
 E["CYS_SOCKET"] = SOCK  # only the script's own calls name the target (run 4 did not: code 93)
 class Page:  # the window's page, by the DevTools protocol: one text frame per call, no other program needed
     def __init__(s):
@@ -42,53 +45,118 @@ class Page:  # the window's page, by the DevTools protocol: one text frame per c
     QUESTION = "(()=>{const o=[...document.querySelectorAll('.modal-overlay')].filter(e=>e.querySelector('.modal-yes')).pop();return o?JSON.stringify([...['h3','p','.modal-yes','.modal-no'].map(q=>o.querySelector(q)?.textContent??'')]):''})()"
     def notes(s): return s.js("JSON.stringify([...document.querySelectorAll('.toast')].map(e=>e.innerText.replace(/\\s+/g,' ').trim()).filter(Boolean))")
 OUTDIR = sys.argv[2] if WIN else os.getcwd()
+LAST = "nothing tried yet"
 def page(s=90):
     def one():
-        try: p = Page(); return p if p.js("typeof document.getElementById('btn-restart-daemon')") == "object" and p.js("!!document.getElementById('btn-restart-daemon')") is True else None
-        except (OSError, StopIteration, AssertionError, ValueError): return None
+        global LAST
+        try: p = Page(); there = p.js("!!document.getElementById('btn-restart-daemon')"); LAST = "a page answers, its restart button is there: %s" % there; return p if there is True else None
+        except (OSError, StopIteration, AssertionError, ValueError) as e: LAST = repr(e)[:200]; return None
     return until(one, s)
+def why(when):  # the page is silent: everything that can tell the reason, read only; one part that fails does not stop the next
+    say("WHY IS THE PAGE SILENT |", when, "| last try:", LAST)
+    def part(name, f):
+        try: say("  ", name + ":", f())
+        except Exception as e: say("  ", name + ": no answer,", repr(e)[:200])
+    get = lambda p: urllib.request.urlopen("http://127.0.0.1:%d%s" % (PORT, p), timeout=5).read().decode("utf-8", "replace")[:1500].replace("\n", " ")
+    part("port %d open" % PORT, lambda: socket.create_connection(("127.0.0.1", PORT), 5).close() or "YES"); part("/json/version", lambda: get("/json/version")); part("/json/list", lambda: get("/json/list"))
+    part("what the page holds", lambda: Page().js("JSON.stringify([document.title,document.readyState,location.href,document.body.innerText.slice(0,400)])"))
+    if not WIN: return
+    ps = lambda x: subprocess.run(["powershell", "-NoProfile", "-Command", "[Console]::OutputEncoding=[Text.Encoding]::UTF8;" + x], capture_output=True, timeout=90, stdin=subprocess.DEVNULL).stdout.decode("utf-8", "replace").strip()
+    def processes():
+        for l in ps("Get-CimInstance Win32_Process | Where-Object { $_.Name -in 'cys-app.exe','msedgewebview2.exe','cysd.exe' } | ForEach-Object { '{0} parent {1} {2} | {3}' -f $_.ProcessId,$_.ParentProcessId,$_.Name,$_.CommandLine }").splitlines():
+            k = re.search(r"--type=(\S+)", l); d = re.search(r'--user-data-dir="?([^"]+?)"?(?: --|$)', l); say("      ", l[:230], "| kind", k.group(1) if k else "main", "| the port stands in its line:", "--remote-debugging-port" in l, "| data folder", d and d.group(1))
+        return "all named"
+    part("processes", processes); part("who listens on the port", lambda: ps("Get-NetTCPConnection -State Listen -LocalPort %d -ErrorAction SilentlyContinue | ForEach-Object { '{0} number {1}' -f $_.LocalAddress,$_.OwningProcess }" % PORT) or "NOBODY")
+    part("the window", lambda: ps("Get-Process cys-app -ErrorAction SilentlyContinue | ForEach-Object { '{0} answers {1} handle {2} title {3}' -f $_.Id,$_.Responding,$_.MainWindowHandle,$_.MainWindowTitle }") or "NO cys-app")
+    part("Edge policies of the machine", lambda: ps("reg query HKLM\\Software\\Policies\\Microsoft\\Edge /s").replace("\r\n", " / ")); part("WebView2", lambda: ps("(Get-ItemProperty 'HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\EdgeUpdate\\Clients\\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}').pv"))
+    def data():
+        d = os.path.join(os.environ["LOCALAPPDATA"], "com.cysjavis.terminal", "EBWebView"); f = os.path.join(d, "DevToolsActivePort"); return "%s | %s | DevToolsActivePort %s" % (d, sorted(os.listdir(d))[:25] if os.path.isdir(d) else "NOT THERE", open(f).read().split() if os.path.exists(f) else "not there")
+    part("data folder of the page", data); part("errors in the event log", lambda: ps("Get-WinEvent -FilterHashtable @{LogName='Application';Level=1,2;StartTime=(Get-Date).AddMinutes(-20)} -MaxEvents 6 -ErrorAction SilentlyContinue | ForEach-Object { '{0} {1} {2}' -f $_.TimeCreated,$_.ProviderName,($_.Message -split [Environment]::NewLine)[0] }").replace("\r\n", " / ") or "none")
+    shot = os.path.join(OUTDIR, "proof-%s-screen-%d.png" % (case, int(time.time() - T0))); part("picture of the screen", lambda: ps("Add-Type -AssemblyName System.Windows.Forms,System.Drawing; $b=[Windows.Forms.SystemInformation]::VirtualScreen; $i=New-Object Drawing.Bitmap $b.Width,$b.Height; [Drawing.Graphics]::FromImage($i).CopyFromScreen($b.Location,[Drawing.Point]::Empty,$b.Size); $i.Save('%s'); '{0}x{1}' -f $b.Width,$b.Height" % shot) or "none")
 def app(why):
-    P = subprocess.Popen([os.path.join(APP, "cys-app.exe")], env=dict(AE, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--remote-debugging-port=%d" % PORT), cwd=HOME, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); say(why, "| app started, number", P.pid); return P
+    P = subprocess.Popen([os.path.join(APP, "cys-app.exe")], env=AE, cwd=HOME, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); say(why, "| app started, number", P.pid); return P
 def service():  # (version, number) of the service that answers now
     c, o = cys("identify", t=30)
     v, d = re.search(r'"version": *"([^"]+)"', o), re.search(r'"daemon_pid": *(\d+)', o); return (v and v.group(1), d and int(d.group(1)))
-def seat(): m = re.search(r"(surface:\d+)\s+role=worker\b", cys("list", t=30)[1]); return m and m.group(1)  # the app may open other seats of its own: only the worker's window counts
-def outcome():  # what the update itself did with the seat; asked before the script gives any restore of its own where the app does it
-    s0, w = has("START", n), seat(); own = [l for l in s0 if l[2] == w]; say("the worker's window now:", w, "| started there by itself:", [l[4] for l in own], "| started elsewhere:", [(l[2], l[4][-60:]) for l in s0 if l[2] != w])
-    return "HELD" if not own else "OPENED-THE-NEWER" if last in own[-1][4] else "OPENED-THE-OLD" if first in own[-1][4] else "OPENED-ANOTHER"
+def seat(who="worker"): m = re.search(r"(surface:\d+)\s+role=%s\s+pid=\d+\s+exited=false" % who, cys("list", t=30)[1]); return m and m.group(1)  # the app may open other seats of its own: only our two count
+IDS = {}  # seat -> (its old conversation, the newer one)
+def opened(m, who):  # what the restart itself did with the seat; asked before the script gives any restore of its own where the app does it. None = no program was started in it
+    s0, w = has("START", m), seat(who); own = [l for l in s0 if l[2] == w]; say("the window of", who, "now:", w, "| started there by itself:", [l[4] for l in own]); a = own[-1][4] if own else ""
+    return None if not own else "OPENED-THE-NEWER" if IDS[who][1] in a else "OPENED-THE-OLD" if IDS[who][0] in a else "OPENED-ANOTHER"
 def files(ids): return {i: open(p, "rb").read() for i in ids for p in [next((os.path.join(d, i + ".jsonl") for d, _, fs in os.walk(os.path.join(HOME, ".cys")) if i + ".jsonl" in fs), None)] if p}
 def brief(d): return {i: (hashlib.sha256(b).hexdigest()[:16], len(b)) for i, b in d.items()}
 def state(when): say(when, "| cys", cys("--version")[1], "| service (version, number)", service(), "| hook file", {hashlib.sha256(RELEASED).hexdigest(): "released", hashlib.sha256(NEWHOOK).hexdigest(): "mended"}.get(hashlib.sha256(open(HOOK, "rb").read()).hexdigest(), "ANOTHER")); c, o = cys("list", t=30); say("    list:", o[:500].replace("\n", " / "))
 def pinned(when):  # what the record says about the seat: a hold counts only while the pin is the one that was listed (governance.rs b2_migrate_listed_in)
     roots = [os.path.join(os.environ["LOCALAPPDATA"], "cys")] if WIN else [ST]; at = [os.path.join(r, "topology.json") for r in roots if os.path.exists(os.path.join(r, "topology.json"))]
     for e in (json.load(open(at[0], encoding="utf-8"))["entries"] if at else []):
-        if e.get("role") == "worker": say("record", when, "| pin", e.get("session_id"), "| start record", (e.get("launch_witness") or {}).get("session_id"), "| held", e.get("unknown_kept"), "| listed", bool(e.get("update_listed")))
+        if e.get("role") in ("worker", "worker-2"): say("record of", e["role"], when, "| pin", e.get("session_id"), "| start record", (e.get("launch_witness") or {}).get("session_id"), "| held", e.get("unknown_kept"), "| listed", bool(e.get("update_listed")))
 def lines(o): return [l for l in o.splitlines() if "hold" in l or "bring back" in l]
+def grown(old, new, who):
+    i = IDS[who][1]; return "GONE" if i not in new else "THERE,unchanged" if new[i] == old.get(i) else "THERE,whole,grown" if i in old and new[i].startswith(old[i]) else "THERE,BUT-NOT-THE-SAME"
+def again(tag):  # one restart, the way the app does it; returns the lines cys gives about held seats
+    global D
+    was = files(sum(IDS.values(), ())); m = len(log())
+    if window:
+        q0 = W.js(Page.QUESTION); say("a question is open by itself:", q0) if q0 else None; old = service(); pinned("before the button"); say(tag, "| button pressed:", W.js("(()=>{const b=document.getElementById('btn-restart-daemon');const t=b.innerText;b.click();return t})()", press=True)); asked, quiet, t = [], 0, time.time()
+        while time.time() - t < 300 and quiet < 45:
+            a = W.js(Page.QUESTION)
+            if a:
+                h, text, yes, no = json.loads(a); asked.append(h); say("QUESTION %d:" % len(asked), h, "|", text.replace("\n", " / "), "| buttons:", yes, "/", no); W.picture("%s-question-%d" % (tag, len(asked))); quiet = 0
+                if len(asked) > 6: missed(tag + ":questions", "more than six"); break
+                W.js("document.querySelectorAll('.modal-overlay .modal-yes')[document.querySelectorAll('.modal-overlay .modal-yes').length-1].click()", press=True)
+            elif service()[1] not in (None, old[1]): quiet += 3
+            time.sleep(3)
+        FOUND.append("%s:questions=%d,old-conversation-asked-%s" % (tag, len(asked), "YES" if any("이전 대화" in h for h in asked) else "NO")); say("NOTES ON THE SCREEN:", W.notes()); W.picture(tag)
+        if service()[1] in (None, old[1]): missed(tag, "no new service: before %s, now %s" % (old, service()))
+        time.sleep(15); got = {w: opened(m, w) for w in IDS}; m2 = len(log()); c, o = cys("restore", "--include-master", CYS_RESTORE_AUTO="1"); say("what cys says when asked again, restore rc", c, "|", o[:1800].replace("\n", " / "))
+        time.sleep(10); more = has("START", m2); say("started by the script's own restore:", [(l[2], l[4][-60:]) for l in more]); FOUND.append("%s:script-restore-started=%s" % (tag, len(more) or "NOTHING"))
+    else:
+        c, o = cys("restore-check", "--json", "--record"); say(tag, "| restore-check --json --record rc", c, "|", o[:900]); FOUND.append("%s:old-conversation-asked-%s" % (tag, "YES" if '"file"' in o else "NO")); say("drain rc", cys("drain", t=90)[0]); pinned("before the end of the old service"); D.kill(); D.wait(60); say("service", D.pid, "ended hard by its number, as the app does on Windows (taskkill /F):", D.returncode); time.sleep(3); pinned("after it")
+        if WIN: D = subprocess.Popen([CYSD], env=AE, cwd=HOME, stdin=subprocess.DEVNULL, stdout=open(os.path.join(GOT, "cysd.log"), "ab"), stderr=subprocess.STDOUT, creationflags=0x08000000); until(lambda: cys("list", t=30)[0] == 0, 90) or lost("the new service does not answer"); say("init-pack rc", cys("init-pack", "--no-install-hook", t=180)[0])
+        else: D = start()
+        time.sleep(6); c, o = cys("restore", "--include-master", CYS_RESTORE_AUTO="1"); say("restore rc", c, "|", o[:1800].replace("\n", " / ")); time.sleep(15); got = {w: opened(m, w) for w in IDS}
+    held = lines(o); now = files(sum(IDS.values(), ())); state("AFTER " + tag); pinned("after " + tag); say("the files of the conversations now", brief(now))
+    for w in IDS: FOUND.append("%s:%s=%s,newer-file-%s" % (tag, w, got[w] or ("HELD" if any(w + ": hold" in l for l in held) else "NOT-STARTED"), grown(was, now, w)))
+    check(); return held
+def shown(tag):  # what is there to see of a held seat: in the window the cards and the alarm list of the Control Center, else the cards the service keeps
+    if window:
+        W.js("(()=>{if(document.getElementById('cc-panel').hidden)document.getElementById('btn-cc').click()})()", press=True); text = ""
+        for tab, box in (("alarms", "cc-alarm-list"), ("feed", "cc-feed-items")):
+            W.js("document.querySelector('#cc-tabs [data-view=%s]').click()" % tab, press=True); time.sleep(6); W.js("[...document.querySelectorAll('#cc-feed-items .feed-item')].find(e=>e.innerText.includes('Seat held'))?.scrollIntoView()", press=True); text = str(W.js("document.getElementById('%s').innerText" % box)); say(tag, "| Control Center,", tab + ":", text[:3500].replace("\n", " / ")); W.picture("%s-%s" % (tag, tab))
+        W.js("document.getElementById('btn-cc-close').click()", press=True)
+    else:
+        c, o = cys("feed", "list"); say(tag, "| feed list rc", c, "|", o[:1500].replace("\n", " / ")); p = os.path.join(os.environ["LOCALAPPDATA"], "cys", "feed.jsonl") if WIN else ST + "/feed.jsonl"
+        text = o + "\n" + "\n".join(d.get("title", "") + "\n" + d.get("body", "") for d in map(json.loads, open(p, encoding="utf-8")) if d.get("status") == "pending") if os.path.exists(p) else o
+    for w in IDS: FOUND.append("%s:card-of-%s=%s" % (tag, w, "NAMES-THE-NEWER-AND-THE-COMMAND" if "--session " + IDS[w][1] in text else "TITLE-ONLY" if re.search("Seat held: %s(?![-\\w])" % w, text) else "NONE"))
 D = None
 try:
     say("CASE", case, time.strftime("%m-%d %H:%M:%S"), sys.platform)
     c, o = cys("init-pack", t=180) if WIN else (0, "by the service"); say("init-pack rc", c)
-    if WIN and window:
+    if REG:
         import winreg
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment", 0, winreg.KEY_ALL_ACCESS) as k:  # the setup starts the new app with the user's own variables, not with ours
             try: old = winreg.QueryValueEx(k, "Path")[0]
             except OSError: old = ""
             winreg.SetValueEx(k, "Path", 0, winreg.REG_EXPAND_SZ, BIN + ";" + old)
-        subprocess.run(["setx", "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "--remote-debugging-port=%d" % PORT], stdout=subprocess.DEVNULL)
+        for name in ("cys-app.exe", "*"): winreg.SetValueEx(winreg.CreateKeyEx(winreg.HKEY_LOCAL_MACHINE, r"Software\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments", 0, winreg.KEY_SET_VALUE | winreg.KEY_WOW64_64KEY), name, 0, winreg.REG_SZ, "--remote-debugging-port=%d" % PORT)  # the test port, for the app of the setup too: with a host that runs as administrator WebView2 ignores the variable WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS (run 5) and takes only this
+    say("REGISTRY:", "test port and Path written" if REG else "NOTHING WRITTEN", "| GITHUB_ACTIONS =", os.environ.get("GITHUB_ACTIONS"), "| WEBVIEW2 variables here:", [k for k in os.environ if k.startswith("WEBVIEW2_")])
+    if WIN and window:
+        say("level of this user:", [" ".join(l.split()) for l in subprocess.run(["whoami", "/groups"], capture_output=True).stdout.decode("utf-8", "replace").splitlines() if "S-1-16-" in l], "(S-1-16-12288 = runs as administrator)")
         A = app("0.15.8"); W = page(120)
-        if not W: lost("the window of the 0.15.8 app cannot be read")
+        if not W: why("0.15.8, 120 s"); W = page(60) or lost("the window of the 0.15.8 app cannot be read")
         if not until(lambda: cys("list", t=30)[0] == 0, 90): lost("the app brought no service up")
         say("app_version", W.invoke("app_version")); W.picture("1-app-0.15.8")
     else:
         if not WIN: D = start()
         else: D = subprocess.Popen([CYSD], env=AE, cwd=HOME, stdin=subprocess.DEVNULL, stdout=open(os.path.join(GOT, "cysd.log"), "ab"), stderr=subprocess.STDOUT, creationflags=0x08000000); until(lambda: cys("list", t=30)[0] == 0, 90) or lost("the service does not answer")
     if window and not WIN:  # rehearsal: a page of ours stands in for the window; its button really restarts the test service, hard, as the app does on Windows
-        A = subprocess.Popen([shutil.which("bun") or os.path.expanduser("~/.bun/bin/bun"), os.path.join(here, "..", "kit", "standin-port.mjs")], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); W = page(20) or lost("no stand-in page"); say("REHEARSAL: stand-in page, number", A.pid)
+        A = subprocess.Popen([shutil.which("bun") or os.path.expanduser("~/.bun/bin/bun"), os.path.join(here, "..", "kit", "standin-port.mjs")], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); why("REHEARSAL, before the page is there"); W = page(20) or lost("no stand-in page"); say("REHEARSAL: stand-in page, number", A.pid); why("REHEARSAL, the page is there")
         def act():
             global D
             w = Page()
-            while w.js("document.title") != "both answered": time.sleep(1)
-            cys("restore-check", "--json", "--record"); cys("drain", t=90); D.kill(); D.wait(60); D = start(); cys("restore", "--include-master", CYS_RESTORE_AUTO="1")
+            for k in ("1", "2", "3"):
+                while w.js("document.title") != "answered " + k: time.sleep(1)
+                cys("restore-check", "--json", "--record"); cys("drain", t=90); D.kill(); D.wait(60); D = start(); cys("restore", "--include-master", CYS_RESTORE_AUTO="1"); w.js("window.__cards=%s" % json.dumps([d["title"] + "\n" + d["body"] for d in map(json.loads, open(ST + "/feed.jsonl", encoding="utf-8"))]))
         threading.Thread(target=act, daemon=True).start()
     if not until(lambda: os.path.exists(HOOK), 60): lost("no pack with the hook")
     RELEASED = open(HOOK, "rb").read(); TRIAL = NEWHOOK; assert hashlib.sha256(RELEASED).hexdigest().startswith("5c696cf2"), "not the hook of 0.15.8"
@@ -97,8 +165,11 @@ try:
     c, o = cys("launch-agent", "--role", "worker", "--agent", "claude", "--cwd", WD, t=300); say("launch-agent rc", c); r = until(lambda: [l for l in has("READY") if l[2] == seat()], 180)
     if not r: say(o[-600:]); lost("the stand-in was not started")
     sid, first = r[0][2], r[0][4]; time.sleep(14); clear(sid, "wrong-1"); last = clear(sid, "wrong-2")
+    IDS["worker"] = (first, last); WD2 = os.path.join(HOME, "live2"); os.makedirs(WD2, exist_ok=True); n = len(log()); c, o = cys("launch-agent", "--role", "worker-2", "--agent", "claude", "--cwd", WD2, t=300); r = until(lambda: [l for l in has("READY", n) if l[2] == seat("worker-2")], 180); say("worker-2: launch-agent rc", c)
+    if r: time.sleep(14); new = clear(r[0][2], "worker-2-wrong"); IDS.update({"worker-2": (r[0][4], new)} if new else {})
+    else: missed("worker-2", "the second seat did not come up: " + o[-300:])
     if not FOUND or any("=MOVED" in f for f in FOUND): lost("the seat is not wrong: the pin moved with the released hook")
-    before = files([first, last]); say("conversations: the old one", first, "| the newer one", last, "| their files", brief(before)); state("BEFORE THE UPDATE"); check()
+    say("conversations (seat: the old one, the newer one):", IDS, "| their files", brief(files(sum(IDS.values(), ())))); state("BEFORE THE UPDATE"); check()
     if window:
         a = W.invoke("install_update", force=False); say("ASKED BY THE 0.15.8 APP, 1:", a); a = W.invoke("install_update", force=True, listedOk=False); say("ASKED BY THE 0.15.8 APP, 2:", a); FOUND.append("asked-before-the-update=" + ("YES" if "listed_seats:" in str(a) else "NO"))
         n0 = len(log()); time.sleep(4); say("answered no: anything started or ended?", [l[3] for l in log()[n0:]]); say("answered yes:", W.invoke("install_update", force=True, listedOk=True))
@@ -110,44 +181,37 @@ try:
         say("setup rc", S.wait(420))
         if window:
             W = page(120)
-            FOUND.append("app-restarted-by-script=" + ("NO" if W else "YES"))
+            FOUND.append("app-restarted-by-script=" + ("NO" if W else "YES")); W or why("after the setup, 120 s")
             if not W:  # the setup starts the app with the user's variables; without the port in them the script starts the installed app once more
                 say("no window with a test port: the app is started again by the script"); subprocess.run(["powershell", "-NoProfile", "-Command", "Get-Process cys-app -ErrorAction SilentlyContinue | Where-Object Path -like '%s*' | Stop-Process -Force" % APP]); time.sleep(3); A = app("0.15.9"); W = page(120)
-            if not W: lost("the window of the 0.15.9 app cannot be read")
+            if not W: why("0.15.9, 120 s"); W = page(60) or lost("the window of the 0.15.9 app cannot be read")
             say("app_version", W.invoke("app_version")); time.sleep(45); say("NOTES ON THE SCREEN:", W.notes()); W.picture("2-app-0.15.9")
     else: put_trial(); say("REHEARSAL: no second setup, only the hook")
-    state("AFTER THE SETUP, BEFORE THE RESTART"); say("in the seat since the setup:", [l[3:] for l in log()[n:] if l[3] in ("START", "READY", "CLEARED")]); held = []
-    if window:
-        q0 = W.js(Page.QUESTION); say("a question is open by itself:", q0) if q0 else None; old = service(); pinned("before the button"); say("button pressed:", W.js("(()=>{const b=document.getElementById('btn-restart-daemon');const t=b.innerText;b.click();return t})()", press=True)); asked, quiet, t = [], 0, time.time()
-        while time.time() - t < 300 and quiet < 45:
-            a = W.js(Page.QUESTION)
-            if a:
-                h, text, yes, no = json.loads(a); asked.append(h); say("QUESTION %d:" % len(asked), h, "|", text.replace("\n", " / "), "| buttons:", yes, "/", no); W.picture("3-question-%d" % len(asked)); quiet = 0
-                if len(asked) > 6: missed("questions", "more than six"); break
-                W.js("document.querySelectorAll('.modal-overlay .modal-yes')[document.querySelectorAll('.modal-overlay .modal-yes').length-1].click()", press=True)
-            elif service()[1] not in (None, old[1]): quiet += 3
-            time.sleep(3)
-        FOUND.append("questions-at-the-restart=%d" % len(asked)); say("NOTES ON THE SCREEN:", W.notes()); W.picture("4-after-the-restart")
-        if service()[1] in (None, old[1]): missed("restart", "no new service: before %s, now %s" % (old, service()))
-        time.sleep(15); what = outcome(); n2 = len(log()); c, o = cys("restore", "--include-master", CYS_RESTORE_AUTO="1"); held = lines(o); say("what cys says when asked again, restore rc", c, "|", o[:900].replace("\n", " / "))
-        time.sleep(10); more = has("START", n2); say("started by the script's own restore:", [(l[2], l[4][-60:]) for l in more]); FOUND.append("script-restore-started=" + (str(len(more)) if more else "NOTHING"))
-    else:
-        c, o = cys("restore-check", "--json", "--record"); say("restore-check --json --record rc", c, "|", o[:900]); say("drain rc", cys("drain", t=90)[0]); pinned("before the end of the old service"); D.kill(); D.wait(60); say("service", D.pid, "ended hard by its number, as the app does on Windows (taskkill /F):", D.returncode); time.sleep(3); pinned("after it")
-        if WIN: D = subprocess.Popen([CYSD], env=AE, cwd=HOME, stdin=subprocess.DEVNULL, stdout=open(os.path.join(GOT, "cysd.log"), "ab"), stderr=subprocess.STDOUT, creationflags=0x08000000); until(lambda: cys("list", t=30)[0] == 0, 90) or lost("the new service does not answer"); say("init-pack rc", cys("init-pack", "--no-install-hook", t=180)[0])
-        else: D = start()
-        time.sleep(6); c, o = cys("restore", "--include-master", CYS_RESTORE_AUTO="1"); held = lines(o); say("restore rc", c, "|", o[:1200].replace("\n", " / "))
-    if not window: time.sleep(15); what = outcome()
-    state("AFTER THE RESTART"); pinned("after the restart"); FOUND.append("after-the-restart=" + what)
-    now = files([first, last]); say("the files of the two conversations now", brief(now)); FOUND.append("newer-file=" + ("GONE" if last not in now else "THERE,unchanged" if now[last] == before.get(last) else "THERE,whole,grown" if last in before and now[last].startswith(before[last]) else "THERE,BUT-NOT-THE-SAME")); check()
-    k = "on that conversation: "; way = next((l.split(k, 1)[1].strip() for l in held if k in l), None); say("THE LINE THE USER GETS:", held)
-    if not way: missed("command", "no line names the command")
-    else:
-        n = len(log()); p = subprocess.run(["powershell", "-NoProfile", "-Command", way] if WIN else ["/bin/sh", "-c", way], env=E, cwd=WD, capture_output=True, timeout=300, stdin=subprocess.DEVNULL); say("the command, rc", p.returncode, "|", (p.stdout + p.stderr).decode("utf-8", "replace")[-300:].replace("\n", " / ")); r = until(lambda: [l for l in has("READY", n) if l[2] == seat()], 180)
-        if not r: missed("started-by-the-command", "no seat came up")
-        else:
-            FOUND.append("started-by-the-command=" + ("THE-NEWER" if r[-1][4] == last else "THE-OLD" if r[-1][4] == first else r[-1][4])); time.sleep(14)
+    state("AFTER THE SETUP, BEFORE THE RESTART"); say("in the seat since the setup:", [l[3:] for l in log()[n:] if l[3] in ("START", "READY", "CLEARED")])
+    held = again("first-restart"); say("THE LINES THE USER GETS:", held); shown("first-restart"); k = "on that conversation: "
+    way = {w: next((l.split(k, 1)[1].strip() for l in held if k in l and w + ": hold" in l), None) for w in IDS}  # the whole command cys names for each seat, kept as a user keeps it
+    def shell(c): p = subprocess.run(["powershell", "-NoProfile", "-Command", c] if WIN else ["/bin/sh", "-c", c], env=E, cwd=WD, capture_output=True, timeout=300, stdin=subprocess.DEVNULL); say("command, rc", p.returncode, "|", (p.stdout + p.stderr).decode("utf-8", "replace")[-300:].replace("\n", " / "))
+    def came(who, n): return until(lambda: [l for l in has("READY", n) if l[2] == seat(who)], 150)
+    def kept(who, window_of_cys):  # the kept command, then NO /clear: the pin at once, after 60 s, after one turn; the next restart shows whether the seat stays on the newer one
+        if not way.get(who): return missed("command-for-" + who, "no line names it")
+        n = len(log())
+        if window_of_cys:  # typed into another window of cys, by its own shell, as a user does
+            o = cys("new-surface", "--cwd", WD)[1]; s = re.search(r"surface:\d+", o); say("a new window of cys:", o[:160].strip()); time.sleep(8); say("typed there, rc", typed(s.group(0), way[who]) if s else None)
+        else: shell(way[who])
+        r = came(who, n); window_of_cys and s and say("what that window shows:", cys("read-screen", "--surface", s.group(0), t=30)[1][-900:].replace("\n", " / "))
+        if not r: return missed("opened-by-the-command:" + who, "no seat came up")
+        FOUND.append("opened-by-the-command:%s=%s" % (who, "THE-NEWER" if r[-1][4] == IDS[who][1] else "THE-OLD" if r[-1][4] == IDS[who][0] else r[-1][4])); pinned("at once after the command for " + who); say("restore-check", cys("restore-check")[1][:300])
+        time.sleep(60); m = len(log()); typed(r[-1][2], "one more question"); until(lambda: has("TYPED", m), 30); time.sleep(5); pinned("60 s and one turn after the command for " + who); check()
+    kept("worker", False); say("SECOND RESTART: worker has had the command and one turn, no /clear; worker-2 never got the command"); say("THE LINES THE USER GETS:", again("second-restart")); shown("second-restart")
+    if "worker-2" in IDS:
+        n = len(log())
+        if seat("worker-2") is None and way.get("worker-2"): say("worker-2 stayed held: its old conversation is opened by hand, so that there is a window to close"); shell(way["worker-2"].replace(IDS["worker-2"][1], IDS["worker-2"][0])); came("worker-2", n)
+        s2 = seat("worker-2"); n = len(log()); say("the window of worker-2 with the old conversation:", s2, "| /exit typed, rc", typed(s2, "/exit") if s2 else None); until(lambda: has("EXIT", n), 30); time.sleep(5); say("exit typed into its shell, rc", typed(s2, "exit") if s2 else None)
+        FOUND.append("window-of-worker-2-closed=" + ("YES" if s2 and until(lambda: seat("worker-2") is None, 40) else "NO")); kept("worker-2", True)
+        say("THIRD RESTART: worker-2 has had its window closed, the command in another window of cys, 60 s, one turn"); say("THE LINES THE USER GETS:", again("third-restart"))
+        if seat("worker-2"):
             if not WIN and open(HOOK, "rb").read() != TRIAL: put_trial()
-            newest = clear(r[-1][2], "clear-after-it"); check(); pin(newest, first)
+            clear(seat("worker-2"), "worker-2-clear-at-the-end"); check(); pinned("after one more /clear in worker-2")
     say("RESULT", case, "|", " | ".join(FOUND)); print("::notice title=%s::%s" % (case, " | ".join(FOUND)))
     if MISSED: print("::error title=%s NOT MEASURED::%s" % (case, ", ".join(MISSED))); raise SystemExit(1)
 except Exception:
