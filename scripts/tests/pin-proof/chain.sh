@@ -1,0 +1,1 @@
+p=$$; n=0; while [ "$p" -gt 1 ] && [ $n -lt 9 ]; do /bin/ps -o pid=,ppid=,command= -p "$p" | cut -c1-150; p=$(/bin/ps -o ppid= -p "$p" | tr -d " "); [ -n "$p" ] || break; n=$((n+1)); done; echo "end at $p"

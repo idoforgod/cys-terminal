@@ -1,0 +1,59 @@
+name: pin-proof (trial branch only)
+
+# Does the saved conversation of a seat follow /clear on Windows? Measured on the PUBLISHED setup of 0.15.8, with the real service and the real Git Bash it brings.
+# The Claude in it is a stand-in (claude.rs): no account, no network. It goes into no release and publishes nothing.
+# red = the released hook; cand and direct = the same with one of two other ways to make the same call; late = the new way comes to a seat that is already wrong;
+# status = the service's own correction by the status line; probe = the parents of a command in each way, the exit codes, the hook's other calls.
+# A job is red only when it could not measure. What it found stands in the notice and in the file.
+
+on:
+  push:
+    branches: ['trial/0159-win']
+
+permissions:
+  contents: read
+
+jobs:
+  pin:
+    name: ${{ matrix.case }}
+    runs-on: windows-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        case: [red, cand, direct, late, status, probe]
+    steps:
+      - uses: actions/checkout@v4
+      - name: The published setup of 0.15.8, by its sum, installed
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v0.15.8 --repo $env:GITHUB_REPOSITORY --pattern cys_0.15.8_x64-setup.exe --dir setup
+          if ($LASTEXITCODE -ne 0) { throw 'the setup did not come' }
+          $sum = (Get-FileHash setup/cys_0.15.8_x64-setup.exe -Algorithm SHA256).Hash.ToLower()
+          if ($sum -ne '685267a65b7b917000d6dae486a080470dbfd51647e8ca987815ce061588b0a8') { throw "another file: $sum" }
+          $p = Start-Process -FilePath (Resolve-Path setup/cys_0.15.8_x64-setup.exe) -ArgumentList '/S' -PassThru -Wait
+          "setup rc $($p.ExitCode), marker $((Get-Content "$env:LOCALAPPDATA\cys\cys-installed-version.txt" -Raw).Trim())"
+      - name: The stand-in
+        shell: pwsh
+        run: |
+          rustc -O --edition 2024 -o scripts/tests/pin-proof/claude.exe scripts/tests/pin-proof/claude.rs
+          if ($LASTEXITCODE -ne 0) { throw 'the stand-in does not compile' }
+      - name: Measure
+        shell: pwsh
+        env:
+          CASE: ${{ matrix.case }}
+          PYTHONUTF8: '1'
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          python -I -B scripts/tests/pin-proof/pinwin.py $env:CASE
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: proof-${{ matrix.case }}
+          path: |
+            proof-*.txt
+            ~/got
+          if-no-files-found: error
