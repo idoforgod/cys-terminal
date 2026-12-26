@@ -1,5 +1,5 @@
 // Stand-in for `cys` (A9421, trial only): notes when it was called, with what, and which program started it; answers by STUB_MODE.
-//   ok = 0; old = 2 when --source is given (an old cys does not know it); hang = sleeps 60 s on --source. `exit N` and `sleep N` for the library alone.
+//   ok = 0; old = 2 when --source is given (an old cys does not know it); hang = sleeps 60 s on --source; norole, hangrole = the same two for reclaim-role. `exit N` and `sleep N` for the library alone.
 use std::{env, fs, io::Write, time::{Duration, SystemTime, UNIX_EPOCH}};
 #[cfg(windows)]
 fn parent() -> String {
@@ -24,6 +24,8 @@ fn main() {
         Some(&"usage-register") if source && mode == "old" => { eprintln!("error: unexpected argument '--source' found"); std::process::exit(2) }
         Some(&"usage-register") if source && mode == "hang" => std::thread::sleep(Duration::from_secs(60)),
         Some(&"surface-role") => println!("worker"),
+        Some(&"reclaim-role") if mode == "norole" => { eprintln!("error: unrecognized subcommand 'reclaim-role'"); std::process::exit(2) }
+        Some(&"reclaim-role") if mode == "hangrole" => std::thread::sleep(Duration::from_secs(60)),
         Some(&"reclaim-role") => println!("role=worker\nreason=already_roled\nenv_role=unknown\ndetail="),
         Some(&"--version") => println!("cys 0.0.0-stub"),
         _ => {}

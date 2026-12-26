@@ -1,15 +1,17 @@
-# A9421 step 6, trial only (goes into no release): a seat that is ALREADY wrong on 0.15.8, updated to 0.15.9. What is asked, what is held, which conversation opens,
+# A9421 steps 6 and 9, trial only (goes into no release): a seat that is ALREADY wrong on 0.15.8, updated to the setup under test (step 9: 0.15.10). What is asked, what is held, which conversation opens,
 # is the newer one still there? And what opens at a SECOND restart, when the user has not run the command cys names? The helpers (service, seat, /clear, events, pin) are those of pinwin.py, taken over by its own text up to the start of the cases.
 #   update-window = the real app; its page is read and its buttons are pressed through the local test port of its window
 #   update-calls  = the calls the app makes at the same places (src-tauri/src/main.rs: install_update, rotate_daemon, maybe_apply_pending_update), without the window
 #   update-window-1, -2, -3 = the same as update-window, on three machines: does a start record name the OTHER seat's conversation, as once in run 6, when each stand-in has an input file of its own?
 #   update-control = as update-calls up to the first restart; then both seats are started by their kept commands with the OLD input file for all, the second one on purpose inside the first hook's wait (control below)
+#   update-own = the real app as well, but the user has mended the hook himself, as the report did: the update sets his file aside, says so ONCE, and the pin goes on following /clear. Two restarts, no kept command
+# In every case with the window the app is closed at the end and started again: nothing may be said a second time. What the notice did wrong makes the job red ("P3 WRONG").
 # TWO seats, both wrong, both held at the first restart. worker gets the command there; a second restart. worker-2 gets it only AFTER the second restart, when its old conversation is open: window closed,
 # command typed into another window of cys; a third restart. No /clear before the last one. So neither part spoils the other. Each seat has its own folder and its own conversations.
-# Windows: pinupd.py <case> <out> <setup of 0.15.9>   Mac, rehearsal: pinupd.py <case> <new HOME>; no second setup there, only the mended hook is laid in.
+# Windows: pinupd.py <case> <out> <setup under test>   Mac, rehearsal: pinupd.py <case> <new HOME>; no second setup there, only the mended hook is laid in.
 import base64, hashlib, os, socket, struct, sys, urllib.request
 here = os.path.dirname(os.path.abspath(__file__)); _t = open(os.path.join(here, "pinwin.py"), encoding="utf-8").read(); exec(compile(_t[:_t.index("D = None\ntry:\n")], "pinwin.py", "exec"))
-window = flow == "update-window"; END = time.time() + 1750; PORT = 9333; SETUP = sys.argv[3] if WIN else None; NEWHOOK = open(os.path.join(here, "session-start.final.sh"), "rb").read()
+window = flow == "update-window"; END = time.time() + 1750; PORT = 9333; SETUP = sys.argv[3] if WIN else None; NEWHOOK = open(os.path.join(here, "session-start.mended.sh"), "rb").read(); OWN = case == "update-own"; USERS = None; WRONG = []; SENT = "내용이 바뀌어 있던 파일 대신 새 버전의 파일을 쓰고 있습니다"  # P3
 REG = WIN and window and os.environ.get("GITHUB_ACTIONS") == "true"  # CEO A9494: ONLY then is the registry written (two places, both under `if REG:`); anywhere else the script writes nothing there
 AE = {k: v for k, v in E.items() if k not in ("CYS_NO_AUTOSTART", "CYS_SOCKET") and not k.startswith("WEBVIEW2_")} if WIN else dict(E)  # app, setup and service: as at a user's, no name of ours
 E["CYS_SOCKET"] = SOCK  # only the script's own calls name the target (run 4 did not: code 93)
@@ -166,11 +168,29 @@ def control(way):  # the OLD way on purpose: one input file for all, and the sec
     if what not in ("THE-OTHERS", "NOT-SEEN"): return missed("control", "the first hook did not read what the second seat wrote")
     if all(x == before for x in seen): return missed("control", "the service did not take the first hook's call: the start record of the first seat is the one from before the control, %s" % before)  # it writes the record only for a call it accepts, and says nothing when it does not (handlers.rs 12243)
     FOUND.extend("control:%s:record=%s" % (w, told[w]) for w in IDS); FOUND.append("control=" + ("CROSSED" if any(c.startswith("worker ") for c in CROSSED[early:]) else "OVERLAPPED,DID-NOT-CROSS"))
+def told_now(rounds):  # the notices on the screen for a while: every text once, the most of ours that stood there at one time, and what the app keeps for the window
+    seen, most = [], 0
+    for _ in range(rounds): now = json.loads(W.notes() or "[]"); most = max(most, sum(SENT in x for x in now)); seen += [x for x in now if x not in seen]; time.sleep(3)
+    keeps = str(W.invoke("onboard_notices")); say("NOTES ON THE SCREEN:", seen, "| most of ours at one time", most); say("notices the app keeps:", keeps); return [x for x in seen if SENT in x], most, keeps
+def second_start():  # the app closes by its own exit, then it is started again: my child, by its number
+    global A, W
+    try: say("THE APP IS CLOSED by its own exit:", W.ask("Runtime.evaluate", expression="window.__TAURI_INTERNALS__.invoke('plugin:process|exit',{code:0}).catch(e=>String(e))", awaitPromise=True, returnByValue=True))
+    except Exception as e: say("THE APP IS CLOSED by its own exit, the line to it broke:", repr(e)[:120])
+    def gone():
+        try: socket.create_connection(("127.0.0.1", PORT), 3).close(); return False
+        except OSError: return True
+    if not until(gone, 60): return missed("second-start", "the app did not close")
+    time.sleep(5); A = app("second start of the app under test"); W = page(120)
+    if not W: why("second start, 120 s"); return missed("second-start", "its window cannot be read")
+    say("app_version", W.invoke("app_version")); told, most, keeps = told_now(15); W.picture("3-second-start"); again_said = bool(told or most or SENT in keeps); FOUND.append("second-start=" + ("SAID-AGAIN" if again_said else "NOTHING-SAID"))
+    if again_said: WRONG.append("the notice came again at the second start")
 def result():
     FOUND.append("a-record-named-the-other-seat=" + (" and ".join(CROSSED) or "NEVER")); records = [f for f in FOUND if ":record=" in f]
     if window: FOUND.append("verdict=" + ("STOP,a-run-with-own-files-crossed" if CROSSED else "NOT-MEASURED" if MISSED or not records else "CLEAN" if all(":record=OWN(" in f for f in records) else "NOT-CLEAN,a-record-is-not-OWN"))
     say("RESULT", case, "|", " | ".join(FOUND)); print("::notice title=%s::%s" % (case, " | ".join(FOUND)))
-    if MISSED: print("::error title=%s NOT MEASURED::%s" % (case, ", ".join(MISSED))); raise SystemExit(1)
+    if WRONG: say("P3 WRONG:", "; ".join(WRONG)); print("::error title=%s P3 WRONG::%s" % (case, "; ".join(WRONG)))
+    if MISSED: print("::error title=%s NOT MEASURED::%s" % (case, ", ".join(MISSED)))
+    if MISSED or WRONG: raise SystemExit(1)
 def seatlog():  # the seats' whole log, at the end of every job, green or red
     p = os.path.join(GOT, "log"); t = open(p, encoding="utf-8", errors="replace").read() if os.path.exists(p) else "NOT THERE\n"; print("::group::the seats' log: ms | number | seat | what"); print(t); print("::endgroup::"); open(os.path.join(OUTDIR, "proof-%s-seats.txt" % case), "w", encoding="utf-8").write(t)
 D = None
@@ -215,6 +235,9 @@ try:
     else: missed("worker-2", "the second seat did not come up: " + o[-300:])
     if not FOUND or any("=MOVED" in f for f in FOUND): lost("the seat is not wrong: the pin moved with the released hook")
     say("conversations (seat: the old one, the newer one):", IDS, "| their files", brief(files(sum(IDS.values(), ())))); state("BEFORE THE UPDATE"); check()
+    if OWN:
+        a = b'cys_timeout_run 10 cys usage-register --transcript "$TP"'; USERS = RELEASED.replace(a, a.replace(b"cys_timeout_run 10 ", b"")); assert USERS != RELEASED; open(HOOK, "wb").write(USERS); say("the user's own change lies in the hook, sha256", hashlib.sha256(USERS).hexdigest()); new = clear(sid, "with-the-users-own-hook") or lost("no conversation with the user's own hook"); IDS["worker"] = (first, new, last)
+        if "with-the-users-own-hook=MOVED" not in FOUND: missed("with-the-users-own-hook", "his own mend does not move the pin here, so this is not the user of the report")
     if window:
         a = W.invoke("install_update", force=False); say("ASKED BY THE 0.15.8 APP, 1:", a); a = W.invoke("install_update", force=True, listedOk=False); say("ASKED BY THE 0.15.8 APP, 2:", a); FOUND.append("asked-before-the-update=" + ("YES" if "listed_seats:" in str(a) else "NO"))
         n0 = len(log()); time.sleep(4); say("answered no: anything started or ended?", [l[3] for l in log()[n0:]]); say("answered yes:", W.invoke("install_update", force=True, listedOk=True))
@@ -228,9 +251,14 @@ try:
             W = page(120)
             FOUND.append("app-restarted-by-script=" + ("NO" if W else "YES")); W or why("after the setup, 120 s")
             if not W:  # the setup starts the app with the user's variables; without the port in them the script starts the installed app once more
-                say("no window with a test port: the app is started again by the script"); subprocess.run(["powershell", "-NoProfile", "-Command", "Get-Process cys-app -ErrorAction SilentlyContinue | Where-Object Path -like '%s*' | Stop-Process -Force" % APP]); time.sleep(3); A = app("0.15.9"); W = page(120)
-            if not W: why("0.15.9, 120 s"); W = page(60) or lost("the window of the 0.15.9 app cannot be read")
-            say("app_version", W.invoke("app_version")); time.sleep(45); say("NOTES ON THE SCREEN:", W.notes()); W.picture("2-app-0.15.9")
+                say("no window with a test port: the app is started again by the script"); subprocess.run(["powershell", "-NoProfile", "-Command", "Get-Process cys-app -ErrorAction SilentlyContinue | Where-Object Path -like '%s*' | Stop-Process -Force" % APP]); time.sleep(3); A = app("the version under test"); W = page(120)
+            if not W: why("the version under test, 120 s"); W = page(60) or lost("the window of the app under test cannot be read")
+            say("app_version", W.invoke("app_version")); told, most, keeps = told_now(15); W.picture("2-app-after-the-update")
+            side = HOOK + ".user"; aside = os.path.exists(side) and open(side, "rb").read(); say("hook now", hashlib.sha256(open(HOOK, "rb").read()).hexdigest(), "| copy beside it:", side if aside else "NONE", "| it is the user's own:", aside == USERS)
+            facts = {"the hook under test is in use": open(HOOK, "rb").read() == NEWHOOK}
+            if OWN: facts.update({"his copy is whole": aside == USERS, "told once": len(told) == 1 and most == 1, "the app lets go of it once it was shown": SENT not in keeps, "names the place of the copy": bool(told) and "session-start.sh.user" in told[0], "title of a warning": bool(told) and "업데이트 경고" in told[0] and "규칙 파일을 채웠습니다" not in told[0]})
+            else: facts.update({"nothing said": not told and not most and SENT not in keeps, "no copy made": not aside})
+            WRONG += [k for k, v in facts.items() if not v]; say("P3,", "his own hook:" if OWN else "an untouched hook:", facts); FOUND.append("%s-hook=%s" % ("own" if OWN else "untouched", "RIGHT,%s" % ("set-aside,copy-whole,told-once" if OWN else "replaced,nothing-said") if all(facts.values()) else "WRONG:" + ",".join(k for k, v in facts.items() if not v)))
     else: put_trial(); say("REHEARSAL: no second setup, only the hook")
     state("AFTER THE SETUP, BEFORE THE RESTART"); say("in the seat since the setup:", [l[3:] for l in log()[n:] if l[3] in ("START", "READY", "CLEARED")])
     held = again("first-restart"); say("THE LINES THE USER GETS:", held); shown("first-restart"); k = "on that conversation: "
@@ -250,6 +278,8 @@ try:
     if flow == "update-control":
         if set(way) != {"worker", "worker-2"} or not all(way.values()): lost("no kept command for both seats: %s" % way)
         control(way); result(); raise SystemExit(0)
+    if OWN:  # his pin was right before the update: nothing to put right by hand; one /clear with the hook under test, one more restart
+        s = seat() or lost("the seat of the worker is not there after the update"); time.sleep(14); new = clear(s, "clear-after-the-update") or lost("no conversation after the update"); IDS["worker"] = (IDS["worker"][1], new, *IDS["worker"][0::2]); check(); say("THE LINES THE USER GETS:", again("second-restart")); second_start(); result(); raise SystemExit(0)
     kept("worker", False); say("SECOND RESTART: worker has had the command and one turn, no /clear; worker-2 never got the command"); say("THE LINES THE USER GETS:", again("second-restart")); shown("second-restart")
     if "worker-2" in IDS:
         n = len(log())
@@ -260,6 +290,7 @@ try:
         if seat("worker-2"):
             if not WIN and open(HOOK, "rb").read() != TRIAL: put_trial()
             IDS["worker-2"] += (clear(seat("worker-2"), "worker-2-clear-at-the-end"),); check(); pinned("after one more /clear in worker-2")
+    if WIN and window: second_start()
     result()
 except Exception:
     import traceback; say("NOT MEASURED: the script stopped"); say(traceback.format_exc()[-1500:]); dump(); print("::error title=%s NOT MEASURED::the script stopped" % case); raise SystemExit(1)

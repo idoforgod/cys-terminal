@@ -2,7 +2,7 @@
 // registered (got/cmd-hook, got/cmd-status), through the shell Claude uses: CLAUDE_CODE_GIT_BASH_PATH -c on Windows, /bin/sh -c elsewhere; one JSON line on stdin.
 // Each running stand-in writes that line into a file of its OWN, got/in-<pid>.json. Only where got/shared exists do all write into the ONE got/in.json, as they did up to run 6 (the control of run 7).
 // got/log, times in ms: START, BEGIN (the input is written, the command starts now), READ (the hook has read its input, seen by the place in the file both hold), RAN (it has ended); each names the conversation the input named then.
-// /clear = a new conversation whose file is not there yet when the hook runs. /report = one more answer with its status line. /probe = the probe script. /exit ends.
+// /clear = a new conversation whose file is not there yet when the hook runs. /compact = the hook with source compact. /elsewhere = a new conversation in another project's folder. /report = one more answer with its status line. /probe = the probe script. /exit ends.
 use std::{env, fs, io::{Read, Seek, Write}, path::{Path, PathBuf}, process::{Command, Stdio}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 struct C { got: PathBuf, dir: PathBuf, cwd: String, id: String, n: u32 }
 fn now() -> u128 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() }
@@ -74,6 +74,8 @@ fn main() {
             match line.as_str() {
                 "/exit" => { c.note("EXIT", &c.id.clone()); return }
                 "/clear" => { c.fresh(); c.note("CLEAR", &c.id.clone()); c.note("FILE", &c.file().to_string_lossy()); c.run("hook", "clear"); c.talk("after the clear"); c.run("status", "status"); c.note("CLEARED", &c.id.clone()) }
+                "/compact" => { c.run("hook", "compact"); c.run("status", "status"); c.note("COMPACTED", &c.id.clone()) } // the conversation stays the same one
+                "/elsewhere" => { let mut d = c.dir.clone().into_os_string(); d.push("-elsewhere"); c.dir = d.into(); fs::create_dir_all(&c.dir).unwrap(); c.fresh(); c.talk("in another project"); c.run("status", "status"); c.note("ELSEWHERE", &c.id.clone()) } // a conversation that lies in ANOTHER project's folder; the working folder stays
                 "/report" => { c.talk("more"); c.run("status", "status") }
                 "/probe" => { c.run("probe", "probe"); c.note("PROBED", "") }
                 "" => continue,

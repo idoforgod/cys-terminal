@@ -9,7 +9,7 @@
 #   codes  = no /clear: exit codes, the limit and their times in each of the three ways, the hook's other calls, and the released and the mended hook with a stand-in `cys` (which program starts it?)
 # Every line is a measurement or says NOT MEASURED. The script ends red only when it could not measure; the finding stands in the line RESULT.
 import json, os, re, shutil, subprocess, sys, threading, time
-case, here = sys.argv[1], os.path.dirname(os.path.abspath(__file__)); flow = {"user": "final", "hangul": "final", "user-direct": "direct", "hangul-direct": "direct"}.get(case, re.sub(r"-\d$", "", case)); assert flow in ("red", "final", "direct", "late", "status", "codes", "hold", "update-window", "update-calls", "update-control")
+case, here = sys.argv[1], os.path.dirname(os.path.abspath(__file__)); flow = {"update-own": "update-window", "user": "final", "hangul": "final", "user-direct": "direct", "hangul-direct": "direct"}.get(case, re.sub(r"-\d$", "", case)); assert flow in ("red", "final", "direct", "late", "status", "codes", "hold", "update-window", "update-calls", "update-control")
 for o in (sys.stdout, sys.stderr): o.reconfigure(encoding="utf-8", errors="replace")  # -I ignores PYTHONUTF8; the runner's console is cp1252 (run 1 died of it)
 WIN = os.name == "nt"; END = time.time() + 1080; T0 = time.time()
 if WIN:
@@ -108,9 +108,12 @@ try:
     if not until(lambda: os.path.exists(HOOK), 60): lost("no pack with the hook")
     RELEASED = open(HOOK, "rb").read(); s = RELEASED.decode("utf-8"); a = 'cys_timeout_run 10 cys usage-register --transcript "$TP"'; assert s.count(a) == 2, s.count(a)
     TRIAL = s.replace(a, 'case "${OSTYPE:-}" in msys*|cygwin*%s) timeout() { return 1; }; gtimeout() { return 1; } ;; esac\n        ' % ("" if WIN else "|darwin*") + a).encode("utf-8")
+    if flow == "status":  # the first net is switched off on purpose: the hook of 0.15.8 lies in the pack, the service is the one under test
+        TRIAL = RELEASED; RELEASED = open(os.path.join(here, "session-start.0158.sh"), "rb").read(); import hashlib; assert hashlib.sha256(RELEASED).hexdigest().startswith("5c696cf2"); open(HOOK, "wb").write(RELEASED); say("the first net is off: hook of 0.15.8 laid in; now:", which())
     if flow in ("final", "codes"):
-        TRIAL = open(os.path.join(here, "session-start.final.sh"), "rb").read(); import hashlib; sha = hashlib.sha256(TRIAL).hexdigest(); say("mended hook, sha256", sha)
-        if sha != "5ba3df45788599668a3db162a51f8b38c63356e939a7ac11d89ea2ecf474390d": lost("the hook file is not the one of the commit 49484dc8d")
+        TRIAL = open(os.path.join(here, "session-start.mended.sh"), "rb").read(); import hashlib; sha = hashlib.sha256(TRIAL).hexdigest(); say("mended hook, sha256", sha)
+        if sha != "efc7051f36e3a56d674348c724eca2739e45e4dad5dc4c2612e00cc333ca3ba5": lost("the hook file is not the one under test")
+        if WIN and flow == "final" and RELEASED != TRIAL: lost("the setup under test does not carry this hook")
         if not WIN: TRIAL = TRIAL.replace(b"msys*|cygwin*)", b"msys*|cygwin*|darwin*)"); say("REHEARSAL on a Mac: the mended line answers here too")
     if flow == "direct": TRIAL = s.replace(a, a.replace("cys_timeout_run 10 ", "")).encode("utf-8")
     import hashlib; say("hook file as installed, sha256", hashlib.sha256(RELEASED).hexdigest())
@@ -128,7 +131,7 @@ try:
     if not r: lost("the stand-in was not started")
     sid, first = r[0][2], r[0][4]; say("seat", sid, "| first conversation", first); time.sleep(14)  # the service reads the first conversation with its next look
     if case == "codes":
-        for what, hookfile, arg in [("codes", None, "chain")] + [("%s-hook-%s" % (h, m), b, "hook " + m) for m in ("ok", "old", "hang") for h, b in (("released", RELEASED), ("mended", TRIAL))]:
+        for what, hookfile, arg in [("codes", None, "chain")] + [("%s-hook-%s" % (h, m), b, "hook " + m) for m in ("ok", "old", "hang", "norole", "hangrole") for h, b in (("mended", TRIAL),)]:
             if hookfile: open(HOOK, "wb").write(hookfile)
             pf = os.path.join(GOT, "probe.out"); open(pf, "wb").close(); open(os.path.join(GOT, "cmd-probe"), "w", encoding="utf-8", newline="\n").write(probe + arg); n = len(log()); typed(sid, "/probe")
             if not until(lambda: has("PROBED", n), 240): missed(what, "it did not come to its end"); continue
@@ -156,7 +159,15 @@ try:
         top = max([e[0] for e in events()] or [0])
         for k in range(9): typed(sid, "/report"); time.sleep(8.5)
         time.sleep(2); ev = [e for e in events() if e[0] > top]; [say("    EVENT seq", s, k, json.dumps(p)) for s, k, p in ev]; check()
-        ok = any(k == "usage.session_repinned" and p.get("source") == "statusline" for _, k, p in ev); FOUND.append("own-correction=" + ("PUT RIGHT" if ok else "NO:" + str([p.get("reason") for _, k, p in ev if p.get("source") == "statusline"])))
+        ok = any(k == "usage.session_repinned" and p.get("source") == "statusline" and p.get("to") == last for _, k, p in ev); FOUND.append("own-correction=" + ("PUT RIGHT" if ok else "NO:" + str([p.get("reason") for _, k, p in ev if p.get("source") == "statusline"])))
+        pin(last, first); n = len(log()); typed(sid, "/elsewhere"); r = until(lambda: has("ELSEWHERE", n), 60); top = max([e[0] for e in events()] or [0])  # P2, the other direction: a conversation of ANOTHER project must not become the pin
+        if not r: missed("another-project", "/elsewhere did not come to its end")
+        else:
+            for k in range(9): typed(sid, "/report"); time.sleep(8.5)
+            time.sleep(2); ev = [e for e in events() if e[0] > top]; [say("    EVENT seq", s, k, json.dumps(p)) for s, k, p in ev]; other = r[0][4]; took = any(k == "usage.session_repinned" and p.get("to") == other for _, k, p in ev); why = sorted({str(p.get("reason")) for _, k, p in ev if k == "usage.session_repin_skipped" and p.get("source") == "statusline"})
+            FOUND.append("another-project=" + ("TAKEN,WRONG" if took else "REFUSED:" + ",".join(why) if why else "NO-VERDICT")); pin(last, first)
+            if not took and not why: missed("another-project", "the service gave no verdict about it")
+        put_trial(); last = clear(sid, "clear-with-both-nets"); check()
     say("RESULT", case, "|", " | ".join(FOUND)); print("::notice title=%s::%s" % (case, " | ".join(FOUND)))
     if MISSED: print("::error title=%s NOT MEASURED::%s" % (case, ", ".join(MISSED))); raise SystemExit(1)
 except Exception:

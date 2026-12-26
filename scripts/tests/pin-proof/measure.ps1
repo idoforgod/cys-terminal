@@ -47,5 +47,6 @@ $p = Start-Process -FilePath $Setup -ArgumentList $opt -PassThru -Wait
 "setup rc $($p.ExitCode), marker $((Get-Content "$dir\cys-installed-version.txt" -Raw).Trim())"
 $env:A9421_APP = $dir
 if ($Case -like 'update*') { & $Python -X utf8 -I -B "$PSScriptRoot\pinupd.py" $Case $Out $Next }  # step 6: $Next = the setup of the draft
+elseif ($Case -like 'role-*') { & $Python -X utf8 -I -B "$PSScriptRoot\pinrole.py" $Case.Substring(5) $Out }  # step 9
 else { & $Python -X utf8 -I -B "$PSScriptRoot\pinwin.py" $Case $Out }
 exit $LASTEXITCODE
