@@ -1,17 +1,16 @@
 name: pin-proof (trial branch only)
 
-# Does the saved conversation of a seat follow /clear on Windows? Measured on the PUBLISHED setup of 0.15.8, with the real service and the real Git Bash it brings.
-# The Claude in it is a stand-in (claude.rs): no account, no network. It goes into no release and publishes nothing.
-# red = the released hook; final = the hook file of the mend, byte for byte; user and user-direct = a real Windows user with Hangul and a blank in the name, the mended
-# hook and the direct call; hangul and hangul-direct = the same, only the folders have such a name; codes = exit codes and times, the limit, the second call, the hook's
-# other calls. A job is red only when it could not measure. What it found stands in the notice and in the file.
+# What does a user see whose seat is ALREADY wrong on 0.15.8 when the app updates him to 0.15.9? Measured with the PUBLISHED setup of 0.15.8 and the setup of the DRAFT.
+# The Claude in it is a stand-in (claude.rs): no account, no network. It goes into no release, publishes nothing and changes no release.
+# update-window = the real app, read and pressed through the local test port of its window; update-calls = the calls the app makes, without the window.
+# A job is red only when it could not measure. What it found stands in the notice and in the file. The setup of the draft is NOT kept as a result.
 
 on:
   push:
     branches: ['trial/0159-win']
 
 permissions:
-  contents: read
+  contents: write  # only so that `gh` can SEE the draft (release-publish.yml reads it the same way); the token stands in the two download steps and nowhere else
 
 jobs:
   pin:
@@ -21,9 +20,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        case: [user, user-direct]  # run 3 (51952067783) measured the other five
+        case: [update-window, update-calls]
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: The published setup of 0.15.8, by its sum
         shell: pwsh
         env:
@@ -33,6 +34,19 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'the setup did not come' }
           $sum = (Get-FileHash C:\setup\cys_0.15.8_x64-setup.exe -Algorithm SHA256).Hash.ToLower()
           if ($sum -ne '685267a65b7b917000d6dae486a080470dbfd51647e8ca987815ce061588b0a8') { throw "another file: $sum" }
+      - name: The setup of the draft, by the draft's own sums
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $draft = gh release view v0.15.9 --repo $env:GITHUB_REPOSITORY --json isDraft --jq .isDraft
+          if ($LASTEXITCODE -ne 0) { throw 'there is no release v0.15.9 to be seen' }
+          gh release download v0.15.9 --repo $env:GITHUB_REPOSITORY --pattern cys_0.15.9_x64-setup.exe --pattern SHA256SUMS.txt --dir C:\next
+          if ($LASTEXITCODE -ne 0) { throw 'the setup of the draft did not come' }
+          $sum = (Get-FileHash C:\next\cys_0.15.9_x64-setup.exe -Algorithm SHA256).Hash.ToLower()
+          $row = @(Get-Content C:\next\SHA256SUMS.txt | Where-Object { $_ -match 'cys_0\.15\.9_x64-setup\.exe$' })
+          if ($row.Count -ne 1 -or $row[0].Substring(0, 64).ToLower() -ne $sum) { throw "sum $sum, the list says: $row" }
+          "::notice title=setup of the draft::draft=$draft sha256=$sum"
       - name: The two stand-ins
         shell: pwsh
         run: |
@@ -49,11 +63,11 @@ jobs:
         run: |
           $python = (Get-Command python).Source
           $null = New-Item -ItemType Directory -Force C:\a9421
-          ./scripts/tests/pin-proof/measure.ps1 -Case $env:CASE -Setup C:\setup\cys_0.15.8_x64-setup.exe -Python $python -Out C:\a9421
+          ./scripts/tests/pin-proof/measure.ps1 -Case $env:CASE -Setup C:\setup\cys_0.15.8_x64-setup.exe -Python $python -Out C:\a9421 -Next C:\next\cys_0.15.9_x64-setup.exe
           exit $LASTEXITCODE
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: proof-${{ matrix.case }}
-          path: C:\a9421\proof-*.txt
+          path: C:\a9421\proof-*
           if-no-files-found: error

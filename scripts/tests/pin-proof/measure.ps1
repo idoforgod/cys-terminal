@@ -1,6 +1,6 @@
 # One case of pin-proof on Windows. final, red, codes: the runner's own user. user, user-direct: a REAL Windows user whose name has Hangul and a blank, with his own
 # profile; hangul, hangul-direct: the runner's user, but program, pack, account folder and working folder lie in a folder with such a name.
-param([string]$Case, [string]$Setup, [string]$Python, [string]$Out, [switch]$AsUser)
+param([string]$Case, [string]$Setup, [string]$Python, [string]$Out, [string]$Next, [switch]$AsUser)
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
@@ -46,5 +46,6 @@ if ($Case -like 'hangul*') {
 $p = Start-Process -FilePath $Setup -ArgumentList $opt -PassThru -Wait
 "setup rc $($p.ExitCode), marker $((Get-Content "$dir\cys-installed-version.txt" -Raw).Trim())"
 $env:A9421_APP = $dir
-& $Python -X utf8 -I -B "$PSScriptRoot\pinwin.py" $Case $Out
+if ($Case -like 'update*') { & $Python -X utf8 -I -B "$PSScriptRoot\pinupd.py" $Case $Out $Next }  # step 6: $Next = the setup of the draft
+else { & $Python -X utf8 -I -B "$PSScriptRoot\pinwin.py" $Case $Out }
 exit $LASTEXITCODE
