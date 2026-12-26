@@ -21,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        case: [red, final, user, user-direct, hangul, hangul-direct, codes]
+        case: [user, user-direct]  # run 3 (51952067783) measured the other five
     steps:
       - uses: actions/checkout@v4
       - name: The published setup of 0.15.8, by its sum

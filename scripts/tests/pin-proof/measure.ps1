@@ -26,9 +26,10 @@ $dir = "$env:LOCALAPPDATA\cys"
 $opt = '/S'
 if ($AsUser) {
   $env:USERPROFILE = [Environment]::GetFolderPath('UserProfile')
-  $env:LOCALAPPDATA = [Environment]::GetFolderPath('LocalApplicationData')
-  $env:APPDATA = [Environment]::GetFolderPath('ApplicationData')
+  $env:LOCALAPPDATA = "$env:USERPROFILE\AppData\Local"  # run 3: GetFolderPath still gave the folder of the runner's user here
+  $env:APPDATA = "$env:USERPROFILE\AppData\Roaming"
   $env:TEMP = "$env:LOCALAPPDATA\Temp"
+  $null = New-Item -ItemType Directory -Force $env:TEMP
   $env:TMP = $env:TEMP
   $env:HOMEDRIVE = 'C:'
   $env:HOMEPATH = $env:USERPROFILE.Substring(2)
