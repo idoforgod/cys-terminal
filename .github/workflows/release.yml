@@ -1042,12 +1042,14 @@ jobs:
           releaseBody: |
             cys 터미널 ${{ github.ref_name }}. macOS 는 .dmg, Windows 는 -setup.exe 를 내려받아 설치하세요. 이미 쓰고 계시면 앱 안의 알림에서 "설치"를 누르시면 됩니다.
 
-            - 0.15.8 은 0.15.7 에 고친 것 한 가지를 더한 판입니다. 그 밖에는 0.15.7 과 같습니다.
-            - 고친 것: 0.15.6부터 맥에서 코덱스 창이 시작되지 않고 명령이 반쯤 입력된 채 멈출 수 있던 문제를 고쳤습니다.
-            - 0.15.7 은 0.15.6 에 세 가지를 고친 판이었습니다. 창 안의 글이 창 너비에 맞고, Codex 직원이 제 부서의 워크스페이스 안에 제 자리를 가지며, Windows 에서 cys.exe 가 없어지면 앱이 알아차립니다. 0.15.6 이나 그 전 판에서 올리시면 0.15.7 릴리스 노트도 읽어 주세요: https://github.com/idoforgod/cys-terminal/blob/main/docs/RELEASE_NOTES_0.15.7.md
+            - 0.15.9 는 0.15.8 에 고친 것 한 가지를 더한 판입니다. 그 밖에는 0.15.8 과 같습니다.
+            - 고친 것: Windows 에서 /clear 로 새 대화를 시작한 뒤 cys 를 다시 시작하면 옛 대화가 다시 열릴 수 있던 문제를 고쳤습니다. 이제 새 대화가 열립니다. 맥에는 이 문제가 없었습니다.
+            - 업데이트하기 전에 이미 옛 대화로 저장되어 있던 좌석은 그 좌석을 다시 시작할 때까지 그대로입니다. 다시 시작한 뒤부터는 /clear 할 때마다 새 대화가 바르게 저장됩니다. 옛 대화는 지워지지 않습니다.
             - 업데이트하면 일하던 좌석이 닫혔다가 다시 열리니, 저장하지 않은 작업은 먼저 저장하세요. Windows 에서는 업데이트한 뒤 위쪽의 [↻ 재시작] 을 누르셔야 새 판으로 바뀝니다.
+            - 0.15.7 이나 그 전 판에서 올리시면 0.15.8 릴리스 노트도 읽어 주세요: https://github.com/idoforgod/cys-terminal/blob/main/docs/RELEASE_NOTES_0.15.8.md
+            - 0.15.6 이나 그 전 판에서 올리시면 0.15.7 릴리스 노트도 읽어 주세요: https://github.com/idoforgod/cys-terminal/blob/main/docs/RELEASE_NOTES_0.15.7.md
             - 0.15.5 나 그 전 판에서 올리시면 0.15.6 릴리스 노트도 읽어 주세요: https://github.com/idoforgod/cys-terminal/blob/main/docs/RELEASE_NOTES_0.15.6.md
-            - 알려진 결함과 한계는 0.15.7 과 같습니다: https://github.com/idoforgod/cys-terminal/blob/main/docs/KNOWN-FAULTS-0.15.6.md
+            - 알려진 결함과 한계는 0.15.8 과 같습니다: https://github.com/idoforgod/cys-terminal/blob/main/docs/KNOWN-FAULTS-0.15.6.md
 
             <!-- cys-win-sac: unsigned -->
             **Windows 스마트 앱 컨트롤(SAC):** 이 판의 cys 설치 파일과 cys 실행파일은 코드 서명이 없습니다. 스마트 앱 컨트롤이 켜진 PC에서는 실행이 막힐 수 있으며, 이 판은 스마트 앱 컨트롤 적용 PC에서 검증하지 않았습니다.
@@ -1057,12 +1059,14 @@ jobs:
 
             cys terminal ${{ github.ref_name }}. Download the .dmg for macOS or the -setup.exe for Windows. If you already use it, press "설치" (install) in the notice inside the app.
 
-            - 0.15.8 is 0.15.7 plus one repair. Everything else is the same as in 0.15.7.
-            - Repair: since 0.15.6, on a Mac a Codex pane could fail to start and stop with its command only half typed. This is fixed.
-            - 0.15.7 was 0.15.6 plus three repairs: the text fits the pane, the Codex worker has a place of its own inside the workspace of its department, and on Windows the app notices when cys.exe is gone. If you come from 0.15.6 or older, please read the notes of 0.15.7 as well: https://github.com/idoforgod/cys-terminal/blob/main/docs/RELEASE_NOTES_0.15.7.md
+            - 0.15.9 is 0.15.8 plus one repair. Everything else is the same as in 0.15.8.
+            - Repair: on Windows, after /clear had started a new conversation, a restart of cys could open the old conversation again. Now it opens the new one. macOS did not have this fault.
+            - A seat whose saved conversation was already the old one before the update stays so until that seat is started again. From then on every /clear is saved rightly. The old conversations are not deleted.
             - An update closes the working seats and opens them again, so save unsaved work first. On Windows, press [↻ 재시작] (restart) at the top after the update, or the old version goes on running.
+            - If you come from 0.15.7 or older, please read the notes of 0.15.8 as well: https://github.com/idoforgod/cys-terminal/blob/main/docs/RELEASE_NOTES_0.15.8.md
+            - If you come from 0.15.6 or older, please read the notes of 0.15.7 as well: https://github.com/idoforgod/cys-terminal/blob/main/docs/RELEASE_NOTES_0.15.7.md
             - If you come from 0.15.5 or older, please read the notes of 0.15.6 as well: https://github.com/idoforgod/cys-terminal/blob/main/docs/RELEASE_NOTES_0.15.6.md
-            - The known faults and limits are the same as in 0.15.7: https://github.com/idoforgod/cys-terminal/blob/main/docs/KNOWN-FAULTS-0.15.6.md
+            - The known faults and limits are the same as in 0.15.8: https://github.com/idoforgod/cys-terminal/blob/main/docs/KNOWN-FAULTS-0.15.6.md
           releaseDraft: true      # ★v0.14.0(2026-07-28): draft 생성까지만 — 공개 발행·latest 마킹은 오너 승인 후
                                   #   별도 집행(발행=외부 공개 denylist). 구 'false 자동발행'은 승인 게이트와 충돌.
           prerelease: false
@@ -1630,7 +1634,8 @@ jobs:
       # ★0.15.6 상향(2026-12-22 · 헤드 판정 731 · AE3 그대로): 0.15.6 은 0.15.5 본체에 없는 명령 11개를 더한다(`connector` · `lane-intent` · `path-repair` · `refusals` · `restore-check` · `reviewed-result` · `rules` · `script-gate` · `seat-fence` · `seat-fence-hook` · `seat-fence-news`). 팩이 그것을 부른다. 특히 cysjavis-pack/hooks/role-capability-gate.sh 는 연결 도구마다 `cys connector gate` 에 묻고 답이 없으면 막는다 — 0.15.4·0.15.5 본체에 0.15.6 팩만 깔리면 연결 도구가 모두 막힌다. 실측(2026-12-22 · 설치본 `cys 0.15.5`): 12개 모두 "unrecognized subcommand"(rc 2). 그래서 0.15.6 미만 본체는 0.15.6 이상의 팩을 반영하지 못하게 한다. pack-release.yml PACK_MIN_BINARY_OVERRIDE · docs/RELEASE.md §0-A 2단계 리터럴과 같은 커밋에서 동시 상향(두 값 동일 계약). security-floor.txt 는 건드리지 않는다.
       # ★0.15.7 상향(2026-12-24 · 헤드 판정 745 · AE3 그대로): 0.15.7 은 고친 것 세 가지가 모두 본체에 있고 팩에는 새 명령이 없다. 하한이 0.15.6 이면 0.15.6 앱의 업데이트 창이 「팩 무중단 적용」을 먼저 내놓는데, cys.exe 가 없어진 Windows 에서는 바로 그 단추가 "program not found" 로 끝난다(ui/src/updateplan.ts · src-tauri/src/main.rs classify_pack_check). 하한이 0.15.7 이면 「본체 패치 설치」만 나오고, 그 설치가 cys.exe 를 다시 놓는다. pack-release.yml PACK_MIN_BINARY_OVERRIDE · docs/RELEASE.md §0-A 2단계 리터럴과 같은 커밋에서 동시 상향(두 값 동일 계약). security-floor.txt 는 건드리지 않는다.
       # ★0.15.8 상향(2026-12-25 · 티켓 0158-ONE · AE3 그대로): 0.15.8 은 고친 것 한 가지가 본체에 있고 팩에는 새 명령이 없다. 하한이 0.15.7 이면 0.15.7 앱의 업데이트 창이 「팩 무중단 적용」을 먼저 내놓고, 그것만 누르면 고친 것이 들어가지 않는다(ui/src/updateplan.ts). pack-release.yml PACK_MIN_BINARY_OVERRIDE · docs/RELEASE.md §0-A 2단계 리터럴 와 같은 커밋에서 동시 상향(두 값 동일 계약). security-floor.txt 는 건드리지 않는다.
-      PACK_MIN_BINARY: '0.15.8'
+      # ★0.15.9 상향(2026-12-26 · A9421 · AE3 그대로): 0.15.9 는 0.15.8 에서 세션 시작 훅의 결함 하나(Windows 에서 /clear 뒤 저장된 대화가 옛것으로 남는다)만 고친 판이고 팩에는 새 명령이 없다. 이미 틀어진 좌석은 다시 떠야 바로잡힌다. 앞의 판들처럼 하한을 본체 번호와 같게 둔다: 더 낮으면 앞 판 앱의 업데이트 창이 「팩 무중단 적용」을 먼저 내놓는다(ui/src/updateplan.ts). pack-release.yml PACK_MIN_BINARY_OVERRIDE · docs/RELEASE.md §0-A 2단계 리터럴 와 같은 커밋에서 동시 상향(두 값 동일 계약). security-floor.txt 는 건드리지 않는다.
+      PACK_MIN_BINARY: '0.15.9'
     steps:
       - uses: actions/checkout@v4
 
