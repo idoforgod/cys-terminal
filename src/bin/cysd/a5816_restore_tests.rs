@@ -722,6 +722,37 @@ fn a5877_the_pin_moves_only_when_every_proof_holds() {
     }
 }
 
+/// RED-A9421-P2 (0.15.10). Windows gives a process's folder with a "\" at its end; Claude names its project without it. The same
+/// folder moves the pin, another one does not, and a root agrees as before. Only text is compared, so the rows run on every system.
+#[test]
+fn a9421_a_windows_folder_with_a_backslash_at_its_end_is_the_same_folder() {
+    let d = scratch("a9421");
+    let since = crate::state::now_epoch() - 61.0;
+    let mut wrong = Vec::new();
+    for (project, top, same) in [
+        (r"C:\w\a9421", r"C:\w\a9421\", true),
+        (r"C:\w\a9421", r"C:\w\a9421", true),
+        (r"d:\한 글\a b", r"d:\한 글\a b\", true),
+        (r"C:\", r"C:\", true),
+        (r"\\server\share\", r"\\server\share\", true),
+        ("/w/a9421", "/w/a9421", true),
+        (r"C:\w\other", r"C:\w\a9421\", false),
+        (r"C:\w\a9421\sub", r"C:\w\a9421\", false),
+        (r"C:\w\a9421", r"C:\w\a9421\sub\", false),
+        (r"C:\w\a9421-", r"C:\w\a9421\", false),
+        (r"C:\w\a9421-", r"C:\w\a9421", false),
+        ("/w/a9421", r"/w/a9421\", false),
+    ] {
+        let file = plant_copy(&d.join(".claude"), project, S3, &[rec("2026-12-26T09:00:00.000Z", "x")]);
+        let got = crate::usage::report_repin_verdict(&file, since, |_| false, || Some((1, true)), || Some(top.to_string()));
+        let want = if same { Ok(S3.to_string()) } else { Err("other_project") };
+        if got != want {
+            wrong.push(format!("project of {project}, Claude's folder {top}: {got:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// RED-P2-SOCK (head 712, gemini's minor on u2). A stored row without "socket" names the reader's own daemon; a row with one keeps it.
 #[test]
 fn a5877_a_stored_row_without_a_socket_names_the_readers_own_daemon() {

@@ -4650,7 +4650,13 @@ pub(crate) fn report_repin_verdict(
         Some(_) => return Err("nested_agent"),
     }
     let project = transcript.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str());
-    let own = top_cwd().is_some_and(|c| project == Some(cys::claude_project_component(&c).as_str()));
+    // A9421 (0.15.10): Windows gives a process's folder with a "\" at its end, Claude names the project without it. Only below a
+    // drive: a root ("C:\", a network share) keeps its "\" and agrees as before; a Mac or Linux folder begins with "/".
+    let own = top_cwd().is_some_and(|c| {
+        let below_drive = c.len() > 3 && c.as_bytes()[0].is_ascii_alphabetic() && &c.as_bytes()[1..3] == b":\\";
+        let c = c.strip_suffix('\\').filter(|_| below_drive).unwrap_or(&c);
+        project == Some(cys::claude_project_component(c).as_str())
+    });
     own.then_some(sid).ok_or("other_project")
 }
 
