@@ -107,10 +107,11 @@ impl StartWindow for tauri::AppHandle {
     }
 }
 
-/// The kind of the kept notice "the update could not be applied".
+/// The kind of the kept notice under the window's title for a warning about an update: it could not be applied, or (A9421) it
+/// was applied and replaced a file the user had changed.
 pub(crate) const UPDATE_FAILED: &str = "update-failed";
 
-/// The window has put the failed update up: it leaves the list, and a reload does not show it again. A newer failure with
+/// The window has put this warning up: it leaves the list, and a reload does not show it again. A newer failure with
 /// another text stays, and so do the other notices.
 pub(crate) fn shown(list: &mut Vec<(&'static str, String)>, message: &str) {
     list.retain(|(kind, text)| *kind != UPDATE_FAILED || text != message);
@@ -297,8 +298,7 @@ mod tests {
             "tell_update_withheld(app, said);",
             "return;",
             "std::fs::write(&stamp_path, current)",
-            "init_pack_words::set_aside(&cys::pack::load_merge_pending(&pack), &pack, stamp.as_deref(), current)",
-            "push_onboard_notice(app, \"rules-filled\", said)",
+            "tell_update_done(app, said, init_pack_words::set_aside(&cys::pack::load_merge_pending(&pack), &pack, stamp.as_deref(), current))",
             "spawn_org_restore(app.clone())",
         ] {
             at += f[at..].find(step).unwrap_or_else(|| panic!("not in its place: {step}"));

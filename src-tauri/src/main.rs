@@ -4430,6 +4430,17 @@ fn tell_update_withheld(app: &impl init_pack_words::StartWindow, said: Option<St
     );
 }
 
+/// The update is done: the rule files it put back, and (A9421, 0.15.10) as a notice of its own, under the title of a warning,
+/// the user's own file that it replaced.
+fn tell_update_done(app: &impl init_pack_words::StartWindow, said: Option<String>, aside: Option<String>) {
+    if let Some(said) = said {
+        push_onboard_notice(app, "rules-filled", said);
+    }
+    if let Some(aside) = aside {
+        push_onboard_notice(app, init_pack_words::UPDATE_FAILED, aside);
+    }
+}
+
 /// 업데이트(인앱 재시작 OR 홈페이지 수동설치로 인한 버전변경)이면 두 가지를 한다:
 ///  ① 새 기능 배포 — 새 cys 바이너리에 embed된 팩(pack.rs include_str! + build.rs PACK_SKILLS)을
 ///     `cys init-pack --no-install-hook`으로 ~/.cys/pack에 반영한다. --no-install-hook: hook 등록은
@@ -4507,15 +4518,8 @@ fn maybe_apply_pending_update(app: &AppHandle) {
     // 성공 후에만 마커 제거 + 스탬프 전진 + 조직 복원. (마커 없는 버전변경 경로면 remove_file은 no-op.)
     let _ = std::fs::remove_file(&marker);
     let _ = std::fs::write(&stamp_path, current);
-    // A9421 (0.15.10): a file the user had changed and this update replaced; one notice with the filled ones (same kind).
     let pack = cys::pack::pack_dir();
-    let said = match init_pack_words::set_aside(&cys::pack::load_merge_pending(&pack), &pack, stamp.as_deref(), current) {
-        Some(aside) => Some(init_pack_words::above(said, &aside)),
-        None => said,
-    };
-    if let Some(said) = said {
-        push_onboard_notice(app, "rules-filled", said);
-    }
+    tell_update_done(app, said, init_pack_words::set_aside(&cys::pack::load_merge_pending(&pack), &pack, stamp.as_deref(), current));
     spawn_org_restore(app.clone());
 }
 
@@ -13896,6 +13900,42 @@ exit 0
         assert!(next.texts().iter().any(|t| t.starts_with("No space left")), "the notice went with the lost answer");
         last.begin();
         assert_eq!(last.texts(), Vec::<String>::new(), "it was shown, and a reload shows it again");
+    }
+
+    /// RED-A9421-P3 (0.15.10): the user's replaced file is a notice of its own. The title comes from the kind, so his file never
+    /// stands under "filled", and a failed update still says its own text.
+    #[test]
+    fn a9421_the_replaced_file_is_a_notice_of_its_own_beside_the_filled_ones() {
+        let _one = ONBOARD_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        for listens in [true, false] {
+            let seen = |filled: Option<&str>, aside: Option<&str>| {
+                ONBOARD_NOTICES.lock().unwrap().clear();
+                let (window, reloaded) = (PretendWindow::default(), PretendWindow::default());
+                if listens {
+                    window.begin();
+                }
+                tell_update_done(&window, filled.map(Into::into), aside.map(Into::into));
+                if !listens {
+                    window.begin();
+                }
+                reloaded.begin();
+                let on_it = |w: &PretendWindow| w.toasts.borrow().iter().map(|(k, m)| format!("{k}: {m}")).collect::<Vec<_>>();
+                (on_it(&window), on_it(&reloaded))
+            };
+            let (now, later) = seen(Some("4 filled"), Some("his copy"));
+            assert_eq!(now, ["rules-filled: 4 filled", "update-failed: his copy"], "both, side by side; listens = {listens}");
+            assert_eq!(later, ["rules-filled: 4 filled"], "a reload does not say it again; listens = {listens}");
+            let (now, later) = seen(None, Some("his copy"));
+            assert_eq!(now, ["update-failed: his copy"], "his file alone brings no title of filled files; listens = {listens}");
+            assert_eq!(later, Vec::<String>::new(), "a reload does not say it again; listens = {listens}");
+            assert_eq!(seen(Some("4 filled"), None).0, ["rules-filled: 4 filled"], "as in 0.15.8; listens = {listens}");
+            assert_eq!(seen(None, None).0, Vec::<String>::new(), "nothing to say; listens = {listens}");
+        }
+        ONBOARD_NOTICES.lock().unwrap().clear();
+        let window = PretendWindow::default();
+        tell_update_withheld(&window, Some("No space left".into()));
+        window.begin();
+        assert!(window.texts().len() == 1 && window.texts()[0].starts_with("No space left\n\n새 팩 반영(init-pack) 실패"), "a failed update says its own text: {:?}", window.texts());
     }
 
     /// ★(0.15.0 · S5-PINS 6/9) appendix A-1 #19 / A-2 #13 "업데이트 뒤 팩 반영 실패 시 표지 유지·좌석 복원 보류"
