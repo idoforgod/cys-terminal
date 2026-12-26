@@ -65,6 +65,14 @@ esac
 exit 0
 '''
 
+# 스텁 timeout — GNU 로 판별되고, 자기를 거친 명령을 기록한 뒤 그대로 넘긴다(SS-11).
+TIMEOUT_STUB = r'''#!/bin/sh
+[ "$1" = --version ] && { echo "timeout (GNU coreutils) 0-stub"; exit 0; }
+printf '%s\n' "$*" >> "$REGLOG.timeout"
+shift
+exec "$@"
+'''
+
 P = "/Users/x/.claude/projects/-p/22222222-2222-4222-8222-222222222222.jsonl"
 P_PIPE = "/Users/x/a|b/.claude/projects/-p/33333333-3333-4333-8333-333333333333.jsonl"
 
@@ -95,9 +103,14 @@ def lab(root, name):
     return d, os.path.join(pack, "hooks", "session-start.sh"), env
 
 
-def run(root, tag, sh, payload, mode="ok", crlf=False):
+def run(root, tag, sh, payload, mode="ok", crlf=False, ostype=None, via=None):
     d, hook, env = lab(root, tag)
     env["STUB_MODE"] = mode
+    if ostype:
+        env["OSTYPE"] = ostype
+        with io.open(os.path.join(d, "bin", "timeout"), "w", encoding="utf-8", newline="\n") as f:
+            f.write(TIMEOUT_STUB)
+        os.chmod(os.path.join(d, "bin", "timeout"), 0o755)
     if crlf:
         # ★(WIN-1) 네이티브 Windows python 의 파이프 CRLF 모사 — 출력 줄 끝마다 \r 을 붙이는 래퍼를 CYS_PY 로(프리루드가 존중한다).
         w = os.path.join(d, "bin", "pywin")
@@ -114,6 +127,9 @@ def run(root, tag, sh, payload, mode="ok", crlf=False):
             calls = [c for c in f.read().split("\n") if c]
     except OSError:
         calls = []
+    if via is not None and os.path.exists(os.path.join(d, "reg.log.timeout")):
+        with io.open(os.path.join(d, "reg.log.timeout"), encoding="utf-8") as f:
+            via.extend(f.read().splitlines())
     return r.returncode, calls, dt
 
 
@@ -144,9 +160,9 @@ try:
         t = "[%s] " % sname
         k = [0]
 
-        def R(payload, mode="ok", crlf=False):
+        def R(payload, mode="ok", crlf=False, **kw):
             k[0] += 1
-            return run(root, "%s-%d" % (sname, k[0]), sh, payload, mode, crlf)
+            return run(root, "%s-%d" % (sname, k[0]), sh, payload, mode, crlf, **kw)
 
         rc, calls, _ = R(line({"source": "clear", "transcript_path": P}))
         check(t + "SS-1 clear → `--source clear` 정확히 1회 · 경로 전문 · CYS_NO_AUTOSTART=1",
@@ -189,6 +205,16 @@ try:
         check(t + "SS-10b CRLF python + null 경로 → 호출 0", rc == 0 and calls == [], repr(calls))
         rc, calls, _ = R(line({"source": "startup", "transcript_path": P}), crlf=True)
         check(t + "SS-10c CRLF python + startup → 종전 호출 · CR 없음", rc == 0 and calls == [LEG()], repr(calls))
+        # ★(0.15.9 · A9421) Windows 의 `timeout.exe` 는 부모 사슬을 끊어 데몬이 좌석을 못 찾는다(caller_unbound · 핀이 옛 대화로 남는다).
+        #   RED(1fe51752e): msys 에서도 두 호출이 `timeout` 을 거친다.
+        for ostype, through in (("msys", 0), ("cygwin", 0), ("linux-gnu", 2)):
+            via = []
+            rc, calls, _ = R(line({"source": "clear", "transcript_path": P}), "old", ostype=ostype, via=via)
+            reg = [v for v in via if "usage-register" in v]
+            check(t + "SS-11 %s + GNU timeout → clear 의 두 호출 중 %d회가 timeout 을 거친다(인자·재호출은 같다)" % (ostype, through),
+                  rc == 0 and calls == [CL(), PL1()] and len(reg) == through, "calls=%r timeout=%r" % (calls, reg))
+            check(t + "SS-11b %s: 두 호출 뒤에는 `timeout` 이 다시 그 프로그램이다" % ostype,
+                  any("surface-role" in v for v in via), repr(via))
 finally:
     shutil.rmtree(root, ignore_errors=True)
 

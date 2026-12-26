@@ -10,31 +10,13 @@
 // with no tags, so the release build cannot read previous release tags at all. The freshness
 // check is the ci-branch.yml job `prev-vendor-freshness` (fetch-depth: 0, `--check`).
 //
-// WINDOW         : 60 resolvable release tags (v*/pack-v* >= 0.14.0, not HEAD's own), v0.14.0 .. v0.15.5
+// WINDOW         : 63 resolvable release tags (v*/pack-v* >= 0.14.0, not HEAD's own), v0.14.0 .. v0.15.8
 // PACK_ALL paths : 516   (build.rs:48-65 predicate)
 // with a row     : 169
-// unchanged      : 329   (identical in every tag they appeared in -> no row needed:
+// unchanged      : 347   (identical in every tag they appeared in -> no row needed:
 //                  an unedited copy already equals the embed and Arm 1 matches before the table)
-// absent         : 18   (new in this release - no previous vendor content exists)
-//   + bin/cargo_floor_gate.py
-//   + bin/javis_census_io.py
-//   + bin/javis_ci_jobs.py
-//   + bin/javis_end_line.py
-//   + bin/javis_ledger_rows.py
-//   + bin/javis_mutant_run.py
-//   + bin/javis_redirect_census.py
-//   + bin/javis_send_log.py
-//   + bin/javis_transcript_find.py
-//   + bin/javis_unit_runner.py
-//   + bin/javis_unit_worktree.py
-//   + bin/schedule_ownership.json
-//   + hooks/rules-1.sh
-//   + hooks/rules-2.sh
-//   + hooks/rules-3.sh
-//   + hooks/rules-4.sh
-//   + hooks/rules-look.sh
-//   + resources/boot-core/manifest.json
-// generated from : 1491c2e27f664bbe250e757cb4713635694aeaea
+// absent         : 0   (new in this release - no previous vendor content exists)
+// generated from : 677b686717ad39efb525e465e4de367241d753bb
 
 /// `(rel, &[sha256 of that path's content in each prior release where it differed])`.
 /// Sorted by `rel`; [`prev_vendor_hashes`] relies on that for a binary search.
@@ -151,7 +133,7 @@ pub static PREV_VENDOR_HASHES: &[(&str, &[&str])] = &[
     ("hooks/role-capability-gate.sh", &["5131781218b39b097664a5b77f3c5bdda9564e4ec1881bdb53e45ed62a9a15d9", "c7c4316e95cbd6fd40f063818388d4f55d9cfaf446d3987b30b96d64b9855002", "10ae352732c572b5f3f24b20f38e74dfd97f7add66ce4f5321e8e2cd7d537daa", "2b6baa61e7aa652511eb392fb051af5a16cc04d987abe30737fed78266e7cd76", "68b253294d0faee2a369e46e4c849c7e3bddf3661e31c2f3ed93221285245199", "00fed44e33a5f16c746715f1435f01a55186f37e6696fafb73eb539cf8456606", "1e3f563a0c723b7822b9599d9fadbe65fe191bb177d1f30c44a15a9fb403bd6d", "41d490778cdaa67b604e350691362580fac35b76460f629c9d6a2744537e032e", "604d735ff6956bbce315d7e876cf72f6bd057257f9d9709b32bb0705f48f7259", "641b7b4a77e7abd32cc60d633c9ab0202890b747bf64c370ae00fce18939d03f", "3111eadd9345a8165ad8a983109f4ad9efbe0b5df39f6ce2ab495292ce5f3ea9"]),
     ("hooks/save-state.sh", &["bd5f05b8c3b698e7f61fbd17a9ba01ef6d8612954321b76d7f8ebbc036ac475e", "2cc75084004a19fc637ab1b5bca114345b22320dbbc86f5e6f2b2a9a054179d4", "c898aee8f7bb9b126a4876ad65ebd4cdc9571f7874a63a4f48599c955b85fa1d", "ea13324560a7b3ab3d595c4fb24b0e19a76a4fbb0c4d346a0e5f877546658747", "a477755f8c632a9b7aa734e31fb382124382af70efe3d43a925646d4fc6f0d09"]),
     ("hooks/serena-nudge.sh", &["03be80a6d8a085f831e294bff7b18f89ec2b5e7435ae9a64c3af44f754d7b791", "b7ddd14e82eeeefba54811944c88c54267425243228caf036ac9f687dec1a887"]),
-    ("hooks/session-start.sh", &["06839c297955fed1147aa5c16473d1b2b9cc8fd6c5faf238c297df9a7dd58941", "7f19a44135b64e35804b1f2641fd473e5a92aed895f87be0073d2707370ebcb5", "76be4bd1969b925cefa99d03d62f9e95d0567bc188bb2ad4958ad732ead798c5", "f7005eab0b1995deaf65bfe14c840ffb3aea9eab9a4654814292aa24592b1c75", "8d852a30810dbad74895416083fed528c803f6f501fa6eaa2febcc4ef365ac23", "353cac176142c04a8bdaa0d2eb0a361addbfb2c3d46dae638f41f5041d44378c", "6a25fa6bb60d24112d859db9ef262f5915c32045527edff2eb9d543a3d9ab065", "c35036ecde7213cd0754ddaa6dbd4cba7da5daf9578ba807c526c15e7b2bb54a", "9ca590d5042a5d32c1732f58a023702ef801e1f9b8616c82868d2f99df041035", "ad90192bb4cd7529255ac79277359c167958ba6af9889233d2f27772da162f8e", "d3fbb7f85a06df504fab8dce8d7861d03fc6cc9311bd9713b8737021f054da6b", "76d3e3cad7ddbe1198ce82f37d89c854f3c7a22e5202c95af92768c0154d86af", "3411f552d908d79a4097d90a6965773e3644ede18fa2b5f71bc4e853f8fce4a5", "24a041a2909e321472fb95b75b59aa36c06c782f3bdc274584cfe953d3ed7727"]),
+    ("hooks/session-start.sh", &["06839c297955fed1147aa5c16473d1b2b9cc8fd6c5faf238c297df9a7dd58941", "7f19a44135b64e35804b1f2641fd473e5a92aed895f87be0073d2707370ebcb5", "76be4bd1969b925cefa99d03d62f9e95d0567bc188bb2ad4958ad732ead798c5", "f7005eab0b1995deaf65bfe14c840ffb3aea9eab9a4654814292aa24592b1c75", "8d852a30810dbad74895416083fed528c803f6f501fa6eaa2febcc4ef365ac23", "353cac176142c04a8bdaa0d2eb0a361addbfb2c3d46dae638f41f5041d44378c", "6a25fa6bb60d24112d859db9ef262f5915c32045527edff2eb9d543a3d9ab065", "c35036ecde7213cd0754ddaa6dbd4cba7da5daf9578ba807c526c15e7b2bb54a", "9ca590d5042a5d32c1732f58a023702ef801e1f9b8616c82868d2f99df041035", "ad90192bb4cd7529255ac79277359c167958ba6af9889233d2f27772da162f8e", "d3fbb7f85a06df504fab8dce8d7861d03fc6cc9311bd9713b8737021f054da6b", "76d3e3cad7ddbe1198ce82f37d89c854f3c7a22e5202c95af92768c0154d86af", "3411f552d908d79a4097d90a6965773e3644ede18fa2b5f71bc4e853f8fce4a5", "24a041a2909e321472fb95b75b59aa36c06c782f3bdc274584cfe953d3ed7727", "5c696cf2a63111b4e14780912b66254a243d4c2e2b4d4d3b48b8f69b5ca51f1d"]),
     ("hooks/test_pre_dispatch.sh", &["980cf84d26fba58b0d8a1071a2f4f0e5aab61d274538a110ec08fb5122c5682b", "f3fd7ad8e57736909da210b0a1556a5aaa7b6aaf095dc4fd60424321206d241d", "a1cd1a3b3208810234f354251e2dbcbfb3364abf6f86802953b6b06e141dbf7d", "3a6cbd7a2a805730ee128552619ba903297a5ba84b9e16e97019c011265301bc"]),
     ("hooks/verify-reminder.sh", &["1e1c405d18e0dd197784ca2dd6fa255a59b274e2253b677ab51c5d38e8c9c78c", "41758115247234d417a4971bfd081f53467c1a2f42a0bd9459898a05ea3cebd5"]),
     ("hooks/vibecoding/vibe-distill-nudge.sh", &["2873d4b5ab2b41e7f11e3b957ba714228946a050f2b8888c6e1a91ef6aa867b8", "4cd38733684adeba9fdcd9761a7c1d3ceb39b0d18ce00af09a071574cc5587e5"]),

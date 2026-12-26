@@ -85,6 +85,8 @@ except Exception:
   TP=${SS#*|}
   if [ -n "$TP" ]; then
     if [ "$SS_SRC" = clear ]; then
+      # ★(0.15.9 · A9421) Windows: MSYS `timeout.exe` 는 cys 의 부모 사슬을 끊어 데몬이 핀 교체를 거부한다(caller_unbound) — 아래 두 호출만 `cys_timeout_run` 의 Python 경로로 보낸다(상한·rc 동일).
+      case "${OSTYPE:-}" in msys*|cygwin*) timeout() { return 1; }; gtimeout() { return 1; } ;; esac
       ( CYS_NO_AUTOSTART=1; export CYS_NO_AUTOSTART
         cys_timeout_run 10 cys usage-register --transcript "$TP" --source clear </dev/null >/dev/null 2>&1 )
       CYS_UR_RC=$?
@@ -92,6 +94,7 @@ except Exception:
         ( CYS_NO_AUTOSTART=1; export CYS_NO_AUTOSTART
           cys_timeout_run 10 cys usage-register --transcript "$TP" </dev/null >/dev/null 2>&1 )
       fi
+      case "${OSTYPE:-}" in msys*|cygwin*) unset -f timeout gtimeout ;; esac
     else
       cys usage-register --transcript "$TP" >/dev/null 2>&1
     fi

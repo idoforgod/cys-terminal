@@ -7,7 +7,8 @@
 # session-start.sh, inject-context.sh and _lib.sh renewed (0.15.6, DEPTRULES 0db357150, 2026-12-23): a department without a whole set of its own names the base's rules. Captured from a95c965be and from 5155e6067: the same output, byte for byte (A6045/batch1b/door/).
 # _lib.sh renewed (0.15.6, LATESTART, 2026-12-23): only a file of absolute rules longer than 8,192 characters is shown another way, the user's own lines first. Captured from cdb5278ff and from the tree with the change: the same output, byte for byte (0156-TRIAL/late/capture-1).
 # inject-context.sh renewed (0.15.6, SECONDSTART, 2026-12-23): only its question to `cys rules part 0` names the conversation. Captured from 69ceeba14 and from 70f40df31: the same output, byte for byte (0156-OLDLINES/second/capture.txt).
-@sum hooks/session-start.sh 5c696cf2a63111b4e14780912b66254a243d4c2e2b4d4d3b48b8f69b5ca51f1d
+# session-start.sh renewed (0.15.9, A9421, 2026-12-26): on Windows its two usage-register calls at /clear no longer pass through `timeout`. Captured from 1fe51752e and from the tree with the change, startup and clear: the same output, byte for byte (A9421/step4/capture-again.txt).
+@sum hooks/session-start.sh 5ba3df45788599668a3db162a51f8b38c63356e939a7ac11d89ea2ecf474390d
 @sum hooks/inject-context.sh 6c95f25132e0051f083c60b81bc64e87f803d757b9e8d600edfa9e36e1d6ad4b
 @sum hooks/_lib.sh bd6e6a38906c4c3ca684dbb115a5e75a44e234f39747ac4f646085dc38e5af5e
 @source session-start.sh (master, rules given)
