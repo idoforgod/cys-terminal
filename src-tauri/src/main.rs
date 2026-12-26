@@ -4507,6 +4507,12 @@ fn maybe_apply_pending_update(app: &AppHandle) {
     // 성공 후에만 마커 제거 + 스탬프 전진 + 조직 복원. (마커 없는 버전변경 경로면 remove_file은 no-op.)
     let _ = std::fs::remove_file(&marker);
     let _ = std::fs::write(&stamp_path, current);
+    // A9421 (0.15.10): a file the user had changed and this update replaced; one notice with the filled ones (same kind).
+    let pack = cys::pack::pack_dir();
+    let said = match init_pack_words::set_aside(&cys::pack::load_merge_pending(&pack), &pack, stamp.as_deref(), current) {
+        Some(aside) => Some(init_pack_words::above(said, &aside)),
+        None => said,
+    };
     if let Some(said) = said {
         push_onboard_notice(app, "rules-filled", said);
     }
