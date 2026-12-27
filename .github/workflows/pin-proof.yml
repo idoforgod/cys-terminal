@@ -1,16 +1,13 @@
 name: pin-proof (trial branch only)
 
-# A9421 step 9. Is it true on Windows as on the Mac: the pin follows /clear, also when the first net fails; a seat keeps its role or gets it back; the user is told which file of his was replaced?
-# Measured with the setup that windows-build made from the commit 9b7c95231ab253bef960471f7fed4ac594db98be of fix/0159-pin (found by that commit, not by a name), and with the PUBLISHED setup of 0.15.8.
+# A9421, the changed trial, the last one (CEO A9688). Is it true on Windows: after /clear the saved conversation of the HEAD and of the cso is the new one, and a restart opens it? And do the role cases end as on the Mac?
+# Measured with the setup that windows-build made from the commit 9b7c95231ab253bef960471f7fed4ac594db98be of fix/0159-pin (found by that commit, not by a name). The control in the same run is the PUBLISHED setup of 0.15.8: it must show the fault.
 # The Claude in it is a stand-in (claude.rs): no account, no network. It goes into no release, publishes nothing and changes no release.
-# A job is red only when it could not measure (roles-compared and rust-* also when the answer is wrong). What it found stands in the notice and in the file.
-#   role-*  = who holds a role after which start (pinrole.py), on Windows; roles-mac = the same groups on GitHub's Mac with the published 0.15.8 app and the mended hook laid in
-#   roles-compared = the ROW lines of both, word for word: RED when one case ends otherwise or is missing; before it the same program must turn red on one changed and on one missing row
-#   status  = the first net switched off (hook of 0.15.8), the service under test: the pin must move by itself; a conversation of another project must not become the pin
-#   final, hangul, codes, late = as in step 4, with the setup under test
-#   update-own = 0.15.8 in its own window, the user's own mend in the hook, then the setup under test: his copy, the notice once, the pin after /clear, nothing at the second start
-#   update-window-1 = the same with an untouched hook and two seats that are already wrong (run 7): the hook is replaced without a word
-#   rust-*  = the new Rust rows, red on the old code by name, green on the mend
+# What counts as right was fixed before the run, row by row, in scripts/tests/pin-proof/table.json (page: TABLE-TRIAL2.md, made from it). A job is GREEN only when every row of it stands there once, whole and as wanted;
+# a row that was not measured is red like a wrong one, by its name. Every job first tries the judge on made-up results; when that fails the job is red, and it measures all the same.
+#   role-head, role-head-0158 = the heart and its control (pinrole.py)      role-* = who holds a role after which start (pinrole.py)
+#   update-own = 0.15.8 in its own window with the user's own mend in the hook, then the setup under test (pinupd.py)
+# Time: the longest a job can take when nothing arrives is about 112 minutes (sum in PLAN-TRIAL2.md); the scripts end by themselves after 120, the limit here is 160.
 
 on:
   push:
@@ -21,135 +18,69 @@ permissions:
   actions: read  # to find and take the result of windows-build
 
 jobs:
-  rust:
-    name: rust-${{ matrix.part }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { part: p2, os: windows-latest, python: python }
-          - { part: p3, os: macos-latest, python: python3 }
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@1.100.1
-      - name: The rows on the old code and on the mend
-        shell: bash
-        run: |
-          mkdir -p ui/dist src-tauri/binaries src-tauri/resources src-tauri/runtime
-          triple="$(rustc -vV | sed -n 's/^host: //p')"
-          touch "src-tauri/binaries/cys-$triple" "src-tauri/binaries/cysd-$triple" src-tauri/resources/pack.tar.gz src-tauri/resources/pack-manifest.json
-          ${{ matrix.python }} scripts/tests/pin-proof/rust-red.py ${{ matrix.part }}
-  roles-mac:
-    runs-on: macos-latest
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@1.100.1
-      - name: The published 0.15.8 for the Mac, by its sum
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          gh release download v0.15.8 --repo "$GITHUB_REPOSITORY" --pattern cys_0.15.8_aarch64.dmg --dir "$RUNNER_TEMP/dmg"
-          echo "e9496a1e3a6d80d26d4a18c8cea4baab97d322d73d019b450dfa6798b9abd679  $RUNNER_TEMP/dmg/cys_0.15.8_aarch64.dmg" | shasum -a 256 -c -
-          hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$RUNNER_TEMP/image" "$RUNNER_TEMP/dmg/cys_0.15.8_aarch64.dmg"
-          cp -R "$RUNNER_TEMP/image/cys.app" /Applications/cys.app
-          /Applications/cys.app/Contents/MacOS/cys --version
-          sw_vers -productVersion
-      - name: The two stand-ins
-        run: |
-          set -euo pipefail
-          cd scripts/tests/pin-proof
-          mkdir -p stub
-          rustc -O --edition 2024 -o claude-mac claude.rs
-          rustc -O --edition 2024 -o stub/cys cysstub.rs
-      - name: Measure, one group after the other
-        run: |
-          mkdir -p "$RUNNER_TEMP/rows" && cd "$RUNNER_TEMP/rows"
-          red=0
-          for g in own beside empty race lane gone wrapper two; do python3 -B "$GITHUB_WORKSPACE/scripts/tests/pin-proof/pinrole.py" $g "$HOME/r-$g" || red=1; done
-          exit $red
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: roles-mac
-          path: ${{ runner.temp }}/rows/proof-role-*.txt
-          if-no-files-found: error
-      - name: The stand-ins for an arm64 Mac, kept
-        uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: standins-mac-arm64
-          path: |
-            scripts/tests/pin-proof/claude-mac
-            scripts/tests/pin-proof/stub/cys
-          if-no-files-found: error
-  roles-compared:
-    needs: [roles-mac, pin]
-    if: always()
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@v4
-        with:
-          name: roles-mac
-          path: mac
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: proof-role-*
-          path: win
-      - name: The comparison itself, on one changed and on one missing row
-        run: python3 scripts/tests/pin-proof/rows.py --controls mac
-      - name: Windows against the Mac
-        if: always()
-        run: python3 scripts/tests/pin-proof/rows.py mac win
   pin:
     name: ${{ matrix.case }}
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 160
     strategy:
       fail-fast: false
       matrix:
-        case: [role-own, role-beside, role-empty, role-race, role-lane, role-gone, role-wrapper, role-two, status, final, hangul, codes, late, update-own, update-window-1]
+        case: [role-head, role-head-0158, update-own, role-own, role-beside, role-empty, role-race, role-lane, role-gone, role-wrapper, role-two]
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: The judge itself, on made-up results of this job
+        id: proof
+        shell: pwsh
+        env:
+          CASE: ${{ matrix.case }}
+        run: |
+          python -X utf8 -I -B scripts/tests/pin-proof/rows.py proof $env:CASE
+          exit $LASTEXITCODE
       - name: The published setup of 0.15.8, by its sum
+        id: published
+        if: ${{ !cancelled() && (matrix.case == 'role-head-0158' || matrix.case == 'update-own') }}
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release download v0.15.8 --repo $env:GITHUB_REPOSITORY --pattern cys_0.15.8_x64-setup.exe --dir C:\setup
-          if ($LASTEXITCODE -ne 0) { throw 'the setup did not come' }
+          $PSNativeCommandUseErrorActionPreference = $false
+          foreach ($n in 1..4) {
+            gh release download v0.15.8 --repo $env:GITHUB_REPOSITORY --pattern cys_0.15.8_x64-setup.exe --dir C:\setup --clobber
+            if ($LASTEXITCODE -eq 0) { break }
+            "try $n did not bring it"; Start-Sleep 30
+          }
           $sum = (Get-FileHash C:\setup\cys_0.15.8_x64-setup.exe -Algorithm SHA256).Hash.ToLower()
-          if ($sum -ne '685267a65b7b917000d6dae486a080470dbfd51647e8ca987815ce061588b0a8') { throw "another file: $sum" }
+          if ($sum -ne '685267a65b7b917000d6dae486a080470dbfd51647e8ca987815ce061588b0a8') { throw "another file, it is not started: $sum" }
       - name: The setup under test, by its commit
+        id: undertest
+        if: ${{ !cancelled() && matrix.case != 'role-head-0158' }}
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          $PSNativeCommandUseErrorActionPreference = $false
           $c = '9b7c95231ab253bef960471f7fed4ac594db98be'
-          $runs = gh run list --repo $env:GITHUB_REPOSITORY --workflow windows-build.yml --commit $c --json databaseId,status,conclusion,headSha,headBranch | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0) { throw 'the list of runs did not come' }
-          $run = @($runs | Where-Object { $_.headSha -eq $c -and $_.headBranch -eq 'fix/0159-pin' -and $_.conclusion -eq 'success' })[0]
-          if (-not $run) { throw "no good windows-build run of $c" }
-          gh run download $run.databaseId --repo $env:GITHUB_REPOSITORY --name cys-windows-x64-nsis --dir C:\next
-          if ($LASTEXITCODE -ne 0) { throw 'the setup under test did not come' }
-          $file = @(Get-ChildItem C:\next -Recurse -Filter '*-setup.exe')
+          foreach ($n in 1..4) {
+            $run = $null
+            $runs = gh run list --repo $env:GITHUB_REPOSITORY --workflow windows-build.yml --commit $c --json databaseId,status,conclusion,headSha,headBranch | ConvertFrom-Json
+            if ($LASTEXITCODE -eq 0) { $run = @($runs | Where-Object { $_.headSha -eq $c -and $_.headBranch -eq 'fix/0159-pin' -and $_.conclusion -eq 'success' })[0] }
+            if ($run) {
+              gh run download $run.databaseId --repo $env:GITHUB_REPOSITORY --name cys-windows-x64-nsis --dir "C:\next-$n"
+              if ($LASTEXITCODE -eq 0) { break }
+            }
+            "try $n did not bring it"; Start-Sleep 30
+          }
+          $file = @(Get-ChildItem "C:\next-$n" -Recurse -Filter '*-setup.exe')
           if ($file.Count -ne 1) { throw "not one setup but $($file.Count)" }
+          $null = New-Item -ItemType Directory -Force C:\next
           Copy-Item $file[0].FullName C:\next\under-test-setup.exe
           $sum = (Get-FileHash C:\next\under-test-setup.exe -Algorithm SHA256).Hash.ToLower()
           "::notice title=setup under test::commit=$c run=$($run.databaseId) file=$($file[0].Name) sha256=$sum"
       - name: The two stand-ins
+        id: standins
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: |
           $d = 'scripts/tests/pin-proof'
@@ -159,14 +90,23 @@ jobs:
           rustc -O --edition 2024 -o $d/stub/cys.exe $d/cysstub.rs
           if ($LASTEXITCODE -ne 0) { throw 'cysstub.rs does not compile' }
       - name: Measure
+        if: ${{ !cancelled() && steps.standins.outcome == 'success' && steps.published.outcome != 'failure' && steps.undertest.outcome != 'failure' }}
         shell: pwsh
         env:
           CASE: ${{ matrix.case }}
         run: |
           $python = (Get-Command python).Source
           $null = New-Item -ItemType Directory -Force C:\a9421
-          $first = if ($env:CASE -like 'update*' -or $env:CASE -eq 'late') { 'C:\setup\cys_0.15.8_x64-setup.exe' } else { 'C:\next\under-test-setup.exe' }
+          $first = if ($env:CASE -eq 'update-own' -or $env:CASE -eq 'role-head-0158') { 'C:\setup\cys_0.15.8_x64-setup.exe' } else { 'C:\next\under-test-setup.exe' }
           ./scripts/tests/pin-proof/measure.ps1 -Case $env:CASE -Setup $first -Python $python -Out C:\a9421 -Next C:\next\under-test-setup.exe
+          exit $LASTEXITCODE
+      - name: The verdict, row by row, from the table fixed before the run
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        env:
+          CASE: ${{ matrix.case }}
+        run: |
+          python -X utf8 -I -B scripts/tests/pin-proof/rows.py judge $env:CASE "C:\a9421\proof-$env:CASE.txt"
           exit $LASTEXITCODE
       - uses: actions/upload-artifact@v4
         if: always()

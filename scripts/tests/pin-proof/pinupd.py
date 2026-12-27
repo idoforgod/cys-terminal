@@ -4,14 +4,15 @@
 #   update-calls  = the calls the app makes at the same places (src-tauri/src/main.rs: install_update, rotate_daemon, maybe_apply_pending_update), without the window
 #   update-window-1, -2, -3 = the same as update-window, on three machines: does a start record name the OTHER seat's conversation, as once in run 6, when each stand-in has an input file of its own?
 #   update-control = as update-calls up to the first restart; then both seats are started by their kept commands with the OLD input file for all, the second one on purpose inside the first hook's wait (control below)
-#   update-own = the real app as well, but the user has mended the hook himself, as the report did: the update sets his file aside, says so ONCE, and the pin goes on following /clear. Two restarts, no kept command
+#   update-own = the real app as well, but the user has mended the hook himself, as the report did, BEFORE the first /clear, so his saved conversation is right on 0.15.8: the update sets his file aside, says so ONCE, and the pin
+#                goes on following /clear. One seat, two restarts by the button, no kept command. Its lines "ROW <name> | <facts>" are judged by rows.py against table.json, fixed before the run
 # In every case with the window the app is closed at the end and started again: nothing may be said a second time. What the notice did wrong makes the job red ("P3 WRONG").
 # TWO seats, both wrong, both held at the first restart. worker gets the command there; a second restart. worker-2 gets it only AFTER the second restart, when its old conversation is open: window closed,
 # command typed into another window of cys; a third restart. No /clear before the last one. So neither part spoils the other. Each seat has its own folder and its own conversations.
 # Windows: pinupd.py <case> <out> <setup under test>   Mac, rehearsal: pinupd.py <case> <new HOME>; no second setup there, only the mended hook is laid in.
 import base64, hashlib, os, socket, struct, sys, urllib.request
 here = os.path.dirname(os.path.abspath(__file__)); _t = open(os.path.join(here, "pinwin.py"), encoding="utf-8").read(); exec(compile(_t[:_t.index("D = None\ntry:\n")], "pinwin.py", "exec"))
-window = flow == "update-window"; END = time.time() + 1750; PORT = 9333; SETUP = sys.argv[3] if WIN else None; NEWHOOK = open(os.path.join(here, "session-start.mended.sh"), "rb").read(); OWN = case == "update-own"; USERS = None; WRONG = []; SENT = "내용이 바뀌어 있던 파일 대신 새 버전의 파일을 쓰고 있습니다"  # P3
+window = flow == "update-window"; END = time.time() + (float(os.environ.get("A9421_LIMIT", 7200)) if case == "update-own" else 1750); PORT = 9333; SETUP = sys.argv[3] if WIN else None; NEWHOOK = open(os.path.join(here, "session-start.mended.sh"), "rb").read(); OWN = case == "update-own"; USERS = None; WRONG = []; SENT = "내용이 바뀌어 있던 파일 대신 새 버전의 파일을 쓰고 있습니다"  # P3
 REG = WIN and window and os.environ.get("GITHUB_ACTIONS") == "true"  # CEO A9494: ONLY then is the registry written (two places, both under `if REG:`); anywhere else the script writes nothing there
 AE = {k: v for k, v in E.items() if k not in ("CYS_NO_AUTOSTART", "CYS_SOCKET") and not k.startswith("WEBVIEW2_")} if WIN else dict(E)  # app, setup and service: as at a user's, no name of ours
 E["CYS_SOCKET"] = SOCK  # only the script's own calls name the target (run 4 did not: code 93)
@@ -50,10 +51,27 @@ class Page:  # the window's page, by the DevTools protocol: one text frame per c
     def notes(s): return s.js("JSON.stringify([...document.querySelectorAll('.toast')].map(e=>e.innerText.replace(/\\s+/g,' ').trim()).filter(Boolean))")
 OUTDIR = sys.argv[2] if WIN else os.getcwd()
 LAST = "nothing tried yet"
+def row(name, **facts): say("ROW", name, "|", json.dumps(facts, ensure_ascii=False, sort_keys=True))
+def summed(p): return hashlib.sha256(open(p, "rb").read()).hexdigest()
+def app_says(): m = re.search(r"\d+\.\d+\.\d+", str(W.invoke("app_version"))) if WIN else None; return m and m.group(0)
+def clear_row(sid, k):  # update-own: one /clear and two rows about it; what the service said, and what stands in its own file afterwards
+    new = clear(sid, "clear-%d" % k); row("/clear %d, the line itself" % k, arrived=bool(new))
+    if not new: return None
+    word = next((f.split("=", 1)[1] for f in reversed(FOUND) if f.startswith("clear-%d=" % k)), ""); by = next((p.get("source") for _, n, p in reversed(events()) if n == "usage.session_repinned" and p.get("to") == new), None); pinned("after /clear %d" % k); p = os.path.join(os.environ["LOCALAPPDATA"], "cys", "topology.json") if WIN else ST + "/topology.json"
+    e = [e for e in json.load(open(p, encoding="utf-8"))["entries"] if e.get("role") == "worker"]; row("/clear %d, the saved conversation" % k, service_said="MOVED" if word == "MOVED" else "STAYED" if word.startswith("STAYED:") and word != "STAYED:None" else None, by=by or word, saved_is_the_new_one=e[0].get("session_id") == new if len(e) == 1 else None); return new
+def restart_row(k, tag):  # update-own: what the restart by the button did, from what again() found
+    f = {x.split("=", 1)[0]: x.split("=", 1)[1] for x in FOUND if x.startswith(tag + ":")}; seen = f.get(tag + ":worker", ""); what, _, kept = seen.partition(",newer-file-"); asked = f.get(tag + ":questions", "")
+    row("restart %d by the button of the window" % k, service=service()[0], opens={"OPENED-THE-NEWER": "THE NEWEST", "OPENED-THE-OLD": "THE FIRST"}.get(what, what) or None, asked_about_an_old_conversation=None if not asked else asked.endswith("YES"), newest_file=None if not kept else "whole" if kept in ("THERE,unchanged", "THERE,whole,grown") else kept)
+MARK = os.environ.get("A9421_PAGE_MARK")  # Mac only: the runner writes it into our stand-in page
+def holder():  # Mac only, looking: the numbers of the programs that listen on the test port; one that answers without a name counts too
+    p = [int(x) for x in subprocess.run(["/usr/sbin/lsof", "-nP", "-t", "-iTCP:%d" % PORT, "-sTCP:LISTEN"], capture_output=True, text=True).stdout.split()]
+    try: p or socket.create_connection(("127.0.0.1", PORT), 3).close(); return p or ["without a name"]
+    except OSError: return []
 def page(s=90):
     def one():
         global LAST
-        try: p = Page(); there = p.js("!!document.getElementById('btn-restart-daemon')"); LAST = "a page answers, its restart button is there: %s" % there; return p if there is True else None
+        if not WIN and holder() != [A.pid]: LAST = "the port is held by %s and not by our own page alone, number %s; not spoken to" % (holder(), A.pid); return None
+        try: p = Page(); there = p.js("!!document.getElementById('btn-restart-daemon')"); LAST = "a page answers, its restart button is there: %s" % there; return p if there is True and (WIN or MARK and p.js("window.__a9421_mark") == MARK) else None  # on a Mac a page without our mark is never pressed
         except (OSError, StopIteration, AssertionError, ValueError) as e: LAST = repr(e)[:200]; return None
     return until(one, s)
 def why(when):  # the page is silent: everything that can tell the reason, read only; one part that fails does not stop the next
@@ -86,7 +104,10 @@ def seat(who="worker"): m = re.search(r"(surface:\d+)\s+role=%s\s+pid=\d+\s+exit
 IDS = {}  # seat -> (its old conversation, the newer one)
 def opened(m, who):  # what the restart itself did with the seat; asked before the script gives any restore of its own where the app does it. None = no program was started in it
     s0, w = has("START", m), seat(who); own = [l for l in s0 if l[2] == w]; say("the window of", who, "now:", w, "| started there by itself:", [l[4] for l in own]); a = own[-1][4] if own else ""
-    return None if not own else "OPENED-THE-NEWER" if IDS[who][1] in a else "OPENED-THE-OLD" if IDS[who][0] in a else "OPENED-ANOTHER"
+    if not own: return None
+    done = lambda: [l for l in log()[m:] if l[1] == own[-1][1] and l[3] in ("READY", "REFUSED")]; end = until(done, 120) or []; say("   and then:", [l[3:] for l in end])  # asking for a conversation is not opening it
+    if not end or end[-1][3] == "REFUSED": return "REFUSED:" + end[-1][4] if end else "STARTED-BUT-NOT-READY"
+    return "OPENED-THE-NEWER" if IDS[who][1] in a and end[-1][4] == IDS[who][1] else "OPENED-THE-OLD" if IDS[who][0] in a and end[-1][4] == IDS[who][0] else "OPENED-ANOTHER"
 def files(ids): return {i: open(p, "rb").read() for i in ids for p in [next((os.path.join(d, i + ".jsonl") for d, _, fs in os.walk(os.path.join(HOME, ".cys")) if i + ".jsonl" in fs), None)] if p}
 def brief(d): return {i: (hashlib.sha256(b).hexdigest()[:16], len(b)) for i, b in d.items()}
 def state(when): say(when, "| cys", cys("--version")[1], "| service (version, number)", service(), "| hook file", {hashlib.sha256(RELEASED).hexdigest(): "released", hashlib.sha256(NEWHOOK).hexdigest(): "mended"}.get(hashlib.sha256(open(HOOK, "rb").read()).hexdigest(), "ANOTHER")); c, o = cys("list", t=30); say("    list:", o[:500].replace("\n", " / "))
@@ -169,9 +190,10 @@ def control(way):  # the OLD way on purpose: one input file for all, and the sec
     if all(x == before for x in seen): return missed("control", "the service did not take the first hook's call: the start record of the first seat is the one from before the control, %s" % before)  # it writes the record only for a call it accepts, and says nothing when it does not (handlers.rs 12243)
     FOUND.extend("control:%s:record=%s" % (w, told[w]) for w in IDS); FOUND.append("control=" + ("CROSSED" if any(c.startswith("worker ") for c in CROSSED[early:]) else "OVERLAPPED,DID-NOT-CROSS"))
 def told_now(rounds):  # the notices on the screen for a while: every text once, the most of ours that stood there at one time, and what the app keeps for the window
-    seen, most = [], 0
-    for _ in range(rounds): now = json.loads(W.notes() or "[]"); most = max(most, sum(SENT in x for x in now)); seen += [x for x in now if x not in seen]; time.sleep(3)
-    keeps = str(W.invoke("onboard_notices")); say("NOTES ON THE SCREEN:", seen, "| most of ours at one time", most); say("notices the app keeps:", keeps); return [x for x in seen if SENT in x], most, keeps
+    global HEARD
+    seen, most, HEARD = [], 0, True
+    for _ in range(rounds): x = W.notes(); good = isinstance(x, str) and x.startswith("["); HEARD = HEARD and good; now = json.loads(x) if good else []; most = max(most, sum(SENT in x for x in now)); seen += [x for x in now if x not in seen]; time.sleep(3)
+    keeps = str(W.invoke("onboard_notices")); HEARD = HEARD and keeps.startswith("OK ["); say("the window answered every time it was asked for its notices:", HEARD); say("NOTES ON THE SCREEN:", seen, "| most of ours at one time", most); say("notices the app keeps:", keeps); return [x for x in seen if SENT in x], most, keeps
 def second_start():  # the app closes by its own exit, then it is started again: my child, by its number
     global A, W
     try: say("THE APP IS CLOSED by its own exit:", W.ask("Runtime.evaluate", expression="window.__TAURI_INTERNALS__.invoke('plugin:process|exit',{code:0}).catch(e=>String(e))", awaitPromise=True, returnByValue=True))
@@ -182,7 +204,8 @@ def second_start():  # the app closes by its own exit, then it is started again:
     if not until(gone, 60): return missed("second-start", "the app did not close")
     time.sleep(5); A = app("second start of the app under test"); W = page(120)
     if not W: why("second start, 120 s"); return missed("second-start", "its window cannot be read")
-    say("app_version", W.invoke("app_version")); told, most, keeps = told_now(15); W.picture("3-second-start"); again_said = bool(told or most or SENT in keeps); FOUND.append("second-start=" + ("SAID-AGAIN" if again_said else "NOTHING-SAID"))
+    say("app_version", W.invoke("app_version")); told, most, keeps = told_now(15); W.picture("3-second-start"); again_said = bool(told or most or SENT in keeps); OWN and row("the second start of the app", app=app_says(), said_again=again_said, heard=HEARD); FOUND.append("second-start=" + ("SAID-AGAIN" if again_said else "NOTHING-SAID"))
+    if not HEARD: missed("second-start", "the window did not answer every time it was asked for its notices")
     if again_said: WRONG.append("the notice came again at the second start")
 def result():
     FOUND.append("a-record-named-the-other-seat=" + (" and ".join(CROSSED) or "NEVER")); records = [f for f in FOUND if ":record=" in f]
@@ -193,9 +216,11 @@ def result():
     if MISSED or WRONG: raise SystemExit(1)
 def seatlog():  # the seats' whole log, at the end of every job, green or red
     p = os.path.join(GOT, "log"); t = open(p, encoding="utf-8", errors="replace").read() if os.path.exists(p) else "NOT THERE\n"; print("::group::the seats' log: ms | number | seat | what"); print(t); print("::endgroup::"); open(os.path.join(OUTDIR, "proof-%s-seats.txt" % case), "w", encoding="utf-8").write(t)
-D = None
+D = A = None
 try:
     say("CASE", case, time.strftime("%m-%d %H:%M:%S"), sys.platform)
+    if window and not WIN and holder(): say("NOT MEASURED: the port", PORT, "is held by another program, number", holder(), "| nothing started, nothing pressed, nothing ended"); raise SystemExit(1)
+    if OWN and WIN: row("the setup that was installed first", sha256=os.environ.get("A9421_SETUP_SHA256")); row("the setup of the update", sha256=summed(SETUP))
     c, o = cys("init-pack", t=180) if WIN else (0, "by the service"); say("init-pack rc", c)
     if REG:
         import winreg
@@ -215,10 +240,10 @@ try:
         if not WIN: D = start()
         else: D = subprocess.Popen([CYSD], env=AE, cwd=HOME, stdin=subprocess.DEVNULL, stdout=open(os.path.join(GOT, "cysd.log"), "ab"), stderr=subprocess.STDOUT, creationflags=0x08000000); until(lambda: cys("list", t=30)[0] == 0, 90) or lost("the service does not answer")
     if window and not WIN:  # rehearsal: a page of ours stands in for the window; its button really restarts the test service, hard, as the app does on Windows
-        A = subprocess.Popen([shutil.which("bun") or os.path.expanduser("~/.bun/bin/bun"), os.path.join(here, "..", "kit", "standin-port.mjs")], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); why("REHEARSAL, before the page is there"); W = page(20) or lost("no stand-in page"); say("REHEARSAL: stand-in page, number", A.pid); why("REHEARSAL, the page is there")
+        A = subprocess.Popen([shutil.which("bun") or os.path.expanduser("~/.bun/bin/bun"), os.path.join(here, "..", "kit", "standin-port.mjs")], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); W = page(20) or lost("no stand-in page of our own: " + LAST); say("REHEARSAL: stand-in page, number", A.pid); why("REHEARSAL, the page is there")
         def act():
             global D
-            w = Page()
+            w = page(20)
             for k in ("1", "2", "3"):
                 while w.js("document.title") != "answered " + k: time.sleep(1)
                 cys("restore-check", "--json", "--record"); cys("drain", t=90); D.kill(); D.wait(60); D = start(); cys("restore", "--include-master", CYS_RESTORE_AUTO="1"); w.js("window.__cards=%s" % json.dumps([d["title"] + "\n" + d["body"] for d in map(json.loads, open(ST + "/feed.jsonl", encoding="utf-8"))]))
@@ -229,15 +254,18 @@ try:
     for k, v in (("hook", q(HOOK)), ("status", q(os.path.join(PACK, "hooks", "cys-statusline.sh"))), ("probe", "exit 0")): open(os.path.join(GOT, "cmd-" + k), "w", encoding="utf-8", newline="\n").write(v)
     c, o = cys("launch-agent", "--role", "worker", "--agent", "claude", "--cwd", WD, t=300); say("launch-agent rc", c); r = until(lambda: [l for l in has("READY") if l[2] == seat()], 180)
     if not r: say(o[-600:]); lost("the stand-in was not started")
-    sid, first = r[0][2], r[0][4]; time.sleep(14); clear(sid, "wrong-1"); last = clear(sid, "wrong-2")
-    IDS["worker"] = (first, last); WD2 = os.path.join(HOME, "live2"); os.makedirs(WD2, exist_ok=True); n = len(log()); c, o = cys("launch-agent", "--role", "worker-2", "--agent", "claude", "--cwd", WD2, t=300); r = until(lambda: [l for l in has("READY", n) if l[2] == seat("worker-2")], 180); say("worker-2: launch-agent rc", c)
-    if r: time.sleep(14); new = clear(r[0][2], "worker-2-wrong"); IDS.update({"worker-2": (r[0][4], new)} if new else {})
+    sid, first = r[0][2], r[0][4]; time.sleep(14)
+    if OWN:  # as with the user of the report: his change lies in the hook before he clears for the first time
+        WIN and row("what is measured before the update", app=app_says(), service=service()[0], hook=summed(HOOK)); a = b'cys_timeout_run 10 cys usage-register --transcript "$TP"'; USERS = RELEASED.replace(a, a.replace(b"cys_timeout_run 10 ", b"")); assert USERS != RELEASED; open(HOOK, "wb").write(USERS); row("the user's own change lies in the hook", hook=summed(HOOK))
+        one = clear_row(sid, 1); last = clear_row(sid, 2) or lost("no second conversation with the user's own hook")
+    else: clear(sid, "wrong-1"); last = clear(sid, "wrong-2")
+    IDS["worker"] = (first, last)
+    if not OWN: WD2 = os.path.join(HOME, "live2"); os.makedirs(WD2, exist_ok=True); n = len(log()); c, o = cys("launch-agent", "--role", "worker-2", "--agent", "claude", "--cwd", WD2, t=300); r = until(lambda: [l for l in has("READY", n) if l[2] == seat("worker-2")], 180); say("worker-2: launch-agent rc", c)
+    if OWN: pass
+    elif r: time.sleep(14); new = clear(r[0][2], "worker-2-wrong"); IDS.update({"worker-2": (r[0][4], new)} if new else {})
     else: missed("worker-2", "the second seat did not come up: " + o[-300:])
-    if not FOUND or any("=MOVED" in f for f in FOUND): lost("the seat is not wrong: the pin moved with the released hook")
+    if not OWN and (not FOUND or any("=MOVED" in f for f in FOUND)): lost("the seat is not wrong: the pin moved with the released hook")
     say("conversations (seat: the old one, the newer one):", IDS, "| their files", brief(files(sum(IDS.values(), ())))); state("BEFORE THE UPDATE"); check()
-    if OWN:
-        a = b'cys_timeout_run 10 cys usage-register --transcript "$TP"'; USERS = RELEASED.replace(a, a.replace(b"cys_timeout_run 10 ", b"")); assert USERS != RELEASED; open(HOOK, "wb").write(USERS); say("the user's own change lies in the hook, sha256", hashlib.sha256(USERS).hexdigest()); new = clear(sid, "with-the-users-own-hook") or lost("no conversation with the user's own hook"); IDS["worker"] = (first, new, last)
-        if "with-the-users-own-hook=MOVED" not in FOUND: missed("with-the-users-own-hook", "his own mend does not move the pin here, so this is not the user of the report")
     if window:
         a = W.invoke("install_update", force=False); say("ASKED BY THE 0.15.8 APP, 1:", a); a = W.invoke("install_update", force=True, listedOk=False); say("ASKED BY THE 0.15.8 APP, 2:", a); FOUND.append("asked-before-the-update=" + ("YES" if "listed_seats:" in str(a) else "NO"))
         n0 = len(log()); time.sleep(4); say("answered no: anything started or ended?", [l[3] for l in log()[n0:]]); say("answered yes:", W.invoke("install_update", force=True, listedOk=True))
@@ -258,10 +286,11 @@ try:
             facts = {"the hook under test is in use": open(HOOK, "rb").read() == NEWHOOK}
             if OWN: facts.update({"his copy is whole": aside == USERS, "told once": len(told) == 1 and most == 1, "the app lets go of it once it was shown": SENT not in keeps, "names the place of the copy": bool(told) and "session-start.sh.user" in told[0], "title of a warning": bool(told) and "업데이트 경고" in told[0] and "규칙 파일을 채웠습니다" not in told[0]})
             else: facts.update({"nothing said": not told and not most and SENT not in keeps, "no copy made": not aside})
+            if OWN: row("what is measured after the update", app=app_says(), hook=summed(HOOK)); row("the user's own file after the update", heard=HEARD, **facts)
             WRONG += [k for k, v in facts.items() if not v]; say("P3,", "his own hook:" if OWN else "an untouched hook:", facts); FOUND.append("%s-hook=%s" % ("own" if OWN else "untouched", "RIGHT,%s" % ("set-aside,copy-whole,told-once" if OWN else "replaced,nothing-said") if all(facts.values()) else "WRONG:" + ",".join(k for k, v in facts.items() if not v)))
     else: put_trial(); say("REHEARSAL: no second setup, only the hook")
     state("AFTER THE SETUP, BEFORE THE RESTART"); say("in the seat since the setup:", [l[3:] for l in log()[n:] if l[3] in ("START", "READY", "CLEARED")])
-    held = again("first-restart"); say("THE LINES THE USER GETS:", held); shown("first-restart"); k = "on that conversation: "
+    held = again("first-restart"); say("THE LINES THE USER GETS:", held); OWN and restart_row(1, "first-restart"); shown("first-restart"); k = "on that conversation: "
     way = {w: next((l.split(k, 1)[1].strip() for l in held if k in l and w + ": hold" in l), None) for w in IDS}  # the whole command cys names for each seat, kept as a user keeps it
     def shell(c): p = subprocess.run(["powershell", "-NoProfile", "-Command", c] if WIN else ["/bin/sh", "-c", c], env=E, cwd=WD, capture_output=True, timeout=300, stdin=subprocess.DEVNULL); say("command, rc", p.returncode, "|", (p.stdout + p.stderr).decode("utf-8", "replace")[-300:].replace("\n", " / "))
     def came(who, n): return until(lambda: [l for l in has("READY", n) if l[2] == seat(who)], 150)
@@ -279,7 +308,9 @@ try:
         if set(way) != {"worker", "worker-2"} or not all(way.values()): lost("no kept command for both seats: %s" % way)
         control(way); result(); raise SystemExit(0)
     if OWN:  # his pin was right before the update: nothing to put right by hand; one /clear with the hook under test, one more restart
-        s = seat() or lost("the seat of the worker is not there after the update"); time.sleep(14); new = clear(s, "clear-after-the-update") or lost("no conversation after the update"); IDS["worker"] = (IDS["worker"][1], new, *IDS["worker"][0::2]); check(); say("THE LINES THE USER GETS:", again("second-restart")); second_start(); result(); raise SystemExit(0)
+        s = seat() or lost("the seat of the worker is not there after the update"); time.sleep(14); new = clear_row(s, 3) or lost("no conversation after the update"); IDS["worker"] = (first, new); check(); say("THE LINES THE USER GETS:", again("second-restart")); restart_row(2, "second-restart")
+        if window and WIN: second_start()
+        result(); raise SystemExit(0)
     kept("worker", False); say("SECOND RESTART: worker has had the command and one turn, no /clear; worker-2 never got the command"); say("THE LINES THE USER GETS:", again("second-restart")); shown("second-restart")
     if "worker-2" in IDS:
         n = len(log())
@@ -296,5 +327,5 @@ except Exception:
     import traceback; say("NOT MEASURED: the script stopped"); say(traceback.format_exc()[-1500:]); dump(); print("::error title=%s NOT MEASURED::the script stopped" % case); raise SystemExit(1)
 finally:
     seatlog()
-    if window and not WIN: A.terminate(); say("stand-in page", A.pid, "ended by its number:", A.wait(20))
+    if window and not WIN and A: A.terminate(); say("stand-in page", A.pid, "ended by its number:", A.wait(20))
     if D and D.poll() is None: D.terminate(); D.wait(120); say("service", D.pid, "ended by its number:", D.returncode)

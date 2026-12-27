@@ -1,0 +1,149 @@
+{
+ "head": "# TABLE-TRIAL2: the frozen table of the changed trial (A9421, CEO A9688)\nThis page is made from scripts/tests/pin-proof/table.json by `rows.py page`; the jobs read their verdict from the same file, by `rows.py judge`. So page and program cannot differ. Fixed before the start; nobody changes it afterwards.\n**A job is green only when EVERY row of it stands there once, whole and as wanted.** Everything else is red, by the name of the row.\n- WRONG = the field is there and holds another value.\n- NOT MEASURED = the row is missing, stands twice or cannot be read; a field is empty or missing; the hook of that window was not heard at all; the line did not arrive in the window by its own way (a line that only lies in the queue has not arrived); the script broke off or said NOT MEASURED itself.\n- \"shown beside it\" = no wanted value, but it must stand there. `line_came_by` says for every saved conversation HOW its /clear came into the window: queue (the product typed it), direct (typed into the window at once), file (the product did not bring it in 200 s and the script handed it to the program: then the row \"the line itself\" is red, and the row of the saved conversation still counts).\n- \"THE FIRST\" = the conversation the seat had before any /clear. \"THE NEWEST\" = the one of the last /clear, known from the program in the window, and only when a /clear really came since the last start; else the field stays empty and the row is NOT MEASURED.\n- `opens` counts only when the program in the window was READY with the conversation it was asked for. Else it says what came instead: REFUSED, NOT READY, or HELD, no program.\n- `saved_is` says which conversation stands in the service's own file: THE FIRST, THE NEW ONE, EMPTY or ANOTHER. It is shown, not judged.\n- `answer`: all of these lines are among the answer. `said` = a text: one of the hook's lines about the role holds it.\n- The Claude in every window is a stand-in: no account, no model.",
+ "what": {
+  "role-head": "The heart. Program under test 0.15.10 on Windows. A head and a cso: /clear, /clear, restart of the service, /clear, restart. THE HEART of this job, six rows: for the master and for the cso the start, the saved conversation after /clear 2, and restart 1. The mark changes no colour; that the heart is proven may be said only when these rows of BOTH jobs, twelve, are as wanted.",
+  "role-head-0158": "The control. The same steps with the published 0.15.8: here the FAULT is what is wanted. When a row does not show it, the heart above proves nothing and this job is red. THE HEART of this job, six rows: for the master and for the cso the start, the saved conversation after /clear 2, and restart 1. The mark changes no colour; that the heart is proven may be said only when these rows of BOTH jobs, twelve, are as wanted.",
+  "role-own": "A worker, a head and a cso in their own seats: start, /clear, /compact, restart.",
+  "role-beside": "A new window beside a living worker and a living head.",
+  "role-empty": "The worker's and the head's program have ended, their windows stand empty; two new windows, one after the other; one line waits for each of the two.",
+  "role-race": "The worker's window stands empty; two new windows start at the same moment.",
+  "role-lane": "An empty worker's window in a department; a new window of the base, then one of the department.",
+  "role-gone": "The hook without a service, and with a cys that is silent or does not know the question.",
+  "role-wrapper": "As the first rows of role-beside, Claude started through claude.cmd, as npm makes it.",
+  "role-two": "CYS_ROLE=worker in the window of worker-2; then two empty worker windows and a new one.",
+  "update-own": "0.15.8 in its own window with the user's own mend in the hook before the first /clear; two /clear; the update; restart by the button; /clear; restart; the app closed and started again."
+ },
+ "jobs": {
+  "role-head": [
+   {"row": "the setup that was installed", "want": {"sha256": "9d5b9705a323e7b6fbf4d54088825c3ecdf3f431043ad251222e4dc3524b7c45"}, "windows_only": true},
+   {"row": "what is measured", "want": {"version": "0.15.10", "service": "0.15.10", "hook": "efc7051f36e3a56d674348c724eca2739e45e4dad5dc4c2612e00cc333ca3ba5"}, "windows_only": true},
+   {"row": "start of the master", "want": {"role": "master", "first_conversation": "known", "heard": true}},
+   {"row": "start of the cso", "want": {"role": "cso", "first_conversation": "known", "heard": true}},
+   {"row": "/clear 1 for the master, the line itself", "want": {"arrived": true, "way": "queue"}},
+   {"row": "/clear 1 for the master, the saved conversation", "want": {"service_said": "MOVED", "by": "clear", "saved_is_the_new_one": true}, "show": ["line_came_by", "saved_is"]},
+   {"row": "/clear 1 for the cso, the line itself", "want": {"arrived": true}, "show": ["way"]},
+   {"row": "/clear 1 for the cso, the saved conversation", "want": {"service_said": "MOVED", "by": "clear", "saved_is_the_new_one": true}, "show": ["line_came_by", "saved_is"]},
+   {"row": "/clear 2 for the master, the line itself", "want": {"arrived": true, "way": "queue"}},
+   {"row": "/clear 2 for the master, the saved conversation", "want": {"service_said": "MOVED", "by": "clear", "saved_is_the_new_one": true}, "show": ["line_came_by", "saved_is"]},
+   {"row": "/clear 2 for the cso, the line itself", "want": {"arrived": true}, "show": ["way"]},
+   {"row": "/clear 2 for the cso, the saved conversation", "want": {"service_said": "MOVED", "by": "clear", "saved_is_the_new_one": true}, "show": ["line_came_by", "saved_is"]},
+   {"row": "restart 1, what the master opens", "want": {"opens": "THE NEWEST"}, "show": ["the_newest_was"]},
+   {"row": "restart 1, what the cso opens", "want": {"opens": "THE NEWEST"}, "show": ["the_newest_was"]},
+   {"row": "/clear 3 for the master, the line itself", "want": {"arrived": true, "way": "queue"}},
+   {"row": "/clear 3 for the master, the saved conversation", "want": {"service_said": "MOVED", "by": "clear", "saved_is_the_new_one": true}, "show": ["line_came_by", "saved_is"]},
+   {"row": "/clear 3 for the cso, the line itself", "want": {"arrived": true}, "show": ["way"]},
+   {"row": "/clear 3 for the cso, the saved conversation", "want": {"service_said": "MOVED", "by": "clear", "saved_is_the_new_one": true}, "show": ["line_came_by", "saved_is"]},
+   {"row": "restart 2, what the master opens", "want": {"opens": "THE NEWEST"}, "show": ["the_newest_was"]},
+   {"row": "restart 2, what the cso opens", "want": {"opens": "THE NEWEST"}, "show": ["the_newest_was"]}
+  ],
+  "role-head-0158": [
+   {"row": "the setup that was installed", "want": {"sha256": "685267a65b7b917000d6dae486a080470dbfd51647e8ca987815ce061588b0a8"}, "windows_only": true},
+   {"row": "what is measured", "want": {"version": "0.15.8", "service": "0.15.8", "hook": "5c696cf2a63111b4e14780912b66254a243d4c2e2b4d4d3b48b8f69b5ca51f1d"}, "windows_only": true},
+   {"row": "start of the master", "want": {"role": "master", "first_conversation": "known", "heard": true}},
+   {"row": "start of the cso", "want": {"role": "cso", "first_conversation": "known", "heard": true}},
+   {"row": "/clear 1 for the master, the line itself", "want": {"arrived": true, "way": "queue"}},
+   {"row": "/clear 1 for the master, the saved conversation", "want": {"service_said": "STAYED", "saved_is_the_new_one": false}, "show": ["line_came_by", "by", "saved_is"]},
+   {"row": "/clear 1 for the cso, the line itself", "want": {"arrived": true}, "show": ["way"]},
+   {"row": "/clear 1 for the cso, the saved conversation", "want": {"service_said": "STAYED", "saved_is_the_new_one": false}, "show": ["line_came_by", "by", "saved_is"]},
+   {"row": "/clear 2 for the master, the line itself", "want": {"arrived": true, "way": "queue"}},
+   {"row": "/clear 2 for the master, the saved conversation", "want": {"service_said": "STAYED", "saved_is_the_new_one": false}, "show": ["line_came_by", "by", "saved_is"]},
+   {"row": "/clear 2 for the cso, the line itself", "want": {"arrived": true}, "show": ["way"]},
+   {"row": "/clear 2 for the cso, the saved conversation", "want": {"service_said": "STAYED", "saved_is_the_new_one": false}, "show": ["line_came_by", "by", "saved_is"]},
+   {"row": "restart 1, what the master opens", "want": {"opens": "THE FIRST"}, "show": ["the_newest_was"]},
+   {"row": "restart 1, what the cso opens", "want": {"opens": "THE FIRST"}, "show": ["the_newest_was"]},
+   {"row": "/clear 3 for the master, the line itself", "want": {"arrived": true, "way": "queue"}},
+   {"row": "/clear 3 for the master, the saved conversation", "want": {"service_said": "STAYED", "saved_is_the_new_one": false}, "show": ["line_came_by", "by", "saved_is"]},
+   {"row": "/clear 3 for the cso, the line itself", "want": {"arrived": true}, "show": ["way"]},
+   {"row": "/clear 3 for the cso, the saved conversation", "want": {"service_said": "STAYED", "saved_is_the_new_one": false}, "show": ["line_came_by", "by", "saved_is"]},
+   {"row": "restart 2, what the master opens", "want": {"opens": "THE FIRST"}, "show": ["the_newest_was"]},
+   {"row": "restart 2, what the cso opens", "want": {"opens": "THE FIRST"}, "show": ["the_newest_was"]}
+  ],
+  "role-own": [
+   {"row": "the setup that was installed", "want": {"sha256": "9d5b9705a323e7b6fbf4d54088825c3ecdf3f431043ad251222e4dc3524b7c45"}, "windows_only": true},
+   {"row": "what is measured", "want": {"version": "0.15.10", "service": "0.15.10", "hook": "efc7051f36e3a56d674348c724eca2739e45e4dad5dc4c2612e00cc333ca3ba5"}, "windows_only": true},
+   {"row": "start of the worker in its own seat", "want": {"role": "worker", "heard": true}},
+   {"row": "start of the master in its own seat", "want": {"role": "master", "heard": true}},
+   {"row": "start of the cso in its own seat", "want": {"role": "cso", "heard": true}},
+   {"row": "/clear of the worker", "want": {"role": "worker", "hook_under_25_s": true, "arrived": true, "heard": true}, "show": ["way"]},
+   {"row": "/clear of the master", "want": {"role": "master", "hook_under_25_s": true, "arrived": true, "heard": true}, "show": ["way"]},
+   {"row": "/clear of the cso", "want": {"role": "cso", "hook_under_25_s": true, "arrived": true, "heard": true}, "show": ["way"]},
+   {"row": "/compact of the worker", "want": {"role": "worker", "hook_under_25_s": true, "arrived": true, "heard": true}, "show": ["way"]},
+   {"row": "/compact of the master", "want": {"role": "master", "hook_under_25_s": true, "arrived": true, "heard": true}, "show": ["way"]},
+   {"row": "/compact of the cso", "want": {"role": "cso", "hook_under_25_s": true, "arrived": true, "heard": true}, "show": ["way"]},
+   {"row": "after the restart of the service", "want": {"roles": ["cso", "master", "worker"], "heard": true}}
+  ],
+  "role-beside": [
+   {"row": "the setup that was installed", "want": {"sha256": "9d5b9705a323e7b6fbf4d54088825c3ecdf3f431043ad251222e4dc3524b7c45"}, "windows_only": true},
+   {"row": "what is measured", "want": {"version": "0.15.10", "service": "0.15.10", "hook": "efc7051f36e3a56d674348c724eca2739e45e4dad5dc4c2612e00cc333ca3ba5"}, "windows_only": true},
+   {"row": "what the service takes the living seats for", "want": {"worker": "occupied", "head": "occupied"}},
+   {"row": "a new window beside a living worker and a living head", "want": {"its_role": "none", "worker": "worker", "head": "master", "said": "", "heard": true}},
+   {"row": "the same question afterwards", "want": {"worker": "occupied", "head": "occupied", "the_new_window": "occupied"}},
+   {"row": "the same window after /clear", "want": {"its_role": "none", "worker": "worker", "head": "master", "said": "", "heard": true, "arrived": true}, "show": ["way"]},
+   {"row": "a new window with CYS_ROLE=master beside the living one", "want": {"its_role": "none", "the_living_one": "master", "said": "역할 주소 상실", "heard": true}},
+   {"row": "a new window with CYS_ROLE=worker beside the living one", "want": {"its_role": "none", "the_living_one": "worker", "said": "역할 주소 상실", "heard": true}},
+   {"row": "claim-role master asked from that window by the hook's own line", "want": {"answer": ["rc=7"], "its_role": "none", "head": "master"}},
+   {"row": "claim-role cso asked from that window by the hook's own line", "want": {"answer": ["rc=0"], "its_role": "cso", "head": "master"}}
+  ],
+  "role-empty": [
+   {"row": "the setup that was installed", "want": {"sha256": "9d5b9705a323e7b6fbf4d54088825c3ecdf3f431043ad251222e4dc3524b7c45"}, "windows_only": true},
+   {"row": "what is measured", "want": {"version": "0.15.10", "service": "0.15.10", "hook": "efc7051f36e3a56d674348c724eca2739e45e4dad5dc4c2612e00cc333ca3ba5"}, "windows_only": true},
+   {"row": "/exit for the head, the line itself", "want": {"arrived": true, "way": "queue"}},
+   {"row": "the first new window beside an empty worker's window", "want": {"its_role": "worker", "old_window": "none", "said": "역할 자동 복구", "heard": true}},
+   {"row": "the second one, only the head's empty window is left", "want": {"its_role": "none", "first_window": "worker", "old_head": "master", "said": "특권 역할", "heard": true}},
+   {"row": "the second one after /clear", "want": {"its_role": "none", "old_head": "master", "said": "특권 역할", "arrived": true, "heard": true}, "show": ["way"]},
+   {"row": "the line that waited", "want": {"laid_down": true, "arrived": true, "delivered": 1, "to": ["worker"]}},
+   {"row": "the line that waits for the head", "want": {"laid_down": true, "still_waiting": 1, "typed_into_a_window": 0}}
+  ],
+  "role-race": [
+   {"row": "the setup that was installed", "want": {"sha256": "9d5b9705a323e7b6fbf4d54088825c3ecdf3f431043ad251222e4dc3524b7c45"}, "windows_only": true},
+   {"row": "what is measured", "want": {"version": "0.15.10", "service": "0.15.10", "hook": "efc7051f36e3a56d674348c724eca2739e45e4dad5dc4c2612e00cc333ca3ba5"}, "windows_only": true},
+   {"row": "two windows at the same moment", "want": {"workers": 1, "one_of_the_two": 1, "old_window": "none"}},
+   {"row": "the line that waited", "want": {"laid_down": true, "arrived": true, "delivered": 1, "to": ["worker"]}}
+  ],
+  "role-lane": [
+   {"row": "the setup that was installed", "want": {"sha256": "9d5b9705a323e7b6fbf4d54088825c3ecdf3f431043ad251222e4dc3524b7c45"}, "windows_only": true},
+   {"row": "what is measured", "want": {"version": "0.15.10", "service": "0.15.10", "hook": "efc7051f36e3a56d674348c724eca2739e45e4dad5dc4c2612e00cc333ca3ba5"}, "windows_only": true},
+   {"row": "a new window of the base beside a department's empty worker", "want": {"its_role": "none", "workers_in_the_base": 0, "old_window": "worker", "heard": true}},
+   {"row": "a new window of the department itself", "want": {"its_role": "worker", "old_window": "none", "workers_in_the_base": 0, "heard": true}}
+  ],
+  "role-gone": [
+   {"row": "the setup that was installed", "want": {"sha256": "9d5b9705a323e7b6fbf4d54088825c3ecdf3f431043ad251222e4dc3524b7c45"}, "windows_only": true},
+   {"row": "what is measured", "want": {"version": "0.15.10", "service": "0.15.10", "hook": "efc7051f36e3a56d674348c724eca2739e45e4dad5dc4c2612e00cc333ca3ba5"}, "windows_only": true},
+   {"row": "hook alone, cys: no service", "want": {"rc": 0, "under_25_s": true, "heard": true}},
+   {"row": "hook alone, cys: ok", "want": {"rc": 0, "under_25_s": true, "heard": true}},
+   {"row": "hook alone, cys: norole", "want": {"rc": 0, "under_25_s": true, "heard": true}},
+   {"row": "hook alone, cys: hangrole", "want": {"rc": 0, "under_25_s": true, "heard": true}},
+   {"row": "no service was started by it", "want": {"answers": false}}
+  ],
+  "role-wrapper": [
+   {"row": "the setup that was installed", "want": {"sha256": "9d5b9705a323e7b6fbf4d54088825c3ecdf3f431043ad251222e4dc3524b7c45"}, "windows_only": true},
+   {"row": "what is measured", "want": {"version": "0.15.10", "service": "0.15.10", "hook": "efc7051f36e3a56d674348c724eca2739e45e4dad5dc4c2612e00cc333ca3ba5"}, "windows_only": true},
+   {"row": "what the service takes the living seats for", "want": {"worker": "occupied", "head": "occupied"}},
+   {"row": "a new window beside a living worker and a living head", "want": {"its_role": "none", "worker": "worker", "head": "master", "said": "", "heard": true}},
+   {"row": "the same question afterwards", "want": {"worker": "occupied", "head": "occupied", "the_new_window": "occupied"}}
+  ],
+  "role-two": [
+   {"row": "the setup that was installed", "want": {"sha256": "9d5b9705a323e7b6fbf4d54088825c3ecdf3f431043ad251222e4dc3524b7c45"}, "windows_only": true},
+   {"row": "what is measured", "want": {"version": "0.15.10", "service": "0.15.10", "hook": "efc7051f36e3a56d674348c724eca2739e45e4dad5dc4c2612e00cc333ca3ba5"}, "windows_only": true},
+   {"row": "CYS_ROLE=worker in the window the service knows as worker-2", "want": {"its_role": "worker-2", "the_worker": "worker", "said": "역할 교정", "heard": true}},
+   {"row": "a new window beside two empty worker windows", "want": {"its_role": "none", "first": "worker", "second": "worker-2", "said": "", "heard": true}}
+  ],
+  "update-own": [
+   {"row": "the setup that was installed first", "want": {"sha256": "685267a65b7b917000d6dae486a080470dbfd51647e8ca987815ce061588b0a8"}, "windows_only": true},
+   {"row": "the setup of the update", "want": {"sha256": "9d5b9705a323e7b6fbf4d54088825c3ecdf3f431043ad251222e4dc3524b7c45"}, "windows_only": true},
+   {"row": "what is measured before the update", "want": {"app": "0.15.8", "service": "0.15.8", "hook": "5c696cf2a63111b4e14780912b66254a243d4c2e2b4d4d3b48b8f69b5ca51f1d"}, "windows_only": true},
+   {"row": "the user's own change lies in the hook", "want": {"hook": "9fae0205bebe69dfe8cb34a2d6cc33082eba2132a767d763f1196e91f1f04dc7"}},
+   {"row": "/clear 1, the line itself", "want": {"arrived": true}},
+   {"row": "/clear 1, the saved conversation", "want": {"service_said": "MOVED", "saved_is_the_new_one": true}, "show": ["by"]},
+   {"row": "/clear 2, the line itself", "want": {"arrived": true}},
+   {"row": "/clear 2, the saved conversation", "want": {"service_said": "MOVED", "saved_is_the_new_one": true}, "show": ["by"]},
+   {"row": "what is measured after the update", "want": {"app": "0.15.10", "hook": "efc7051f36e3a56d674348c724eca2739e45e4dad5dc4c2612e00cc333ca3ba5"}, "windows_only": true},
+   {"row": "the user's own file after the update", "want": {"the hook under test is in use": true, "his copy is whole": true, "told once": true, "the app lets go of it once it was shown": true, "names the place of the copy": true, "title of a warning": true, "heard": true}, "windows_only": true},
+   {"row": "restart 1 by the button of the window", "want": {"service": "0.15.10", "opens": "THE NEWEST", "asked_about_an_old_conversation": false, "newest_file": "whole"}},
+   {"row": "/clear 3, the line itself", "want": {"arrived": true}},
+   {"row": "/clear 3, the saved conversation", "want": {"service_said": "MOVED", "saved_is_the_new_one": true}, "show": ["by"]},
+   {"row": "restart 2 by the button of the window", "want": {"service": "0.15.10", "opens": "THE NEWEST", "asked_about_an_old_conversation": false, "newest_file": "whole"}},
+   {"row": "the second start of the app", "want": {"app": "0.15.10", "said_again": false, "heard": true}, "windows_only": true}
+  ]
+ }
+}

@@ -64,7 +64,8 @@ HOOK = os.path.join(PACK, "hooks", "session-start.sh")
 def which():
     b = open(HOOK, "rb").read(); return "released" if b == RELEASED else "trial copy" if b == TRIAL else "ANOTHER FILE"
 def put_trial(): open(HOOK, "wb").write(TRIAL); say("hook file now:", which())
-def typed(sid, text): cys("send", "--surface", sid, text, t=30); time.sleep(0.7); r = cys("send-key", "--surface", sid, "Return", t=30); return r[0]
+def typed(sid, text):  # the exit code and the words of both calls are kept; that the line arrived is known only from the program in the window
+    a = cys("send", "--surface", sid, text, t=30); time.sleep(0.7); r = cys("send-key", "--surface", sid, "Return", t=30); say("line for", sid, ascii(text[:60]), "| send rc", a[0], a[1][:160].replace("\n", " / "), "| Return rc", r[0], r[1][:90].replace("\n", " / ")); return r[0]
 FOUND = []
 def clear(sid, name):
     n, top = len(log()), max([e[0] for e in events()] or [0]); h = which(); typed(sid, "/clear"); r = until(lambda: has("CLEARED", n), 180)
