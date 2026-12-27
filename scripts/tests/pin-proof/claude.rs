@@ -59,7 +59,7 @@ impl C {
         put(&self.file(), &format!("{{\"type\":\"user\",\"sessionId\":\"{0}\",\"cwd\":\"{c}\",\"timestamp\":\"{ts}\",\"message\":{{\"role\":\"user\",\"content\":\"{what}\"}}}}\n{{\"type\":\"assistant\",\"sessionId\":\"{0}\",\"cwd\":\"{c}\",\"timestamp\":\"{ts}\",\"message\":{{\"role\":\"assistant\",\"content\":\"made up\",\"model\":\"claude-haiku-5-5\"}}}}\n", self.id));
     }
 }
-const BOX: &str = "\r\x1b[J\r\n────\r\n❯\u{a0}\r\n────\r\n  a made-up stand-in, no model behind it\r\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\r\x1b[3A\x1b[2C"; // the layout of the real one; the last two moves put the cursor behind the mark
+const BOX: &str = "\r\x1b[J\r\n────────────────────────────────────────\r\n❯\u{a0}\r\n────────────────────────────────────────\r\n  a made-up stand-in, no model behind it\r\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\r\x1b[3A\x1b[2C"; // the layout of the real one; the last two moves put the cursor behind the mark
 impl C { fn ready(&self) { print!("{BOX}"); std::io::stdout().flush().unwrap(); self.note("SCREEN", &cursor()) } }
 fn main() {
     let a: Vec<String> = env::args().skip(1).collect();
