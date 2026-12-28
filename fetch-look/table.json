@@ -1,0 +1,19 @@
+{
+ "head": "# The fetch look: nine rows, fixed before the run (A9421, CEO A10027)\n\nThe question: does an installed 0.15.8 find the public 0.15.10 by itself, fetch it, install it, and does its seat come back?\nGREEN = 9 of 9. A row that was not read is NOT MEASURED, never green. If row 1 is not as wanted, nothing else is asked and every row is NOT MEASURED.\nWhen a row stops the course (2, 4, 5 refused, 6, 7 without a window), the rows after it cannot be asked; the last line names the first cause: rows 3 to 6 red, or rows 7 to 9 red. A wrong value in rows 7 to 9 counts first: it is the only kind with real harm.",
+ "what": {
+  "fetch": "0.15.8 from its own published setup, one worker seat, two /clear; asked once before the public step (\"no update\", shown in the log); closed; started anew when the address is public. The rows are the nine of FETCH-LOOK.md part 2."
+ },
+ "jobs": {
+  "fetch": [
+   {"row": "1 the public address", "want": {"version": "0.15.10", "setup": "https://github.com/idoforgod/cys-terminal/releases/download/v0.15.10/cys_0.15.10_x64-setup.exe"}, "show": ["waited"]},
+   {"row": "2 the old app", "want": {"setup": "685267a65b7b917000d6dae486a080470dbfd51647e8ca987815ce061588b0a8", "app": "0.15.8", "service": "0.15.8", "seat_lives": true, "newest_is_saved": true}, "show": ["number"]},
+   {"row": "3 it finds by itself", "want": {"mark_is_shown": true, "names_the_new_one": true}, "show": ["seen"]},
+   {"row": "4 it finds when asked", "want": {"version": "0.15.10", "current": "0.15.8"}, "show": ["answer"]},
+   {"row": "5 it fetches, the signature is right", "want": {"refused": false, "fetched_is_the_public_setup": true}, "show": ["answer", "sum"]},
+   {"row": "6 it makes way", "want": {"old_app_gone": true}, "show": ["number", "end_code", "seconds"]},
+   {"row": "7 it installs and comes back", "want": {"another_number": true, "app": "0.15.10", "no_failure_file": true}, "show": ["number", "seconds"]},
+   {"row": "8 the service after one press", "want": {"answers": true, "version": "0.15.10", "another_number": true}, "show": ["number"]},
+   {"row": "9 the seat", "want": {"opens": "THE NEWEST", "asked_about_an_old_conversation": false, "newest_file": "whole"}, "show": []}
+  ]
+ }
+}

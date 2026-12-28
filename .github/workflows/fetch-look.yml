@@ -1,0 +1,87 @@
+name: fetch-look (own branch only)
+
+# A9421, CEO A10027. Does an installed 0.15.8 find, fetch and install the PUBLIC 0.15.10 by itself, and does its seat come back? Nine rows, fixed before the run: fetch-look/table.json.
+# It reads public addresses only, signs in nowhere, holds no secret, publishes nothing and goes into no release. The Claude in it is a stand-in (claude.rs): no account, no network.
+# THE STEPS TELL WHERE IT STANDS while it runs (GitHub gives out the log of a job only at its end):
+#   "The old app says: no update" GREEN and the step after it running = it stands waiting; from then on START B may start.
+# HOW LONG IT WAITS: 180 minutes. Over = every row NOT MEASURED, nothing starts later. Before it up to 25 minutes, after it up to 60: together under the limit of 300 below.
+# THE LAST LINE of the step "The verdict" tells the kinds apart: GREEN, RED ROWS 3 TO 6, RED ROWS 7 TO 9, NOT MEASURED. The colour of the job alone does not.
+
+on:
+  push:
+    branches: ['look/0159-fetch']
+
+permissions:
+  contents: read
+
+jobs:
+  fetch:
+    runs-on: windows-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: The judge itself, on made-up results
+        shell: pwsh
+        run: |
+          python -X utf8 -I -B fetch-look/rows.py proof fetch
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          python -X utf8 -I -B fetch-look/fetch.py prove
+          exit $LASTEXITCODE
+      - name: The stand-in
+        shell: pwsh
+        run: |
+          rustc -O --edition 2024 -o fetch-look/claude.exe fetch-look/claude.rs
+          if ($LASTEXITCODE -ne 0) { throw 'claude.rs does not compile' }
+      - name: The published 0.15.8, by its sum, without sign-in; installed; the course starts
+        id: begin
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $null = New-Item -ItemType Directory -Force C:\setup, C:\a9421
+          foreach ($n in 1..4) {
+            curl.exe -fsSL -o C:\setup\old.exe https://github.com/idoforgod/cys-terminal/releases/download/v0.15.8/cys_0.15.8_x64-setup.exe
+            if ($LASTEXITCODE -eq 0) { break }
+            "try $n did not bring it"; Start-Sleep 30
+          }
+          $sum = (Get-FileHash C:\setup\old.exe -Algorithm SHA256).Hash.ToLower()
+          if ($sum -ne '685267a65b7b917000d6dae486a080470dbfd51647e8ca987815ce061588b0a8') { throw "another file, it is not started: $sum" }
+          $dir = "$env:LOCALAPPDATA\cys"
+          $p = Start-Process -FilePath C:\setup\old.exe -ArgumentList '/S' -PassThru -Wait
+          "setup rc $($p.ExitCode), marker $((Get-Content "$dir\cys-installed-version.txt" -Raw).Trim())"
+          $env:A9421_APP = $dir
+          $env:A9421_SETUP_SHA256 = $sum
+          python -X utf8 -I -B fetch-look/fetch.py start C:\a9421
+          exit $LASTEXITCODE
+      - name: "The old app says: no update"
+        shell: pwsh
+        run: |
+          python -X utf8 -I -B fetch-look/fetch.py follow C:\a9421 WAITING 27 'NO CONTROL'
+          exit $LASTEXITCODE
+      - name: It stands waiting for the public address, 180 minutes at most
+        if: ${{ !cancelled() && steps.begin.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          python -X utf8 -I -B fetch-look/fetch.py follow C:\a9421 PUBLIC 185
+          exit $LASTEXITCODE
+      - name: The old app is started anew, finds, fetches, installs; the seat
+        if: ${{ !cancelled() && steps.begin.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          python -X utf8 -I -B fetch-look/fetch.py follow C:\a9421 END 65
+          exit $LASTEXITCODE
+      - name: The verdict
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          python -X utf8 -I -B fetch-look/fetch.py judge C:\a9421\proof-fetch.txt
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fetch-look
+          path: |
+            C:\a9421\proof-fetch*
+            C:\a9421\run.log
+          if-no-files-found: error
