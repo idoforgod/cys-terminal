@@ -1,0 +1,227 @@
+{
+ "head": "# The table of the look at 0.15.11 on Windows, fixed before the start\nThis page is made from scripts/tests/pin-proof/table.json by `rows.py page`; the job reads its verdict from the same file. Nobody changes it afterwards.\n**The job is green only when EVERY row stands there once, whole and as wanted.** WRONG = the field holds another value. NOT MEASURED = the row is missing, stands twice or has an empty field; the line did not arrive; the picture was not taken; the script broke off.\n\"shown beside it\" = no wanted value, but it must stand there. \"THE NEWEST\" = the conversation of the last /clear, known from the program in the window. \"all_whole\" = every conversation ever seen in the seat is there and still begins with its earlier bytes; the first bytes are taken right before the setup starts. \"answers_in\" = the seat is asked one line after the last opening: only the file of its newest conversation may grow, and none may be born since the app was closed. The Claude in the window is a stand-in: no account, no model.",
+ "what": {
+  "update-own": "The published 0.15.10 in its own window with one seat; two /clear; the update, its setup started by the script and not by the app's own button; the Control Center opened; restart by the button; /clear; restart; the app closed and started again, the Control Center opened once more."
+ },
+ "jobs": {
+  "update-own": [
+   {
+    "row": "the setup that was installed first",
+    "want": {
+     "sha256": "701eb756b46c5f6b57c1b83e58147deabee2e55685f505818d48b0eee3b4b47f"
+    }
+   },
+   {
+    "row": "the setup of the update",
+    "want": {},
+    "show": [
+     "sha256"
+    ]
+   },
+   {
+    "row": "the same look into the window of 0.15.10",
+    "want": {
+     "tab": "office",
+     "frames": 1,
+     "office_tabs": 1
+    },
+    "show": [
+     "open",
+     "view"
+    ]
+   },
+   {
+    "row": "what is measured before the update",
+    "want": {
+     "app": "0.15.10",
+     "service": "0.15.10",
+     "hook": "efc7051f36e3a56d674348c724eca2739e45e4dad5dc4c2612e00cc333ca3ba5"
+    }
+   },
+   {
+    "row": "/clear 1, the line itself",
+    "want": {
+     "arrived": true
+    }
+   },
+   {
+    "row": "/clear 1, the saved conversation",
+    "want": {
+     "service_said": "MOVED",
+     "saved_is_the_new_one": true
+    },
+    "show": [
+     "by"
+    ]
+   },
+   {
+    "row": "/clear 2, the line itself",
+    "want": {
+     "arrived": true
+    }
+   },
+   {
+    "row": "/clear 2, the saved conversation",
+    "want": {
+     "service_said": "MOVED",
+     "saved_is_the_new_one": true
+    },
+    "show": [
+     "by"
+    ]
+   },
+   {
+    "row": "the setup of the update is being started",
+    "want": {
+     "begins": true
+    }
+   },
+   {
+    "row": "the setup came to its end and brought the app up",
+    "want": {
+     "setup_code": 0,
+     "app_came_by_itself": true
+    },
+    "new_version": true
+   },
+   {
+    "row": "the window of the new version",
+    "want": {
+     "answers": true
+    },
+    "new_version": true
+   },
+   {
+    "row": "the Control Center after the update",
+    "want": {
+     "open": true,
+     "tab": "live",
+     "view": "cc-view-live",
+     "frames": 0,
+     "office_tabs": 0,
+     "picture": true
+    },
+    "new_version": true
+   },
+   {
+    "row": "what is measured after the update",
+    "want": {
+     "app": "0.15.11",
+     "hook": "efc7051f36e3a56d674348c724eca2739e45e4dad5dc4c2612e00cc333ca3ba5"
+    },
+    "new_version": true
+   },
+   {
+    "row": "an unchanged file after the update",
+    "want": {
+     "the hook under test is in use": true,
+     "nothing said": true,
+     "no copy made": true,
+     "heard": true
+    },
+    "new_version": true
+   },
+   {
+    "row": "the conversations after the update",
+    "want": {
+     "all_whole": true
+    },
+    "show": [
+     "files"
+    ],
+    "new_version": true
+   },
+   {
+    "row": "restart 1 by the button of the window",
+    "want": {
+     "service": "0.15.11",
+     "opens": "THE NEWEST",
+     "asked_about_an_old_conversation": false,
+     "newest_file": "whole"
+    },
+    "new_version": true
+   },
+   {
+    "row": "/clear 3, the line itself",
+    "want": {
+     "arrived": true
+    },
+    "new_version": true
+   },
+   {
+    "row": "/clear 3, the saved conversation",
+    "want": {
+     "service_said": "MOVED",
+     "saved_is_the_new_one": true
+    },
+    "show": [
+     "by"
+    ],
+    "new_version": true
+   },
+   {
+    "row": "restart 2 by the button of the window",
+    "want": {
+     "service": "0.15.11",
+     "opens": "THE NEWEST",
+     "asked_about_an_old_conversation": false,
+     "newest_file": "whole"
+    },
+    "new_version": true
+   },
+   {
+    "row": "the conversations after restart 2",
+    "want": {
+     "all_whole": true
+    },
+    "show": [
+     "files"
+    ],
+    "new_version": true
+   },
+   {
+    "row": "the Control Center at the second start",
+    "want": {
+     "open": true,
+     "tab": "live",
+     "view": "cc-view-live",
+     "frames": 0,
+     "office_tabs": 0,
+     "picture": true
+    },
+    "new_version": true
+   },
+   {
+    "row": "the second start of the app",
+    "want": {
+     "app": "0.15.11",
+     "said_again": false,
+     "heard": true
+    },
+    "new_version": true
+   },
+   {
+    "row": "the seat at the second start of the app",
+    "want": {
+     "seat": true,
+     "answers_in": "THE NEWEST"
+    },
+    "show": [
+     "service_before",
+     "service_after"
+    ],
+    "new_version": true
+   },
+   {
+    "row": "the conversations after the second start of the app",
+    "want": {
+     "all_whole": true
+    },
+    "show": [
+     "files"
+    ],
+    "new_version": true
+   }
+  ]
+ }
+}

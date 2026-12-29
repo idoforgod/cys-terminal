@@ -1,0 +1,121 @@
+name: window-look (trial branch only)
+
+# One look on Windows at 0.15.11: the published 0.15.10 is installed, the setup under test is laid over it. Does the app come up as 0.15.11, does its Control Center open on the tab Live with no frame in the page,
+# and does the seat come back with its newest conversation? The setup is the one windows-build made from the commit 1467c228d8d96f1e0509e8c42c27401779bfff44 (found by that commit, taken by its number and compared with the digest GitHub keeps of it before anything is installed): the same commit as the draft, not the draft's own file.
+# The control in the same run is the window of 0.15.10: the same look must find its frame and its old tab there.
+# The Claude in it is a stand-in (claude.rs): no account, no network. It goes into no release, publishes nothing and changes no release.
+# What counts as right was fixed before the run, row by row, in scripts/tests/pin-proof/table.json. The last line of the verdict is PASS, PROGRAM RED, BROKE OFF AFTER THE UPDATE or JOB'S OWN FAULT (rows.py says when).
+# Time: the scripts end by themselves after 120 minutes, the limit here is 160. The job it is made from took 10.
+
+on:
+  push:
+    branches: ['trial/01511-look']
+
+permissions:
+  contents: read
+  actions: read  # to find and take the result of windows-build
+
+jobs:
+  pin:
+    name: ${{ matrix.case }}
+    runs-on: windows-latest
+    timeout-minutes: 160
+    strategy:
+      fail-fast: false
+      matrix:
+        case: [update-own]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: The judge itself, on made-up results of this job
+        id: proof
+        shell: pwsh
+        env:
+          CASE: ${{ matrix.case }}
+        run: |
+          python -X utf8 -I -B scripts/tests/pin-proof/rows.py proof $env:CASE
+          exit $LASTEXITCODE
+      - name: The published setup of 0.15.10, by its sum
+        id: published
+        if: ${{ !cancelled() && (matrix.case == 'role-head-0158' || matrix.case == 'update-own') }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          foreach ($n in 1..4) {
+            gh release download v0.15.10 --repo $env:GITHUB_REPOSITORY --pattern cys_0.15.10_x64-setup.exe --dir C:\setup --clobber
+            if ($LASTEXITCODE -eq 0) { break }
+            "try $n did not bring it"; Start-Sleep 30
+          }
+          $sum = (Get-FileHash C:\setup\cys_0.15.10_x64-setup.exe -Algorithm SHA256).Hash.ToLower()
+          if ($sum -ne '701eb756b46c5f6b57c1b83e58147deabee2e55685f505818d48b0eee3b4b47f') { throw "another file, it is not started: $sum" }
+      - name: The setup under test, by its commit
+        id: undertest
+        if: ${{ !cancelled() && matrix.case != 'role-head-0158' }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $c = '1467c228d8d96f1e0509e8c42c27401779bfff44'
+          $ProgressPreference = 'SilentlyContinue'; $zip = 'C:\next\artifact.zip'; $got = $false
+          $null = New-Item -ItemType Directory -Force C:\next
+          foreach ($n in 1..4) {
+            $run = $null
+            $runs = gh run list --repo $env:GITHUB_REPOSITORY --workflow windows-build.yml --commit $c --json databaseId,status,conclusion,headSha,headBranch | ConvertFrom-Json
+            if ($LASTEXITCODE -eq 0) { $run = @($runs | Where-Object { $_.headSha -eq $c -and $_.headBranch -eq 'fix/3d-screen-off' -and $_.conclusion -eq 'success' })[0] }
+            if ($run) {
+              $all = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$($run.databaseId)/artifacts?per_page=100" | ConvertFrom-Json
+              $art = @($all.artifacts | Where-Object { $_.name -eq 'cys-windows-x64-nsis' -and $_.workflow_run.head_sha -eq $c })
+              if ($art.Count -eq 1) {  # -OutFile writes the bytes as they come; nothing goes through a pipe or a redirect of the shell
+                try { Invoke-WebRequest "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY/actions/artifacts/$($art[0].id)/zip" -Headers @{ Authorization = "Bearer $env:GH_TOKEN" } -OutFile $zip; $got = $true; break }
+                catch { "the artifact did not come: $($_.Exception.Message)" }
+              }
+            }
+            "try $n did not bring it"; Start-Sleep 30
+          }
+          if (-not $got) { throw 'the one artifact of the run on this commit was not found or did not come' }
+          $want = [string]$art[0].digest
+          $is = 'sha256:' + (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          if ($want -cnotmatch '^sha256:[0-9a-f]{64}$' -or $is -cne $want) { throw "not the file GitHub names, nothing is installed: GitHub says '$want', the file is $is" }
+          Expand-Archive $zip C:\next\unpacked
+          $file = @(Get-ChildItem C:\next\unpacked -Recurse -Filter '*-setup.exe')
+          if ($file.Count -ne 1) { throw "not one setup but $($file.Count)" }
+          Copy-Item $file[0].FullName C:\next\under-test-setup.exe
+          $sum = (Get-FileHash C:\next\under-test-setup.exe -Algorithm SHA256).Hash.ToLower()
+          "::notice title=setup under test::commit=$c run=$($run.databaseId) artifact=$($art[0].id) digest=$want, compared: the same | file=$($file[0].Name) sha256=$sum"
+      - name: The stand-in
+        id: standins
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          $d = 'scripts/tests/pin-proof'
+          rustc -O --edition 2024 -o $d/claude.exe $d/claude.rs
+          if ($LASTEXITCODE -ne 0) { throw 'claude.rs does not compile' }
+      - name: Measure
+        if: ${{ !cancelled() && steps.standins.outcome == 'success' && steps.published.outcome != 'failure' && steps.undertest.outcome != 'failure' }}
+        shell: pwsh
+        env:
+          CASE: ${{ matrix.case }}
+        run: |
+          $python = (Get-Command python).Source
+          $null = New-Item -ItemType Directory -Force C:\look
+          $first = if ($env:CASE -eq 'update-own' -or $env:CASE -eq 'role-head-0158') { 'C:\setup\cys_0.15.10_x64-setup.exe' } else { 'C:\next\under-test-setup.exe' }
+          ./scripts/tests/pin-proof/measure.ps1 -Case $env:CASE -Setup $first -Python $python -Out C:\look -Next C:\next\under-test-setup.exe
+          exit $LASTEXITCODE
+      - name: The verdict, row by row, from the table fixed before the run
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        env:
+          CASE: ${{ matrix.case }}
+        run: |
+          python -X utf8 -I -B scripts/tests/pin-proof/rows.py judge $env:CASE "C:\look\proof-$env:CASE.txt"
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: proof-${{ matrix.case }}
+          path: C:\look\proof-*
+          if-no-files-found: error
