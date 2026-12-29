@@ -433,8 +433,7 @@ body.ws-reordering { cursor: grabbing; -webkit-user-select: none; user-select: n
 }
 #cc-panel[hidden] { display: none; }
 /* Control Center 본문 zoom — 합성값: 수동(Cmd +/-/0) × 창비율 자동 배율(산식=ccscale.ts).
-   host #cc-panel(fixed)·사이드바·헤더·탭 스트립 제외, #cc-body만 확대.
-   오피스 탭은 body.cc-office #cc-body zoom:1 고정(하단 짝 규칙) — 3D는 fit 카메라가 창 연동의 진실. */
+   host #cc-panel(fixed)·사이드바·헤더·탭 스트립 제외, #cc-body만 확대. */
 #cc-body { zoom: var(--panel-zoom, 1); }
 #cc-header {
   position: sticky; top: 0; z-index: 2; display: flex; align-items: center; gap: 12px;
@@ -978,24 +977,6 @@ body.cc-glance #cc-view-feed .feed-item button { font-size: 16px; padding: 10px 
   .ws-tab-spinner, .dept-spinner { animation: none; border-top-color: var(--accent); }
 }
 
-/* 메타버스 오피스 탭 (cc-view-office) — 3D를 앱 창 크기에 폭·높이 비례 연동.
-   창 높이를 아는 유일한 조상은 #cc-panel(fixed·inset 39px 0 0 0)이다 — 그 아래는 전부
-   auto 사슬이라 %/calc 매직넘버로는 연동 불가(실사고 2회). 오피스 탭 한정(body.cc-office)으로
-   panel을 flex column으로 전환해 잔여 높이를 header/tabs를 제외하고 iframe까지 flex로 전달한다.
-   min-height:0 = flex 기본 min-height:auto 수축 함정 차단. 타 탭은 기존 스크롤 문서 모델 불변. */
-body.cc-office #cc-panel { display: flex; flex-direction: column; }
-/* 짝 규칙(Directive): display 명시가 [hidden](display:none·specificity 열세)을 무력화 —
-   오피스 탭에서 CC 닫기 버튼이 안 듣던 회귀의 원인. display를 명시하면 반드시 이 짝을 단다. */
-body.cc-office #cc-panel[hidden] { display: none; }
-/* zoom:1 — 오피스 3D는 fit 카메라가 창에 이미 연동. 자동 배율(--panel-zoom×창비율)이 겹치면 이중 스케일. */
-body.cc-office #cc-body { flex: 1; min-height: 0; max-width: none; width: 100%; zoom: 1; }
-body.cc-office #cc-view-office { flex: 1; min-height: 0; }
-#cc-view-office { display: flex; flex-direction: column; }
-/* hidden 속성 복원 — author display:flex가 UA hidden(display:none)을 덮어 타 탭에서도
-   오피스가 상시 렌더되던 leak 봉인(CORS 수정으로 3D가 실로드되며 가시화된 잠복 버그). */
-#cc-view-office[hidden] { display: none; }
-#cc-view-office iframe { flex: 1; width: 100%; min-height: 480px; border: 0; background: #05080f; }
-
 /* ───────── CC v2: 계정 Rate Limit · 최근 실행 · 자산 (기존 cc-* 톤 따름) ───────── */
 .cc-acct-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 8px 0; border-bottom: 1px solid rgba(255,255,255,.06); font-size: 12px; }
 .cc-acct-row:last-child { border-bottom: none; }
@@ -1051,10 +1032,6 @@ body.cc-office #cc-view-office { flex: 1; min-height: 0; }
 .pane.inject-flash .pane-title { background: rgba(47,129,247,.35); transition: background .6s; }
 /* F6: 전출 대상 ws 탭 하이라이트 */
 .ws-tab.transfer-target { outline: 2px dashed var(--accent); outline-offset: -2px; }
-/* ★0.14.44 B6 오피스 탭 안내의 복구 단추 — 안내 문구 옆(.cc-acct-hide 와 같은 결). 누를 때만 보인다(hidden). */
-#cc-office-repair { margin-left: 8px; font-size: 11px; padding: 1px 10px; border-radius: 8px; border: 1px solid rgba(148,163,184,.4); background: none; color: #cbd5e1; cursor: pointer; }
-#cc-office-repair:hover { color: #f1f5f9; border-color: rgba(226,232,240,.6); }
-#cc-office-repair[hidden] { display: none; }
 /* ★0.14.44 C2·C3 승인 Feed — 부서 묶음 머리글 · 「모두 확인」 줄 · 「요청한 좌석이 종료됨」 표지(정보일 뿐 · 단추를 바꾸지 않는다) */
 .feed-dept-head { margin-top: 6px; font-size: 12px; font-weight: 700; color: #cbd5e1; padding-bottom: 2px; border-bottom: 1px solid rgba(255,255,255,.08); }
 .feed-bulk { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }

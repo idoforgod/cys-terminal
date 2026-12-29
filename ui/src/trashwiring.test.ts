@@ -1,4 +1,4 @@
-// S8-UI 휴지통 탭 배선 핀(main.ts · index.html 을 **데이터로 읽는다** · officewiring.test.ts 관례:
+// S8-UI 휴지통 탭 배선 핀(main.ts · index.html 을 **데이터로 읽는다** · wswiring.test.ts 관례:
 // 런타임 코드 0줄 · 주석 제거 본문 기준). 설계 12.U 가 요구한 네 가지를 여기서 잠근다 —
 // ①탭 배선 ②모달의 타이핑 확인 ③걷는 동안의 안내 문구 ④낡은 데몬의 오류 문구.
 // 판정·문구 자체는 trashconfirm.test.ts 가 표로 잡는다 — 여기는 main.ts 가 그것을 어떻게 옮기는가.
@@ -19,7 +19,7 @@ function fnBody(name: string): string {
   const end = code.indexOf("\n}\n", i);
   return code.slice(i, end > i ? end + 3 : undefined);
 }
-const panel = html.slice(html.indexOf('<div id="cc-view-trash"'), html.indexOf('<div id="cc-view-office"'));
+const panel = html.slice(html.indexOf('<div id="cc-view-trash"'), html.indexOf('<div id="cc-footer"'));
 
 describe("탭과 패널의 마크업(index.html)", () => {
   it("#cc-tabs 안에 data-view=trash 단추가 있고, 그에 대응하는 패널이 숨김으로 있다", () => {
@@ -47,7 +47,7 @@ describe("탭과 패널의 마크업(index.html)", () => {
 
 describe("탭 전환과 주기 갱신의 배선(main.ts)", () => {
   it("CcTab 에 trash 가 있고 setCcTab 이 패널을 토글하고 진입 시 목록을 읽는다", () => {
-    expect(code.includes('| "board" | "tasks" | "feed" | "alarms" | "trash" | "office";')).toBe(true);
+    expect(code.includes('| "board" | "tasks" | "feed" | "alarms" | "trash";')).toBe(true);
     const b = fnBody("setCcTab");
     expect(b.includes('document.getElementById("cc-view-trash")!.hidden = view !== "trash";')).toBe(true);
     expect(b.includes('if (view === "trash") void refreshTrash();')).toBe(true);

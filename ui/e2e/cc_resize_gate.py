@@ -4,9 +4,6 @@
 검증 항목 (2026-07-12 오너 승인 '비례 스케일' 스펙):
   1. 대시보드 탭(Live)의 본문·섹션이 창 크기에 비례해 커지고 작아진다
      (#cc-body zoom == --panel-zoom == ccscale.ts 산식).
-  2. 오피스 탭은 zoom 1 고정(3D fit 카메라가 창 연동의 진실 — 이중 스케일 금지),
-     iframe은 창을 100% 추종한다.
-  3. body.cc-office 클래스가 탭 이탈 시 잔류하지 않는다.
 
 사전 조건:
   sh ui/build.sh                                  # ui/dist 생성
@@ -49,7 +46,6 @@ MEASURE = """
     zoomVar: getComputedStyle(document.documentElement).getPropertyValue('--panel-zoom').trim(),
     bodyZoom: cs('#cc-body', 'zoom'),
     section: r('.cc-section'),
-    officeFrame: r('#cc-office-frame'),
   };
 })()
 """
@@ -73,20 +69,9 @@ def run_engine(pw, engine: str, port: int) -> None:
     page.click("#btn-cc")
     page.wait_for_timeout(300)
 
-    # 오피스(기본 탭): zoom 1 고정 + iframe 창 추종
-    for w, h in [(1400, 1000), (900, 700)]:
-        page.set_viewport_size({"width": w, "height": h})
-        page.wait_for_timeout(300)
-        m = page.evaluate(MEASURE)
-        check(float(m["bodyZoom"]) == 1, f"office {w}x{h}: bodyZoom==1 (got {m['bodyZoom']})")
-        check(m["officeFrame"] and abs(m["officeFrame"]["w"] - (w - 40)) < 3,
-              f"office {w}x{h}: iframe 창 추종 (got {m['officeFrame']})")
-
-    # Live 탭: 비례 스케일 + 클래스 잔류 없음
+    # Live 탭: 비례 스케일
     page.click('#cc-tabs .cc-tab[data-view="live"]')
     page.wait_for_timeout(200)
-    m = page.evaluate(MEASURE)
-    check("cc-office" not in m["bodyClass"], f"live: cc-office 클래스 잔류 없음 (got {m['bodyClass']!r})")
     for w, h in SIZES:
         page.set_viewport_size({"width": w, "height": h})
         page.wait_for_timeout(300)
