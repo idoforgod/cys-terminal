@@ -1,0 +1,161 @@
+name: row37-why (Windows, one measuring run)
+
+# A measure, no repair: why do tests of the group row37_floor turn red on this machine?
+# Every measuring step keeps its own log and goes on after a red one. Step 8 prints one table line for each log:
+# another number of tests than wanted, a missing exit code or missing WHY37 lines = NOT MEASURED. The last step
+# turns the job red when a line says NOT MEASURED or a step was red, so a green job means: all measured, no test red.
+# The cause is read from the lines that begin with WHY37; the logs are kept as an artifact.
+# A step without an exit code was cut and may have left its program running beside the steps after it.
+on:
+  push:
+    branches: ['trial/01511-why']
+
+permissions:
+  contents: read
+
+jobs:
+  why:
+    runs-on: windows-latest
+    timeout-minutes: 140
+    env:
+      PYTHONUTF8: '1'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # The steps that the cysd step of windows-health.yml needs, with the same versions.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@1.100.1
+      - name: The runner of the steps below
+        run: |
+          set -euo pipefail
+          # outside the checkout: a test that looks at the tree must not see the logs
+          D="$RUNNER_TEMP/why-logs"
+          mkdir -p "$D"
+          # one.sh <log name> <arguments of the test program...>: runs them, keeps the log and the exit code, returns that code
+          cat > "$D/one.sh" <<'SH'
+          set +e
+          set -uo pipefail
+          D="$RUNNER_TEMP/why-logs"
+          name="$1"; shift
+          date +%s > "$D/$name.start"
+          CYS_PACK_DIR="$(mktemp -d)" cargo test --bin cysd -- --test-threads=1 --nocapture "$@" 2>&1 | tee "$D/$name.log"
+          rc="${PIPESTATUS[0]}"
+          echo "$rc" > "$D/$name.rc"
+          date +%s > "$D/$name.end"
+          echo "WHY37 STEP $name rc=$rc"
+          exit "$rc"
+          SH
+
+      - name: 1 build the test program once
+        timeout-minutes: 25
+        run: |
+          set -euo pipefail
+          cargo test --bin cysd --no-run 2>&1 | tee "$RUNNER_TEMP/why-logs/1-build.log"
+
+      - name: 2 planted cases (each must show its own line)
+        continue-on-error: true
+        timeout-minutes: 6
+        env:
+          WHY37: '1'
+          WHY37_PLANTED: '1'
+        run: bash "$RUNNER_TEMP/why-logs/one.sh" 2-planted why37_planted
+
+      - name: 3 the ended process, ten times
+        continue-on-error: true
+        timeout-minutes: 4
+        env:
+          WHY37: '1'
+          WHY37_KILLS: '1'
+        run: bash "$RUNNER_TEMP/why-logs/one.sh" 3-kills why37_kind_b
+
+      - name: 4 the group alone, 2 rounds, no prints
+        continue-on-error: true
+        timeout-minutes: 12
+        run: |
+          red=0
+          for n in 1 2; do bash "$RUNNER_TEMP/why-logs/one.sh" "4-group-plain-$n" row37_floor:: || red=1; done
+          exit "$red"
+
+      - name: 5 the group alone, 5 rounds, with prints
+        continue-on-error: true
+        timeout-minutes: 12
+        env:
+          WHY37: '1'
+        run: |
+          red=0
+          for n in 1 2 3 4 5; do bash "$RUNNER_TEMP/why-logs/one.sh" "5-group-why-$n" row37_floor:: || red=1; done
+          exit "$red"
+
+      - name: 6 the counter-trial, 80 seats by turns
+        continue-on-error: true
+        timeout-minutes: 12
+        env:
+          WHY37: '1'
+          WHY37_SEATS: '80'
+        run: bash "$RUNNER_TEMP/why-logs/one.sh" 6-counter-trial why37_counter_trial
+
+      - name: 7 the whole cysd step as it is today, with prints
+        continue-on-error: true
+        timeout-minutes: 60
+        env:
+          WHY37: '1'
+        run: bash "$RUNNER_TEMP/why-logs/one.sh" 7-whole --skip hwmon::tests::snapshot_has_all_sections --skip attach_race_tests::process_and_send_are_atomic_under_parser_lock_no_dup_delivery
+
+      - name: 8 the table (what was wanted, what ran)
+        if: always()
+        timeout-minutes: 3
+        run: |
+          set +e
+          set -uo pipefail
+          D="$RUNNER_TEMP/why-logs"
+          mkdir -p "$D"
+          # line <log name> <wanted number of tests> <how many of them are ignored> <what a WHY37 line begins with> <at least> <at most>
+          line() {
+            local name="$1" want="$2" ign="$3" word="$4" least="$5" most="$6" log="$D/$1.log" run="-" p="-" f="-" i="-" rc="-" sec="-" n=0 b=0 e=0 v="ok"
+            if [ -f "$log" ]; then
+              # Child tests print such lines too: the first "running" and the last sum belong to the step itself.
+              run="$(grep -a -o -E 'running [0-9]+ tests?' "$log" | head -n 1 | tr -cd '0-9')"
+              read -r p f i <<< "$(grep -a -o -E '[0-9]+ passed; [0-9]+ failed; [0-9]+ ignored' "$log" | tail -n 1 | tr -cd '0-9 ' | tr -s ' ')"
+              n="$(grep -a -c "^$word" "$log")"
+              # Attempts begun (a second look with the same guard is not a new one) and attempts ended.
+              b="$(( $(grep -a -c '^WHY37 .* point=writer.look ' "$log") - $(grep -a -c '^WHY37 .* point=writer.again ' "$log") ))"
+              e="$(grep -a -c '^WHY37 END ' "$log")"
+            fi
+            [ -f "$D/$name.rc" ] && rc="$(tr -cd '0-9' < "$D/$name.rc")"
+            [ -f "$D/$name.end" ] && sec="$(( $(cat "$D/$name.end") - $(cat "$D/$name.start") ))"
+            [ "$rc" = 0 ] || v="RED"
+            [ "$rc" != - ] && [ "$run" = "$want" ] && [ "$(( ${p:-0} + ${f:-0} ))" = "$(( want - ign ))" ] && [ "${i:-0}" = "$ign" ] && [ "$b" = "$e" ] && [ "$n" -ge "$least" ] && [ "$n" -le "$most" ] || v="NOT MEASURED"
+            echo "$name | $want | ${run:--} | ${p:--} | ${f:--} | ${i:--} | $rc | $sec | $n | $b | $e | $v"
+          }
+          {
+            echo "step | wanted | run | passed | failed | ignored | rc | seconds | WHY37 lines | attempts begun (writer.look without writer.again) | attempts ended (WHY37 END) | verdict"
+            line 2-planted 5 0 'WHY37 PLANTED P[1-5] seen' 5 5
+            line 3-kills 1 0 'WHY37 KILL round=' 10 10
+            for n in 1 2; do line "4-group-plain-$n" 58 2 'WHY37 END' 0 0; done
+            for n in 1 2 3 4 5; do line "5-group-why-$n" 58 2 'WHY37 END' 1 999999; done
+            line 6-counter-trial 1 0 'WHY37 TRIAL seat=' 80 80
+            line 7-whole 3884 121 'WHY37 END' 1 999999
+          } | tee "$D/8-table.txt"
+
+      - name: The logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: row37-why-logs
+          path: ${{ runner.temp }}/why-logs/
+          if-no-files-found: error
+
+      - name: 9 red when something was not measured or a step was red
+        if: always()
+        run: |
+          T="$RUNNER_TEMP/why-logs/8-table.txt"
+          cat "$T"
+          test "$(grep -c -E ' \| ok$' "$T")" = 11

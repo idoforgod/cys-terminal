@@ -771,7 +771,12 @@ impl FirstCall {
     const ZERO_ENTERED: u64 = 5;
     /// A new generation for a new emergency fire. Refused (false) while a first native
     /// call is ENTERED: no re-arm before that attempt's terminal.
+    #[cfg_attr(test, track_caller)]
     pub(crate) fn reset(&self) -> bool {
+        #[cfg(test)]
+        if crate::handlers::why37::on() {
+            return self.reset_why37(std::panic::Location::caller());
+        }
         self.0
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 ((n & 7) != Self::ENTERED).then(|| {
@@ -793,10 +798,16 @@ impl FirstCall {
             .ok()?;
         Some(((old + 8) & !7) | Self::OPEN)
     }
+    #[cfg_attr(test, track_caller)]
     pub(crate) fn invalidate(&self) -> bool {
         matches!(self.resolution(), EmergencyResolution::Zero)
     }
+    #[cfg_attr(test, track_caller)]
     pub(crate) fn resolution(&self) -> EmergencyResolution {
+        #[cfg(test)]
+        if crate::handlers::why37::on() {
+            return self.resolution_why37(std::panic::Location::caller());
+        }
         let mut word=self.0.load(Ordering::Acquire);
         loop {
             match word & 7 {
@@ -815,7 +826,12 @@ impl FirstCall {
         if word & !7 != generation {return None;}
         match word & 7 {Self::EFFECT=>Some(true),Self::ENTERED=>Some(false),_=>None}
     }
+    #[cfg_attr(test, track_caller)]
     pub(crate) fn revoke(&self, t: u64) {
+        #[cfg(test)]
+        if crate::handlers::why37::on() {
+            return self.revoke_why37(std::panic::Location::caller(), t);
+        }
         let _ = self.0.compare_exchange(
             t,
             (t & !7) | Self::ZERO,
@@ -866,6 +882,58 @@ impl FirstCall {
             Some(false)
         } else {
             (word == (t & !7) | Self::ZERO_ENTERED).then_some(true)
+        }
+    }
+}
+/// Test-only twins: the same atomic steps in the same order; the word before and after comes out of the step itself.
+/// First the step, then the look-up of the seat, then the text.
+#[cfg(test)]
+impl FirstCall {
+    pub(crate) fn why37_word(&self) -> u64 {
+        self.0.load(Ordering::Acquire)
+    }
+    fn reset_why37(&self, at: &std::panic::Location<'_>) -> bool {
+        let step = |n: u64| {
+            ((n & 7) != Self::ENTERED).then(|| {
+                n.checked_add(8).expect("first-call generation exhausted") & !7
+            })
+        };
+        let answer = self.0.fetch_update(Ordering::AcqRel, Ordering::Acquire, step);
+        let (before, after) = match answer {
+            Ok(n) => (n, step(n).unwrap_or(n)),
+            Err(n) => (n, n),
+        };
+        crate::handlers::why37::latch(self, "reset", at, before, after);
+        answer.is_ok()
+    }
+    fn resolution_why37(&self, at: &std::panic::Location<'_>) -> EmergencyResolution {
+        let mut word = self.0.load(Ordering::Acquire);
+        loop {
+            let settled = match word & 7 {
+                Self::ENTERED => Some(EmergencyResolution::InFlight(word & !7)),
+                Self::EFFECT => Some(EmergencyResolution::Effect),
+                Self::OPEN => None,
+                _ => Some(EmergencyResolution::Zero),
+            };
+            if let Some(answer) = settled {
+                crate::handlers::why37::latch(self, "resolution", at, word, word);
+                return answer;
+            }
+            let zero = (word & !7) | Self::ZERO;
+            match self.0.compare_exchange_weak(word, zero, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    crate::handlers::why37::latch(self, "resolution", at, word, zero);
+                    return EmergencyResolution::Zero;
+                }
+                Err(next) => word = next,
+            }
+        }
+    }
+    fn revoke_why37(&self, at: &std::panic::Location<'_>, t: u64) {
+        let zero = (t & !7) | Self::ZERO;
+        match self.0.compare_exchange(t, zero, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => crate::handlers::why37::latch(self, "revoke", at, t, zero),
+            Err(now) => crate::handlers::why37::latch(self, "revoke", at, now, now),
         }
     }
 }
@@ -986,6 +1054,8 @@ pub struct InjectGuard {
     pub(crate) win_diag: crate::agent_queue_tests::WinDiag,
     #[cfg(test)]
     win_diag_created: Instant,
+    #[cfg(test)]
+    pub(crate) why37: crate::handlers::why37::Attempt,
     /// 판정이 본 출력 세대(짝수 = 발행 완료). `None` = 이 경로는 출력 세대 불변을 요구하지 않는다.
     pub expect_gen: Option<u64>,
     /// 그 surface 의 `output_gen`(공유 카운터).
@@ -1117,6 +1187,8 @@ impl InjectGuard {
             win_diag: crate::agent_queue_tests::WinDiag::default(),
             #[cfg(test)]
             win_diag_created: Instant::now(),
+            #[cfg(test)]
+            why37: Default::default(),
         }
     }
 
@@ -1258,6 +1330,14 @@ impl InjectGuard {
                 observed != expected
             });
         }
+        #[cfg(test)]
+        if let Some(t) = self.why37.asked() {
+            return self.expect_gen.is_some_and(|g| {
+                let observed = self.output_gen.load(Ordering::Acquire);
+                t.generation(g, observed);
+                observed != g
+            });
+        }
         self.expect_gen.is_some_and(|g| self.output_gen.load(Ordering::Acquire) != g)
     }
     /// ★(0.14.31 · 성찰 Q1·Q2) **무거운 축** — 안전 탐침을 실제로 돌린다(pause · 승인·관문 ·
@@ -1272,6 +1352,15 @@ impl InjectGuard {
                 let now = p();
                 #[cfg(test)]
                 self.win_diag.record(|| format!("safety_probe result={now} expected_approval={}", self.expect_approval));
+                #[cfg(test)]
+                if let Some(t) = self.why37.asked() {
+                    let text = format!("probe={now} expected_approval={}", self.expect_approval);
+                    if now || self.expect_approval {
+                        t.refuse("A4", "injection_blocked", &text);
+                    } else {
+                        t.note("injection_blocked", &text);
+                    }
+                }
                 now || self.expect_approval
             }
             None => false,
@@ -1294,6 +1383,17 @@ impl InjectGuard {
         let Some(tx) = self.cycle_spend.get() else {
             return true;
         };
+        #[cfg(test)]
+        if let Some(t) = self.why37.asked() {
+            // The same five questions in the same order, each asked once and only after a yes.
+            let _scope = crate::handlers::why37::scope(Some(t.clone()));
+            let open = tx.latch.still_open(tx.generation);
+            return t.permit("prepare.permit", tx.generation, open, tx.latch.why37_word())
+                && t.step("A9", "prepare.spend", (tx.prepare)())
+                && t.step("A9", "prepare.axes", !self.axes_moved())
+                && t.step("A9", "prepare.receiver", fresh_receiver())
+                && t.step("A9", "prepare.output", !self.output_moved());
+        }
         tx.latch.still_open(tx.generation)
             && (tx.prepare)()
             && !self.axes_moved()
@@ -1304,6 +1404,15 @@ impl InjectGuard {
         let Some(tx) = self.cycle_spend.get() else {
             return true;
         };
+        #[cfg(test)]
+        if let Some(t) = self.why37.asked() {
+            let at = self.cycle_reading_deadline.get().copied();
+            if !t.deadline("enter.deadline", Instant::now(), at) {
+                return false;
+            }
+            let entered = tx.latch.enter(tx.generation);
+            return t.permit("enter.permit", tx.generation, entered, tx.latch.why37_word());
+        }
         self.cycle_reading_deadline
             .get()
             .is_some_and(|at| Instant::now() < *at)
@@ -1313,12 +1422,20 @@ impl InjectGuard {
         if let Some(tx) = self.cycle_spend.get() {
             tx.latch.finish_effect(tx.generation);
         }
+        #[cfg(test)]
+        if let Some(t) = self.why37.asked() {
+            t.end("written");
+        }
     }
     pub(crate) fn emergency_zero(&self, native_zero: bool) {
         if let Some(tx) = self.cycle_spend.get() {
             if let Some(entered) = tx.latch.settled_zero(tx.generation, native_zero) {
                 (tx.zero)(entered);
             }
+        }
+        #[cfg(test)]
+        if let Some(t) = self.why37.asked() {
+            t.end("refused");
         }
     }
 
@@ -1334,6 +1451,15 @@ impl InjectGuard {
             #[cfg(test)]
             self.win_diag.record(|| format!("writer_claim state_operand={raw}"));
             let Some((owner, phase)) = Self::decode_state(raw) else { return false };
+            #[cfg(test)]
+            if let Some(t) = self.why37.asked() {
+                let text = format!("raw={raw} expect_gen={:?} output_gen={}", self.expect_gen, self.output_gen.load(Ordering::Acquire));
+                if matches!(phase, INJECT_PENDING | INJECT_CLAIMED | INJECT_ACKED) {
+                    t.note("claim.state", &text);
+                } else {
+                    t.refuse("A9", "claim.state", &text);
+                }
+            }
             match phase {
                 INJECT_CLAIMED | INJECT_ACKED => return true,
                 INJECT_PENDING => {}
@@ -1357,6 +1483,16 @@ impl InjectGuard {
             if self.axes_moved() || self.cycle_reading_deadline.get().is_some_and(|at|std::time::Instant::now()>=*at) {
                 #[cfg(test)]
                 self.win_diag.record(|| format!("writer_claim axes_moved claiming={claiming} snapshot={:?}", self.revalidation_snapshot()));
+                #[cfg(test)]
+                if let Some(t) = self.why37.asked() {
+                    // The line above asks the deadline only when the axes gave no refusal. Time only runs forward: a deadline
+                    // that had passed there has passed here too.
+                    if t.refused() {
+                        t.note("claim.deadline", "not_asked");
+                    } else if let Some(at) = self.cycle_reading_deadline.get().copied() {
+                        t.deadline("claim.deadline", Instant::now(), Some(at));
+                    }
+                }
                 let aborted = owner | INJECT_ABORTED;
                 if self.state.compare_exchange(claiming, aborted, Ordering::AcqRel, Ordering::Acquire).is_ok() {
                     self.wake_controller_after_abort(aborted);
@@ -1372,7 +1508,12 @@ impl InjectGuard {
     /// 중단으로 확정한다. 반환 true = "이 인계는 한 바이트도 쓰지 않는다"(그러므로 항목을 처분해도
     /// 된다). false = writer 가 이미 쓰기로 확정했다 → 그 항목은 **배달 중**이므로 처분하지 않는다
     /// (폐기 통지 뒤 실제 주입 = 승인·빈 좌석 사고로 이어지는 방향이라 그쪽을 택하지 않는다).
+    #[cfg_attr(test, track_caller)]
     pub fn abort_if_pending(&self) -> bool {
+        #[cfg(test)]
+        if let Some(t) = self.why37.asked() {
+            t.note("guard.abort", &format!("asked_by={}", crate::handlers::why37::place(std::panic::Location::caller())));
+        }
         if let Some(tx)=self.cycle_spend.get(){tx.latch.revoke(tx.generation);}
         loop {
             let raw = self.state.load(Ordering::Acquire);
@@ -6563,12 +6704,22 @@ pub fn pgid_of(_pid: u32) -> Option<u32> {
 /// 그래서 ERROR_ACCESS_DENIED(존재하나 접근 불가 보호 프로세스)=alive, WAIT_FAILED=alive.
 /// channel.status 의 alive·respawn_dead_bridges 의 dead 판정은 전 OS에서 이 실측 하나를
 /// 소비한다(payload 형태 불변 — alive 키 의미가 Windows에서도 실측).
+#[cfg_attr(test, track_caller)]
 #[cfg(unix)]
 pub fn pid_alive(pid: u32) -> bool {
+    #[cfg(test)]
+    if let Some(answer) = crate::handlers::why37::pid_alive(pid) {
+        return answer;
+    }
     pid != 0 && unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
 }
+#[cfg_attr(test, track_caller)]
 #[cfg(windows)]
 pub fn pid_alive(pid: u32) -> bool {
+    #[cfg(test)]
+    if let Some(answer) = crate::handlers::why37::pid_alive(pid) {
+        return answer;
+    }
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, ERROR_ACCESS_DENIED, WAIT_OBJECT_0,
     };
@@ -9591,6 +9742,8 @@ impl Daemon {
 
         #[cfg(test)]
         crate::agent_queue_tests::win_diag_surface_created(&surface);
+        #[cfg(test)]
+        crate::handlers::why37::seat_made(&surface);
 
         // ★W2a: 이 create가 실제 등록한(dedup 후) 역할 — 아래에서 묘비 해제에 쓴다.
         let mut registered_role: Option<String> = None;
@@ -9753,6 +9906,8 @@ impl Daemon {
                             eprintln!("[debug] surface {} read {n} bytes", surf.id);
                         }
                         let chunk = &buf[..n];
+                        #[cfg(test)]
+                        crate::handlers::why37::output(chunk, surf.output_gen.load(Ordering::Acquire));
                         surf.clear_floor.first_call.invalidate();
                         // ★(0.14.31 · H-1 · 리뷰 R1) 출력 세대 **홀수** = 발행 시작. 스탬프(`last_output`)는
                         //   파서 반영·스크롤백 ingest 보다 **앞**에 찍는다 — `surface.read_text` 는 스냅샷 뒤에
@@ -10435,9 +10590,22 @@ impl<W: Write, F: Fn() -> bool> Write for EmergencySink<'_, W, F> {
             && (!self.guard.emergency_prepare(&self.receiver) || !self.guard.emergency_enter())
         {
             self.refused = true;
+            #[cfg(test)]
+            if let Some(t) = self.guard.why37.asked() {
+                t.note("sink.refused", t.native_reached());
+            }
             return Err(std::io::Error::other("emergency first-byte refusal"));
         }
         let result = self.inner.write(b);
+        #[cfg(test)]
+        if let Some(t) = self.guard.why37.asked().filter(|_| !self.accepted) {
+            let answer = result.as_ref().map(|n| *n).map_err(|e| e.kind());
+            if matches!(answer, Ok(n) if n > 0) {
+                t.note("native", &format!("native_reached=yes accepted=yes answer={answer:?}"));
+            } else {
+                t.refuse("N", "native", &format!("native_reached=yes accepted=no answer={answer:?}"));
+            }
+        }
         if !self.accepted && result.as_ref().is_ok_and(|n| *n > 0) {
             self.accepted = true;
             if let Some(t) = self.track {
@@ -10561,6 +10729,12 @@ fn run_writer_with_limit<W: Write, R: Into<crate::writer_gate::QueuedWrite>>(
         let allows_delivery = || slot.as_ref().is_none_or(|slot| slot.allows_delivery())
             && !(check_limit && limit_open());
         if !matches!(&req, WriteReq::TerminalReply(_) | WriteReq::Agent(_)) && !allows_delivery() {
+            #[cfg(test)]
+            if let WriteReq::Inject { guard: Some(g), .. } = &req {
+                if let Some(t) = g.why37.asked() {
+                    t.refuse("A9", "loop.allows_delivery", "native_reached=no");
+                }
+            }
             // Row 78: a key refused at its turn was never written, so it is not charged; dropping it frees its in-flight share.
             if let Some(crate::writer_gate::CountedWrite { token, settle, .. }) = counted.take().filter(|c| !c.at_turn) {
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || settle(CountedReceipt::Refused, token)));
@@ -10699,12 +10873,22 @@ fn run_writer_with_limit<W: Write, R: Into<crate::writer_gate::QueuedWrite>>(
                         refused:false,track:track.as_deref(),text:&text};
                     let result=inject_write(&mut calls,&text,cr_delay_ms,clear_first,allows_delivery);
                     began=calls.accepted;
+                    #[cfg(test)]
+                    if let Some(t) = g.why37.asked().filter(|t| !calls.accepted && !calls.refused && !t.refused()) {
+                        t.refuse("A9", "inject.not_allowed", t.native_reached());
+                    }
                     if calls.accepted {g.emergency_effect();} else {g.emergency_zero(true);}
                     if calls.refused {Ok(false)} else {result}
                 }else{
                     if let Some(t)=&track {t.note_body(&text,None);t.begin();}
                     inject_write(&mut writer,&text,cr_delay_ms,clear_first,allows_delivery)
                 };
+                #[cfg(test)]
+                if let Some(t) = guard.as_ref().filter(|_| emergency.is_none()).and_then(|g| g.why37.asked()) {
+                    // No permit was made for this guard: it goes the plain way, without `spend`.
+                    t.note("inject.plain", &format!("wrote={} answer={:?}", r.as_ref().is_ok_and(|w| *w), r.as_ref().map_err(|e| e.kind())));
+                    t.end(if matches!(&r, Ok(true)) { "written" } else { "refused" });
+                }
                 if let Some(t) = track.as_ref().filter(|_|began) {
                     // ★(0.14.42 · S21-SETTLE) 끝 CR 까지 썼으면 제출 CR 을 쓴 시각이다(분리 보류의 기준점).
                     if matches!(&r, Ok(true)) {
@@ -10760,6 +10944,10 @@ fn run_writer_with_limit<W: Write, R: Into<crate::writer_gate::QueuedWrite>>(
                     // execute catches a job panic with the identity of the run it actually began.
                     crate::agent_write::execute_with_limit(&mut writer, &job, &mut io, limit_open)
                 };
+                #[cfg(test)]
+                if let Some(t) = job.guard.as_ref().and_then(|g| g.why37.asked()) {
+                    t.note("agent.terminal", &format!("{:?}", ex.terminal));
+                }
                 if let (Some(t), true) = (&track, began) {
                     if job.request.origin == "modal-key" && matches!(ex.terminal, crate::agent_write::Terminal::WrittenBody { .. }) {
                         t.note_terminal_reply(true); // Row 78: proven to have gone to the window - no taint for a queue resume

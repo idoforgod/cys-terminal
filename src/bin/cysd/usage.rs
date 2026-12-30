@@ -1716,6 +1716,7 @@ pub(crate) mod floor {
     fn registered(s: &Surface) -> Option<String> {
         s.registered_transcript.lock().ok()?.clone()
     }
+    #[cfg_attr(test, track_caller)]
     fn invalidate(i: &mut Inner) {
         if let Some(seq) = i.offer {
             i.withdrawal = Some(seq);
@@ -1734,6 +1735,23 @@ pub(crate) mod floor {
             .is_some_and(|r| !r.expired && (0.0..FLOOR_LIFE).contains(&(wall - r.observed_at)))
             && i.anchor
                 .is_some_and(|(at, age)| (0.0..FLOOR_LIFE).contains(&(age + mono - at)))
+    }
+
+    // Test-only: the values behind `fresh`, `PressureTime::fresh` and the two flags, with all their digits.
+    #[cfg(test)]
+    fn why37_record_age(i: &Inner, mono: f64, wall: f64) -> String {
+        let r = i.record.as_ref().map(|r| (r.expired, wall - r.observed_at));
+        let a = i.anchor.map(|(at, age)| age + mono - at);
+        format!("expired,wall_diff={r:?} mono_diff={a:?} limit={FLOOR_LIFE:?}")
+    }
+    #[cfg(test)]
+    fn why37_reading_age(i: &Inner, mono: f64, wall: f64) -> String {
+        let l = i.latest.map(|at| (wall - at.observed_wall, at.deadline_mono - mono));
+        format!("reading_wall_diff,mono_left={l:?} limit={NATIVE_FRESH:?}")
+    }
+    #[cfg(test)]
+    fn why37_flags(i: &Inner) -> String {
+        format!("spent,escalate={:?}", i.record.as_ref().map(|r| (r.spent, r.escalate)))
     }
 
     impl State {
@@ -2493,6 +2511,7 @@ pub(crate) mod floor {
         None
     }
 
+    #[cfg_attr(test, track_caller)]
     fn abort_writers(i: &mut Inner) {
         i.writer_owner = None;
         for w in i.writers.drain(..).filter_map(|w| w.upgrade()) {
@@ -2890,7 +2909,124 @@ pub(crate) mod floor {
             true
         }
 
+        /// Test-only twin of the condition `eligible`: the same seven questions in the same order, each asked once; all answers kept.
+        #[cfg(test)]
+        fn eligible_why37(&self, t: &crate::handlers::why37::Try, look: u8, i: &Inner, d: &Daemon, pid: u32, owner: &SpendOwner) -> bool {
+            let r = i.record.as_ref();
+            let writer_generation = i.writer_generation == owner.generation;
+            let binding = r.is_some_and(|r| r.binding == owner.binding);
+            let cycle = r.is_some_and(|r| r.cycle == owner.cycle);
+            let pressure = r.is_some_and(|r| r.pressure_seq == owner.pressure);
+            let matches = writer_generation && binding && cycle && pressure;
+            let high = i.high;
+            let (mono, wall) = (ctx_guard_now(d), now_epoch());
+            let is_fresh = fresh(i, mono, wall);
+            let word = self.first_call.why37_word();
+            let still_open = word == owner.generation;
+            let offer = i.offer == Some(owner.fire);
+            let writer_owner = i.writer_owner == Some(pid);
+            let (reading_mono, reading_wall) = (ctx_guard_now(d), now_epoch());
+            let latest = i.latest.is_some_and(|at| at.fresh(reading_mono, reading_wall));
+            let answers = [
+                ("matches", matches, "A6"),
+                ("high", high, "A6"),
+                ("fresh", is_fresh, "A5"),
+                ("still_open", still_open, "A2"),
+                ("offer", offer, "A6"),
+                ("writer_owner", writer_owner, "A6"),
+                ("latest", latest, "A5"),
+            ];
+            let wrong: Vec<&str> = answers.iter().filter(|a| !a.1).map(|a| a.0).collect();
+            let text = format!(
+                "false=[{}] matches={matches}(writer_generation={writer_generation}:{}/{} binding={binding} cycle={cycle} pressure={pressure}:{:?}/{}) \
+                 high={high} fresh={is_fresh}({}) still_open={still_open}({}/{}) offer={offer}({:?}/{}) writer_owner={writer_owner}({:?}/{pid}) latest={latest}({}) {}",
+                wrong.join(","),
+                i.writer_generation, owner.generation,
+                r.map(|r| r.pressure_seq), owner.pressure,
+                why37_record_age(i, mono, wall),
+                crate::handlers::why37::phase(word), crate::handlers::why37::phase(owner.generation),
+                i.offer, owner.fire,
+                i.writer_owner,
+                why37_reading_age(i, reading_mono, reading_wall),
+                why37_flags(i),
+            );
+            let point = format!("spend.look{look}");
+            match answers.iter().find(|a| !a.1) {
+                Some(("still_open", ..)) => {
+                    t.permit(&point, owner.generation, false, word);
+                    t.note(&point, &text);
+                }
+                Some((_, _, no)) => t.refuse(no, &point, &text),
+                None if look == 1 && r.is_none_or(|r| r.spent || r.escalate) => t.refuse("A7", &point, &text),
+                None => t.note(&point, &text),
+            }
+            wrong.is_empty()
+        }
+        /// Test-only twin of the store: the calls of `cys::atomic_write_json` and of the sync behind it, in the same order,
+        /// once each. (The library is built without the test setting, so a print there would never show.)
+        #[cfg(test)]
+        fn store_record_why37(t: &crate::handlers::why37::Try, d: &Daemon, r: &Evidence) -> std::io::Result<()> {
+            use std::io::Write as _;
+            static NAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let file = path(d, &r.binding);
+            let mut buf = Vec::new();
+            let fmt = serde_json::ser::PrettyFormatter::with_indent(b" ");
+            let mut ser = serde_json::Serializer::with_formatter(&mut buf, fmt);
+            t.io("store.text", || r.serialize(&mut ser).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?;
+            buf.push(b'\n');
+            let dir = file.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+            t.io("store.folder", || std::fs::create_dir_all(dir))?;
+            let base = file.file_name().and_then(|n| n.to_str()).unwrap_or("record");
+            let mut last = std::io::Error::from(std::io::ErrorKind::AlreadyExists);
+            for _ in 0..16 {
+                let mixed = now_epoch()
+                    .to_bits()
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(NAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed).wrapping_mul(1442695040888963407))
+                    .wrapping_add(std::process::id() as u64);
+                let tmp = dir.join(format!(".tmp-{base}-{mixed:016x}"));
+                let mut opts = std::fs::OpenOptions::new();
+                opts.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o644);
+                }
+                let mut f = match opts.open(&tmp) {
+                    Ok(f) => {
+                        t.note("store.temp", "answer=ok");
+                        f
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        t.note("store.temp", "the name is taken, the next one is tried");
+                        last = e;
+                        continue;
+                    }
+                    Err(e) => return t.io("store.temp", || Err(e)),
+                };
+                let written = t.io("store.write", || f.write_all(&buf)).and_then(|_| {
+                    drop(f);
+                    t.io("store.rename", || std::fs::rename(&tmp, &file))
+                });
+                if let Err(e) = written {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(e);
+                }
+                let f = t.io("store.open", || std::fs::OpenOptions::new().write(true).open(&file))?;
+                return t.io("store.sync", || f.sync_all());
+            }
+            t.io("store.temp", || Err(last))
+        }
+        /// For the planted case "an offer taken away": nothing else is changed.
+        #[cfg(test)]
+        pub(crate) fn why37_take_offer(&self) {
+            self.inner.lock().unwrap().offer = None;
+        }
         fn store_record(d: &Daemon, r: &Evidence) -> bool {
+            #[cfg(test)]
+            if let Some(t) = crate::handlers::why37::scoped() {
+                return Self::store_record_why37(&t, d, r).is_ok();
+            }
             let file = path(d, &r.binding);
             cys::atomic_write_json(&file, r)
                 .and_then(|_| {
@@ -2902,6 +3038,8 @@ pub(crate) mod floor {
                 .is_ok()
         }
         fn spend(&self, d: &Daemon, pid: u32, owner: &SpendOwner) -> bool {
+            #[cfg(test)]
+            let _why37 = crate::handlers::why37::scope_of(&self.first_call, owner.generation);
             let _disk = self.disk.lock().unwrap();
             let eligible = |i: &Inner| {
                 owner.matches(i)
@@ -2912,6 +3050,16 @@ pub(crate) mod floor {
                     && i.writer_owner == Some(pid)
                     && i.latest
                         .is_some_and(|at| at.fresh(ctx_guard_now(d), now_epoch()))
+            };
+            #[cfg(test)]
+            let looks = std::cell::Cell::new(0u8);
+            #[cfg(test)]
+            let eligible = |i: &Inner| match crate::handlers::why37::scoped() {
+                None => eligible(i),
+                Some(t) => {
+                    looks.set(looks.get() + 1);
+                    self.eligible_why37(&t, looks.get(), i, d, pid, owner)
+                }
             };
             let mut i = self.inner.lock().unwrap();
             if !eligible(&i) || i.record.as_ref().is_none_or(|r| r.spent || r.escalate) {
@@ -2930,6 +3078,16 @@ pub(crate) mod floor {
             }
             let mut i = self.inner.lock().unwrap();
             if !owner.matches(&i) {
+                #[cfg(test)]
+                if let Some(t) = crate::handlers::why37::scoped() {
+                    let r = i.record.as_ref();
+                    t.refuse("A6", "spend.matches", &format!(
+                        "stored={stored} writer_generation={}/{} binding={} cycle={} pressure={:?}/{}",
+                        i.writer_generation, owner.generation,
+                        r.is_some_and(|r| r.binding == owner.binding), r.is_some_and(|r| r.cycle == owner.cycle),
+                        r.map(|r| r.pressure_seq), owner.pressure,
+                    ));
+                }
                 return false;
             }
             if stored && i.revision == rev {
@@ -2938,6 +3096,17 @@ pub(crate) mod floor {
             if !stored {
                 i.record.as_mut().unwrap().escalate = true;
                 i.revision += 1;
+            }
+            #[cfg(test)]
+            if let Some(t) = crate::handlers::why37::scoped() {
+                let text = format!("stored={stored} {}", why37_flags(&i));
+                if !stored {
+                    t.refuse("A8", "spend.stored", &text);
+                } else if i.record.as_ref().is_none_or(|r| !r.spent) {
+                    t.refuse("A7", "spend.stored", &text);
+                } else {
+                    t.note("spend.stored", &text);
+                }
             }
             stored && i.record.as_ref().is_some_and(|r| r.spent) && eligible(&i)
         }
@@ -3013,6 +3182,17 @@ pub(crate) mod floor {
             guard: &Arc<InjectGuard>,
         ) -> bool {
             let mut i = self.inner.lock().unwrap();
+            #[cfg(test)]
+            let why37 = crate::handlers::why37::begin(&self.first_call, &guard.why37);
+            #[cfg(test)]
+            if let Some(t) = &why37 {
+                let (mono, wall) = (ctx_guard_now(d), now_epoch());
+                t.note("writer.look", &format!(
+                    "high={} fresh={}({}) owner={:?} pid={pid:?} offer={:?} writer_owner={:?} {} {} latch={}",
+                    i.high, fresh(&i, mono, wall), why37_record_age(&i, mono, wall), i.owner, i.offer, i.writer_owner,
+                    why37_reading_age(&i, mono, wall), why37_flags(&i), crate::handlers::why37::phase(self.first_call.why37_word()),
+                ));
+            }
             if i.high && fresh(&i, ctx_guard_now(d), now_epoch()) {
                 if !i
                     .owner
@@ -3021,22 +3201,45 @@ pub(crate) mod floor {
                         .latest
                         .is_some_and(|at| at.fresh(ctx_guard_now(d), now_epoch()))
                 {
+                    #[cfg(test)]
+                    if let Some(t) = &why37 {
+                        let own = i.owner.is_some_and(|(owner, seq)| Some(owner) == pid && Some(seq) == i.offer);
+                        let text = format!("own_claim={own} {}", why37_reading_age(&i, ctx_guard_now(d), now_epoch()));
+                        t.refuse_end(if own { "A5" } else { "A9" }, "writer.owner_or_reading", &text);
+                    }
                     return false;
                 }
                 let until = d.started_instant
                     + std::time::Duration::from_secs_f64(i.latest.unwrap().deadline_mono);
                 if guard.cycle_reading_deadline.set(until).is_err() {
+                    #[cfg(test)]
+                    if let Some(t) = &why37 {
+                        t.refuse_end("A9", "writer.deadline_twice", "");
+                    }
                     return false;
                 }
                 if i.writer_owner.is_some()
                     || i.record.as_ref().is_none_or(|r| r.spent || r.escalate)
                 {
+                    #[cfg(test)]
+                    if let Some(t) = &why37 {
+                        let text = format!("writer_owner={:?} {}", i.writer_owner, why37_flags(&i));
+                        t.refuse_end(if i.writer_owner.is_some() { "A9" } else { "A7" }, "writer.holder_or_flags", &text);
+                    }
                     return false;
                 }
                 let (holder, seq) = i.owner.unwrap();
                 let Some(generation) = self.first_call.arm() else {
+                    #[cfg(test)]
+                    if let Some(t) = &why37 {
+                        t.refuse_end("A9", "writer.arm", &format!("latch={}", crate::handlers::why37::phase(self.first_call.why37_word())));
+                    }
                     return false;
                 };
+                #[cfg(test)]
+                if let Some(t) = &why37 {
+                    t.armed(generation);
+                }
                 let record = i.record.as_ref().unwrap();
                 let owner = SpendOwner {
                     generation,
@@ -3065,10 +3268,20 @@ pub(crate) mod floor {
                 };
                 if guard.cycle_spend.set(tx).is_err() {
                     self.first_call.revoke(generation);
+                    #[cfg(test)]
+                    if let Some(t) = &why37 {
+                        t.refuse_end("A9", "writer.permit_twice", "");
+                    }
                     return false;
                 }
                 i.writer_generation = generation;
                 i.writer_owner = pid;
+            }
+            #[cfg(test)]
+            if let Some(t) = &why37 {
+                let point = if guard.cycle_spend.get().is_some() { "writer.armed" } else { "writer.unarmed" };
+                let now = guard.output_gen.load(std::sync::atomic::Ordering::Acquire);
+                t.note(point, &format!("expect_gen={:?} output_gen={now} latch={}", guard.expect_gen, crate::handlers::why37::phase(self.first_call.why37_word())));
             }
             i.writers.retain(|w| w.strong_count() > 0);
             i.writers.push(Arc::downgrade(guard));

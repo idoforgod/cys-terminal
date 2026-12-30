@@ -26330,6 +26330,9 @@ mod tests {
 
     pub(crate) mod row37_floor {
         include!("row37_floor_tests.rs");
+        pub(crate) mod why {
+            include!("row37_why_tests.rs");
+        }
     }
 
     mod a6644_recover {
@@ -37027,3 +37030,5 @@ mod p1_cycle_tests {
 
 #[cfg(test)]
 pub(crate) use tests::row37_floor::Seat as Row37TestSeat;
+#[cfg(test)]
+pub(crate) use tests::row37_floor::why as why37;
